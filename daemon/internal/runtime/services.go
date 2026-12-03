@@ -1,0 +1,178 @@
+package runtime
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/arloor/tuka/daemon/internal/feishubind"
+	"github.com/arloor/tuka/daemon/internal/feishuselection"
+	"github.com/arloor/tuka/daemon/internal/localmedia"
+	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/scheduletask"
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/glebarez/sqlite"
+	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/memory"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/database"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+// Services groups the official ADK persistence services and local SQLite stores.
+type Services struct {
+	Sessions         session.Service
+	Catalog          *sessioncatalog.Store
+	FeishuSelections *feishuselection.Store
+	Artifacts        artifact.Service
+	Memory           memory.Service
+	db               *sql.DB
+}
+
+// DB exposes the shared WAL-mode SQLite connection for local product stores.
+func (s Services) DB() *sql.DB {
+	return s.db
+}
+
+// Close releases the underlying SQLite handle.
+func (s Services) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// NewPersistentServices opens the unified local SQLite database and migrates
+// all ADK and Tuka product tables idempotently.
+func NewPersistentServices(ctx context.Context, databasePath string) (Services, error) {
+	if strings.TrimSpace(databasePath) == "" {
+		return Services{}, fmt.Errorf("database path is required")
+	}
+	absolute, err := filepath.Abs(databasePath)
+	if err != nil {
+		return Services{}, fmt.Errorf("resolve database path: %w", err)
+	}
+	dsn := "file:" + strings.ReplaceAll(filepath.ToSlash(absolute), "?", "%3F") +
+		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	rawDB, err := sql.Open(sqlite.DriverName, dsn)
+	if err != nil {
+		return Services{}, fmt.Errorf("open ADK session database: %w", err)
+	}
+	// Single connection eliminates SQLITE_BUSY across concurrent desktop, Feishu, and scheduler writers.
+	rawDB.SetMaxOpenConns(1)
+	rawDB.SetMaxIdleConns(1)
+
+	service, err := database.NewSessionService(
+		sqlite.Dialector{Conn: rawDB},
+		&gorm.Config{Logger: gormlogger.Discard},
+	)
+	if err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("create ADK session service: %w", err)
+	}
+	if err := database.AutoMigrate(service); err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("migrate ADK session service: %w", err)
+	}
+	if err := sessioncatalog.Migrate(ctx, rawDB); err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("migrate session catalog: %w", err)
+	}
+	if err := feishuselection.Migrate(ctx, rawDB); err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("migrate Feishu session selections: %w", err)
+	}
+	if err := feishubind.Migrate(ctx, rawDB); err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("migrate Feishu bindings: %w", err)
+	}
+	if err := scheduletask.Migrate(ctx, rawDB); err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("migrate scheduled tasks: %w", err)
+	}
+	if err := localmedia.Migrate(ctx, rawDB); err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("migrate local media: %w", err)
+	}
+	if err := localsettings.Migrate(ctx, rawDB); err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("migrate local settings: %w", err)
+	}
+	catalog, err := sessioncatalog.New(rawDB)
+	if err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("create session catalog: %w", err)
+	}
+	feishuSelections, err := feishuselection.New(rawDB)
+	if err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("create Feishu session selections: %w", err)
+	}
+	return Services{
+		Sessions:         &serializedSessionService{next: service, db: rawDB},
+		Catalog:          catalog,
+		FeishuSelections: feishuSelections,
+		Artifacts:        artifact.InMemoryService(),
+		Memory:           memory.InMemoryService(),
+		db:               rawDB,
+	}, nil
+}
+
+type serializedSessionService struct {
+	next      session.Service
+	db        *sql.DB
+	runs      map[string]*sessionRun
+	rollbacks map[string]bool
+	mu        sync.RWMutex
+}
+
+func (s *serializedSessionService) Create(ctx context.Context, request *session.CreateRequest) (*session.CreateResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.next.Create(ctx, request)
+}
+
+func (s *serializedSessionService) Get(ctx context.Context, request *session.GetRequest) (*session.GetResponse, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.next.Get(ctx, request)
+}
+
+func (s *serializedSessionService) List(ctx context.Context, request *session.ListRequest) (*session.ListResponse, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.next.List(ctx, request)
+}
+
+func (s *serializedSessionService) Delete(ctx context.Context, request *session.DeleteRequest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.next.Delete(ctx, request)
+}
+
+func (s *serializedSessionService) AppendEvent(ctx context.Context, current session.Session, event *session.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	trackSessionActivity(current, event)
+	return s.next.AppendEvent(ctx, current, event)
+}
+
+func trackSessionActivity(current session.Session, event *session.Event) {
+	if current == nil || event == nil || event.Partial {
+		return
+	}
+	if event.Actions.StateDelta == nil {
+		event.Actions.StateDelta = make(map[string]any)
+	}
+	if strings.HasPrefix(event.InvocationID, "metadata-") || event.Actions.Compaction != nil {
+		if _, err := current.State().Get(sessioncatalog.ActivityTimeStateKey); err != nil {
+			event.Actions.StateDelta[sessioncatalog.ActivityTimeStateKey] = current.LastUpdateTime().UnixMilli()
+		}
+		return
+	}
+	event.Actions.StateDelta[sessioncatalog.ActivityTimeStateKey] = event.Timestamp.UnixMilli()
+}

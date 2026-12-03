@@ -1,0 +1,29 @@
+[package]
+name = "tuka-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Tuka Desktop - Rust GPUI client for the local Google ADK Go v2 agent daemon"
+
+[[bin]]
+name = "tuka"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+dirs = "6"
+futures-util = "0.3"
+gpui = { package = "gpui-pre", version = "=0.3.15" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit", "runtime_shaders"] }
+gpui-component = "0.12.0"
+gpui-kit-assets = "0.12.0"
+pulldown-cmark = "0.13"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.28"

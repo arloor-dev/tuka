@@ -1,0 +1,1573 @@
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/feishubind"
+	"github.com/arloor/tuka/daemon/internal/localmedia"
+	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/scheduletask"
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/telemetry"
+	"github.com/arloor/tuka/daemon/internal/usermemory"
+	"github.com/arloor/tuka/daemon/internal/userskill"
+	"github.com/arloor/tuka/daemon/internal/workspace"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
+	"gorm.io/gorm"
+)
+
+const (
+	defaultUserHeader     = "X-Tuke-User-ID"
+	sessionTitleKey       = "title"
+	sessionModelKey       = "modelProvider"
+	sessionSourceKey      = "source"
+	sessionStarredKey     = "starred"
+	sessionSourceSchedule = "schedule"
+	sessionSourceFeishu   = "feishu"
+	defaultModel          = "deepseek"
+	maxMessageBytes       = 64 << 10
+	maxRunRequestBytes    = 30 << 20
+	maxImageBytes         = 10 << 20
+	maxImageTotalBytes    = 20 << 20
+	maxImagesPerTurn      = 4
+	maxFilesPerTurn       = 4
+	maxAttachmentsTurn    = 4
+)
+
+var safeIdentity = regexp.MustCompile(`^[A-Za-z0-9@._:+-]{1,160}$`)
+
+var errInvalidSessionID = errors.New("invalid session id")
+
+const MinimumInternalAPIKeyBytes = 32
+
+type Config struct {
+	AppName string
+	// Runner is retained for simple embedders and tests. Production supplies
+	// Runtimes so each conversation can be permanently bound to one provider.
+	Runner   *runner.Runner
+	Runtimes map[string]ModelRuntime
+	// Models lists the runtime IDs in presentation order for GET
+	// /api/chat/models. Empty falls back to sorted Runtimes keys.
+	Models         []string
+	DefaultModel   string
+	Sessions       session.Service
+	SessionCatalog interface {
+		List(context.Context, sessioncatalog.Query) (sessioncatalog.Page, error)
+	}
+	Logger             *slog.Logger
+	UserHeader         string
+	DefaultUserID      string
+	InternalAPIKey     string
+	SSEWriteTimeout    time.Duration
+	MaxConcurrentRuns  int
+	RunStartsPerMinute int
+	AllowedOrigins     []string
+	WorkspaceDir       string
+	Projects           *workspace.Store
+	WorkspaceLoader    workspace.Loader
+	// Media stores locally uploaded images and documents content-addressed on disk.
+	Media *localmedia.Store
+	// Settings manages local config.json and dynamic preferences (default_model).
+	Settings *localsettings.Store
+	// Events fans out real-time SSE notifications to connected desktop clients.
+	Events *EventHub
+	// FeishuStatus reports the live Feishu WebSocket state ("disabled", "connected", ...).
+	FeishuStatus func() (state, lastError string)
+	// AgentName and ModelSystem identify the agent and model provider on
+	// APMPlus run spans.
+	AgentName      string
+	ModelSystem    string
+	TitleGenerator *TitleGenerator
+	Skills         *userskill.Service
+	Memories       *usermemory.Service
+	BashSessions   interface {
+		EndRun(userID, sessionID string)
+	}
+	FeishuBind *feishubind.Service
+	Schedules  scheduleAPI
+	Images     ImageFetcher
+}
+
+type scheduleAPI interface {
+	List(context.Context, string) ([]scheduletask.Task, error)
+	Get(context.Context, string, int64) (scheduletask.Task, error)
+	Create(context.Context, string, scheduletask.Draft) (scheduletask.Task, error)
+	Update(context.Context, string, int64, scheduletask.Draft) (scheduletask.Task, error)
+	Delete(context.Context, string, int64) error
+	RunNow(context.Context, string, int64) (scheduletask.Task, error)
+}
+
+type ModelRuntime struct {
+	Runner         *runner.Runner
+	TitleGenerator *TitleGenerator
+	ModelSystem    string
+}
+
+type Server struct {
+	cfg                Config
+	internalAPIKeyHash [sha256.Size]byte
+	handler            http.Handler
+	turns              sessionTurnLocks
+	runs               runRegistry
+	admit              *runAdmission
+}
+
+type runAdmission struct {
+	mu              sync.Mutex
+	slots           chan struct{}
+	starts          []time.Time
+	startsPerMinute int
+}
+
+func newRunAdmission(maxConcurrent, startsPerMinute int) *runAdmission {
+	return &runAdmission{
+		slots: make(chan struct{}, maxConcurrent), startsPerMinute: startsPerMinute,
+	}
+}
+
+func (a *runAdmission) tryAcquire(now time.Time) (release func(), retryAfter time.Duration, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	windowStart := now.Add(-time.Minute)
+	firstCurrent := 0
+	for firstCurrent < len(a.starts) && !a.starts[firstCurrent].After(windowStart) {
+		firstCurrent++
+	}
+	if firstCurrent > 0 {
+		copy(a.starts, a.starts[firstCurrent:])
+		a.starts = a.starts[:len(a.starts)-firstCurrent]
+	}
+	if len(a.starts) >= a.startsPerMinute {
+		retry := a.starts[0].Add(time.Minute).Sub(now)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return nil, retry, false
+	}
+	select {
+	case a.slots <- struct{}{}:
+		a.starts = append(a.starts, now)
+		return func() { <-a.slots }, 0, true
+	default:
+		return nil, 2 * time.Second, false
+	}
+}
+
+// sessionTurnLocks rejects overlapping mutations for one conversation before
+// an SSE response is committed. ADK Session values are optimistic snapshots;
+// concurrent runs against the same snapshot can otherwise leave an orphaned
+// user event when one AppendEvent loses the race.
+type sessionTurnLocks struct {
+	mu   sync.Mutex
+	held map[string]struct{}
+}
+
+func (l *sessionTurnLocks) tryAcquire(userID, sessionID string) (func(), bool) {
+	key := userID + "\x00" + sessionID
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.held == nil {
+		l.held = make(map[string]struct{})
+	}
+	if _, exists := l.held[key]; exists {
+		return nil, false
+	}
+	l.held[key] = struct{}{}
+	return func() {
+		l.mu.Lock()
+		delete(l.held, key)
+		l.mu.Unlock()
+	}, true
+}
+
+// runRegistry tracks each active run's cancel function and temporary projected
+// event stream. Keys match sessionTurnLocks; the turn lock already guarantees
+// at most one run per session at a time, so register never fights over a live
+// entry.
+type runRegistry struct {
+	mu   sync.Mutex
+	runs map[string]*activeRun
+}
+
+type activeRun struct {
+	cancel context.CancelFunc
+	events []EventView
+}
+
+func (r *runRegistry) register(userID, sessionID string, cancel context.CancelFunc) (unregister func()) {
+	key := userID + "\x00" + sessionID
+	run := &activeRun{cancel: cancel}
+	r.mu.Lock()
+	if r.runs == nil {
+		r.runs = make(map[string]*activeRun)
+	}
+	r.runs[key] = run
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		if r.runs[key] == run {
+			delete(r.runs, key)
+		}
+		r.mu.Unlock()
+	}
+}
+
+func (r *runRegistry) cancel(userID, sessionID string) bool {
+	key := userID + "\x00" + sessionID
+	r.mu.Lock()
+	run, exists := r.runs[key]
+	r.mu.Unlock()
+	if !exists {
+		return false
+	}
+	run.cancel()
+	return true
+}
+
+func (r *runRegistry) running(userID, sessionID string) bool {
+	key := userID + "\x00" + sessionID
+	r.mu.Lock()
+	_, exists := r.runs[key]
+	r.mu.Unlock()
+	return exists
+}
+
+// appendEvent keeps the exact projected event stream for the lifetime of an
+// active run. Unlike SessionService this intentionally includes partial
+// events, allowing a re-entering client to reconstruct the live preview. The
+// buffer has no independent item/byte cap and is released when the run ends.
+// Long runs can accumulate events across model calls; any future compaction
+// must preserve non-partial events and the replay cursor contract.
+func (r *runRegistry) appendEvent(userID, sessionID string, event EventView) {
+	key := userID + "\x00" + sessionID
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if run := r.runs[key]; run != nil {
+		run.events = append(run.events, event)
+	}
+}
+
+func (r *runRegistry) eventsAfter(userID, sessionID string, cursor uint64) ([]EventView, uint64, bool) {
+	key := userID + "\x00" + sessionID
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	run := r.runs[key]
+	if run == nil {
+		return []EventView{}, 0, false
+	}
+	if cursor > uint64(len(run.events)) {
+		cursor = 0
+	}
+	events := append([]EventView(nil), run.events[cursor:]...)
+	return events, uint64(len(run.events)), true
+}
+
+type ErrorView struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable,omitempty"`
+}
+
+func NewServer(cfg Config) (*Server, error) {
+	if cfg.AppName == "" || cfg.Sessions == nil {
+		return nil, fmt.Errorf("app name and session service are required")
+	}
+	if len(cfg.Runtimes) == 0 && cfg.Runner != nil {
+		if cfg.DefaultModel == "" {
+			cfg.DefaultModel = defaultModel
+		}
+		cfg.Runtimes = map[string]ModelRuntime{
+			cfg.DefaultModel: {Runner: cfg.Runner, TitleGenerator: cfg.TitleGenerator, ModelSystem: cfg.ModelSystem},
+		}
+	}
+	if len(cfg.Runtimes) > 0 {
+		if cfg.DefaultModel == "" {
+			cfg.DefaultModel = defaultModel
+		}
+		if _, ok := cfg.Runtimes[cfg.DefaultModel]; !ok {
+			for k := range cfg.Runtimes {
+				cfg.DefaultModel = k
+				break
+			}
+		}
+		for name, runtime := range cfg.Runtimes {
+			if strings.TrimSpace(name) == "" || runtime.Runner == nil {
+				return nil, fmt.Errorf("model runtime %q is incomplete", name)
+			}
+		}
+	}
+	internalAPIKey := strings.TrimSpace(cfg.InternalAPIKey)
+	if len(internalAPIKey) < MinimumInternalAPIKeyBytes {
+		return nil, fmt.Errorf("internal API key must contain at least %d bytes", MinimumInternalAPIKeyBytes)
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.UserHeader == "" {
+		cfg.UserHeader = defaultUserHeader
+	}
+	if cfg.SSEWriteTimeout <= 0 {
+		cfg.SSEWriteTimeout = 30 * time.Second
+	}
+	if cfg.MaxConcurrentRuns <= 0 {
+		cfg.MaxConcurrentRuns = 8
+	}
+	if cfg.MaxConcurrentRuns > 64 {
+		return nil, fmt.Errorf("max concurrent runs cannot exceed 64")
+	}
+	if cfg.RunStartsPerMinute <= 0 {
+		cfg.RunStartsPerMinute = 30
+	}
+	if cfg.RunStartsPerMinute > 600 {
+		return nil, fmt.Errorf("run starts per minute cannot exceed 600")
+	}
+	internalAPIKeyHash := sha256.Sum256([]byte(internalAPIKey))
+	cfg.InternalAPIKey = ""
+	server := &Server{
+		cfg: cfg, internalAPIKeyHash: internalAPIKeyHash,
+		admit: newRunAdmission(cfg.MaxConcurrentRuns, cfg.RunStartsPerMinute),
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/chat/events", server.streamGlobalEvents)
+	mux.HandleFunc("GET /api/chat/models", server.listModels)
+	mux.HandleFunc("GET /api/chat/projects", server.projects)
+	mux.HandleFunc("POST /api/chat/projects", server.projects)
+	mux.HandleFunc("PUT /api/chat/projects/{projectID}", server.projects)
+	mux.HandleFunc("GET /api/chat/workspace", server.workspaceContext)
+	mux.HandleFunc("GET /api/chat/settings", server.getSettings)
+	mux.HandleFunc("PUT /api/chat/settings", server.updateSettings)
+	mux.HandleFunc("POST /api/chat/media", server.uploadMedia)
+	mux.HandleFunc("GET /api/chat/media/{id}", server.serveMedia)
+	mux.HandleFunc("GET /api/chat/memories", server.memories)
+	mux.HandleFunc("GET /api/chat/memories/search", server.memories)
+	mux.HandleFunc("GET /api/chat/memories/files/{path...}", server.memories)
+	mux.HandleFunc("PUT /api/chat/memories/files/{path...}", server.memories)
+	mux.HandleFunc("DELETE /api/chat/memories/files/{path...}", server.memories)
+	mux.HandleFunc("GET /api/chat/sessions", server.listSessions)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}", server.getSession)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/run_events", server.getRunEvents)
+	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/export", server.exportSession)
+	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}", server.renameSession)
+	mux.HandleFunc("DELETE /api/chat/sessions/{sessionID}", server.deleteSession)
+	mux.HandleFunc("POST /api/chat/run_sse", server.runSSE)
+	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/cancel", server.cancelRun)
+	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/rollback", server.rollbackSession)
+	mux.HandleFunc("GET /api/chat/image_proxy", server.proxyImage)
+	mux.HandleFunc("GET /api/chat/skills", server.listSkills)
+	mux.HandleFunc("POST /api/chat/skills", server.createSkill)
+	mux.HandleFunc("POST /api/chat/skills/import-dir", server.importSkillDir)
+	mux.HandleFunc("GET /api/chat/skills/{name}", server.getSkill)
+	mux.HandleFunc("PUT /api/chat/skills/{name}", server.updateSkill)
+	mux.HandleFunc("DELETE /api/chat/skills/{name}", server.deleteSkill)
+	mux.HandleFunc("GET /api/chat/feishu/status", server.getFeishuStatus)
+	mux.HandleFunc("GET /api/chat/feishu/bind", server.getFeishuBind)
+	mux.HandleFunc("POST /api/chat/feishu/bind", server.confirmFeishuBind)
+	mux.HandleFunc("DELETE /api/chat/feishu/bind", server.deleteFeishuBind)
+	mux.HandleFunc("GET /api/chat/schedules", server.listSchedules)
+	mux.HandleFunc("POST /api/chat/schedules", server.createSchedule)
+	mux.HandleFunc("GET /api/chat/schedules/{id}", server.getSchedule)
+	mux.HandleFunc("PUT /api/chat/schedules/{id}", server.updateSchedule)
+	mux.HandleFunc("DELETE /api/chat/schedules/{id}", server.deleteSchedule)
+	mux.HandleFunc("POST /api/chat/schedules/{id}/run", server.runSchedule)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "app": cfg.AppName})
+	})
+	server.handler = server.withHeaders(server.withInternalAuthentication(mux))
+	return server, nil
+}
+
+func (s *Server) withInternalAuthentication(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.Method == http.MethodOptions {
+			next.ServeHTTP(w, r)
+			return
+		}
+		var token string
+		parts := strings.Fields(r.Header.Get("Authorization"))
+		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+			token = parts[1]
+		} else if strings.HasPrefix(r.URL.Path, "/api/chat/media/") || r.URL.Path == "/api/chat/image_proxy" {
+			token = strings.TrimSpace(r.URL.Query().Get("token"))
+		}
+		if token == "" {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "缺少有效的内部凭据")
+			return
+		}
+		providedHash := sha256.Sum256([]byte(token))
+		if subtle.ConstantTimeCompare(providedHash[:], s.internalAPIKeyHash[:]) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "缺少有效的内部凭据")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	s.handler.ServeHTTP(w, request)
+}
+
+func (s *Server) withHeaders(next http.Handler) http.Handler {
+	allowed := make(map[string]struct{}, len(s.cfg.AllowedOrigins))
+	for _, origin := range s.cfg.AllowedOrigins {
+		allowed[strings.TrimSpace(origin)] = struct{}{}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if _, ok := allowed[origin]; ok {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, "+s.cfg.UserHeader)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			}
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) userID(w http.ResponseWriter, request *http.Request) (string, bool) {
+	value := strings.TrimSpace(request.Header.Get(s.cfg.UserHeader))
+	if value == "" && strings.TrimSpace(s.cfg.DefaultUserID) != "" {
+		value = strings.TrimSpace(s.cfg.DefaultUserID)
+	}
+	if !safeIdentity.MatchString(value) {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "缺少有效的用户身份")
+		return "", false
+	}
+	return value, true
+}
+
+func (s *Server) listSessions(w http.ResponseWriter, request *http.Request) {
+	userID, ok := s.userID(w, request)
+	if !ok {
+		return
+	}
+	limitText := strings.TrimSpace(request.URL.Query().Get("limit"))
+	queryText := strings.TrimSpace(request.URL.Query().Get("q"))
+	cursorText := strings.TrimSpace(request.URL.Query().Get("cursor"))
+	starredOnly, starredOK := parseStarredQuery(request.URL.Query().Get("starred"))
+	if !starredOK {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "starred 必须是 true 或 false")
+		return
+	}
+	// Keep parameter-free requests compatible with older clients. Pagination
+	// is selected by sending limit, q, cursor, or starred.
+	if limitText == "" && queryText == "" && cursorText == "" && !starredOnly && !request.URL.Query().Has("projectId") {
+		s.listAllSessions(w, request, userID)
+		return
+	}
+
+	limit := 20
+	if limitText != "" {
+		parsed, err := strconv.Atoi(limitText)
+		if err != nil || parsed < 1 || parsed > 100 {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "limit 必须是 1 到 100 之间的整数")
+			return
+		}
+		limit = parsed
+	}
+	if len([]rune(queryText)) > 100 {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "搜索标题不能超过 100 个字符")
+		return
+	}
+	var after *sessioncatalog.Cursor
+	if cursorText != "" {
+		decoded, err := decodeSessionCursor(cursorText)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "cursor 无效")
+			return
+		}
+		after = &decoded
+	}
+	if s.cfg.SessionCatalog == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "会话分页服务暂不可用")
+		return
+	}
+	page, err := s.cfg.SessionCatalog.List(request.Context(), sessioncatalog.Query{
+		AppName:       s.cfg.AppName,
+		UserID:        userID,
+		Title:         queryText,
+		Limit:         limit,
+		After:         after,
+		StarredOnly:   starredOnly,
+		ProjectID:     request.URL.Query().Get("projectId"),
+		FilterProject: request.URL.Query().Has("projectId"),
+	})
+	if err != nil {
+		s.internalError(w, "list session page", err)
+		return
+	}
+	items := make([]SessionListItem, 0, len(page.Items))
+	for _, item := range page.Items {
+		source := strings.TrimSpace(item.Source)
+		if source != sessionSourceSchedule && source != sessionSourceFeishu {
+			source = ""
+		}
+		items = append(items, SessionListItem{
+			ID:        item.ID,
+			ProjectID: item.ProjectID,
+			Title:     item.Title,
+			Source:    source,
+			Model:     item.Model,
+			UpdatedAt: formatSessionActivityTime(item.UpdatedAt),
+			Starred:   item.Starred,
+		})
+	}
+	nextCursor := ""
+	if page.HasMore && len(page.Items) > 0 {
+		last := page.Items[len(page.Items)-1]
+		nextCursor = encodeSessionCursor(sessioncatalog.Cursor{UpdatedAt: last.UpdatedAt, ID: last.ID})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions":   items,
+		"hasMore":    page.HasMore,
+		"nextCursor": nextCursor,
+	})
+}
+
+func (s *Server) listAllSessions(w http.ResponseWriter, request *http.Request, userID string) {
+	response, err := s.cfg.Sessions.List(request.Context(), &session.ListRequest{AppName: s.cfg.AppName, UserID: userID})
+	if err != nil {
+		s.internalError(w, "list sessions", err)
+		return
+	}
+	items := make([]SessionListItem, 0, len(response.Sessions))
+	for _, value := range response.Sessions {
+		items = append(items, sessionListItem(value))
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].UpdatedAt == items[j].UpdatedAt {
+			return items[i].ID > items[j].ID
+		}
+		return items[i].UpdatedAt > items[j].UpdatedAt
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": items})
+}
+
+type sessionCursorPayload struct {
+	UpdatedAt time.Time `json:"updatedAt"`
+	ID        string    `json:"id"`
+}
+
+func encodeSessionCursor(cursor sessioncatalog.Cursor) string {
+	payload, _ := json.Marshal(sessionCursorPayload{UpdatedAt: cursor.UpdatedAt, ID: cursor.ID})
+	return base64.RawURLEncoding.EncodeToString(payload)
+}
+
+func decodeSessionCursor(value string) (sessioncatalog.Cursor, error) {
+	payload, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil {
+		return sessioncatalog.Cursor{}, err
+	}
+	var decoded sessionCursorPayload
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		return sessioncatalog.Cursor{}, err
+	}
+	if decoded.UpdatedAt.IsZero() || !safeIdentity.MatchString(decoded.ID) {
+		return sessioncatalog.Cursor{}, errors.New("invalid session cursor")
+	}
+	return sessioncatalog.Cursor{UpdatedAt: decoded.UpdatedAt, ID: decoded.ID}, nil
+}
+
+func parseStarredQuery(raw string) (starredOnly bool, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "0", "false", "no":
+		return false, true
+	case "1", "true", "yes":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func (s *Server) storedSession(ctx context.Context, userID, sessionID string) (session.Session, error) {
+	if !safeIdentity.MatchString(sessionID) {
+		return nil, errInvalidSessionID
+	}
+	response, err := s.cfg.Sessions.Get(ctx, &session.GetRequest{
+		AppName: s.cfg.AppName, UserID: userID, SessionID: sessionID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return response.Session, nil
+}
+
+// sessionModel returns the immutable provider selected when the conversation
+// started. Sessions created before modelProvider was introduced are upgraded
+// lazily by inspecting their provider-owned continuation envelope; histories
+// without such an envelope are provider-neutral and safely use the default.
+//
+// The recorded provider is returned even when it is no longer configured:
+// read paths keep displaying the original binding, and runSSE rejects the
+// continuation explicitly instead of silently replaying provider-owned
+// history on a different backend.
+func (s *Server) sessionModel(value session.Session) string {
+	if stateModel, err := value.State().Get(sessionModelKey); err == nil {
+		if model, ok := stateModel.(string); ok {
+			if model = strings.TrimSpace(model); model != "" {
+				return model
+			}
+		}
+	}
+	for index := value.Events().Len() - 1; index >= 0; index-- {
+		event := value.Events().At(index)
+		if event == nil || event.Content == nil {
+			continue
+		}
+		for _, part := range event.Content.Parts {
+			if part == nil {
+				continue
+			}
+			if provider, ok := adkbridge.ContinuationProvider(part.ThoughtSignature); ok {
+				return provider
+			}
+		}
+	}
+	return s.cfg.DefaultModel
+}
+
+func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
+	userID, ok := s.userID(w, request)
+	if !ok {
+		return
+	}
+	stored, err := s.storedSession(request.Context(), userID, request.PathValue("sessionID"))
+	if err != nil {
+		s.writeSessionLookupError(w, "get session", err)
+		return
+	}
+	projection := s.projector()
+	events := make([]EventView, 0, stored.Events().Len())
+	for event := range stored.Events().All() {
+		if isInternalEvent(event) {
+			continue
+		}
+		view := projection.project(event)
+		if len(view.Parts) > 0 || view.Error != nil || view.Usage != nil {
+			events = append(events, view)
+		}
+	}
+	summary := sessionSummary(stored)
+	summary.Model = s.sessionModel(stored)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": summary,
+		"events":  events,
+		"running": s.sessionRunning(userID, stored.ID()),
+	})
+}
+
+// getRunEvents exposes a cursor-based snapshot of the active Runner stream.
+// It is deliberately separate from durable session replay: partial events
+// live only here, while a running=false response tells clients to perform one
+// final getSession reconciliation against SessionService.
+func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
+	userID, ok := s.userID(w, request)
+	if !ok {
+		return
+	}
+	sessionID := request.PathValue("sessionID")
+	if !safeIdentity.MatchString(sessionID) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	var cursor uint64
+	if raw := strings.TrimSpace(request.URL.Query().Get("cursor")); raw != "" {
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "cursor 格式无效")
+			return
+		}
+		cursor = parsed
+	}
+	events, nextCursor, running := s.runs.eventsAfter(userID, sessionID, cursor)
+	running = running || s.sessionRunning(userID, sessionID)
+	if !running {
+		if _, err := s.storedSession(request.Context(), userID, sessionID); err != nil {
+			s.writeSessionLookupError(w, "get run events", err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events": events, "nextCursor": nextCursor, "running": running,
+	})
+}
+
+func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
+	userID, ok := s.userID(w, request)
+	if !ok {
+		return
+	}
+	var input struct {
+		Title   *string `json:"title"`
+		Starred *bool   `json:"starred"`
+	}
+	if err := decodeJSON(request.Body, 4<<10, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "请求格式无效")
+		return
+	}
+	if input.Title == nil && input.Starred == nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "请提供 title 或 starred")
+		return
+	}
+	var title string
+	if input.Title != nil {
+		title = compactText(*input.Title, 100)
+		if title == "" {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "标题不能为空")
+			return
+		}
+	}
+	sessionID := request.PathValue("sessionID")
+	if !safeIdentity.MatchString(sessionID) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	release, acquired := s.turns.tryAcquire(userID, sessionID)
+	if !acquired {
+		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
+		return
+	}
+	defer release()
+	stored, err := s.storedSession(request.Context(), userID, sessionID)
+	if err != nil {
+		s.writeSessionLookupError(w, "rename session lookup", err)
+		return
+	}
+	event := session.NewEvent(request.Context(), "metadata-"+platform.NewUUID(request.Context()))
+	event.Author = "system"
+	event.LLMResponse = model.LLMResponse{}
+	if input.Title != nil {
+		event.Actions.StateDelta[sessionTitleKey] = title
+	}
+	if input.Starred != nil {
+		event.Actions.StateDelta[sessionStarredKey] = *input.Starred
+	}
+	if err := s.cfg.Sessions.AppendEvent(request.Context(), stored, event); err != nil {
+		s.internalError(w, "rename session", err)
+		return
+	}
+	updated, err := s.storedSession(request.Context(), userID, stored.ID())
+	if err != nil {
+		s.internalError(w, "reload renamed session", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": sessionSummary(updated)})
+}
+
+func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
+	userID, ok := s.userID(w, request)
+	if !ok {
+		return
+	}
+	sessionID := request.PathValue("sessionID")
+	if !safeIdentity.MatchString(sessionID) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	release, acquired := s.turns.tryAcquire(userID, sessionID)
+	if !acquired {
+		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
+		return
+	}
+	defer release()
+	if _, err := s.storedSession(request.Context(), userID, sessionID); err != nil {
+		s.writeSessionLookupError(w, "delete session lookup", err)
+		return
+	}
+	var err error
+	if s.cfg.Memories != nil && usermemory.Eligible(userID) {
+		err = s.cfg.Memories.DeleteSession(request.Context(), userID, sessionID)
+	} else {
+		err = s.cfg.Sessions.Delete(request.Context(), &session.DeleteRequest{AppName: s.cfg.AppName, UserID: userID, SessionID: sessionID})
+	}
+	if err != nil {
+		s.internalError(w, "delete session", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// sessionRunning includes runs started by Feishu and scheduled tasks.
+func (s *Server) sessionRunning(userID, sessionID string) bool {
+	if guard, ok := s.cfg.Sessions.(interface {
+		RunActive(string, string, string) bool
+	}); ok {
+		return guard.RunActive(s.cfg.AppName, userID, sessionID)
+	}
+	return s.runs.running(userID, sessionID)
+}
+
+// cancelRun stops the active run of one session, if any. It is idempotent:
+// the client's stop button may arrive after the run already finished, so a
+// missing run is still a 204.
+func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
+	userID, ok := s.userID(w, request)
+	if !ok {
+		return
+	}
+	sessionID := request.PathValue("sessionID")
+	if !safeIdentity.MatchString(sessionID) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	if guard, ok := s.cfg.Sessions.(interface {
+		CancelRun(string, string, string) bool
+	}); ok {
+		guard.CancelRun(s.cfg.AppName, userID, sessionID)
+	} else {
+		s.runs.cancel(userID, sessionID)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) endBashSessions(userID, sessionID string) {
+	if s.cfg.BashSessions == nil {
+		return
+	}
+	s.cfg.BashSessions.EndRun(userID, sessionID)
+}
+
+// closeInterruptedToolCalls must run while this request holds the session's run
+// reservation. Failure only leaves ADK to drop the open calls per prompt.
+func (s *Server) closeInterruptedToolCalls(ctx context.Context, userID, sessionID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	closed, err := tukeruntime.CloseInterruptedToolCalls(ctx, s.cfg.Sessions, s.cfg.AppName, userID, sessionID)
+	if err != nil {
+		s.cfg.Logger.WarnContext(ctx, "close interrupted tool calls", "session_id", sessionID, "error", err)
+		return
+	}
+	if closed > 0 {
+		s.cfg.Logger.InfoContext(ctx, "closed interrupted tool calls", "session_id", sessionID, "calls", closed)
+	}
+}
+
+func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
+	userID, ok := s.userID(w, request)
+	if !ok {
+		return
+	}
+	var input struct {
+		SessionID string `json:"sessionId"`
+		ProjectID string `json:"projectId"`
+		Message   string `json:"message"`
+		Model     string `json:"model,omitempty"`
+		Images    []struct {
+			Name     string `json:"name"`
+			MIMEType string `json:"mimeType"`
+			Data     string `json:"data"`
+			URL      string `json:"url"`
+		} `json:"images,omitempty"`
+		Files []struct {
+			Name     string `json:"name"`
+			MIMEType string `json:"mimeType"`
+			URL      string `json:"url"`
+		} `json:"files,omitempty"`
+	}
+	if err := decodeJSON(request.Body, maxRunRequestBytes, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "请求格式无效")
+		return
+	}
+	message := strings.TrimSpace(input.Message)
+	if (message == "" && len(input.Images) == 0 && len(input.Files) == 0) || len(message) > maxMessageBytes ||
+		len(input.Images) > maxImagesPerTurn || len(input.Files) > maxFilesPerTurn || len(input.Images)+len(input.Files) > maxAttachmentsTurn {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "消息不能为空且不能超过 64 KiB")
+		return
+	}
+	isNew := strings.TrimSpace(input.SessionID) == ""
+	sessionID := strings.TrimSpace(input.SessionID)
+	if isNew {
+		sessionID = platform.NewUUID(request.Context())
+	} else if !safeIdentity.MatchString(sessionID) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	release, acquired := s.turns.tryAcquire(userID, sessionID)
+	if !acquired {
+		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
+		return
+	}
+	defer release()
+	runContext, cancel := context.WithCancel(context.WithoutCancel(request.Context()))
+	defer cancel()
+	if guard, ok := s.cfg.Sessions.(interface {
+		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
+	}); ok {
+		releaseRun, acquired := guard.AcquireRun(s.cfg.AppName, userID, sessionID, cancel)
+		if !acquired {
+			writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
+			return
+		}
+		defer releaseRun()
+	}
+	if !isNew {
+		s.closeInterruptedToolCalls(request.Context(), userID, sessionID)
+	}
+	defer func() {
+		if runContext.Err() != nil {
+			s.closeInterruptedToolCalls(runContext, userID, sessionID)
+		}
+	}()
+	var existingSession session.Session
+	if !isNew {
+		stored, lookupErr := s.storedSession(request.Context(), userID, sessionID)
+		if lookupErr != nil {
+			s.writeSessionLookupError(w, "run session lookup", lookupErr)
+			return
+		}
+		existingSession = stored
+	}
+	projectID := strings.TrimSpace(input.ProjectID)
+	roots := []string{s.cfg.WorkspaceDir}
+	if isNew && projectID != "" {
+		if s.cfg.Projects == nil {
+			writeError(w, 503, "unavailable", "Project 服务未启用")
+			return
+		}
+		p, err := s.cfg.Projects.Get(request.Context(), userID, projectID)
+		if err != nil {
+			writeError(w, 404, "not_found", "Project 不存在")
+			return
+		}
+		roots = p.Roots
+		if _, err := workspace.NormalizeRoots(roots, s.cfg.WorkspaceLoader.Denied); err != nil {
+			writeError(w, 400, "invalid_workspace", err.Error())
+			return
+		}
+	} else if existingSession != nil {
+		bound := workspace.SessionProject(existingSession.State())
+		if projectID != "" && projectID != bound {
+			writeError(w, 409, "project_locked", "任务开始后不能切换 Project")
+			return
+		}
+	}
+	requestedModel := strings.TrimSpace(input.Model)
+	selectedModel := ""
+	if isNew {
+		selectedModel = requestedModel
+		if selectedModel == "" {
+			selectedModel = s.cfg.DefaultModel
+		}
+		if _, supported := s.cfg.Runtimes[selectedModel]; !supported {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型")
+			return
+		}
+	} else {
+		selectedModel = s.sessionModel(existingSession)
+		if requestedModel != "" && requestedModel != selectedModel {
+			writeError(w, http.StatusConflict, "model_locked", "对话开始后不能修改模型")
+			return
+		}
+		if _, supported := s.cfg.Runtimes[selectedModel]; !supported {
+			writeError(w, http.StatusConflict, "model_unavailable", "该会话使用的模型已下线，无法继续对话，请新建会话")
+			return
+		}
+	}
+	if len(s.cfg.Runtimes) == 0 {
+		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型 API Key，请先在设置中填写 DeepSeek、OpenAI 或 Grok 的密钥")
+		return
+	}
+	modelRuntime := s.cfg.Runtimes[selectedModel]
+	if (len(input.Images) > 0 && !modelSupportsImages(selectedModel)) || (len(input.Files) > 0 && !modelSupportsFiles(selectedModel)) {
+		writeError(w, http.StatusBadRequest, "unsupported_capability", "当前模型不支持附件输入")
+		return
+	}
+	imageParts := make([]*genai.Part, 0, len(input.Images))
+	if len(input.Images) > 0 {
+		var totalBytes int64
+		for _, image := range input.Images {
+			mimeType := strings.TrimSpace(image.MIMEType)
+			switch mimeType {
+			case "image/jpeg", "image/png", "image/webp", "image/gif":
+			default:
+				writeError(w, http.StatusBadRequest, "invalid_argument", "仅支持 JPEG、PNG、WebP 或 GIF 图片")
+				return
+			}
+			name := strings.TrimSpace(image.Name)
+			if name == "" || len(name) > 200 {
+				name = "image"
+			}
+			imageURL := strings.TrimSpace(image.URL)
+			var imageData []byte
+			var imageSize int64
+			var storedURI string
+			if imageURL != "" {
+				if image.Data != "" || s.cfg.Media == nil {
+					writeError(w, http.StatusBadRequest, "invalid_argument", "图片 URL 无效")
+					return
+				}
+				mediaID, ok := localmedia.ParseReference(imageURL)
+				if !ok {
+					writeError(w, http.StatusBadRequest, "invalid_argument", "图片引用无效，请先通过本地媒体接口上传")
+					return
+				}
+				obj, statErr := s.cfg.Media.Stat(request.Context(), mediaID)
+				if statErr != nil {
+					writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：本地媒体不存在", name))
+					return
+				}
+				metadata := imageMetadata{MIMEType: obj.MIMEType, Size: obj.Size, Width: obj.Width, Height: obj.Height}
+				if validationErr := validateImageMetadata(metadata, mimeType, maxImageDimension(selectedModel)); validationErr != nil {
+					writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：%s", name, validationErr))
+					return
+				}
+				imageSize = obj.Size
+				storedURI = obj.URI
+			} else {
+				decoded, decodeErr := base64.StdEncoding.DecodeString(image.Data)
+				if decodeErr != nil || len(decoded) == 0 || len(decoded) > maxImageBytes {
+					writeError(w, http.StatusBadRequest, "invalid_argument", "图片 Base64 无效或超过 10 MiB")
+					return
+				}
+				imageData = decoded
+				if _, validationErr := validateImageBytes(imageData, mimeType, maxImageDimension(selectedModel)); validationErr != nil {
+					writeError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("图片 %s：%s", name, validationErr))
+					return
+				}
+				imageSize = int64(len(imageData))
+				if s.cfg.Media != nil {
+					if saved, saveErr := s.cfg.Media.Save(request.Context(), imageData, mimeType, name); saveErr == nil {
+						storedURI = saved.URI
+					}
+				}
+			}
+			totalBytes += imageSize
+			if totalBytes > maxImageTotalBytes {
+				writeError(w, http.StatusBadRequest, "invalid_argument", "图片内容无效或总大小超过 20 MiB")
+				return
+			}
+			if storedURI != "" {
+				imageParts = append(imageParts, &genai.Part{FileData: &genai.FileData{
+					FileURI: storedURI, MIMEType: mimeType, DisplayName: name,
+				}})
+			} else {
+				imageParts = append(imageParts, &genai.Part{InlineData: &genai.Blob{
+					Data: imageData, MIMEType: mimeType, DisplayName: name,
+				}})
+			}
+		}
+	}
+	fileParts := make([]*genai.Part, 0, len(input.Files))
+	for _, file := range input.Files {
+		name := strings.TrimSpace(file.Name)
+		mimeType := strings.TrimSpace(file.MIMEType)
+		if !supportedDocument(name, mimeType) {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "仅支持 PDF、TXT/Markdown、JSON、CSV/TSV、HTML/XML/YAML 和常见代码文件")
+			return
+		}
+		fileURL := strings.TrimSpace(file.URL)
+		if s.cfg.Media == nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "本地媒体存储未启用")
+			return
+		}
+		mediaID, ok := localmedia.ParseReference(fileURL)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "文件引用无效，请先通过本地媒体接口上传")
+			return
+		}
+		obj, statErr := s.cfg.Media.Stat(request.Context(), mediaID)
+		if statErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "本地文件不存在")
+			return
+		}
+		fileParts = append(fileParts, &genai.Part{FileData: &genai.FileData{
+			FileURI: obj.URI, MIMEType: mimeType, DisplayName: name,
+		}})
+	}
+	releaseRun, retryAfter, admitted := s.admit.tryAcquire(time.Now())
+	if !admitted {
+		seconds := int64((retryAfter + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+		writeJSON(w, http.StatusTooManyRequests, ErrorView{
+			Code: "rate_limited", Message: "Agent 当前请求过多，请稍后重试", Retryable: true,
+		})
+		return
+	}
+	defer releaseRun()
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "unavailable", "当前服务器不支持流式响应")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	title := deriveTitle(message)
+	if message == "" {
+		if len(input.Files) > 0 {
+			title = "文件分析"
+		} else {
+			title = "图片分析"
+		}
+	}
+	var generatedTitle *titleJob
+	if isNew && modelRuntime.TitleGenerator != nil && len([]rune(compactText(message, maxMessageBytes))) >= titleGenerationMinRunes {
+		generatedTitle = s.generateTitleAsync(request.Context(), modelRuntime.TitleGenerator, message)
+	}
+	if existingSession != nil {
+		title = sessionSummary(existingSession).Title
+	}
+
+	// The run is detached from the request context: a client that backgrounds
+	// the app or loses connectivity must not kill the in-flight answer. The ADK
+	// session service persists every event, so the client can realign through
+	// getSession later. Runs last until completion, error, or explicit cancellation
+	// through the cancel endpoint. Register before exposing the
+	// session ID so an immediate reconnect cannot briefly observe running=false.
+
+	unregister := s.runs.register(userID, sessionID, cancel)
+	defer unregister()
+	defer s.endBashSessions(userID, sessionID)
+	if err := writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "session", map[string]any{
+		"sessionId": sessionID, "title": title, "isNew": isNew, "model": selectedModel,
+	}); err != nil {
+		return
+	}
+	runInfo := telemetry.RunInfo{
+		AppName: s.cfg.AppName, AgentName: s.cfg.AgentName,
+		UserID: userID, SessionID: sessionID, System: modelRuntime.ModelSystem,
+	}
+	runContext, runSpans := telemetry.StartRunSpans(telemetry.ContextWithRunInfo(runContext, runInfo), runInfo, message)
+	var runTokens int64
+	var runOutput string
+	var runErr error
+	defer func() { runSpans.End(runTokens, runOutput, runErr) }()
+	options := []runner.RunOption{runner.WithYieldUserMessage()}
+	if isNew {
+		options = append(options, runner.WithStateDelta(map[string]any{
+			sessionTitleKey: title, sessionModelKey: selectedModel,
+			workspace.ProjectKey: projectID, workspace.RootsKey: roots,
+			"createdAt": time.Now().UTC().Format(time.RFC3339Nano),
+		}))
+	}
+	projection := s.projector()
+	content := genai.NewContentFromText(message, genai.RoleUser)
+	content.Parts = append(content.Parts, imageParts...)
+	content.Parts = append(content.Parts, fileParts...)
+	// Preserve the pre-v2.7 behavior; adopting ADK's model-call budget is a
+	// separate product decision, not part of the dependency upgrade.
+	events := modelRuntime.Runner.Run(runContext, userID, sessionID, content, agent.RunConfig{
+		StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: -1,
+	}, options...)
+	// clientGone flips when the SSE connection breaks. The loop keeps draining
+	// the runner's event iterator regardless: abandoning it would strand the
+	// runner goroutine, drop persisted events, and hold the turn lock.
+	clientGone := false
+	for event, err := range events {
+		if err != nil {
+			runErr = err
+			view := classifyError(err)
+			s.cfg.Logger.ErrorContext(runContext, "Agent run failed",
+				"session_id", sessionID,
+				"error_code", view.Code,
+				"retryable", view.Retryable,
+				"error", err,
+			)
+			if clientGone {
+				return
+			}
+			_ = writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "error", view)
+			return
+		}
+		if event != nil {
+			if usage := event.UsageMetadata; usage != nil {
+				runTokens += int64(usage.TotalTokenCount)
+			}
+			if !event.Partial && event.Content != nil && event.Content.Role == genai.RoleModel {
+				runOutput = finalAnswerText(event.Content)
+			}
+		}
+		if event == nil || isInternalEvent(event) {
+			continue
+		}
+		view := projection.project(event)
+		if len(view.Parts) == 0 && view.Error == nil && view.Usage == nil && !view.Reset {
+			continue
+		}
+		s.runs.appendEvent(userID, sessionID, view)
+		if clientGone {
+			continue
+		}
+		if err := writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "event", view); err != nil {
+			clientGone = true
+		}
+	}
+	s.applyGeneratedTitle(w, flusher, request, userID, sessionID, generatedTitle)
+	_ = writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "done", map[string]any{"sessionId": sessionID, "status": "completed"})
+}
+
+// listModels reports the conversation providers this process serves, in
+// presentation order, so downstream BFFs and clients never hardcode the
+// catalog. It is not user-specific: internal authentication still applies,
+// but no user header is required.
+func (s *Server) listModels(w http.ResponseWriter, _ *http.Request) {
+	names := s.cfg.Models
+	if len(names) == 0 {
+		names = make([]string, 0, len(s.cfg.Runtimes))
+		for name := range s.cfg.Runtimes {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+	}
+	models := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		models = append(models, map[string]any{
+			"name":           name,
+			"supportsImages": modelSupportsImages(name),
+			"supportsFiles":  modelSupportsFiles(name),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"defaultModel": s.cfg.DefaultModel,
+		"models":       models,
+	})
+}
+
+func modelSupportsImages(model string) bool {
+	switch model {
+	case "openai", "grok", "deepseek":
+		return true
+	default:
+		return false
+	}
+}
+
+func modelSupportsFiles(model string) bool {
+	return model == "openai"
+}
+
+func supportedDocument(name, mimeType string) bool {
+	if name == "" || len(name) > 200 {
+		return false
+	}
+	extension := strings.ToLower(filepath.Ext(name))
+	expected, ok := documentContentTypes[extension]
+	return ok && expected == mimeType
+}
+
+var documentContentTypes = map[string]string{
+	".pdf": "application/pdf", ".md": "text/markdown", ".markdown": "text/markdown",
+	".csv": "text/csv", ".tsv": "text/tsv", ".json": "application/json",
+	".xml": "text/xml", ".html": "text/html", ".htm": "text/html",
+	".yaml": "application/yaml", ".yml": "application/yaml",
+	".txt": "text/plain", ".text": "text/plain", ".log": "text/plain", ".conf": "text/plain",
+	".ini": "text/plain", ".toml": "text/plain", ".c": "text/plain", ".cc": "text/plain",
+	".cpp": "text/plain", ".cxx": "text/plain", ".h": "text/plain", ".hpp": "text/plain",
+	".java": "text/plain", ".kt": "text/plain", ".kts": "text/plain", ".go": "text/plain",
+	".rs": "text/plain", ".py": "text/plain", ".rb": "text/plain", ".php": "text/plain",
+	".swift": "text/plain", ".dart": "text/plain", ".lua": "text/plain", ".r": "text/plain",
+	".js": "text/plain", ".mjs": "text/plain", ".jsx": "text/plain", ".ts": "text/plain",
+	".tsx": "text/plain", ".css": "text/plain", ".sql": "text/plain", ".sh": "text/plain",
+	".bash": "text/plain", ".zsh": "text/plain", ".ps1": "text/plain", ".tex": "text/plain",
+}
+
+type titleResult struct {
+	title string
+	err   error
+}
+
+type titleJob struct {
+	results   <-chan titleResult
+	generator *TitleGenerator
+	message   string
+	retried   bool
+}
+
+// generateTitleAsync runs the title model off the request path: the first
+// SSE frame and the run itself must not wait for it. The detached context
+// keeps generation alive after a client disconnect; TitleGenerator.Timeout
+// still bounds it, so the result channel always receives exactly one value.
+func (s *Server) generateTitleAsync(ctx context.Context, generator *TitleGenerator, message string) *titleJob {
+	result := make(chan titleResult, 1)
+	go func() {
+		title, err := generator.Generate(context.WithoutCancel(ctx), message)
+		result <- titleResult{title: title, err: err}
+	}()
+	return &titleJob{results: result, generator: generator, message: message}
+}
+
+// titleApplyWait bounds how long a finished run waits for the title model
+// before handing the job to a detached goroutine.
+const titleApplyWait = 5 * time.Second
+
+// applyGeneratedTitle runs once the run drained, before the done frame. A
+// ready title is persisted like a rename and streamed as a second session
+// frame, which clients treat as an in-place rename; the post-stream session
+// list refresh then confirms it. A slow generation is handed to
+// persistLateTitle so the stream is not held up.
+func (s *Server) applyGeneratedTitle(w http.ResponseWriter, flusher http.Flusher, request *http.Request, userID, sessionID string, job *titleJob) {
+	if job == nil {
+		return
+	}
+	var result titleResult
+	select {
+	case result = <-job.results:
+	case <-time.After(titleApplyWait):
+		go s.persistLateTitle(userID, sessionID, job)
+		return
+	}
+	result, pending := s.retryTitleIfNeeded(job, result, titleApplyWait)
+	if pending != nil {
+		go s.persistLateTitle(userID, sessionID, pending)
+		return
+	}
+	if result.err != nil {
+		s.cfg.Logger.Warn("session title generation failed", "session", sessionID, "error", result.err)
+		return
+	}
+	// The agent run intentionally survives an SSE client disconnect. Title
+	// persistence must do the same: by the time the run drains, the HTTP
+	// request context may already be cancelled even though generation
+	// succeeded. Keep request-scoped values, but give the database write its
+	// own bounded lifetime.
+	persistContext, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), 10*time.Second)
+	defer cancel()
+	if err := s.persistTitle(persistContext, userID, sessionID, result.title); err != nil {
+		s.cfg.Logger.Warn("persist generated session title", "session", sessionID, "error", err)
+		return
+	}
+	_ = writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "session", map[string]any{
+		"sessionId": sessionID, "title": result.title, "isNew": false,
+	})
+}
+
+// persistLateTitle runs after the SSE handler returned, for generations that
+// outlasted their run. The run is over but the user may already have started
+// the next turn, so the turn lock decides whether appending is safe; a busy
+// session simply keeps its truncated title. The handing-off runSSE still
+// holds the lock until its deferred release runs, so acquisition is retried
+// briefly — otherwise our own handoff would always lose the race.
+func (s *Server) persistLateTitle(userID, sessionID string, job *titleJob) {
+	if job == nil {
+		return
+	}
+	result := <-job.results
+	if result.err != nil && !job.retried {
+		result, _ = s.retryTitleIfNeeded(job, result, 0)
+	}
+	if result.err != nil {
+		s.cfg.Logger.Warn("session title generation failed", "session", sessionID, "error", result.err)
+		return
+	}
+	var release func()
+	for attempt := 0; attempt < 20; attempt++ {
+		if acquired, ok := s.turns.tryAcquire(userID, sessionID); ok {
+			release = acquired
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if release == nil {
+		s.cfg.Logger.Warn("skip generated session title; session is busy", "session", sessionID)
+		return
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.persistTitle(ctx, userID, sessionID, result.title); err != nil {
+		s.cfg.Logger.Warn("persist generated session title", "session", sessionID, "error", err)
+	}
+}
+
+func (s *Server) retryTitleIfNeeded(job *titleJob, result titleResult, wait time.Duration) (titleResult, *titleJob) {
+	if result.err == nil || job == nil || job.retried || job.generator == nil || !shouldRetryTitle(result.err) {
+		return result, nil
+	}
+	s.cfg.Logger.Info("retrying session title generation", "error", result.err)
+	done := make(chan titleResult, 1)
+	go func() {
+		title, err := job.generator.Generate(context.Background(), job.message)
+		done <- titleResult{title: title, err: err}
+	}()
+	pending := &titleJob{results: done, generator: job.generator, message: job.message, retried: true}
+	if wait <= 0 {
+		return <-done, nil
+	}
+	select {
+	case retried := <-done:
+		return retried, nil
+	case <-time.After(wait):
+		return result, pending
+	}
+}
+
+// persistTitle appends the title state delta exactly like renameSession does.
+func (s *Server) persistTitle(ctx context.Context, userID, sessionID, title string) error {
+	stored, err := s.storedSession(ctx, userID, sessionID)
+	if err != nil {
+		return err
+	}
+	event := session.NewEvent(ctx, "metadata-"+platform.NewUUID(ctx))
+	event.Author = "system"
+	event.LLMResponse = model.LLMResponse{}
+	event.Actions.StateDelta[sessionTitleKey] = title
+	return s.cfg.Sessions.AppendEvent(ctx, stored, event)
+}
+
+// finalAnswerText concatenates the non-thought text parts of a completed
+// model response; it feeds the gen_ai.output attribute of the run span.
+func finalAnswerText(content *genai.Content) string {
+	var text strings.Builder
+	for _, part := range content.Parts {
+		if part != nil && !part.Thought && part.Text != "" {
+			text.WriteString(part.Text)
+		}
+	}
+	return text.String()
+}
+
+func classifyError(err error) ErrorView {
+	view := ErrorView{Code: "internal", Message: "Agent 运行失败"}
+	if errors.Is(err, context.DeadlineExceeded) {
+		view.Code, view.Message, view.Retryable = "timeout", "模型响应超时，请稍后重试。", true
+	} else if errors.Is(err, context.Canceled) {
+		view.Code, view.Message = "cancelled", "请求已取消。"
+	} else if err != nil {
+		code := contracts.CodeOf(err)
+		if code != contracts.ErrInternal {
+			view.Code = string(code)
+		}
+		var providerError *contracts.Error
+		if errors.As(err, &providerError) {
+			view.Retryable = providerError.Retryable
+		}
+		switch code {
+		case contracts.ErrUnavailable:
+			view.Message = "模型上游服务暂时不可用或连接中断，请稍后重试。"
+			view.Retryable = true
+		case contracts.ErrRateLimited:
+			view.Message = "模型上游请求过多，请稍后重试。"
+			view.Retryable = true
+		case contracts.ErrTimeout:
+			view.Message = "模型上游响应超时，请稍后重试。"
+			view.Retryable = true
+		case contracts.ErrAuthRequired:
+			view.Message = "模型服务鉴权失败，请联系管理员检查上游凭据。"
+		case contracts.ErrPermissionDenied:
+			view.Message = "模型服务拒绝了当前请求，请联系管理员检查上游权限。"
+		case contracts.ErrInvalidArgument:
+			view.Message = "模型服务未接受当前请求，请调整内容后重试。"
+		case contracts.ErrOutputLimit:
+			view.Message = "回答达到模型输出上限，请缩小问题范围后重试。"
+		case contracts.ErrProviderProtocol:
+			view.Message = "模型上游返回了无法识别的响应。"
+		case contracts.ErrUnsupportedCapability:
+			view.Message = "当前模型不支持这项请求能力。"
+		case contracts.ErrBudgetExceeded:
+			view.Message = "本次请求超出模型资源预算，请缩小问题范围后重试。"
+		case contracts.ErrCancelled:
+			view.Message = "请求已取消。"
+		}
+	}
+	return view
+}
+
+func (s *Server) internalError(w http.ResponseWriter, operation string, err error) {
+	s.cfg.Logger.Error(operation, "error", err)
+	writeError(w, http.StatusInternalServerError, "internal", "服务暂时不可用")
+}
+
+func isSessionNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, session.ErrNotFound) || errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, errInvalidSessionID) {
+		return true
+	}
+	// ADK v2.5.0 wraps Get/AppendEvent with session.ErrNotFound. Keep the
+	// historical in-memory message shape as a fallback for older embeddings
+	// and tests that construct the error by hand.
+	message := err.Error()
+	return strings.HasPrefix(message, "session ") && strings.HasSuffix(message, " not found")
+}
+
+func (s *Server) writeSessionLookupError(w http.ResponseWriter, operation string, err error) {
+	if isSessionNotFound(err) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	s.internalError(w, operation, err)
+}
+
+func decodeJSON(body io.Reader, limit int64, destination any) error {
+	decoder := json.NewDecoder(io.LimitReader(body, limit+1))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("request must contain one JSON value")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, ErrorView{Code: code, Message: message})
+}
+
+func writeSSE(w http.ResponseWriter, flusher http.Flusher, timeout time.Duration, event string, value any) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	controller := http.NewResponseController(w)
+	deadlineSupported := false
+	if timeout > 0 {
+		err = controller.SetWriteDeadline(time.Now().Add(timeout))
+		if err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		deadlineSupported = err == nil
+	}
+	if deadlineSupported {
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+	}
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, payload); err != nil {
+		return err
+	}
+	if err := controller.Flush(); err != nil {
+		if !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		flusher.Flush()
+	}
+	return nil
+}

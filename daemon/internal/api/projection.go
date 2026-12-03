@@ -1,0 +1,522 @@
+package api
+
+import (
+	"encoding/base64"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/localmedia"
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/usermemory"
+	"github.com/arloor/tuka/daemon/internal/workspace"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
+)
+
+var (
+	rawCitationMarkerPattern   = regexp.MustCompile("cite[^]*")
+	exactCitationMarkerPattern = regexp.MustCompile("^(?:cite[^]*)+$")
+)
+
+type SessionSummary struct {
+	ProjectID      string   `json:"projectId,omitempty"`
+	WorkspaceRoots []string `json:"workspaceRoots,omitempty"`
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Source         string   `json:"source,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	UpdatedAt      string   `json:"updatedAt"`
+	EventCount     int      `json:"eventCount"`
+	Preview        string   `json:"preview,omitempty"`
+	Starred        bool     `json:"starred,omitempty"`
+}
+
+// SessionListItem is deliberately independent from event history. The list
+// endpoint returns id/title/updatedAt, plus optional model, source, and starred.
+type SessionListItem struct {
+	ProjectID string `json:"projectId,omitempty"`
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Source    string `json:"source,omitempty"`
+	Model     string `json:"model,omitempty"`
+	UpdatedAt string `json:"updatedAt"`
+	Starred   bool   `json:"starred,omitempty"`
+}
+
+type EventPart struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Name     string `json:"name,omitempty"`
+	CallID   string `json:"callId,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Args     any    `json:"args,omitempty"`
+	Result   any    `json:"result,omitempty"`
+	Data     string `json:"data,omitempty"`
+	URL      string `json:"url,omitempty"`
+	MIMEType string `json:"mimeType,omitempty"`
+}
+
+type UsageView struct {
+	InputTokens      int32 `json:"inputTokens,omitempty"`
+	OutputTokens     int32 `json:"outputTokens,omitempty"`
+	ThinkingTokens   int32 `json:"thinkingTokens,omitempty"`
+	CachedTokens     int32 `json:"cachedTokens,omitempty"`
+	CacheWriteTokens int64 `json:"cacheWriteTokens,omitempty"`
+	TotalTokens      int32 `json:"totalTokens,omitempty"`
+}
+
+type EventView struct {
+	ID           string      `json:"id"`
+	ResponseID   string      `json:"responseId,omitempty"`
+	InvocationID string      `json:"invocationId,omitempty"`
+	Author       string      `json:"author"`
+	Partial      bool        `json:"partial,omitempty"`
+	Reset        bool        `json:"reset,omitempty"`
+	Timestamp    string      `json:"timestamp"`
+	Parts        []EventPart `json:"parts"`
+	Usage        *UsageView  `json:"usage,omitempty"`
+	Error        *ErrorView  `json:"error,omitempty"`
+}
+
+type projector struct {
+	sequences map[string]int
+}
+
+func newProjector() *projector {
+	return &projector{sequences: make(map[string]int)}
+}
+
+func (s *Server) projector() *projector {
+	return &projector{sequences: make(map[string]int)}
+}
+
+func isCompactionEvent(event *session.Event) bool {
+	return event != nil && event.Actions.Compaction != nil
+}
+
+func isInternalEvent(event *session.Event) bool {
+	return isCompactionEvent(event) || usermemory.IsSnapshot(event)
+}
+
+func (p *projector) project(event *session.Event) EventView {
+	if isInternalEvent(event) {
+		return EventView{}
+	}
+	responseKey := strings.Join([]string{event.InvocationID, event.Branch, event.IsolationScope, event.Author}, "|")
+	responseID := responseKey + ":" + strconv.Itoa(p.sequences[responseKey])
+	if event.CustomMetadata != nil {
+		if providerResponseID, ok := event.CustomMetadata[contracts.ResponseIDMetadataKey].(string); ok && strings.TrimSpace(providerResponseID) != "" {
+			responseID = strings.TrimSpace(providerResponseID)
+		}
+	}
+	view := EventView{
+		ID:           event.ID,
+		InvocationID: event.InvocationID,
+		Author:       event.Author,
+		Partial:      event.Partial,
+		Timestamp:    event.Timestamp.UTC().Format(time.RFC3339Nano),
+		Parts:        make([]EventPart, 0),
+	}
+	if event.ErrorCode != "" || event.ErrorMessage != "" {
+		view.Error = &ErrorView{Code: event.ErrorCode, Message: event.ErrorMessage}
+	}
+	if event.CustomMetadata != nil {
+		view.Reset, _ = event.CustomMetadata[contracts.StreamResetMetadataKey].(bool)
+		if raw, ok := event.CustomMetadata[contracts.HostedToolStatusMetadataKey].(map[string]any); ok {
+			name, _ := raw["name"].(string)
+			callID, _ := raw["call_id"].(string)
+			status, _ := raw["status"].(string)
+			if name != "" && callID != "" && status != "" {
+				view.Parts = append(view.Parts, EventPart{
+					Type: "hosted_tool_status", Name: name, CallID: callID, Status: status,
+				})
+			}
+		}
+	}
+	hasResponsePart := len(view.Parts) > 0
+	citationRenderer := newCitationMarkdownRenderer(event.CitationMetadata, event.Content)
+	var visibleTextOffset int32
+	if event.Content != nil {
+		for _, part := range event.Content.Parts {
+			if part == nil {
+				continue
+			}
+			switch {
+			case part.InlineData != nil && strings.HasPrefix(part.InlineData.MIMEType, "image/"):
+				hasResponsePart = true
+				view.Parts = append(view.Parts, EventPart{
+					Type: "image", Data: base64.StdEncoding.EncodeToString(part.InlineData.Data),
+					Name: part.InlineData.DisplayName, MIMEType: part.InlineData.MIMEType,
+				})
+			case part.FileData != nil && strings.HasPrefix(part.FileData.MIMEType, "image/"):
+				hasResponsePart = true
+				view.Parts = append(view.Parts, EventPart{
+					Type: "image", URL: localmedia.ToDisplayURL(part.FileData.FileURI),
+					Name: part.FileData.DisplayName, MIMEType: part.FileData.MIMEType,
+				})
+			case part.FileData != nil:
+				hasResponsePart = true
+				view.Parts = append(view.Parts, EventPart{
+					Type: "file", URL: localmedia.ToDisplayURL(part.FileData.FileURI),
+					Name: part.FileData.DisplayName, MIMEType: part.FileData.MIMEType,
+				})
+			case part.FunctionCall != nil:
+				hasResponsePart = true
+				view.Parts = append(view.Parts, EventPart{
+					Type: "tool_call", Name: part.FunctionCall.Name,
+					CallID: part.FunctionCall.ID, Args: part.FunctionCall.Args,
+				})
+			case part.FunctionResponse != nil:
+				view.Parts = append(view.Parts, EventPart{
+					Type: "tool_result", Name: part.FunctionResponse.Name,
+					CallID: part.FunctionResponse.ID, Result: part.FunctionResponse.Response,
+				})
+			case part.Text != "" && part.Thought:
+				hasResponsePart = true
+				view.Parts = append(view.Parts, EventPart{Type: "thinking", Text: part.Text})
+			case part.Text != "":
+				rendered := citationRenderer.render(part.Text, visibleTextOffset)
+				visibleTextOffset += int32(len([]rune(part.Text)))
+				if rendered != "" {
+					hasResponsePart = true
+					view.Parts = append(view.Parts, EventPart{Type: "text", Text: rendered})
+				}
+			}
+		}
+	}
+	if usage := event.UsageMetadata; usage != nil {
+		view.Usage = &UsageView{
+			InputTokens: usage.PromptTokenCount, OutputTokens: usage.CandidatesTokenCount,
+			ThinkingTokens: usage.ThoughtsTokenCount, CachedTokens: usage.CachedContentTokenCount,
+			TotalTokens: usage.TotalTokenCount,
+		}
+		if cacheWriteTokens, ok := contracts.MetadataTokenCount(event.CustomMetadata, contracts.UsageCacheWriteTokensMetadataKey); ok {
+			view.Usage.CacheWriteTokens = cacheWriteTokens
+		}
+	}
+	if hasResponsePart || view.Reset {
+		view.ResponseID = responseID
+		if !event.Partial {
+			p.sequences[responseKey]++
+		}
+	}
+	return view
+}
+
+type citationMarkdownItem struct {
+	start  int32
+	end    int32
+	title  string
+	url    string
+	number int
+}
+
+type citationMarkdownRenderer struct {
+	items      []citationMarkdownItem
+	linkedURLs map[string]bool
+}
+
+func newCitationMarkdownRenderer(metadata *genai.CitationMetadata, content *genai.Content) citationMarkdownRenderer {
+	if metadata == nil {
+		return citationMarkdownRenderer{}
+	}
+	var visibleText strings.Builder
+	if content != nil {
+		for _, part := range content.Parts {
+			if part != nil && !part.Thought {
+				visibleText.WriteString(part.Text)
+			}
+		}
+	}
+	linkedURLs := make(map[string]bool)
+	sourceNumbers := make(map[string]int)
+	items := make([]citationMarkdownItem, 0, len(metadata.Citations))
+	for _, citation := range metadata.Citations {
+		if citation == nil || citation.StartIndex < 0 || citation.EndIndex <= citation.StartIndex {
+			continue
+		}
+		citationURL, ok := safeCitationURL(citation.URI)
+		if !ok {
+			continue
+		}
+		number, exists := sourceNumbers[citationURL]
+		if !exists {
+			number = len(sourceNumbers) + 1
+			sourceNumbers[citationURL] = number
+			linkedURLs[citationURL] = spanContainsMarkdownLinkTo(visibleText.String(), citationURL)
+		}
+		items = append(items, citationMarkdownItem{
+			start: citation.StartIndex, end: citation.EndIndex,
+			title: compactText(citation.Title, 120), url: citationURL, number: number,
+		})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].start != items[j].start {
+			return items[i].start < items[j].start
+		}
+		if items[i].end != items[j].end {
+			return items[i].end < items[j].end
+		}
+		return items[i].number < items[j].number
+	})
+	return citationMarkdownRenderer{items: items, linkedURLs: linkedURLs}
+}
+
+func safeCitationURL(raw string) (string, bool) {
+	parsed, err := url.ParseRequestURI(strings.TrimSpace(raw))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return "", false
+	}
+	return parsed.String(), true
+}
+
+func spanContainsMarkdownLinkTo(span, targetURL string) bool {
+	for searchFrom := 0; searchFrom < len(span); {
+		relativeStart := strings.Index(span[searchFrom:], "](")
+		if relativeStart < 0 {
+			return false
+		}
+		destinationStart := searchFrom + relativeStart + 2
+		destination := strings.TrimLeft(span[destinationStart:], " \t\r\n")
+		var candidate string
+		if strings.HasPrefix(destination, "<") {
+			if end := strings.IndexByte(destination[1:], '>'); end >= 0 {
+				candidate = destination[1 : end+1]
+			}
+		} else {
+			end := strings.IndexAny(destination, " \t\r\n)")
+			if end < 0 {
+				end = len(destination)
+			}
+			candidate = destination[:end]
+		}
+		if normalized, ok := safeCitationURL(candidate); ok && normalized == targetURL {
+			return true
+		}
+		searchFrom = destinationStart
+	}
+	return false
+}
+
+func (r citationMarkdownRenderer) render(text string, base int32) string {
+	runes := []rune(text)
+	limit := base + int32(len(runes))
+	var builder strings.Builder
+	cursor := int32(0)
+	for index := 0; index < len(r.items); {
+		item := r.items[index]
+		if item.start < base || item.end > limit {
+			index++
+			continue
+		}
+		localStart, localEnd := item.start-base, item.end-base
+		if localStart < cursor {
+			index++
+			continue
+		}
+		builder.WriteString(string(runes[cursor:localStart]))
+		span := string(runes[localStart:localEnd])
+		isMarker := exactCitationMarkerPattern.MatchString(strings.TrimSpace(span))
+		groupEnd := index + 1
+		for groupEnd < len(r.items) && r.items[groupEnd].start == item.start && r.items[groupEnd].end == item.end {
+			groupEnd++
+		}
+		links := make([]string, 0, groupEnd-index)
+		seenURLs := make(map[string]struct{}, groupEnd-index)
+		for _, source := range r.items[index:groupEnd] {
+			if _, duplicate := seenURLs[source.url]; duplicate {
+				continue
+			}
+			seenURLs[source.url] = struct{}{}
+			// Compatible providers can report offsets that omit a preamble.
+			// Search the entire visible response, not the potentially shifted
+			// span, before inserting a duplicate link into existing Markdown.
+			// Real citation markers still need links at their own locations.
+			if !isMarker && r.linkedURLs[source.url] {
+				continue
+			}
+			links = append(links, source.markdown())
+		}
+		if isMarker {
+			builder.WriteString(strings.Join(links, " "))
+		} else {
+			builder.WriteString(span)
+			if len(links) > 0 {
+				builder.WriteByte(' ')
+				builder.WriteString(strings.Join(links, " "))
+			}
+		}
+		cursor = localEnd
+		index = groupEnd
+	}
+	builder.WriteString(string(runes[cursor:]))
+	// Events written before citation metadata was persisted cannot recover their
+	// source URLs. Hide the provider-private marker instead of exposing garbage.
+	return rawCitationMarkerPattern.ReplaceAllString(builder.String(), "")
+}
+
+func (item citationMarkdownItem) markdown() string {
+	if item.title == "" {
+		return fmt.Sprintf("[来源 %d](<%s>)", item.number, item.url)
+	}
+	title := strings.ReplaceAll(item.title, "\\", "\\\\")
+	title = strings.ReplaceAll(title, "\"", "\\\"")
+	return fmt.Sprintf("[来源 %d](<%s> \"%s\")", item.number, item.url, title)
+}
+
+func sessionSummary(value session.Session) SessionSummary {
+	title := "新对话"
+	if stateTitle, err := value.State().Get(sessionTitleKey); err == nil {
+		if text, ok := stateTitle.(string); ok && strings.TrimSpace(text) != "" {
+			title = strings.TrimSpace(text)
+		}
+	}
+	preview := ""
+	eventCount := 0
+	for event := range value.Events().All() {
+		if !isInternalEvent(event) {
+			eventCount++
+		}
+	}
+	model := sessionStateModel(value)
+	for index := value.Events().Len() - 1; index >= 0 && preview == ""; index-- {
+		event := value.Events().At(index)
+		if event == nil || event.Content == nil || event.Author != "user" {
+			continue
+		}
+		for _, part := range event.Content.Parts {
+			if part != nil && part.Text != "" && !part.Thought {
+				preview = compactText(part.Text, 72)
+				break
+			}
+		}
+	}
+	return SessionSummary{
+		ProjectID: workspace.SessionProject(value.State()), WorkspaceRoots: workspace.SessionRoots(value.State(), ""),
+		ID: value.ID(), Title: title, Source: sessionStateSource(value), Model: model,
+		UpdatedAt:  formatSessionActivityTime(sessionActivityTime(value)),
+		EventCount: eventCount, Preview: preview,
+		Starred: sessionStateStarred(value),
+	}
+}
+
+func sessionListItem(value session.Session) SessionListItem {
+	title := "新对话"
+	if stateTitle, err := value.State().Get(sessionTitleKey); err == nil {
+		if text, ok := stateTitle.(string); ok && strings.TrimSpace(text) != "" {
+			title = strings.TrimSpace(text)
+		}
+	}
+	return SessionListItem{
+		ProjectID: workspace.SessionProject(value.State()),
+		ID:        value.ID(),
+		Title:     title,
+		Source:    sessionStateSource(value),
+		Model:     sessionStateModel(value),
+		UpdatedAt: formatSessionActivityTime(sessionActivityTime(value)),
+		Starred:   sessionStateStarred(value),
+	}
+}
+
+func sessionActivityTime(value session.Session) time.Time {
+	stateValue, err := value.State().Get(sessioncatalog.ActivityTimeStateKey)
+	if err != nil {
+		return value.LastUpdateTime()
+	}
+	var millis int64
+	switch typed := stateValue.(type) {
+	case float64:
+		millis = int64(typed)
+	case int:
+		millis = int64(typed)
+	case int32:
+		millis = int64(typed)
+	case int64:
+		millis = typed
+	default:
+		return value.LastUpdateTime()
+	}
+	if millis == 0 {
+		return value.LastUpdateTime()
+	}
+	return time.UnixMilli(millis)
+}
+
+func formatSessionActivityTime(value time.Time) string {
+	return value.UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+func sessionStateSource(value session.Session) string {
+	stateSource, err := value.State().Get(sessionSourceKey)
+	if err != nil {
+		return ""
+	}
+	source, _ := stateSource.(string)
+	source = strings.TrimSpace(source)
+	if source == sessionSourceSchedule || source == sessionSourceFeishu {
+		return source
+	}
+	return ""
+}
+
+func sessionStateModel(value session.Session) string {
+	stateModel, err := value.State().Get(sessionModelKey)
+	if err != nil {
+		return ""
+	}
+	model, _ := stateModel.(string)
+	return strings.TrimSpace(model)
+}
+
+func sessionStateStarred(value session.Session) bool {
+	stateStarred, err := value.State().Get(sessionStarredKey)
+	if err != nil {
+		return false
+	}
+	switch typed := stateStarred.(type) {
+	case bool:
+		return typed
+	case string:
+		switch strings.ToLower(strings.TrimSpace(typed)) {
+		case "1", "true", "yes":
+			return true
+		}
+	case float64:
+		return typed != 0
+	case int:
+		return typed != 0
+	case int32:
+		return typed != 0
+	case int64:
+		return typed != 0
+	default:
+		return false
+	}
+	return false
+}
+
+func deriveTitle(message string) string {
+	title := compactText(message, 28)
+	if title == "" {
+		return "新对话"
+	}
+	return title
+}
+
+func compactText(input string, maxRunes int) string {
+	text := strings.Join(strings.Fields(strings.TrimSpace(input)), " ")
+	runes := []rune(text)
+	if len(runes) <= maxRunes {
+		return text
+	}
+	if maxRunes < 2 {
+		return string(runes[:maxRunes])
+	}
+	return fmt.Sprintf("%s…", string(runes[:maxRunes-1]))
+}

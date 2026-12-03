@@ -1,0 +1,472 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsResponse {
+    #[serde(default)]
+    pub models: Vec<ModelInfo>,
+    #[serde(default)]
+    pub default_model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub name: String,
+    #[serde(default)]
+    pub supports_images: bool,
+    #[serde(default)]
+    pub supports_files: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListItem {
+    #[serde(default)]
+    pub project_id: String,
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub model: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub starred: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub workspace_roots: Vec<String>,
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub model: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub event_count: i64,
+    #[serde(default)]
+    pub preview: String,
+    #[serde(default)]
+    pub starred: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListResponse {
+    #[serde(default)]
+    pub sessions: Vec<SessionListItem>,
+    #[serde(default)]
+    pub next_cursor: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetailResponse {
+    pub session: SessionSummary,
+    #[serde(default)]
+    pub events: Vec<EventView>,
+    #[serde(default)]
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunEventsResponse {
+    #[serde(default)]
+    pub events: Vec<EventView>,
+    #[serde(default)]
+    pub cursor: u64,
+    #[serde(default)]
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventPart {
+    #[serde(rename = "type")]
+    pub part_type: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub call_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub args: Option<Value>,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub data: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageView {
+    #[serde(default)]
+    pub input_tokens: i32,
+    #[serde(default)]
+    pub output_tokens: i32,
+    #[serde(default)]
+    pub thinking_tokens: i32,
+    #[serde(default)]
+    pub cached_tokens: i32,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    #[serde(default)]
+    pub total_tokens: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorView {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EventView {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub response_id: String,
+    #[serde(default)]
+    pub invocation_id: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub reset: bool,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub parts: Vec<EventPart>,
+    #[serde(default)]
+    pub usage: Option<UsageView>,
+    #[serde(default)]
+    pub error: Option<ErrorView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSSEEvent {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaObject {
+    pub id: String,
+    pub uri: String,
+    pub url: String,
+    pub mime_type: String,
+    pub size: i64,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRef {
+    pub name: String,
+    pub mime_type: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSSERequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<AttachmentRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<AttachmentRef>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RunStreamMessage {
+    Session(SessionSSEEvent),
+    Event(EventView),
+    Done,
+    Error(ErrorView),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderView {
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default)]
+    pub api_key_masked: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub vision_model: String,
+    #[serde(default)]
+    pub max_input_tokens: i64,
+    #[serde(default)]
+    pub max_output_tokens: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FeishuSettingsView {
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub has_app_secret: bool,
+    #[serde(default)]
+    pub app_secret_masked: String,
+    #[serde(default)]
+    pub allow_unbound_dm: bool,
+    #[serde(default)]
+    pub allowed_group_chat_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicSettings {
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub workspace_dir: String,
+    #[serde(default)]
+    pub data_dir: String,
+    #[serde(default)]
+    pub deepseek: ProviderView,
+    #[serde(default)]
+    pub openai: ProviderView,
+    #[serde(default)]
+    pub grok: ProviderView,
+    #[serde(default)]
+    pub feishu: FeishuSettingsView,
+    #[serde(default)]
+    pub memory: MemorySettings,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FeishuBindStatus {
+    #[serde(default)]
+    pub bound: bool,
+    #[serde(default)]
+    pub open_id: String,
+    #[serde(default)]
+    pub bound_at: String,
+    #[serde(default)]
+    pub pending: Vec<PendingPairingCode>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingPairingCode {
+    pub code: String,
+    pub open_id: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FeishuRuntimeStatus {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillMetadataView {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub resource_count: usize,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillDetailView {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub raw_skill_md: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleView {
+    pub id: i64,
+    pub name: String,
+    pub prompt: String,
+    pub schedule_kind: String,
+    pub time_of_day: String,
+    #[serde(default)]
+    pub weekday: Option<i32>,
+    pub timezone: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub schedule_label: String,
+    #[serde(default)]
+    pub last_status: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub last_session_id: String,
+    #[serde(default)]
+    pub next_run_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleDraft {
+    pub name: String,
+    pub prompt: String,
+    pub schedule_kind: String,
+    pub time_of_day: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekday: Option<i32>,
+    pub timezone: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEntryView {
+    pub path: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub roots: Vec<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WorkspaceContext {
+    pub roots: Vec<String>,
+    pub instructions: Vec<WorkspaceInstruction>,
+    pub skills: Vec<WorkspaceSkill>,
+    pub warnings: Vec<String>,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkspaceInstruction {
+    pub path: String,
+    pub scope: String,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct WorkspaceSkill {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModelsResponse;
+
+    #[test]
+    fn model_catalog_matches_daemon_object_response() {
+        let response: ModelsResponse = serde_json::from_str(
+            r#"{
+            "defaultModel":"deepseek",
+            "models":[
+                {"name":"deepseek","supportsImages":true,"supportsFiles":false},
+                {"name":"openai","supportsImages":true,"supportsFiles":true}
+            ]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(response.default_model, "deepseek");
+        assert_eq!(
+            response
+                .models
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["deepseek", "openai"]
+        );
+        assert!(response.models[0].supports_images);
+        assert!(!response.models[0].supports_files);
+        assert!(response.models[1].supports_files);
+    }
+
+    #[test]
+    fn empty_model_catalog_is_valid() {
+        let response: ModelsResponse =
+            serde_json::from_str(r#"{"defaultModel":"","models":[]}"#).unwrap();
+        assert!(response.models.is_empty());
+    }
+}

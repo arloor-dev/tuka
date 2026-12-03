@@ -1,0 +1,205 @@
+package harness
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
+	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
+	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
+	"github.com/arloor/tuka/daemon/internal/model/resilience"
+	"github.com/arloor/tuka/daemon/internal/telemetry"
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session/compaction"
+)
+
+type configuredModelStack struct {
+	ModelName       string
+	LLM             adkmodel.LLM
+	AuxiliaryLLM    adkmodel.LLM
+	MemoryLLM       adkmodel.LLM
+	SearchLLM       adkmodel.LLM
+	WebSearchModel  string
+	MaxOutputTokens int32
+	Compaction      *compaction.Config
+}
+
+func buildModelStack(
+	ctx context.Context,
+	modelCfg ModelConfig,
+	modelClient *http.Client,
+	tele *telemetry.Telemetry,
+	logger *slog.Logger,
+) (configuredModelStack, error) {
+	modelName := modelCfg.Model
+	maxOutputTokens := modelCfg.MaxOutputTokens
+	if maxOutputTokens <= 0 {
+		if modelCfg.Provider == ProviderGrok {
+			maxOutputTokens = grok.DefaultMaxOutputTokens
+		} else {
+			maxOutputTokens = agentapp.DefaultMaxOutputTokens
+		}
+	}
+	mainThinking := modelCfg.Thinking
+	var backend tukemodel.LLMBackend
+	var serverAddress string
+	hardInputTokens := modelCfg.MaxInputTokens
+
+	switch modelCfg.Provider {
+	case ProviderOpenAI:
+		openAICfg := openairesponses.Config{
+			BaseURL: modelCfg.BaseURL, Model: modelName,
+			MaxContextTokens: hardInputTokens, Logger: logger,
+			APIKey:          func(context.Context) (string, error) { return modelCfg.APIKey, nil },
+			HTTPClient:      modelClient,
+			MaxOutputTokens: int64(maxOutputTokens),
+			MediaReader:     modelCfg.MediaReader,
+		}
+		if !modelCfg.EnableLocalCompaction {
+			openAICfg.CompactThreshold = modelCfg.CompactThreshold
+		}
+		value, err := openairesponses.New(openAICfg)
+		if err != nil {
+			return configuredModelStack{}, fmt.Errorf("configure OpenAI Responses backend: %w", err)
+		}
+		backend = value
+		serverAddress = modelCfg.BaseURL
+		if serverAddress == "" {
+			serverAddress = openairesponses.DefaultBaseURL
+		}
+		logger.Info("OpenAI Responses backend ready", "configured_model", modelName, "context_budget_tokens", hardInputTokens)
+	case ProviderDeepSeek:
+		value, err := deepseek.New(deepseek.Config{
+			BaseURL: modelCfg.BaseURL, Model: modelName,
+			VisionModel: modelCfg.VisionModel,
+			APIKey:      func(context.Context) (string, error) { return modelCfg.APIKey, nil },
+			HTTPClient:  modelClient, MaxContextTokens: hardInputTokens,
+			MaxOutputTokens: int64(maxOutputTokens), Logger: logger,
+			MediaReader: modelCfg.MediaReader,
+		})
+		if err != nil {
+			return configuredModelStack{}, fmt.Errorf("configure DeepSeek backend: %w", err)
+		}
+		backend = value
+		serverAddress = modelCfg.BaseURL
+		if serverAddress == "" {
+			serverAddress = deepseek.DefaultBaseURL
+		}
+		logger.Info("DeepSeek Responses backend ready", "configured_model", modelName, "vision_model", modelCfg.VisionModel)
+	case ProviderGrok:
+		value, err := grok.New(grok.Config{
+			BaseURL: modelCfg.BaseURL, Model: modelName,
+			APIKey:     func(context.Context) (string, error) { return modelCfg.APIKey, nil },
+			HTTPClient: modelClient, MaxContextTokens: hardInputTokens,
+			MaxOutputTokens: int64(maxOutputTokens), Logger: logger,
+			MediaReader: modelCfg.MediaReader,
+		})
+		if err != nil {
+			return configuredModelStack{}, fmt.Errorf("configure Grok backend: %w", err)
+		}
+		backend = value
+		serverAddress = modelCfg.BaseURL
+		if serverAddress == "" {
+			serverAddress = grok.DefaultBaseURL
+		}
+		logger.Info("Grok Responses backend ready", "configured_model", modelName, "context_budget_tokens", hardInputTokens)
+	default:
+		return configuredModelStack{}, fmt.Errorf("unsupported model provider %q", modelCfg.Provider)
+	}
+
+	providerID := backend.ID()
+	retryingBackend, err := resilience.NewRetryBackend(backend, resilience.RetryConfig{
+		MaxAttempts: 3, InitialBackoff: time.Second, MaxBackoff: 4 * time.Second,
+		OnRetry: func(event resilience.RetryEvent) {
+			logger.Warn("retrying transient model request", "provider", providerID,
+				"attempt", event.Attempt, "next_attempt", event.NextAttempt,
+				"backoff", event.Delay, "error_code", contracts.CodeOf(event.Err))
+		},
+	})
+	if err != nil {
+		return configuredModelStack{}, fmt.Errorf("configure %s model retry: %w", modelCfg.Provider, err)
+	}
+	backend = retryingBackend
+	var observer adkbridge.CallObserver
+	var enricher adkbridge.SpanEnricher
+	if tele != nil {
+		observer = telemetry.NewLLMObserver(tele.Metrics, backend.ID(), serverAddress, logger)
+		enricher = telemetry.NewLLMSpanEnricher(serverAddress)
+	}
+	mainLLM := &adkbridge.Bridge{
+		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		Thinking: mainThinking, HostedTools: modelCfg.HostedTools,
+	}
+	auxiliaryLLM := &adkbridge.Bridge{
+		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff, AllowEnable: true},
+	}
+	memoryLLM := &adkbridge.Bridge{
+		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingMedium},
+	}
+	searchLLM := &adkbridge.Bridge{
+		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		Thinking:    tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow},
+		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+	}
+	compactionCfg, err := nativeCompactionConfig(modelCfg)
+	if err != nil {
+		return configuredModelStack{}, err
+	}
+	return configuredModelStack{
+		ModelName: modelName, LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
+		SearchLLM: searchLLM, WebSearchModel: modelCfg.WebSearchModel,
+		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg,
+	}, nil
+}
+
+const defaultEventRetentionSize = 10
+
+func nativeCompactionConfig(modelCfg ModelConfig) (*compaction.Config, error) {
+	if !modelCfg.EnableLocalCompaction {
+		return nil, nil
+	}
+	triggerRatio := modelCfg.TriggerRatio
+	if triggerRatio == 0 {
+		triggerRatio = defaultTriggerRatio
+	}
+	if modelCfg.MaxInputTokens <= 0 {
+		return nil, fmt.Errorf("context compaction requires a positive input token budget")
+	}
+	threshold := int(float64(modelCfg.MaxInputTokens) * triggerRatio)
+	if threshold <= 0 {
+		return nil, fmt.Errorf("context compaction token threshold must be positive")
+	}
+	retention := defaultEventRetentionSize
+	if modelCfg.EventRetentionSize != nil {
+		retention = *modelCfg.EventRetentionSize
+	}
+	if retention <= 0 {
+		return nil, fmt.Errorf("context compaction EventRetentionSize must be at least 1")
+	}
+	return &compaction.Config{
+		TokenThreshold:     threshold,
+		EventRetentionSize: retention,
+	}, nil
+}
+
+func newModelHTTPClient() (*http.Client, error) {
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("unexpected default HTTP transport %T", http.DefaultTransport)
+	}
+	modelTransport := transport.Clone()
+	modelTransport.MaxIdleConns = 32
+	modelTransport.MaxIdleConnsPerHost = 16
+	modelTransport.ResponseHeaderTimeout = 45 * time.Second
+	modelTransport.TLSHandshakeTimeout = 10 * time.Second
+	return &http.Client{Transport: modelTransport, Timeout: 5 * time.Minute}, nil
+}

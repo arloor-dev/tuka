@@ -1,0 +1,255 @@
+package main
+
+import (
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/harness"
+	"github.com/arloor/tuka/daemon/internal/localsettings"
+	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
+	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
+	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
+)
+
+const appName = "tuka"
+
+type launchOptions struct {
+	DataDir          string
+	WorkspaceDir     string
+	BuiltinSkillsDir string
+	Addr             string
+	Token            string
+}
+
+func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Logger) (harness.Config, localsettings.FileConfig, error) {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	dataDir := firstNonEmpty(opts.DataDir, getenv("TUKA_DATA_DIR"), defaultAppDataDir())
+	absDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return harness.Config{}, localsettings.FileConfig{}, fmt.Errorf("resolve data dir: %w", err)
+	}
+	configPath := filepath.Join(absDataDir, "config.json")
+	fileCfg, err := localsettings.LoadFile(configPath)
+	if err != nil {
+		return harness.Config{}, localsettings.FileConfig{}, err
+	}
+
+	workspaceDir := firstNonEmpty(opts.WorkspaceDir, getenv("TUKA_WORKSPACE_DIR"), fileCfg.WorkspaceDir, defaultWorkspaceDir())
+	absWorkspaceDir, err := filepath.Abs(workspaceDir)
+	if err != nil {
+		return harness.Config{}, localsettings.FileConfig{}, fmt.Errorf("resolve workspace dir: %w", err)
+	}
+
+	builtinSkillsDir := firstNonEmpty(opts.BuiltinSkillsDir, getenv("TUKA_BUILTIN_SKILLS_DIR"), detectBuiltinSkillsDir())
+	addr := firstNonEmpty(opts.Addr, getenv("TUKA_ADDR"), "127.0.0.1:18789")
+
+	triggerRatio := fileCfg.Context.TriggerRatio
+	if triggerRatio <= 0 || triggerRatio > 0.95 {
+		triggerRatio = 0.80
+	}
+	retention := fileCfg.Context.EventRetentionSize
+	if retention <= 0 {
+		retention = 10
+	}
+
+	// Merge model provider credentials (env overrides config.json for dev convenience).
+	dsKey := firstNonEmpty(getenv("DEEPSEEK_API_KEY"), fileCfg.DeepSeek.APIKey)
+	oaKey := firstNonEmpty(getenv("OPENAI_API_KEY"), fileCfg.OpenAI.APIKey)
+	grKey := firstNonEmpty(getenv("GROK_API_KEY"), fileCfg.Grok.APIKey)
+
+	var models []harness.ModelConfig
+	if dsKey != "" {
+		maxInput := fileCfg.DeepSeek.MaxInputTokens
+		if maxInput <= 0 {
+			maxInput = deepseek.DefaultMaxContextTokens
+		}
+		dsCfg := harness.ModelConfig{
+			ID:                    harness.ProviderDeepSeek,
+			Provider:              harness.ProviderDeepSeek,
+			Model:                 firstNonEmpty(getenv("DEEPSEEK_MODEL"), fileCfg.DeepSeek.Model, deepseek.DefaultModel),
+			VisionModel:           firstNonEmpty(getenv("DEEPSEEK_VISION_MODEL"), fileCfg.DeepSeek.VisionModel, deepseek.DefaultVisionModel),
+			APIKey:                dsKey,
+			BaseURL:               firstNonEmpty(getenv("DEEPSEEK_BASE_URL"), fileCfg.DeepSeek.BaseURL, deepseek.DefaultBaseURL),
+			MaxOutputTokens:       positiveOrDefault32(fileCfg.DeepSeek.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
+			MaxInputTokens:        maxInput,
+			TriggerRatio:          triggerRatio,
+			EventRetentionSize:    &retention,
+			EnableLocalCompaction: true,
+			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true},
+		}
+		if grKey != "" {
+			dsCfg.WebSearchModel = harness.ProviderGrok
+		}
+		models = append(models, dsCfg)
+	}
+	if oaKey != "" {
+		maxInput := fileCfg.OpenAI.MaxInputTokens
+		if maxInput <= 0 {
+			maxInput = openairesponses.DefaultMaxContextTokens
+		}
+		models = append(models, harness.ModelConfig{
+			ID:                    harness.ProviderOpenAI,
+			Provider:              harness.ProviderOpenAI,
+			Model:                 firstNonEmpty(getenv("OPENAI_MODEL"), fileCfg.OpenAI.Model, openairesponses.DefaultModel),
+			APIKey:                oaKey,
+			BaseURL:               firstNonEmpty(getenv("OPENAI_BASE_URL"), fileCfg.OpenAI.BaseURL, openairesponses.DefaultBaseURL),
+			MaxOutputTokens:       positiveOrDefault32(fileCfg.OpenAI.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
+			MaxInputTokens:        maxInput,
+			TriggerRatio:          triggerRatio,
+			EventRetentionSize:    &retention,
+			EnableLocalCompaction: true,
+			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
+			HostedTools:           []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+		})
+	}
+	if grKey != "" {
+		maxInput := fileCfg.Grok.MaxInputTokens
+		if maxInput <= 0 {
+			maxInput = grok.DefaultMaxContextTokens
+		}
+		models = append(models, harness.ModelConfig{
+			ID:                    harness.ProviderGrok,
+			Provider:              harness.ProviderGrok,
+			Model:                 firstNonEmpty(getenv("GROK_MODEL"), fileCfg.Grok.Model, grok.DefaultModel),
+			APIKey:                grKey,
+			BaseURL:               firstNonEmpty(getenv("GROK_BASE_URL"), fileCfg.Grok.BaseURL, grok.DefaultBaseURL),
+			MaxOutputTokens:       positiveOrDefault32(fileCfg.Grok.MaxOutputTokens, grok.DefaultMaxOutputTokens),
+			MaxInputTokens:        maxInput,
+			TriggerRatio:          triggerRatio,
+			EventRetentionSize:    &retention,
+			EnableLocalCompaction: true,
+			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
+			HostedTools: []tukemodel.HostedToolDefinition{
+				{Type: tukemodel.HostedToolWebSearch, EnableImageUnderstanding: true, EnableImageSearch: true},
+				{Type: tukemodel.HostedToolXSearch, EnableImageUnderstanding: true, EnableVideoUnderstanding: true},
+				{Type: tukemodel.HostedToolCode},
+			},
+		})
+	}
+
+	defaultModel := strings.ToLower(firstNonEmpty(getenv("TUKA_DEFAULT_MODEL"), fileCfg.DefaultModel))
+	if defaultModel != "" {
+		found := false
+		for _, m := range models {
+			if m.ID == defaultModel {
+				found = true
+				break
+			}
+		}
+		if !found {
+			defaultModel = ""
+		}
+	}
+	if defaultModel == "" && len(models) > 0 {
+		defaultModel = models[0].ID
+	}
+
+	memoryEnabled := fileCfg.Memory.Enabled
+	if raw := strings.TrimSpace(getenv("TUKA_MEMORY_ENABLED")); raw != "" {
+		if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
+			memoryEnabled = parsed
+		}
+	}
+
+	feishuAppID := firstNonEmpty(getenv("FEISHU_APP_ID"), fileCfg.Feishu.AppID)
+	feishuAppSecret := firstNonEmpty(getenv("FEISHU_APP_SECRET"), fileCfg.Feishu.AppSecret)
+	var feishuCfg harness.FeishuConfig
+	if feishuAppID != "" && feishuAppSecret != "" {
+		feishuCfg = harness.FeishuConfig{
+			AppID:               feishuAppID,
+			AppSecret:           feishuAppSecret,
+			AllowUnboundDM:      fileCfg.Feishu.AllowUnboundDM,
+			AllowedGroupChatIDs: fileCfg.Feishu.AllowedGroupChatIDs,
+		}
+	}
+
+	cfg := harness.Config{
+		AppName:     appName,
+		AgentName:   "tuka_general_agent",
+		Description: agentapp.DefaultDescription,
+		Instruction: agentapp.DefaultInstruction,
+		Logger:      logger,
+		DataDir:     absDataDir,
+		ConfigPath:  configPath,
+		Isolation: harness.IsolationConfig{
+			DatabasePath:   filepath.Join(absDataDir, "sessions", "tuka.db"),
+			WorkspaceDir:   absWorkspaceDir,
+			MediaDir:       filepath.Join(absDataDir, "media"),
+			UserSkillsDir:  filepath.Join(absDataDir, "skills", "user"),
+			EnableLandlock: true,
+		},
+		Models: models,
+		Memory: harness.MemoryConfig{
+			Enabled:   memoryEnabled,
+			Directory: filepath.Join(absDataDir, "sessions", "memory"),
+			Model:     firstNonEmpty(getenv("TUKA_MEMORY_MODEL"), fileCfg.Memory.Model),
+		},
+		Tools: harness.ToolsConfig{
+			CurrentTime: true,
+			WebFetch:    true,
+			Files:       true,
+			InspectImage: true,
+			Bash:        true,
+			SkillsDir:   builtinSkillsDir,
+		},
+		HTTP: harness.HTTPConfig{
+			Addr:           addr,
+			InternalAPIKey: opts.Token,
+			DefaultUserID:  "local",
+			DefaultModel:   defaultModel,
+		},
+		Feishu: feishuCfg,
+		Limits: harness.LimitsConfig{
+			SSEWriteTimeout:    30 * time.Second,
+			MaxConcurrentRuns:  8,
+			RunStartsPerMinute: 30,
+		},
+	}
+	return cfg, fileCfg, nil
+}
+
+func detectBuiltinSkillsDir() string {
+	candidates := []string{}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "..", "Resources", "builtin-skills"),
+			filepath.Join(exeDir, "builtin-skills"),
+		)
+	}
+	candidates = append(candidates, "builtin-skills", filepath.Join("..", "builtin-skills"))
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && info.IsDir() {
+			if abs, err := filepath.Abs(c); err == nil {
+				return abs
+			}
+			return c
+		}
+	}
+	return ""
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func positiveOrDefault32(v, fallback int32) int32 {
+	if v > 0 {
+		return v
+	}
+	return fallback
+}

@@ -1,0 +1,160 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
+)
+
+func TestBeginRollbackReservesSessionAndTimesOutWithoutTruncation(t *testing.T) {
+	services, err := NewPersistentServices(context.Background(), filepath.Join(t.TempDir(), "chat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	svc := services.Sessions.(*serializedSessionService)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finish, ok := svc.AcquireRun("app", "alice", "chat", cancel)
+	if !ok {
+		t.Fatal("cannot start run")
+	}
+	timed, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer stop()
+	if _, err := svc.BeginRollback(timed, "app", "alice", "chat"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("slow cleanup did not time out: %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("run was not cancelled")
+	}
+	finish()
+	// A timeout must release its reservation, while a successful reservation
+	// blocks both HTTP and Feishu starts until the caller finishes truncation.
+	release, err := svc.BeginRollback(context.Background(), "app", "alice", "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finish, ok := svc.AcquireRun("app", "alice", "chat", cancel); ok {
+		finish()
+		t.Fatal("new run started during rollback")
+	}
+	if _, err := svc.BeginRollback(context.Background(), "app", "alice", "chat"); !errors.Is(err, ErrSessionBusy) {
+		t.Fatalf("overlapping rollback: %v", err)
+	}
+	release()
+	finish, ok = svc.AcquireRun("app", "alice", "chat", cancel)
+	if !ok {
+		t.Fatal("reservation leaked")
+	}
+	finish()
+}
+
+func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
+	ctx := context.Background()
+	services, err := NewPersistentServices(ctx, filepath.Join(t.TempDir(), "chat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	svc := services.Sessions.(*serializedSessionService)
+	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "alice", SessionID: "chat", State: map[string]any{"modelProvider": "openai", "title": "title", "starred": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for i, author := range []string{"user", "agent", "user", "agent", "user", "agent"} {
+		e := session.NewEvent(ctx, "turn")
+		e.Timestamp = time.Now().Add(time.Duration(i) * time.Millisecond)
+		e.Author = author
+		e.Content = &genai.Content{Role: author, Parts: []*genai.Part{{Text: "message", ThoughtSignature: []byte("opaque")}}}
+		if i == 1 {
+			e.Actions.StateDelta["skill"] = "old"
+		}
+		if i == 3 {
+			e.Actions.StateDelta["skill"] = "new"
+			e.Actions.StateDelta["removed"] = true
+		}
+		if err := svc.AppendEvent(ctx, created.Session, e); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, e.ID)
+	}
+	compacted := session.NewEvent(ctx, "compaction")
+	compacted.Timestamp = time.Now().Add(7 * time.Millisecond)
+	compacted.Author = "user"
+	compacted.Actions.Compaction = &session.EventCompaction{CompactedContent: genai.NewContentFromText("removed summary", genai.RoleModel)}
+	if err := svc.AppendEvent(ctx, created.Session, compacted); err != nil {
+		t.Fatal(err)
+	}
+	release, acquired := svc.AcquireRun("app", "alice", "chat", func() {})
+	if !acquired {
+		t.Fatal("cannot acquire run")
+	}
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2]); !errors.Is(err, ErrSessionBusy) {
+		t.Fatalf("active run rollback: %v", err)
+	}
+	release()
+	if err := svc.Rollback(ctx, "app", "bob", "chat", ids[2]); err == nil {
+		t.Fatal("cross-user rollback succeeded")
+	}
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[3]); !errors.Is(err, ErrRollbackTarget) {
+		t.Fatalf("assistant target: %v", err)
+	}
+	// Fail halfway through deletion: no partial truncation may be committed.
+	_, err = services.db.Exec("CREATE TRIGGER fail_rollback BEFORE DELETE ON events WHEN OLD.id = '" + ids[4] + "' BEGIN SELECT RAISE(ABORT, 'test'); END")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2]); err == nil {
+		t.Fatal("expected transaction failure")
+	}
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "alice", SessionID: "chat"})
+	if err != nil || got.Session.Events().Len() != 7 {
+		t.Fatalf("non-atomic rollback: %v", err)
+	}
+	if _, err := services.db.Exec("DROP TRIGGER fail_rollback"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2]); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "alice", SessionID: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Session.Events().Len() != 2 {
+		t.Fatalf("events: %d", got.Session.Events().Len())
+	}
+	if v, _ := got.Session.State().Get("skill"); v != "old" {
+		t.Fatalf("state: %v", v)
+	}
+	if _, err := got.Session.State().Get("removed"); err == nil {
+		t.Fatal("removed state survived")
+	}
+	for e := range got.Session.Events().All() {
+		if string(e.Content.Parts[0].ThoughtSignature) != "opaque" {
+			t.Fatal("continuation changed")
+		}
+	}
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	got, err = svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "alice", SessionID: "chat"})
+	if err != nil || got.Session.Events().Len() != 0 {
+		t.Fatalf("first turn rollback: %v", err)
+	}
+	if v, _ := got.Session.State().Get("modelProvider"); v != "openai" {
+		t.Fatal("model lock lost")
+	}
+	e := session.NewEvent(ctx, "replacement")
+	e.Author = "user"
+	e.Content = &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "edited question"}}}
+	if err := svc.AppendEvent(ctx, got.Session, e); err != nil {
+		t.Fatalf("continue after rollback: %v", err)
+	}
+}

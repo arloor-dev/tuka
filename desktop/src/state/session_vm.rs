@@ -1,0 +1,728 @@
+use crate::api::types::{ErrorView, EventPart, EventView, UsageView};
+use crate::markdown::incremental::IncrementalMarkdownDoc;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageAttachmentView {
+    pub name: String,
+    pub mime_type: String,
+    pub url: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileAttachmentView {
+    pub name: String,
+    pub mime_type: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallItem {
+    pub invocation_id: String,
+    pub call_id: String,
+    pub name: String,
+    pub args: Option<Value>,
+    pub result: Option<Value>,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostedToolStatusItem {
+    pub call_id: String,
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DisplayTurn {
+    pub key: String,
+    pub event_id: String,
+    pub response_id: String,
+    pub invocation_id: String,
+    pub author: String,
+    pub partial: bool,
+    pub timestamp: String,
+    pub thinking: String,
+    pub markdown: IncrementalMarkdownDoc,
+    pub images: Vec<ImageAttachmentView>,
+    pub files: Vec<FileAttachmentView>,
+    pub tool_calls: Vec<ToolCallItem>,
+    pub hosted_tools: Vec<HostedToolStatusItem>,
+    pub usage: Option<UsageView>,
+    pub error: Option<ErrorView>,
+}
+
+impl DisplayTurn {
+    fn new(event: &EventView, key: String) -> Self {
+        Self {
+            key,
+            event_id: event.id.clone(),
+            response_id: event.response_id.clone(),
+            invocation_id: event.invocation_id.clone(),
+            author: event.author.clone(),
+            partial: event.partial,
+            timestamp: event.timestamp.clone(),
+            thinking: String::new(),
+            markdown: IncrementalMarkdownDoc::new(),
+            images: Vec::new(),
+            files: Vec::new(),
+            tool_calls: Vec::new(),
+            hosted_tools: Vec::new(),
+            usage: event.usage.clone(),
+            error: event.error.clone(),
+        }
+    }
+
+    pub fn is_user(&self) -> bool {
+        self.author == "user"
+    }
+}
+
+/// Read-only ViewModel for a single conversation session, derived purely from
+/// ADK/Tuka `EventView` records in arrival/replay order.
+///
+/// Follows `references/frontend-interaction-model.md`:
+/// - Canonical event ID deduplication (partial chunks may share the same ID)
+/// - Partial deltas accumulate per `responseId`; `reset=true` drops only the
+///   in-flight partial preview for that `responseId`
+/// - Non-partial canonical snapshots replace matching `responseId` previews in place
+/// - Tool calls & responses pair by `(invocationId, callId)`
+/// - Provider-hosted tool statuses update in place by `callId`
+#[derive(Debug, Clone, Default)]
+pub struct SessionViewModel {
+    pub session_id: String,
+    pub title: String,
+    pub model: String,
+    pub source: String,
+    pub starred: bool,
+    pub running: bool,
+    pub turns: Vec<DisplayTurn>,
+    seen_event_ids: HashSet<String>,
+    /// Maps `(invocation_id, call_id)` -> `(turn_index, tool_index)` for pairing tool results.
+    tool_index: HashMap<(String, String), (usize, usize)>,
+    /// Maps `response_id` -> index in `turns` of the active partial preview.
+    partial_by_response: HashMap<String, usize>,
+}
+
+impl SessionViewModel {
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Rebuilds the ViewModel from an authoritative persisted session snapshot.
+    pub fn from_replay(
+        session_id: String,
+        title: String,
+        model: String,
+        source: String,
+        starred: bool,
+        running: bool,
+        events: &[EventView],
+    ) -> Self {
+        let mut vm = Self {
+            session_id,
+            title,
+            model,
+            source,
+            starred,
+            running,
+            ..Self::default()
+        };
+        for event in events {
+            vm.apply_event(event);
+        }
+        vm
+    }
+
+    /// Drops any unfinished local partial previews before reconnecting via `run_events`.
+    pub fn drop_partial_previews(&mut self) {
+        self.turns.retain(|t| !t.partial);
+        self.partial_by_response.clear();
+        self.rebuild_tool_index();
+    }
+
+    pub fn apply_event(&mut self, event: &EventView) {
+        // ADK reuses the final event ID for every delta in a streamed response.
+        // Only canonical snapshots enter the dedup set; otherwise the first
+        // thinking token suppresses all remaining deltas and the final answer.
+        if !event.id.is_empty() {
+            if self.seen_event_ids.contains(&event.id) {
+                return;
+            }
+            if !event.partial {
+                self.seen_event_ids.insert(event.id.clone());
+            }
+        }
+
+        // Stream retry reset: remove ONLY the partial preview with the same responseId.
+        if event.reset && event.partial {
+            if !event.response_id.is_empty() {
+                if let Some(idx) = self.partial_by_response.remove(&event.response_id) {
+                    if idx < self.turns.len() && self.turns[idx].partial {
+                        self.turns.remove(idx);
+                        self.rebuild_indices();
+                    }
+                }
+            }
+            return;
+        }
+
+        // Tool results attach to their originating tool_call by (invocationId, callId).
+        let is_pure_tool_response = !event.partial
+            && !event.parts.is_empty()
+            && event.parts.iter().all(|p| p.part_type == "tool_result")
+            && event.error.is_none();
+
+        if is_pure_tool_response {
+            self.apply_tool_results(&event.invocation_id, &event.parts);
+            return;
+        }
+
+        if event.partial {
+            self.apply_partial(event);
+        } else {
+            self.apply_canonical(event);
+        }
+    }
+
+    fn apply_partial(&mut self, event: &EventView) {
+        let resp_key = response_identity(event);
+        if let Some(&idx) = self.partial_by_response.get(&resp_key) {
+            if idx < self.turns.len() && self.turns[idx].partial {
+                let turn = &mut self.turns[idx];
+                apply_parts_incremental(turn, &event.parts);
+                if event.usage.is_some() {
+                    turn.usage = event.usage.clone();
+                }
+                if event.error.is_some() {
+                    turn.error = event.error.clone();
+                }
+                return;
+            }
+        }
+        let mut turn = DisplayTurn::new(event, format!("partial:{resp_key}"));
+        apply_parts_incremental(&mut turn, &event.parts);
+        let idx = self.turns.len();
+        self.turns.push(turn);
+        self.partial_by_response.insert(resp_key, idx);
+    }
+
+    fn apply_canonical(&mut self, event: &EventView) {
+        let resp_key = response_identity(event);
+        let mut canonical = DisplayTurn::new(
+            event,
+            if !event.id.is_empty() {
+                format!("event:{}", event.id)
+            } else {
+                format!("canonical:{resp_key}:{}", self.turns.len())
+            },
+        );
+        canonical.partial = false;
+
+        let mut full_text = String::new();
+        let mut tool_results_inline = Vec::new();
+        for part in &event.parts {
+            match part.part_type.as_str() {
+                "thinking" => canonical.thinking.push_str(&part.text),
+                "text" => full_text.push_str(&part.text),
+                "image" => canonical.images.push(ImageAttachmentView {
+                    name: part.name.clone(),
+                    mime_type: part.mime_type.clone(),
+                    url: part.url.clone(),
+                    data_base64: part.data.clone(),
+                }),
+                "file" => canonical.files.push(FileAttachmentView {
+                    name: part.name.clone(),
+                    mime_type: part.mime_type.clone(),
+                    url: part.url.clone(),
+                }),
+                "tool_call" => canonical.tool_calls.push(ToolCallItem {
+                    invocation_id: event.invocation_id.clone(),
+                    call_id: part.call_id.clone(),
+                    name: part.name.clone(),
+                    args: part.args.clone(),
+                    result: None,
+                    completed: false,
+                }),
+                "tool_result" => tool_results_inline.push(part.clone()),
+                "hosted_tool_status" => upsert_hosted_tool(&mut canonical.hosted_tools, part),
+                _ => {}
+            }
+        }
+        if !full_text.is_empty() {
+            canonical.markdown.replace_all(&full_text);
+        }
+
+        // Replace matching partial preview in place if present.
+        if let Some(prev_idx) = self.partial_by_response.remove(&resp_key) {
+            if prev_idx < self.turns.len() && self.turns[prev_idx].partial {
+                // Preserve hosted tool completion indicators from live stream if canonical omitted them.
+                if canonical.hosted_tools.is_empty()
+                    && !self.turns[prev_idx].hosted_tools.is_empty()
+                {
+                    canonical.hosted_tools = self.turns[prev_idx].hosted_tools.clone();
+                }
+                self.turns[prev_idx] = canonical;
+                self.register_turn_tools(prev_idx);
+                if !tool_results_inline.is_empty() {
+                    self.apply_tool_results(&event.invocation_id, &tool_results_inline);
+                }
+                return;
+            }
+        }
+
+        let has_visible = !canonical.thinking.is_empty()
+            || !canonical.markdown.raw_text().is_empty()
+            || !canonical.images.is_empty()
+            || !canonical.files.is_empty()
+            || !canonical.tool_calls.is_empty()
+            || !canonical.hosted_tools.is_empty()
+            || canonical.error.is_some();
+
+        if has_visible {
+            let idx = self.turns.len();
+            self.turns.push(canonical);
+            self.register_turn_tools(idx);
+        }
+        if !tool_results_inline.is_empty() {
+            self.apply_tool_results(&event.invocation_id, &tool_results_inline);
+        }
+    }
+
+    fn apply_tool_results(&mut self, invocation_id: &str, parts: &[EventPart]) {
+        for part in parts {
+            if part.part_type != "tool_result" {
+                continue;
+            }
+            let key = (invocation_id.to_string(), part.call_id.clone());
+            if let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key) {
+                if let Some(turn) = self.turns.get_mut(turn_idx) {
+                    if let Some(tool) = turn.tool_calls.get_mut(tool_idx) {
+                        tool.result = part.result.clone();
+                        tool.completed = true;
+                    }
+                }
+            } else {
+                // Fallback scan by call_id if invocation_id was omitted in a fixture.
+                'outer: for turn in self.turns.iter_mut().rev() {
+                    for tool in turn.tool_calls.iter_mut() {
+                        if !part.call_id.is_empty() && tool.call_id == part.call_id {
+                            tool.result = part.result.clone();
+                            tool.completed = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn register_turn_tools(&mut self, turn_idx: usize) {
+        if let Some(turn) = self.turns.get(turn_idx) {
+            for (tool_idx, tool) in turn.tool_calls.iter().enumerate() {
+                if !tool.call_id.is_empty() {
+                    self.tool_index.insert(
+                        (tool.invocation_id.clone(), tool.call_id.clone()),
+                        (turn_idx, tool_idx),
+                    );
+                }
+            }
+        }
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.partial_by_response.clear();
+        for (idx, turn) in self.turns.iter().enumerate() {
+            if turn.partial {
+                let key = if !turn.response_id.is_empty() {
+                    turn.response_id.clone()
+                } else {
+                    format!("{}|{}", turn.invocation_id, turn.author)
+                };
+                self.partial_by_response.insert(key, idx);
+            }
+        }
+        self.rebuild_tool_index();
+    }
+
+    fn rebuild_tool_index(&mut self) {
+        self.tool_index.clear();
+        for (turn_idx, turn) in self.turns.iter().enumerate() {
+            for (tool_idx, tool) in turn.tool_calls.iter().enumerate() {
+                if !tool.call_id.is_empty() {
+                    self.tool_index.insert(
+                        (tool.invocation_id.clone(), tool.call_id.clone()),
+                        (turn_idx, tool_idx),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn response_identity(event: &EventView) -> String {
+    if !event.response_id.is_empty() {
+        event.response_id.clone()
+    } else {
+        format!("{}|{}", event.invocation_id, event.author)
+    }
+}
+
+fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
+    for part in parts {
+        match part.part_type.as_str() {
+            "thinking" => turn.thinking.push_str(&part.text),
+            "text" => turn.markdown.push_delta(&part.text),
+            "hosted_tool_status" => upsert_hosted_tool(&mut turn.hosted_tools, part),
+            "tool_call" => turn.tool_calls.push(ToolCallItem {
+                invocation_id: turn.invocation_id.clone(),
+                call_id: part.call_id.clone(),
+                name: part.name.clone(),
+                args: part.args.clone(),
+                result: None,
+                completed: false,
+            }),
+            _ => {}
+        }
+    }
+}
+
+fn upsert_hosted_tool(list: &mut Vec<HostedToolStatusItem>, part: &EventPart) {
+    if let Some(existing) = list.iter_mut().find(|item| item.call_id == part.call_id) {
+        existing.status = part.status.clone();
+        if !part.name.is_empty() {
+            existing.name = part.name.clone();
+        }
+    } else {
+        list.push(HostedToolStatusItem {
+            call_id: part.call_id.clone(),
+            name: part.name.clone(),
+            status: part.status.clone(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_event(
+        id: &str,
+        resp_id: &str,
+        inv_id: &str,
+        author: &str,
+        partial: bool,
+        reset: bool,
+        parts: Vec<EventPart>,
+    ) -> EventView {
+        EventView {
+            id: id.into(),
+            response_id: resp_id.into(),
+            invocation_id: inv_id.into(),
+            author: author.into(),
+            partial,
+            reset,
+            timestamp: "2026-12-03T00:00:00Z".into(),
+            parts,
+            usage: None,
+            error: None,
+        }
+    }
+
+    fn text_part(t: &str) -> EventPart {
+        EventPart {
+            part_type: "text".into(),
+            text: t.into(),
+            name: String::new(),
+            call_id: String::new(),
+            status: String::new(),
+            args: None,
+            result: None,
+            data: String::new(),
+            url: String::new(),
+            mime_type: String::new(),
+        }
+    }
+
+    fn thinking_part(t: &str) -> EventPart {
+        EventPart {
+            part_type: "thinking".into(),
+            text: t.into(),
+            ..text_part("")
+        }
+    }
+
+    #[test]
+    fn streams_shared_event_id_through_reset_and_canonical_snapshot() {
+        let mut vm = SessionViewModel::new("shared-id");
+        for part in [
+            thinking_part("The"),
+            thinking_part(" user"),
+            text_part("你"),
+            text_part("好"),
+        ] {
+            vm.apply_event(&make_event(
+                "e1",
+                "R1",
+                "inv1",
+                "assistant",
+                true,
+                false,
+                vec![part],
+            ));
+        }
+        assert_eq!(vm.turns.len(), 1);
+        assert_eq!(vm.turns[0].thinking, "The user");
+        assert_eq!(vm.turns[0].markdown.raw_text(), "你好");
+
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            true,
+            vec![],
+        ));
+        assert!(vm.turns.is_empty());
+        for text in ["哈", "哈"] {
+            vm.apply_event(&make_event(
+                "e1",
+                "R1",
+                "inv1",
+                "assistant",
+                true,
+                false,
+                vec![text_part(text)],
+            ));
+        }
+        assert_eq!(vm.turns[0].markdown.raw_text(), "哈哈");
+
+        let canonical = make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            false,
+            false,
+            vec![thinking_part("完整思考"), text_part("完整回答")],
+        );
+        vm.apply_event(&canonical);
+        vm.apply_event(&canonical);
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part("迟到片段")],
+        ));
+        assert_eq!(vm.turns.len(), 1);
+        assert!(!vm.turns[0].partial);
+        assert_eq!(vm.turns[0].thinking, "完整思考");
+        assert_eq!(vm.turns[0].markdown.raw_text(), "完整回答");
+    }
+
+    #[test]
+    fn handles_partial_reset_retry_canonical_replacement_and_dedup() {
+        let mut live = SessionViewModel::new("s1");
+
+        let user_ev = make_event(
+            "e1",
+            "",
+            "inv1",
+            "user",
+            false,
+            false,
+            vec![text_part("你好")],
+        );
+        live.apply_event(&user_ev);
+        // Duplicate event ID must be ignored.
+        live.apply_event(&user_ev);
+
+        // First attempt produces partial draft, then resets on retry.
+        live.apply_event(&make_event(
+            "p1",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            true,
+            false,
+            vec![text_part("失败草稿")],
+        ));
+        assert_eq!(live.turns.len(), 2);
+        assert_eq!(live.turns[1].markdown.raw_text(), "失败草稿");
+
+        live.apply_event(&make_event(
+            "r1",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            true,
+            true,
+            vec![],
+        ));
+        assert_eq!(
+            live.turns.len(),
+            1,
+            "reset must drop only the partial preview and keep user turn"
+        );
+
+        // Second attempt streams hosted search status + thinking + text, then canonical snapshot.
+        live.apply_event(&make_event(
+            "p2",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "hosted_tool_status".into(),
+                name: "web_search".into(),
+                call_id: "ws_1".into(),
+                status: "searching".into(),
+                ..text_part("")
+            }],
+        ));
+        live.apply_event(&make_event(
+            "p3",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            true,
+            false,
+            vec![
+                EventPart {
+                    part_type: "hosted_tool_status".into(),
+                    name: "web_search".into(),
+                    call_id: "ws_1".into(),
+                    status: "completed".into(),
+                    ..text_part("")
+                },
+                thinking_part("分析中"),
+                text_part("重新"),
+            ],
+        ));
+        live.apply_event(&make_event(
+            "p4",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            true,
+            false,
+            vec![text_part("生成成功")],
+        ));
+
+        let canonical = make_event(
+            "c1",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![thinking_part("分析中"), text_part("重新生成成功")],
+        );
+        live.apply_event(&canonical);
+
+        assert_eq!(live.turns.len(), 2);
+        assert!(!live.turns[1].partial);
+        assert_eq!(live.turns[1].thinking, "分析中");
+        assert_eq!(live.turns[1].markdown.raw_text(), "重新生成成功");
+        assert_eq!(live.turns[1].hosted_tools.len(), 1);
+        assert_eq!(live.turns[1].hosted_tools[0].status, "completed");
+
+        // Replay equivalence against persisted non-partial events.
+        let replay = SessionViewModel::from_replay(
+            "s1".into(),
+            "测试".into(),
+            "deepseek".into(),
+            "".into(),
+            false,
+            false,
+            &[user_ev, canonical],
+        );
+        assert_eq!(replay.turns.len(), live.turns.len());
+        assert_eq!(
+            replay.turns[1].markdown.raw_text(),
+            live.turns[1].markdown.raw_text()
+        );
+        assert_eq!(replay.turns[1].thinking, live.turns[1].thinking);
+    }
+
+    #[test]
+    fn pairs_parallel_tool_calls_by_invocation_and_call_id() {
+        let mut vm = SessionViewModel::new("s2");
+        vm.apply_event(&make_event(
+            "tc1",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![
+                EventPart {
+                    part_type: "tool_call".into(),
+                    name: "Read".into(),
+                    call_id: "call_a".into(),
+                    args: Some(json!({"path": "a.txt"})),
+                    ..text_part("")
+                },
+                EventPart {
+                    part_type: "tool_call".into(),
+                    name: "Read".into(),
+                    call_id: "call_b".into(),
+                    args: Some(json!({"path": "b.txt"})),
+                    ..text_part("")
+                },
+            ],
+        ));
+        // Results arrive out of order.
+        vm.apply_event(&make_event(
+            "tr1",
+            "R2",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_result".into(),
+                name: "Read".into(),
+                call_id: "call_b".into(),
+                result: Some(json!({"content": "B"})),
+                ..text_part("")
+            }],
+        ));
+        vm.apply_event(&make_event(
+            "tr2",
+            "R3",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_result".into(),
+                name: "Read".into(),
+                call_id: "call_a".into(),
+                result: Some(json!({"content": "A"})),
+                ..text_part("")
+            }],
+        ));
+        assert_eq!(vm.turns.len(), 1);
+        assert_eq!(
+            vm.turns[0].tool_calls[0].result,
+            Some(json!({"content": "A"}))
+        );
+        assert_eq!(
+            vm.turns[0].tool_calls[1].result,
+            Some(json!({"content": "B"}))
+        );
+        assert!(vm.turns[0].tool_calls.iter().all(|c| c.completed));
+    }
+}

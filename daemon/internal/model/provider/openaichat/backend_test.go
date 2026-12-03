@@ -1,0 +1,297 @@
+package openaichat
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+)
+
+func TestFinishWaitsForTailUsageAndDone(t *testing.T) {
+	temperature := float32(0.7)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var wire map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&wire); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		if _, present := wire["temperature"]; present {
+			t.Errorf("temperature must be omitted while thinking: %#v", wire["temperature"])
+		}
+		thinking, _ := wire["thinking"].(map[string]any)
+		if thinking["type"] != "enabled" || wire["reasoning_effort"] != "high" {
+			t.Errorf("thinking payload=%#v effort=%#v", thinking, wire["reasoning_effort"])
+		}
+		messages, _ := wire["messages"].([]any)
+		assistant := messages[0].(map[string]any)
+		if assistant["reasoning_content"] != "prior reasoning" {
+			t.Errorf("reasoning replay=%#v", assistant)
+		}
+
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = writer.Write([]byte("data: {\"id\":\"resp-1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"check\"}}]}\n\n"))
+		_, _ = writer.Write([]byte("data: {\"id\":\"resp-1\",\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\n"))
+		_, _ = writer.Write([]byte("data: {\"id\":\"resp-1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\"}}]} }]}\n\n"))
+		_, _ = writer.Write([]byte("data: {\"id\":\"resp-1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"))
+		_, _ = writer.Write([]byte("data: {\"id\":\"resp-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"prompt_cache_hit_tokens\":4,\"prompt_cache_miss_tokens\":6,\"completion_tokens_details\":{\"reasoning_tokens\":2}}}\n\n"))
+		_, _ = writer.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL,
+		APIKey: func(context.Context) (string, error) { return "fixture-key", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+		Model: "fixture",
+		Messages: []tukemodel.Message{{
+			Role: "assistant", Thinking: "prior reasoning",
+			ToolCalls: []tukemodel.ToolCall{{ID: "prior-call", Name: "lookup", Arguments: json.RawMessage(`{"q":"old"}`)}},
+		}},
+		Tools:       []tukemodel.ToolDefinition{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		Temperature: &temperature,
+		Thinking:    tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var types []tukemodel.EventType
+	var usage *contracts.TokenUsage
+	var call *tukemodel.ToolCall
+	for event, streamErr := range stream {
+		if streamErr != nil {
+			t.Fatal(streamErr)
+		}
+		types = append(types, event.Type)
+		if event.Type == tukemodel.EventUsage {
+			usage = event.Usage
+		}
+		if event.Type == tukemodel.EventToolCallEnd {
+			call = event.ToolCall
+		}
+	}
+	usageIndex, doneIndex := indexOf(types, tukemodel.EventUsage), indexOf(types, tukemodel.EventResponseDone)
+	if usageIndex < 0 || doneIndex <= usageIndex {
+		t.Fatalf("event order=%v", types)
+	}
+	if usage == nil || usage.CacheReadTokens != 4 || usage.InputUncachedTokens != 6 ||
+		usage.CacheWriteTokens != 0 || usage.ReasoningTokens != 2 {
+		t.Fatalf("usage=%#v", usage)
+	}
+	if call == nil || call.Name != "lookup" || string(call.Arguments) != `{"q":"x"}` {
+		t.Fatalf("tool call=%#v", call)
+	}
+}
+
+func TestCleanEOFAfterFinishIsNotSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = writer.Write([]byte("data: {\"id\":\"truncated\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"stop\"}]}\n\n"))
+	}))
+	defer server.Close()
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done bool
+	var gotErr error
+	for event, streamErr := range stream {
+		done = done || event.Type == tukemodel.EventResponseDone
+		if streamErr != nil {
+			gotErr = streamErr
+		}
+	}
+	if done || contracts.CodeOf(gotErr) != contracts.ErrProviderProtocol {
+		t.Fatalf("done=%v error=%v", done, gotErr)
+	}
+}
+
+func TestDoneWithoutFinishReasonIsNotSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = writer.Write([]byte("data: {\"id\":\"missing-finish\",\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+		_, _ = writer.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done bool
+	var gotErr error
+	for event, streamErr := range stream {
+		done = done || event.Type == tukemodel.EventResponseDone
+		if streamErr != nil {
+			gotErr = streamErr
+		}
+	}
+	if done || contracts.CodeOf(gotErr) != contracts.ErrProviderProtocol {
+		t.Fatalf("done=%v error=%v", done, gotErr)
+	}
+}
+
+func TestRequestDeadlineHasTypedError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = writer.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL, RequestTimeout: 25 * time.Millisecond,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	_, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if contracts.CodeOf(err) != contracts.ErrTimeout {
+		t.Fatalf("error=%v code=%s", err, contracts.CodeOf(err))
+	}
+}
+
+func TestResponseLimitHasTypedError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = writer.Write([]byte("data: " + strings.Repeat("x", 256) + "\n\n"))
+	}))
+	defer server.Close()
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL, MaxBody: 64, MaxEventBytes: 64,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for _, streamErr := range stream {
+		if streamErr != nil {
+			gotErr = streamErr
+		}
+	}
+	if contracts.CodeOf(gotErr) != contracts.ErrOutputLimit {
+		t.Fatalf("error=%v code=%s", gotErr, contracts.CodeOf(gotErr))
+	}
+}
+
+func TestCredentialErrorsAndProviderBodiesDoNotLeakKey(t *testing.T) {
+	const canary = "key-canary-do-not-log"
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: "https://example.invalid",
+		APIKey: func(context.Context) (string, error) { return "", errors.New(canary) },
+	})
+	_, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if err == nil || strings.Contains(err.Error(), canary) {
+		t.Fatalf("credential resolver leaked through error: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		http.Error(writer, "rejected "+canary, http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	backend = mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL,
+		APIKey: func(context.Context) (string, error) { return canary, nil },
+	})
+	_, err = backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if err == nil || strings.Contains(err.Error(), canary) {
+		t.Fatalf("provider body leaked credential: %v", err)
+	}
+}
+
+func TestProviderRedirectDoesNotForwardCredential(t *testing.T) {
+	var redirectedAuthorization string
+	destination := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		redirectedAuthorization = request.Header.Get("Authorization")
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer destination.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Location", destination.URL+"/capture")
+		writer.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: source.URL,
+		APIKey: func(context.Context) (string, error) { return "redirect-canary", nil },
+	})
+	_, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if err == nil || redirectedAuthorization != "" {
+		t.Fatalf("error=%v redirected Authorization=%q", err, redirectedAuthorization)
+	}
+}
+
+func TestProviderHTTPStatusClassification(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		code   contracts.ErrorCode
+	}{
+		{name: "forbidden", status: http.StatusForbidden, code: contracts.ErrPermissionDenied},
+		{name: "rate limited", status: http.StatusTooManyRequests, code: contracts.ErrRateLimited},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.WriteHeader(test.status)
+			}))
+			defer server.Close()
+			backend := mustBackend(t, Config{
+				ID: "deepseek", BaseURL: server.URL,
+				APIKey: func(context.Context) (string, error) { return "fixture", nil },
+			})
+			_, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+			if contracts.CodeOf(err) != test.code {
+				t.Fatalf("status=%d error=%v code=%s", test.status, err, contracts.CodeOf(err))
+			}
+		})
+	}
+}
+
+func TestModelDiscoveryReturnsFallbackAndTypedError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL, RemoteDiscovery: true,
+		Models: []tukemodel.ModelDescriptor{{ID: "configured-model"}},
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	models, err := backend.DiscoverModels(context.Background())
+	if len(models) != 1 || models[0].ID != "configured-model" || contracts.CodeOf(err) != contracts.ErrAuthRequired {
+		t.Fatalf("models=%#v error=%v code=%s", models, err, contracts.CodeOf(err))
+	}
+}
+
+func mustBackend(t *testing.T, config Config) *Backend {
+	t.Helper()
+	backend, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return backend
+}
+
+func indexOf(events []tukemodel.EventType, target tukemodel.EventType) int {
+	for index, event := range events {
+		if event == target {
+			return index
+		}
+	}
+	return -1
+}

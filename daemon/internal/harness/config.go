@@ -1,0 +1,147 @@
+// Package harness assembles a reusable local ADK agent daemon from a product
+// Config: SQLite persistence, local media store, local skills, model stacks,
+// tools, sandbox, loopback HTTP/SSE API, optional Feishu WebSocket channel,
+// and scheduled task worker.
+package harness
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/agentapp"
+	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/telemetry"
+	"google.golang.org/adk/v2/agent"
+)
+
+const (
+	ProviderOpenAI   = "openai"
+	ProviderDeepSeek = "deepseek"
+	ProviderGrok     = "grok"
+
+	defaultAddr            = "127.0.0.1:18789"
+	defaultSSEWriteTimeout = 30 * time.Second
+	defaultTitleTimeout    = 60 * time.Second
+	defaultTitleMaxTokens  = int32(4096)
+	defaultTriggerRatio    = 0.80
+)
+
+// Config is the product-neutral daemon assembly. Bootstrap does not read
+// environment variables directly; cmd/tukad maps config.json/flags/env into this value.
+type Config struct {
+	AppName     string
+	AgentName   string
+	Description string
+	Instruction string
+	Logger      *slog.Logger
+
+	Isolation  IsolationConfig
+	Models     []ModelConfig
+	Tools      ToolsConfig
+	Memory     MemoryConfig
+	HTTP       HTTPConfig
+	Feishu     FeishuConfig
+	Limits     LimitsConfig
+	ConfigPath string
+	DataDir    string
+
+	Telemetry  *telemetry.Telemetry
+	HTTPClient *http.Client
+	NewAgent   func(agentapp.Config) (agent.Agent, error)
+	// OnReady is invoked with the bound listener address once HTTP starts listening.
+	OnReady func(boundAddr string)
+}
+
+type IsolationConfig struct {
+	DatabasePath   string
+	WorkspaceDir   string
+	MediaDir       string
+	UserSkillsDir  string
+	EnableLandlock bool
+}
+
+// ModelConfig describes one locked conversation provider.
+type ModelConfig struct {
+	ID                    string
+	Provider              string
+	Model                 string
+	VisionModel           string
+	APIKey                string
+	BaseURL               string
+	MaxOutputTokens       int32
+	MaxInputTokens        int64
+	CompactThreshold      int64
+	TriggerRatio          float64
+	EventRetentionSize    *int
+	EnableLocalCompaction bool
+	Thinking              tukemodel.ThinkingRequest
+	HostedTools           []tukemodel.HostedToolDefinition
+	WebSearchModel        string
+	MediaReader           func(ctx context.Context, uri string) ([]byte, string, error)
+}
+
+type ToolsConfig struct {
+	CurrentTime    bool
+	WebFetch       bool
+	Files          bool
+	InspectImage   bool
+	Bash           bool
+	SkillsDir      string
+	RequiredSkills []string
+}
+
+type MemoryConfig struct {
+	Enabled   bool
+	Directory string
+	Model     string
+}
+
+type HTTPConfig struct {
+	Addr           string
+	InternalAPIKey string
+	DefaultUserID  string
+	AllowedOrigins []string
+	DefaultModel   string
+}
+
+type FeishuConfig struct {
+	AppID               string
+	AppSecret           string
+	AllowUnboundDM      bool
+	AllowedGroupChatIDs []string
+}
+
+type LimitsConfig struct {
+	SSEWriteTimeout    time.Duration
+	MaxConcurrentRuns  int
+	RunStartsPerMinute int
+}
+
+func (c *Config) applyDefaults() {
+	if c.Logger == nil {
+		c.Logger = slog.Default()
+	}
+	if c.AgentName == "" {
+		c.AgentName = agentapp.Name
+	}
+	if c.Description == "" {
+		c.Description = agentapp.DefaultDescription
+	}
+	if c.Instruction == "" {
+		c.Instruction = agentapp.DefaultInstruction
+	}
+	if c.HTTP.Addr == "" {
+		c.HTTP.Addr = defaultAddr
+	}
+	if c.HTTP.DefaultUserID == "" {
+		c.HTTP.DefaultUserID = "local"
+	}
+	if c.Limits.SSEWriteTimeout <= 0 {
+		c.Limits.SSEWriteTimeout = defaultSSEWriteTimeout
+	}
+	if c.NewAgent == nil {
+		c.NewAgent = agentapp.New
+	}
+}

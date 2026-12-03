@@ -1,0 +1,10 @@
+# Build outputs
+/daemon/tukad
+/desktop/target
+/dist
+
+# Local runtime data
+/data
+/workspace
+.env
+.DS_Store
