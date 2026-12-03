@@ -102,6 +102,23 @@ impl ApiClient {
         Ok(Self::check_json::<Wrap>(resp).await?.project)
     }
 
+    pub async fn delete_project(&self, id: &str) -> Result<()> {
+        let resp = self
+            .request(
+                Method::DELETE,
+                &format!("/api/chat/projects/{}", url_encode(id)),
+            )
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "delete project failed: {}",
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn workspace_context(
         &self,
         project: &str,
@@ -111,6 +128,34 @@ impl ApiClient {
             "/api/chat/workspace?projectId={}&sessionId={}",
             url_encode(project),
             url_encode(session)
+        );
+        Self::check_json(self.request(Method::GET, &path).send().await?).await
+    }
+
+    pub async fn workspace_git_status(
+        &self,
+        project: &str,
+        session: &str,
+    ) -> Result<WorkspaceGitStatus> {
+        let path = format!(
+            "/api/chat/workspace/git?projectId={}&sessionId={}",
+            url_encode(project),
+            url_encode(session)
+        );
+        Self::check_json(self.request(Method::GET, &path).send().await?).await
+    }
+
+    pub async fn workspace_git_diff(
+        &self,
+        project: &str,
+        session: &str,
+        file_path: &str,
+    ) -> Result<WorkspaceGitDiff> {
+        let path = format!(
+            "/api/chat/workspace/diff?projectId={}&sessionId={}&path={}",
+            url_encode(project),
+            url_encode(session),
+            url_encode(file_path)
         );
         Self::check_json(self.request(Method::GET, &path).send().await?).await
     }

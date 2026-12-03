@@ -2,29 +2,54 @@ use crate::api::client::ApiClient;
 use crate::api::types::*;
 use crate::sidecar::SidecarManager;
 use crate::state::session_vm::SessionViewModel;
-use crate::ui::chat_view::{ChatTimelineCallbacks, render_chat_timeline};
+use crate::ui::chat_view::{
+    ChatEmptyStateContext, ChatTimelineCallbacks, abbreviate_home, render_chat_timeline,
+    split_filename_dir,
+};
+use crate::ui::markdown_view::render_unified_diff_view;
 use crate::ui::settings_view::*;
 use gpui::{
-    AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, Window, div, px,
+    App, AppContext as _, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Window, actions, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::spinner::Spinner;
 use gpui_component::{
-    ActiveTheme, Disableable as _, Sizable as _, StyledExt, Theme, ThemeMode, WindowExt as _,
+    ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, Theme, ThemeMode, WindowExt as _,
     h_flex, v_flex,
 };
+use gpui_kit_assets::IconName;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
+
+actions!(
+    tuka,
+    [
+        NewTask,
+        ToggleSidebar,
+        ToggleInspector,
+        OpenSettings,
+        CancelRun
+    ]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
     Chat,
     Settings,
     Projects,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorTab {
+    Changes,
+    Context,
+    Touched,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +61,7 @@ struct PendingAttachment {
 #[derive(Clone)]
 enum DeleteTarget {
     Session(String),
+    Project(String),
     Skill(String),
     Schedule(i64),
     Memory(String),
@@ -45,10 +71,15 @@ pub struct TukaApp {
     rt: tokio::runtime::Handle,
     sidecar: SidecarManager,
     api: ApiClient,
+    focus_handle: FocusHandle,
 
     active_page: ActivePage,
     settings_tab: SettingsTab,
     is_dark: bool,
+    sidebar_visible: bool,
+    inspector_visible: bool,
+    inspector_tab: InspectorTab,
+    diff_fullscreen: bool,
 
     // Catalog & Chat state
     models: Vec<String>,
@@ -71,11 +102,22 @@ pub struct TukaApp {
     composer_session: String,
     drafts: HashMap<String, (String, Vec<PendingAttachment>)>,
     reset_composer: bool,
+    pending_composer_insert: Option<String>,
+    timeline_scroll: ScrollHandle,
+    scroll_to_bottom_pending: bool,
 
+    // Projects, Workspace & Git inspector state
     projects: Vec<Project>,
     selected_project: String,
     workspace_context: WorkspaceContext,
     context_request: u64,
+    git_status: WorkspaceGitStatus,
+    git_loading: bool,
+    git_request: u64,
+    selected_diff_path: String,
+    selected_diff: Option<WorkspaceGitDiff>,
+    diff_loading: bool,
+    diff_request: u64,
     project_edit_id: String,
     project_roots: Vec<String>,
     project_name: Entity<InputState>,
@@ -110,15 +152,16 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索开发任务..."));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索开发任务…"));
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(2, 6)
+                .auto_grow(2, 7)
                 .submit_on_enter(true)
-                .placeholder("描述要实现、修复或验证的任务…")
+                .placeholder("描述开发目标、粘贴报错栈，或点击上方快捷任务…")
         });
         let settings_inputs = SettingsInputs::new(window, cx);
-        let project_name = cx.new(|cx| InputState::new(window, cx).placeholder("项目名称"));
+        let project_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("项目名称（如 tuka）"));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
@@ -143,13 +186,19 @@ impl TukaApp {
             },
         ));
 
+        let focus_handle = cx.focus_handle();
         let mut app = Self {
             rt,
             sidecar,
             api,
+            focus_handle: focus_handle.clone(),
             active_page: ActivePage::Chat,
             settings_tab: SettingsTab::Models,
-            is_dark: false,
+            is_dark: true,
+            sidebar_visible: true,
+            inspector_visible: true,
+            inspector_tab: InspectorTab::Changes,
+            diff_fullscreen: false,
             models: Vec::new(),
             models_loading: true,
             models_error: None,
@@ -170,10 +219,20 @@ impl TukaApp {
             composer_session: String::new(),
             drafts: HashMap::new(),
             reset_composer: false,
+            pending_composer_insert: None,
+            timeline_scroll: ScrollHandle::new(),
+            scroll_to_bottom_pending: false,
             projects: Vec::new(),
             selected_project: String::new(),
             workspace_context: WorkspaceContext::default(),
             context_request: 0,
+            git_status: WorkspaceGitStatus::default(),
+            git_loading: false,
+            git_request: 0,
+            selected_diff_path: String::new(),
+            selected_diff: None,
+            diff_loading: false,
+            diff_request: 0,
             project_edit_id: String::new(),
             project_roots: Vec::new(),
             project_name,
@@ -194,6 +253,7 @@ impl TukaApp {
             _subscriptions: subs,
         };
 
+        window.focus(&focus_handle, cx);
         app.bootstrap_data(window, cx);
         app.start_global_event_listener(cx);
         app
@@ -347,43 +407,80 @@ impl TukaApp {
                 let _ = this.update(cx, |this, cx| {
                     match evt.event_type.as_str() {
                         "feishu_status" => {
-                            let state = evt.payload.get("state").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                            let err = evt.payload.get("error").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let state = evt
+                                .payload
+                                .get("state")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let err = evt
+                                .payload
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
                             this.feishu_status = FeishuRuntimeStatus { state, error: err };
                         }
                         "feishu_bind_request" => {
-                            let code = evt.payload.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                            let code = evt
+                                .payload
+                                .get("code")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
                             this.set_banner(
-                                format!("收到飞书配对请求，配对码：{code}（请前往「设置 → 飞书长连接」确认）"),
+                                format!(
+                                    "收到飞书配对请求，配对码：{code}（请前往「设置 → 飞书长连接」确认）"
+                                ),
                                 false,
                                 cx,
                             );
                             this.refresh_management_tabs(cx);
                         }
                         "run_started" => {
-                            if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str()) {
+                            if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
+                            {
                                 this.running_sessions.insert(sid.to_string());
-                                if this.current_vm.session_id == sid && !this.current_vm.running && !this.session_loading {
+                                if this.current_vm.session_id == sid
+                                    && !this.current_vm.running
+                                    && !this.session_loading
+                                {
                                     this.attach_running_session_stream(sid.to_string(), cx);
                                 }
                             }
                             this.refresh_sessions(cx);
                         }
                         "run_finished" | "session_updated" => {
-                            if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str()) {
+                            if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
+                            {
                                 this.running_sessions.remove(sid);
-                                if this.current_vm.session_id == sid && !this.current_vm.running && !this.session_loading {
+                                if this.current_vm.session_id == sid
+                                    && !this.current_vm.running
+                                    && !this.session_loading
+                                {
                                     let page = this.active_page;
                                     this.load_session(sid.to_string(), cx);
                                     this.active_page = page;
                                 }
                             }
                             this.refresh_sessions(cx);
+                            this.refresh_git_status(cx);
                         }
                         "schedule_finished" => {
-                            let name = evt.payload.get("name").and_then(|v| v.as_str()).unwrap_or("定时任务");
-                            let status = evt.payload.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            this.set_banner(format!("定时任务「{name}」已结束（{status}）"), status == "error", cx);
+                            let name = evt
+                                .payload
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("定时任务");
+                            let status = evt
+                                .payload
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            this.set_banner(
+                                format!("定时任务「{name}」已结束（{status}）"),
+                                status == "error",
+                                cx,
+                            );
                             this.refresh_sessions(cx);
                             this.refresh_management_tabs(cx);
                         }
@@ -404,6 +501,9 @@ impl TukaApp {
         self.active_page = ActivePage::Chat;
         self.current_vm = SessionViewModel::default();
         self.selected_model = self.default_model.clone();
+        self.selected_diff_path.clear();
+        self.selected_diff = None;
+        self.diff_fullscreen = false;
         if self.composer_session.is_empty() {
             self.reset_composer = true;
         }
@@ -414,6 +514,7 @@ impl TukaApp {
 
     fn load_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.active_page = ActivePage::Chat;
+        self.diff_fullscreen = false;
         self.view_epoch += 1;
         let epoch = self.view_epoch;
         self.session_loading = true;
@@ -444,6 +545,7 @@ impl TukaApp {
                             detail.running,
                             &detail.events,
                         );
+                        this.scroll_to_bottom_pending = true;
                         this.refresh_workspace(cx);
                         if is_running {
                             this.running_sessions.insert(sid.clone());
@@ -475,8 +577,6 @@ impl TukaApp {
         .detach();
     }
 
-    /// Reconnects to an active run (including runs triggered from Feishu) via `run_events?cursor=...`
-    /// and reconciles with authoritative `get_session` once `running == false`.
     fn attach_running_session_stream(&mut self, session_id: String, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let rt = self.rt.clone();
@@ -505,6 +605,9 @@ impl TukaApp {
                         for ev in &page.events {
                             this.current_vm.apply_event(ev);
                         }
+                        if !page.events.is_empty() {
+                            this.scroll_to_bottom_pending = true;
+                        }
                         this.current_vm.running = still_running;
                         cx.notify();
                         true
@@ -514,7 +617,6 @@ impl TukaApp {
                     return;
                 }
                 if !still_running {
-                    // Authoritative reconciliation after run ends.
                     let _ = this.update(cx, |this, cx| {
                         if this.view_epoch != epoch {
                             return;
@@ -523,6 +625,7 @@ impl TukaApp {
                         let page = this.active_page;
                         this.load_session(session_id.clone(), cx);
                         this.active_page = page;
+                        this.refresh_git_status(cx);
                     });
                     return;
                 }
@@ -549,6 +652,18 @@ impl TukaApp {
         }
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.dispatch_message(message, cx);
+    }
+
+    fn dispatch_message(&mut self, message: String, cx: &mut Context<Self>) {
+        if self.current_vm.running
+            || self.session_loading
+            || self.models_loading
+            || self.models_error.is_some()
+            || self.models.is_empty()
+        {
+            return;
+        }
 
         let mut images = Vec::new();
         let mut files = Vec::new();
@@ -590,6 +705,7 @@ impl TukaApp {
         };
 
         self.current_vm.running = true;
+        self.scroll_to_bottom_pending = true;
         let epoch = self.view_epoch;
         self.banner_message = None;
         cx.notify();
@@ -637,18 +753,21 @@ impl TukaApp {
                         }
                         RunStreamMessage::Event(ev) => {
                             this.current_vm.apply_event(&ev);
+                            this.scroll_to_bottom_pending = true;
                         }
                         RunStreamMessage::Done => {
                             this.current_vm.running = false;
                             let sid = this.current_vm.session_id.clone();
                             this.running_sessions.remove(&sid);
                             this.refresh_sessions(cx);
+                            this.refresh_git_status(cx);
                         }
                         RunStreamMessage::Error(err) => {
                             this.current_vm.running = false;
                             let sid = this.current_vm.session_id.clone();
                             this.running_sessions.remove(&sid);
                             this.set_banner(err.message, true, cx);
+                            this.refresh_git_status(cx);
                         }
                     }
                     cx.notify();
@@ -659,6 +778,7 @@ impl TukaApp {
                     this.current_vm.running = false;
                     let sid = this.current_vm.session_id.clone();
                     this.running_sessions.remove(&sid);
+                    this.refresh_git_status(cx);
                     cx.notify();
                 }
             });
@@ -891,6 +1011,15 @@ impl TukaApp {
         }
     }
 
+    fn open_in_terminal(&self, path: String) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .args(["-a", "Terminal", &path])
+                .spawn();
+        }
+    }
+
     fn confirm_delete(
         &mut self,
         target: DeleteTarget,
@@ -898,7 +1027,10 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         let description = match &target {
-            DeleteTarget::Session(_) => "会话和其中的消息将被删除，无法恢复。",
+            DeleteTarget::Session(_) => "任务和其中的执行记录将被删除，无法恢复。",
+            DeleteTarget::Project(_) => {
+                "此 Project 配置将被移除，本地代码文件不受影响；已有历史任务会保留目录快照。"
+            }
             DeleteTarget::Skill(_) => "此自定义技能将从本机移除，内置技能不受影响。",
             DeleteTarget::Schedule(_) => "任务将停止调度，已有对话结果会保留。",
             DeleteTarget::Memory(_) => "此记忆文件将被删除，无法恢复。",
@@ -924,6 +1056,7 @@ impl TukaApp {
                                 .spawn(async move {
                                     match request {
                                         DeleteTarget::Session(id) => api.delete_session(&id).await,
+                                        DeleteTarget::Project(id) => api.delete_project(&id).await,
                                         DeleteTarget::Skill(name) => api.delete_skill(&name).await,
                                         DeleteTarget::Schedule(id) => api.delete_schedule(id).await,
                                         DeleteTarget::Memory(path) => {
@@ -939,6 +1072,14 @@ impl TukaApp {
                                             if this.current_vm.session_id == id =>
                                         {
                                             this.start_new_chat(cx)
+                                        }
+                                        DeleteTarget::Project(id) => {
+                                            if this.selected_project == id {
+                                                this.selected_project.clear();
+                                            }
+                                            this.active_page = ActivePage::Chat;
+                                            this.refresh_projects(cx);
+                                            this.start_new_chat(cx);
                                         }
                                         DeleteTarget::Memory(path)
                                             if this.selected_memory_path == path =>
@@ -1008,6 +1149,102 @@ impl TukaApp {
                     Ok(Err(err)) => this.set_banner(format!("加载工作区失败：{err}"), true, cx),
                     Err(err) => this.set_banner(format!("加载工作区失败：{err}"), true, cx),
                 }
+            });
+        })
+        .detach();
+        self.refresh_git_status(cx);
+    }
+
+    fn refresh_git_status(&mut self, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let project = self.selected_project.clone();
+        let session = self.current_vm.session_id.clone();
+        self.git_request += 1;
+        let request = self.git_request;
+        self.git_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move { api.workspace_git_status(&project, &session).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.git_request != request {
+                    return;
+                }
+                this.git_loading = false;
+                if let Ok(Ok(status)) = result {
+                    let active_diff_exists = !this.selected_diff_path.is_empty()
+                        && status
+                            .files
+                            .iter()
+                            .any(|f| f.path == this.selected_diff_path);
+                    this.git_status = status;
+                    if active_diff_exists {
+                        let p = this.selected_diff_path.clone();
+                        this.load_file_diff(p, cx);
+                    } else if !this.selected_diff_path.is_empty() {
+                        this.selected_diff_path.clear();
+                        this.selected_diff = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_file_diff(&mut self, file_path: String, cx: &mut Context<Self>) {
+        let cleaned = file_path.trim().to_string();
+        if cleaned.is_empty() {
+            return;
+        }
+        // Normalize absolute path inside git root down to repo-relative path when possible.
+        let rel = if !self.git_status.root.is_empty() {
+            let prefix = format!("{}/", self.git_status.root.trim_end_matches('/'));
+            cleaned
+                .strip_prefix(&prefix)
+                .map(ToString::to_string)
+                .unwrap_or(cleaned)
+        } else {
+            cleaned
+        };
+
+        self.inspector_visible = true;
+        self.inspector_tab = InspectorTab::Changes;
+        self.selected_diff_path = rel.clone();
+        self.diff_loading = true;
+        self.diff_request += 1;
+        let request = self.diff_request;
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let project = self.selected_project.clone();
+        let session = self.current_vm.session_id.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move { api.workspace_git_diff(&project, &session, &rel).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.diff_request != request {
+                    return;
+                }
+                this.diff_loading = false;
+                match result {
+                    Ok(Ok(diff)) => {
+                        this.selected_diff = Some(diff);
+                    }
+                    Ok(Err(err)) => {
+                        this.selected_diff = None;
+                        this.set_banner(format!("读取 Diff 失败：{err}"), true, cx);
+                    }
+                    Err(err) => {
+                        this.selected_diff = None;
+                        this.set_banner(format!("读取 Diff 失败：{err}"), true, cx);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1095,60 +1332,175 @@ impl TukaApp {
         .detach();
     }
 
+    fn active_project_name(&self) -> String {
+        self.projects
+            .iter()
+            .find(|p| p.id == self.selected_project)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "默认工作区".into())
+    }
+
     fn render_project_navigation(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let mut list = v_flex()
             .id("project-list")
-            .max_h(px(220.))
+            .max_h(px(200.))
             .overflow_y_scroll()
-            .gap_1();
-        let mut local = Button::new("local-project")
-            .small()
-            .label("本地任务 / 默认工作区");
-        local = if self.selected_project.is_empty() {
-            local.secondary()
-        } else {
-            local.ghost()
-        };
-        list = list.child(local.on_click(cx.listener(|this, _, _, cx| {
-            this.selected_project.clear();
-            this.start_new_chat(cx);
-            this.refresh_sessions(cx);
-        })));
+            .gap_0p5();
+
+        let local_active = self.selected_project.is_empty();
+        list = list.child(
+            h_flex()
+                .id("local-project-row")
+                .w_full()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if local_active {
+                    theme.secondary
+                } else {
+                    theme.transparent
+                })
+                .hover(|s| s.bg(theme.secondary.opacity(0.65)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.selected_project.clear();
+                    this.start_new_chat(cx);
+                    this.refresh_sessions(cx);
+                }))
+                .child(
+                    Icon::new(if local_active {
+                        IconName::FolderOpen
+                    } else {
+                        IconName::Folder
+                    })
+                    .xsmall()
+                    .text_color(if local_active {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .font_medium()
+                        .truncate()
+                        .child("默认工作区"),
+                ),
+        );
+
         for project in &self.projects {
             let id = project.id.clone();
-            let mut button = Button::new(ElementId::Name(SharedString::from(format!(
-                "project:{}",
-                id
-            ))))
-            .small()
-            .label(format!("▸ {}  · {}", project.name, project.roots.len()));
-            button = if self.selected_project == id {
-                button.secondary()
-            } else {
-                button.ghost()
-            };
-            list = list.child(button.on_click(cx.listener(move |this, _, _, cx| {
-                this.selected_project = id.clone();
-                this.start_new_chat(cx);
-                this.refresh_sessions(cx);
-            })));
+            let active = self.selected_project == id;
+            let project_for_edit = project.clone();
+            list =
+                list.child(
+                    h_flex()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "project-row:{id}"
+                        ))))
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if active {
+                            theme.secondary
+                        } else {
+                            theme.transparent
+                        })
+                        .hover(|s| s.bg(theme.secondary.opacity(0.65)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_project = id.clone();
+                            this.start_new_chat(cx);
+                            this.refresh_sessions(cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Icon::new(IconName::FolderGit2).xsmall().text_color(
+                                    if active {
+                                        theme.primary
+                                    } else {
+                                        theme.muted_foreground
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .font_medium()
+                                        .truncate()
+                                        .child(project.name.clone()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme.muted.opacity(0.6))
+                                        .text_xs()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("{}", project.roots.len())),
+                                )
+                                .child(
+                                    Button::new(ElementId::Name(SharedString::from(format!(
+                                        "edit-proj:{}",
+                                        project.id
+                                    ))))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Pencil).xsmall())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.edit_project(
+                                            Some(project_for_edit.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                ),
+                        ),
+                );
         }
+
         v_flex()
-            .p_2()
-            .gap_2()
+            .p_2p5()
+            .gap_1p5()
             .border_b_1()
             .border_color(theme.border)
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_xs().font_semibold().child("PROJECTS"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child("PROJECTS"),
+                    )
                     .child(
                         Button::new("create-project")
                             .ghost()
                             .xsmall()
-                            .label("+ 项目")
+                            .icon(Icon::new(IconName::Plus).xsmall())
+                            .label("项目")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.edit_project(None, window, cx)
                             })),
@@ -1159,24 +1511,74 @@ impl TukaApp {
 
     fn render_project_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let editing_existing = !self.project_edit_id.is_empty();
+        let edit_id_for_del = self.project_edit_id.clone();
+
         let mut folders = v_flex().gap_2();
+        if self.project_roots.is_empty() {
+            folders = folders.child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.opacity(0.3))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("尚未选择目录。点击下方按钮添加一个或多个本地代码仓库文件夹。"),
+            );
+        }
         for (index, path) in self.project_roots.iter().enumerate() {
             folders = folders.child(
                 h_flex()
                     .items_center()
                     .gap_2()
                     .p_3()
+                    .rounded_lg()
+                    .bg(theme.sidebar)
                     .border_1()
                     .border_color(theme.border)
-                    .child(div().flex_1().text_sm().child(format!(
-                        "{}  {}",
-                        if index == 0 {
-                            "默认目录"
+                    .child(
+                        Icon::new(if index == 0 {
+                            IconName::FolderGit2
                         } else {
-                            "工作区"
-                        },
-                        path
-                    )))
+                            IconName::Folder
+                        })
+                        .small()
+                        .text_color(if index == 0 {
+                            theme.primary
+                        } else {
+                            theme.muted_foreground
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(if index == 0 {
+                                        theme.primary
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(if index == 0 {
+                                        "默认目录 (cwd)"
+                                    } else {
+                                        "附加工作区"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .truncate()
+                                    .child(path.clone()),
+                            ),
+                    )
                     .child(
                         Button::new(ElementId::Name(SharedString::from(format!(
                             "primary-root:{index}"
@@ -1196,7 +1598,7 @@ impl TukaApp {
                         ))))
                         .ghost()
                         .xsmall()
-                        .label("移除")
+                        .icon(Icon::new(IconName::X).xsmall())
                         .disabled(self.project_saving)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.project_roots.remove(index);
@@ -1205,149 +1607,915 @@ impl TukaApp {
                     ),
             );
         }
-        v_flex().id("project-editor").flex_1().min_h_0().overflow_y_scroll().p_8().gap_4()
-            .child(div().text_2xl().font_semibold().child(if self.project_edit_id.is_empty() {"新建 Project"} else {"编辑 Project"}))
-            .child(div().text_sm().text_color(theme.muted_foreground).child("为开发任务指定一个或多个本地文件夹。第一个文件夹是命令与相对路径的默认目录。"))
-            .child(Input::new(&self.project_name))
-            .child(folders)
-            .child(Button::new("pick-project-roots").secondary().label("+ 选择文件夹（可多选）")
-                .disabled(self.project_saving).on_click(cx.listener(|this,_,_,cx| this.pick_project_folders(cx))))
-            .child(div().text_xs().text_color(theme.muted_foreground).child("保存后用于新任务；已有任务保留创建时的目录。AGENTS.md 和 skills 会从本地文件加载。"))
-            .child(h_flex().gap_2()
-                .child(Button::new("save-project").primary().label(if self.project_saving {"保存中…"} else {"保存 Project"})
-                    .disabled(self.project_saving || self.project_roots.is_empty() || self.project_name.read(cx).value().trim().is_empty())
-                    .on_click(cx.listener(|this,_,_,cx| this.save_project(cx))))
-                .child(Button::new("cancel-project").ghost().label("返回任务").disabled(self.project_saving)
-                    .on_click(cx.listener(|this,_,_,cx| { this.active_page=ActivePage::Chat; cx.notify(); }))))
+
+        let mut action_row = h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .pt_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("save-project")
+                            .primary()
+                            .label(if self.project_saving {
+                                "保存中…"
+                            } else {
+                                "保存 Project"
+                            })
+                            .disabled(
+                                self.project_saving
+                                    || self.project_roots.is_empty()
+                                    || self.project_name.read(cx).value().trim().is_empty(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.save_project(cx))),
+                    )
+                    .child(
+                        Button::new("cancel-project")
+                            .ghost()
+                            .label("返回任务")
+                            .disabled(self.project_saving)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_page = ActivePage::Chat;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if editing_existing {
+            action_row = action_row.child(
+                Button::new("delete-project-btn")
+                    .danger()
+                    .small()
+                    .label("删除 Project")
+                    .disabled(self.project_saving)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_delete(
+                            DeleteTarget::Project(edit_id_for_del.clone()),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .h(px(46.))
+                    .flex_shrink_0()
+                    .justify_between()
+                    .items_center()
+                    .px_4()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child(if editing_existing {
+                                "编辑 Project"
+                            } else {
+                                "新建 Project"
+                            }),
+                    )
+                    .child(
+                        Button::new("proj-back-top")
+                            .secondary()
+                            .xsmall()
+                            .label("返回工作台")
+                            .disabled(self.project_saving)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_page = ActivePage::Chat;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("project-editor")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(720.))
+                            .mx_auto()
+                            .p_8()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_semibold()
+                                    .child(if editing_existing {
+                                        "编辑 Project"
+                                    } else {
+                                        "新建 Project"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("为开发任务绑定一个或多个本地代码仓库。第一个目录作为终端默认 cwd 与 Git 状态检视根目录。"),
+                            )
+                            .child(Input::new(&self.project_name))
+                            .child(folders)
+                            .child(
+                                Button::new("pick-project-roots")
+                                    .secondary()
+                                    .icon(Icon::new(IconName::FolderPlus).small())
+                                    .label("选择文件夹（可多选）")
+                                    .disabled(self.project_saving)
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_project_folders(cx))),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("保存后用于新任务；已有任务保留创建时的目录快照。AGENTS.md 与本地 skills 会自动从磁盘加载。"),
+                            )
+                            .child(action_row),
+                    ),
+            )
     }
 
-    fn render_workspace_context(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_workspace_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border_color = cx.theme().border;
+        let sidebar_bg = cx.theme().sidebar;
+        let dirty_count = self.git_status.files.len();
+        let touched = self.current_vm.touched_files();
+
+        let tab_bar = h_flex()
+            .w_full()
+            .h(px(46.))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .border_b_1()
+            .border_color(border_color)
+            .child(self.render_inspector_tab_btn(
+                "itab-changes",
+                InspectorTab::Changes,
+                IconName::FileDiff,
+                if dirty_count > 0 {
+                    format!("变更 ({dirty_count})")
+                } else {
+                    "变更".into()
+                },
+                cx,
+            ))
+            .child(self.render_inspector_tab_btn(
+                "itab-context",
+                InspectorTab::Context,
+                IconName::Layers,
+                "上下文".into(),
+                cx,
+            ))
+            .child(self.render_inspector_tab_btn(
+                "itab-touched",
+                InspectorTab::Touched,
+                IconName::FilePen,
+                if touched.is_empty() {
+                    "改动".into()
+                } else {
+                    format!("改动 ({})", touched.len())
+                },
+                cx,
+            ));
+
+        let body: gpui::AnyElement = match self.inspector_tab {
+            InspectorTab::Changes => self.render_git_changes_tab(cx).into_any_element(),
+            InspectorTab::Context => self.render_context_tab(cx).into_any_element(),
+            InspectorTab::Touched => self
+                .render_touched_files_tab(&touched, cx)
+                .into_any_element(),
+        };
+
+        v_flex()
+            .w(px(330.))
+            .flex_shrink_0()
+            .h_full()
+            .min_h_0()
+            .border_l_1()
+            .border_color(border_color)
+            .bg(sidebar_bg)
+            .child(tab_bar)
+            .child(body)
+    }
+
+    fn render_inspector_tab_btn(
+        &self,
+        id: &'static str,
+        tab: InspectorTab,
+        icon: IconName,
+        label: String,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.inspector_tab == tab;
+        let mut btn = Button::new(id)
+            .xsmall()
+            .icon(Icon::new(icon).xsmall())
+            .label(label);
+        btn = if active { btn.secondary() } else { btn.ghost() };
+        btn.on_click(cx.listener(move |this, _, _, cx| {
+            this.inspector_tab = tab;
+            if tab == InspectorTab::Changes {
+                this.refresh_git_status(cx);
+            }
+            cx.notify();
+        }))
+    }
+
+    fn render_git_changes_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut col = v_flex()
+            .id("inspector-git-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2p5();
+
+        if !self.git_status.is_repo {
+            return col.child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background.opacity(0.5))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::GitBranch)
+                                    .small()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(div().text_xs().font_semibold().child("未检测到 Git 仓库")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("选择一个包含 .git 的本地 Project 目录后，这里会实时展示分支、变更文件与内联 Diff。"),
+                    ),
+            );
+        }
+
+        // Repo branch & diff stat header
+        let mut stat_row = h_flex().items_center().gap_2().flex_1().min_w_0().child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .min_w_0()
+                .child(
+                    Icon::new(IconName::GitBranch)
+                        .xsmall()
+                        .text_color(theme.primary),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .font_family(theme.mono_font_family.clone())
+                        .truncate()
+                        .child(self.git_status.branch.clone()),
+                ),
+        );
+
+        if self.git_status.ahead > 0 {
+            stat_row = stat_row.child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.info)
+                    .child(format!("↑{}", self.git_status.ahead)),
+            );
+        }
+        if self.git_status.behind > 0 {
+            stat_row = stat_row.child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.warning)
+                    .child(format!("↓{}", self.git_status.behind)),
+            );
+        }
+        if self.git_status.total_added > 0 {
+            stat_row = stat_row.child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.success)
+                    .child(format!("+{}", self.git_status.total_added)),
+            );
+        }
+        if self.git_status.total_removed > 0 {
+            stat_row = stat_row.child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.danger)
+                    .child(format!("-{}", self.git_status.total_removed)),
+            );
+        }
+
+        col = col.child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_1()
+                .child(stat_row)
+                .child(
+                    Button::new("refresh-git-btn")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::RefreshCw).xsmall())
+                        .disabled(self.git_loading)
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_git_status(cx))),
+                ),
+        );
+
+        if !self.git_status.error.is_empty() {
+            col = col.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.danger.opacity(0.1))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(self.git_status.error.clone()),
+            );
+        }
+
+        if self.git_status.files.is_empty() {
+            col = col.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme.success.opacity(0.08))
+                    .border_1()
+                    .border_color(theme.success.opacity(0.3))
+                    .child(
+                        Icon::new(IconName::CircleCheck)
+                            .xsmall()
+                            .text_color(theme.success),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("工作树干净，暂无未提交改动"),
+                    ),
+            );
+            return col;
+        }
+
+        // One-click ask agent to review current diff
+        col = col.child(
+            Button::new("ask-review-git-btn")
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::Sparkles).xsmall())
+                .label("让 Agent 审查当前变更")
+                .disabled(self.current_vm.running || self.models.is_empty())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dispatch_message(
+                        "请检查当前工作区的 git status 和 git diff，逐文件做一次代码审查，指出潜在缺陷、边界问题和改进建议。".into(),
+                        cx,
+                    );
+                })),
+        );
+
+        // Changed files list (filename-first so basenames are never truncated)
+        let mut files_box = v_flex().gap_0p5();
+        for (idx, file) in self.git_status.files.iter().enumerate() {
+            let active = self.selected_diff_path == file.path;
+            let file_path = file.path.clone();
+            let (filename, parent_dir) = split_filename_dir(&file.path);
+            let status_color = match file.status.as_str() {
+                "A" | "?" => theme.success,
+                "D" => theme.danger,
+                "R" => theme.info,
+                _ => theme.warning,
+            };
+
+            let mut path_col = v_flex().flex_1().min_w_0().child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.foreground)
+                    .truncate()
+                    .child(filename.to_string()),
+            );
+            if !parent_dir.is_empty() {
+                path_col = path_col.child(
+                    div()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(parent_dir.to_string()),
+                );
+            }
+
+            files_box = files_box.child(
+                h_flex()
+                    .id(ElementId::Name(SharedString::from(format!("gfile:{idx}"))))
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme.secondary
+                    } else {
+                        theme.transparent
+                    })
+                    .hover(|s| s.bg(theme.secondary.opacity(0.65)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_file_diff(file_path.clone(), cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(18.))
+                                    .flex_shrink_0()
+                                    .text_center()
+                                    .rounded_sm()
+                                    .bg(status_color.opacity(0.16))
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(status_color)
+                                    .child(file.status.clone()),
+                            )
+                            .child(path_col),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .child(if file.staged {
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme.info.opacity(0.14))
+                                    .text_color(theme.info)
+                                    .child("S")
+                            } else {
+                                div()
+                            })
+                            .child(if file.added > 0 {
+                                div()
+                                    .text_color(theme.success)
+                                    .child(format!("+{}", file.added))
+                            } else {
+                                div()
+                            })
+                            .child(if file.removed > 0 {
+                                div()
+                                    .text_color(theme.danger)
+                                    .child(format!("-{}", file.removed))
+                            } else {
+                                div()
+                            }),
+                    ),
+            );
+        }
+
+        if !self.selected_diff_path.is_empty() && !self.diff_fullscreen {
+            col = col.child(
+                div()
+                    .id("git-files-bounded")
+                    .max_h(px(230.))
+                    .overflow_y_scrollbar()
+                    .child(files_box),
+            );
+        } else {
+            col = col.child(files_box);
+        }
+
+        // Selected file Diff preview pane (hidden in sidebar when fullscreen diff is open in center)
+        if !self.selected_diff_path.is_empty() && !self.diff_fullscreen {
+            let path_for_copy = self.selected_diff_path.clone();
+            let (diff_file, _) = split_filename_dir(&self.selected_diff_path);
+            let mut diff_card = v_flex()
+                .w_full()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_1()
+                        .px_2p5()
+                        .py_1p5()
+                        .bg(theme.secondary.opacity(0.6))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_medium()
+                                .font_family(theme.mono_font_family.clone())
+                                .truncate()
+                                .child(diff_file.to_string()),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_0p5()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new("expand-diff-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(
+                                            Icon::new(if self.diff_fullscreen {
+                                                IconName::Minimize
+                                            } else {
+                                                IconName::Maximize
+                                            })
+                                            .xsmall(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.diff_fullscreen = !this.diff_fullscreen;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cp-diff-path")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::Copy).xsmall())
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                path_for_copy.clone(),
+                                            ));
+                                        }),
+                                )
+                                .child(
+                                    Button::new("close-diff-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::X).xsmall())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_diff_path.clear();
+                                            this.selected_diff = None;
+                                            this.diff_fullscreen = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+
+            if self.diff_loading {
+                diff_card = diff_card.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .p_3()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(Spinner::new().xsmall())
+                        .child("正在加载 Diff…"),
+                );
+            } else if let Some(diff) = &self.selected_diff {
+                if diff.diff.trim().is_empty() {
+                    diff_card = diff_card.child(
+                        div()
+                            .p_3()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("（无文本差异内容）"),
+                    );
+                } else {
+                    diff_card = diff_card.child(
+                        div()
+                            .id("insp-diff-scroll")
+                            .max_h(px(380.))
+                            .overflow_y_scrollbar()
+                            .child(render_unified_diff_view(
+                                SharedString::from(format!("insp-diff:{}", diff.path)),
+                                &diff.diff,
+                                Some(200),
+                                cx,
+                            )),
+                    );
+                    if diff.truncated {
+                        diff_card = diff_card.child(
+                            div()
+                                .px_2p5()
+                                .py_1()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.warning)
+                                .child("Diff 内容较长，已截断至 128 KiB"),
+                        );
+                    }
+                }
+            }
+            col = col.child(diff_card);
+        }
+
+        col
+    }
+
+    fn render_context_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let selected = self
             .projects
             .iter()
             .find(|p| p.id == self.selected_project)
             .cloned();
-        let name = selected
-            .as_ref()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "本地工作区".into());
+        let name = self.active_project_name();
+
         let mut panel = v_flex()
-            .id("workspace-context")
-            .w(px(270.))
-            .flex_shrink_0()
-            .h_full()
+            .id("inspector-context-scroll")
+            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_4()
-            .gap_3()
-            .border_l_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
-            .child(div().text_xs().font_semibold().child("WORKSPACE"))
-            .child(div().text_sm().font_semibold().child(name));
+            .p_3()
+            .gap_3();
+
+        // Project header
+        let mut header = h_flex().justify_between().items_center().child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    Icon::new(IconName::FolderOpen)
+                        .xsmall()
+                        .text_color(theme.primary),
+                )
+                .child(div().text_sm().font_semibold().child(name)),
+        );
         if let Some(project) = selected {
-            panel = panel.child(
+            header = header.child(
                 Button::new("edit-project")
                     .ghost()
                     .xsmall()
-                    .label("编辑项目目录")
+                    .icon(Icon::new(IconName::Pencil).xsmall())
+                    .label("编辑")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.edit_project(Some(project.clone()), window, cx)
                     })),
             );
         }
+        panel = panel.child(header);
+
         if !self.current_vm.session_id.is_empty() {
             panel = panel.child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("此任务创建时的工作区"),
+                    .child("此任务锁定创建时的工作区目录快照"),
             );
         }
+
+        // Workspace roots with quick actions (Finder, Terminal, Copy)
         for (index, path) in self.workspace_context.roots.iter().enumerate() {
-            panel = panel.child(
-                v_flex()
-                    .gap_1()
-                    .child(div().text_xs().font_medium().child(if index == 0 {
-                        "默认目录"
-                    } else {
-                        "附加目录"
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(path.clone()),
-                    ),
-            );
+            let p_finder = path.clone();
+            let p_term = path.clone();
+            let p_copy = path.clone();
+            panel =
+                panel.child(
+                    v_flex()
+                        .gap_1()
+                        .p_2p5()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background.opacity(0.55))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(if index == 0 {
+                                            theme.primary
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(if index == 0 {
+                                            "默认目录 (cwd)"
+                                        } else {
+                                            "附加目录"
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            Button::new(ElementId::Name(SharedString::from(
+                                                format!("root-term:{index}"),
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Terminal).xsmall())
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.open_in_terminal(p_term.clone());
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(ElementId::Name(SharedString::from(
+                                                format!("root-finder:{index}"),
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::ExternalLink).xsmall())
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                this.open_in_finder(p_finder.clone());
+                                            })),
+                                        )
+                                        .child(
+                                            Button::new(ElementId::Name(SharedString::from(
+                                                format!("root-copy:{index}"),
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Copy).xsmall())
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    p_copy.clone(),
+                                                ));
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
+                                .child(abbreviate_home(path)),
+                        ),
+                );
         }
+
+        // AGENTS.md rules
         panel = panel.child(
             h_flex()
                 .justify_between()
                 .items_center()
-                .child(div().text_xs().font_semibold().child("AGENTS.md"))
+                .pt_1()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::BookOpen)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(div().text_xs().font_semibold().child(format!(
+                            "AGENTS.md · {}",
+                            self.workspace_context.instructions.len()
+                        ))),
+                )
                 .child(
                     Button::new("refresh-context")
                         .ghost()
                         .xsmall()
-                        .label("刷新")
+                        .icon(Icon::new(IconName::RefreshCw).xsmall())
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_workspace(cx))),
                 ),
         );
+
         if self.workspace_context.instructions.is_empty() {
             panel = panel.child(
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("未发现根级规则"),
+                    .child("未发现根级 AGENTS.md 规则"),
             );
         }
         for rule in &self.workspace_context.instructions {
             panel = panel.child(
                 v_flex()
-                    .gap_1()
-                    .child(div().text_xs().child(rule.path.clone()))
+                    .gap_0p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(theme.secondary.opacity(0.35))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .child(abbreviate_home(&rule.path)),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!("范围：{}", rule.scope)),
+                            .child(format!("范围：{}", abbreviate_home(&rule.scope))),
                     ),
             );
         }
-        panel = panel
-            .child(div().text_xs().font_semibold().child(format!(
-                "LOCAL SKILLS · {}",
-                self.workspace_context.skills.len()
-            )))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("按需读取 SKILL.md；子目录规则在修改前读取。"),
-            );
+
+        // Local skills
+        panel = panel.child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .pt_1()
+                .child(
+                    Icon::new(IconName::Sparkles)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(div().text_xs().font_semibold().child(format!(
+                    "LOCAL SKILLS · {}",
+                    self.workspace_context.skills.len()
+                ))),
+        );
+
         for skill in &self.workspace_context.skills {
             let key = skill.path.clone();
             let expanded = self.expanded_skills.contains(&key);
-            let mut row = v_flex().gap_1().child(
-                Button::new(ElementId::Name(SharedString::from(format!(
-                    "context-skill:{key}"
-                ))))
-                .ghost()
-                .xsmall()
-                .label(format!(
-                    "{} {}",
-                    if expanded { "▾" } else { "▸" },
-                    skill.name
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.expanded_skills.remove(&key) {
-                        this.expanded_skills.insert(key.clone());
-                    }
-                    cx.notify();
-                })),
-            );
+            let skill_ref = format!("请读取并使用技能 {} ({})：", skill.name, skill.path);
+            let mut row = v_flex()
+                .gap_1()
+                .rounded_md()
+                .bg(theme.secondary.opacity(0.25))
+                .px_2()
+                .py_1()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            Button::new(ElementId::Name(SharedString::from(format!(
+                                "context-skill:{key}"
+                            ))))
+                            .ghost()
+                            .xsmall()
+                            .icon(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall(),
+                            )
+                            .label(skill.name.clone())
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if !this.expanded_skills.remove(&key) {
+                                        this.expanded_skills.insert(key.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(
+                            Button::new(ElementId::Name(SharedString::from(format!(
+                                "use-skill:{}",
+                                skill.name
+                            ))))
+                            .ghost()
+                            .xsmall()
+                            .label("引用")
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.pending_composer_insert = Some(skill_ref.clone());
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                );
             if expanded {
                 row = row
                     .child(
@@ -1359,21 +2527,153 @@ impl TukaApp {
                     .child(
                         div()
                             .text_xs()
+                            .font_family(theme.mono_font_family.clone())
                             .text_color(theme.muted_foreground)
-                            .child(skill.path.clone()),
+                            .child(abbreviate_home(&skill.path)),
                     );
             }
             panel = panel.child(row);
         }
+
         for warning in &self.workspace_context.warnings {
             panel = panel.child(
                 div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.danger.opacity(0.1))
                     .text_xs()
                     .text_color(theme.danger)
                     .child(warning.clone()),
             );
         }
         panel
+    }
+
+    fn render_touched_files_tab(
+        &self,
+        touched: &[crate::state::session_vm::TouchedFileItem],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut col = v_flex()
+            .id("inspector-touched-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2();
+
+        if touched.is_empty() {
+            return col.child(
+                div()
+                    .p_4()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background.opacity(0.45))
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("当前任务尚未通过 Edit / Write 修改任何文件。"),
+            );
+        }
+
+        for (idx, item) in touched.iter().enumerate() {
+            let p_diff = item.path.clone();
+            let p_copy = item.path.clone();
+            let (filename, parent_dir) = split_filename_dir(&item.path);
+            let is_write = item.op == "Write";
+            col = col.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background.opacity(0.5))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Icon::new(if is_write {
+                                    IconName::FilePlus
+                                } else {
+                                    IconName::FilePen
+                                })
+                                .xsmall()
+                                .text_color(if is_write {
+                                    theme.success
+                                } else {
+                                    theme.warning
+                                }),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(filename.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .truncate()
+                                            .child(if parent_dir.is_empty() {
+                                                format!("{} · {} 次", item.op, item.count)
+                                            } else {
+                                                format!(
+                                                    "{parent_dir} · {} ({}次)",
+                                                    item.op, item.count
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(ElementId::Name(SharedString::from(format!(
+                                    "tf-diff:{idx}"
+                                ))))
+                                .ghost()
+                                .xsmall()
+                                .label("Diff")
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.load_file_diff(p_diff.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(SharedString::from(format!(
+                                    "tf-cp:{idx}"
+                                ))))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Copy).xsmall())
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        p_copy.clone(),
+                                    ));
+                                }),
+                            ),
+                    ),
+            );
+        }
+        col
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1401,7 +2701,12 @@ impl TukaApp {
                 _ => None,
             };
 
-            let mut meta_row = h_flex().gap_1().items_center();
+            let mut meta_row = h_flex().gap_1p5().items_center();
+            if is_running {
+                meta_row = meta_row
+                    .child(Spinner::new().xsmall().color(theme.primary))
+                    .child(div().text_xs().text_color(theme.primary).child("运行中"));
+            }
             if let Some(b) = badge {
                 meta_row = meta_row.child(
                     div()
@@ -1417,13 +2722,10 @@ impl TukaApp {
                 meta_row = meta_row.child(
                     div()
                         .text_xs()
+                        .font_family(theme.mono_font_family.clone())
                         .text_color(theme.muted_foreground)
                         .child(item.model.clone()),
                 );
-            }
-            if is_running {
-                meta_row =
-                    meta_row.child(div().text_xs().text_color(theme.primary).child("● 运行中"));
             }
 
             list =
@@ -1437,6 +2739,12 @@ impl TukaApp {
                         .px_2p5()
                         .py_2()
                         .rounded_md()
+                        .border_l_2()
+                        .border_color(if active {
+                            theme.primary
+                        } else {
+                            theme.transparent
+                        })
                         .cursor_pointer()
                         .bg(if active {
                             theme.secondary
@@ -1453,11 +2761,13 @@ impl TukaApp {
                         .child(
                             v_flex()
                                 .flex_1()
+                                .min_w_0()
                                 .overflow_hidden()
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_xs()
+                                        .font_medium()
                                         .text_color(theme.foreground)
                                         .truncate()
                                         .child(if item.title.is_empty() {
@@ -1478,7 +2788,13 @@ impl TukaApp {
                                     ))))
                                     .ghost()
                                     .xsmall()
-                                    .label(if item.starred { "★" } else { "☆" })
+                                    .icon(Icon::new(IconName::Star).xsmall().text_color(
+                                        if item.starred {
+                                            theme.warning
+                                        } else {
+                                            theme.muted_foreground
+                                        },
+                                    ))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let api = this.api.clone();
                                         let rt = this.rt.clone();
@@ -1504,7 +2820,7 @@ impl TukaApp {
                                     ))))
                                     .ghost()
                                     .xsmall()
-                                    .label("×")
+                                    .icon(Icon::new(IconName::X).xsmall())
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.confirm_delete(
@@ -1523,57 +2839,71 @@ impl TukaApp {
             list = list.child(
                 v_flex()
                     .p_4()
-                    .gap_2()
-                    .child(div().text_sm().font_medium().child(if searching {
+                    .gap_1p5()
+                    .child(div().text_xs().font_semibold().child(if searching {
                         "没有找到任务"
                     } else if self.starred_only {
-                        "还没有收藏"
+                        "还没有收藏任务"
                     } else {
-                        "在项目中开始开发任务"
+                        "暂无历史开发任务"
                     }))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(
                         if searching {
                             "试试其他关键词，或清空搜索。"
                         } else if self.starred_only {
-                            "点击任务旁的 ☆，方便下次继续。"
+                            "点击任务旁的星标即可收藏。"
                         } else {
-                            "任务、执行记录与结果保存在本机。"
+                            "在右侧输入框开始第一个开发任务。"
                         },
                     )),
             );
         }
 
-        let feishu_dot = match self.feishu_status.state.as_str() {
-            "connected" => ("● 飞书在线", theme.primary),
-            "connecting" | "reconnecting" => ("◐ 飞书重连中", theme.muted_foreground),
-            "error" => ("✕ 飞书异常", theme.danger),
-            _ => ("○ 飞书未启用", theme.muted_foreground),
-        };
-
         v_flex()
-            .w(px(252.))
+            .w(px(256.))
             .flex_shrink_0()
             .h_full()
+            .min_h_0()
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.sidebar)
             .child(
                 h_flex()
+                    .h(px(46.))
+                    .flex_shrink_0()
                     .justify_between()
                     .items_center()
                     .px_3()
-                    .py_3()
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
-                        v_flex()
-                            .gap_0p5()
-                            .child(div().text_lg().font_semibold().child("Tuka"))
+                        h_flex()
+                            .items_center()
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("本地 Coding Agent"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .rounded_md()
+                                    .bg(theme.primary.opacity(0.16))
+                                    .child(
+                                        Icon::new(IconName::Terminal)
+                                            .xsmall()
+                                            .text_color(theme.primary),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .child(div().text_sm().font_semibold().child("Tuka"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Coding Agent"),
+                                    ),
                             ),
                     )
                     .child(
@@ -1583,16 +2913,17 @@ impl TukaApp {
                                 Button::new("new-chat-btn")
                                     .primary()
                                     .xsmall()
-                                    .label("+ 新任务")
+                                    .icon(Icon::new(IconName::Plus).xsmall())
+                                    .label("新任务")
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.start_new_chat(cx)),
                                     ),
                             )
                             .child(
                                 Button::new("open-settings-btn")
-                                    .secondary()
+                                    .ghost()
                                     .xsmall()
-                                    .label("设置")
+                                    .icon(Icon::new(IconName::Settings).xsmall())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.active_page = ActivePage::Settings;
                                         this.refresh_management_tabs(cx);
@@ -1611,7 +2942,7 @@ impl TukaApp {
                         h_flex()
                             .gap_1()
                             .child({
-                                let mut b = Button::new("filter-all").xsmall().label("全部");
+                                let mut b = Button::new("filter-all").xsmall().label("全部任务");
                                 b = if !self.starred_only {
                                     b.secondary()
                                 } else {
@@ -1623,7 +2954,10 @@ impl TukaApp {
                                 }))
                             })
                             .child({
-                                let mut b = Button::new("filter-starred").xsmall().label("★ 收藏");
+                                let mut b = Button::new("filter-starred")
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Star).xsmall())
+                                    .label("收藏");
                                 b = if self.starred_only {
                                     b.secondary()
                                 } else {
@@ -1637,37 +2971,6 @@ impl TukaApp {
                     ),
             )
             .child(list)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .child(div().text_color(feishu_dot.1).child(feishu_dot.0))
-                    .child(
-                        Button::new("theme-toggle-btn")
-                            .ghost()
-                            .xsmall()
-                            .label(if self.is_dark {
-                                "☀ 浅色"
-                            } else {
-                                "☾ 深色"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.is_dark = !this.is_dark;
-                                let mode = if this.is_dark {
-                                    ThemeMode::Dark
-                                } else {
-                                    ThemeMode::Light
-                                };
-                                Theme::change(mode, Some(window), cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
     }
 
     fn render_chat_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1676,6 +2979,10 @@ impl TukaApp {
         let e1 = entity.clone();
         let e2 = entity.clone();
         let e3 = entity.clone();
+        let e4 = entity.clone();
+        let e5 = entity.clone();
+        let e6 = entity.clone();
+        let e7 = entity.clone();
 
         let callbacks = ChatTimelineCallbacks {
             on_toggle_thinking: Rc::new(move |key, cx| {
@@ -1717,20 +3024,172 @@ impl TukaApp {
                     .detach();
                 });
             }),
+            on_quick_prompt: Rc::new(move |prompt, cx| {
+                e4.update(cx, |this, cx| {
+                    if prompt.ends_with('\n') || this.models.is_empty() {
+                        this.pending_composer_insert = Some(prompt);
+                        cx.notify();
+                    } else {
+                        this.dispatch_message(prompt, cx);
+                    }
+                });
+            }),
+            on_open_settings: Rc::new(move |cx| {
+                e5.update(cx, |this, cx| {
+                    this.active_page = ActivePage::Settings;
+                    this.settings_tab = SettingsTab::Models;
+                    this.refresh_management_tabs(cx);
+                    cx.notify();
+                });
+            }),
+            on_open_projects: Rc::new(move |cx| {
+                e6.update(cx, |this, cx| {
+                    this.project_edit_id.clear();
+                    this.project_roots.clear();
+                    this.active_page = ActivePage::Projects;
+                    cx.notify();
+                });
+            }),
+            on_inspect_file: Rc::new(move |path, cx| {
+                e7.update(cx, |this, cx| {
+                    this.load_file_diff(path, cx);
+                });
+            }),
         };
 
+        let empty_ctx = ChatEmptyStateContext {
+            project_name: self.active_project_name(),
+            primary_root: self
+                .workspace_context
+                .roots
+                .first()
+                .cloned()
+                .unwrap_or_default(),
+            git_branch: self.git_status.branch.clone(),
+            git_dirty_count: self.git_status.files.len(),
+            rules_count: self.workspace_context.instructions.len(),
+            skills_count: self.workspace_context.skills.len(),
+            has_models: !self.models.is_empty(),
+            models_loading: self.models_loading,
+        };
+
+        let touched_count = self.current_vm.touched_files().len();
+
+        // Top Header Bar
+        let mut header_left = h_flex()
+            .items_center()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .child(
+                Button::new("toggle-sidebar-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(
+                        Icon::new(if self.sidebar_visible {
+                            IconName::PanelLeftClose
+                        } else {
+                            IconName::PanelLeftOpen
+                        })
+                        .small(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_visible = !this.sidebar_visible;
+                        cx.notify();
+                    })),
+            )
+            .child(div().text_sm().font_semibold().truncate().child(
+                if self.current_vm.title.is_empty() {
+                    format!("{} · 新任务", self.active_project_name())
+                } else {
+                    self.current_vm.title.clone()
+                },
+            ));
+
+        if self.git_status.is_repo && !self.git_status.branch.is_empty() {
+            let dirty = self.git_status.files.len();
+            header_left = header_left.child(
+                Button::new("header-git-pill")
+                    .secondary()
+                    .xsmall()
+                    .icon(Icon::new(IconName::GitBranch).xsmall())
+                    .label(if dirty > 0 {
+                        format!("{} ({dirty})", self.git_status.branch)
+                    } else {
+                        self.git_status.branch.clone()
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.inspector_visible = true;
+                        this.inspector_tab = InspectorTab::Changes;
+                        this.refresh_git_status(cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut header_right = h_flex().items_center().gap_1p5();
+        if touched_count > 0 {
+            header_right = header_right.child(
+                Button::new("header-touched-pill")
+                    .secondary()
+                    .xsmall()
+                    .icon(Icon::new(IconName::FilePen).xsmall())
+                    .label(format!("{touched_count} 个改动文件"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.inspector_visible = true;
+                        this.inspector_tab = InspectorTab::Touched;
+                        cx.notify();
+                    })),
+            );
+        }
+        if !self.current_vm.session_id.is_empty() {
+            let sid_exp = self.current_vm.session_id.clone();
+            header_right = header_right.child(
+                Button::new("export-md-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Download).xsmall())
+                    .label("导出")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_session(sid_exp.clone(), cx);
+                    })),
+            );
+        }
+        header_right = header_right.child(
+            Button::new("toggle-inspector-btn")
+                .ghost()
+                .xsmall()
+                .icon(
+                    Icon::new(if self.inspector_visible {
+                        IconName::PanelRightClose
+                    } else {
+                        IconName::PanelRightOpen
+                    })
+                    .small(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.inspector_visible = !this.inspector_visible;
+                    cx.notify();
+                })),
+        );
+
+        // Composer model picker
         let model_locked = !self.current_vm.session_id.is_empty();
-        let mut model_selector = h_flex().gap_1().items_center();
+        let mut model_selector = h_flex().gap_1().items_center().flex_wrap();
         if model_locked {
             model_selector = model_selector.child(
-                div()
+                h_flex()
+                    .items_center()
+                    .gap_1()
                     .px_2()
                     .py_0p5()
-                    .rounded_sm()
+                    .rounded_md()
                     .bg(theme.secondary)
                     .text_xs()
+                    .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
-                    .child(format!("模型已锁定：{}", self.current_vm.model)),
+                    .child(Icon::new(IconName::Cpu).xsmall())
+                    .child(self.current_vm.model.clone()),
             );
         } else {
             for m in &self.models {
@@ -1739,31 +3198,13 @@ impl TukaApp {
                 let mut b = Button::new(ElementId::Name(SharedString::from(format!("pick-m:{m}"))))
                     .xsmall()
                     .label(m.clone());
-                b = if active { b.primary() } else { b.secondary() };
+                b = if active { b.primary() } else { b.ghost() };
                 model_selector =
                     model_selector.child(b.on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_model = m_val.clone();
                         cx.notify();
                     })));
             }
-        }
-
-        let mut header_right = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .items_center()
-            .child(model_selector);
-        if !self.current_vm.session_id.is_empty() {
-            let sid_exp = self.current_vm.session_id.clone();
-            header_right = header_right.child(
-                Button::new("export-md-btn")
-                    .ghost()
-                    .xsmall()
-                    .label("导出 MD")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.export_session(sid_exp.clone(), cx);
-                    })),
-            );
         }
 
         let mut attachments_bar = h_flex().flex_wrap().gap_1p5();
@@ -1779,16 +3220,20 @@ impl TukaApp {
                     .border_1()
                     .border_color(theme.border)
                     .text_xs()
-                    .child(format!(
-                        "{} {}",
-                        if att.is_image { "🖼" } else { "📎" },
-                        att.media.name
-                    ))
+                    .child(
+                        Icon::new(if att.is_image {
+                            IconName::File
+                        } else {
+                            IconName::Paperclip
+                        })
+                        .xsmall(),
+                    )
+                    .child(att.media.name.clone())
                     .child(
                         Button::new(ElementId::Name(SharedString::from(format!("rm-att:{idx}"))))
                             .ghost()
                             .xsmall()
-                            .label("×")
+                            .icon(Icon::new(IconName::X).xsmall())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if idx < this.pending_attachments.len() {
                                     this.pending_attachments.remove(idx);
@@ -1807,64 +3252,196 @@ impl TukaApp {
             .bg(theme.background);
 
         // Header
-        root =
-            root.child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .px_5()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(div().text_sm().font_semibold().child(
-                        if self.current_vm.title.is_empty() {
-                            "新任务".to_string()
-                        } else {
-                            self.current_vm.title.clone()
-                        },
-                    ))
-                    .child(header_right),
-            );
-
-        // Scrollable chat timeline
         root = root.child(
-            div()
-                .id("chat-timeline-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(render_chat_timeline(
-                    &self.current_vm,
-                    &self.api,
-                    &self.expanded_thinking,
-                    &self.expanded_tools,
-                    &callbacks,
-                    cx,
-                )),
+            h_flex()
+                .h(px(46.))
+                .flex_shrink_0()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .px_4()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(header_left)
+                .child(header_right),
         );
 
-        if self.session_loading || self.current_vm.running {
+        // Fullscreen Diff View OR Scrollable Chat Timeline
+        if self.diff_fullscreen && !self.selected_diff_path.is_empty() {
+            let copy_path = self.selected_diff_path.clone();
+            let diff_body: gpui::AnyElement = if self.diff_loading {
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .p_6()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(Spinner::new().small())
+                    .child("正在加载完整 Diff…")
+                    .into_any_element()
+            } else if let Some(diff) = &self.selected_diff {
+                if diff.diff.trim().is_empty() {
+                    div()
+                        .p_6()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("（无文本差异内容）")
+                        .into_any_element()
+                } else {
+                    render_unified_diff_view(
+                        SharedString::from(format!("full-diff:{}", diff.path)),
+                        &diff.diff,
+                        None,
+                        cx,
+                    )
+                }
+            } else {
+                div().into_any_element()
+            };
+
+            root = root.child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .px_4()
+                            .py_2()
+                            .bg(theme.secondary.opacity(0.45))
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(IconName::FileDiff)
+                                            .small()
+                                            .text_color(theme.primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .truncate()
+                                            .child(self.selected_diff_path.clone()),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("full-diff-copy")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Copy).xsmall())
+                                            .label("复制路径")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_path.clone(),
+                                                ));
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("full-diff-close")
+                                            .secondary()
+                                            .xsmall()
+                                            .icon(Icon::new(IconName::Minimize).xsmall())
+                                            .label("返回对话 (Esc)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.diff_fullscreen = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("full-diff-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .py_2()
+                            .child(diff_body),
+                    ),
+            );
+        } else {
             root = root.child(
                 div()
-                    .px_5()
-                    .py_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if self.session_loading {
-                        "正在恢复任务…"
-                    } else {
-                        "正在执行任务 · 可随时停止"
-                    }),
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("chat-timeline-scroll")
+                            .size_full()
+                            .track_scroll(&self.timeline_scroll)
+                            .overflow_y_scroll()
+                            .child(render_chat_timeline(
+                                &self.current_vm,
+                                &self.api,
+                                &empty_ctx,
+                                &self.expanded_thinking,
+                                &self.expanded_tools,
+                                &callbacks,
+                                cx,
+                            )),
+                    )
+                    .vertical_scrollbar(&self.timeline_scroll),
             );
         }
 
-        // Composer
+        // Live execution activity indicator
+        if self.session_loading || self.current_vm.running {
+            let status_text = if self.session_loading {
+                "正在恢复任务上下文…".to_string()
+            } else {
+                self.current_vm.active_status_label()
+            };
+            root = root.child(
+                h_flex()
+                    .w_full()
+                    .max_w(px(900.))
+                    .mx_auto()
+                    .px_6()
+                    .py_1p5()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Spinner::new().xsmall().color(theme.primary))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.primary)
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("按 Esc 可随时停止"),
+                    ),
+            );
+        }
+
+        // Composer card
         let mut composer_box = v_flex()
             .w_full()
-            .p_4()
-            .mb_4()
-            .gap_3()
-            .rounded_md()
+            .p_3()
+            .gap_2()
+            .rounded_xl()
             .bg(theme.sidebar)
             .border_1()
             .border_color(theme.border);
@@ -1876,75 +3453,285 @@ impl TukaApp {
         composer_box = composer_box
             .child(
                 Textarea::new(&self.composer_input)
-                    .h(px(76.))
+                    .h(px(74.))
                     .aria_label("任务指令"),
             )
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(
-                        Button::new("attach-file-btn")
-                            .secondary()
-                            .small()
-                            .label("+ 添加附件")
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_attachment(cx))),
-                    )
-                    .child(if self.current_vm.running {
-                        Button::new("stop-run-btn")
-                            .danger()
-                            .small()
-                            .label("■ 停止任务")
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_current_run(cx)))
-                    } else {
-                        Button::new("send-msg-btn")
-                            .primary()
-                            .small()
-                            .label("执行 ↵")
-                            .disabled(
-                                self.models.is_empty()
-                                    || self.models_loading
-                                    || self.models_error.is_some()
-                                    || self.session_loading
-                                    || (self.composer_input.read(cx).value().trim().is_empty()
-                                        && self.pending_attachments.is_empty()),
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                Button::new("attach-file-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Paperclip).xsmall())
+                                    .label("附件")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.pick_attachment(cx)),
+                                    ),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.send_current_message(window, cx);
-                            }))
-                    }),
+                            .child(model_selector),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                if self.models_loading {
+                                    "加载模型中…"
+                                } else if self.models_error.is_some() {
+                                    "模型加载失败"
+                                } else if self.models.is_empty() {
+                                    "请先在设置中配置模型"
+                                } else {
+                                    "↵ 执行 · ⇧↵ 换行"
+                                },
+                            ))
+                            .child(if self.current_vm.running {
+                                Button::new("stop-run-btn")
+                                    .danger()
+                                    .small()
+                                    .icon(Icon::new(IconName::Square).xsmall())
+                                    .label("停止")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.cancel_current_run(cx)),
+                                    )
+                            } else {
+                                Button::new("send-msg-btn")
+                                    .primary()
+                                    .small()
+                                    .icon(Icon::new(IconName::ArrowUp).xsmall())
+                                    .label("执行")
+                                    .disabled(
+                                        self.models.is_empty()
+                                            || self.models_loading
+                                            || self.models_error.is_some()
+                                            || self.session_loading
+                                            || (self
+                                                .composer_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .is_empty()
+                                                && self.pending_attachments.is_empty()),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_current_message(window, cx);
+                                    }))
+                            }),
+                    ),
             );
 
-        composer_box =
-            composer_box.child(div().text_xs().text_color(theme.muted_foreground).child(
-                if self.models_loading {
-                    "正在加载可用模型…"
-                } else if self.models_error.is_some() {
-                    "模型列表加载失败，请重试；已输入的任务会保留"
-                } else if self.models.is_empty() {
-                    "先在设置中配置模型，再开始开发任务"
-                } else {
-                    "Enter 执行 · Shift + Enter 换行 · 使用当前工作区"
-                },
-            ));
         if self.models_error.is_some() {
             composer_box = composer_box.child(
                 Button::new("retry-models")
                     .secondary()
-                    .small()
+                    .xsmall()
+                    .icon(Icon::new(IconName::RefreshCw).xsmall())
                     .label("重新加载模型")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_models(cx))),
             );
         }
-        h_flex()
+
+        let composer_wrap = div()
+            .w_full()
+            .max_w(px(900.))
+            .mx_auto()
+            .px_6()
+            .pb_3p5()
+            .pt_1()
+            .child(composer_box);
+
+        let mut workspace_row = h_flex()
             .flex_1()
             .h_full()
             .min_h_0()
             .min_w_0()
             .items_start()
             .overflow_hidden()
-            .child(root.child(div().px_5().child(composer_box)))
-            .child(self.render_workspace_context(cx))
+            .child(root.child(composer_wrap));
+
+        if self.inspector_visible {
+            workspace_row = workspace_row.child(self.render_workspace_inspector(cx));
+        }
+        workspace_row
+    }
+
+    fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let primary_root = self
+            .workspace_context
+            .roots
+            .first()
+            .map(|r| abbreviate_home(r))
+            .unwrap_or_else(|| "未绑定目录".into());
+
+        let (feishu_label, feishu_color) = match self.feishu_status.state.as_str() {
+            "connected" => ("飞书在线", theme.success),
+            "connecting" | "reconnecting" => ("飞书重连中", theme.warning),
+            "error" => ("飞书异常", theme.danger),
+            _ => ("飞书未启用", theme.muted_foreground),
+        };
+
+        let total_usage = self.current_vm.total_usage();
+        let tool_count = self.current_vm.tool_call_count();
+
+        let mut left = h_flex()
+            .items_center()
+            .gap_3()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.foreground)
+                    .child(
+                        Icon::new(IconName::FolderOpen)
+                            .xsmall()
+                            .text_color(theme.primary),
+                    )
+                    .child(div().font_medium().child(self.active_project_name())),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(primary_root),
+            );
+
+        if self.git_status.is_repo && !self.git_status.branch.is_empty() {
+            let dirty = self.git_status.files.len();
+            let git_color = if dirty > 0 {
+                theme.warning
+            } else {
+                theme.success
+            };
+            left = left.child(
+                h_flex()
+                    .id("statusbar-git")
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_sm()
+                    .bg(git_color.opacity(0.14))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_medium()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(if self.is_dark {
+                        git_color
+                    } else {
+                        theme.foreground
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_page = ActivePage::Chat;
+                        this.inspector_visible = true;
+                        this.inspector_tab = InspectorTab::Changes;
+                        this.refresh_git_status(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(IconName::GitBranch)
+                            .xsmall()
+                            .text_color(git_color),
+                    )
+                    .child(if dirty > 0 {
+                        format!("{} *{}", self.git_status.branch, dirty)
+                    } else {
+                        self.git_status.branch.clone()
+                    }),
+            );
+        }
+
+        left = left.child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(feishu_color)
+                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(feishu_color))
+                .child(feishu_label),
+        );
+
+        let mut right = h_flex().items_center().gap_2p5().flex_shrink_0();
+        if tool_count > 0 {
+            right = right.child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{tool_count} tools")),
+            );
+        }
+        if total_usage.total_tokens > 0 {
+            right = right.child(
+                div()
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{} tok", total_usage.total_tokens)),
+            );
+        }
+        right = right
+            .child(
+                Button::new("theme-toggle-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(
+                        Icon::new(if self.is_dark {
+                            IconName::Sun
+                        } else {
+                            IconName::Moon
+                        })
+                        .xsmall(),
+                    )
+                    .label(if self.is_dark { "浅色" } else { "深色" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.is_dark = !this.is_dark;
+                        let mode = if this.is_dark {
+                            ThemeMode::Dark
+                        } else {
+                            ThemeMode::Light
+                        };
+                        Theme::change(mode, Some(window), cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("statusbar-settings-btn")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Settings).xsmall())
+                    .label("设置")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_page = ActivePage::Settings;
+                        this.refresh_management_tabs(cx);
+                        cx.notify();
+                    })),
+            );
+
+        h_flex()
+            .w_full()
+            .h(px(28.))
+            .flex_shrink_0()
+            .justify_between()
+            .items_center()
+            .px_3()
+            .bg(theme.sidebar)
+            .border_t_1()
+            .border_color(theme.border)
+            .child(left)
+            .child(right)
     }
 
     fn render_settings_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2270,10 +4057,11 @@ impl TukaApp {
             .bg(bg)
             .child(
                 h_flex()
+                    .h(px(46.))
+                    .flex_shrink_0()
                     .justify_between()
                     .items_center()
-                    .px_5()
-                    .py_3()
+                    .px_4()
                     .border_b_1()
                     .border_color(border)
                     .child(tab_nav)
@@ -2281,7 +4069,7 @@ impl TukaApp {
                         Button::new("back-to-chat-btn")
                             .secondary()
                             .small()
-                            .label("返回对话")
+                            .label("返回工作台")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_page = ActivePage::Chat;
                                 cx.notify();
@@ -2293,7 +4081,7 @@ impl TukaApp {
                     .id("settings-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(
                         v_flex()
                             .w_full()
@@ -2314,12 +4102,18 @@ impl TukaApp {
                                         div()
                                             .text_sm()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("按你的工作方式，配置 Tuka。"),
+                                            .child("按你的开发工作流配置 Tuka。"),
                                     ),
                             )
                             .child(body),
                     ),
             )
+    }
+}
+
+impl Focusable for TukaApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
@@ -2353,12 +4147,32 @@ impl Render for TukaApp {
             self.composer_input
                 .update(cx, |s, cx| s.set_value(text, window, cx));
         }
+        if let Some(insert_text) = self.pending_composer_insert.take() {
+            let current = self.composer_input.read(cx).value().to_string();
+            let next = if current.trim().is_empty() {
+                insert_text
+            } else {
+                format!("{current}\n{insert_text}")
+            };
+            self.composer_input
+                .update(cx, |s, cx| s.set_value(next, window, cx));
+        }
+        if self.scroll_to_bottom_pending {
+            self.scroll_to_bottom_pending = false;
+            let scroll = self.timeline_scroll.clone();
+            window.on_next_frame(move |window, _| {
+                scroll.scroll_to_bottom();
+                window.refresh();
+            });
+        }
+
         let mut content = v_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .h_full()
             .overflow_hidden();
+
         if let Some((ref msg, is_err)) = self.banner_message {
             content = content.child(
                 h_flex()
@@ -2391,7 +4205,7 @@ impl Render for TukaApp {
                         Button::new("dismiss-banner")
                             .ghost()
                             .xsmall()
-                            .label("关闭")
+                            .icon(Icon::new(IconName::X).xsmall())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.banner_message = None;
                                 cx.notify();
@@ -2405,11 +4219,47 @@ impl Render for TukaApp {
             ActivePage::Settings => self.render_settings_workspace(cx).into_any_element(),
             ActivePage::Projects => self.render_project_editor(cx).into_any_element(),
         });
-        h_flex()
+
+        let mut main_area = h_flex().flex_1().min_h_0().min_w_0().overflow_hidden();
+        if self.sidebar_visible {
+            main_area = main_area.child(self.render_sidebar(cx));
+        }
+        main_area = main_area.child(content);
+
+        v_flex()
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_sidebar(cx))
-            .child(content)
+            .on_action(cx.listener(|this, _: &NewTask, _, cx| {
+                this.start_new_chat(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.sidebar_visible = !this.sidebar_visible;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
+                this.inspector_visible = !this.inspector_visible;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.active_page = ActivePage::Settings;
+                this.refresh_management_tabs(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CancelRun, _, cx| {
+                if this.current_vm.running {
+                    this.cancel_current_run(cx);
+                } else if this.diff_fullscreen {
+                    this.diff_fullscreen = false;
+                    cx.notify();
+                } else if !this.selected_diff_path.is_empty() {
+                    this.selected_diff_path.clear();
+                    this.selected_diff = None;
+                    cx.notify();
+                }
+            }))
+            .child(main_area)
+            .child(self.render_status_bar(cx))
     }
 }

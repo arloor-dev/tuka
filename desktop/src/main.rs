@@ -8,9 +8,13 @@ mod ui;
 use crate::api::client::ApiClient;
 use crate::sidecar::SidecarManager;
 use crate::tray::{TrayCommand, setup_tray};
-use crate::ui::app_shell::TukaApp;
-use gpui::{AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use gpui_component::Root;
+use crate::ui::app_shell::{
+    CancelRun, NewTask, OpenSettings, ToggleInspector, ToggleSidebar, TukaApp,
+};
+use gpui::{
+    AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
+use gpui_component::{Root, Theme, ThemeMode};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -39,7 +43,7 @@ fn main() {
     let quitting = Arc::new(AtomicBool::new(false));
     let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
 
-    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);
     let sidecar_for_run = sidecar.clone();
     let quitting_for_run = quitting.clone();
 
@@ -49,18 +53,25 @@ fn main() {
 
     app.run(move |cx| {
         gpui_component::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-n", NewTask, None),
+            KeyBinding::new("cmd-b", ToggleSidebar, None),
+            KeyBinding::new("cmd-i", ToggleInspector, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("escape", CancelRun, None),
+        ]);
 
         if let Some(tray_handle) = setup_tray(tray_tx) {
             cx.set_global(tray_handle);
         }
 
-        let bounds = Bounds::centered(None, size(px(1220.), px(820.)), cx);
+        let bounds = Bounds::centered(None, size(px(1340.), px(860.)), cx);
         let quitting_close = quitting_for_run.clone();
         let window_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(960.), px(640.))),
+            window_min_size: Some(size(px(980.), px(640.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Tuka".into()),
+                title: Some("Tuka — Coding Agent".into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
@@ -68,6 +79,7 @@ fn main() {
         };
 
         let _ = cx.open_window(window_opts, |window, cx| {
+            Theme::change(ThemeMode::Dark, Some(window), cx);
             // Closing the main window minimizes Tuka to the macOS menu bar tray,
             // keeping tukad, Feishu WebSocket long-connection, and scheduled tasks alive.
             window.on_window_should_close(cx, move |_window, cx| {

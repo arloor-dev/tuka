@@ -83,4 +83,30 @@ func TestProjectRunSnapshotAndOwnership(t *testing.T) {
 	if response.Code != 404 {
 		t.Fatalf("project exposed to another user: %d", response.Code)
 	}
+
+	// Git status endpoint respects project ownership and works for non-repo roots.
+	request = httptest.NewRequest(http.MethodGet, "/api/chat/workspace/git?projectId="+p.ID, nil)
+	setTestIdentity(request, "test-user")
+	response = httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != 200 {
+		t.Fatalf("git status failed: %d %s", response.Code, response.Body.String())
+	}
+
+	// Delete project rejects other user and succeeds for owner.
+	request = httptest.NewRequest(http.MethodDelete, "/api/chat/projects/"+other.ID, nil)
+	setTestIdentity(request, "other-user")
+	response = httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != 404 {
+		t.Fatalf("other user deleted project: %d", response.Code)
+	}
+
+	request = httptest.NewRequest(http.MethodDelete, "/api/chat/projects/"+other.ID, nil)
+	setTestIdentity(request, "test-user")
+	response = httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != 200 {
+		t.Fatalf("delete project failed: %d %s", response.Code, response.Body.String())
+	}
 }

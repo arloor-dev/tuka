@@ -26,6 +26,19 @@ func (s *Server) projects(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"projects": projects})
 		return
 	}
+	if r.Method == http.MethodDelete {
+		err := s.cfg.Projects.Delete(r.Context(), user, r.PathValue("projectID"))
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, 404, "not_found", "Project 不存在")
+			return
+		}
+		if err != nil {
+			s.internalError(w, "delete project", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+		return
+	}
 	var input struct {
 		Name  string   `json:"name"`
 		Roots []string `json:"roots"`
@@ -46,30 +59,68 @@ func (s *Server) projects(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"project": p})
 }
 
-func (s *Server) workspaceContext(w http.ResponseWriter, r *http.Request) {
-	user, ok := s.userID(w, r)
-	if !ok {
-		return
-	}
+func (s *Server) resolveWorkspaceRoots(w http.ResponseWriter, r *http.Request, user string) ([]string, bool) {
 	roots := []string{s.cfg.WorkspaceDir}
 	if sid := r.URL.Query().Get("sessionId"); sid != "" {
 		sess, err := s.storedSession(r.Context(), user, sid)
 		if err != nil {
 			s.writeSessionLookupError(w, "workspace session", err)
-			return
+			return nil, false
 		}
 		roots = workspace.SessionRoots(sess.State(), s.cfg.WorkspaceDir)
 	} else if id := r.URL.Query().Get("projectId"); id != "" {
 		if s.cfg.Projects == nil {
 			writeError(w, 503, "unavailable", "Project 服务未启用")
-			return
+			return nil, false
 		}
 		p, err := s.cfg.Projects.Get(r.Context(), user, id)
 		if err != nil {
 			writeError(w, 404, "not_found", "Project 不存在")
-			return
+			return nil, false
 		}
 		roots = p.Roots
 	}
+	return roots, true
+}
+
+func (s *Server) workspaceContext(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.userID(w, r)
+	if !ok {
+		return
+	}
+	roots, ok := s.resolveWorkspaceRoots(w, r, user)
+	if !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, s.cfg.WorkspaceLoader.Load(roots))
+}
+
+func (s *Server) workspaceGitStatus(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.userID(w, r)
+	if !ok {
+		return
+	}
+	roots, ok := s.resolveWorkspaceRoots(w, r, user)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, workspace.LoadGitStatus(r.Context(), roots))
+}
+
+func (s *Server) workspaceGitDiff(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.userID(w, r)
+	if !ok {
+		return
+	}
+	roots, ok := s.resolveWorkspaceRoots(w, r, user)
+	if !ok {
+		return
+	}
+	filePath := r.URL.Query().Get("path")
+	diff, err := workspace.LoadGitDiff(r.Context(), roots, filePath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, diff)
 }

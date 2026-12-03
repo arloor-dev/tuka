@@ -433,6 +433,57 @@ pub struct WorkspaceSkill {
     pub path: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFileChange {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub added: i32,
+    #[serde(default)]
+    pub removed: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitStatus {
+    #[serde(default)]
+    pub is_repo: bool,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub ahead: i32,
+    #[serde(default)]
+    pub behind: i32,
+    #[serde(default)]
+    pub files: Vec<GitFileChange>,
+    #[serde(default)]
+    pub total_added: i32,
+    #[serde(default)]
+    pub total_removed: i32,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitDiff {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub diff: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::ModelsResponse;

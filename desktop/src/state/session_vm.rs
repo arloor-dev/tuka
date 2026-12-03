@@ -28,6 +28,13 @@ pub struct ToolCallItem {
     pub completed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TouchedFileItem {
+    pub path: String,
+    pub op: String,
+    pub count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostedToolStatusItem {
     pub call_id: String,
@@ -144,6 +151,115 @@ impl SessionViewModel {
         self.turns.retain(|t| !t.partial);
         self.partial_by_response.clear();
         self.rebuild_tool_index();
+    }
+
+    /// Returns files modified or written by the agent during this session in order of first touch.
+    pub fn touched_files(&self) -> Vec<TouchedFileItem> {
+        let mut order: Vec<String> = Vec::new();
+        let mut stats: HashMap<String, (String, usize)> = HashMap::new();
+        for turn in &self.turns {
+            for tc in &turn.tool_calls {
+                if tc.name != "Edit" && tc.name != "Write" {
+                    continue;
+                }
+                let path = tc
+                    .args
+                    .as_ref()
+                    .and_then(|a| a.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if path.is_empty() {
+                    continue;
+                }
+                if let Some(entry) = stats.get_mut(path) {
+                    entry.0 = tc.name.clone();
+                    entry.1 += 1;
+                } else {
+                    order.push(path.to_string());
+                    stats.insert(path.to_string(), (tc.name.clone(), 1));
+                }
+            }
+        }
+        order
+            .into_iter()
+            .filter_map(|path| {
+                stats
+                    .remove(&path)
+                    .map(|(op, count)| TouchedFileItem { path, op, count })
+            })
+            .collect()
+    }
+
+    /// Aggregates token usage across all turns in this session.
+    pub fn total_usage(&self) -> UsageView {
+        let mut total = UsageView::default();
+        for turn in &self.turns {
+            if let Some(u) = &turn.usage {
+                total.input_tokens += u.input_tokens;
+                total.output_tokens += u.output_tokens;
+                total.thinking_tokens += u.thinking_tokens;
+                total.cached_tokens += u.cached_tokens;
+                total.cache_write_tokens += u.cache_write_tokens;
+                total.total_tokens += u.total_tokens;
+            }
+        }
+        total
+    }
+
+    /// Counts total tool invocations across the session.
+    pub fn tool_call_count(&self) -> usize {
+        self.turns.iter().map(|t| t.tool_calls.len()).sum()
+    }
+
+    /// Returns a live human-readable activity description for the currently running task.
+    pub fn active_status_label(&self) -> String {
+        if !self.running {
+            return String::new();
+        }
+        for turn in self.turns.iter().rev() {
+            if turn.is_user() {
+                break;
+            }
+            if let Some(tc) = turn.tool_calls.iter().rev().find(|c| !c.completed) {
+                let target = tc
+                    .args
+                    .as_ref()
+                    .and_then(|a| {
+                        a.get("command")
+                            .or_else(|| a.get("path"))
+                            .or_else(|| a.get("pattern"))
+                            .or_else(|| a.get("query"))
+                            .or_else(|| a.get("url"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("");
+                let short: String = target.chars().take(48).collect();
+                let verb = match tc.name.as_str() {
+                    "bash" | "bash_session" => "正在执行命令",
+                    "Edit" => "正在编辑文件",
+                    "Write" => "正在写入文件",
+                    "Read" => "正在读取文件",
+                    "Grep" => "正在检索代码",
+                    "Glob" => "正在查找文件",
+                    other => other,
+                };
+                return if short.is_empty() {
+                    format!("{verb}…")
+                } else {
+                    format!("{verb}: {short}")
+                };
+            }
+            if turn.partial {
+                if !turn.markdown.raw_text().is_empty() {
+                    return "正在撰写结论与代码说明…".into();
+                }
+                if !turn.thinking.is_empty() {
+                    return "正在推理与规划改动…".into();
+                }
+            }
+        }
+        "正在分析任务与仓库上下文…".into()
     }
 
     pub fn apply_event(&mut self, event: &EventView) {
@@ -724,5 +840,63 @@ mod tests {
             Some(json!({"content": "B"}))
         );
         assert!(vm.turns[0].tool_calls.iter().all(|c| c.completed));
+    }
+
+    #[test]
+    fn summarizes_touched_files_usage_and_active_status() {
+        let mut vm = SessionViewModel::new("s3");
+        vm.running = true;
+        let mut tc_ev = make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![
+                EventPart {
+                    part_type: "tool_call".into(),
+                    name: "Edit".into(),
+                    call_id: "c1".into(),
+                    args: Some(
+                        json!({"path": "src/main.rs", "old_string": "a", "new_string": "b"}),
+                    ),
+                    ..text_part("")
+                },
+                EventPart {
+                    part_type: "tool_call".into(),
+                    name: "Write".into(),
+                    call_id: "c2".into(),
+                    args: Some(json!({"path": "src/new.rs", "content": "fn f() {}"})),
+                    ..text_part("")
+                },
+                EventPart {
+                    part_type: "tool_call".into(),
+                    name: "bash".into(),
+                    call_id: "c3".into(),
+                    args: Some(json!({"command": "cargo test --offline"})),
+                    ..text_part("")
+                },
+            ],
+        );
+        tc_ev.usage = Some(UsageView {
+            input_tokens: 100,
+            output_tokens: 50,
+            cached_tokens: 20,
+            total_tokens: 150,
+            ..UsageView::default()
+        });
+        vm.apply_event(&tc_ev);
+
+        assert_eq!(vm.tool_call_count(), 3);
+        assert_eq!(vm.total_usage().total_tokens, 150);
+        assert!(vm.active_status_label().contains("cargo test"));
+
+        let touched = vm.touched_files();
+        assert_eq!(touched.len(), 2);
+        assert_eq!(touched[0].path, "src/main.rs");
+        assert_eq!(touched[0].op, "Edit");
+        assert_eq!(touched[1].path, "src/new.rs");
+        assert_eq!(touched[1].op, "Write");
     }
 }
