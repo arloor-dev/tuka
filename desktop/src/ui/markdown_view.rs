@@ -659,6 +659,24 @@ fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
     path.starts_with(root).then_some(url)
 }
 
+// Parentheses immediately surrounding a link share its flex item, so line
+// wrapping can move the entire citation while the link stays independently focusable.
+fn link_parentheses(spans: &[InlineSpan], index: usize) -> (&str, &str) {
+    if !matches!(spans.get(index), Some(InlineSpan::Link { .. })) {
+        return ("", "");
+    }
+    let before = index.checked_sub(1).and_then(|i| spans.get(i));
+    let after = spans.get(index + 1);
+    if let (Some(InlineSpan::Text(left)), Some(InlineSpan::Text(right))) = (before, after) {
+        for (open, close) in [("(", ")"), ("（", "）")] {
+            if left.ends_with(open) && right.starts_with(close) {
+                return (open, close);
+            }
+        }
+    }
+    ("", "")
+}
+
 fn render_inline_spans(
     block_id: &str,
     spans: &[InlineSpan],
@@ -702,6 +720,18 @@ fn render_inline_spans(
             | InlineSpan::Strong(t)
             | InlineSpan::Emphasis(t)
             | InlineSpan::Strikethrough(t) => {
+                let mut text = t.as_str();
+                if matches!(span, InlineSpan::Text(_)) {
+                    let (_, prefix) = idx
+                        .checked_sub(1)
+                        .map(|i| link_parentheses(spans, i))
+                        .unwrap_or_default();
+                    let (suffix, _) = link_parentheses(spans, idx + 1);
+                    text = &text[prefix.len()..text.len() - suffix.len()];
+                    if text.is_empty() {
+                        continue;
+                    }
+                }
                 let item = match span {
                     InlineSpan::Strong(_) => span_box().font_semibold(),
                     InlineSpan::Emphasis(_) => span_box().italic(),
@@ -714,11 +744,11 @@ fn render_inline_spans(
                     row = row.child(
                         item.id(named_id(format!("{block_id}:span:{idx}")))
                             .role(Role::Label)
-                            .aria_label(t.clone())
-                            .child(t.clone()),
+                            .aria_label(text.to_owned())
+                            .child(text.to_owned()),
                     );
                 } else {
-                    row = row.child(item.child(t.clone()));
+                    row = row.child(item.child(text.to_owned()));
                 }
             }
             InlineSpan::Code(code) => {
@@ -765,30 +795,42 @@ fn render_inline_spans(
                 } else {
                     label.clone()
                 };
-                row = row.child(
-                    span_box()
-                        .id(named_id(format!("{block_id}:link:{idx}")))
-                        .role(Role::Link)
-                        .aria_label(spoken_label)
-                        .aria_description(url.clone())
-                        .focusable()
-                        .tab_stop(true)
-                        .rounded_sm()
-                        .focus_visible(|s| s.bg(theme.ring.opacity(0.15)))
-                        .text_color(theme.link)
-                        .underline()
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&target_click);
-                        })
-                        .on_key_down(move |event, _, cx| {
-                            if is_activation_key(event) {
-                                cx.stop_propagation();
-                                cx.open_url(&target_key);
-                            }
-                        })
-                        .child(label.clone()),
-                );
+                let link = span_box()
+                    .id(named_id(format!("{block_id}:link:{idx}")))
+                    .role(Role::Link)
+                    .aria_label(spoken_label)
+                    .aria_description(url.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .rounded_sm()
+                    .focus_visible(|s| s.bg(theme.ring.opacity(0.15)))
+                    .text_color(theme.link)
+                    .underline()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&target_click);
+                    })
+                    .on_key_down(move |event, _, cx| {
+                        if is_activation_key(event) {
+                            cx.stop_propagation();
+                            cx.open_url(&target_key);
+                        }
+                    })
+                    .child(label.clone());
+                let (open, close) = link_parentheses(spans, idx);
+                if open.is_empty() {
+                    row = row.child(link);
+                } else {
+                    row = row.child(
+                        h_flex()
+                            .items_baseline()
+                            .min_w_0()
+                            .max_w_full()
+                            .child(div().flex_none().child(open.to_owned()))
+                            .child(link)
+                            .child(div().flex_none().child(close.to_owned())),
+                    );
+                }
             }
             InlineSpan::Image { alt, url } => {
                 let shown = if alt.is_empty() {
@@ -836,6 +878,26 @@ fn render_inline_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parenthesized_citations_wrap_as_one_item() {
+        for (open, domain, close) in [
+            ("(", "statusgator.com", ")"),
+            ("（", "discuss.ai.google.dev", "）"),
+        ] {
+            let markdown = format!("再试。{open}[{domain}](https://{domain}){close}后文");
+            let doc = IncrementalMarkdownDoc::from_complete(&markdown);
+            let Some(MdBlock::Paragraph { spans }) = doc
+                .committed_blocks()
+                .first()
+                .or_else(|| doc.tail_blocks().first())
+            else {
+                panic!("expected paragraph")
+            };
+            assert_eq!(link_parentheses(spans, 1), (open, close));
+            assert_eq!(link_parentheses(spans, 0), ("", ""));
+        }
+    }
 
     #[test]
     fn resolves_workspace_image_names_from_markdown() {
