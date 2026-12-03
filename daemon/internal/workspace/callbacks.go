@@ -36,13 +36,7 @@ func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) 
 	}
 	key := ""
 	switch t.Name() {
-	case "bash", "bash_session":
-		if t.Name() == "bash_session" {
-			action, _ := args["action"].(string)
-			if action != "start" {
-				return nil, nil
-			}
-		}
+	case "shell":
 		key = "working_directory"
 	case "Read", "Write", "Edit", "Grep", "Glob":
 		key = "path"

@@ -83,7 +83,7 @@ func (s *Source) LoadFrontmatter(ctx context.Context, name string) (*skill.Front
 }
 
 // LoadInstructions returns the skill's Markdown body, appending the local
-// skill directory when scripts or assets exist so bash can run them directly.
+// skill directory when scripts or assets exist so shell can run them directly.
 func (s *Source) LoadInstructions(ctx context.Context, name string) (string, error) {
 	record, err := s.get(ctx, name)
 	if err != nil {
@@ -93,7 +93,7 @@ func (s *Source) LoadInstructions(ctx context.Context, name string) (string, err
 		return record.Instructions, nil
 	}
 	return strings.TrimRight(record.Instructions, "\n") +
-		"\n\n---\nLocal skill directory (accessible via bash): `" + record.Directory + "`\n", nil
+		"\n\n---\nLocal skill directory (accessible via shell): `" + record.Directory + "`\n", nil
 }
 
 // LoadResource opens a skill's auxiliary resource directly from disk.

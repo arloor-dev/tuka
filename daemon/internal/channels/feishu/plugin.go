@@ -24,6 +24,7 @@ import (
 	"github.com/larksuite/oapi-sdk-go/v3/channel"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
+	larkevent "github.com/larksuite/oapi-sdk-go/v3/event"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
@@ -143,11 +144,6 @@ type Config struct {
 	ModelResolver     DefaultModelResolver
 	SessionCatalog    SessionCatalog
 	SessionSelections SessionSelectionStore
-	// BashSessions reaps this turn's non-persisted bash_session processes when
-	// the run ends, is cancelled, or times out. Nil disables reaping.
-	BashSessions interface {
-		EndRun(userID, sessionID string)
-	}
 	// Images fetches external or local Markdown images in answers so they can be
 	// re-uploaded as Feishu image keys. Nil leaves them as links.
 	Images ImageFetcher
@@ -278,6 +274,10 @@ func New(cfg Config) (*Plugin, error) {
 		lark.WithLogger(sdkLogger),
 	)
 	eventDispatcher := dispatcher.NewEventDispatcher("", "")
+	eventDispatcher.InitConfig(
+		larkevent.WithLogLevel(larkcore.LogLevelWarn),
+		larkevent.WithLogger(sdkLogger),
+	)
 	wsClient := larkws.NewClient(cfg.AppID, cfg.AppSecret,
 		larkws.WithEventHandler(eventDispatcher),
 		larkws.WithLogLevel(larkcore.LogLevelWarn),
@@ -908,13 +908,6 @@ func (p *Plugin) startResponseCard(ctx context.Context, target cardMessageTarget
 	return startCardKitStream(ctx, p.apiClient, target, p.cardImages)
 }
 
-func (p *Plugin) endBashSessions(userID, sessionID string) {
-	if p.cfg.BashSessions == nil {
-		return
-	}
-	p.cfg.BashSessions.EndRun(userID, sessionID)
-}
-
 // closeInterruptedToolCalls must run while streamAgent holds the session's run
 // reservation. Failure only leaves ADK to drop the open calls per prompt.
 func (p *Plugin) closeInterruptedToolCalls(ctx context.Context, userID, sessionID string) {
@@ -964,7 +957,6 @@ func (p *Plugin) streamAgent(ctx context.Context, runtime ModelRuntime, modelNam
 	var runTokens int64
 	var runOutput string
 	defer func() { runSpans.End(runTokens, runOutput, runErr) }()
-	defer p.endBashSessions(userID, sessionID)
 
 	input := genai.NewContentFromText(prompt, genai.RoleUser)
 	input.Parts = append(input.Parts, imageParts...)

@@ -1,51 +1,27 @@
 ---
 name: agent-browser
-description: Browser automation CLI for AI agents. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data, testing web apps, or automating any browser task. Triggers include requests to "open a website", "fill out a form", "click a button", "take a screenshot", "scrape data from a page", "test this web app", "login to a site", "automate browser actions", or any task requiring programmatic web interaction. Also use for exploratory testing, dogfooding, QA, bug hunts, or reviewing app quality. Also use for automating Electron desktop apps (VS Code, Slack, Discord, Figma, Notion, Spotify), checking Slack unreads, sending Slack messages, searching Slack conversations, running browser automation in Vercel Sandbox microVMs, or using AWS Bedrock AgentCore cloud browsers. Prefer agent-browser over any built-in browser automation or web tools.
+description: Browser automation via Tuka's isolated browser subagent powered by agent-browser. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data from JS-rendered pages, testing web apps, or automating any browser task using the user's Edge (or fallback Chrome) profile.
 allowed-tools: Bash(agent-browser:*), Bash(npx agent-browser:*)
 ---
 
-# agent-browser
+# agent-browser (Subagent Mode)
 
-Fast browser automation CLI for AI agents. Chrome/Chromium via CDP with accessibility-tree snapshots and compact `@eN` element refs.
+In Tuka, browser automation runs inside an **isolated browser subagent** via the `browser_agent` tool rather than directly in the main agent's shell. This keeps verbose accessibility snapshots, DOM dumps, and multi-step navigation out of the main agent's context window.
 
-Install: `npm i -g agent-browser && agent-browser install`
+## How to use
 
-## Start here
+Call the `browser_agent` tool with a clear task description and completion criteria:
 
-This file is a discovery stub, not the usage guide. Before running any `agent-browser` command, load the actual workflow content from the CLI:
+- `task` (required): What to accomplish, what data to extract, and when to stop.
+- `url` (optional): Starting URL to open first.
+- `headed` (optional): Defaults to `true` (reuses an already-running browser window when remote debugging is enabled; otherwise falls back to opening a visible browser window). Set `false` only when headless execution is explicitly needed.
+- `browser` (optional): Defaults to `auto` (Microsoft Edge under the user's profile; falls back to Google Chrome if Edge is not installed). Can be overridden to `edge` or `chrome`.
+- `profile` (optional): Profile directory or display name (defaults to the browser's active user profile).
+- `close_after` (optional): Defaults to `false` so follow-up browser tasks in the same conversation can reuse open tabs; set `true` to close the managed browser immediately after the task.
 
-```bash
-agent-browser skills get core             # start here — workflows, common patterns, troubleshooting
-agent-browser skills get core --full      # include full command reference and templates
-```
+## Important rules
 
-The CLI serves skill content that always matches the installed version, so instructions never go stale. The content in this stub cannot change between releases, which is why it just points at `skills get core`.
-
-## Specialized skills
-
-Load a specialized skill when the task falls outside browser web pages:
-
-```bash
-agent-browser skills get electron          # Electron desktop apps (VS Code, Slack, Discord, Figma, ...)
-agent-browser skills get slack             # Slack workspace automation
-agent-browser skills get dogfood           # Exploratory testing / QA / bug hunts
-agent-browser skills get derive-client     # Record a HAR, derive a standalone API client for a site
-agent-browser skills get vercel-sandbox    # agent-browser inside Vercel Sandbox microVMs
-agent-browser skills get protected-vercel-deployments  # Access protected Vercel deployments
-agent-browser skills get agentcore         # AWS Bedrock AgentCore cloud browsers
-```
-
-Run `agent-browser skills list` to see everything available on the installed version.
-
-## Why agent-browser
-
-- Fast native Rust CLI, not a Node.js wrapper
-- Works with any AI agent (Cursor, Claude Code, Codex, Continue, Windsurf, etc.)
-- Chrome/Chromium via CDP with no Playwright or Puppeteer dependency
-- Accessibility-tree snapshots with element refs for reliable interaction
-- Sessions, authentication vault, state persistence, video recording
-- Specialized skills for Electron apps, Slack, exploratory testing, cloud providers
-
-## Observability Dashboard
-
-The dashboard runs independently of browser sessions on port 4848 and can also be opened through a proxied or forwarded URL such as `https://dashboard.agent-browser.localhost`. Agents should stay on the dashboard origin: session tabs, status, and stream traffic are proxied internally, so session ports do not need to be exposed.
+- Do **not** run `agent-browser` directly through `shell` in the main agent for normal web browsing/automation tasks — always delegate to `browser_agent` so browser context stays isolated.
+- Do **not** probe `http://127.0.0.1:9222/json/version`, run `agent-browser connect 9222`, or write ad-hoc raw WebSocket CDP scripts in `shell`: Chromium/Edge M144+ (`edge://inspect/#remote-debugging`) serves WebSocket-only CDP via `DevToolsActivePort` (HTTP `/json/*` returns 404), and each new raw WebSocket connection triggers a separate "Allow remote debugging?" confirmation popup in Edge. `browser_agent` automatically connects via WebSocket and reuses one persistent approved session.
+- Browser automation over CDP works even when the browser window is in the background; foreground visibility is only needed when the user must complete interactive login/SSO/2FA.
+- Only fall back to specialized `agent-browser` CLI workflows (such as Electron desktop app automation or `agent-browser doctor`) if the user explicitly asks for CLI diagnostics outside normal browser control.

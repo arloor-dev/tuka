@@ -21,12 +21,23 @@ func TestContextScopePrecedenceAndProgressiveSkills(t *testing.T) {
 		filepath.Join(home, ".codex", "AGENTS.md"):                             "codex-user-rule",
 		filepath.Join(home, ".codex", "skills", ".system", "core", "SKILL.md"): "---\nname: core\ndescription: large skill body\n---\n" + strings.Repeat("BODY_CANARY", 10000),
 		filepath.Join(home, ".agents", "AGENTS.md"):                            "user-rule",
+		filepath.Join(home, ".tuka", "TUKA.md"):                                "tuka-user-rule",
+		filepath.Join(home, ".tuka", "skills", ".system", "sys", "SKILL.md"):   "---\nname: sys\ndescription: tuka system skill\n---\nTUKA_SYS_BODY",
+		filepath.Join(home, ".tuka", "skills", "deploy", "SKILL.md"):           "---\nname: deploy\ndescription: tuka user deploy\n---\nTUKA_USER_SKILL_BODY",
+		filepath.Join(home, ".agents", "skills", "deploy", "SKILL.md"):         "---\nname: deploy\ndescription: agents user deploy\n---\nAGENTS_USER_SKILL_BODY",
 		filepath.Join(base, "AGENTS.md"):                                       "parent-rule",
+		filepath.Join(base, "TUKA.md"):                                         "parent-tuka-rule",
+		filepath.Join(base, ".tuka", "TUKA.md"):                                "parent-dot-tuka-rule",
 		filepath.Join(root, "AGENTS.md"):                                       "repo-rule",
+		filepath.Join(root, "TUKA.md"):                                         "repo-tuka-rule",
+		filepath.Join(root, ".tuka", "TUKA.md"):                                "repo-dot-tuka-rule",
 		filepath.Join(root, "sub", "AGENTS.md"):                                "nested-rule",
+		filepath.Join(root, "sub", "TUKA.md"):                                  "nested-tuka-rule",
+		filepath.Join(root, "sub", ".tuka", "TUKA.md"):                         "nested-dot-tuka-rule",
 		filepath.Join(second, "AGENTS.md"):                                     "second-rule",
 		filepath.Join(home, ".agents", "skills", "build", "SKILL.md"):          "---\nname: build\ndescription: user build\n---\nSECRET_SKILL_BODY",
-		filepath.Join(root, ".agents", "skills", "build", "SKILL.md"):          "---\nname: build\ndescription: project build\n---\nPROJECT_SKILL_BODY",
+		filepath.Join(root, ".agents", "skills", "build", "SKILL.md"):          "---\nname: build\ndescription: project agents build\n---\nPROJECT_SKILL_BODY",
+		filepath.Join(root, ".tuka", "skills", "build", "SKILL.md"):            "---\nname: build\ndescription: project tuka build\n---\nPROJECT_TUKA_SKILL_BODY",
 		filepath.Join(root, ".agents", "skills", "broken", "SKILL.md"):         "not a skill",
 	}
 	for path, data := range files {
@@ -40,21 +51,56 @@ func TestContextScopePrecedenceAndProgressiveSkills(t *testing.T) {
 	loader := workspace.Loader{Home: home}
 	c := loader.Load([]string{root, second})
 	prompt := c.Prompt()
-	for _, text := range []string{"user-rule", "parent-rule", "repo-rule", "second-rule"} {
-		if !strings.Contains(prompt, text) {
+	orderedRules := []string{
+		"user-rule",
+		"tuka-user-rule",
+		"parent-rule",
+		"parent-tuka-rule",
+		"parent-dot-tuka-rule",
+		"repo-rule",
+		"repo-tuka-rule",
+		"repo-dot-tuka-rule",
+		"second-rule",
+	}
+	lastIdx := -1
+	for _, text := range orderedRules {
+		idx := strings.Index(prompt, text)
+		if idx < 0 {
 			t.Fatalf("missing %s", text)
 		}
+		if idx <= lastIdx {
+			t.Fatalf("rule %s appeared out of precedence order in prompt", text)
+		}
+		lastIdx = idx
 	}
-	for _, text := range []string{"codex-user-rule", "nested-rule", "SECRET_SKILL_BODY", "PROJECT_SKILL_BODY", "BODY_CANARY"} {
+	for _, text := range []string{
+		"codex-user-rule",
+		"nested-rule",
+		"nested-tuka-rule",
+		"nested-dot-tuka-rule",
+		"SECRET_SKILL_BODY",
+		"PROJECT_SKILL_BODY",
+		"PROJECT_TUKA_SKILL_BODY",
+		"TUKA_USER_SKILL_BODY",
+		"AGENTS_USER_SKILL_BODY",
+		"TUKA_SYS_BODY",
+		"BODY_CANARY",
+	} {
 		if strings.Contains(prompt, text) {
 			t.Fatalf("unexpectedly loaded %s", text)
 		}
 	}
-	if len(c.Skills) != 2 || c.Skills[0].Description != "project build" || c.Skills[1].Name != "core" {
+	if len(c.Skills) != 4 ||
+		c.Skills[0].Name != "build" || c.Skills[0].Description != "project tuka build" ||
+		c.Skills[1].Name != "core" ||
+		c.Skills[2].Name != "deploy" || c.Skills[2].Description != "tuka user deploy" ||
+		c.Skills[3].Name != "sys" || c.Skills[3].Description != "tuka system skill" {
 		t.Fatalf("skills: %#v", c.Skills)
 	}
-	if strings.Count(prompt, "parent-rule") != 1 {
-		t.Fatal("duplicate ancestor rules")
+	for _, parentRule := range []string{"parent-rule", "parent-tuka-rule", "parent-dot-tuka-rule"} {
+		if strings.Count(prompt, parentRule) != 1 {
+			t.Fatalf("duplicate ancestor rule: %s", parentRule)
+		}
 	}
 	if len(c.Warnings) != 1 {
 		t.Fatalf("warnings: %v", c.Warnings)
@@ -62,8 +108,78 @@ func TestContextScopePrecedenceAndProgressiveSkills(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("updated-rule"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(loader.Load([]string{root}).Prompt(), "updated-rule") {
+	if err := os.WriteFile(filepath.Join(root, ".tuka", "TUKA.md"), []byte("updated-tuka-rule"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := loader.Load([]string{root}).Prompt()
+	if !strings.Contains(reloaded, "updated-rule") || !strings.Contains(reloaded, "updated-tuka-rule") {
 		t.Fatal("context not refreshed")
+	}
+}
+
+func TestContextDeduplicatesSymlinkedAndHomeAncestorTukaInstructions(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "workspace", "app")
+	agentsRule := filepath.Join(home, ".agents", "AGENTS.md")
+	tukaRule := filepath.Join(home, ".tuka", "TUKA.md")
+	for _, dir := range []string{filepath.Dir(agentsRule), filepath.Dir(tukaRule), root} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(agentsRule, []byte("shared-user-rule"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink ~/.tuka/TUKA.md -> ~/.agents/AGENTS.md should not inject duplicate content.
+	if err := os.Symlink(agentsRule, tukaRule); err != nil {
+		t.Fatal(err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := (workspace.Loader{Home: home}).Load([]string{resolvedRoot})
+	if len(c.Instructions) != 1 || c.Instructions[0].Scope != "user" {
+		t.Fatalf("expected deduplicated user instruction, got %#v", c.Instructions)
+	}
+
+	// Replace symlink with a distinct private ~/.tuka/TUKA.md; walking ancestors of a root
+	// inside home must still keep ~/.tuka/TUKA.md loaded only once at user scope.
+	if err := os.Remove(tukaRule); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tukaRule, []byte("private-tuka-user-rule"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c = (workspace.Loader{Home: home}).Load([]string{resolvedRoot})
+	if len(c.Instructions) != 2 {
+		t.Fatalf("expected 2 instructions (shared + private user), got %#v", c.Instructions)
+	}
+	if c.Instructions[0].Scope != "user" || c.Instructions[1].Scope != "user" {
+		t.Fatalf("unexpected scopes: %#v", c.Instructions)
+	}
+	if strings.Count(c.Prompt(), "private-tuka-user-rule") != 1 {
+		t.Fatalf("private user rule duplicated in prompt: %s", c.Prompt())
+	}
+
+	// Symlinked skill directory under ~/.tuka/skills/ should be discovered cleanly.
+	externalSkillDir := filepath.Join(t.TempDir(), "mac-computer-use")
+	if err := os.MkdirAll(externalSkillDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(externalSkillDir, "SKILL.md"), []byte("---\nname: mac-computer-use\ndescription: macOS controller\n---\nBODY"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tukaSkillsDir := filepath.Join(home, ".tuka", "skills")
+	if err := os.MkdirAll(tukaSkillsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(externalSkillDir, filepath.Join(tukaSkillsDir, "mac-computer-use")); err != nil {
+		t.Fatal(err)
+	}
+	c = (workspace.Loader{Home: home}).Load([]string{resolvedRoot})
+	if len(c.Skills) != 1 || c.Skills[0].Name != "mac-computer-use" || c.Skills[0].Description != "macOS controller" {
+		t.Fatalf("expected symlinked ~/.tuka/skills entry, got %#v (warnings: %v)", c.Skills, c.Warnings)
 	}
 }
 

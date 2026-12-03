@@ -16,6 +16,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/api"
+	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
@@ -47,9 +48,9 @@ type App struct {
 	feishu       *feishu.Plugin
 	scheduler    *scheduletask.Scheduler
 	memories     *usermemory.Service
-	httpServer   *http.Server
-	bashSessions *webtools.BashService
-	onReady      func(string)
+	httpServer      *http.Server
+	browserSessions *browseragent.Manager
+	onReady         func(string)
 	closers      []func(context.Context)
 	closed       atomic.Bool
 	closeMu      sync.Mutex
@@ -88,7 +89,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = filepath.Dir(databasePath)
 	}
-	bashWorkdir := cfg.Isolation.WorkspaceDir
+	workspaceDir := cfg.Isolation.WorkspaceDir
 	mediaDir := strings.TrimSpace(cfg.Isolation.MediaDir)
 	if mediaDir == "" {
 		mediaDir = filepath.Join(dataDir, "media")
@@ -98,12 +99,12 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		userSkillsDir = filepath.Join(dataDir, "skills", "user")
 	}
 
-	for _, dir := range []string{filepath.Dir(databasePath), bashWorkdir, mediaDir, userSkillsDir} {
+	for _, dir := range []string{filepath.Dir(databasePath), workspaceDir, mediaDir, userSkillsDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return app, fmt.Errorf("create directory %q: %w", dir, err)
 		}
 	}
-	if err := ValidateWorkspaceIsolation(databasePath, bashWorkdir); err != nil {
+	if err := ValidateWorkspaceIsolation(databasePath, workspaceDir); err != nil {
 		return app, err
 	}
 
@@ -114,19 +115,19 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
-	var bashSandboxExecutable string
+	var shellSandboxExecutable string
 	if cfg.Isolation.EnableLandlock {
 		currentExecutable, executableErr := os.Executable()
 		if executableErr != nil {
-			logger.Warn("Landlock unavailable; bash runs without Linux Landlock isolation", "error", executableErr)
+			logger.Warn("Landlock unavailable; shell runs without Linux Landlock isolation", "error", executableErr)
 		} else {
 			probeCtx, cancelProbe := context.WithTimeout(ctx, 5*time.Second)
 			landlockABI, probeErr := processsandbox.Probe(probeCtx, currentExecutable, toolDeniedDirectories)
 			cancelProbe()
 			if probeErr != nil {
-				logger.Warn("Landlock unavailable; bash runs without Linux Landlock isolation", "error", probeErr)
+				logger.Warn("Landlock unavailable; shell runs without Linux Landlock isolation", "error", probeErr)
 			} else {
-				bashSandboxExecutable = currentExecutable
+				shellSandboxExecutable = currentExecutable
 				logger.Info("Landlock filesystem isolation enabled", "abi", landlockABI, "denied_directories", toolDeniedDirectories)
 			}
 		}
@@ -165,7 +166,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		return app, fmt.Errorf("configure projects: %w", err)
 	}
 	home, _ := os.UserHomeDir()
-	workspaceLoader := workspace.Loader{Home: home, Fallback: bashWorkdir, Denied: toolDeniedDirectories}
+	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
 	eventHub := api.NewEventHub()
 
 	modelClient := cfg.HTTPClient
@@ -232,7 +233,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	agentTools, skills, skillService, err := assembleTools(
-		ctx, cfg, bashWorkdir, userSkillsDir, toolDeniedDirectories, bashSandboxExecutable, logger, app,
+		ctx, cfg, workspaceDir, userSkillsDir, toolDeniedDirectories, shellSandboxExecutable, logger,
 	)
 	if err != nil {
 		return app, err
@@ -244,6 +245,25 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			return app, memToolErr
 		}
 		agentTools = append(agentTools, memoryTools...)
+	}
+
+	if cfg.Tools.BrowserAgent {
+		app.browserSessions = browseragent.NewManager(browseragent.ManagerConfig{
+			PreferredBrowser: cfg.Tools.Browser.PreferredBrowser,
+			ExecutablePath:   cfg.Tools.Browser.ExecutablePath,
+			UserDataDir:      cfg.Tools.Browser.UserDataDir,
+			DefaultProfile:   cfg.Tools.Browser.Profile,
+			AgentBrowserBin:  cfg.Tools.Browser.AgentBrowserBin,
+			Logger:           logger,
+		})
+		app.addCloser(func(closeCtx context.Context) {
+			app.browserSessions.Close(closeCtx)
+		})
+		if spec, detectErr := app.browserSessions.DetectBrowser(browseragent.SessionRequest{}); detectErr == nil {
+			logger.Info("browser subagent ready", "browser", spec.Kind, "profile", spec.ProfileDir, "executable", spec.ExecutablePath)
+		} else {
+			logger.Warn("browser subagent browser detection deferred", "error", detectErr)
+		}
 	}
 
 	modelRuntimes := make(map[string]api.ModelRuntime, len(modelStacks))
@@ -260,13 +280,15 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				logger.Info("model-backed web_search ready", "provider", provider, "search_model", searchStack.ModelName)
 			}
 		}
+		var inspectTool tool.Tool
 		var additional []tool.Tool
 		if cfg.Tools.InspectImage {
-			inspectTool, inspectErr := webtools.NewInspectImageTool(webtools.InspectImageConfig{
+			var inspectErr error
+			inspectTool, inspectErr = webtools.NewInspectImageTool(webtools.InspectImageConfig{
 				Model:     stack.AuxiliaryLLM,
 				ModelName: stack.ModelName,
 				Files: webtools.FileServiceConfig{
-					WorkingDirectory:  bashWorkdir,
+					WorkingDirectory:  workspaceDir,
 					DeniedDirectories: toolDeniedDirectories,
 				},
 				MediaReader: mediaStore.ReadByURI,
@@ -275,6 +297,23 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				return app, fmt.Errorf("configure inspect_image: %w", inspectErr)
 			}
 			additional = append(additional, inspectTool)
+		}
+		if app.browserSessions != nil {
+			subLLM := stack.SubagentLLM
+			if subLLM == nil {
+				subLLM = stack.LLM
+			}
+			browserTool, browserErr := browseragent.NewTool(browseragent.ToolConfig{
+				Manager:          app.browserSessions,
+				Model:            subLLM,
+				ModelName:        stack.ModelName,
+				InspectImageTool: inspectTool,
+				Logger:           logger,
+			})
+			if browserErr != nil {
+				return app, fmt.Errorf("configure browser_agent: %w", browserErr)
+			}
+			providerTools = append(providerTools, browserTool)
 		}
 		var skillToolsets []tool.Toolset
 		if skills.builtin != nil || skills.user != nil {
@@ -360,9 +399,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				eventHub.Publish(kind, map[string]any{"sessionId": sessionID, "source": source})
 			},
 		}
-		if app.bashSessions != nil {
-			feishuCfg.BashSessions = app.bashSessions
-		}
 		if app.memories != nil {
 			feishuCfg.Memories = app.memories
 		}
@@ -392,7 +428,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		settings:     settingsStore,
 		feishu:       app.feishu,
 		events:       eventHub,
-		bashSessions: app.bashSessions,
 	}
 	app.scheduler = scheduletask.NewScheduler(scheduleService, schedRunner, logger)
 	app.scheduler.SetOnFinished(func(task scheduletask.Task, status, sessionID, lastError string) {
@@ -420,7 +455,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		MaxConcurrentRuns:  cfg.Limits.MaxConcurrentRuns,
 		RunStartsPerMinute: cfg.Limits.RunStartsPerMinute,
 		AllowedOrigins:     cfg.HTTP.AllowedOrigins,
-		WorkspaceDir:       bashWorkdir,
+		WorkspaceDir:       workspaceDir,
 		Projects:           projectStore,
 		WorkspaceLoader:    workspaceLoader,
 		Media:              mediaStore,
@@ -434,8 +469,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		Schedules:          scheduleService,
 		Images:             imageFetcher,
 	}
-	if app.bashSessions != nil {
-		apiConfig.BashSessions = app.bashSessions
+	if app.browserSessions != nil {
+		apiConfig.BrowserSessions = app.browserSessions
 	}
 	productAPI, err := api.NewServer(apiConfig)
 	if err != nil {
@@ -465,12 +500,11 @@ func (c *compositeImageFetcher) FetchImage(ctx context.Context, rawURL string) (
 func assembleTools(
 	ctx context.Context,
 	cfg Config,
-	bashWorkdir string,
+	workspaceDir string,
 	userSkillsDir string,
 	toolDeniedDirectories []string,
-	bashSandboxExecutable string,
+	shellSandboxExecutable string,
 	logger *slog.Logger,
-	app *App,
 ) ([]tool.Tool, skillSources, *userskill.Service, error) {
 	var agentTools []tool.Tool
 	if cfg.Tools.CurrentTime {
@@ -489,7 +523,7 @@ func assembleTools(
 	}
 	if cfg.Tools.Files {
 		fileTools, err := webtools.NewFileTools(webtools.FileServiceConfig{
-			WorkingDirectory:  bashWorkdir,
+			WorkingDirectory:  workspaceDir,
 			DeniedDirectories: toolDeniedDirectories,
 		})
 		if err != nil {
@@ -521,21 +555,20 @@ func assembleTools(
 	skills.user = userskill.NewSource(userSkillStore, builtinSkillNames, logger)
 	logger.Info("local skills ready", "builtin", builtinSkillNames, "user_dir", userSkillsDir)
 
-	if cfg.Tools.Bash {
-		bashConfig := webtools.BashServiceConfig{WorkingDirectory: bashWorkdir, LocalEnvironment: true}
-		if bashSandboxExecutable != "" {
-			bashConfig.SandboxExecutable = bashSandboxExecutable
-			bashConfig.DeniedDirectories = toolDeniedDirectories
-			bashConfig.AllowedDirectoriesForUser = func(string) []string {
+	if cfg.Tools.Shell {
+		shellConfig := webtools.ShellServiceConfig{WorkingDirectory: workspaceDir, LocalEnvironment: true}
+		if shellSandboxExecutable != "" {
+			shellConfig.SandboxExecutable = shellSandboxExecutable
+			shellConfig.DeniedDirectories = toolDeniedDirectories
+			shellConfig.AllowedDirectoriesForUser = func(string) []string {
 				return []string{userSkillStore.Root()}
 			}
 		}
-		service, bashTools, err := webtools.NewBashTools(bashConfig)
+		shellTool, err := webtools.NewShellTool(shellConfig)
 		if err != nil {
-			logger.Warn("bash tool unavailable, agent runs without it", "error", err)
+			logger.Warn("shell tool unavailable, agent runs without it", "error", err)
 		} else {
-			app.bashSessions = service
-			agentTools = append(agentTools, bashTools...)
+			agentTools = append(agentTools, shellTool)
 		}
 	}
 	return agentTools, skills, skillService, nil

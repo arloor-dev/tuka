@@ -25,19 +25,29 @@ struct ReadyHandshake {
     data_dir: String,
 }
 
-struct ManagedChild {
-    child: Child,
-    /// Kept open so tukad exits gracefully when the desktop process terminates.
-    _stdin: ChildStdin,
+#[derive(Debug, Clone)]
+struct SpawnConfig {
     daemon_bin: PathBuf,
     data_dir: Option<PathBuf>,
     builtin_skills_dir: Option<PathBuf>,
 }
 
+struct RunningChild {
+    child: Child,
+    /// Kept open so tukad exits gracefully when the desktop process terminates.
+    _stdin: ChildStdin,
+}
+
+struct ManagedState {
+    spawn: Option<SpawnConfig>,
+    running: Option<RunningChild>,
+    shutting_down: bool,
+}
+
 /// Supervises the local Go ADK v2 `tukad` sidecar process.
 #[derive(Clone)]
 pub struct SidecarManager {
-    inner: Arc<Mutex<Option<ManagedChild>>>,
+    inner: Arc<Mutex<ManagedState>>,
     endpoint: Arc<Mutex<DaemonEndpoint>>,
 }
 
@@ -56,7 +66,11 @@ impl SidecarManager {
                     managed: false,
                 };
                 return Ok(Self {
-                    inner: Arc::new(Mutex::new(None)),
+                    inner: Arc::new(Mutex::new(ManagedState {
+                        spawn: None,
+                        running: None,
+                        shutting_down: false,
+                    })),
                     endpoint: Arc::new(Mutex::new(ep)),
                 });
             }
@@ -68,13 +82,22 @@ impl SidecarManager {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
         let builtin_skills_dir = resolve_builtin_skills_dir(&daemon_bin);
+        let spawn_cfg = SpawnConfig {
+            daemon_bin,
+            data_dir,
+            builtin_skills_dir,
+        };
         let (ep, child) = spawn_daemon(
-            &daemon_bin,
-            data_dir.as_deref(),
-            builtin_skills_dir.as_deref(),
+            &spawn_cfg.daemon_bin,
+            spawn_cfg.data_dir.as_deref(),
+            spawn_cfg.builtin_skills_dir.as_deref(),
         )?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(Some(child))),
+            inner: Arc::new(Mutex::new(ManagedState {
+                spawn: Some(spawn_cfg),
+                running: Some(child),
+                shutting_down: false,
+            })),
             endpoint: Arc::new(Mutex::new(ep)),
         })
     }
@@ -84,43 +107,82 @@ impl SidecarManager {
     }
 
     /// Restarts the managed `tukad` child (e.g., after changing API keys or Feishu credentials).
+    /// Retains the spawn configuration even if starting the new child fails, so subsequent
+    /// retries or `ensure_running` calls can recover cleanly instead of stranding the UI.
     pub fn restart(&self) -> Result<DaemonEndpoint> {
         let mut guard = self.inner.lock().unwrap();
-        let Some(mut current) = guard.take() else {
+        if guard.shutting_down {
+            return Err(anyhow!("tukad sidecar is shutting down"));
+        }
+        let Some(spawn_cfg) = guard.spawn.clone() else {
             return Ok(self.endpoint());
         };
-        let bin = current.daemon_bin.clone();
-        let data_dir = current.data_dir.clone();
-        let skills_dir = current.builtin_skills_dir.clone();
-        drop(current._stdin);
-        let _ = current.child.kill();
-        let _ = current.child.wait();
+        if let Some(current) = guard.running.take() {
+            stop_running_child(current, Duration::from_millis(1500));
+        }
 
-        let (ep, next_child) = spawn_daemon(&bin, data_dir.as_deref(), skills_dir.as_deref())?;
-        *guard = Some(next_child);
+        let (ep, next_child) = spawn_daemon(
+            &spawn_cfg.daemon_bin,
+            spawn_cfg.data_dir.as_deref(),
+            spawn_cfg.builtin_skills_dir.as_deref(),
+        )?;
+        guard.running = Some(next_child);
         *self.endpoint.lock().unwrap() = ep.clone();
         Ok(ep)
+    }
+
+    /// Checks whether the managed `tukad` child is still alive and respawns it if it has exited
+    /// or if a previous `restart` failed. Returns `Ok(Some(new_endpoint))` when a new daemon was
+    /// started, or `Ok(None)` when the current child is already healthy (or unmanaged/shutting down).
+    pub fn ensure_running(&self) -> Result<Option<DaemonEndpoint>> {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.shutting_down {
+            return Ok(None);
+        }
+        let Some(spawn_cfg) = guard.spawn.clone() else {
+            return Ok(None);
+        };
+        if let Some(running) = guard.running.as_mut() {
+            if running.child.try_wait().ok().flatten().is_none() {
+                return Ok(None);
+            }
+            guard.running = None;
+        }
+
+        let (ep, next_child) = spawn_daemon(
+            &spawn_cfg.daemon_bin,
+            spawn_cfg.data_dir.as_deref(),
+            spawn_cfg.builtin_skills_dir.as_deref(),
+        )?;
+        guard.running = Some(next_child);
+        *self.endpoint.lock().unwrap() = ep.clone();
+        Ok(Some(ep))
     }
 
     /// Gracefully terminates the managed `tukad` process on full app exit.
     pub fn shutdown(&self) {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(mut current) = guard.take() {
-            // Dropping stdin signals EOF to tukad's --watch-stdin goroutine for graceful HTTP/Feishu shutdown.
-            drop(current._stdin);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                if let Ok(Some(_)) = current.child.try_wait() {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    let _ = current.child.kill();
-                    let _ = current.child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+        guard.shutting_down = true;
+        if let Some(current) = guard.running.take() {
+            stop_running_child(current, Duration::from_secs(3));
         }
+    }
+}
+
+fn stop_running_child(mut current: RunningChild, grace: Duration) {
+    // Dropping stdin signals EOF to tukad's --watch-stdin goroutine for graceful HTTP/Feishu shutdown.
+    drop(current._stdin);
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Ok(Some(_)) = current.child.try_wait() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = current.child.kill();
+            let _ = current.child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -136,7 +198,7 @@ fn spawn_daemon(
     daemon_bin: &Path,
     data_dir: Option<&Path>,
     builtin_skills_dir: Option<&Path>,
-) -> Result<(DaemonEndpoint, ManagedChild)> {
+) -> Result<(DaemonEndpoint, RunningChild)> {
     let token = generate_token_hex(32);
     let mut cmd = Command::new(daemon_bin);
     cmd.arg("--addr")
@@ -170,22 +232,29 @@ fn spawn_daemon(
         .take()
         .ok_or_else(|| anyhow!("tukad stdout unavailable"))?;
     let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    let read_bytes = reader
-        .read_line(&mut line)
-        .context("failed to read tukad ready handshake")?;
-    if read_bytes == 0 {
-        let status = child.try_wait().ok().flatten();
-        return Err(anyhow!(
-            "tukad exited before ready handshake (status: {status:?})"
-        ));
-    }
+    let handshake = read_ready_handshake(&mut reader, &mut child)?;
 
-    let handshake: ReadyHandshake = serde_json::from_str(line.trim())
-        .with_context(|| format!("invalid tukad handshake line: {}", line.trim()))?;
-    if !handshake.ready || handshake.addr.is_empty() {
-        return Err(anyhow!("tukad reported not ready: {handshake:?}"));
-    }
+    // Drain any subsequent stdout output to stderr so an older daemon or stray
+    // stdout write never hits SIGPIPE; exits immediately once tukad closes its
+    // dedicated handshake descriptor.
+    std::thread::Builder::new()
+        .name("tukad-stdout-drain".into())
+        .spawn(move || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                        if !trimmed.is_empty() {
+                            eprintln!("{trimmed}");
+                        }
+                    }
+                }
+            }
+        })
+        .ok();
 
     let endpoint = DaemonEndpoint {
         base_url: format!("http://{}", handshake.addr),
@@ -193,14 +262,71 @@ fn spawn_daemon(
         data_dir: handshake.data_dir,
         managed: true,
     };
-    let managed = ManagedChild {
+    let running = RunningChild {
         child,
         _stdin: stdin,
-        daemon_bin: daemon_bin.to_path_buf(),
-        data_dir: data_dir.map(Path::to_path_buf),
-        builtin_skills_dir: builtin_skills_dir.map(Path::to_path_buf),
     };
-    Ok((endpoint, managed))
+    Ok((endpoint, running))
+}
+
+const MAX_STRAY_HANDSHAKE_LINES: usize = 256;
+
+fn read_ready_handshake<R: BufRead>(
+    reader: &mut R,
+    child: &mut Child,
+) -> Result<ReadyHandshake> {
+    parse_ready_handshake(reader, || child.try_wait().ok().flatten())
+}
+
+fn parse_ready_handshake<R, F>(
+    reader: &mut R,
+    mut child_status: F,
+) -> Result<ReadyHandshake>
+where
+    R: BufRead,
+    F: FnMut() -> Option<std::process::ExitStatus>,
+{
+    let mut line = String::new();
+    let mut stray_lines = 0usize;
+    let mut last_non_empty: Option<String> = None;
+
+    loop {
+        line.clear();
+        let read_bytes = reader
+            .read_line(&mut line)
+            .context("failed to read tukad ready handshake")?;
+        if read_bytes == 0 {
+            let status = child_status();
+            return match last_non_empty {
+                Some(last) => Err(anyhow!(
+                    "tukad exited before ready handshake (status: {status:?}, last stdout line: {last})"
+                )),
+                None => Err(anyhow!(
+                    "tukad exited before ready handshake (status: {status:?})"
+                )),
+            };
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(handshake) = serde_json::from_str::<ReadyHandshake>(trimmed) {
+            if !handshake.ready || handshake.addr.is_empty() {
+                return Err(anyhow!("tukad reported not ready: {handshake:?}"));
+            }
+            return Ok(handshake);
+        }
+
+        eprintln!("{trimmed}");
+        last_non_empty = Some(trimmed.to_string());
+        stray_lines += 1;
+        if stray_lines >= MAX_STRAY_HANDSHAKE_LINES {
+            return Err(anyhow!(
+                "invalid tukad handshake line after {stray_lines} non-handshake stdout lines: {trimmed}"
+            ));
+        }
+    }
 }
 
 pub fn resolve_daemon_binary() -> Result<PathBuf> {
@@ -265,6 +391,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_ready_handshake_skips_stray_log_lines() {
+        let input = concat!(
+            "2026/12/03 20:49:41 [Info] [event-dispatch is ready]\n",
+            "\n",
+            "{\"ready\":true,\"addr\":\"127.0.0.1:42424\",\"pid\":1234,\"dataDir\":\"/tmp/tuka\"}\n"
+        );
+        let mut cursor = std::io::Cursor::new(input.as_bytes());
+        let handshake = parse_ready_handshake(&mut cursor, || None)
+            .expect("should ignore stray log lines before handshake JSON");
+        assert!(handshake.ready);
+        assert_eq!(handshake.addr, "127.0.0.1:42424");
+        assert_eq!(handshake.pid, 1234);
+        assert_eq!(handshake.data_dir, "/tmp/tuka");
+    }
+
+    #[test]
+    fn parse_ready_handshake_reports_not_ready() {
+        let input = "{\"ready\":false,\"addr\":\"\",\"pid\":1234}\n";
+        let mut cursor = std::io::Cursor::new(input.as_bytes());
+        let err = parse_ready_handshake(&mut cursor, || None).unwrap_err();
+        assert!(err.to_string().contains("tukad reported not ready"));
+    }
+
+    #[test]
     fn spawns_real_tukad_and_handshakes_and_exits_on_drop() {
         let Ok(bin) = resolve_daemon_binary() else {
             return;
@@ -272,19 +422,133 @@ mod tests {
         let temp =
             std::env::temp_dir().join(format!("tuka-sidecar-test-{}", generate_token_hex(6)));
         let _ = std::fs::create_dir_all(&temp);
-        let (ep, child) = spawn_daemon(
-            &bin,
-            Some(&temp),
-            resolve_builtin_skills_dir(&bin).as_deref(),
-        )
-        .expect("spawn_daemon should handshake");
+        let skills = resolve_builtin_skills_dir(&bin);
+        let (ep, child) = spawn_daemon(&bin, Some(&temp), skills.as_deref())
+            .expect("spawn_daemon should handshake");
         assert!(ep.base_url.starts_with("http://127.0.0.1:"));
         assert_eq!(ep.token.len(), 64);
 
         let manager = SidecarManager {
-            inner: Arc::new(Mutex::new(Some(child))),
+            inner: Arc::new(Mutex::new(ManagedState {
+                spawn: Some(SpawnConfig {
+                    daemon_bin: bin,
+                    data_dir: Some(temp.clone()),
+                    builtin_skills_dir: skills,
+                }),
+                running: Some(child),
+                shutting_down: false,
+            })),
             endpoint: Arc::new(Mutex::new(ep)),
         };
+        manager.shutdown();
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn restart_retains_spawn_config_and_recovers_after_failure() {
+        let Ok(bin) = resolve_daemon_binary() else {
+            return;
+        };
+        let temp =
+            std::env::temp_dir().join(format!("tuka-sidecar-recover-{}", generate_token_hex(6)));
+        let _ = std::fs::create_dir_all(&temp);
+        let skills = resolve_builtin_skills_dir(&bin);
+        let (ep1, child1) = spawn_daemon(&bin, Some(&temp), skills.as_deref())
+            .expect("initial spawn_daemon should handshake");
+
+        let manager = SidecarManager {
+            inner: Arc::new(Mutex::new(ManagedState {
+                spawn: Some(SpawnConfig {
+                    daemon_bin: temp.join("nonexistent-tukad"),
+                    data_dir: Some(temp.clone()),
+                    builtin_skills_dir: skills.clone(),
+                }),
+                running: Some(child1),
+                shutting_down: false,
+            })),
+            endpoint: Arc::new(Mutex::new(ep1.clone())),
+        };
+
+        // First restart fails because daemon_bin points to a nonexistent path.
+        assert!(manager.restart().is_err());
+        {
+            let guard = manager.inner.lock().unwrap();
+            assert!(guard.running.is_none(), "old child should be stopped");
+            assert!(
+                guard.spawn.is_some(),
+                "spawn config must be preserved after restart failure"
+            );
+        }
+
+        // Restore valid daemon_bin and verify ensure_running respawns a healthy tukad.
+        manager.inner.lock().unwrap().spawn.as_mut().unwrap().daemon_bin = bin;
+        let recovered = manager
+            .ensure_running()
+            .expect("ensure_running should recover after failed restart")
+            .expect("ensure_running should report new endpoint");
+        assert!(recovered.base_url.starts_with("http://127.0.0.1:"));
+        assert_ne!(recovered.token, ep1.token);
+        assert_eq!(manager.endpoint().base_url, recovered.base_url);
+
+        // Subsequent ensure_running while healthy is a no-op.
+        assert!(
+            manager
+                .ensure_running()
+                .expect("healthy check should succeed")
+                .is_none()
+        );
+
+        manager.shutdown();
+        // After explicit shutdown, ensure_running must not respawn the daemon.
+        assert!(
+            manager
+                .ensure_running()
+                .expect("post-shutdown check should succeed")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn ensure_running_respawns_crashed_child() {
+        let Ok(bin) = resolve_daemon_binary() else {
+            return;
+        };
+        let temp =
+            std::env::temp_dir().join(format!("tuka-sidecar-crash-{}", generate_token_hex(6)));
+        let _ = std::fs::create_dir_all(&temp);
+        let skills = resolve_builtin_skills_dir(&bin);
+        let (ep1, child1) = spawn_daemon(&bin, Some(&temp), skills.as_deref())
+            .expect("initial spawn_daemon should handshake");
+
+        let manager = SidecarManager {
+            inner: Arc::new(Mutex::new(ManagedState {
+                spawn: Some(SpawnConfig {
+                    daemon_bin: bin,
+                    data_dir: Some(temp.clone()),
+                    builtin_skills_dir: skills,
+                }),
+                running: Some(child1),
+                shutting_down: false,
+            })),
+            endpoint: Arc::new(Mutex::new(ep1.clone())),
+        };
+
+        // Simulate an unexpected daemon crash.
+        {
+            let mut guard = manager.inner.lock().unwrap();
+            let running = guard.running.as_mut().unwrap();
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+
+        let ep2 = manager
+            .ensure_running()
+            .expect("ensure_running should respawn crashed child")
+            .expect("ensure_running should return new endpoint");
+        assert!(ep2.base_url.starts_with("http://127.0.0.1:"));
+        assert_ne!(ep2.token, ep1.token);
+
         manager.shutdown();
         let _ = std::fs::remove_dir_all(&temp);
     }

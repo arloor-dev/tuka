@@ -26,6 +26,7 @@ type configuredModelStack struct {
 	AuxiliaryLLM    adkmodel.LLM
 	MemoryLLM       adkmodel.LLM
 	SearchLLM       adkmodel.LLM
+	SubagentLLM     adkmodel.LLM
 	WebSearchModel  string
 	MaxOutputTokens int32
 	Compaction      *compaction.Config
@@ -150,13 +151,17 @@ func buildModelStack(
 		Thinking:    tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow},
 		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
 	}
+	subagentLLM := &adkbridge.Bridge{
+		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow},
+	}
 	compactionCfg, err := nativeCompactionConfig(modelCfg)
 	if err != nil {
 		return configuredModelStack{}, err
 	}
 	return configuredModelStack{
 		ModelName: modelName, LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
-		SearchLLM: searchLLM, WebSearchModel: modelCfg.WebSearchModel,
+		SearchLLM: searchLLM, SubagentLLM: subagentLLM, WebSearchModel: modelCfg.WebSearchModel,
 		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg,
 	}, nil
 }

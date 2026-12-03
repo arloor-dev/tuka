@@ -47,6 +47,7 @@ func main() {
 	flag.BoolVar(&watchParentStdin, "watch-stdin", false, "Exit gracefully when stdin reaches EOF (sidecar parent exited)")
 	flag.Parse()
 
+	handshakeOut := reserveHandshakeStdout()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	var stdinReader *bufio.Reader
@@ -128,8 +129,11 @@ func main() {
 			"dataDir": cfg.DataDir,
 		}
 		if encoded, err := json.Marshal(handshake); err == nil {
-			_, _ = fmt.Fprintln(os.Stdout, string(encoded))
-			_ = os.Stdout.Sync()
+			_, _ = fmt.Fprintln(handshakeOut, string(encoded))
+			_ = handshakeOut.Sync()
+			if handshakeOut != os.Stderr {
+				_ = handshakeOut.Close()
+			}
 		}
 	}
 

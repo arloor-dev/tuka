@@ -72,7 +72,7 @@ func ValidateWorkspaceIsolation(databasePath, workspaceDir string) error {
 
 // ValidateSkillsIsolation rejects overlap between the skills workspace and
 // the two directories it must stay disjoint from: the denied database
-// directory and the bash workspace.
+// directory and the shell workspace.
 func ValidateSkillsIsolation(databasePath, workspaceDir, skillsWorkdir string) error {
 	databaseDirectory, err := canonicalDirectory(filepath.Dir(databasePath))
 	if err != nil {

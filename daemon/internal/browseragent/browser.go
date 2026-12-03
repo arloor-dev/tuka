@@ -1,0 +1,1431 @@
+// Package browseragent runs agent-browser inside an isolated subagent so
+// multi-step web snapshots and DOM interactions stay out of the main agent's
+// context window. By default it targets the user's Microsoft Edge profile and
+// falls back to Google Chrome when Edge is not installed.
+package browseragent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/tools"
+)
+
+const (
+	BrowserAuto   = "auto"
+	BrowserEdge   = "edge"
+	BrowserChrome = "chrome"
+
+	ModeAttached      = "attached"
+	ModeStagedProfile = "staged_profile"
+
+	defaultIdleTimeout       = 30 * time.Minute
+	defaultLaunchWaitTimeout = 15 * time.Second
+	defaultCDPProbeTimeout   = 1500 * time.Millisecond
+	maxStagedProfileBytes    = 512 << 20 // 512 MiB cap for copied profile state
+	maxStagedSingleFileBytes = 128 << 20 // 128 MiB per-file cap
+)
+
+// BrowserSpec describes a resolved local browser executable and user profile.
+type BrowserSpec struct {
+	Kind           string // "edge" or "chrome"
+	ExecutablePath string
+	UserDataDir    string
+	ProfileDir     string
+	ProfileDisplay string
+}
+
+// ManagerConfig configures browser discovery and session lifecycle.
+type ManagerConfig struct {
+	// PreferredBrowser is "auto" (default: Edge then Chrome), "edge", or "chrome".
+	PreferredBrowser string
+	// ExecutablePath overrides browser binary auto-discovery when non-empty.
+	ExecutablePath string
+	// UserDataDir overrides browser user-data-dir discovery when non-empty.
+	UserDataDir string
+	// DefaultProfile optionally selects a default profile name/directory.
+	DefaultProfile string
+	// AgentBrowserBin overrides agent-browser binary lookup when non-empty.
+	AgentBrowserBin string
+	// IdleTimeout closes idle managed browser sessions after this duration.
+	IdleTimeout time.Duration
+	Logger      *slog.Logger
+
+	// Test hooks (nil in production).
+	goos            string
+	homeDir         func() (string, error)
+	getenv          func(string) string
+	statFile        func(string) (os.FileInfo, error)
+	lookPath        func(string) (string, error)
+	now             func() time.Time
+	probeCDP        func(ctx context.Context, port string) bool
+	launchBrowser   func(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error)
+	connectSession  func(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error
+	closeABSession  func(ctx context.Context, abBin, abSession string, env []string) error
+	runCLICommandFn func(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error)
+}
+
+type launchedBrowser struct {
+	cmd   *exec.Cmd
+	done  chan struct{}
+	wsURL string
+	stop  func()
+}
+
+func (b *launchedBrowser) alive() bool {
+	if b == nil {
+		return false
+	}
+	if b.done == nil {
+		return true
+	}
+	select {
+	case <-b.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (b *launchedBrowser) close() {
+	if b == nil {
+		return
+	}
+	if b.stop != nil {
+		b.stop()
+		return
+	}
+	terminateProcessTree(b.cmd, b.done)
+}
+
+// SessionRequest controls how a managed browser session is opened or reused.
+type SessionRequest struct {
+	Browser  string
+	Profile  string
+	Headless bool
+}
+
+// ManagedSession represents one active browser + agent-browser session bound
+// to a parent conversation.
+type ManagedSession struct {
+	Key           string
+	ABSession     string
+	Spec          BrowserSpec
+	Mode          string // ModeAttached or ModeStagedProfile
+	Headed        bool
+	ScreenshotDir string
+
+	cdpPort   string
+	cdpURL    string
+	pinTab    bool
+	stagedDir string
+	owned     *launchedBrowser
+	lastUsed  time.Time
+}
+
+// Manager owns per-conversation Edge/Chrome processes and staged user profiles.
+type Manager struct {
+	cfg ManagerConfig
+
+	mu       sync.Mutex
+	sessions map[string]*ManagedSession
+	locks    map[string]*sync.Mutex
+	abLocks  map[string]*sync.Mutex
+	runSems  map[string]chan struct{}
+	closed   bool
+	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+// NewManager creates a browser session manager and starts its idle reaper.
+func NewManager(cfg ManagerConfig) *Manager {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultIdleTimeout
+	}
+	if cfg.goos == "" {
+		cfg.goos = runtime.GOOS
+	}
+	if cfg.homeDir == nil {
+		cfg.homeDir = os.UserHomeDir
+	}
+	if cfg.getenv == nil {
+		cfg.getenv = os.Getenv
+	}
+	if cfg.statFile == nil {
+		cfg.statFile = os.Stat
+	}
+	if cfg.lookPath == nil {
+		cfg.lookPath = exec.LookPath
+	}
+	if cfg.now == nil {
+		cfg.now = time.Now
+	}
+	if cfg.probeCDP == nil {
+		cfg.probeCDP = defaultProbeCDP
+	}
+	if cfg.launchBrowser == nil {
+		cfg.launchBrowser = defaultLaunchBrowser
+	}
+	if cfg.connectSession == nil {
+		cfg.connectSession = defaultConnectSession
+	}
+	if cfg.closeABSession == nil {
+		cfg.closeABSession = defaultCloseABSession
+	}
+	if cfg.runCLICommandFn == nil {
+		cfg.runCLICommandFn = defaultRunCLICommand
+	}
+	m := &Manager{
+		cfg:      cfg,
+		sessions: make(map[string]*ManagedSession),
+		locks:    make(map[string]*sync.Mutex),
+		abLocks:  make(map[string]*sync.Mutex),
+		runSems:  make(map[string]chan struct{}),
+		stopCh:   make(chan struct{}),
+	}
+	go m.reapLoop()
+	return m
+}
+
+func (m *Manager) sessionLock(key string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk, ok := m.locks[key]
+	if !ok {
+		lk = &sync.Mutex{}
+		m.locks[key] = lk
+	}
+	return lk
+}
+
+func (m *Manager) abSessionLock(abSession string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	lk, ok := m.abLocks[abSession]
+	if !ok {
+		lk = &sync.Mutex{}
+		m.abLocks[abSession] = lk
+	}
+	return lk
+}
+
+// acquireRunSlot serializes concurrent subagent runs sharing the same
+// agent-browser session (for example, multiple conversations reusing one live
+// Edge CDP WebSocket connection) while respecting context cancellation.
+func (m *Manager) acquireRunSlot(ctx context.Context, abSession string) (func(), error) {
+	m.mu.Lock()
+	sem, ok := m.runSems[abSession]
+	if !ok {
+		sem = make(chan struct{}, 1)
+		m.runSems[abSession] = sem
+	}
+	m.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func sessionKey(userID, parentSessionID string) string {
+	return strings.TrimSpace(userID) + "\x00" + strings.TrimSpace(parentSessionID)
+}
+
+func makeABSessionName(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	var nonce [4]byte
+	_, _ = rand.Read(nonce[:])
+	return fmt.Sprintf("tuka-br-%x-%s", sum[:6], hex.EncodeToString(nonce[:]))
+}
+
+// makeLiveABSessionName derives a stable, deterministic agent-browser session
+// name for an already-running browser profile. Sharing one daemon session
+// across conversations and Tuka restarts keeps the user-approved CDP WebSocket
+// connection open so Chromium/Edge M144+ does not repeatedly show the
+// "Allow remote debugging?" confirmation dialog.
+func makeLiveABSessionName(kind, userDataDir string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(kind)) + "\x00" + filepath.Clean(strings.TrimSpace(userDataDir))))
+	return fmt.Sprintf("tuka-live-%x", sum[:6])
+}
+
+// ResolveAgentBrowserBin locates the agent-browser executable.
+func (m *Manager) ResolveAgentBrowserBin() (string, error) {
+	if explicit := strings.TrimSpace(m.cfg.AgentBrowserBin); explicit != "" {
+		if info, err := m.cfg.statFile(explicit); err == nil && !info.IsDir() {
+			return explicit, nil
+		}
+		if found, err := m.cfg.lookPath(explicit); err == nil {
+			return found, nil
+		}
+		return "", &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    fmt.Sprintf("configured agent-browser executable %q was not found", explicit),
+		}
+	}
+	if found, err := m.cfg.lookPath("agent-browser"); err == nil {
+		return found, nil
+	}
+	// Check common macOS/Linux global install locations in case GUI launchd PATH is minimal.
+	extra := []string{
+		"/opt/homebrew/bin/agent-browser",
+		"/usr/local/bin/agent-browser",
+	}
+	if home, err := m.cfg.homeDir(); err == nil && home != "" {
+		extra = append(extra,
+			filepath.Join(home, ".npm-global", "bin", "agent-browser"),
+			filepath.Join(home, ".cargo", "bin", "agent-browser"),
+			filepath.Join(home, ".local", "bin", "agent-browser"),
+		)
+	}
+	for _, candidate := range extra {
+		if info, err := m.cfg.statFile(candidate); err == nil && !info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", &tools.ToolError{
+		Code:      tools.ErrorUnavailable,
+		Operation: "browser_agent",
+		Detail:    "agent-browser CLI is not installed or not in PATH (install via `npm i -g agent-browser` or `brew install agent-browser`)",
+	}
+}
+
+// DetectBrowser resolves the target browser and user profile.
+// Default order: Microsoft Edge under the user's profile, falling back to Google Chrome.
+func (m *Manager) DetectBrowser(req SessionRequest) (BrowserSpec, error) {
+	home, err := m.cfg.homeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return BrowserSpec{}, &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    "unable to resolve user home directory for browser profiles",
+		}
+	}
+
+	preferred := strings.ToLower(strings.TrimSpace(req.Browser))
+	if preferred == "" {
+		preferred = strings.ToLower(strings.TrimSpace(m.cfg.PreferredBrowser))
+	}
+	if preferred == "" {
+		preferred = BrowserAuto
+	}
+	if preferred != BrowserAuto && preferred != BrowserEdge && preferred != BrowserChrome {
+		return BrowserSpec{}, &tools.ToolError{
+			Code:      tools.ErrorInvalidArgument,
+			Operation: "browser_agent",
+			Detail:    fmt.Sprintf("unsupported browser %q; expected auto, edge, or chrome", preferred),
+		}
+	}
+
+	profileReq := strings.TrimSpace(req.Profile)
+	if profileReq == "" {
+		profileReq = strings.TrimSpace(m.cfg.DefaultProfile)
+	}
+
+	// Explicit executable override.
+	if explicitExe := strings.TrimSpace(m.cfg.ExecutablePath); explicitExe != "" {
+		if info, statErr := m.cfg.statFile(explicitExe); statErr != nil || info.IsDir() {
+			return BrowserSpec{}, &tools.ToolError{
+				Code:      tools.ErrorUnavailable,
+				Operation: "browser_agent",
+				Detail:    fmt.Sprintf("configured browser executable %q not found", explicitExe),
+			}
+		}
+		kind := preferred
+		if kind == BrowserAuto {
+			if strings.Contains(strings.ToLower(explicitExe), "edge") {
+				kind = BrowserEdge
+			} else {
+				kind = BrowserChrome
+			}
+		}
+		userDataDir := strings.TrimSpace(m.cfg.UserDataDir)
+		if userDataDir == "" {
+			userDataDir = m.defaultUserDataDir(kind, home)
+		}
+		profileDir, display, profErr := m.resolveProfileDirectory(userDataDir, profileReq)
+		if profErr != nil {
+			return BrowserSpec{}, profErr
+		}
+		return BrowserSpec{
+			Kind:           kind,
+			ExecutablePath: explicitExe,
+			UserDataDir:    userDataDir,
+			ProfileDir:     profileDir,
+			ProfileDisplay: display,
+		}, nil
+	}
+
+	var order []string
+	switch preferred {
+	case BrowserEdge:
+		order = []string{BrowserEdge}
+	case BrowserChrome:
+		order = []string{BrowserChrome}
+	default:
+		order = []string{BrowserEdge, BrowserChrome}
+	}
+
+	for _, kind := range order {
+		exe := m.findBrowserExecutable(kind, home)
+		if exe == "" {
+			continue
+		}
+		userDataDir := strings.TrimSpace(m.cfg.UserDataDir)
+		if userDataDir == "" {
+			userDataDir = m.defaultUserDataDir(kind, home)
+		}
+		profileDir, display, profErr := m.resolveProfileDirectory(userDataDir, profileReq)
+		if profErr != nil {
+			return BrowserSpec{}, profErr
+		}
+		return BrowserSpec{
+			Kind:           kind,
+			ExecutablePath: exe,
+			UserDataDir:    userDataDir,
+			ProfileDir:     profileDir,
+			ProfileDisplay: display,
+		}, nil
+	}
+
+	switch preferred {
+	case BrowserEdge:
+		return BrowserSpec{}, &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    "Microsoft Edge executable was not found on this machine",
+		}
+	case BrowserChrome:
+		return BrowserSpec{}, &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    "Google Chrome executable was not found on this machine",
+		}
+	default:
+		return BrowserSpec{}, &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    "neither Microsoft Edge nor Google Chrome was found on this machine",
+		}
+	}
+}
+
+func (m *Manager) findBrowserExecutable(kind, home string) string {
+	var paths []string
+	var commands []string
+
+	switch m.cfg.goos {
+	case "darwin":
+		if kind == BrowserEdge {
+			paths = []string{
+				"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+				filepath.Join(home, "Applications", "Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge"),
+			}
+		} else {
+			paths = []string{
+				"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+				filepath.Join(home, "Applications", "Google Chrome.app", "Contents", "MacOS", "Google Chrome"),
+			}
+		}
+	case "windows":
+		pf := m.cfg.getenv("ProgramFiles")
+		pf86 := m.cfg.getenv("ProgramFiles(x86)")
+		localApp := m.cfg.getenv("LOCALAPPDATA")
+		if kind == BrowserEdge {
+			for _, base := range []string{pf86, pf, localApp} {
+				if base != "" {
+					paths = append(paths, filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe"))
+				}
+			}
+			commands = []string{"msedge.exe", "msedge"}
+		} else {
+			for _, base := range []string{pf, pf86, localApp} {
+				if base != "" {
+					paths = append(paths, filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe"))
+				}
+			}
+			commands = []string{"chrome.exe", "chrome"}
+		}
+	default: // linux and other unix
+		if kind == BrowserEdge {
+			paths = []string{
+				"/usr/bin/microsoft-edge",
+				"/usr/bin/microsoft-edge-stable",
+				"/opt/microsoft/msedge/msedge",
+			}
+			commands = []string{"microsoft-edge", "microsoft-edge-stable"}
+		} else {
+			paths = []string{
+				"/usr/bin/google-chrome",
+				"/usr/bin/google-chrome-stable",
+				"/usr/bin/chromium",
+				"/usr/bin/chromium-browser",
+			}
+			commands = []string{"google-chrome", "google-chrome-stable", "chromium"}
+		}
+	}
+
+	for _, candidate := range paths {
+		if info, err := m.cfg.statFile(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	for _, cmdName := range commands {
+		if found, err := m.cfg.lookPath(cmdName); err == nil && found != "" {
+			return found
+		}
+	}
+	return ""
+}
+
+func (m *Manager) defaultUserDataDir(kind, home string) string {
+	switch m.cfg.goos {
+	case "darwin":
+		if kind == BrowserEdge {
+			return filepath.Join(home, "Library", "Application Support", "Microsoft Edge")
+		}
+		return filepath.Join(home, "Library", "Application Support", "Google", "Chrome")
+	case "windows":
+		localApp := m.cfg.getenv("LOCALAPPDATA")
+		if localApp == "" {
+			localApp = filepath.Join(home, "AppData", "Local")
+		}
+		if kind == BrowserEdge {
+			return filepath.Join(localApp, "Microsoft", "Edge", "User Data")
+		}
+		return filepath.Join(localApp, "Google", "Chrome", "User Data")
+	default:
+		cfgHome := m.cfg.getenv("XDG_CONFIG_HOME")
+		if cfgHome == "" {
+			cfgHome = filepath.Join(home, ".config")
+		}
+		if kind == BrowserEdge {
+			return filepath.Join(cfgHome, "microsoft-edge")
+		}
+		return filepath.Join(cfgHome, "google-chrome")
+	}
+}
+
+type localStateFile struct {
+	Profile struct {
+		LastUsed  string `json:"last_used"`
+		InfoCache map[string]struct {
+			Name     string `json:"name"`
+			GaiaName string `json:"gaia_name"`
+			UserName string `json:"user_name"`
+		} `json:"info_cache"`
+	} `json:"profile"`
+}
+
+func (m *Manager) resolveProfileDirectory(userDataDir, requested string) (dirName string, displayName string, err error) {
+	var state localStateFile
+	if userDataDir != "" {
+		if raw, readErr := os.ReadFile(filepath.Join(userDataDir, "Local State")); readErr == nil {
+			_ = json.Unmarshal(raw, &state)
+		}
+	}
+
+	dirExists := func(name string) bool {
+		if userDataDir == "" || name == "" {
+			return false
+		}
+		if strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+			return false
+		}
+		info, statErr := m.cfg.statFile(filepath.Join(userDataDir, name))
+		return statErr == nil && info.IsDir()
+	}
+
+	displayFor := func(name string) string {
+		if info, ok := state.Profile.InfoCache[name]; ok {
+			if strings.TrimSpace(info.Name) != "" {
+				return strings.TrimSpace(info.Name)
+			}
+			if strings.TrimSpace(info.UserName) != "" {
+				return strings.TrimSpace(info.UserName)
+			}
+		}
+		return name
+	}
+
+	if requested != "" {
+		if strings.ContainsAny(requested, `/\`) || requested == "." || requested == ".." {
+			return "", "", &tools.ToolError{
+				Code:      tools.ErrorInvalidArgument,
+				Operation: "browser_agent",
+				Detail:    "profile must be a profile directory or display name, not a filesystem path",
+			}
+		}
+		if dirExists(requested) {
+			return requested, displayFor(requested), nil
+		}
+		lower := strings.ToLower(requested)
+		var matches []string
+		for candidate, info := range state.Profile.InfoCache {
+			if !dirExists(candidate) {
+				continue
+			}
+			if strings.EqualFold(candidate, requested) ||
+				strings.ToLower(strings.TrimSpace(info.Name)) == lower ||
+				strings.ToLower(strings.TrimSpace(info.GaiaName)) == lower ||
+				strings.ToLower(strings.TrimSpace(info.UserName)) == lower {
+				matches = append(matches, candidate)
+			}
+		}
+		sort.Strings(matches)
+		if len(matches) == 1 {
+			return matches[0], displayFor(matches[0]), nil
+		}
+		if len(matches) > 1 {
+			return "", "", &tools.ToolError{
+				Code:      tools.ErrorInvalidArgument,
+				Operation: "browser_agent",
+				Detail:    fmt.Sprintf("ambiguous profile name %q; matches: %s", requested, strings.Join(matches, ", ")),
+			}
+		}
+		avail := listAvailableProfiles(userDataDir, state)
+		if len(avail) > 0 {
+			return "", "", &tools.ToolError{
+				Code:      tools.ErrorNotFound,
+				Operation: "browser_agent",
+				Detail:    fmt.Sprintf("browser profile %q not found; available: %s", requested, strings.Join(avail, ", ")),
+			}
+		}
+		return requested, requested, nil
+	}
+
+	// Default selection: last_used -> Default -> first Profile * -> Default.
+	if last := strings.TrimSpace(state.Profile.LastUsed); last != "" && dirExists(last) {
+		return last, displayFor(last), nil
+	}
+	if dirExists("Default") {
+		return "Default", displayFor("Default"), nil
+	}
+	if userDataDir != "" {
+		if entries, readErr := os.ReadDir(userDataDir); readErr == nil {
+			var profiles []string
+			for _, entry := range entries {
+				if entry.IsDir() && strings.HasPrefix(entry.Name(), "Profile ") {
+					profiles = append(profiles, entry.Name())
+				}
+			}
+			sort.Strings(profiles)
+			if len(profiles) > 0 {
+				return profiles[0], displayFor(profiles[0]), nil
+			}
+		}
+	}
+	return "Default", "Default", nil
+}
+
+func listAvailableProfiles(userDataDir string, state localStateFile) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for dir, info := range state.Profile.InfoCache {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		seen[dir] = struct{}{}
+		label := dir
+		if name := strings.TrimSpace(info.Name); name != "" && name != dir {
+			label = fmt.Sprintf("%s (%s)", dir, name)
+		}
+		out = append(out, label)
+	}
+	if userDataDir != "" {
+		if entries, err := os.ReadDir(userDataDir); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+				n := entry.Name()
+				if n == "Default" || strings.HasPrefix(n, "Profile ") {
+					if _, ok := seen[n]; !ok {
+						out = append(out, n)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// EnsureSession returns an active ManagedSession for (userID, parentSessionID),
+// launching or attaching to Edge (or fallback Chrome) when needed.
+func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID string, req SessionRequest) (*ManagedSession, string, error) {
+	abBin, err := m.ResolveAgentBrowserBin()
+	if err != nil {
+		return nil, "", err
+	}
+
+	key := sessionKey(userID, parentSessionID)
+	lk := m.sessionLock(key)
+	lk.Lock()
+	defer lk.Unlock()
+
+	spec, err := m.DetectBrowser(req)
+	if err != nil {
+		return nil, "", err
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, "", &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    "browser manager is shut down",
+		}
+	}
+	existing := m.sessions[key]
+	m.mu.Unlock()
+
+	wantHeaded := !req.Headless
+	if existing != nil && existing.matches(spec, wantHeaded) && m.isSessionHealthy(ctx, existing) {
+		m.mu.Lock()
+		existing.lastUsed = m.cfg.now()
+		m.mu.Unlock()
+		return existing, abBin, nil
+	}
+
+	// Replace stale or mismatched session.
+	if existing != nil {
+		m.destroySessionLocked(key, existing, abBin)
+	}
+
+	env := cleanBrowserEnv(m.cfg.getenv)
+	abSession := makeABSessionName(key)
+	screenshotDir, err := os.MkdirTemp("", "tuka-browser-shots-*")
+	if err != nil {
+		return nil, "", &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    "failed to create screenshot directory",
+		}
+	}
+	_ = os.Chmod(screenshotDir, 0o700)
+
+	// Case 1: Always prefer attaching to the user's already-running browser window
+	// when DevToolsActivePort is active (e.g. via edge://inspect/#remote-debugging,
+	// chrome://inspect/#remote-debugging, or --remote-debugging-port) with tab
+	// pinning so we reuse their existing window without disturbing other tabs.
+	// Use a deterministic shared agent-browser session name per live browser so
+	// multiple conversations and daemon restarts reuse the single approved
+	// WebSocket connection instead of triggering repeated approval prompts.
+	if strings.TrimSpace(req.Profile) == "" {
+		if port, wsURL, ok := m.discoverLiveCDP(ctx, spec.UserDataDir); ok {
+			liveSession := makeLiveABSessionName(spec.Kind, spec.UserDataDir)
+			abLk := m.abSessionLock(liveSession)
+			abLk.Lock()
+			connErr := m.cfg.connectSession(ctx, abBin, liveSession, wsURL, true, env)
+			abLk.Unlock()
+			if connErr == nil {
+				sess := &ManagedSession{
+					Key:           key,
+					ABSession:     liveSession,
+					Spec:          spec,
+					Mode:          ModeAttached,
+					Headed:        true,
+					ScreenshotDir: screenshotDir,
+					cdpPort:       port,
+					cdpURL:        wsURL,
+					pinTab:        true,
+					lastUsed:      m.cfg.now(),
+				}
+				m.mu.Lock()
+				m.sessions[key] = sess
+				m.mu.Unlock()
+				m.cfg.Logger.Info("browser subagent attached to running browser via CDP",
+					"browser", spec.Kind, "profile", spec.ProfileDir, "session", liveSession)
+				return sess, abBin, nil
+			}
+			m.cfg.Logger.Warn("CDP attach to running browser failed; falling back to staged profile",
+				"browser", spec.Kind, "error", connErr)
+		}
+	}
+
+	// Case 2: Stage a lightweight read-only snapshot of the user's browser profile
+	// and launch Edge (or fallback Chrome) without --use-mock-keychain so the OS
+	// keychain can decrypt real profile cookies while keeping the user's live
+	// browser untouched.
+	stagedDir, stageErr := stageUserProfile(spec.UserDataDir, spec.ProfileDir, m.cfg.Logger)
+	if stageErr != nil {
+		_ = os.RemoveAll(screenshotDir)
+		return nil, "", &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    fmt.Sprintf("failed to stage %s profile %q: %v", spec.Kind, spec.ProfileDir, stageErr),
+		}
+	}
+
+	launched, launchErr := m.cfg.launchBrowser(ctx, spec, stagedDir, wantHeaded, env)
+	if launchErr != nil {
+		_ = os.RemoveAll(stagedDir)
+		_ = os.RemoveAll(screenshotDir)
+		return nil, "", &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    fmt.Sprintf("failed to launch %s: %v", spec.Kind, launchErr),
+		}
+	}
+
+	if connErr := m.cfg.connectSession(ctx, abBin, abSession, launched.wsURL, false, env); connErr != nil {
+		launched.close()
+		_ = os.RemoveAll(stagedDir)
+		_ = os.RemoveAll(screenshotDir)
+		return nil, "", &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "browser_agent",
+			Detail:    fmt.Sprintf("agent-browser failed to connect to %s CDP: %v", spec.Kind, connErr),
+		}
+	}
+
+	sess := &ManagedSession{
+		Key:           key,
+		ABSession:     abSession,
+		Spec:          spec,
+		Mode:          ModeStagedProfile,
+		Headed:        wantHeaded,
+		ScreenshotDir: screenshotDir,
+		cdpURL:        launched.wsURL,
+		stagedDir:     stagedDir,
+		owned:         launched,
+		lastUsed:      m.cfg.now(),
+	}
+	m.mu.Lock()
+	m.sessions[key] = sess
+	m.mu.Unlock()
+	m.cfg.Logger.Info("browser subagent launched browser with staged user profile",
+		"browser", spec.Kind, "profile", spec.ProfileDir, "headed", wantHeaded, "session", abSession)
+	return sess, abBin, nil
+}
+
+func (s *ManagedSession) matches(spec BrowserSpec, headed bool) bool {
+	if s == nil {
+		return false
+	}
+	if s.Spec.Kind != spec.Kind || s.Spec.ProfileDir != spec.ProfileDir {
+		return false
+	}
+	// If attached to a live browser, keep reusing unless caller explicitly switches profile.
+	if s.Mode == ModeAttached {
+		return true
+	}
+	return s.Headed == headed
+}
+
+func (m *Manager) isSessionHealthy(ctx context.Context, s *ManagedSession) bool {
+	if s == nil {
+		return false
+	}
+	if s.Mode == ModeAttached {
+		if s.cdpPort == "" || s.cdpURL == "" {
+			return false
+		}
+		// Ensure DevToolsActivePort still points to the same WebSocket endpoint
+		// (a restarted browser generates a new /devtools/browser/<uuid> path).
+		port, wsPath, ok := readDevToolsActivePort(filepath.Join(s.Spec.UserDataDir, "DevToolsActivePort"))
+		if !ok || port != s.cdpPort || fmt.Sprintf("ws://127.0.0.1:%s%s", port, wsPath) != s.cdpURL {
+			return false
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, defaultCDPProbeTimeout)
+		defer cancel()
+		return m.cfg.probeCDP(probeCtx, s.cdpPort)
+	}
+	return s.owned.alive()
+}
+
+func (s *ManagedSession) isHealthy() bool {
+	if s == nil {
+		return false
+	}
+	if s.Mode == ModeAttached {
+		return true
+	}
+	return s.owned.alive()
+}
+
+// CloseSession terminates and cleans up any browser session owned by (userID, parentSessionID).
+func (m *Manager) CloseSession(userID, parentSessionID string) {
+	if m == nil {
+		return
+	}
+	key := sessionKey(userID, parentSessionID)
+	lk := m.sessionLock(key)
+	lk.Lock()
+	defer lk.Unlock()
+
+	m.mu.Lock()
+	sess := m.sessions[key]
+	m.mu.Unlock()
+	if sess == nil {
+		return
+	}
+	abBin, _ := m.ResolveAgentBrowserBin()
+	m.destroySessionLocked(key, sess, abBin)
+}
+
+// Close shuts down the idle reaper and terminates all active browser sessions.
+func (m *Manager) Close(_ context.Context) {
+	if m == nil {
+		return
+	}
+	m.stopOnce.Do(func() {
+		close(m.stopCh)
+	})
+	m.mu.Lock()
+	m.closed = true
+	keys := make([]string, 0, len(m.sessions))
+	for k := range m.sessions {
+		keys = append(keys, k)
+	}
+	m.mu.Unlock()
+
+	abBin, _ := m.ResolveAgentBrowserBin()
+	for _, key := range keys {
+		lk := m.sessionLock(key)
+		lk.Lock()
+		m.mu.Lock()
+		sess := m.sessions[key]
+		m.mu.Unlock()
+		if sess != nil {
+			m.destroySessionLocked(key, sess, abBin)
+		}
+		lk.Unlock()
+	}
+}
+
+func (m *Manager) destroySessionLocked(key string, sess *ManagedSession, abBin string) {
+	m.mu.Lock()
+	if m.sessions[key] == sess {
+		delete(m.sessions, key)
+	}
+	m.mu.Unlock()
+
+	// Do not tear down the shared agent-browser daemon for ModeAttached live
+	// browser sessions: closing it drops the user-approved CDP WebSocket so the
+	// next browser_agent call (or another conversation) would trigger a new
+	// Chromium/Edge M144+ "Allow remote debugging?" prompt.
+	if sess.Mode != ModeAttached && abBin != "" && sess.ABSession != "" {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = m.cfg.closeABSession(closeCtx, abBin, sess.ABSession, cleanBrowserEnv(m.cfg.getenv))
+		cancel()
+	}
+	if sess.owned != nil {
+		sess.owned.close()
+	}
+	if sess.stagedDir != "" {
+		_ = os.RemoveAll(sess.stagedDir)
+	}
+	if sess.ScreenshotDir != "" {
+		_ = os.RemoveAll(sess.ScreenshotDir)
+	}
+}
+
+func (m *Manager) reapLoop() {
+	interval := m.cfg.IdleTimeout / 4
+	if interval < 30*time.Second {
+		interval = 30 * time.Second
+	}
+	if interval > 5*time.Minute {
+		interval = 5 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			m.reapIdle()
+		}
+	}
+}
+
+func (m *Manager) reapIdle() {
+	now := m.cfg.now()
+	m.mu.Lock()
+	var expired []string
+	for key, sess := range m.sessions {
+		if now.Sub(sess.lastUsed) >= m.cfg.IdleTimeout || !sess.isHealthy() {
+			expired = append(expired, key)
+		}
+	}
+	m.mu.Unlock()
+
+	if len(expired) == 0 {
+		return
+	}
+	abBin, _ := m.ResolveAgentBrowserBin()
+	for _, key := range expired {
+		lk := m.sessionLock(key)
+		lk.Lock()
+		m.mu.Lock()
+		sess := m.sessions[key]
+		m.mu.Unlock()
+		if sess != nil && (m.cfg.now().Sub(sess.lastUsed) >= m.cfg.IdleTimeout || !sess.isHealthy()) {
+			m.destroySessionLocked(key, sess, abBin)
+		}
+		lk.Unlock()
+	}
+}
+
+func (m *Manager) discoverLiveCDP(ctx context.Context, userDataDir string) (string, string, bool) {
+	if strings.TrimSpace(userDataDir) == "" {
+		return "", "", false
+	}
+	port, wsPath, ok := readDevToolsActivePort(filepath.Join(userDataDir, "DevToolsActivePort"))
+	if !ok {
+		return "", "", false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, defaultCDPProbeTimeout)
+	defer cancel()
+	if !m.cfg.probeCDP(probeCtx, port) {
+		return "", "", false
+	}
+	return port, fmt.Sprintf("ws://127.0.0.1:%s%s", port, wsPath), true
+}
+
+func readDevToolsActivePort(path string) (port string, wsPath string, ok bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", false
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 2 {
+		return "", "", false
+	}
+	port = strings.TrimSpace(lines[0])
+	wsPath = strings.TrimSpace(lines[1])
+	if _, err := strconv.Atoi(port); err != nil || !strings.HasPrefix(wsPath, "/") {
+		return "", "", false
+	}
+	return port, wsPath, true
+}
+
+// defaultProbeCDP checks whether the local CDP port from DevToolsActivePort is
+// accepting connections. Using TCP dial instead of HTTP /json/version is
+// required for Chromium M144+ (including Edge/Chrome 144+) where enabling
+// remote debugging via edge://inspect/#remote-debugging serves WebSocket-only
+// CDP endpoints and returns 404 for /json/version.
+func defaultProbeCDP(ctx context.Context, port string) bool {
+	dialer := &net.Dialer{Timeout: defaultCDPProbeTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func defaultLaunchBrowser(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error) {
+	args := []string{
+		"--remote-debugging-port=0",
+		"--user-data-dir=" + stagedDir,
+		"--profile-directory=" + spec.ProfileDir,
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-background-networking",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-component-update",
+		"--disable-default-apps",
+		"--disable-hang-monitor",
+		"--disable-popup-blocking",
+		"--disable-prompt-on-repost",
+		"--disable-sync",
+		"--disable-features=Translate",
+		"--metrics-recording-only",
+		"--window-size=1280,800",
+	}
+	if !headed {
+		args = append(args, "--headless=new")
+	}
+	args = append(args, "about:blank")
+
+	cmd := exec.Command(spec.ExecutablePath, args...)
+	cmd.Env = env
+	var stderrBuf boundedBuffer
+	stderrBuf.limit = 8 << 10
+	cmd.Stderr = &stderrBuf
+	cmd.Stdout = io.Discard
+	configureProcessGroup(cmd)
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+
+	launched := &launchedBrowser{cmd: cmd, done: done}
+	portFile := filepath.Join(stagedDir, "DevToolsActivePort")
+	deadline := time.NewTimer(defaultLaunchWaitTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if port, wsPath, ok := readDevToolsActivePort(portFile); ok {
+			launched.wsURL = fmt.Sprintf("ws://127.0.0.1:%s%s", port, wsPath)
+			return launched, nil
+		}
+		select {
+		case <-ctx.Done():
+			launched.close()
+			return nil, ctx.Err()
+		case <-done:
+			detail := strings.TrimSpace(stderrBuf.String())
+			if detail != "" {
+				return nil, fmt.Errorf("browser exited early (%v): %s", waitErr, detail)
+			}
+			return nil, fmt.Errorf("browser exited early without writing DevToolsActivePort (%v)", waitErr)
+		case <-deadline.C:
+			launched.close()
+			detail := strings.TrimSpace(stderrBuf.String())
+			if detail != "" {
+				return nil, fmt.Errorf("timed out waiting for DevToolsActivePort: %s", detail)
+			}
+			return nil, errors.New("timed out waiting for DevToolsActivePort")
+		case <-ticker.C:
+		}
+	}
+}
+
+func defaultConnectSession(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error {
+	args := []string{"--session", abSession}
+	timeout := 20 * time.Second
+	if pinTab {
+		args = append(args, "--pin-tab")
+		// Allow extra time when Chromium M144+ displays a user approval prompt
+		// ("Allow remote debugging?") in the existing browser window.
+		timeout = 60 * time.Second
+	}
+	args = append(args, "connect", wsURL)
+	connectCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	res, err := defaultRunCLICommand(connectCtx, abBin, args, "", env)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		msg := strings.TrimSpace(res.Stderr)
+		if msg == "" {
+			msg = strings.TrimSpace(res.Stdout)
+		}
+		return fmt.Errorf("exit %d: %s", res.ExitCode, msg)
+	}
+	return nil
+}
+
+func defaultCloseABSession(ctx context.Context, abBin, abSession string, env []string) error {
+	_, err := defaultRunCLICommand(ctx, abBin, []string{"--session", abSession, "close"}, "", env)
+	return err
+}
+
+// stageUserProfile copies essential authentication and preference state from a
+// real Edge/Chrome user data directory into an isolated temporary directory so
+// the automated browser can reuse login sessions without locking or mutating
+// the user's running browser.
+func stageUserProfile(srcUserDataDir, profileDir string, logger *slog.Logger) (string, error) {
+	stagedDir, err := os.MkdirTemp("", "tuka-browser-profile-*")
+	if err != nil {
+		return "", err
+	}
+	if err := os.Chmod(stagedDir, 0o700); err != nil {
+		_ = os.RemoveAll(stagedDir)
+		return "", err
+	}
+	dstProfileDir := filepath.Join(stagedDir, profileDir)
+	if err := os.MkdirAll(dstProfileDir, 0o700); err != nil {
+		_ = os.RemoveAll(stagedDir)
+		return "", err
+	}
+
+	if strings.TrimSpace(srcUserDataDir) == "" {
+		return stagedDir, nil
+	}
+	srcProfileDir := filepath.Join(srcUserDataDir, profileDir)
+	if info, statErr := os.Stat(srcProfileDir); statErr != nil || !info.IsDir() {
+		return stagedDir, nil
+	}
+
+	budget := int64(maxStagedProfileBytes)
+
+	// Copy root Local State (needed for profile metadata & encryption keys).
+	copyOptionalFile(filepath.Join(srcUserDataDir, "Local State"), filepath.Join(stagedDir, "Local State"), &budget, logger)
+
+	essentialFiles := []string{
+		"Cookies", "Cookies-journal", "Cookies-wal", "Cookies-shm",
+		"Preferences", "Secure Preferences",
+		"Web Data", "Web Data-journal", "Web Data-wal", "Web Data-shm",
+		"Login Data", "Login Data-journal", "Login Data-wal", "Login Data-shm",
+		"Extension Cookies", "Extension Cookies-journal", "Extension Cookies-wal", "Extension Cookies-shm",
+		"DIPS", "DIPS-journal", "DIPS-wal", "DIPS-shm",
+		"Trust Tokens", "Trust Tokens-journal", "Trust Tokens-wal", "Trust Tokens-shm",
+		"SharedStorage", "SharedStorage-wal", "SharedStorage-shm",
+		"Bookmarks",
+		"TransportSecurity",
+		"Affiliation Database", "Affiliation Database-journal",
+	}
+	for _, name := range essentialFiles {
+		copyOptionalFile(filepath.Join(srcProfileDir, name), filepath.Join(dstProfileDir, name), &budget, logger)
+	}
+
+	essentialDirs := []string{
+		"Network",
+		"Local Storage",
+		"Session Storage",
+		"Storage",
+		"Sync Extension Settings",
+	}
+	for _, dir := range essentialDirs {
+		copyOptionalDir(filepath.Join(srcProfileDir, dir), filepath.Join(dstProfileDir, dir), &budget, logger)
+	}
+
+	return stagedDir, nil
+}
+
+func shouldSkipProfileEntry(name string) bool {
+	lower := strings.ToLower(name)
+	switch lower {
+	case "lock", "singletonlock", "singletoncookie", "singletonsocket",
+		"cache", "code cache", "gpucache", "grshadercache", "shadercache",
+		"dawngraphitecache", "dawnwebgpucache", "graphitedawncache",
+		"service worker", "crashpad", "browsermetrics":
+		return true
+	}
+	return strings.HasSuffix(lower, ".lock") || strings.HasSuffix(lower, ".tmp") || strings.HasPrefix(lower, "singleton")
+}
+
+func copyOptionalFile(src, dst string, budget *int64, logger *slog.Logger) {
+	if *budget <= 0 {
+		return
+	}
+	info, err := os.Lstat(src)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if info.Size() > maxStagedSingleFileBytes || info.Size() > *budget {
+		return
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		if logger != nil {
+			logger.Debug("skipping unreadable browser profile file", "path", src, "error", err)
+		}
+		return
+	}
+	defer in.Close()
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, *budget))
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(dst)
+		return
+	}
+	*budget -= n
+}
+
+func copyOptionalDir(src, dst string, budget *int64, logger *slog.Logger) {
+	if *budget <= 0 {
+		return
+	}
+	info, err := os.Stat(src)
+	if err != nil || !info.IsDir() {
+		return
+	}
+	_ = filepath.WalkDir(src, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if *budget <= 0 {
+			return filepath.SkipAll
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return nil
+		}
+		if rel == "." {
+			return os.MkdirAll(dst, 0o700)
+		}
+		if shouldSkipProfileEntry(d.Name()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		if d.Type().IsRegular() {
+			copyOptionalFile(path, target, budget, logger)
+		}
+		return nil
+	})
+}
+
+// cleanBrowserEnv builds a minimal local environment for browser and
+// agent-browser child processes without leaking LLM API keys or daemon tokens.
+func cleanBrowserEnv(getenv func(string) string) []string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	allow := []string{
+		"HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR",
+		"DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+		"DBUS_SESSION_BUS_ADDRESS",
+		"LOCALAPPDATA", "APPDATA", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP",
+		"ProgramFiles", "ProgramFiles(x86)",
+	}
+	env := make([]string, 0, len(allow)+12)
+	for _, name := range allow {
+		if v := getenv(name); v != "" {
+			env = append(env, name+"="+v)
+		}
+	}
+	for _, pair := range [][2]string{
+		{"HTTP_PROXY", "http_proxy"},
+		{"HTTPS_PROXY", "https_proxy"},
+		{"ALL_PROXY", "all_proxy"},
+	} {
+		upper := getenv(pair[0])
+		lower := getenv(pair[1])
+		if runtime.GOOS == "windows" {
+			if lower != "" {
+				env = append(env, pair[1]+"="+lower)
+			} else if upper != "" {
+				env = append(env, pair[1]+"="+upper)
+			}
+			continue
+		}
+		if upper != "" {
+			env = append(env, pair[0]+"="+upper)
+		} else if lower != "" {
+			env = append(env, pair[0]+"="+lower)
+		}
+		if lower != "" {
+			env = append(env, pair[1]+"="+lower)
+		} else if upper != "" {
+			env = append(env, pair[1]+"="+upper)
+		}
+	}
+	noProxy := ensureLoopbackNoProxy(firstNonEmptyEnv(getenv("NO_PROXY"), getenv("no_proxy")))
+	if runtime.GOOS == "windows" {
+		env = append(env, "no_proxy="+noProxy)
+	} else {
+		env = append(env, "NO_PROXY="+noProxy, "no_proxy="+noProxy)
+	}
+	env = append(env,
+		"AGENT_BROWSER_CONTENT_BOUNDARIES=1",
+		"AGENT_BROWSER_MAX_OUTPUT=32768",
+	)
+	return env
+}
+
+func firstNonEmptyEnv(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// ensureLoopbackNoProxy guarantees loopback hosts bypass local HTTP proxies so
+// localhost CDP WebSocket and local dev-server traffic are never intercepted.
+func ensureLoopbackNoProxy(existing string) string {
+	var parts []string
+	seen := make(map[string]struct{})
+	add := func(entry string) {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			return
+		}
+		key := strings.ToLower(trimmed)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		parts = append(parts, trimmed)
+	}
+	for _, item := range strings.Split(existing, ",") {
+		add(item)
+	}
+	for _, host := range []string{"127.0.0.1", "localhost", "::1"} {
+		add(host)
+	}
+	return strings.Join(parts, ",")
+}
+
+type boundedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		return b.buf.Write(p)
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *boundedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
+}

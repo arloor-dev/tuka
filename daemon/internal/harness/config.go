@@ -87,9 +87,19 @@ type ToolsConfig struct {
 	WebFetch       bool
 	Files          bool
 	InspectImage   bool
-	Bash           bool
+	Shell          bool
+	BrowserAgent   bool
+	Browser        BrowserToolsConfig
 	SkillsDir      string
 	RequiredSkills []string
+}
+
+type BrowserToolsConfig struct {
+	PreferredBrowser string
+	Profile          string
+	ExecutablePath   string
+	UserDataDir      string
+	AgentBrowserBin  string
 }
 
 type MemoryConfig struct {

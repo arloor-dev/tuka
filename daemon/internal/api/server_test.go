@@ -56,18 +56,6 @@ func setTestIdentity(request *http.Request, userID string) {
 	request.Header.Set(defaultUserHeader, userID)
 }
 
-type recordingBashReaper struct {
-	calls     int
-	userID    string
-	sessionID string
-}
-
-func (r *recordingBashReaper) EndRun(userID, sessionID string) {
-	r.calls++
-	r.userID = userID
-	r.sessionID = sessionID
-}
-
 func testServer(t *testing.T, configure ...func(*Config)) (*Server, session.Service) {
 	t.Helper()
 	service := session.InMemoryService()
@@ -1667,8 +1655,7 @@ func TestCancelRunStopsActiveRun(t *testing.T) {
 	fake := blockingAgent(t, "cancellable_agent", started, gate, func(yield func(*session.Event, error) bool, ctx agent.InvocationContext) {
 		yield(nil, ctx.Err())
 	})
-	reaper := &recordingBashReaper{}
-	server := serverWithAgent(t, fake, service, func(cfg *Config) { cfg.BashSessions = reaper })
+	server := serverWithAgent(t, fake, service)
 
 	request := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"sess-cancel-1","message":"请回答"}`))
 	setTestIdentity(request, "owner")
@@ -1699,9 +1686,6 @@ func TestCancelRunStopsActiveRun(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), `"cancelled"`) {
 		t.Fatalf("run body missing cancelled error frame: %s", recorder.Body.String())
-	}
-	if reaper.calls != 1 || reaper.userID != "owner" || reaper.sessionID != "sess-cancel-1" {
-		t.Fatalf("cancel EndRun calls=%d user=%q session=%q", reaper.calls, reaper.userID, reaper.sessionID)
 	}
 
 	stored, err := service.Get(context.Background(), &session.GetRequest{
@@ -1740,21 +1724,6 @@ func TestCancelWithoutActiveRunReturns204(t *testing.T) {
 	server.ServeHTTP(invalidRecorder, invalid)
 	if invalidRecorder.Code != http.StatusNotFound {
 		t.Fatalf("invalid id status=%d body=%s", invalidRecorder.Code, invalidRecorder.Body.String())
-	}
-}
-
-func TestRunSSEReapsBashSessionsWhenRunEnds(t *testing.T) {
-	reaper := &recordingBashReaper{}
-	server, _ := testServer(t, func(cfg *Config) { cfg.BashSessions = reaper })
-	request := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"message":"hello"}`))
-	setTestIdentity(request, "test-user")
-	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
-	}
-	if reaper.calls != 1 || reaper.userID != "test-user" || reaper.sessionID == "" {
-		t.Fatalf("EndRun calls=%d user=%q session=%q", reaper.calls, reaper.userID, reaper.sessionID)
 	}
 }
 

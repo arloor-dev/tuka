@@ -129,7 +129,7 @@ func TestSkillToolsetMergesAdditionalToolsInNameOrder(t *testing.T) {
 
 func TestSkillToolsetFallsBackToAllowedTools(t *testing.T) {
 	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
-		{Name: "wechat-messages", Description: "WeChat history.", AllowedTools: []string{"bash", "inspect_image"}},
+		{Name: "wechat-messages", Description: "WeChat history.", AllowedTools: []string{"shell", "inspect_image"}},
 	}}
 	toolset, err := newSkillToolset(context.Background(), source, nil, []tool.Tool{namedTool{name: "inspect_image"}})
 	if err != nil {

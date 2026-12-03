@@ -227,6 +227,7 @@ impl SessionViewModel {
                     .as_ref()
                     .and_then(|a| {
                         a.get("command")
+                            .or_else(|| a.get("task"))
                             .or_else(|| a.get("path"))
                             .or_else(|| a.get("pattern"))
                             .or_else(|| a.get("query"))
@@ -236,7 +237,8 @@ impl SessionViewModel {
                     .unwrap_or("");
                 let short: String = target.chars().take(48).collect();
                 let verb = match tc.name.as_str() {
-                    "bash" | "bash_session" => "正在执行命令",
+                    "shell" | "bash" | "bash_session" => "正在执行命令",
+                    "browser_agent" => "正在使用浏览器子代理",
                     "Edit" => "正在编辑文件",
                     "Write" => "正在写入文件",
                     "Read" => "正在读取文件",
@@ -872,7 +874,7 @@ mod tests {
                 },
                 EventPart {
                     part_type: "tool_call".into(),
-                    name: "bash".into(),
+                    name: "shell".into(),
                     call_id: "c3".into(),
                     args: Some(json!({"command": "cargo test --offline"})),
                     ..text_part("")

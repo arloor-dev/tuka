@@ -2053,7 +2053,7 @@ func TestRunAgentIgnoresTransientProgressEvents(t *testing.T) {
 				}
 				if !yield(newEvent(ctx, model.LLMResponse{
 					Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
-						FunctionCall: &genai.FunctionCall{Name: "bash", Args: map[string]any{"command": "ls"}},
+						FunctionCall: &genai.FunctionCall{Name: "shell", Args: map[string]any{"command": "ls"}},
 					}}},
 					CustomMetadata: responseMetadata("response-1"),
 				}), nil) {
@@ -2061,7 +2061,7 @@ func TestRunAgentIgnoresTransientProgressEvents(t *testing.T) {
 				}
 				if !yield(newEvent(ctx, model.LLMResponse{
 					Content: &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
-						FunctionResponse: &genai.FunctionResponse{Name: "bash", Response: map[string]any{"output": "ok"}},
+						FunctionResponse: &genai.FunctionResponse{Name: "shell", Response: map[string]any{"output": "ok"}},
 					}}},
 				}), nil) {
 					return

@@ -26,7 +26,6 @@ type hybridScheduleRunner struct {
 	settings     *localsettings.Store
 	feishu       *feishu.Plugin
 	events       *api.EventHub
-	bashSessions interface{ EndRun(userID, sessionID string) }
 }
 
 func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, prompt string) (string, error) {
@@ -71,9 +70,6 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	if r.events != nil {
 		r.events.Publish("run_started", map[string]any{"sessionId": sessionID, "source": "schedule"})
 		defer r.events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "schedule"})
-	}
-	if r.bashSessions != nil {
-		defer r.bashSessions.EndRun(ownerUserID, sessionID)
 	}
 	runPrompt := fmt.Sprintf("这是定时任务「%s」的自动执行。请按下面的指令完成，并把结果整理成清晰易读的 Markdown。\n\n%s", taskName, prompt)
 	input := genai.NewContentFromText(runPrompt, genai.RoleUser)

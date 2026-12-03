@@ -1,7 +1,8 @@
 use crate::markdown::incremental::{CellAlign, IncrementalMarkdownDoc, InlineSpan, MdBlock};
+use crate::ui::a11y::{a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id};
 use gpui::{
-    AnyElement, App, ClipboardItem, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled, div, px,
+    AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, Orientation,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
@@ -128,8 +129,31 @@ pub fn render_diff_lines(
     let shown = &lines[..lines.len().min(limit)];
     let hidden = lines.len().saturating_sub(shown.len());
 
+    let added_count = lines
+        .iter()
+        .filter(|l| l.kind == DiffLineKind::Added)
+        .count();
+    let removed_count = lines
+        .iter()
+        .filter(|l| l.kind == DiffLineKind::Removed)
+        .count();
+    let summary = format!(
+        "代码差异，共 {} 行，新增 {} 行，删除 {} 行",
+        lines.len(),
+        added_count,
+        removed_count
+    );
+    let shown_text = shown
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
     let mut body = v_flex()
-        .id(ElementId::Name(id))
+        .id(named_id(id.clone()))
+        .role(Role::Code)
+        .aria_label(summary)
+        .aria_value(shown_text)
         .w_full()
         .overflow_x_scroll()
         .font_family(theme.mono_font_family.clone())
@@ -162,14 +186,18 @@ pub fn render_diff_lines(
     }
 
     if hidden > 0 {
+        let hidden_text = format!("… 其余 {hidden} 行（点击展开查看完整 Diff）");
         body = body.child(
-            div()
-                .w_full()
-                .px_3()
-                .py_1()
-                .bg(theme.secondary.opacity(0.4))
-                .text_color(theme.muted_foreground)
-                .child(format!("… 其余 {hidden} 行（点击展开查看完整 Diff）")),
+            a11y_status(
+                named_id(format!("{id}:hidden")),
+                format!("已折叠其余 {hidden} 行差异，点击展开查看完整 Diff"),
+                hidden_text,
+            )
+            .w_full()
+            .px_3()
+            .py_1()
+            .bg(theme.secondary.opacity(0.4))
+            .text_color(theme.muted_foreground),
         );
     }
 
@@ -191,7 +219,13 @@ pub fn render_unified_diff_view(
 /// Committed blocks are keyed stably by index so streaming appends to the tail
 /// do not invalidate earlier rendered blocks.
 pub fn render_markdown_doc(turn_key: &str, doc: &IncrementalMarkdownDoc, cx: &App) -> AnyElement {
-    let mut container = v_flex().gap_2().w_full().min_w_0();
+    let mut container = v_flex()
+        .id(named_id(format!("{turn_key}:md")))
+        .role(Role::Document)
+        .aria_label("回复内容")
+        .gap_2()
+        .w_full()
+        .min_w_0();
     for (idx, block) in doc.committed_blocks().iter().enumerate() {
         let block_id = SharedString::from(format!("{turn_key}:c:{idx}"));
         container = container.child(render_block(block_id, block, cx));
@@ -201,6 +235,35 @@ pub fn render_markdown_doc(turn_key: &str, doc: &IncrementalMarkdownDoc, cx: &Ap
         container = container.child(render_block(block_id, block, cx));
     }
     container.into_any_element()
+}
+
+pub(crate) fn inline_spans_plain_text(spans: &[InlineSpan]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        match span {
+            InlineSpan::Text(t)
+            | InlineSpan::Strong(t)
+            | InlineSpan::Emphasis(t)
+            | InlineSpan::Strikethrough(t)
+            | InlineSpan::Code(t) => out.push_str(t),
+            InlineSpan::Link { label, url } => {
+                if label.is_empty() {
+                    out.push_str(url);
+                } else {
+                    out.push_str(label);
+                }
+            }
+            InlineSpan::Image { alt, url } => {
+                if alt.is_empty() {
+                    out.push_str(url);
+                } else {
+                    out.push_str(alt);
+                }
+            }
+            InlineSpan::LineBreak => out.push('\n'),
+        }
+    }
+    out
 }
 
 fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
@@ -213,24 +276,33 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
                 3 => px(15.),
                 _ => px(14.),
             };
+            let heading_label = inline_spans_plain_text(spans);
+            let has_interactive_or_media = spans
+                .iter()
+                .any(|s| matches!(s, InlineSpan::Link { .. } | InlineSpan::Image { .. }));
             div()
-                .id(ElementId::Name(id))
+                .id(named_id(id.clone()))
+                .role(Role::Heading)
+                .aria_level((*level).clamp(1, 6) as usize)
+                .aria_label(heading_label)
                 .text_size(text_size)
                 .font_semibold()
                 .text_color(theme.foreground)
                 .pt_1p5()
-                .child(render_inline_spans(spans, cx))
+                .child(render_inline_spans(&id, spans, has_interactive_or_media, cx))
                 .into_any_element()
         }
         MdBlock::Paragraph { spans } => div()
-            .id(ElementId::Name(id))
+            .id(named_id(id.clone()))
+            .role(Role::Paragraph)
             .text_sm()
             .line_height(px(22.))
             .text_color(theme.foreground)
-            .child(render_inline_spans(spans, cx))
+            .child(render_inline_spans(&id, spans, true, cx))
             .into_any_element(),
         MdBlock::BlockQuote { spans } => div()
-            .id(ElementId::Name(id))
+            .id(named_id(id.clone()))
+            .role(Role::Blockquote)
             .pl_3()
             .py_1()
             .border_l_2()
@@ -239,7 +311,7 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
             .rounded_r_sm()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child(render_inline_spans(spans, cx))
+            .child(render_inline_spans(&id, spans, true, cx))
             .into_any_element(),
         MdBlock::CodeBlock { language, code } => {
             let lang_lower = language.trim().to_ascii_lowercase();
@@ -262,13 +334,13 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
             };
             let code_for_copy = code.clone();
             let copy_id = SharedString::from(format!("{id}:copy"));
+            let copy_a11y_id = SharedString::from(format!("tuka.md.{id}.copy"));
             let body_id = SharedString::from(format!("{id}:body"));
 
             let code_body = if is_diff {
                 render_unified_diff_view(body_id, code, None, cx)
             } else {
-                div()
-                    .id(ElementId::Name(body_id))
+                a11y_label(named_id(body_id), code.clone())
                     .w_full()
                     .overflow_x_scroll()
                     .px_3()
@@ -277,12 +349,13 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
                     .line_height(px(19.))
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.foreground)
-                    .child(code.clone())
                     .into_any_element()
             };
 
             v_flex()
-                .id(ElementId::Name(id))
+                .id(named_id(id.clone()))
+                .role(Role::Code)
+                .aria_label(format!("{lang_label} 代码块"))
                 .w_full()
                 .rounded_lg()
                 .border_1()
@@ -308,15 +381,20 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
                                         .text_color(theme.muted_foreground),
                                 )
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_color(theme.muted_foreground)
-                                        .child(lang_label),
+                                    a11y_label_with(
+                                        named_id(format!("{id}:lang")),
+                                        format!("代码语言：{lang_label}"),
+                                        lang_label.clone(),
+                                    )
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.muted_foreground),
                                 ),
                         )
                         .child(
-                            Button::new(ElementId::Name(copy_id))
+                            Button::new(named_id(copy_id))
+                                .accessibility_id(copy_a11y_id)
+                                .accessibility_label(format!("复制 {lang_label} 代码"))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Copy).xsmall())
@@ -332,15 +410,26 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
                 .into_any_element()
         }
         MdBlock::List { ordered, items } => {
-            let mut list = v_flex().id(ElementId::Name(id)).gap_1().pl_2();
+            let item_count = items.len();
+            let mut list = v_flex()
+                .id(named_id(id.clone()))
+                .role(Role::List)
+                .aria_label(if *ordered { "有序列表" } else { "无序列表" })
+                .gap_1()
+                .pl_2();
             for (i, item_spans) in items.iter().enumerate() {
                 let bullet = if *ordered {
                     format!("{}.", i + 1)
                 } else {
                     "•".to_string()
                 };
+                let item_id = format!("{id}:li:{i}");
                 list = list.child(
                     h_flex()
+                        .id(named_id(item_id.clone()))
+                        .role(Role::ListItem)
+                        .aria_position_in_set(i + 1)
+                        .aria_size_of_set(item_count)
                         .items_start()
                         .gap_2()
                         .text_sm()
@@ -355,7 +444,7 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(render_inline_spans(item_spans, cx)),
+                                .child(render_inline_spans(&item_id, item_spans, true, cx)),
                         ),
                 );
             }
@@ -367,7 +456,10 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
             rows,
         } => render_native_table(id, headers, alignments, rows, cx),
         MdBlock::ThematicBreak => div()
-            .id(ElementId::Name(id))
+            .id(named_id(id))
+            .role(Role::Splitter)
+            .aria_orientation(Orientation::Horizontal)
+            .aria_label("分隔线")
             .w_full()
             .h(px(1.))
             .my_2()
@@ -389,17 +481,26 @@ fn render_native_table(
         .len()
         .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
         .max(1);
+    let has_header = !headers.is_empty();
+    let total_rows = rows.len() + usize::from(has_header);
 
     let mut table = v_flex()
-        .id(ElementId::Name(id))
+        .id(named_id(id.clone()))
+        .role(Role::Table)
+        .aria_label("数据表格")
+        .aria_row_count(total_rows)
+        .aria_column_count(col_count)
         .w_full()
         .rounded_lg()
         .border_1()
         .border_color(theme.border)
         .overflow_hidden();
 
-    if !headers.is_empty() {
+    if has_header {
         let mut header_row = h_flex()
+            .id(named_id(format!("{id}:thead")))
+            .role(Role::Row)
+            .aria_row_index(1)
             .w_full()
             .bg(theme.secondary)
             .border_b_1()
@@ -407,6 +508,11 @@ fn render_native_table(
         for col in 0..col_count {
             let label = headers.get(col).cloned().unwrap_or_default();
             let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
+                .id(named_id(format!("{id}:th:{col}")))
+                .role(Role::ColumnHeader)
+                .aria_row_index(1)
+                .aria_column_index(col + 1)
+                .aria_label(label.clone())
                 .flex_1()
                 .min_w_0()
                 .px_3()
@@ -421,7 +527,11 @@ fn render_native_table(
     }
 
     for (row_idx, row) in rows.iter().enumerate() {
+        let aria_row = row_idx + 1 + usize::from(has_header);
         let mut r = h_flex()
+            .id(named_id(format!("{id}:tr:{row_idx}")))
+            .role(Role::Row)
+            .aria_row_index(aria_row)
             .w_full()
             .border_b_1()
             .border_color(theme.border)
@@ -433,24 +543,33 @@ fn render_native_table(
         for col in 0..col_count {
             let val = row.get(col).cloned().unwrap_or_default();
             let trimmed = val.trim();
-            let cell_child: AnyElement =
+            let (spoken_val, cell_child): (String, AnyElement) =
                 if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
-                    div()
-                        .px_1p5()
-                        .py_px()
-                        .rounded_sm()
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.border.opacity(0.65))
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(trimmed[1..trimmed.len() - 1].to_string())
-                        .into_any_element()
+                    let inner = trimmed[1..trimmed.len() - 1].to_string();
+                    (
+                        inner.clone(),
+                        div()
+                            .px_1p5()
+                            .py_px()
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border.opacity(0.65))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(inner)
+                            .into_any_element(),
+                    )
                 } else {
-                    div().child(val).into_any_element()
+                    (val.clone(), div().child(val).into_any_element())
                 };
             let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
+                .id(named_id(format!("{id}:td:{row_idx}:{col}")))
+                .role(Role::Cell)
+                .aria_row_index(aria_row)
+                .aria_column_index(col + 1)
+                .aria_label(spoken_val)
                 .flex_1()
                 .min_w_0()
                 .px_3()
@@ -474,7 +593,12 @@ fn aligned_cell(align: CellAlign) -> gpui::Div {
     }
 }
 
-fn render_inline_spans(spans: &[InlineSpan], cx: &App) -> AnyElement {
+fn render_inline_spans(
+    block_id: &str,
+    spans: &[InlineSpan],
+    expose_text_nodes: bool,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     // Fast path for plain text paragraphs so line wrapping stays completely native.
     if spans
@@ -489,6 +613,9 @@ fn render_inline_spans(spans: &[InlineSpan], cx: &App) -> AnyElement {
                 _ => {}
             }
         }
+        if expose_text_nodes {
+            return a11y_label(named_id(format!("{block_id}:text")), flat).into_any_element();
+        }
         return div().child(flat).into_any_element();
     }
 
@@ -496,49 +623,113 @@ fn render_inline_spans(spans: &[InlineSpan], cx: &App) -> AnyElement {
     for (idx, span) in spans.iter().enumerate() {
         match span {
             InlineSpan::Text(t) => {
-                row = row.child(div().child(t.clone()));
+                if expose_text_nodes {
+                    row = row.child(a11y_label(
+                        named_id(format!("{block_id}:span:{idx}")),
+                        t.clone(),
+                    ));
+                } else {
+                    row = row.child(div().child(t.clone()));
+                }
             }
             InlineSpan::Strong(t) => {
-                row = row.child(div().font_semibold().child(t.clone()));
+                if expose_text_nodes {
+                    row = row.child(
+                        a11y_label(named_id(format!("{block_id}:span:{idx}")), t.clone())
+                            .font_semibold(),
+                    );
+                } else {
+                    row = row.child(div().font_semibold().child(t.clone()));
+                }
             }
             InlineSpan::Emphasis(t) => {
-                row = row.child(div().italic().child(t.clone()));
+                if expose_text_nodes {
+                    row = row.child(
+                        a11y_label(named_id(format!("{block_id}:span:{idx}")), t.clone()).italic(),
+                    );
+                } else {
+                    row = row.child(div().italic().child(t.clone()));
+                }
             }
             InlineSpan::Strikethrough(t) => {
-                row = row.child(
-                    div()
-                        .line_through()
-                        .text_color(theme.muted_foreground)
-                        .child(t.clone()),
-                );
+                if expose_text_nodes {
+                    row = row.child(
+                        a11y_label(named_id(format!("{block_id}:span:{idx}")), t.clone())
+                            .line_through()
+                            .text_color(theme.muted_foreground),
+                    );
+                } else {
+                    row = row.child(
+                        div()
+                            .line_through()
+                            .text_color(theme.muted_foreground)
+                            .child(t.clone()),
+                    );
+                }
             }
             InlineSpan::Code(code) => {
-                row = row.child(
-                    div()
-                        .px_1p5()
-                        .py_px()
-                        .rounded_sm()
-                        .bg(theme.secondary)
-                        .border_1()
-                        .border_color(theme.border.opacity(0.7))
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(code.clone()),
-                );
+                if expose_text_nodes {
+                    row = row.child(
+                        div()
+                            .id(named_id(format!("{block_id}:code:{idx}")))
+                            .role(Role::Code)
+                            .aria_label(code.clone())
+                            .px_1p5()
+                            .py_px()
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border.opacity(0.7))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(code.clone()),
+                    );
+                } else {
+                    row = row.child(
+                        div()
+                            .px_1p5()
+                            .py_px()
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border.opacity(0.7))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(code.clone()),
+                    );
+                }
             }
             InlineSpan::Link { label, url } => {
-                let target = url.clone();
+                let target_click = url.clone();
+                let target_key = url.clone();
+                let spoken_label = if label.is_empty() {
+                    url.clone()
+                } else {
+                    label.clone()
+                };
                 row = row.child(
                     div()
-                        .id(ElementId::Name(SharedString::from(format!(
-                            "link:{idx}:{url}"
-                        ))))
+                        .id(named_id(format!("{block_id}:link:{idx}")))
+                        .role(Role::Link)
+                        .aria_label(spoken_label)
+                        .aria_description(url.clone())
+                        .focusable()
+                        .tab_stop(true)
+                        .rounded_sm()
+                        .focus_visible(|s| s.bg(theme.ring.opacity(0.15)))
                         .text_color(theme.link)
                         .underline()
                         .cursor_pointer()
                         .on_click(move |_, _, cx| {
-                            cx.open_url(&target);
+                            cx.open_url(&target_click);
+                        })
+                        .on_key_down(move |event, _, cx| {
+                            if is_activation_key(event) {
+                                cx.stop_propagation();
+                                cx.open_url(&target_key);
+                            }
                         })
                         .child(label.clone()),
                 );
@@ -551,6 +742,9 @@ fn render_inline_spans(spans: &[InlineSpan], cx: &App) -> AnyElement {
                 };
                 row = row.child(
                     div()
+                        .id(named_id(format!("{block_id}:img:{idx}")))
+                        .role(Role::Image)
+                        .aria_label(shown.clone())
                         .px_1p5()
                         .py_0p5()
                         .rounded_sm()
@@ -605,5 +799,37 @@ mod tests {
         assert_eq!(lines[4].kind, DiffLineKind::Context);
         assert_eq!(lines[5].kind, DiffLineKind::Removed);
         assert_eq!(lines[6].kind, DiffLineKind::Added);
+    }
+
+    #[test]
+    fn inline_spans_plain_text_flattens_rich_spans() {
+        let spans = vec![
+            InlineSpan::Text("Hello ".into()),
+            InlineSpan::Strong("Rust".into()),
+            InlineSpan::Emphasis("!".into()),
+            InlineSpan::Strikethrough("old".into()),
+            InlineSpan::Link {
+                label: "Docs".into(),
+                url: "https://example.com".into(),
+            },
+            InlineSpan::Link {
+                label: "".into(),
+                url: "https://fallback.example".into(),
+            },
+            InlineSpan::Image {
+                alt: "Diagram".into(),
+                url: "https://img.example/a.png".into(),
+            },
+            InlineSpan::Image {
+                alt: "".into(),
+                url: "https://img.example/b.png".into(),
+            },
+            InlineSpan::Code("cargo test".into()),
+            InlineSpan::LineBreak,
+        ];
+        assert_eq!(
+            inline_spans_plain_text(&spans),
+            "Hello Rust!oldDocshttps://fallback.exampleDiagramhttps://img.example/b.pngcargo test\n"
+        );
     }
 }

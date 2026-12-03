@@ -7,14 +7,14 @@ import (
 	"syscall"
 )
 
-// configureBashProcess puts the child in its own process group so a timeout can
+// configureShellProcess puts the child in its own process group so a timeout can
 // reap the whole group.
-func configureBashProcess(cmd *exec.Cmd) {
+func configureShellProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// killBashProcess kills the whole process group so background jobs do not
+// killShellProcess kills the whole process group so background jobs do not
 // outlive the command after a timeout or caller cancellation.
-func killBashProcess(cmd *exec.Cmd) {
+func killShellProcess(cmd *exec.Cmd) {
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }

@@ -84,7 +84,7 @@ func TestValidateSkillsIsolationRejectsOverlap(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := ValidateSkillsIsolation(filepath.Join(databaseDirectory, "tuke.db"), workspace, workspace); err == nil {
-		t.Fatal("skills workspace overlapping bash workspace unexpectedly accepted")
+		t.Fatal("skills workspace overlapping shell workspace unexpectedly accepted")
 	}
 	skills := filepath.Join(root, "skills-workspace")
 	if err := os.MkdirAll(skills, 0o700); err != nil {

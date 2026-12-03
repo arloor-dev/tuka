@@ -238,21 +238,12 @@ func TestBaseInstructionDoesNotAdvertiseSkillAdditionalTools(t *testing.T) {
 	}
 }
 
-func TestBaseInstructionDefinesBashSessionTurnAndTransportPolicy(t *testing.T) {
-	for _, required := range []string{
-		"bash_session 必须优先使用 mode=pipe",
-		"只有命令确实依赖 TTY 语义时才使用 mode=pty",
-		"bash_session 默认只服务当前一轮问答",
-		"本轮结束、取消或超时后",
-		"persist=true",
-		"只有用户明确要求在后续多轮提问中保持运行时",
-		"给出 session_id，并说明可随时帮助关闭",
-		"连续 20 分钟未操作",
-		"bash_session 维持最长 1 小时",
-	} {
-		if !strings.Contains(DefaultInstruction, required) {
-			t.Fatalf("base instruction is missing bash_session policy %q", required)
-		}
+func TestBaseInstructionDocumentsCrossPlatformShellWithoutBashSession(t *testing.T) {
+	if !strings.Contains(DefaultInstruction, "shell") {
+		t.Fatal("base instruction is missing shell tool guidance")
+	}
+	if strings.Contains(DefaultInstruction, "bash_session") {
+		t.Fatal("base instruction still advertises removed bash_session tool")
 	}
 }
 

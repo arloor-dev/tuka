@@ -58,11 +58,11 @@ func (*workspaceModel) GenerateContent(_ context.Context, req *model.LLMRequest,
 		if len(results) == 0 {
 			yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
 				{FunctionCall: &genai.FunctionCall{ID: "read", Name: "Read", Args: map[string]any{"path": "marker.txt"}}},
-				{FunctionCall: &genai.FunctionCall{ID: "shell", Name: "bash", Args: map[string]any{"command": "pwd"}}},
+				{FunctionCall: &genai.FunctionCall{ID: "shell", Name: "shell", Args: map[string]any{"command": "pwd"}}},
 			}}}, nil)
 			return
 		}
-		for _, name := range []string{"Read", "bash"} {
+		for _, name := range []string{"Read", "shell"} {
 			if !strings.Contains(results[name], root) {
 				yield(nil, fmt.Errorf("%s used wrong workspace: %s, expected %s", name, results[name], root))
 				return
@@ -78,12 +78,12 @@ func TestConcurrentTasksUseOwnWorkspaceForPromptFilesAndShell(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bash, err := webtools.NewBashTool(webtools.BashServiceConfig{WorkingDirectory: fallback})
+	shellTool, err := webtools.NewShellTool(webtools.ShellServiceConfig{WorkingDirectory: fallback})
 	if err != nil {
 		t.Fatal(err)
 	}
 	loader := workspace.Loader{Fallback: fallback}
-	a, err := agentapp.New(agentapp.Config{Model: &workspaceModel{}, Tools: append(files, []tool.Tool{bash}...), BeforeModelCallbacks: []llmagent.BeforeModelCallback{loader.BeforeModel}, BeforeToolCallbacks: []llmagent.BeforeToolCallback{loader.BeforeTool}})
+	a, err := agentapp.New(agentapp.Config{Model: &workspaceModel{}, Tools: append(files, []tool.Tool{shellTool}...), BeforeModelCallbacks: []llmagent.BeforeModelCallback{loader.BeforeModel}, BeforeToolCallbacks: []llmagent.BeforeToolCallback{loader.BeforeTool}})
 	if err != nil {
 		t.Fatal(err)
 	}

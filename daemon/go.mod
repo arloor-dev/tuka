@@ -3,7 +3,6 @@ module github.com/arloor/tuka/daemon
 go 1.26.10
 
 require (
-	github.com/creack/pty v1.1.24
 	github.com/glebarez/sqlite v1.11.0
 	github.com/google/uuid v1.6.0
 	github.com/larksuite/oapi-sdk-go/v3 v3.9.10

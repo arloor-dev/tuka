@@ -104,8 +104,8 @@ type Config struct {
 	TitleGenerator *TitleGenerator
 	Skills         *userskill.Service
 	Memories       *usermemory.Service
-	BashSessions   interface {
-		EndRun(userID, sessionID string)
+	BrowserSessions interface {
+		CloseSession(userID, sessionID string)
 	}
 	FeishuBind *feishubind.Service
 	Schedules  scheduleAPI
@@ -817,6 +817,9 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "delete session", err)
 		return
 	}
+	if s.cfg.BrowserSessions != nil {
+		s.cfg.BrowserSessions.CloseSession(userID, sessionID)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -851,13 +854,6 @@ func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
 		s.runs.cancel(userID, sessionID)
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *Server) endBashSessions(userID, sessionID string) {
-	if s.cfg.BashSessions == nil {
-		return
-	}
-	s.cfg.BashSessions.EndRun(userID, sessionID)
 }
 
 // closeInterruptedToolCalls must run while this request holds the session's run
@@ -1152,7 +1148,6 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 
 	unregister := s.runs.register(userID, sessionID, cancel)
 	defer unregister()
-	defer s.endBashSessions(userID, sessionID)
 	if err := writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "session", map[string]any{
 		"sessionId": sessionID, "title": title, "isNew": isNew, "model": selectedModel,
 	}); err != nil {

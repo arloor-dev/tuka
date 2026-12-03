@@ -38,8 +38,8 @@ func Probe(ctx context.Context, executable string, deniedDirectories []string) (
 	return abi, nil
 }
 
-// HandleInvocation handles the private modes used when the Tuke binary
-// re-executes itself as a short-lived Landlock probe or bash launcher.
+// HandleInvocation handles the private modes used when the Tuka binary
+// re-executes itself as a short-lived Landlock probe or shell launcher.
 func HandleInvocation(arguments []string) (handled bool, err error) {
 	if len(arguments) < 2 {
 		return false, nil

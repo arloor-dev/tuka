@@ -1,4 +1,5 @@
 mod api;
+mod instance;
 mod markdown;
 mod sidecar;
 mod state;
@@ -27,6 +28,45 @@ fn main() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    let _instance_guard = if instance::should_enforce_single_instance() {
+        let data_dir = instance::resolve_data_dir();
+        match instance::acquire_for_data_dir(&data_dir) {
+            Ok(instance::InstanceLockOutcome::Acquired(guard)) => Some(guard),
+            Ok(instance::InstanceLockOutcome::AlreadyRunning {
+                existing_pid,
+                lock_path,
+            }) => {
+                let activated = existing_pid
+                    .map(instance::activate_existing_instance)
+                    .unwrap_or(false);
+                match existing_pid {
+                    Some(pid) if activated => eprintln!(
+                        "Tuka 已在运行（PID {pid}，锁文件 {}），已激活现有窗口；如需重新启动请先从菜单栏托盘选择「完全退出 Tuka」。",
+                        lock_path.display()
+                    ),
+                    Some(pid) => eprintln!(
+                        "Tuka 已在运行（PID {pid}，锁文件 {}）；请切换到现有窗口，或先从菜单栏托盘选择「完全退出 Tuka」。",
+                        lock_path.display()
+                    ),
+                    None => eprintln!(
+                        "Tuka 已在运行（锁文件 {}）；请切换到现有窗口，或先从菜单栏托盘选择「完全退出 Tuka」。",
+                        lock_path.display()
+                    ),
+                }
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to acquire single-instance lock; continuing startup"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
