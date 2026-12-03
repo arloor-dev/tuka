@@ -533,10 +533,20 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				if ctx.Err() != nil {
 					contextErr := contracts.ContextError("provider stream", ctx.Err())
 					yield(tukemodel.StreamEvent{}, contextErr)
+				} else if errors.Is(decodeErr, context.DeadlineExceeded) {
+					yield(tukemodel.StreamEvent{}, &contracts.Error{
+						Code: contracts.ErrTimeout, Message: "provider event stream timed out", Cause: decodeErr, Retryable: true,
+					})
+				} else if errors.Is(decodeErr, context.Canceled) {
+					yield(tukemodel.StreamEvent{}, contracts.ContextError("provider stream", context.Canceled))
 				} else if errors.Is(decodeErr, sse.ErrEventTooLarge) || errors.Is(decodeErr, errResponseTooLarge) {
 					fail(contracts.ErrOutputLimit, "provider response exceeded configured limit", decodeErr)
-				} else {
+				} else if errors.Is(decodeErr, sse.ErrInvalidUTF8) {
 					fail(contracts.ErrProviderProtocol, "decode provider event stream", decodeErr)
+				} else {
+					yield(tukemodel.StreamEvent{}, &contracts.Error{
+						Code: contracts.ErrUnavailable, Message: "provider event stream interrupted", Cause: decodeErr, Retryable: true,
+					})
 				}
 				return
 			}
@@ -657,8 +667,13 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			return
 		}
 		// A clean EOF is not a successful completion. The provider protocol is
-		// complete only after the explicit [DONE] sentinel.
-		fail(contracts.ErrProviderProtocol, "provider stream ended before [DONE]", nil)
+		// complete only after the explicit [DONE] sentinel. Mark it retryable so
+		// transient proxy/upstream stream truncations can recover cleanly.
+		yield(tukemodel.StreamEvent{}, &contracts.Error{
+			Code:      contracts.ErrProviderProtocol,
+			Message:   "provider stream ended before [DONE]",
+			Retryable: true,
+		})
 	}
 }
 

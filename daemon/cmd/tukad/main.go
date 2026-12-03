@@ -13,9 +13,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
@@ -48,7 +51,11 @@ func main() {
 	flag.Parse()
 
 	handshakeOut := reserveHandshakeStdout()
-	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	resolvedDataDir := firstNonEmpty(dataDir, os.Getenv("TUKA_DATA_DIR"), defaultAppDataDir())
+	logWriter, closeLog := openDaemonLogWriter(resolvedDataDir)
+	defer closeLog()
+	configureCrashOutput(resolvedDataDir)
+	logger := slog.New(slog.NewTextHandler(logWriter, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	var stdinReader *bufio.Reader
 	var token string
@@ -177,4 +184,105 @@ func defaultWorkspaceDir() string {
 		return filepath.Join(home, "tuka-workspace")
 	}
 	return filepath.Join(".", "workspace")
+}
+
+const maxDaemonLogBytes = 5 << 20
+
+type daemonLogWriter struct {
+	mu       sync.Mutex
+	stderr   io.Writer
+	filePath string
+	file     *os.File
+	written  int64
+}
+
+func openDaemonLogWriter(dataDir string) (io.Writer, func()) {
+	if strings.TrimSpace(dataDir) == "" {
+		return os.Stderr, func() {}
+	}
+	logDir := filepath.Join(dataDir, "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return os.Stderr, func() {}
+	}
+	logPath := filepath.Join(logDir, "tukad.log")
+	file, size, err := openLogFile(logPath)
+	if err != nil {
+		return os.Stderr, func() {}
+	}
+	writer := &daemonLogWriter{
+		stderr:   os.Stderr,
+		filePath: logPath,
+		file:     file,
+		written:  size,
+	}
+	return writer, writer.Close
+}
+
+func openLogFile(path string) (*os.File, int64, error) {
+	if info, err := os.Stat(path); err == nil && info.Size() >= maxDaemonLogBytes {
+		backup := path + ".1"
+		_ = os.Remove(backup)
+		_ = os.Rename(path, backup)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, 0, err
+	}
+	var size int64
+	if info, statErr := file.Stat(); statErr == nil {
+		size = info.Size()
+	}
+	return file, size, nil
+}
+
+func (w *daemonLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stderr != nil {
+		_, _ = w.stderr.Write(p)
+	}
+	if w.file != nil {
+		if w.written+int64(len(p)) > maxDaemonLogBytes {
+			_ = w.file.Close()
+			w.file = nil
+			backup := w.filePath + ".1"
+			_ = os.Remove(backup)
+			_ = os.Rename(w.filePath, backup)
+			if reopened, size, err := openLogFile(w.filePath); err == nil {
+				w.file = reopened
+				w.written = size
+			}
+		}
+		if w.file != nil {
+			n, _ := w.file.Write(p)
+			w.written += int64(n)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *daemonLogWriter) Close() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file = nil
+	}
+}
+
+func configureCrashOutput(dataDir string) {
+	if strings.TrimSpace(dataDir) == "" {
+		return
+	}
+	logDir := filepath.Join(dataDir, "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return
+	}
+	crashPath := filepath.Join(logDir, "tukad-crash.log")
+	file, _, err := openLogFile(crashPath)
+	if err != nil {
+		return
+	}
+	_ = debug.SetCrashOutput(file, debug.CrashOptions{})
+	_ = file.Close()
 }

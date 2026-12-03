@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -31,11 +32,17 @@ const (
 
 	relayTokenFileName = "browser-relay-token"
 	relayExtDirName    = "browser-extension"
+
+	defaultExtPingInterval = 15 * time.Second
+	defaultExtReadTimeout  = 45 * time.Second
+	defaultExtProbeTimeout = 2500 * time.Millisecond
 )
 
 type relayConn struct {
-	ws      *websocket.Conn
-	writeMu sync.Mutex
+	ws        *websocket.Conn
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+	stateful  atomic.Bool
 }
 
 func (c *relayConn) writeText(data []byte) error {
@@ -45,15 +52,23 @@ func (c *relayConn) writeText(data []byte) error {
 	return c.ws.WriteMessage(websocket.TextMessage, data)
 }
 
-func (c *relayConn) close() {
+func (c *relayConn) writePing(payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_ = c.ws.WriteControl(
-		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, "closing"),
-		time.Now().Add(time.Second),
-	)
-	_ = c.ws.Close()
+	return c.ws.WriteControl(websocket.PingMessage, payload, time.Now().Add(5*time.Second))
+}
+
+func (c *relayConn) close() {
+	c.closeOnce.Do(func() {
+		c.writeMu.Lock()
+		defer c.writeMu.Unlock()
+		_ = c.ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "closing"),
+			time.Now().Add(time.Second),
+		)
+		_ = c.ws.Close()
+	})
 }
 
 // CDPRelay bridges the Tuka Browser Bridge MV3 extension (which uses
@@ -65,15 +80,28 @@ type CDPRelay struct {
 	extDir              string
 	logger              *slog.Logger
 	allowEmptyExtOrigin bool
+	extPingInterval     time.Duration
+	extReadTimeout      time.Duration
 
 	ln     net.Listener
 	server *http.Server
 
-	mu         sync.RWMutex
-	extConn    *relayConn
-	extBrowser string
-	cdpConn    *relayConn
-	closed     bool
+	mu               sync.RWMutex
+	extConn          *relayConn
+	extBrowser       string
+	extVersion       string
+	extServerPing    bool
+	extTakeoverState bool
+	takeoverCount    int
+	extLastSeen      time.Time
+	everConnected    bool
+	cdpConn          *relayConn
+	connCh           chan struct{}
+	closed           bool
+
+	pingMu       sync.Mutex
+	pendingPings map[string]chan struct{}
+	pingSeq      atomic.Uint64
 }
 
 type relayConfig struct {
@@ -81,6 +109,8 @@ type relayConfig struct {
 	DataDir             string
 	Logger              *slog.Logger
 	AllowEmptyExtOrigin bool
+	ExtPingInterval     time.Duration
+	ExtReadTimeout      time.Duration
 }
 
 func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
@@ -98,6 +128,14 @@ func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	pingInterval := cfg.ExtPingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultExtPingInterval
+	}
+	readTimeout := cfg.ExtReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultExtReadTimeout
 	}
 
 	token, err := loadOrCreateRelayToken(cfg.DataDir)
@@ -127,7 +165,11 @@ func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
 		extDir:              extDir,
 		logger:              logger,
 		allowEmptyExtOrigin: cfg.AllowEmptyExtOrigin,
+		extPingInterval:     pingInterval,
+		extReadTimeout:      readTimeout,
 		ln:                  ln,
+		connCh:              make(chan struct{}),
+		pendingPings:        make(map[string]chan struct{}),
 	}
 
 	mux := http.NewServeMux()
@@ -150,6 +192,15 @@ func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
 	return r, nil
 }
 
+// notifyConnStateLocked wakes any goroutine waiting in WaitConnected.
+// Caller must hold r.mu.Lock().
+func (r *CDPRelay) notifyConnStateLocked() {
+	if r.connCh != nil {
+		close(r.connCh)
+		r.connCh = make(chan struct{})
+	}
+}
+
 // Connected reports whether the browser extension is currently attached to this relay.
 func (r *CDPRelay) Connected() bool {
 	if r == nil {
@@ -158,6 +209,43 @@ func (r *CDPRelay) Connected() bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return !r.closed && r.extConn != nil
+}
+
+// EverConnected reports whether the browser extension has connected to this
+// relay at least once since startup.
+func (r *CDPRelay) EverConnected() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.everConnected
+}
+
+// WaitConnected blocks until the extension connects (or ctx expires / relay closes).
+func (r *CDPRelay) WaitConnected(ctx context.Context) bool {
+	if r == nil {
+		return false
+	}
+	for {
+		r.mu.RLock()
+		if r.closed {
+			r.mu.RUnlock()
+			return false
+		}
+		if r.extConn != nil {
+			r.mu.RUnlock()
+			return true
+		}
+		ch := r.connCh
+		r.mu.RUnlock()
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ch:
+		}
+	}
 }
 
 // BrowserKind returns the browser reported by the connected extension ("edge" or "chrome").
@@ -203,6 +291,196 @@ func (r *CDPRelay) Token() string {
 	return r.token
 }
 
+// PingExtension verifies that the currently connected extension service worker
+// is responsive. If the probe times out or fails, the stale extension (and any
+// associated CDP client) connection is proactively closed so both sides recover.
+func (r *CDPRelay) PingExtension(ctx context.Context) error {
+	if r == nil {
+		return errors.New("browser relay is not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultExtProbeTimeout)
+		defer cancel()
+	}
+
+	r.mu.RLock()
+	if r.closed || r.extConn == nil {
+		r.mu.RUnlock()
+		return errors.New("browser extension not connected")
+	}
+	ext := r.extConn
+	supportsServerPing := r.extServerPing
+	lastSeen := r.extLastSeen
+	r.mu.RUnlock()
+
+	if !supportsServerPing {
+		// Backward-compatible liveness check for 0.1.0 extension or test mocks:
+		// ensure recent activity and verify TCP/WS transport via RFC 6455 Ping.
+		if !lastSeen.IsZero() && time.Since(lastSeen) > r.extReadTimeout {
+			r.dropExtensionConn(ext, "extension read deadline exceeded")
+			return errors.New("browser extension connection stale")
+		}
+		if err := ext.writePing([]byte("tuka-probe")); err != nil {
+			r.dropExtensionConn(ext, fmt.Sprintf("extension ping write failed: %v", err))
+			return err
+		}
+		return nil
+	}
+
+	id := fmt.Sprintf("probe-%d", r.pingSeq.Add(1))
+	ch := make(chan struct{})
+	r.pingMu.Lock()
+	r.pendingPings[id] = ch
+	r.pingMu.Unlock()
+
+	cleanup := func() {
+		r.pingMu.Lock()
+		delete(r.pendingPings, id)
+		r.pingMu.Unlock()
+	}
+	defer cleanup()
+
+	payload, _ := json.Marshal(map[string]string{
+		"type": "ping",
+		"id":   id,
+	})
+	if err := ext.writeText(payload); err != nil {
+		r.dropExtensionConn(ext, fmt.Sprintf("extension probe write failed: %v", err))
+		return fmt.Errorf("extension probe write failed: %w", err)
+	}
+
+	select {
+	case <-ch:
+		// Confirm the same extension connection is still active (chan may also be
+		// closed on disconnect).
+		r.mu.RLock()
+		stillSame := !r.closed && r.extConn == ext
+		r.mu.RUnlock()
+		if !stillSame {
+			return errors.New("browser extension disconnected during probe")
+		}
+		return nil
+	case <-ctx.Done():
+		r.dropExtensionConn(ext, "extension probe timed out")
+		return fmt.Errorf("browser extension probe timed out: %w", ctx.Err())
+	}
+}
+
+// BeginTakeover marks a browser automation takeover as active and notifies
+// the connected extension so attached tabs display active takeover indicators
+// (such as the in-use tab favicon and virtual cursor). Calling the returned
+// release function restores the tabs once no active takeovers remain.
+func (r *CDPRelay) BeginTakeover() func() {
+	if r == nil {
+		return func() {}
+	}
+	r.mu.Lock()
+	r.takeoverCount++
+	becameActive := r.takeoverCount == 1
+	ext := r.extConn
+	r.mu.Unlock()
+
+	if becameActive && ext != nil {
+		_ = ext.writeText([]byte(`{"type":"takeover_state","active":true}`))
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			if r.takeoverCount > 0 {
+				r.takeoverCount--
+			}
+			becameInactive := r.takeoverCount == 0
+			extNow := r.extConn
+			r.mu.Unlock()
+
+			if becameInactive && extNow != nil {
+				_ = extNow.writeText([]byte(`{"type":"takeover_state","active":false}`))
+			}
+		})
+	}
+}
+
+// ResetCDPClient closes the active agent-browser CDP client WebSocket (if any)
+// and instructs the extension to detach stale debugger sessions, unblocking any
+// agent-browser daemon stuck waiting on a wedged CDP command without requiring
+// the user to manually reconnect the extension.
+func (r *CDPRelay) ResetCDPClient(reason string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	cdp := r.cdpConn
+	r.cdpConn = nil
+	ext := r.extConn
+	r.mu.Unlock()
+
+	if cdp != nil {
+		r.logger.Warn("resetting active CDP client connection", "reason", reason)
+		cdp.close()
+	}
+	if ext != nil {
+		_ = ext.writeText([]byte(`{"type":"client_disconnected"}`))
+	}
+	return cdp != nil
+}
+
+func (r *CDPRelay) dropExtensionConn(target *relayConn, reason string) {
+	if target == nil {
+		return
+	}
+	r.mu.Lock()
+	var activeCDP *relayConn
+	if r.extConn == target {
+		r.extConn = nil
+		r.extBrowser = ""
+		r.extVersion = ""
+		r.extServerPing = false
+		r.extTakeoverState = false
+		activeCDP = r.cdpConn
+		r.cdpConn = nil
+		r.notifyConnStateLocked()
+	}
+	r.mu.Unlock()
+
+	r.logger.Warn("dropping unhealthy browser extension connection", "reason", reason)
+	target.close()
+	if activeCDP != nil {
+		activeCDP.close()
+	}
+	r.cancelPendingPings()
+}
+
+func (r *CDPRelay) cancelPendingPings() {
+	r.pingMu.Lock()
+	pending := r.pendingPings
+	r.pendingPings = make(map[string]chan struct{})
+	r.pingMu.Unlock()
+	for _, ch := range pending {
+		close(ch)
+	}
+}
+
+func (r *CDPRelay) resolvePendingPing(id string) {
+	if id == "" {
+		return
+	}
+	r.pingMu.Lock()
+	ch, ok := r.pendingPings[id]
+	if ok {
+		delete(r.pendingPings, id)
+	}
+	r.pingMu.Unlock()
+	if ok {
+		close(ch)
+	}
+}
+
 // Close shuts down the relay server and closes any active WebSocket connections.
 func (r *CDPRelay) Close() {
 	if r == nil {
@@ -218,8 +496,10 @@ func (r *CDPRelay) Close() {
 	cdp := r.cdpConn
 	r.extConn = nil
 	r.cdpConn = nil
+	r.notifyConnStateLocked()
 	r.mu.Unlock()
 
+	r.cancelPendingPings()
 	if cdp != nil {
 		cdp.close()
 	}
@@ -264,6 +544,19 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 	ws.SetReadLimit(32 << 20) // 32 MiB for large screenshots/DOM snapshots
 
 	conn := &relayConn{ws: ws}
+	now := time.Now()
+	_ = ws.SetReadDeadline(now.Add(r.extReadTimeout))
+	ws.SetPongHandler(func(string) error {
+		t := time.Now()
+		_ = ws.SetReadDeadline(t.Add(r.extReadTimeout))
+		r.mu.Lock()
+		if r.extConn == conn {
+			r.extLastSeen = t
+		}
+		r.mu.Unlock()
+		return nil
+	})
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -271,59 +564,169 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	prev := r.extConn
+	// When a new extension service worker replaces an older connection, its
+	// in-memory sessionToTab/attachedTabs maps are empty. Always close any
+	// existing CDP client so agent-browser reconnects cleanly instead of sending
+	// stale sessionIds to the new service worker.
+	prevCDP := r.cdpConn
+	r.cdpConn = nil
 	r.extConn = conn
 	r.extBrowser = ""
+	r.extVersion = ""
+	r.extServerPing = false
+	r.extTakeoverState = false
+	r.extLastSeen = now
+	r.everConnected = true
+	r.notifyConnStateLocked()
 	r.mu.Unlock()
 	if prev != nil {
 		prev.close()
 	}
+	if prevCDP != nil {
+		prevCDP.close()
+	}
 
 	r.logger.Info("browser extension connected to CDP relay", "origin", origin)
 
+	stopPing := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(r.extPingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				r.mu.RLock()
+				isCurrent := !r.closed && r.extConn == conn
+				useAppPing := r.extServerPing
+				r.mu.RUnlock()
+				if !isCurrent {
+					return
+				}
+				var pingErr error
+				if useAppPing {
+					pingErr = conn.writeText([]byte(`{"type":"ping"}`))
+				} else {
+					pingErr = conn.writePing([]byte("keepalive"))
+				}
+				if pingErr != nil {
+					conn.close()
+					return
+				}
+			}
+		}
+	}()
+
+	var exitErr error
 	defer func() {
+		close(stopPing)
 		r.mu.Lock()
 		var activeCDP *relayConn
-		if r.extConn == conn {
+		wasCurrent := r.extConn == conn
+		if wasCurrent {
 			r.extConn = nil
 			r.extBrowser = ""
+			r.extVersion = ""
+			r.extServerPing = false
+			r.extTakeoverState = false
 			activeCDP = r.cdpConn
 			r.cdpConn = nil
+			r.notifyConnStateLocked()
 		}
 		r.mu.Unlock()
 		conn.close()
 		if activeCDP != nil {
 			activeCDP.close()
 		}
-		r.logger.Info("browser extension disconnected from CDP relay")
+		if wasCurrent {
+			r.cancelPendingPings()
+		}
+		if exitErr != nil {
+			r.logger.Info("browser extension disconnected from CDP relay", "error", exitErr)
+		} else {
+			r.logger.Info("browser extension disconnected from CDP relay")
+		}
 	}()
 
 	for {
 		msgType, data, readErr := ws.ReadMessage()
 		if readErr != nil {
+			exitErr = readErr
 			return
 		}
+		seen := time.Now()
+		_ = ws.SetReadDeadline(seen.Add(r.extReadTimeout))
+		r.mu.Lock()
+		if r.extConn == conn {
+			r.extLastSeen = seen
+		}
+		r.mu.Unlock()
+
 		if msgType != websocket.TextMessage {
 			continue
 		}
 		var ctrl struct {
-			Type    string `json:"type"`
-			Browser string `json:"browser"`
+			Type         string   `json:"type"`
+			ID           string   `json:"id"`
+			Browser      string   `json:"browser"`
+			Version      string   `json:"version"`
+			Capabilities []string `json:"capabilities"`
 		}
 		if json.Unmarshal(data, &ctrl) == nil && ctrl.Type != "" {
 			switch ctrl.Type {
 			case "ping":
-				_ = conn.writeText([]byte(`{"type":"pong"}`))
+				if ctrl.ID != "" {
+					resp, _ := json.Marshal(map[string]string{"type": "pong", "id": ctrl.ID})
+					_ = conn.writeText(resp)
+				} else {
+					_ = conn.writeText([]byte(`{"type":"pong"}`))
+				}
+			case "pong":
+				if ctrl.ID != "" {
+					r.resolvePendingPing(ctrl.ID)
+				}
 			case "hello":
 				b := strings.ToLower(strings.TrimSpace(ctrl.Browser))
 				if b != BrowserEdge && b != BrowserChrome {
 					b = BrowserEdge
 				}
+				supportsServerPing := false
+				supportsTakeoverState := false
+				for _, capName := range ctrl.Capabilities {
+					switch strings.ToLower(strings.TrimSpace(capName)) {
+					case "server_ping":
+						supportsServerPing = true
+					case "takeover_state":
+						supportsTakeoverState = true
+					}
+				}
 				r.mu.Lock()
+				var syncTakeoverActive *bool
 				if r.extConn == conn {
 					r.extBrowser = b
+					r.extVersion = strings.TrimSpace(ctrl.Version)
+					r.extServerPing = supportsServerPing
+					r.extTakeoverState = supportsTakeoverState
+					if supportsTakeoverState {
+						active := r.takeoverCount > 0
+						syncTakeoverActive = &active
+					}
+					r.notifyConnStateLocked()
 				}
 				r.mu.Unlock()
-				r.logger.Info("browser extension handshake completed", "browser", b)
+				if syncTakeoverActive != nil {
+					if *syncTakeoverActive {
+						_ = conn.writeText([]byte(`{"type":"takeover_state","active":true}`))
+					} else {
+						_ = conn.writeText([]byte(`{"type":"takeover_state","active":false}`))
+					}
+				}
+				r.logger.Info("browser extension handshake completed",
+					"browser", b,
+					"version", strings.TrimSpace(ctrl.Version),
+					"server_ping", supportsServerPing,
+					"takeover_state", supportsTakeoverState)
 			}
 			continue
 		}
@@ -337,6 +740,17 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 	}
+}
+
+func isStatelessCDPProbe(data []byte) bool {
+	var msg struct {
+		Method    string `json:"method"`
+		SessionID string `json:"sessionId"`
+	}
+	if json.Unmarshal(data, &msg) != nil {
+		return false
+	}
+	return msg.SessionID == "" && msg.Method == "Browser.getVersion"
 }
 
 func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
@@ -377,9 +791,13 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 	}
 	prev := r.cdpConn
 	r.cdpConn = client
+	extOnConnect := r.extConn
 	r.mu.Unlock()
 	if prev != nil {
 		prev.close()
+		if prev.stateful.Load() && extOnConnect != nil {
+			_ = extOnConnect.writeText([]byte(`{"type":"client_disconnected"}`))
+		}
 	}
 
 	defer func() {
@@ -391,7 +809,7 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 		ext := r.extConn
 		r.mu.Unlock()
 		client.close()
-		if isCurrent && ext != nil {
+		if isCurrent && client.stateful.Load() && ext != nil {
 			_ = ext.writeText([]byte(`{"type":"client_disconnected"}`))
 		}
 	}()
@@ -404,6 +822,9 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 		if msgType != websocket.TextMessage {
 			continue
 		}
+		if !isStatelessCDPProbe(data) {
+			client.stateful.Store(true)
+		}
 		r.mu.RLock()
 		ext := r.extConn
 		r.mu.RUnlock()
@@ -411,6 +832,7 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if writeErr := ext.writeText(data); writeErr != nil {
+			r.dropExtensionConn(ext, fmt.Sprintf("forward CDP message failed: %v", writeErr))
 			return
 		}
 	}

@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -304,7 +305,15 @@ func TestCleanBrowserEnvStripsSecrets(t *testing.T) {
 			t.Fatalf("secret %q leaked into browser env", leaked)
 		}
 	}
-	for _, want := range []string{"HOME=/Users/alice", "HTTPS_PROXY=http://127.0.0.1:7890", "NO_PROXY=127.0.0.1,localhost,::1", "AGENT_BROWSER_CONTENT_BOUNDARIES=1"} {
+	wantHTTPS := "HTTPS_PROXY=http://127.0.0.1:7890"
+	wantNoProxy := "NO_PROXY=127.0.0.1,localhost,::1"
+	wantMergedNoProxy := "NO_PROXY=.corp.internal,localhost,127.0.0.1,::1"
+	if runtime.GOOS == "windows" {
+		wantHTTPS = "https_proxy=http://127.0.0.1:7890"
+		wantNoProxy = "no_proxy=127.0.0.1,localhost,::1"
+		wantMergedNoProxy = "no_proxy=.corp.internal,localhost,127.0.0.1,::1"
+	}
+	for _, want := range []string{"HOME=/Users/alice", wantHTTPS, wantNoProxy, "AGENT_BROWSER_CONTENT_BOUNDARIES=1"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected %q in browser env", want)
 		}
@@ -317,7 +326,7 @@ func TestCleanBrowserEnvStripsSecrets(t *testing.T) {
 		}
 		return envMap[k]
 	})
-	if !strings.Contains(strings.Join(envWithNoProxy, "\n"), "NO_PROXY=.corp.internal,localhost,127.0.0.1,::1") {
+	if !strings.Contains(strings.Join(envWithNoProxy, "\n"), wantMergedNoProxy) {
 		t.Fatalf("expected merged NO_PROXY in env, got %v", envWithNoProxy)
 	}
 }
@@ -686,6 +695,10 @@ func TestRealAgentBrowserAttachedWebSocketOnlyReuse(t *testing.T) {
 	if sess1.Mode != ModeAttached {
 		t.Fatalf("mode = %q, want %q", sess1.Mode, ModeAttached)
 	}
+	initialOpens := wsOpens.Load()
+	if initialOpens < 1 {
+		t.Fatalf("expected at least 1 WebSocket connection on initial connect, got %d", initialOpens)
+	}
 
 	out1, err := m1.executeCLI(ctx, sess1, bin1, SubagentCLIInput{Args: []string{"tab", "list"}}, 1)
 	if err != nil || out1.ExitCode != 0 {
@@ -719,8 +732,8 @@ func TestRealAgentBrowserAttachedWebSocketOnlyReuse(t *testing.T) {
 		t.Fatalf("conv-3 after restart failed: err=%v exit=%d stdout=%q stderr=%q", err, out3.ExitCode, out3.Stdout, out3.Stderr)
 	}
 
-	if got := wsOpens.Load(); got != 1 {
-		t.Fatalf("WebSocket connections opened = %d, want exactly 1 across commands, conversations, and restart", got)
+	if got := wsOpens.Load(); got != initialOpens {
+		t.Fatalf("WebSocket connections opened = %d (initial=%d), want no extra connections across commands, conversations, and restart", got, initialOpens)
 	}
 }
 

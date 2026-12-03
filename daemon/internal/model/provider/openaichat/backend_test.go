@@ -1,9 +1,11 @@
 package openaichat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -275,6 +277,89 @@ func TestModelDiscoveryReturnsFallbackAndTypedError(t *testing.T) {
 	models, err := backend.DiscoverModels(context.Background())
 	if len(models) != 1 || models[0].ID != "configured-model" || contracts.CodeOf(err) != contracts.ErrAuthRequired {
 		t.Fatalf("models=%#v error=%v code=%s", models, err, contracts.CodeOf(err))
+	}
+}
+
+type chatRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f chatRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type chatFailingReadCloser struct {
+	prefix []byte
+	err    error
+}
+
+func (r *chatFailingReadCloser) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *chatFailingReadCloser) Close() error { return nil }
+
+func TestChatMidStreamTransportErrorIsUnavailableAndRetryable(t *testing.T) {
+	client := &http.Client{
+		Transport: chatRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body: &chatFailingReadCloser{
+					prefix: []byte("data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+					err:    io.ErrUnexpectedEOF,
+				},
+			}, nil
+		}),
+	}
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: "https://api.example/v1", HTTPClient: client,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for _, streamErr := range stream {
+		if streamErr != nil {
+			gotErr = streamErr
+		}
+	}
+	var providerErr *contracts.Error
+	if !errors.As(gotErr, &providerErr) || providerErr.Code != contracts.ErrUnavailable || !providerErr.Retryable {
+		t.Fatalf("error = %#v, want retryable ErrUnavailable", gotErr)
+	}
+}
+
+func TestChatInvalidUTF8RemainsNonRetryableProtocolError(t *testing.T) {
+	client := &http.Client{
+		Transport: chatRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte{'d', 'a', 't', 'a', ':', ' ', 0xff, '\n', '\n'})),
+			}, nil
+		}),
+	}
+	backend := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: "https://api.example/v1", HTTPClient: client,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for _, streamErr := range stream {
+		if streamErr != nil {
+			gotErr = streamErr
+		}
+	}
+	var providerErr *contracts.Error
+	if !errors.As(gotErr, &providerErr) || providerErr.Code != contracts.ErrProviderProtocol || providerErr.Retryable {
+		t.Fatalf("error = %#v, want non-retryable ErrProviderProtocol", gotErr)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,16 +45,16 @@ type App struct {
 	DefaultModel string
 	Providers    []string
 
-	logger       *slog.Logger
-	feishu       *feishu.Plugin
-	scheduler    *scheduletask.Scheduler
-	memories     *usermemory.Service
+	logger          *slog.Logger
+	feishu          *feishu.Plugin
+	scheduler       *scheduletask.Scheduler
+	memories        *usermemory.Service
 	httpServer      *http.Server
 	browserSessions *browseragent.Manager
 	onReady         func(string)
-	closers      []func(context.Context)
-	closed       atomic.Bool
-	closeMu      sync.Mutex
+	closers         []func(context.Context)
+	closed          atomic.Bool
+	closeMu         sync.Mutex
 }
 
 // Bootstrap constructs all local services, runners, channels, and the HTTP API.
@@ -116,7 +117,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	var shellSandboxExecutable string
-	if cfg.Isolation.EnableLandlock {
+	if cfg.Isolation.EnableLandlock && runtime.GOOS == "linux" {
 		currentExecutable, executableErr := os.Executable()
 		if executableErr != nil {
 			logger.Warn("Landlock unavailable; shell runs without Linux Landlock isolation", "error", executableErr)
@@ -658,6 +659,7 @@ func (a *App) Run(ctx context.Context) error {
 		Addr: boundAddr, Handler: a.Handler,
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
 		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 1 << 20,
+		ErrorLog: slog.NewLogLogger(a.logger.Handler(), slog.LevelError),
 	}
 	a.httpServer = httpServer
 	if a.memories != nil {

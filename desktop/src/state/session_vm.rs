@@ -105,6 +105,7 @@ pub struct SessionViewModel {
     pub source: String,
     pub starred: bool,
     pub running: bool,
+    pub workspace_roots: Vec<String>,
     pub turns: Vec<DisplayTurn>,
     seen_event_ids: HashSet<String>,
     /// Maps `(invocation_id, call_id)` -> `(turn_index, tool_index)` for pairing tool results.

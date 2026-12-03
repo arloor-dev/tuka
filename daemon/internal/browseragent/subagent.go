@@ -219,6 +219,11 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	}
 	defer releaseRunSlot()
 
+	if sess.Mode == ModeExtension && s.manager.relay != nil {
+		endTakeover := s.manager.relay.BeginTakeover()
+		defer endTakeover()
+	}
+
 	span.SetAttributes(
 		attribute.String("browser.kind", sess.Spec.Kind),
 		attribute.String("browser.profile", sess.Spec.ProfileDir),

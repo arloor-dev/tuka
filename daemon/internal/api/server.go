@@ -78,17 +78,18 @@ type Config struct {
 	SessionCatalog interface {
 		List(context.Context, sessioncatalog.Query) (sessioncatalog.Page, error)
 	}
-	Logger             *slog.Logger
-	UserHeader         string
-	DefaultUserID      string
-	InternalAPIKey     string
-	SSEWriteTimeout    time.Duration
-	MaxConcurrentRuns  int
-	RunStartsPerMinute int
-	AllowedOrigins     []string
-	WorkspaceDir       string
-	Projects           *workspace.Store
-	WorkspaceLoader    workspace.Loader
+	Logger               *slog.Logger
+	UserHeader           string
+	DefaultUserID        string
+	InternalAPIKey       string
+	SSEWriteTimeout      time.Duration
+	SSEKeepaliveInterval time.Duration
+	MaxConcurrentRuns    int
+	RunStartsPerMinute   int
+	AllowedOrigins       []string
+	WorkspaceDir         string
+	Projects             *workspace.Store
+	WorkspaceLoader      workspace.Loader
 	// Media stores locally uploaded images and documents content-addressed on disk.
 	Media *localmedia.Store
 	// Settings manages local config.json and dynamic preferences (default_model).
@@ -99,11 +100,11 @@ type Config struct {
 	FeishuStatus func() (state, lastError string)
 	// AgentName and ModelSystem identify the agent and model provider on
 	// APMPlus run spans.
-	AgentName      string
-	ModelSystem    string
-	TitleGenerator *TitleGenerator
-	Skills         *userskill.Service
-	Memories       *usermemory.Service
+	AgentName       string
+	ModelSystem     string
+	TitleGenerator  *TitleGenerator
+	Skills          *userskill.Service
+	Memories        *usermemory.Service
 	BrowserSessions interface {
 		CloseSession(userID, sessionID string)
 	}
@@ -332,6 +333,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.SSEWriteTimeout <= 0 {
 		cfg.SSEWriteTimeout = 30 * time.Second
+	}
+	if cfg.SSEKeepaliveInterval == 0 {
+		cfg.SSEKeepaliveInterval = 20 * time.Second
 	}
 	if cfg.MaxConcurrentRuns <= 0 {
 		cfg.MaxConcurrentRuns = 8
@@ -1182,7 +1186,10 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	// clientGone flips when the SSE connection breaks. The loop keeps draining
 	// the runner's event iterator regardless: abandoning it would strand the
 	// runner goroutine, drop persisted events, and hold the turn lock.
-	clientGone := false
+	stream := &sseStreamWriter{w: w, flusher: flusher, timeout: s.cfg.SSEWriteTimeout}
+	stopKeepalive := stream.startKeepalive(s.cfg.SSEKeepaliveInterval)
+	defer stopKeepalive()
+
 	for event, err := range events {
 		if err != nil {
 			runErr = err
@@ -1193,10 +1200,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				"retryable", view.Retryable,
 				"error", err,
 			)
-			if clientGone {
+			stopKeepalive()
+			if stream.isGone() {
 				return
 			}
-			_ = writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "error", view)
+			_ = stream.writeEvent("error", view)
 			return
 		}
 		if event != nil {
@@ -1215,15 +1223,16 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			continue
 		}
 		s.runs.appendEvent(userID, sessionID, view)
-		if clientGone {
+		if stream.isGone() {
 			continue
 		}
-		if err := writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "event", view); err != nil {
-			clientGone = true
-		}
+		_ = stream.writeEvent("event", view)
 	}
+	stopKeepalive()
 	s.applyGeneratedTitle(w, flusher, request, userID, sessionID, generatedTitle)
-	_ = writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "done", map[string]any{"sessionId": sessionID, "status": "completed"})
+	if !stream.isGone() {
+		_ = stream.writeEvent("done", map[string]any{"sessionId": sessionID, "status": "completed"})
+	}
 }
 
 // listModels reports the conversation providers this process serves, in
@@ -1480,7 +1489,11 @@ func classifyError(err error) ErrorView {
 		case contracts.ErrOutputLimit:
 			view.Message = "回答达到模型输出上限，请缩小问题范围后重试。"
 		case contracts.ErrProviderProtocol:
-			view.Message = "模型上游返回了无法识别的响应。"
+			if view.Retryable {
+				view.Message = "模型上游响应流意外中断，请稍后重试。"
+			} else {
+				view.Message = "模型上游返回了无法识别的响应。"
+			}
 		case contracts.ErrUnsupportedCapability:
 			view.Message = "当前模型不支持这项请求能力。"
 		case contracts.ErrBudgetExceeded:
@@ -1546,10 +1559,18 @@ func writeSSE(w http.ResponseWriter, flusher http.Flusher, timeout time.Duration
 	if err != nil {
 		return err
 	}
+	return writeSSEFrame(w, flusher, timeout, fmt.Sprintf("event: %s\ndata: %s\n\n", event, payload))
+}
+
+func writeSSEComment(w http.ResponseWriter, flusher http.Flusher, timeout time.Duration, comment string) error {
+	return writeSSEFrame(w, flusher, timeout, fmt.Sprintf(": %s\n\n", comment))
+}
+
+func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, timeout time.Duration, frame string) error {
 	controller := http.NewResponseController(w)
 	deadlineSupported := false
 	if timeout > 0 {
-		err = controller.SetWriteDeadline(time.Now().Add(timeout))
+		err := controller.SetWriteDeadline(time.Now().Add(timeout))
 		if err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}
@@ -1558,7 +1579,7 @@ func writeSSE(w http.ResponseWriter, flusher http.Flusher, timeout time.Duration
 	if deadlineSupported {
 		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
 	}
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, payload); err != nil {
+	if _, err := io.WriteString(w, frame); err != nil {
 		return err
 	}
 	if err := controller.Flush(); err != nil {
@@ -1568,4 +1589,78 @@ func writeSSE(w http.ResponseWriter, flusher http.Flusher, timeout time.Duration
 		flusher.Flush()
 	}
 	return nil
+}
+
+type sseStreamWriter struct {
+	mu      sync.Mutex
+	w       http.ResponseWriter
+	flusher http.Flusher
+	timeout time.Duration
+	gone    bool
+	stopped bool
+}
+
+func (s *sseStreamWriter) isGone() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gone
+}
+
+func (s *sseStreamWriter) writeEvent(event string, value any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone {
+		return io.ErrClosedPipe
+	}
+	err := writeSSE(s.w, s.flusher, s.timeout, event, value)
+	if err != nil {
+		s.gone = true
+	}
+	return err
+}
+
+func (s *sseStreamWriter) writePing() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone || s.stopped {
+		return false
+	}
+	if err := writeSSEComment(s.w, s.flusher, s.timeout, "ping"); err != nil {
+		s.gone = true
+		return false
+	}
+	return true
+}
+
+func (s *sseStreamWriter) startKeepalive(interval time.Duration) func() {
+	if interval <= 0 {
+		return func() {}
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				if !s.writePing() {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		stopOnce.Do(func() {
+			s.mu.Lock()
+			s.stopped = true
+			s.mu.Unlock()
+			close(stopCh)
+			<-doneCh
+		})
+	}
 }

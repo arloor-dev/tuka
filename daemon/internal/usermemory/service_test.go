@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -196,16 +197,21 @@ func TestSymlinksAndConcurrentRevisions(t *testing.T) {
 	}
 	u, _ := s.user("alice")
 	if err := u.root.Symlink("coffee.md", "notes/link.md"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Read(ctx, "alice", "notes/link.md", 0, 0); !errors.Is(err, ErrPath) {
-		t.Fatalf("symlink read: %v", err)
-	}
-	if _, err := s.Write(ctx, "alice", "notes/link.md", coffeeNote, "", nil); !errors.Is(err, ErrPath) {
-		t.Fatal(err)
-	}
-	if err := u.root.Remove("notes/link.md"); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS == "windows" {
+			t.Logf("skipping symlink sub-check on Windows without symlink privilege: %v", err)
+		} else {
+			t.Fatal(err)
+		}
+	} else {
+		if _, err := s.Read(ctx, "alice", "notes/link.md", 0, 0); !errors.Is(err, ErrPath) {
+			t.Fatalf("symlink read: %v", err)
+		}
+		if _, err := s.Write(ctx, "alice", "notes/link.md", coffeeNote, "", nil); !errors.Is(err, ErrPath) {
+			t.Fatal(err)
+		}
+		if err := u.root.Remove("notes/link.md"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var wg sync.WaitGroup
 	errorsCh := make(chan error, 20)

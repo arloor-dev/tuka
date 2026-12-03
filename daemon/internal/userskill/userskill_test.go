@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -53,7 +54,7 @@ func TestLocalFilesystemSkillCRUDAndSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if scriptInfo.Mode().Perm()&0o100 == 0 {
+	if runtime.GOOS != "windows" && scriptInfo.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("expected executable bit on scripts/run.py, got %o", scriptInfo.Mode().Perm())
 	}
 

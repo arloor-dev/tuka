@@ -381,6 +381,7 @@ func (s *FileService) Glob(ctx context.Context, input GlobInput) (GlobOutput, er
 	matches := make([]match, 0)
 	filteredSensitive := 0
 	for _, relative := range strings.Split(stdout, "\n") {
+		relative = strings.TrimSuffix(relative, "\r")
 		if relative == "" {
 			continue
 		}
@@ -444,10 +445,17 @@ func (s *FileService) runRipgrep(ctx context.Context, operation, workingDirector
 	}
 	defer cancel()
 	command := exec.CommandContext(searchCtx, s.ripgrepExecutable, args...)
+	configureSearchProcess(command)
 	if workingDirectory != "" {
 		command.Dir = workingDirectory
 	}
-	command.Env = []string{"LANG=C.UTF-8", "LC_ALL=C.UTF-8", "PATH=" + os.Getenv("PATH")}
+	env := []string{"LANG=C.UTF-8", "LC_ALL=C.UTF-8", "PATH=" + os.Getenv("PATH")}
+	for _, key := range []string{"SystemRoot", "WINDIR", "TEMP", "TMP"} {
+		if v := os.Getenv(key); v != "" {
+			env = append(env, key+"="+v)
+		}
+	}
+	command.Env = env
 	stdoutBuffer := newCappedBuffer(s.maxSearchBytes)
 	stderrBuffer := newCappedBuffer(min(s.maxSearchBytes, 64<<10))
 	command.Stdout = stdoutBuffer
@@ -498,6 +506,7 @@ func (s *FileService) ripgrepVisibleFiles(ctx context.Context, operation, root s
 	}
 	visible := make(map[string]struct{})
 	for _, relative := range strings.Split(stdout, "\n") {
+		relative = strings.TrimSuffix(relative, "\r")
 		if relative == "" {
 			continue
 		}

@@ -387,15 +387,6 @@ func atomicWrite(r *os.Root, name string, data []byte) error {
 	return syncDirectory(r, path.Dir(name))
 }
 
-func syncDirectory(r *os.Root, name string) error {
-	f, err := r.Open(name)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return f.Sync()
-}
-
 func (u *userStore) save() error {
 	data, err := json.Marshal(u.state)
 	if err != nil {

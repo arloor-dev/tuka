@@ -48,7 +48,7 @@ pub enum InstanceLockOutcome {
     },
 }
 
-/// Holds an OS-level advisory exclusive lock on `<data_dir>/desktop.lock` for the
+/// Holds an OS-level exclusive lock on `<data_dir>/desktop.lock` for the
 /// lifetime of the desktop process. Released automatically by the OS on normal exit
 /// or crash.
 pub struct SingleInstanceGuard {
@@ -67,6 +67,7 @@ pub fn acquire_for_data_dir(data_dir: &Path) -> Result<InstanceLockOutcome> {
     std::fs::create_dir_all(data_dir)
         .with_context(|| format!("create tuka data dir {}", data_dir.display()))?;
     let lock_path = data_dir.join("desktop.lock");
+    let pid_path = data_dir.join("desktop.pid");
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -76,17 +77,22 @@ pub fn acquire_for_data_dir(data_dir: &Path) -> Result<InstanceLockOutcome> {
 
     match file.try_lock() {
         Ok(()) => {
+            let pid_text = format!("{}\n", std::process::id());
             let _ = file.set_len(0);
             let _ = file.seek(SeekFrom::Start(0));
-            let _ = writeln!(file, "{}", std::process::id());
+            let _ = file.write_all(pid_text.as_bytes());
             let _ = file.flush();
+            // Store PID in a separate unlocked file as well so Windows (where file locks
+            // are mandatory and block reads from another handle) can still read the PID.
+            let _ = std::fs::write(&pid_path, pid_text.as_bytes());
             Ok(InstanceLockOutcome::Acquired(SingleInstanceGuard {
                 _file: file,
                 lock_path,
             }))
         }
         Err(TryLockError::WouldBlock) => {
-            let existing_pid = read_pid_from_lock(&mut file);
+            let existing_pid =
+                read_pid_from_path(&pid_path).or_else(|| read_pid_from_lock(&mut file));
             Ok(InstanceLockOutcome::AlreadyRunning {
                 existing_pid,
                 lock_path,
@@ -96,6 +102,14 @@ pub fn acquire_for_data_dir(data_dir: &Path) -> Result<InstanceLockOutcome> {
             Err(err).with_context(|| format!("lock instance file {}", lock_path.display()))
         }
     }
+}
+
+fn read_pid_from_path(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
 }
 
 fn read_pid_from_lock(file: &mut File) -> Option<u32> {
@@ -126,7 +140,64 @@ pub fn activate_existing_instance(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Best-effort brings an already-running Tuka instance (including one hidden in the
+/// notification tray via `SW_HIDE`) to the foreground on Windows.
+#[cfg(target_os = "windows")]
+pub fn activate_existing_instance(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, EnumWindows, GW_OWNER, GetClassNameW, GetWindow,
+        GetWindowThreadProcessId, IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    };
+    use windows_sys::core::BOOL;
+
+    struct SearchState {
+        target_pid: u32,
+        found_hwnd: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam as *mut SearchState) };
+        let mut window_pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut window_pid) };
+        if window_pid == state.target_pid {
+            let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+            // GPUI's top-level window retains its class even when hidden in the tray.
+            let mut class = [0u16; 64];
+            let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+            if owner.is_null()
+                && class[..len as usize]
+                    .iter()
+                    .copied()
+                    .eq("Zed::Window".encode_utf16())
+            {
+                state.found_hwnd = hwnd;
+                return 0; // stop enumeration
+            }
+        }
+        1
+    }
+
+    let mut state = SearchState {
+        target_pid: pid,
+        found_hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+        EnumWindows(Some(enum_proc), (&mut state as *mut SearchState) as LPARAM);
+        if !state.found_hwnd.is_null() {
+            ShowWindow(state.found_hwnd, SW_SHOW);
+            if IsIconic(state.found_hwnd) != 0 {
+                ShowWindow(state.found_hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(state.found_hwnd);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn activate_existing_instance(_pid: u32) -> bool {
     false
 }

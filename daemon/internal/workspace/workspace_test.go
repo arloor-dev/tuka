@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -132,6 +133,9 @@ func TestContextDeduplicatesSymlinkedAndHomeAncestorTukaInstructions(t *testing.
 	}
 	// Symlink ~/.tuka/TUKA.md -> ~/.agents/AGENTS.md should not inject duplicate content.
 	if err := os.Symlink(agentsRule, tukaRule); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation requires elevated privileges on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	resolvedRoot, err := filepath.EvalSymlinks(root)
@@ -191,19 +195,24 @@ func TestContextRejectsProtectedSymlinkAndOversizedRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(secret, filepath.Join(root, "AGENTS.md")); err != nil {
-		t.Fatal(err)
-	}
-	c := (workspace.Loader{Denied: []string{denied}}).Load([]string{root})
-	if strings.Contains(c.Prompt(), "DO_NOT_LOAD") || len(c.Warnings) == 0 {
-		t.Fatalf("protected context: %#v", c)
-	}
-	if err := os.Remove(filepath.Join(root, "AGENTS.md")); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS == "windows" {
+			t.Logf("skipping protected symlink sub-check on Windows without symlink privilege: %v", err)
+		} else {
+			t.Fatal(err)
+		}
+	} else {
+		c := (workspace.Loader{Denied: []string{denied}}).Load([]string{root})
+		if strings.Contains(c.Prompt(), "DO_NOT_LOAD") || len(c.Warnings) == 0 {
+			t.Fatalf("protected context: %#v", c)
+		}
+		if err := os.Remove(filepath.Join(root, "AGENTS.md")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte(strings.Repeat("x", 65<<10)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c = (workspace.Loader{}).Load([]string{root})
+	c := (workspace.Loader{}).Load([]string{root})
 	if len(c.Instructions) != 0 || len(c.Warnings) == 0 {
 		t.Fatal("oversized instructions accepted")
 	}

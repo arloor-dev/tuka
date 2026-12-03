@@ -6,7 +6,7 @@ use crate::ui::a11y::{
 use crate::ui::markdown_view::{build_inline_diff_lines, render_diff_lines, render_markdown_doc};
 use gpui::{
     AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    SharedString, StatefulInteractiveElement as _, Styled, div, img, px,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::spinner::Spinner;
@@ -45,10 +45,6 @@ pub fn render_chat_timeline(
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
-    if vm.turns.is_empty() {
-        return render_empty_workbench(empty_ctx, callbacks, cx);
-    }
-
     let total_turns = vm.turns.len();
     let mut list = v_flex()
         .id("chat-turns-list")
@@ -71,6 +67,10 @@ pub fn render_chat_timeline(
             total_turns,
             turn,
             show_assistant_header,
+            vm.workspace_roots
+                .first()
+                .map(String::as_str)
+                .unwrap_or(&empty_ctx.primary_root),
             api,
             expanded_thinking,
             expanded_tools,
@@ -82,13 +82,15 @@ pub fn render_chat_timeline(
     list.into_any_element()
 }
 
-fn render_empty_workbench(
+pub fn render_empty_workbench(
     ctx: &ChatEmptyStateContext,
     callbacks: &ChatTimelineCallbacks,
+    composer: AnyElement,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
 
+    let on_projects = callbacks.on_open_projects.clone();
     let mut pills = h_flex()
         .id("empty-context-pills")
         .role(Role::Group)
@@ -122,10 +124,13 @@ fn render_empty_workbench(
         let dirty_suffix = if ctx.git_dirty_count > 0 {
             format!(" · {} 改动", ctx.git_dirty_count)
         } else {
-            " · clean".into()
+            " · 无改动".into()
         };
         let git_spoken = if ctx.git_dirty_count > 0 {
-            format!("Git 分支 {}，{} 处未提交改动", ctx.git_branch, ctx.git_dirty_count)
+            format!(
+                "Git 分支 {}，{} 处未提交改动",
+                ctx.git_branch, ctx.git_dirty_count
+            )
         } else {
             format!("Git 分支 {}，工作树干净", ctx.git_branch)
         };
@@ -155,7 +160,7 @@ fn render_empty_workbench(
         );
     }
 
-    let rules_text = format!("{} 规则 · {} Skills", ctx.rules_count, ctx.skills_count);
+    let rules_text = format!("{} 规则 · {} 技能", ctx.rules_count, ctx.skills_count);
     pills = pills.child(
         h_flex()
             .id("empty-pill-rules")
@@ -188,52 +193,44 @@ fn render_empty_workbench(
         .role(Role::Region)
         .aria_label("Tuka Coding Agent 工作台")
         .w_full()
-        .max_w(px(760.))
+        .max_w(px(900.))
         .mx_auto()
-        .px_8()
-        .py_10()
-        .gap_6()
+        .px_6()
+        .py_6()
+        .gap_5()
         .child(
             v_flex()
-                .gap_3()
+                .gap_2()
+                .child(
+                    a11y_heading("empty-workbench-title", 2, "开始新任务")
+                        .text_3xl()
+                        .font_semibold(),
+                )
                 .child(
                     h_flex()
+                        .gap_2()
+                        .flex_wrap()
                         .items_center()
-                        .gap_3()
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(40.))
-                                .h(px(40.))
-                                .rounded_xl()
-                                .bg(theme.primary.opacity(0.14))
-                                .border_1()
-                                .border_color(theme.primary.opacity(0.35))
-                                .child(
-                                    Icon::new(IconName::Terminal)
-                                        .size(px(20.))
-                                        .text_color(theme.primary),
-                                ),
+                            Icon::new(IconName::FolderOpen)
+                                .small()
+                                .text_color(theme.info),
                         )
                         .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    a11y_heading("empty-workbench-title", 2, "Tuka Coding Agent")
-                                        .text_2xl()
-                                        .font_semibold(),
-                                )
-                                .child(
-                                    a11y_label("empty-workbench-root", root_text)
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .font_family(theme.mono_font_family.clone()),
-                                ),
+                            a11y_label("empty-workbench-root", root_text)
+                                .text_sm()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            Button::new("empty-manage-projects")
+                                .accessibility_id("tuka.chat.empty.manage-projects")
+                                .accessibility_label("添加项目目录")
+                                .ghost()
+                                .small()
+                                .label("添加目录")
+                                .on_click(move |_, _, cx| on_projects(cx)),
                         ),
-                )
-                .child(pills),
+                ),
         );
 
     if !ctx.models_loading && !ctx.has_models {
@@ -299,41 +296,40 @@ fn render_empty_workbench(
             "qt-arch",
             IconName::Compass,
             "梳理仓库架构",
-            "扫描目录结构、核心入口与模块边界，生成架构速览",
+            "了解目录结构、入口和模块边界",
             "请先检查当前工作区的目录结构、入口文件和关键模块，给我一份简明的架构说明和开发约定总结。",
         ),
         (
             "qt-review",
             IconName::FileDiff,
             "审查当前 Git 变更",
-            "运行 git status / diff，检查潜在缺陷与边界情况",
+            "检查未提交的改动与潜在缺陷",
             "请检查当前工作区的 git status 和 git diff，逐文件做一次严格的代码审查，指出潜在 bug、边界条件和改进建议。",
         ),
         (
             "qt-test",
             IconName::FlaskConical,
             "运行测试并定位失败",
-            "执行仓库测试套件，分析报错并给出修复方案",
+            "运行测试套件并分析失败原因",
             "请识别当前项目的构建与测试命令并运行测试套件，如有失败请定位根因并修复验证。",
         ),
         (
             "qt-fix",
             IconName::Bug,
             "排查并修复问题",
-            "预填调试指令，快速描述报错现象或需求目标",
+            "从报错信息或异常行为开始排查",
             "请帮我排查并修复以下问题（先阅读相关代码并定位根因，再修改并运行验证）：\n",
         ),
     ];
 
-    let mut row1 = h_flex().w_full().gap_3();
-    let mut row2 = h_flex().w_full().gap_3();
-    for (idx, (id, icon, title, subtitle, prompt)) in quick_tasks.into_iter().enumerate() {
+    let mut cards = h_flex().w_full().flex_wrap().gap_2();
+    for (id, icon, title, subtitle, prompt) in quick_tasks {
         let cb_click = callbacks.on_quick_prompt.clone();
         let cb_key = callbacks.on_quick_prompt.clone();
         let prompt_click = prompt.to_string();
         let prompt_key = prompt.to_string();
         let ring = theme.ring;
-        let card = v_flex()
+        let card = h_flex()
             .id(named_id(SharedString::from(id)))
             .accessibility_id(format!("tuka.chat.quick.{id}"))
             .role(Role::Button)
@@ -341,12 +337,13 @@ fn render_empty_workbench(
             .aria_description(subtitle)
             .focusable()
             .tab_stop(true)
-            .flex_1()
+            .items_center()
             .min_w_0()
-            .p_3p5()
-            .gap_1p5()
+            .px_3()
+            .py_2()
+            .gap_2()
             .rounded_lg()
-            .bg(theme.sidebar)
+            .bg(theme.popover)
             .border_1()
             .border_color(theme.border)
             .cursor_pointer()
@@ -362,71 +359,24 @@ fn render_empty_workbench(
                     cb_key(prompt_key.clone(), cx);
                 }
             })
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Icon::new(icon).small().text_color(theme.primary))
-                    .child(div().text_sm().font_semibold().child(title)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(px(17.))
-                    .text_color(theme.muted_foreground)
-                    .child(subtitle),
-            );
-        if idx < 2 {
-            row1 = row1.child(card);
-        } else {
-            row2 = row2.child(card);
-        }
+            .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+            .child(div().text_sm().child(title));
+        cards = cards.child(card);
     }
 
-    let on_projects = callbacks.on_open_projects.clone();
-    container = container
-        .child(
-            v_flex()
-                .id("empty-quick-tasks")
-                .role(Role::Group)
-                .aria_label("快捷开发任务")
-                .gap_2p5()
-                .child(
-                    a11y_heading("empty-quick-tasks-heading", 3, "快捷开发任务")
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(row1)
-                .child(row2),
-        )
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.border.opacity(0.6))
-                .child(
-                    a11y_label(
-                        "empty-shortcuts-hint",
-                        "快捷键：⌘N 新任务 · ⌘B 侧栏 · ⌘I 检视器 · ⌘, 设置 · Esc 停止",
-                    )
-                    .text_xs()
-                    .text_color(theme.muted_foreground),
-                )
-                .child(
-                    Button::new("empty-manage-projects")
-                        .accessibility_id("tuka.chat.empty.manage-projects")
-                        .accessibility_label("添加或管理项目目录")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::FolderPlus).xsmall())
-                        .label("添加项目目录")
-                        .on_click(move |_, _, cx| on_projects(cx)),
-                ),
-        );
-
+    container = container.child(pills).child(composer).child(
+        v_flex()
+            .gap_3()
+            .id("empty-quick-tasks")
+            .role(Role::Group)
+            .aria_label("任务模板")
+            .child(
+                a11y_heading("empty-quick-tasks-heading", 3, "从模板开始")
+                    .text_sm()
+                    .font_semibold(),
+            )
+            .child(cards),
+    );
     container.into_any_element()
 }
 
@@ -436,6 +386,7 @@ fn render_turn(
     total_turns: usize,
     turn: &DisplayTurn,
     show_assistant_header: bool,
+    workspace_root: &str,
     api: &ApiClient,
     expanded_thinking: &HashSet<String>,
     expanded_tools: &HashSet<String>,
@@ -448,11 +399,7 @@ fn render_turn(
         let mut bubble = v_flex()
             .w_full()
             .rounded_lg()
-            .bg(theme.secondary.opacity(0.55))
-            .border_1()
-            .border_color(theme.border)
-            .border_l_2()
-            .border_color(theme.border)
+            .bg(theme.muted)
             .px_4()
             .py_3()
             .gap_2();
@@ -473,6 +420,7 @@ fn render_turn(
                 };
                 if !img_att.url.is_empty() {
                     let full_url = api.authenticated_media_url(&img_att.url);
+                    let fallback = format!("{img_label}（加载失败）");
                     img_row = img_row.child(
                         div()
                             .id(named_id(format!("{turn_id}:img:{img_idx}")))
@@ -484,7 +432,9 @@ fn render_turn(
                             .overflow_hidden()
                             .border_1()
                             .border_color(theme.border)
-                            .child(img(full_url).max_w(px(220.)).max_h(px(180.))),
+                            .child(img(full_url).max_w(px(220.)).max_h(px(180.)).with_fallback(
+                                move || div().child(fallback.clone()).into_any_element(),
+                            )),
                     );
                 } else {
                     img_row = img_row.child(
@@ -663,7 +613,7 @@ fn render_turn(
                     .child(format!("{} · {status_label}", ht.name)),
             );
         }
-        card = card.child(pills);
+        card = card;
     }
 
     // 2. Collapsible Thinking panel
@@ -743,6 +693,8 @@ fn render_turn(
         card = card.child(div().w_full().min_w_0().py_0p5().child(render_markdown_doc(
             &turn_id,
             &turn.markdown,
+            workspace_root,
+            api,
             cx,
         )));
     }
@@ -944,7 +896,8 @@ fn render_edit_tool_card(
     let (diff_lines, added, removed) = build_inline_diff_lines(old_s, new_s);
     let is_err = tool_result_has_error(tc);
     let status_word = tool_status_spoken(tc, is_err);
-    let card_summary = format!("编辑 {display_path}，新增 {added} 行，删除 {removed} 行，{status_word}");
+    let card_summary =
+        format!("编辑 {display_path}，新增 {added} 行，删除 {removed} 行，{status_word}");
     let toggle_click = tool_key.to_string();
     let toggle_key = tool_key.to_string();
     let cb_click = callbacks.on_toggle_tool.clone();
@@ -1130,7 +1083,8 @@ fn render_write_tool_card(
         .unwrap_or(content.len() as u64);
     let is_err = tool_result_has_error(tc);
     let status_word = tool_status_spoken(tc, is_err);
-    let card_summary = format!("写入 {display_path}，共 {line_count} 行，{bytes} 字节，{status_word}");
+    let card_summary =
+        format!("写入 {display_path}，共 {line_count} 行，{bytes} 字节，{status_word}");
     let toggle_click = tool_key.to_string();
     let toggle_key = tool_key.to_string();
     let cb_click = callbacks.on_toggle_tool.clone();
@@ -1722,17 +1676,7 @@ fn render_shell_tool_card(
         render_tool_status_badge(tc, is_err, cx)
     };
 
-    let cmd_display = if cmd.is_empty() {
-        tc.name.clone()
-    } else {
-        let first_line = cmd.lines().next().unwrap_or(cmd);
-        let suffix = if cmd.lines().count() > 1 { " …" } else { "" };
-        format!(
-            "$ {}{suffix}",
-            first_line.chars().take(120).collect::<String>()
-        )
-    };
-    let card_summary = format!("终端命令 {}，{exit_spoken}", cmd_display.trim_start_matches("$ "));
+    let card_summary = format!("终端命令 {cmd}，{exit_spoken}");
 
     let mut card = v_flex()
         .id(named_id(format!("card:{a11y_key}")))
@@ -1796,33 +1740,11 @@ fn render_shell_tool_card(
                                 .xsmall()
                                 .text_color(theme.primary),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.foreground)
-                                .truncate()
-                                .child(cmd_display),
-                        ),
+                        .child(div().text_xs().font_medium().child("终端命令")),
                 )
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(if cwd.is_empty() {
-                            div()
-                        } else {
-                            div()
-                                .text_xs()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.muted_foreground)
-                                .child(abbreviate_home(cwd))
-                        })
-                        .child(exit_pill)
-                        .child(
-                            Button::new(named_id(SharedString::from(format!(
-                                "cp-cmd:{a11y_key}"
-                            ))))
+                    h_flex().items_center().gap_1p5().child(exit_pill).child(
+                        Button::new(named_id(SharedString::from(format!("cp-cmd:{a11y_key}"))))
                             .accessibility_id(format!("tuka.tool.{a11y_key}.copy-cmd"))
                             .accessibility_label("复制终端命令")
                             .ghost()
@@ -1834,32 +1756,41 @@ fn render_shell_tool_card(
                                     cmd_for_copy.clone(),
                                 ));
                             }),
-                        ),
+                    ),
                 ),
         );
 
-    // Auto-show output when expanded OR when command failed so developers immediately see errors.
-    let show_output = is_open || is_err;
-    if show_output && tc.completed {
-        if is_open && cmd.lines().count() > 1 {
-            card = card.child(
-                div()
-                    .id(named_id(format!("cmd:{a11y_key}")))
-                    .role(Role::Code)
-                    .aria_label("完整终端命令")
-                    .aria_value(cmd.to_string())
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(theme.border.opacity(0.6))
-                    .bg(theme.secondary.opacity(0.25))
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(cmd.to_string()),
-            );
-        }
+    if !cmd.is_empty() {
+        let command = div()
+            .id(named_id(format!("cmd:{a11y_key}")))
+            .role(Role::Code)
+            .aria_label("终端命令")
+            .aria_value(cmd.to_string())
+            .w_full()
+            .px_3()
+            .py_2()
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .line_height(px(19.))
+            .child(cmd.to_string());
+        card = card.child(if is_open {
+            command
+        } else {
+            command.line_clamp(3)
+        });
+    }
+    if is_open && !cwd.is_empty() {
+        card = card.child(
+            div()
+                .px_3()
+                .pb_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("工作目录　{}", abbreviate_home(cwd))),
+        );
+    }
+
+    if (is_open || is_err) && tc.completed {
         if !stdout.trim().is_empty() {
             let max_chars = if is_open { 4500 } else { 1000 };
             let out_text = truncate_text(stdout, max_chars);
@@ -2041,39 +1972,43 @@ fn render_browser_agent_tool_card(
                                 .xsmall()
                                 .text_color(theme.primary),
                         )
-                        .child(div().text_xs().font_medium().child("浏览器子代理"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(title_preview.chars().take(100).collect::<String>()),
-                        ),
+                        .child(div().text_xs().font_medium().child("浏览器子代理")),
                 )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_shrink_0()
-                        .child(if meta_badge.is_empty() {
-                            div()
-                        } else {
-                            div()
-                                .px_1p5()
-                                .py_px()
-                                .rounded_sm()
-                                .bg(theme.secondary.opacity(0.75))
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(meta_badge)
-                        })
-                        .child(render_tool_status_badge(tc, is_err, cx)),
-                ),
+                .child(render_tool_status_badge(tc, is_err, cx)),
         );
 
+    let task_text = if task.is_empty() { title_preview } else { task };
+    let task_body = div()
+        .w_full()
+        .px_3()
+        .py_2()
+        .text_sm()
+        .line_height(px(21.))
+        .child(task_text.to_string());
+    card = card.child(if is_open {
+        task_body
+    } else {
+        task_body.line_clamp(2)
+    });
+    if !meta_badge.is_empty() {
+        card = card.child(
+            div()
+                .px_3()
+                .pb_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(meta_badge),
+        );
+    }
+
     let show_body = is_open || is_err;
-    if show_body && tc.completed {
-        if !current_url.is_empty() && is_open {
+    if show_body {
+        let url = if current_url.is_empty() {
+            start_url
+        } else {
+            current_url
+        };
+        if !url.is_empty() && is_open {
             card = card.child(
                 div()
                     .w_full()
@@ -2085,8 +2020,7 @@ fn render_browser_agent_tool_card(
                     .font_family(theme.mono_font_family.clone())
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(format!("URL: {current_url}")),
+                    .child(url.to_string()),
             );
         }
         if !err_msg.is_empty() {
@@ -2114,7 +2048,7 @@ fn render_browser_agent_tool_card(
                     .text_xs()
                     .line_height(px(18.))
                     .text_color(theme.foreground)
-                    .child(truncate_text(summary, 4000)),
+                    .child(summary.to_string()),
             );
         }
     }
@@ -2299,11 +2233,24 @@ fn extract_error_message(res: &serde_json::Value) -> String {
 pub fn abbreviate_home(path: &str) -> String {
     if let Some(home) = dirs::home_dir() {
         let home_str = home.to_string_lossy();
-        if let Some(rest) = path.strip_prefix(home_str.as_ref()) {
+        let home_trimmed = home_str.trim_end_matches(['/', '\\']);
+        #[cfg(target_os = "windows")]
+        let rest_opt = if path
+            .to_ascii_lowercase()
+            .starts_with(&home_trimmed.to_ascii_lowercase())
+        {
+            Some(&path[home_trimmed.len()..])
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let rest_opt = path.strip_prefix(home_trimmed);
+
+        if let Some(rest) = rest_opt {
             if rest.is_empty() {
                 return "~".to_string();
             }
-            if rest.starts_with('/') {
+            if rest.starts_with('/') || rest.starts_with('\\') {
                 return format!("~{rest}");
             }
         }
@@ -2313,7 +2260,7 @@ pub fn abbreviate_home(path: &str) -> String {
 
 /// Splits a relative or absolute file path into `(filename, parent_dir)`.
 pub fn split_filename_dir(path: &str) -> (&str, &str) {
-    match path.rsplit_once('/') {
+    match path.rsplit_once(['/', '\\']) {
         Some((dir, file)) if !file.is_empty() => (file, dir),
         _ => (path, ""),
     }

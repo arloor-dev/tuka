@@ -53,12 +53,18 @@ func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) 
 	if value == "" && (t.Name() == "Read" || t.Name() == "Write" || t.Name() == "Edit") {
 		return nil, nil
 	}
-	if l.Home != "" && (value == "~" || strings.HasPrefix(value, "~/")) {
-		value = filepath.Join(l.Home, strings.TrimPrefix(value, "~/"))
-		if args[key] == "~" {
+	if l.Home != "" {
+		switch {
+		case value == "~":
 			value = l.Home
+			args[key] = value
+		case strings.HasPrefix(value, "~/"):
+			value = filepath.Join(l.Home, strings.TrimPrefix(value, "~/"))
+			args[key] = value
+		case strings.HasPrefix(value, `~\`):
+			value = filepath.Join(l.Home, strings.TrimPrefix(value, `~\`))
+			args[key] = value
 		}
-		args[key] = value
 	}
 	if !filepath.IsAbs(value) {
 		args[key] = filepath.Join(roots[0], value)

@@ -2,30 +2,133 @@
 // Connects to Tuka's loopback CDP WebSocket Relay and translates CDP commands
 // to chrome.tabs + chrome.debugger APIs so Tuka can control the live browser
 // without triggering Chromium/Edge M144+ "Allow remote debugging?" dialogs.
+// Also renders an isolated virtual mouse cursor & visual control overlay on
+// attached tabs so users can watch every agent action in real time.
 
+const EXTENSION_VERSION = "0.3.0";
 const DEFAULT_RELAY_URL = "ws://127.0.0.1:19222/extension";
 const KEEPALIVE_ALARM = "tuka-relay-keepalive";
-const HEARTBEAT_INTERVAL_MS = 20000;
-const RECONNECT_MIN_MS = 1000;
+const TUKA_TAB_GROUP_TITLE = "Tuka";
+const TUKA_TAB_GROUP_COLOR = "purple";
+const HEARTBEAT_INTERVAL_MS = 15000;
+const HEARTBEAT_TIMEOUT_MS = 10000;
+const CONNECT_TIMEOUT_MS = 8000;
+const DEBUGGER_ATTACH_TIMEOUT_MS = 10000;
+const DEBUGGER_DETACH_TIMEOUT_MS = 3000;
+const DEBUGGER_COMMAND_TIMEOUT_MS = 35000;
+const OVERLAY_COMMAND_TIMEOUT_MS = 2500;
+const RECONNECT_MIN_MS = 500;
 const RECONNECT_MAX_MS = 5000;
+const VIRTUAL_CURSOR_STORAGE_KEY = "virtualCursorEnabled";
+const DEMO_DURATION_MS = 2600;
+
+const SAFE_KEY_LABELS = Object.freeze({
+  Enter: "↵ Enter",
+  Tab: "⇥ Tab",
+  Escape: "Esc",
+  Backspace: "⌫",
+  Delete: "Del",
+  ArrowUp: "↑",
+  ArrowDown: "↓",
+  ArrowLeft: "←",
+  ArrowRight: "→",
+  PageUp: "PgUp",
+  PageDown: "PgDn",
+  Home: "Home",
+  End: "End",
+});
 
 let ws = null;
+let wsConnectingSince = 0;
 let connected = false;
 let lastError = "";
+let lastInboundAt = 0;
 let reconnectTimer = null;
+let connectTimer = null;
 let heartbeatTimer = null;
+let heartbeatTimeoutTimer = null;
 let reconnectDelayMs = RECONNECT_MIN_MS;
 let discoverTargets = false;
 let sessionSeq = 0;
+let clientGeneration = 0;
+let virtualCursorEnabled = true;
+let cachedOverlayScript = null;
+// Authoritative takeover state controlled by Tuka relay ("takeover_state").
+// Before a relay ever sends takeover_state, fall back to active-while-attached.
+let relayControlsTakeover = false;
+let takeoverActive = false;
+
+// Serializes client reset / attach / detach transitions so a transient probe
+// disconnect cannot race with and wipe out a freshly established session.
+let lifecycleChain = Promise.resolve();
 
 // sessionId -> tabId
 const sessionToTab = new Map();
 // tabId -> Set<sessionId>
 const tabToSessions = new Map();
-// Set<tabId> currently attached via chrome.debugger
+// Set<tabId> currently attached via chrome.debugger for Tuka sessions
 const attachedTabs = new Set();
+// Set<tabId> temporarily attached only for popup visual demo preview
+const demoAttachedTabs = new Set();
 // In-flight chrome.debugger.attach promises per tabId to avoid duplicate attach races
 const pendingAttaches = new Map();
+// Tabs created by Target.createTarget recently so tabs.onCreated does not emit duplicates
+const recentlyCreatedTabs = new Set();
+// windowId -> groupId for Tuka's managed tab group per browser window
+const windowTabGroups = new Map();
+// windowId -> Promise tail to serialize tab group creation/membership updates
+const tabGroupQueues = new Map();
+// tabId -> { contextId, injected, lastX, lastY, glideArriveAt, typingCooldownUntil }
+const tabOverlayState = new Map();
+// tabId -> Promise<number|null> to dedup parallel overlay injections
+const tabOverlayInjectPending = new Map();
+// tabId -> Promise tail for strict FIFO ordering of Input.* and screenshot commands
+const tabInputQueues = new Map();
+// tabId -> timeout id for cleaning up temporary demo preview
+const demoCleanupTimers = new Map();
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${ms}ms`));
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  });
+}
+
+function enqueueLifecycle(fn) {
+  const next = lifecycleChain.then(fn, fn);
+  lifecycleChain = next.catch(() => {});
+  return next;
+}
+
+function sendDebuggerCommand(tabId, method, params = {}, timeoutMs = DEBUGGER_COMMAND_TIMEOUT_MS) {
+  return withTimeout(
+    chrome.debugger.sendCommand({ tabId }, method, params || {}),
+    timeoutMs,
+    `CDP ${method} (tab ${tabId})`
+  );
+}
+
+function ensureKeepaliveAlarm() {
+  try {
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  } catch (_) {}
+}
+
+function clamp(val, min, max) {
+  if (!Number.isFinite(val)) return min;
+  return Math.max(min, Math.min(max, val));
+}
 
 function detectBrowserKind() {
   const ua = (navigator.userAgent || "").toLowerCase();
@@ -89,6 +192,444 @@ function updateBadge() {
   }
 }
 
+async function loadVirtualCursorPreference() {
+  try {
+    const stored = await chrome.storage.local.get([VIRTUAL_CURSOR_STORAGE_KEY]);
+    if (typeof stored[VIRTUAL_CURSOR_STORAGE_KEY] === "boolean") {
+      virtualCursorEnabled = stored[VIRTUAL_CURSOR_STORAGE_KEY];
+    }
+  } catch (_) {
+    // Keep default enabled state.
+  }
+  return virtualCursorEnabled;
+}
+
+function enqueueWindowTabGroup(windowId, fn) {
+  const prev = tabGroupQueues.get(windowId) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.catch(() => {});
+  tabGroupQueues.set(windowId, tail);
+  tail.finally(() => {
+    if (tabGroupQueues.get(windowId) === tail) {
+      tabGroupQueues.delete(windowId);
+    }
+  });
+  return run;
+}
+
+async function ensureTabInTukaGroup(tabOrId) {
+  if (!chrome.tabs || typeof chrome.tabs.group !== "function") {
+    return null;
+  }
+  const tabId = typeof tabOrId === "number" ? tabOrId : tabOrId && tabOrId.id;
+  if (typeof tabId !== "number") {
+    return null;
+  }
+
+  let initialWindowId =
+    typeof tabOrId === "object" && tabOrId && typeof tabOrId.windowId === "number"
+      ? tabOrId.windowId
+      : null;
+  if (initialWindowId === null) {
+    try {
+      const fetched = await chrome.tabs.get(tabId);
+      initialWindowId = fetched && typeof fetched.windowId === "number" ? fetched.windowId : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  if (initialWindowId === null || initialWindowId < 0) {
+    return null;
+  }
+
+  return enqueueWindowTabGroup(initialWindowId, async () => {
+    try {
+      const currentTab = await chrome.tabs.get(tabId);
+      if (!currentTab || typeof currentTab.id !== "number") {
+        return null;
+      }
+      const windowId = currentTab.windowId;
+      if (typeof windowId !== "number" || windowId < 0) {
+        return null;
+      }
+
+      let groupId = windowTabGroups.get(windowId) ?? null;
+      if (groupId !== null && chrome.tabGroups && typeof chrome.tabGroups.get === "function") {
+        try {
+          const existing = await chrome.tabGroups.get(groupId);
+          if (!existing || existing.windowId !== windowId) {
+            windowTabGroups.delete(windowId);
+            groupId = null;
+          }
+        } catch (_) {
+          windowTabGroups.delete(windowId);
+          groupId = null;
+        }
+      }
+
+      if (groupId === null && chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
+        try {
+          const groups = await chrome.tabGroups.query({
+            windowId,
+            title: TUKA_TAB_GROUP_TITLE,
+          });
+          if (Array.isArray(groups) && groups.length > 0 && typeof groups[0].id === "number") {
+            groupId = groups[0].id;
+            windowTabGroups.set(windowId, groupId);
+          }
+        } catch (_) {}
+      }
+
+      if (groupId !== null && currentTab.groupId === groupId) {
+        return groupId;
+      }
+
+      if (groupId !== null) {
+        try {
+          await chrome.tabs.group({ groupId, tabIds: [tabId] });
+          return groupId;
+        } catch (_) {
+          windowTabGroups.delete(windowId);
+          groupId = null;
+        }
+      }
+
+      const newGroupId = await chrome.tabs.group({ tabIds: [tabId] });
+      windowTabGroups.set(windowId, newGroupId);
+      if (chrome.tabGroups && typeof chrome.tabGroups.update === "function") {
+        try {
+          await chrome.tabGroups.update(newGroupId, {
+            title: TUKA_TAB_GROUP_TITLE,
+            color: TUKA_TAB_GROUP_COLOR,
+            collapsed: false,
+          });
+        } catch (_) {}
+      }
+      return newGroupId;
+    } catch (_) {
+      // Popup/app windows or closed tabs may reject grouping; never break tab creation.
+      return null;
+    }
+  });
+}
+
+async function setVirtualCursorPreference(enabled) {
+  virtualCursorEnabled = Boolean(enabled);
+  try {
+    await chrome.storage.local.set({ [VIRTUAL_CURSOR_STORAGE_KEY]: virtualCursorEnabled });
+  } catch (_) {}
+
+  const tabs = Array.from(attachedTabs);
+  await Promise.all(
+    tabs.map(async (tabId) => {
+      if (!isTakeoverVisualActive(tabId)) {
+        return;
+      }
+      const st = tabOverlayState.get(tabId);
+      if (st && st.injected && st.contextId !== null) {
+        await callOverlay(tabId, "setCursorVisible", [virtualCursorEnabled], {
+          allowWhenDisabled: true,
+        });
+      } else {
+        await ensureOverlayInjected(tabId);
+      }
+    })
+  );
+  return virtualCursorEnabled;
+}
+
+function getTabOverlayState(tabId) {
+  let st = tabOverlayState.get(tabId);
+  if (!st) {
+    st = {
+      contextId: null,
+      injected: false,
+      lastX: null,
+      lastY: null,
+      glideArriveAt: 0,
+      typingCooldownUntil: 0,
+    };
+    tabOverlayState.set(tabId, st);
+  }
+  return st;
+}
+
+function invalidateTabOverlayContext(tabId) {
+  const st = tabOverlayState.get(tabId);
+  if (st) {
+    st.contextId = null;
+    st.injected = false;
+  }
+}
+
+function clearTabOverlayTracking(tabId) {
+  tabOverlayState.delete(tabId);
+  tabOverlayInjectPending.delete(tabId);
+  tabInputQueues.delete(tabId);
+  const timer = demoCleanupTimers.get(tabId);
+  if (timer) {
+    clearTimeout(timer);
+    demoCleanupTimers.delete(tabId);
+  }
+}
+
+function enqueueTabInput(tabId, fn) {
+  const prev = tabInputQueues.get(tabId) || Promise.resolve();
+  const run = prev.then(fn);
+  const tail = run.catch(() => {});
+  tabInputQueues.set(tabId, tail);
+  tail.finally(() => {
+    if (tabInputQueues.get(tabId) === tail) {
+      tabInputQueues.delete(tabId);
+    }
+  });
+  return run;
+}
+
+async function getOverlayScriptSource() {
+  if (cachedOverlayScript) {
+    return cachedOverlayScript;
+  }
+  const resp = await fetch(chrome.runtime.getURL("cursor-overlay.js"), {
+    cache: "no-store",
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed to load cursor-overlay.js: ${resp.status}`);
+  }
+  cachedOverlayScript = await resp.text();
+  return cachedOverlayScript;
+}
+
+function isTabDebuggerActive(tabId) {
+  return attachedTabs.has(tabId) || demoAttachedTabs.has(tabId);
+}
+
+function isTakeoverVisualActive(tabId) {
+  if (demoAttachedTabs.has(tabId)) {
+    return true;
+  }
+  if (!attachedTabs.has(tabId)) {
+    return false;
+  }
+  return relayControlsTakeover ? takeoverActive : true;
+}
+
+async function getTabFallbackFaviconUrl(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const url = tab && typeof tab.favIconUrl === "string" ? tab.favIconUrl.trim() : "";
+    if (!url || url.startsWith("data:image/svg+xml")) {
+      return "";
+    }
+    return url;
+  } catch (_) {
+    return "";
+  }
+}
+
+async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisabled = false) {
+  if (!isTabDebuggerActive(tabId)) {
+    return null;
+  }
+  if (!allowWhenDisabled && !isTakeoverVisualActive(tabId)) {
+    return null;
+  }
+
+  const st = getTabOverlayState(tabId);
+  if (!forceReinject && st.contextId !== null && st.injected) {
+    return st.contextId;
+  }
+
+  if (!forceReinject && tabOverlayInjectPending.has(tabId)) {
+    return tabOverlayInjectPending.get(tabId);
+  }
+
+  const promise = (async () => {
+    try {
+      const [scriptSource, fallbackFaviconUrl] = await Promise.all([
+        getOverlayScriptSource(),
+        getTabFallbackFaviconUrl(tabId),
+      ]);
+      if (!isTabDebuggerActive(tabId) || (!allowWhenDisabled && !isTakeoverVisualActive(tabId))) {
+        return null;
+      }
+      let contextId = forceReinject ? null : st.contextId;
+      if (contextId === null) {
+        const tree = await sendDebuggerCommand(tabId, "Page.getFrameTree", {}, OVERLAY_COMMAND_TIMEOUT_MS);
+        const frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
+        if (!frameId) {
+          return null;
+        }
+        const world = await sendDebuggerCommand(
+          tabId,
+          "Page.createIsolatedWorld",
+          {
+            frameId,
+            worldName: "tuka-virtual-cursor",
+            grantUniveralAccess: false,
+          },
+          OVERLAY_COMMAND_TIMEOUT_MS
+        );
+        if (!world || typeof world.executionContextId !== "number") {
+          return null;
+        }
+        contextId = world.executionContextId;
+      }
+
+      const evalRes = await sendDebuggerCommand(
+        tabId,
+        "Runtime.evaluate",
+        {
+          contextId,
+          expression: scriptSource,
+          silent: true,
+          returnByValue: true,
+        },
+        OVERLAY_COMMAND_TIMEOUT_MS
+      );
+
+      if (evalRes && evalRes.exceptionDetails) {
+        st.contextId = null;
+        st.injected = false;
+        return null;
+      }
+
+      if (evalRes && evalRes.result && evalRes.result.value === false) {
+        st.contextId = contextId;
+        st.injected = false;
+        return null;
+      }
+
+      const showCursor = Boolean(virtualCursorEnabled || allowWhenDisabled);
+      await sendDebuggerCommand(
+        tabId,
+        "Runtime.evaluate",
+        {
+          contextId,
+          expression: `if (globalThis.__tukaCursor) { globalThis.__tukaCursor.setCursorVisible(${JSON.stringify(showCursor)}); globalThis.__tukaCursor.applyTakeoverFavicon(${JSON.stringify(fallbackFaviconUrl)}); }`,
+          silent: true,
+          returnByValue: true,
+        },
+        OVERLAY_COMMAND_TIMEOUT_MS
+      );
+
+      if (!isTabDebuggerActive(tabId) || (!allowWhenDisabled && !isTakeoverVisualActive(tabId))) {
+        try {
+          await sendDebuggerCommand(
+            tabId,
+            "Runtime.evaluate",
+            {
+              contextId,
+              expression: "globalThis.__tukaCursor && globalThis.__tukaCursor.destroy(true)",
+              silent: true,
+              returnByValue: true,
+            },
+            OVERLAY_COMMAND_TIMEOUT_MS
+          );
+        } catch (_) {}
+        st.contextId = null;
+        st.injected = false;
+        return null;
+      }
+
+      st.contextId = contextId;
+      st.injected = true;
+      return contextId;
+    } catch (_) {
+      st.contextId = null;
+      st.injected = false;
+      return null;
+    } finally {
+      tabOverlayInjectPending.delete(tabId);
+    }
+  })();
+
+  tabOverlayInjectPending.set(tabId, promise);
+  return promise;
+}
+
+async function callOverlay(tabId, methodName, args = [], opts = {}) {
+  const allowWhenDisabled = Boolean(opts.allowWhenDisabled);
+  if (!isTabDebuggerActive(tabId) || (!allowWhenDisabled && !isTakeoverVisualActive(tabId))) {
+    return false;
+  }
+
+  const serializedArgs = args.map((arg) => JSON.stringify(arg)).join(",");
+  const expression = `globalThis.__tukaCursor && typeof globalThis.__tukaCursor[${JSON.stringify(methodName)}] === "function" ? globalThis.__tukaCursor[${JSON.stringify(methodName)}](${serializedArgs}) : false`;
+
+  const tryInvoke = async (contextId) => {
+    const res = await sendDebuggerCommand(
+      tabId,
+      "Runtime.evaluate",
+      {
+        contextId,
+        expression,
+        silent: true,
+        returnByValue: true,
+      },
+      OVERLAY_COMMAND_TIMEOUT_MS
+    );
+    if (res && res.exceptionDetails) {
+      return { ok: false, retryable: true };
+    }
+    if (res && res.result && res.result.value === false) {
+      return { ok: false, retryable: true };
+    }
+    return { ok: true, retryable: false };
+  };
+
+  try {
+    let contextId = await ensureOverlayInjected(tabId, false, allowWhenDisabled);
+    if (contextId === null) {
+      return false;
+    }
+    try {
+      const outcome = await tryInvoke(contextId);
+      if (outcome.ok) {
+        return true;
+      }
+    } catch (_) {
+      // Context likely invalidated by navigation; retry once below.
+    }
+
+    if (opts.noRetry) {
+      return false;
+    }
+    invalidateTabOverlayContext(tabId);
+    contextId = await ensureOverlayInjected(tabId, true, allowWhenDisabled);
+    if (contextId === null) {
+      return false;
+    }
+    const retryOutcome = await tryInvoke(contextId);
+    return retryOutcome.ok;
+  } catch (_) {
+    invalidateTabOverlayContext(tabId);
+    return false;
+  }
+}
+
+async function destroyOverlayOnTab(tabId, immediate = false) {
+  const st = tabOverlayState.get(tabId);
+  if (!st || st.contextId === null || !isTabDebuggerActive(tabId)) {
+    invalidateTabOverlayContext(tabId);
+    return;
+  }
+  try {
+    await sendDebuggerCommand(
+      tabId,
+      "Runtime.evaluate",
+      {
+        contextId: st.contextId,
+        expression: `globalThis.__tukaCursor && globalThis.__tukaCursor.destroy(${Boolean(immediate)})`,
+        silent: true,
+        returnByValue: true,
+      },
+      OVERLAY_COMMAND_TIMEOUT_MS
+    );
+  } catch (_) {}
+  invalidateTabOverlayContext(tabId);
+}
+
 async function loadRelayConfig() {
   let fileCfg = { relayUrl: DEFAULT_RELAY_URL, token: "" };
   try {
@@ -129,12 +670,35 @@ async function loadRelayConfig() {
 
 function sendJSON(obj) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
-    return;
+    return false;
   }
   try {
     ws.send(JSON.stringify(obj));
+    return true;
   } catch (err) {
     lastError = String(err);
+    return false;
+  }
+}
+
+function clearConnectTimer() {
+  if (connectTimer !== null) {
+    clearTimeout(connectTimer);
+    connectTimer = null;
+  }
+}
+
+function clearReconnectTimer() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function clearHeartbeatTimeout() {
+  if (heartbeatTimeoutTimer !== null) {
+    clearTimeout(heartbeatTimeoutTimer);
+    heartbeatTimeoutTimer = null;
   }
 }
 
@@ -143,13 +707,45 @@ function stopHeartbeat() {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  clearHeartbeatTimeout();
 }
 
-function startHeartbeat() {
+function markInboundActivity() {
+  lastInboundAt = Date.now();
+  clearHeartbeatTimeout();
+}
+
+function sendHeartbeatPing(socket) {
+  if (!socket || ws !== socket || socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+  const ok = sendJSON({ type: "ping", ts: Date.now() });
+  if (!ok) {
+    dropStaleSocket(socket, "Failed to send heartbeat ping");
+    return;
+  }
+  if (heartbeatTimeoutTimer === null) {
+    heartbeatTimeoutTimer = setTimeout(() => {
+      heartbeatTimeoutTimer = null;
+      if (ws === socket) {
+        dropStaleSocket(socket, "Relay heartbeat timed out");
+      }
+    }, HEARTBEAT_TIMEOUT_MS);
+  }
+}
+
+function startHeartbeat(socket) {
   stopHeartbeat();
   heartbeatTimer = setInterval(() => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      sendJSON({ type: "ping" });
+    if (ws !== socket || !ws || ws.readyState !== WebSocket.OPEN) {
+      stopHeartbeat();
+      return;
+    }
+    sendHeartbeatPing(socket);
+    for (const tabId of attachedTabs) {
+      if (isTakeoverVisualActive(tabId)) {
+        callOverlay(tabId, "ping", [], { noRetry: true });
+      }
     }
   }, HEARTBEAT_INTERVAL_MS);
 }
@@ -166,14 +762,52 @@ function scheduleReconnect() {
   }, delay);
 }
 
-async function detachAllTabs() {
+function dropStaleSocket(socket, reason) {
+  if (ws !== socket) {
+    return;
+  }
+  ws = null;
+  wsConnectingSince = 0;
+  connected = false;
+  lastError = reason || "Relay connection lost";
+  clearConnectTimer();
+  stopHeartbeat();
+  updateBadge();
+  try {
+    socket.close();
+  } catch (_) {}
+  enqueueLifecycle(() => detachAllTabsLocked());
+  scheduleReconnect();
+}
+
+async function setTakeoverActiveLocked(active) {
+  relayControlsTakeover = true;
+  takeoverActive = Boolean(active);
+  const tabs = Array.from(attachedTabs);
+  if (takeoverActive) {
+    await Promise.all(tabs.map((tabId) => ensureOverlayInjected(tabId, false)));
+  } else {
+    await Promise.all(tabs.map((tabId) => destroyOverlayOnTab(tabId, false)));
+  }
+}
+
+async function detachAllTabsLocked() {
+  clientGeneration++;
+  discoverTargets = false;
+  takeoverActive = false;
   const tabs = Array.from(attachedTabs);
   sessionToTab.clear();
   tabToSessions.clear();
-  attachedTabs.clear();
   for (const tabId of tabs) {
+    await destroyOverlayOnTab(tabId, false);
+    attachedTabs.delete(tabId);
+    clearTabOverlayTracking(tabId);
     try {
-      await chrome.debugger.detach({ tabId });
+      await withTimeout(
+        chrome.debugger.detach({ tabId }),
+        DEBUGGER_DETACH_TIMEOUT_MS,
+        `chrome.debugger.detach(${tabId})`
+      );
     } catch (_) {
       // Tab may already be closed or detached.
     }
@@ -181,6 +815,17 @@ async function detachAllTabs() {
 }
 
 async function ensureDebuggerAttached(tabId) {
+  // If this tab was only attached for demo preview, promote it to a real Tuka session.
+  if (demoAttachedTabs.has(tabId)) {
+    const timer = demoCleanupTimers.get(tabId);
+    if (timer) {
+      clearTimeout(timer);
+      demoCleanupTimers.delete(tabId);
+    }
+    demoAttachedTabs.delete(tabId);
+    attachedTabs.add(tabId);
+    return;
+  }
   if (attachedTabs.has(tabId)) {
     return;
   }
@@ -190,21 +835,225 @@ async function ensureDebuggerAttached(tabId) {
   }
   const promise = (async () => {
     try {
-      await chrome.debugger.attach({ tabId }, "1.3");
+      await withTimeout(
+        chrome.debugger.attach({ tabId }, "1.3"),
+        DEBUGGER_ATTACH_TIMEOUT_MS,
+        `chrome.debugger.attach(${tabId})`
+      );
       attachedTabs.add(tabId);
     } catch (err) {
       const msg = String(err && err.message ? err.message : err);
       if (msg.includes("Another debugger is already attached")) {
-        attachedTabs.add(tabId);
-      } else {
-        throw err;
+        // Recover from stale debugger attachment left behind by a previous
+        // service worker instance by detaching and re-attaching once.
+        try {
+          await withTimeout(
+            chrome.debugger.detach({ tabId }),
+            DEBUGGER_DETACH_TIMEOUT_MS,
+            `chrome.debugger.detach(${tabId})`
+          );
+          await withTimeout(
+            chrome.debugger.attach({ tabId }, "1.3"),
+            DEBUGGER_ATTACH_TIMEOUT_MS,
+            `chrome.debugger.attach(${tabId})`
+          );
+          attachedTabs.add(tabId);
+          return;
+        } catch (retryErr) {
+          const retryMsg = String(retryErr && retryErr.message ? retryErr.message : retryErr);
+          throw new Error(
+            `Another debugger (e.g. DevTools) is already attached to tab ${tabId}: ${retryMsg}`
+          );
+        }
       }
+      throw err;
     } finally {
       pendingAttaches.delete(tabId);
     }
   })();
   pendingAttaches.set(tabId, promise);
   await promise;
+
+  if (isTakeoverVisualActive(tabId)) {
+    ensureOverlayInjected(tabId);
+  }
+}
+
+async function handleMouseEventWithOverlay(tabId, params) {
+  const p = params || {};
+  const type = p.type;
+  const x = typeof p.x === "number" ? p.x : null;
+  const y = typeof p.y === "number" ? p.y : null;
+  const button = typeof p.button === "string" ? p.button : "left";
+  const buttons = typeof p.buttons === "number" ? p.buttons : 0;
+  const clickCount = typeof p.clickCount === "number" ? p.clickCount : 1;
+  const st = getTabOverlayState(tabId);
+
+  if (virtualCursorEnabled) {
+    if (type === "mouseMoved" && x !== null && y !== null) {
+      const dist = st.lastX !== null && st.lastY !== null ? Math.hypot(x - st.lastX, y - st.lastY) : 0;
+      const dragging = buttons > 0;
+      const durationMs = dragging ? 20 : Math.round(clamp(dist * 0.24, 70, 200));
+      st.lastX = x;
+      st.lastY = y;
+      st.glideArriveAt = dragging ? 0 : Date.now() + durationMs;
+      await callOverlay(tabId, "move", [x, y, { durationMs, dragging }]);
+    } else if (type === "mousePressed") {
+      if (x !== null && y !== null) {
+        const dist = st.lastX !== null && st.lastY !== null ? Math.hypot(x - st.lastX, y - st.lastY) : 0;
+        if (st.lastX !== null && dist > 14) {
+          const glideMs = Math.round(clamp(dist * 0.22, 85, 175));
+          await callOverlay(tabId, "move", [x, y, { durationMs: glideMs }]);
+          await sleep(glideMs);
+        } else if (st.glideArriveAt > Date.now()) {
+          const waitMs = Math.min(st.glideArriveAt - Date.now(), 180);
+          if (waitMs > 12) {
+            await sleep(waitMs);
+          }
+        }
+        st.lastX = x;
+        st.lastY = y;
+        st.glideArriveAt = 0;
+      }
+      await callOverlay(tabId, "press", [x, y, { button, clickCount, durationMs: 0 }]);
+      await sleep(32);
+    } else if (type === "mouseReleased") {
+      await sleep(36);
+      const res = await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", p);
+      if (x !== null && y !== null) {
+        st.lastX = x;
+        st.lastY = y;
+      }
+      await callOverlay(tabId, "release", [x, y]);
+      return res || {};
+    } else if (type === "mouseWheel") {
+      if (x !== null && y !== null) {
+        st.lastX = x;
+        st.lastY = y;
+      }
+      await callOverlay(tabId, "wheel", [x, y, Number(p.deltaX) || 0, Number(p.deltaY) || 0]);
+    }
+  }
+
+  const res = await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", p);
+  return res || {};
+}
+
+async function handleTouchEventWithOverlay(tabId, params) {
+  const p = params || {};
+  const type = p.type;
+  const pt = Array.isArray(p.touchPoints) && p.touchPoints.length > 0 ? p.touchPoints[0] : null;
+  const x = pt && typeof pt.x === "number" ? pt.x : null;
+  const y = pt && typeof pt.y === "number" ? pt.y : null;
+
+  if (virtualCursorEnabled && x !== null && y !== null) {
+    const st = getTabOverlayState(tabId);
+    st.lastX = x;
+    st.lastY = y;
+    if (type === "touchStart") {
+      await callOverlay(tabId, "press", [x, y, { button: "left", clickCount: 1, durationMs: 80 }]);
+    } else if (type === "touchMove") {
+      await callOverlay(tabId, "move", [x, y, { durationMs: 24, dragging: true }]);
+    } else if (type === "touchEnd" || type === "touchCancel") {
+      await callOverlay(tabId, "release", [x, y]);
+    }
+  }
+
+  const res = await sendDebuggerCommand(tabId, "Input.dispatchTouchEvent", p);
+  return res || {};
+}
+
+async function handleTypingWithOverlay(tabId, method, params) {
+  const p = params || {};
+  if (virtualCursorEnabled) {
+    const st = getTabOverlayState(tabId);
+    const now = Date.now();
+    if (method === "Input.insertText") {
+      if (now >= st.typingCooldownUntil) {
+        st.typingCooldownUntil = now + 140;
+        // Never pass typed text to overlay to avoid exposing passwords/secrets.
+        await callOverlay(tabId, "typing", [""]);
+      }
+    } else if (method === "Input.dispatchKeyEvent") {
+      const type = p.type;
+      if (type === "keyDown" || type === "rawKeyDown") {
+        const keyLabel = typeof p.key === "string" ? SAFE_KEY_LABELS[p.key] || "" : "";
+        if (keyLabel || now >= st.typingCooldownUntil) {
+          st.typingCooldownUntil = now + 140;
+          await callOverlay(tabId, "typing", [keyLabel]);
+        }
+      }
+    }
+  }
+  const res = await sendDebuggerCommand(tabId, method, p);
+  return res || {};
+}
+
+async function handleScreenshotWithOverlay(tabId, params) {
+  if (!virtualCursorEnabled || !isTakeoverVisualActive(tabId)) {
+    const res = await sendDebuggerCommand(tabId, "Page.captureScreenshot", params || {});
+    return res || {};
+  }
+  // Temporarily hide overlay so vision screenshots stay 100% clean and unobstructed.
+  const hidden = await callOverlay(tabId, "setScreenshotHidden", [true], { noRetry: true });
+  try {
+    const res = await sendDebuggerCommand(tabId, "Page.captureScreenshot", params || {});
+    return res || {};
+  } finally {
+    if (hidden) {
+      await callOverlay(tabId, "setScreenshotHidden", [false], { noRetry: true });
+    }
+  }
+}
+
+async function runVisualPreviewOnActiveTab() {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tab = tabs && tabs[0];
+  if (!tab || typeof tab.id !== "number") {
+    return { ok: false, error: "未找到当前活动标签页" };
+  }
+  const url = tab.url || tab.pendingUrl || "";
+  if (isRestrictedUrl(url)) {
+    return { ok: false, error: "无法在浏览器内置页面预览，请切换到普通网页标签页" };
+  }
+
+  const tabId = tab.id;
+  const alreadyManagedByTuka = attachedTabs.has(tabId);
+
+  if (!alreadyManagedByTuka && !demoAttachedTabs.has(tabId)) {
+    try {
+      await chrome.debugger.attach({ tabId }, "1.3");
+      demoAttachedTabs.add(tabId);
+    } catch (err) {
+      return { ok: false, error: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  const ok = await callOverlay(tabId, "runDemo", [], { allowWhenDisabled: true });
+
+  if (!alreadyManagedByTuka) {
+    const existingTimer = demoCleanupTimers.get(tabId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+    }
+    const timer = setTimeout(async () => {
+      demoCleanupTimers.delete(tabId);
+      if (attachedTabs.has(tabId)) {
+        // Tab was promoted to a real Tuka session while demo ran; keep attached.
+        return;
+      }
+      await destroyOverlayOnTab(tabId, false);
+      await sleep(240);
+      demoAttachedTabs.delete(tabId);
+      clearTabOverlayTracking(tabId);
+      try {
+        await chrome.debugger.detach({ tabId });
+      } catch (_) {}
+    }, DEMO_DURATION_MS);
+    demoCleanupTimers.set(tabId, timer);
+  }
+
+  return ok ? { ok: true } : { ok: false, error: "无法在当前页面注入虚拟鼠标覆盖层" };
 }
 
 async function handleBrowserLevelCommand(method, params) {
@@ -213,16 +1062,19 @@ async function handleBrowserLevelCommand(method, params) {
       return {
         protocolVersion: "1.3",
         product: `${detectBrowserKind() === "edge" ? "Microsoft Edge" : "Google Chrome"} (Tuka Bridge)`,
-        revision: "tuka-bridge",
+        revision: `tuka-bridge-${EXTENSION_VERSION}`,
         userAgent: navigator.userAgent || "",
         jsVersion: "",
       };
 
     case "Target.setDiscoverTargets":
-      discoverTargets = Boolean(params && params.discover);
-      return {};
+      return enqueueLifecycle(async () => {
+        discoverTargets = Boolean(params && params.discover);
+        return {};
+      });
 
     case "Target.getTargets": {
+      await lifecycleChain;
       const tabs = await chrome.tabs.query({});
       const targetInfos = [];
       for (const tab of tabs) {
@@ -251,6 +1103,11 @@ async function handleBrowserLevelCommand(method, params) {
       const rawUrl = params && typeof params.url === "string" ? params.url.trim() : "";
       const url = rawUrl && !isRestrictedUrl(rawUrl) ? rawUrl : "about:blank";
       const tab = await chrome.tabs.create({ url, active: false });
+      if (typeof tab.id === "number") {
+        recentlyCreatedTabs.add(tab.id);
+        setTimeout(() => recentlyCreatedTabs.delete(tab.id), 2000);
+        await ensureTabInTukaGroup(tab);
+      }
       const info = tabToTargetInfo(tab);
       if (discoverTargets) {
         sendJSON({ method: "Target.targetCreated", params: { targetInfo: info } });
@@ -263,25 +1120,33 @@ async function handleBrowserLevelCommand(method, params) {
       if (tabId === null) {
         return { success: false };
       }
-      const sessions = tabToSessions.get(tabId);
-      if (sessions) {
-        for (const sid of sessions) {
-          sessionToTab.delete(sid);
+      return enqueueLifecycle(async () => {
+        const sessions = tabToSessions.get(tabId);
+        if (sessions) {
+          for (const sid of sessions) {
+            sessionToTab.delete(sid);
+          }
+          tabToSessions.delete(tabId);
         }
-        tabToSessions.delete(tabId);
-      }
-      if (attachedTabs.has(tabId)) {
-        attachedTabs.delete(tabId);
+        if (attachedTabs.has(tabId)) {
+          await destroyOverlayOnTab(tabId, true);
+          attachedTabs.delete(tabId);
+          clearTabOverlayTracking(tabId);
+          try {
+            await withTimeout(
+              chrome.debugger.detach({ tabId }),
+              DEBUGGER_DETACH_TIMEOUT_MS,
+              `chrome.debugger.detach(${tabId})`
+            );
+          } catch (_) {}
+        }
         try {
-          await chrome.debugger.detach({ tabId });
-        } catch (_) {}
-      }
-      try {
-        await chrome.tabs.remove(tabId);
-        return { success: true };
-      } catch (_) {
-        return { success: false };
-      }
+          await chrome.tabs.remove(tabId);
+          return { success: true };
+        } catch (_) {
+          return { success: false };
+        }
+      });
     }
 
     case "Target.activateTarget": {
@@ -298,63 +1163,77 @@ async function handleBrowserLevelCommand(method, params) {
       if (tabId === null) {
         throw new Error(`Unknown targetId: ${params && params.targetId}`);
       }
-      const tab = await chrome.tabs.get(tabId);
-      if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
-        throw new Error(`Cannot attach to restricted browser URL: ${tab.url}`);
-      }
-      await ensureDebuggerAttached(tabId);
-      const sessionId = `tuka-s-${++sessionSeq}`;
-      sessionToTab.set(sessionId, tabId);
-      let set = tabToSessions.get(tabId);
-      if (!set) {
-        set = new Set();
-        tabToSessions.set(tabId, set);
-      }
-      set.add(sessionId);
+      return enqueueLifecycle(async () => {
+        const gen = clientGeneration;
+        const tab = await chrome.tabs.get(tabId);
+        if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
+          throw new Error(`Cannot attach to restricted browser URL: ${tab.url}`);
+        }
+        await ensureDebuggerAttached(tabId);
+        if (gen !== clientGeneration) {
+          throw new Error("Client session reset during Target.attachToTarget");
+        }
+        const sessionId = `tuka-s-${++sessionSeq}`;
+        sessionToTab.set(sessionId, tabId);
+        let set = tabToSessions.get(tabId);
+        if (!set) {
+          set = new Set();
+          tabToSessions.set(tabId, set);
+        }
+        set.add(sessionId);
 
-      sendJSON({
-        method: "Target.attachedToTarget",
-        params: {
-          sessionId,
-          targetInfo: tabToTargetInfo(tab),
-          waitingForDebugger: false,
-        },
+        sendJSON({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId,
+            targetInfo: tabToTargetInfo(tab),
+            waitingForDebugger: false,
+          },
+        });
+        return { sessionId };
       });
-      return { sessionId };
     }
 
     case "Target.detachFromTarget": {
-      const sid = params && params.sessionId;
-      let tabId = sid ? sessionToTab.get(sid) : null;
-      if (tabId == null && params && params.targetId) {
-        tabId = parseTabId(params.targetId);
-      }
-      if (sid) {
-        sessionToTab.delete(sid);
-      }
-      if (tabId != null) {
-        const set = tabToSessions.get(tabId);
-        if (set) {
-          if (sid) {
-            set.delete(sid);
-          } else {
-            for (const s of set) {
-              sessionToTab.delete(s);
+      return enqueueLifecycle(async () => {
+        const sid = params && params.sessionId;
+        let tabId = sid ? sessionToTab.get(sid) : null;
+        if (tabId == null && params && params.targetId) {
+          tabId = parseTabId(params.targetId);
+        }
+        if (sid) {
+          sessionToTab.delete(sid);
+        }
+        if (tabId != null) {
+          const set = tabToSessions.get(tabId);
+          if (set) {
+            if (sid) {
+              set.delete(sid);
+            } else {
+              for (const s of set) {
+                sessionToTab.delete(s);
+              }
+              set.clear();
             }
-            set.clear();
-          }
-          if (set.size === 0) {
-            tabToSessions.delete(tabId);
-            if (attachedTabs.has(tabId)) {
-              attachedTabs.delete(tabId);
-              try {
-                await chrome.debugger.detach({ tabId });
-              } catch (_) {}
+            if (set.size === 0) {
+              tabToSessions.delete(tabId);
+              if (attachedTabs.has(tabId)) {
+                await destroyOverlayOnTab(tabId, false);
+                attachedTabs.delete(tabId);
+                clearTabOverlayTracking(tabId);
+                try {
+                  await withTimeout(
+                    chrome.debugger.detach({ tabId }),
+                    DEBUGGER_DETACH_TIMEOUT_MS,
+                    `chrome.debugger.detach(${tabId})`
+                  );
+                } catch (_) {}
+              }
             }
           }
         }
-      }
-      return {};
+        return {};
+      });
     }
 
     case "Target.setAutoAttach":
@@ -367,22 +1246,57 @@ async function handleBrowserLevelCommand(method, params) {
 }
 
 async function handleSessionCommand(sessionId, method, params) {
+  await lifecycleChain;
   const tabId = sessionToTab.get(sessionId);
   if (typeof tabId !== "number") {
     throw new Error(`Unknown or detached sessionId: ${sessionId}`);
   }
+
+  // Never forward Target.setAutoAttach (especially waitForDebuggerOnStart:true)
+  // to chrome.debugger: Chromium pauses child targets / cross-process frames
+  // waiting for a child sessionId that this bridge does not track, which hangs
+  // Page.navigate and Runtime.evaluate until timeout.
+  if (method === "Target.setAutoAttach") {
+    return {};
+  }
+
   await ensureDebuggerAttached(tabId);
 
-  if (method === "Target.setAutoAttach" || method === "Runtime.runIfWaitingForDebugger") {
+  if (method === "Runtime.runIfWaitingForDebugger") {
     try {
-      const res = await chrome.debugger.sendCommand({ tabId }, method, params || {});
+      const res = await sendDebuggerCommand(tabId, method, params || {}, 5000);
       return res || {};
     } catch (_) {
       return {};
     }
   }
 
-  const res = await chrome.debugger.sendCommand({ tabId }, method, params || {});
+  if (method === "Input.dispatchMouseEvent") {
+    return enqueueTabInput(tabId, () => handleMouseEventWithOverlay(tabId, params));
+  }
+
+  if (method === "Input.dispatchTouchEvent") {
+    return enqueueTabInput(tabId, () => handleTouchEventWithOverlay(tabId, params));
+  }
+
+  if (method === "Input.insertText" || method === "Input.dispatchKeyEvent") {
+    return enqueueTabInput(tabId, () => handleTypingWithOverlay(tabId, method, params));
+  }
+
+  if (method === "Page.captureScreenshot") {
+    return enqueueTabInput(tabId, () => handleScreenshotWithOverlay(tabId, params));
+  }
+
+  if (method === "Page.navigate" || method === "Page.reload") {
+    if (virtualCursorEnabled) {
+      callOverlay(tabId, "navigate", [], { noRetry: true });
+    }
+    const res = await sendDebuggerCommand(tabId, method, params || {});
+    invalidateTabOverlayContext(tabId);
+    return res || {};
+  }
+
+  const res = await sendDebuggerCommand(tabId, method, params || {});
   return res || {};
 }
 
@@ -397,9 +1311,27 @@ async function handleRelayMessage(raw) {
   if (msg.type === "pong") {
     return;
   }
+  if (msg.type === "ping") {
+    const pong = { type: "pong" };
+    if (msg.id !== undefined) {
+      pong.id = msg.id;
+    }
+    sendJSON(pong);
+    return;
+  }
   if (msg.type === "client_disconnected") {
-    discoverTargets = false;
-    await detachAllTabs();
+    await enqueueLifecycle(() => detachAllTabsLocked());
+    return;
+  }
+  if (msg.type === "takeover_state") {
+    await enqueueLifecycle(() => setTakeoverActiveLocked(Boolean(msg.active)));
+    return;
+  }
+  if (msg.type === "reload_extension") {
+    await enqueueLifecycle(() => detachAllTabsLocked());
+    try {
+      chrome.runtime.reload();
+    } catch (_) {}
     return;
   }
   if (typeof msg.method !== "string") {
@@ -439,8 +1371,20 @@ async function handleRelayMessage(raw) {
 }
 
 async function connectRelay() {
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-    return;
+  if (ws) {
+    if (ws.readyState === WebSocket.OPEN) {
+      if (lastInboundAt > 0 && Date.now() - lastInboundAt > HEARTBEAT_INTERVAL_MS + HEARTBEAT_TIMEOUT_MS) {
+        dropStaleSocket(ws, "Relay connection became unresponsive");
+      } else {
+        return;
+      }
+    } else if (ws.readyState === WebSocket.CONNECTING) {
+      if (wsConnectingSince > 0 && Date.now() - wsConnectingSince > CONNECT_TIMEOUT_MS) {
+        dropStaleSocket(ws, "Relay handshake timed out");
+      } else {
+        return;
+      }
+    }
   }
   const cfg = await loadRelayConfig();
   if (!cfg.token) {
@@ -466,26 +1410,44 @@ async function connectRelay() {
   try {
     const socket = new WebSocket(url);
     ws = socket;
+    wsConnectingSince = Date.now();
+    clearConnectTimer();
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      if (ws === socket && socket.readyState === WebSocket.CONNECTING) {
+        dropStaleSocket(socket, "Relay connection attempt timed out");
+      }
+    }, CONNECT_TIMEOUT_MS);
 
     socket.addEventListener("open", () => {
       if (ws !== socket) {
-        socket.close();
+        try {
+          socket.close();
+        } catch (_) {}
         return;
       }
+      clearConnectTimer();
+      wsConnectingSince = 0;
       connected = true;
       lastError = "";
       reconnectDelayMs = RECONNECT_MIN_MS;
+      markInboundActivity();
       updateBadge();
-      startHeartbeat();
+      startHeartbeat(socket);
       sendJSON({
         type: "hello",
         browser: detectBrowserKind(),
         userAgent: navigator.userAgent || "",
-        version: "0.1.0",
+        version: EXTENSION_VERSION,
+        capabilities: ["server_ping", "takeover_state", "tab_groups", "reload_extension"],
       });
     });
 
     socket.addEventListener("message", (event) => {
+      if (ws !== socket) {
+        return;
+      }
+      markInboundActivity();
       if (typeof event.data === "string") {
         handleRelayMessage(event.data);
       }
@@ -494,33 +1456,78 @@ async function connectRelay() {
     socket.addEventListener("close", (event) => {
       if (ws === socket) {
         ws = null;
+        wsConnectingSince = 0;
         connected = false;
+        clearConnectTimer();
         stopHeartbeat();
         if (event.reason) {
           lastError = event.reason;
         }
         updateBadge();
-        detachAllTabs();
+        enqueueLifecycle(() => detachAllTabsLocked());
         scheduleReconnect();
       }
     });
 
     socket.addEventListener("error", () => {
-      lastError = "Unable to connect to local Tuka relay";
+      if (ws === socket) {
+        lastError = "Unable to connect to local Tuka relay";
+      }
     });
   } catch (err) {
+    ws = null;
+    wsConnectingSince = 0;
     connected = false;
     lastError = String(err);
+    clearConnectTimer();
     updateBadge();
     scheduleReconnect();
   }
+}
+
+async function forceReconnect() {
+  clearReconnectTimer();
+  clearConnectTimer();
+  stopHeartbeat();
+  const prev = ws;
+  ws = null;
+  wsConnectingSince = 0;
+  connected = false;
+  lastError = "";
+  reconnectDelayMs = RECONNECT_MIN_MS;
+  updateBadge();
+  if (prev) {
+    try {
+      prev.close();
+    } catch (_) {}
+  }
+  await enqueueLifecycle(() => detachAllTabsLocked());
+  await connectRelay();
 }
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   if (!source || typeof source.tabId !== "number") {
     return;
   }
-  const sessions = tabToSessions.get(source.tabId);
+  // Ignore child target/worker events that carry an untracked child sessionId.
+  if (source.sessionId && !sessionToTab.has(source.sessionId)) {
+    return;
+  }
+  const tabId = source.tabId;
+
+  // Keep takeover favicon & virtual cursor overlay in sync across top-level document navigations.
+  if (attachedTabs.has(tabId)) {
+    if (method === "Page.frameNavigated" && params && params.frame && !params.frame.parentId) {
+      invalidateTabOverlayContext(tabId);
+    } else if (
+      isTakeoverVisualActive(tabId) &&
+      (method === "Page.domContentEventFired" || method === "Page.loadEventFired")
+    ) {
+      ensureOverlayInjected(tabId, false);
+    }
+  }
+
+  const sessions = tabToSessions.get(tabId);
   if (!sessions || sessions.size === 0) {
     return;
   }
@@ -539,6 +1546,8 @@ chrome.debugger.onDetach.addListener((source) => {
   }
   const tabId = source.tabId;
   attachedTabs.delete(tabId);
+  demoAttachedTabs.delete(tabId);
+  clearTabOverlayTracking(tabId);
   const sessions = tabToSessions.get(tabId);
   if (sessions) {
     for (const sessionId of sessions) {
@@ -553,7 +1562,18 @@ chrome.debugger.onDetach.addListener((source) => {
 });
 
 chrome.tabs.onCreated.addListener((tab) => {
-  if (!discoverTargets || typeof tab.id !== "number") {
+  if (!tab || typeof tab.id !== "number") {
+    return;
+  }
+  const createdByBridge = recentlyCreatedTabs.has(tab.id);
+  if (!createdByBridge && typeof tab.openerTabId === "number" && attachedTabs.has(tab.openerTabId)) {
+    ensureTabInTukaGroup(tab);
+  }
+  if (!discoverTargets) {
+    return;
+  }
+  if (createdByBridge) {
+    recentlyCreatedTabs.delete(tab.id);
     return;
   }
   const url = tab.url || tab.pendingUrl || "";
@@ -567,13 +1587,24 @@ chrome.tabs.onCreated.addListener((tab) => {
 });
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (!discoverTargets || !tab || typeof tab.id !== "number") {
+  if (!tab || typeof tab.id !== "number") {
+    return;
+  }
+  const url = tab.url || tab.pendingUrl || "";
+  if (attachedTabs.has(tabId) && !isRestrictedUrl(url)) {
+    if (changeInfo.status === "loading") {
+      invalidateTabOverlayContext(tabId);
+    } else if (changeInfo.status === "complete" && isTakeoverVisualActive(tabId)) {
+      ensureOverlayInjected(tabId, false);
+    }
+  }
+
+  if (!discoverTargets) {
     return;
   }
   if (!changeInfo.url && !changeInfo.title) {
     return;
   }
-  const url = tab.url || tab.pendingUrl || "";
   if (isRestrictedUrl(url)) {
     return;
   }
@@ -583,8 +1614,23 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   });
 });
 
+if (chrome.tabGroups && chrome.tabGroups.onRemoved) {
+  chrome.tabGroups.onRemoved.addListener((group) => {
+    if (!group || typeof group.id !== "number") {
+      return;
+    }
+    for (const [winId, gid] of windowTabGroups.entries()) {
+      if (gid === group.id) {
+        windowTabGroups.delete(winId);
+      }
+    }
+  });
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   attachedTabs.delete(tabId);
+  demoAttachedTabs.delete(tabId);
+  clearTabOverlayTracking(tabId);
   const sessions = tabToSessions.get(tabId);
   if (sessions) {
     for (const sessionId of sessions) {
@@ -606,17 +1652,23 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === KEEPALIVE_ALARM) {
-    connectRelay();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      sendHeartbeatPing(ws);
+    } else {
+      connectRelay();
+    }
   }
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  ensureKeepaliveAlarm();
+  loadVirtualCursorPreference();
   connectRelay();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  ensureKeepaliveAlarm();
+  loadVirtualCursorPreference();
   connectRelay();
 });
 
@@ -625,33 +1677,40 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg.type === "getStatus") {
-    loadRelayConfig().then((cfg) => {
+    Promise.all([loadRelayConfig(), loadVirtualCursorPreference()]).then(([cfg, cursorEnabled]) => {
       sendResponse({
         connected,
         lastError,
         relayUrl: cfg.relayUrl,
         hasToken: Boolean(cfg.token),
         attachedTabs: attachedTabs.size,
+        virtualCursorEnabled: cursorEnabled,
       });
     });
     return true;
   }
+  if (msg.type === "setVirtualCursor") {
+    setVirtualCursorPreference(Boolean(msg.enabled)).then((enabled) => {
+      sendResponse({ ok: true, virtualCursorEnabled: enabled });
+    });
+    return true;
+  }
+  if (msg.type === "previewVirtualCursor") {
+    runVisualPreviewOnActiveTab().then((result) => {
+      sendResponse(result);
+    });
+    return true;
+  }
   if (msg.type === "reconnect") {
-    if (ws) {
-      try {
-        ws.close();
-      } catch (_) {}
-      ws = null;
-    }
-    connected = false;
-    reconnectDelayMs = RECONNECT_MIN_MS;
-    connectRelay().then(() => sendResponse({ ok: true }));
+    forceReconnect().then(() => sendResponse({ ok: true }));
     return true;
   }
   return false;
 });
 
 // Connect immediately when service worker wakes.
-chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+ensureKeepaliveAlarm();
 updateBadge();
-connectRelay();
+loadVirtualCursorPreference().finally(() => {
+  connectRelay();
+});

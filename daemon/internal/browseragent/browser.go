@@ -37,11 +37,13 @@ const (
 	ModeAttached      = "attached"
 	ModeStagedProfile = "staged_profile"
 
-	defaultIdleTimeout       = 30 * time.Minute
-	defaultLaunchWaitTimeout = 15 * time.Second
-	defaultCDPProbeTimeout   = 1500 * time.Millisecond
-	maxStagedProfileBytes    = 512 << 20 // 512 MiB cap for copied profile state
-	maxStagedSingleFileBytes = 128 << 20 // 128 MiB per-file cap
+	defaultIdleTimeout         = 30 * time.Minute
+	defaultLaunchWaitTimeout   = 15 * time.Second
+	defaultCDPProbeTimeout     = 1500 * time.Millisecond
+	defaultRelayProbeTimeout   = 2500 * time.Millisecond
+	defaultRelayReconnectGrace = 3 * time.Second
+	maxStagedProfileBytes      = 512 << 20 // 512 MiB cap for copied profile state
+	maxStagedSingleFileBytes   = 128 << 20 // 128 MiB per-file cap
 )
 
 // BrowserSpec describes a resolved local browser executable and user profile.
@@ -78,18 +80,20 @@ type ManagerConfig struct {
 	Logger      *slog.Logger
 
 	// Test hooks (nil in production).
-	goos                string
-	allowEmptyExtOrigin bool
-	homeDir             func() (string, error)
-	getenv              func(string) string
-	statFile            func(string) (os.FileInfo, error)
-	lookPath            func(string) (string, error)
-	now                 func() time.Time
-	probeCDP            func(ctx context.Context, port string) bool
-	launchBrowser       func(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error)
-	connectSession      func(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error
-	closeABSession      func(ctx context.Context, abBin, abSession string, env []string) error
-	runCLICommandFn     func(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error)
+	goos                 string
+	allowEmptyExtOrigin  bool
+	relayExtPingInterval time.Duration
+	relayExtReadTimeout  time.Duration
+	homeDir              func() (string, error)
+	getenv               func(string) string
+	statFile             func(string) (os.FileInfo, error)
+	lookPath             func(string) (string, error)
+	now                  func() time.Time
+	probeCDP             func(ctx context.Context, port string) bool
+	launchBrowser        func(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error)
+	connectSession       func(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error
+	closeABSession       func(ctx context.Context, abBin, abSession string, env []string) error
+	runCLICommandFn      func(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error)
 }
 
 type launchedBrowser struct {
@@ -220,6 +224,8 @@ func NewManager(cfg ManagerConfig) *Manager {
 			DataDir:             cfg.DataDir,
 			Logger:              cfg.Logger,
 			AllowEmptyExtOrigin: cfg.allowEmptyExtOrigin,
+			ExtPingInterval:     cfg.relayExtPingInterval,
+			ExtReadTimeout:      cfg.relayExtReadTimeout,
 		})
 		if err != nil {
 			cfg.Logger.Warn("browser CDP extension relay failed to start; falling back to direct CDP/staged profile",
@@ -310,12 +316,32 @@ func makeExtensionABSessionName(kind, relayAddr string) string {
 
 // ResolveAgentBrowserBin locates the agent-browser executable.
 func (m *Manager) ResolveAgentBrowserBin() (string, error) {
+	unwrap := func(found string) string {
+		if m.cfg.goos != "windows" {
+			return found
+		}
+		lower := strings.ToLower(found)
+		if strings.HasSuffix(lower, ".exe") {
+			return found
+		}
+		arch := "x64"
+		if runtime.GOARCH == "arm64" {
+			arch = "arm64"
+		}
+		dir := filepath.Dir(found)
+		native := filepath.Join(dir, "node_modules", "agent-browser", "bin", "agent-browser-win32-"+arch+".exe")
+		if info, err := m.cfg.statFile(native); err == nil && !info.IsDir() {
+			return native
+		}
+		return found
+	}
+
 	if explicit := strings.TrimSpace(m.cfg.AgentBrowserBin); explicit != "" {
 		if info, err := m.cfg.statFile(explicit); err == nil && !info.IsDir() {
-			return explicit, nil
+			return unwrap(explicit), nil
 		}
 		if found, err := m.cfg.lookPath(explicit); err == nil {
-			return found, nil
+			return unwrap(found), nil
 		}
 		return "", &tools.ToolError{
 			Code:      tools.ErrorUnavailable,
@@ -324,23 +350,43 @@ func (m *Manager) ResolveAgentBrowserBin() (string, error) {
 		}
 	}
 	if found, err := m.cfg.lookPath("agent-browser"); err == nil {
-		return found, nil
+		return unwrap(found), nil
 	}
-	// Check common macOS/Linux global install locations in case GUI launchd PATH is minimal.
-	extra := []string{
-		"/opt/homebrew/bin/agent-browser",
-		"/usr/local/bin/agent-browser",
-	}
-	if home, err := m.cfg.homeDir(); err == nil && home != "" {
+	// Check common platform global install locations in case GUI PATH is minimal.
+	var extra []string
+	if m.cfg.goos == "windows" {
+		arch := "x64"
+		if runtime.GOARCH == "arm64" {
+			arch = "arm64"
+		}
+		if appData := strings.TrimSpace(m.cfg.getenv("APPDATA")); appData != "" {
+			extra = append(extra,
+				filepath.Join(appData, "npm", "node_modules", "agent-browser", "bin", "agent-browser-win32-"+arch+".exe"),
+				filepath.Join(appData, "npm", "agent-browser.cmd"),
+			)
+		}
+		if home, err := m.cfg.homeDir(); err == nil && home != "" {
+			extra = append(extra,
+				filepath.Join(home, ".cargo", "bin", "agent-browser.exe"),
+				filepath.Join(home, ".local", "bin", "agent-browser.exe"),
+			)
+		}
+	} else {
 		extra = append(extra,
-			filepath.Join(home, ".npm-global", "bin", "agent-browser"),
-			filepath.Join(home, ".cargo", "bin", "agent-browser"),
-			filepath.Join(home, ".local", "bin", "agent-browser"),
+			"/opt/homebrew/bin/agent-browser",
+			"/usr/local/bin/agent-browser",
 		)
+		if home, err := m.cfg.homeDir(); err == nil && home != "" {
+			extra = append(extra,
+				filepath.Join(home, ".npm-global", "bin", "agent-browser"),
+				filepath.Join(home, ".cargo", "bin", "agent-browser"),
+				filepath.Join(home, ".local", "bin", "agent-browser"),
+			)
+		}
 	}
 	for _, candidate := range extra {
 		if info, err := m.cfg.statFile(candidate); err == nil && !info.IsDir() {
-			return candidate, nil
+			return unwrap(candidate), nil
 		}
 	}
 	return "", &tools.ToolError{
@@ -769,42 +815,67 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 	// Case 0: Prefer the Tuka Browser Bridge MV3 extension relay when connected.
 	// It controls the user's live Edge/Chrome directly via chrome.debugger with
 	// zero "Allow remote debugging?" confirmation popups.
-	if strings.TrimSpace(req.Profile) == "" && m.relay != nil && m.relay.Connected() {
-		extBrowser := m.relay.BrowserKind()
-		if extBrowser == "" {
-			extBrowser = spec.Kind
+	if strings.TrimSpace(req.Profile) == "" && m.relay != nil {
+		if !m.relay.Connected() && m.relay.EverConnected() {
+			waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
+			_ = m.relay.WaitConnected(waitCtx)
+			waitCancel()
 		}
-		reqBrowser := strings.ToLower(strings.TrimSpace(req.Browser))
-		if reqBrowser == "" || reqBrowser == BrowserAuto || reqBrowser == extBrowser {
-			wsURL := m.relay.CDPWebSocketURL()
-			extSession := makeExtensionABSessionName(extBrowser, m.relay.Addr())
-			abLk := m.abSessionLock(extSession)
-			abLk.Lock()
-			connErr := m.cfg.connectSession(ctx, abBin, extSession, wsURL, true, env)
-			abLk.Unlock()
-			if connErr == nil {
-				extSpec := spec
-				extSpec.Kind = extBrowser
-				sess := &ManagedSession{
-					Key:           key,
-					ABSession:     extSession,
-					Spec:          extSpec,
-					Mode:          ModeExtension,
-					Headed:        true,
-					ScreenshotDir: screenshotDir,
-					cdpURL:        wsURL,
-					pinTab:        true,
-					lastUsed:      m.cfg.now(),
-				}
-				m.mu.Lock()
-				m.sessions[key] = sess
-				m.mu.Unlock()
-				m.cfg.Logger.Info("browser subagent connected via Tuka Browser Bridge extension",
-					"browser", extSpec.Kind, "profile", extSpec.ProfileDir, "session", extSession)
-				return sess, abBin, nil
+		if m.relay.Connected() {
+			probeCtx, probeCancel := context.WithTimeout(ctx, defaultRelayProbeTimeout)
+			probeErr := m.relay.PingExtension(probeCtx)
+			probeCancel()
+			if probeErr != nil {
+				m.cfg.Logger.Warn("browser extension unresponsive before connect; waiting briefly for reconnect", "error", probeErr)
+				waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
+				_ = m.relay.WaitConnected(waitCtx)
+				waitCancel()
 			}
-			m.cfg.Logger.Warn("extension bridge CDP connect failed; falling back to direct CDP/staged profile",
-				"browser", extBrowser, "error", connErr)
+		}
+		if m.relay.Connected() {
+			extBrowser := m.relay.BrowserKind()
+			if extBrowser == "" {
+				extBrowser = spec.Kind
+			}
+			reqBrowser := strings.ToLower(strings.TrimSpace(req.Browser))
+			if reqBrowser == "" || reqBrowser == BrowserAuto || reqBrowser == extBrowser {
+				wsURL := m.relay.CDPWebSocketURL()
+				extSession := makeExtensionABSessionName(extBrowser, m.relay.Addr())
+				abLk := m.abSessionLock(extSession)
+				abLk.Lock()
+				connErr := m.cfg.connectSession(ctx, abBin, extSession, wsURL, true, env)
+				if connErr != nil && m.relay.Connected() {
+					// Reset any wedged agent-browser daemon CDP socket and retry once.
+					m.cfg.Logger.Warn("extension bridge CDP connect failed; resetting CDP client and retrying once",
+						"browser", extBrowser, "error", connErr)
+					m.relay.ResetCDPClient("connect_retry")
+					connErr = m.cfg.connectSession(ctx, abBin, extSession, wsURL, true, env)
+				}
+				abLk.Unlock()
+				if connErr == nil {
+					extSpec := spec
+					extSpec.Kind = extBrowser
+					sess := &ManagedSession{
+						Key:           key,
+						ABSession:     extSession,
+						Spec:          extSpec,
+						Mode:          ModeExtension,
+						Headed:        true,
+						ScreenshotDir: screenshotDir,
+						cdpURL:        wsURL,
+						pinTab:        true,
+						lastUsed:      m.cfg.now(),
+					}
+					m.mu.Lock()
+					m.sessions[key] = sess
+					m.mu.Unlock()
+					m.cfg.Logger.Info("browser subagent connected via Tuka Browser Bridge extension",
+						"browser", extSpec.Kind, "profile", extSpec.ProfileDir, "session", extSession)
+					return sess, abBin, nil
+				}
+				m.cfg.Logger.Warn("extension bridge CDP connect failed; falling back to direct CDP/staged profile",
+					"browser", extBrowser, "error", connErr)
+			}
 		}
 	}
 
@@ -923,7 +994,33 @@ func (m *Manager) isSessionHealthy(ctx context.Context, s *ManagedSession) bool 
 		return false
 	}
 	if s.Mode == ModeExtension {
-		return m.relay != nil && m.relay.Connected() && s.cdpURL != "" && s.cdpURL == m.relay.CDPWebSocketURL()
+		if m.relay == nil || s.cdpURL == "" || s.cdpURL != m.relay.CDPWebSocketURL() {
+			return false
+		}
+		if !m.relay.Connected() {
+			if !m.relay.EverConnected() {
+				return false
+			}
+			waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
+			ok := m.relay.WaitConnected(waitCtx)
+			waitCancel()
+			if !ok {
+				return false
+			}
+		}
+		probeCtx, probeCancel := context.WithTimeout(ctx, defaultRelayProbeTimeout)
+		err := m.relay.PingExtension(probeCtx)
+		probeCancel()
+		if err != nil {
+			m.cfg.Logger.Warn("browser extension session health probe failed; waiting briefly for reconnect", "error", err)
+			waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
+			ok := m.relay.WaitConnected(waitCtx)
+			waitCancel()
+			if !ok {
+				return false
+			}
+		}
+		return true
 	}
 	if s.Mode == ModeAttached {
 		if s.cdpPort == "" || s.cdpURL == "" {
@@ -1219,20 +1316,32 @@ func defaultLaunchBrowser(ctx context.Context, spec BrowserSpec, stagedDir strin
 }
 
 func defaultConnectSession(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error {
-	args := []string{"--session", abSession}
-	timeout := 20 * time.Second
-	if pinTab {
-		args = append(args, "--pin-tab")
-		// Allow extra time when Chromium M144+ displays a user approval prompt
-		// ("Allow remote debugging?") in the existing browser window.
-		timeout = 60 * time.Second
+	runConnect := func(withPinTab bool) (cliExecResult, error) {
+		args := []string{"--session", abSession}
+		timeout := 20 * time.Second
+		if withPinTab {
+			args = append(args, "--pin-tab")
+			// Allow extra time when Chromium M144+ displays a user approval prompt
+			// ("Allow remote debugging?") in the existing browser window.
+			timeout = 60 * time.Second
+		}
+		args = append(args, "connect", wsURL)
+		connectCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return defaultRunCLICommand(connectCtx, abBin, args, "", env)
 	}
-	args = append(args, "connect", wsURL)
-	connectCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	res, err := defaultRunCLICommand(connectCtx, abBin, args, "", env)
+	res, err := runConnect(pinTab)
 	if err != nil {
 		return err
+	}
+	if res.ExitCode != 0 && pinTab {
+		combined := strings.ToLower(res.Stderr + "\n" + res.Stdout)
+		if strings.Contains(combined, "--pin-tab") && (strings.Contains(combined, "unknown") || strings.Contains(combined, "unexpected")) {
+			res, err = runConnect(false)
+			if err != nil {
+				return err
+			}
+		}
 	}
 	if res.ExitCode != 0 {
 		msg := strings.TrimSpace(res.Stderr)
@@ -1409,7 +1518,7 @@ func cleanBrowserEnv(getenv func(string) string) []string {
 		"HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR",
 		"DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
 		"DBUS_SESSION_BUS_ADDRESS",
-		"LOCALAPPDATA", "APPDATA", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP",
+		"LOCALAPPDATA", "APPDATA", "USERPROFILE", "SYSTEMROOT", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT", "TEMP", "TMP",
 		"ProgramFiles", "ProgramFiles(x86)",
 	}
 	env := make([]string, 0, len(allow)+12)

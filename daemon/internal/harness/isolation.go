@@ -4,8 +4,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
+
+func pathsEqual(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
 
 // ValidateMemoryIsolation requires the memory root to be strictly beneath the
 // protected database directory. Check lexical and resolved containment so a
@@ -23,13 +31,18 @@ func ValidateMemoryIsolation(databasePath, memoryDir string) error {
 	if err != nil {
 		return err
 	}
-	if absolute == lexicalParent || !pathContains(lexicalParent, absolute) {
+	if pathsEqual(absolute, lexicalParent) || !pathContains(lexicalParent, absolute) {
 		return fmt.Errorf("memory directory must be strictly inside the session database directory")
 	}
 	// Reject symlinks before creating anything at the configured path.
-	for p := absolute; p != lexicalParent; p = filepath.Dir(p) {
+	for p := absolute; !pathsEqual(p, lexicalParent); {
 		info, err := os.Lstat(p)
 		if os.IsNotExist(err) {
+			next := filepath.Dir(p)
+			if next == p {
+				break
+			}
+			p = next
 			continue
 		}
 		if err != nil {
@@ -38,6 +51,11 @@ func ValidateMemoryIsolation(databasePath, memoryDir string) error {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("memory directory must not contain symlinks")
 		}
+		next := filepath.Dir(p)
+		if next == p {
+			break
+		}
+		p = next
 	}
 	if err := os.MkdirAll(absolute, 0o700); err != nil {
 		return err
@@ -46,7 +64,7 @@ func ValidateMemoryIsolation(databasePath, memoryDir string) error {
 	if err != nil {
 		return err
 	}
-	if resolved == parent || !pathContains(parent, resolved) {
+	if pathsEqual(resolved, parent) || !pathContains(parent, resolved) {
 		return fmt.Errorf("memory directory escapes the protected database directory")
 	}
 	return nil

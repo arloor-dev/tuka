@@ -1,12 +1,16 @@
+use crate::api::client::ApiClient;
 use crate::markdown::incremental::{CellAlign, IncrementalMarkdownDoc, InlineSpan, MdBlock};
 use crate::ui::a11y::{a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id};
 use gpui::{
     AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, Orientation,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled, div, px,
 };
+use gpui::{ImageSource, StyledImage as _, img};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
+use reqwest::Url;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
@@ -218,7 +222,13 @@ pub fn render_unified_diff_view(
 /// Renders an `IncrementalMarkdownDoc` block-by-block.
 /// Committed blocks are keyed stably by index so streaming appends to the tail
 /// do not invalidate earlier rendered blocks.
-pub fn render_markdown_doc(turn_key: &str, doc: &IncrementalMarkdownDoc, cx: &App) -> AnyElement {
+pub fn render_markdown_doc(
+    turn_key: &str,
+    doc: &IncrementalMarkdownDoc,
+    workspace_root: &str,
+    api: &ApiClient,
+    cx: &App,
+) -> AnyElement {
     let mut container = v_flex()
         .id(named_id(format!("{turn_key}:md")))
         .role(Role::Document)
@@ -228,11 +238,11 @@ pub fn render_markdown_doc(turn_key: &str, doc: &IncrementalMarkdownDoc, cx: &Ap
         .min_w_0();
     for (idx, block) in doc.committed_blocks().iter().enumerate() {
         let block_id = SharedString::from(format!("{turn_key}:c:{idx}"));
-        container = container.child(render_block(block_id, block, cx));
+        container = container.child(render_block(block_id, block, workspace_root, api, cx));
     }
     for (idx, block) in doc.tail_blocks().iter().enumerate() {
         let block_id = SharedString::from(format!("{turn_key}:t:{idx}"));
-        container = container.child(render_block(block_id, block, cx));
+        container = container.child(render_block(block_id, block, workspace_root, api, cx));
     }
     container.into_any_element()
 }
@@ -266,7 +276,13 @@ pub(crate) fn inline_spans_plain_text(spans: &[InlineSpan]) -> String {
     out
 }
 
-fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
+fn render_block(
+    id: SharedString,
+    block: &MdBlock,
+    workspace_root: &str,
+    api: &ApiClient,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     match block {
         MdBlock::Heading { level, spans } => {
@@ -289,7 +305,14 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
                 .font_semibold()
                 .text_color(theme.foreground)
                 .pt_1p5()
-                .child(render_inline_spans(&id, spans, has_interactive_or_media, cx))
+                .child(render_inline_spans(
+                    &id,
+                    spans,
+                    has_interactive_or_media,
+                    workspace_root,
+                    api,
+                    cx,
+                ))
                 .into_any_element()
         }
         MdBlock::Paragraph { spans } => div()
@@ -298,7 +321,14 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
             .text_sm()
             .line_height(px(22.))
             .text_color(theme.foreground)
-            .child(render_inline_spans(&id, spans, true, cx))
+            .child(render_inline_spans(
+                &id,
+                spans,
+                true,
+                workspace_root,
+                api,
+                cx,
+            ))
             .into_any_element(),
         MdBlock::BlockQuote { spans } => div()
             .id(named_id(id.clone()))
@@ -311,7 +341,14 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
             .rounded_r_sm()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child(render_inline_spans(&id, spans, true, cx))
+            .child(render_inline_spans(
+                &id,
+                spans,
+                true,
+                workspace_root,
+                api,
+                cx,
+            ))
             .into_any_element(),
         MdBlock::CodeBlock { language, code } => {
             let lang_lower = language.trim().to_ascii_lowercase();
@@ -414,7 +451,11 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
             let mut list = v_flex()
                 .id(named_id(id.clone()))
                 .role(Role::List)
-                .aria_label(if *ordered { "有序列表" } else { "无序列表" })
+                .aria_label(if *ordered {
+                    "有序列表"
+                } else {
+                    "无序列表"
+                })
                 .gap_1()
                 .pl_2();
             for (i, item_spans) in items.iter().enumerate() {
@@ -440,12 +481,14 @@ fn render_block(id: SharedString, block: &MdBlock, cx: &App) -> AnyElement {
                                 .min_w(px(18.))
                                 .child(bullet),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(render_inline_spans(&item_id, item_spans, true, cx)),
-                        ),
+                        .child(div().flex_1().min_w_0().child(render_inline_spans(
+                            &item_id,
+                            item_spans,
+                            true,
+                            workspace_root,
+                            api,
+                            cx,
+                        ))),
                 );
             }
             list.into_any_element()
@@ -491,6 +534,7 @@ fn render_native_table(
         .aria_row_count(total_rows)
         .aria_column_count(col_count)
         .w_full()
+        .min_w(px(96. * col_count as f32))
         .rounded_lg()
         .border_1()
         .border_color(theme.border)
@@ -515,8 +559,9 @@ fn render_native_table(
                 .aria_label(label.clone())
                 .flex_1()
                 .min_w_0()
-                .px_3()
-                .py_1p5()
+                .px_2()
+                .py_2()
+                .line_height(px(18.))
                 .text_xs()
                 .font_semibold()
                 .text_color(theme.foreground)
@@ -572,8 +617,9 @@ fn render_native_table(
                 .aria_label(spoken_val)
                 .flex_1()
                 .min_w_0()
-                .px_3()
-                .py_1p5()
+                .px_2()
+                .py_2()
+                .line_height(px(18.))
                 .text_xs()
                 .text_color(theme.foreground)
                 .child(cell_child);
@@ -582,21 +628,43 @@ fn render_native_table(
         table = table.child(r);
     }
 
-    table.into_any_element()
+    div()
+        .id(named_id(format!("{id}:viewport")))
+        .w_full()
+        .min_w_0()
+        .overflow_x_scroll()
+        .child(table)
+        .into_any_element()
 }
 
 fn aligned_cell(align: CellAlign) -> gpui::Div {
     match align {
-        CellAlign::Center => h_flex().justify_center(),
-        CellAlign::Right => h_flex().justify_end(),
-        CellAlign::Left => h_flex().justify_start(),
+        CellAlign::Center => div().text_center(),
+        CellAlign::Right => div().text_right(),
+        CellAlign::Left => div().text_left(),
     }
+}
+
+fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
+    if root.is_empty() || reference.is_empty() || reference.starts_with(['#', '?']) {
+        return None;
+    }
+    let base = Url::from_directory_path(root).ok()?;
+    let url = if Path::new(reference).is_absolute() {
+        Url::from_file_path(reference).ok()?
+    } else {
+        base.join(reference).ok()?
+    };
+    let path = url.to_file_path().ok()?;
+    path.starts_with(root).then_some(url)
 }
 
 fn render_inline_spans(
     block_id: &str,
     spans: &[InlineSpan],
     expose_text_nodes: bool,
+    workspace_root: &str,
+    api: &ApiClient,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -702,8 +770,10 @@ fn render_inline_spans(
                 }
             }
             InlineSpan::Link { label, url } => {
-                let target_click = url.clone();
-                let target_key = url.clone();
+                let target_click = workspace_file_url(workspace_root, url)
+                    .map(String::from)
+                    .unwrap_or_else(|| url.clone());
+                let target_key = target_click.clone();
                 let spoken_label = if label.is_empty() {
                     url.clone()
                 } else {
@@ -740,18 +810,33 @@ fn render_inline_spans(
                 } else {
                     alt.clone()
                 };
+                let source: Option<ImageSource> =
+                    if url.starts_with("tuka-media://") || url.starts_with("/api/chat/media/") {
+                        Some(api.authenticated_media_url(url).into())
+                    } else if url.starts_with("http://") || url.starts_with("https://") {
+                        Some(api.authenticated_image_proxy_url(url).into())
+                    } else {
+                        workspace_file_url(workspace_root, url)
+                            .and_then(|url| url.to_file_path().ok())
+                            .map(Into::into)
+                    };
+                let fallback = format!("图片加载失败：{shown}");
+                let preview = match source {
+                    Some(source) => img(source)
+                        .max_w_full()
+                        .max_h(px(400.))
+                        .with_fallback(move || div().child(fallback.clone()).into_any_element())
+                        .into_any_element(),
+                    None => div().child(fallback).into_any_element(),
+                };
                 row = row.child(
                     div()
                         .id(named_id(format!("{block_id}:img:{idx}")))
                         .role(Role::Image)
-                        .aria_label(shown.clone())
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(theme.secondary)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("[图片: {shown}]")),
+                        .aria_label(shown)
+                        .max_w_full()
+                        .overflow_hidden()
+                        .child(preview),
                 );
             }
             InlineSpan::LineBreak => {
@@ -765,6 +850,19 @@ fn render_inline_spans(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_workspace_image_names_from_markdown() {
+        let root = std::env::temp_dir();
+        let root_text = root.to_str().unwrap();
+        let image = workspace_file_url(root_text, "./satellite%20map.png").unwrap();
+        assert_eq!(
+            image.to_file_path().unwrap(),
+            root.join("satellite map.png")
+        );
+        assert!(workspace_file_url(root_text, "../outside.png").is_none());
+        assert!(workspace_file_url(root_text, "https://example.com/map.png").is_none());
+    }
 
     #[test]
     fn builds_inline_diff_with_context_and_counts() {

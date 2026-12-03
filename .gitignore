@@ -1,5 +1,6 @@
 # Build outputs
 /daemon/tukad
+/daemon/tukad.exe
 /desktop/target
 /dist
 

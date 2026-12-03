@@ -6890,6 +6890,7 @@ dependencies = [
  "gpui-pre-platform",
  "pulldown-cmark",
  "rand 0.9.5",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",
@@ -6898,6 +6899,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

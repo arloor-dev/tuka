@@ -5,6 +5,7 @@ import (
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -29,9 +30,12 @@ func TestMemoryDirectoryIsProtectedFromOrdinaryTools(t *testing.T) {
 		}
 	}
 	if err := os.Symlink(workspace, filepath.Join(parent, "escape")); err != nil {
-		t.Fatal(err)
-	}
-	if err := ValidateMemoryIsolation(database, filepath.Join(parent, "escape", "memory")); err == nil {
+		if runtime.GOOS == "windows" {
+			t.Logf("skipping symlink escape sub-check on Windows without symlink privilege: %v", err)
+		} else {
+			t.Fatal(err)
+		}
+	} else if err := ValidateMemoryIsolation(database, filepath.Join(parent, "escape", "memory")); err == nil {
 		t.Fatal("accepted symlink escape")
 	}
 	file := filepath.Join(memory, "MEMORY.md")

@@ -34,15 +34,44 @@ impl ApiClient {
         self.endpoint.read().unwrap().clone()
     }
 
-    /// Resolves a relative `/api/chat/media/...` URL to a loopback URL carrying auth token.
+    /// Resolves a relative `/api/chat/media/...` or `tuka-media://<sha256>` URI
+    /// to a loopback URL carrying the daemon auth token.
     pub fn authenticated_media_url(&self, raw_url: &str) -> String {
         let ep = self.endpoint();
-        if raw_url.starts_with('/') {
-            let sep = if raw_url.contains('?') { '&' } else { '?' };
-            format!("{}{raw_url}{sep}token={}", ep.base_url, ep.token)
-        } else {
-            raw_url.to_string()
+        let trimmed = raw_url.trim();
+        if let Some(id) = trimmed.strip_prefix("tuka-media://") {
+            let id = id.trim_matches('/');
+            if !id.is_empty() {
+                return format!(
+                    "{}/api/chat/media/{}?token={}",
+                    ep.base_url,
+                    url_encode(id),
+                    url_encode(&ep.token)
+                );
+            }
         }
+        if trimmed.starts_with('/') {
+            let sep = if trimmed.contains('?') { '&' } else { '?' };
+            format!(
+                "{}{trimmed}{sep}token={}",
+                ep.base_url,
+                url_encode(&ep.token)
+            )
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    /// Resolves an external `http(s)://` image URL through `tukad`'s image proxy
+    /// so clients inherit SSRF checks, MIME sniffing, and local caching.
+    pub fn authenticated_image_proxy_url(&self, target_url: &str) -> String {
+        let ep = self.endpoint();
+        format!(
+            "{}/api/chat/image_proxy?url={}&token={}",
+            ep.base_url,
+            url_encode(target_url.trim()),
+            url_encode(&ep.token)
+        )
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {

@@ -171,12 +171,7 @@ impl SettingsInputs {
     }
 }
 
-pub fn render_section_card(
-    id: &str,
-    title: &str,
-    subtitle: &str,
-    cx: &App,
-) -> Stateful<Div> {
+pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
     v_flex()
         .id(named_id(format!("settings-card:{id}")))
@@ -188,12 +183,15 @@ pub fn render_section_card(
         .rounded_xl()
         .border_1()
         .border_color(theme.border)
-        .bg(theme.background)
+        .bg(theme.popover)
         .p_5()
         .gap_4()
         .child(
             v_flex()
-                .gap_0p5()
+                .pb_3()
+                .border_b_1()
+                .border_color(theme.border)
+                .gap_1()
                 .child(
                     a11y_heading(
                         named_id(format!("settings-card:{id}:title")),
@@ -421,12 +419,9 @@ pub fn render_models_panel<T: 'static>(
                 .justify_end()
                 .gap_2()
                 .child(
-                    a11y_label(
-                        "models-save-hint",
-                        "保存后自动应用配置，可能需要几秒钟",
-                    )
-                    .text_xs()
-                    .text_color(theme.muted_foreground),
+                    a11y_label("models-save-hint", "保存后自动应用配置，可能需要几秒钟")
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
                 )
                 .child(
                     Button::new("save-models-btn")
@@ -601,7 +596,7 @@ pub fn render_feishu_panel<T: 'static>(
         .rounded_xl()
         .border_1()
         .border_color(theme.border)
-        .bg(theme.background)
+        .bg(theme.popover)
         .p_5()
         .gap_4()
         .child(
@@ -635,70 +630,73 @@ pub fn render_feishu_panel<T: 'static>(
         .child(status_card)
         .child(bind_card)
         .child(
-            render_section_card("feishu.credentials", "飞书应用凭据与安全策略", &secret_hint, cx)
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .child(render_labeled_input(
-                            "feishu.app-id",
-                            "App ID",
-                            "飞书 App ID",
-                            &inputs.feishu_app_id,
-                            None,
-                            cx,
-                        ))
-                        .child(render_labeled_input(
-                            "feishu.app-secret",
-                            "App Secret",
-                            "飞书 App Secret",
-                            &inputs.feishu_app_secret,
-                            Some(InputContentType::Password),
-                            cx,
-                        )),
-                )
-                .child(render_labeled_input(
-                    "feishu.allowed-groups",
-                    "允许的群聊 Chat ID 白名单",
-                    "允许的群聊 Chat ID 白名单",
-                    &inputs.feishu_allowed_groups,
-                    None,
-                    cx,
-                ))
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            a11y_label(
-                                "feishu-allow-unbound-label",
-                                "允许未配对飞书私聊直接访问（不推荐，默认关闭）",
-                            )
-                            .text_xs()
-                            .text_color(theme.muted_foreground),
+            render_section_card(
+                "feishu.credentials",
+                "飞书应用凭据与安全策略",
+                &secret_hint,
+                cx,
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(render_labeled_input(
+                        "feishu.app-id",
+                        "App ID",
+                        "飞书 App ID",
+                        &inputs.feishu_app_id,
+                        None,
+                        cx,
+                    ))
+                    .child(render_labeled_input(
+                        "feishu.app-secret",
+                        "App Secret",
+                        "飞书 App Secret",
+                        &inputs.feishu_app_secret,
+                        Some(InputContentType::Password),
+                        cx,
+                    )),
+            )
+            .child(render_labeled_input(
+                "feishu.allowed-groups",
+                "允许的群聊 Chat ID 白名单",
+                "允许的群聊 Chat ID 白名单",
+                &inputs.feishu_allowed_groups,
+                None,
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        a11y_label(
+                            "feishu-allow-unbound-label",
+                            "允许未配对飞书私聊直接访问（不推荐，默认关闭）",
                         )
-                        .child(
-                            Switch::new("feishu-allow-unbound")
-                                .accessibility_label(
-                                    "允许未配对飞书私聊直接访问（不推荐，默认关闭）",
-                                )
-                                .checked(allow_unbound_dm)
-                                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                                    on_toggle_unbound(this, *checked, window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    h_flex().justify_end().child(
-                        Button::new("save-feishu-btn")
-                            .accessibility_id("tuka.settings.feishu.save")
-                            .accessibility_label("保存飞书配置并重连")
-                            .primary()
-                            .label("保存飞书配置并重连")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_save_creds(this, window, cx)
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        Switch::new("feishu-allow-unbound")
+                            .accessibility_label("允许未配对飞书私聊直接访问（不推荐，默认关闭）")
+                            .checked(allow_unbound_dm)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                on_toggle_unbound(this, *checked, window, cx);
                             })),
                     ),
+            )
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("save-feishu-btn")
+                        .accessibility_id("tuka.settings.feishu.save")
+                        .accessibility_label("保存飞书配置并重连")
+                        .primary()
+                        .label("保存飞书配置并重连")
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| on_save_creds(this, window, cx)),
+                        ),
                 ),
+            ),
         )
         .into_any_element()
 }
@@ -712,8 +710,19 @@ pub fn render_skills_panel<T: 'static>(
     on_delete_skill: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
-    let user_skills_root = format!("{data_dir}/skills/user");
+    let user_skills_root = std::path::PathBuf::from(data_dir)
+        .join("skills")
+        .join("user")
+        .to_string_lossy()
+        .to_string();
     let root_for_open = user_skills_root.clone();
+    let fm_name = if cfg!(target_os = "windows") {
+        "资源管理器"
+    } else if cfg!(target_os = "macos") {
+        "Finder"
+    } else {
+        "文件管理器"
+    };
 
     let mut card = render_section_card(
         "skills.local",
@@ -736,10 +745,10 @@ pub fn render_skills_panel<T: 'static>(
             .child(
                 Button::new("skill-open-root")
                     .accessibility_id("tuka.settings.skills.open-root")
-                    .accessibility_label("在 Finder 中打开技能目录")
+                    .accessibility_label(format!("在 {fm_name} 中打开技能目录"))
                     .secondary()
                     .small()
-                    .label("在 Finder 中打开技能目录")
+                    .label(format!("在 {fm_name} 中打开技能目录"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_open_dir(this, root_for_open.clone(), window, cx);
                     })),
@@ -1217,10 +1226,18 @@ pub fn render_workspace_panel<T: 'static>(
                     .child(
                         Button::new("ws-open-btn")
                             .accessibility_id("tuka.settings.workspace.open")
-                            .accessibility_label("在 Finder 中打开工作区目录")
+                            .accessibility_label(if cfg!(target_os = "windows") {
+                                "在资源管理器中打开工作区目录"
+                            } else {
+                                "在 Finder 中打开工作区目录"
+                            })
                             .secondary()
                             .small()
-                            .label("在 Finder 中打开")
+                            .label(if cfg!(target_os = "windows") {
+                                "在资源管理器中打开"
+                            } else {
+                                "在 Finder 中打开"
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_open_dir(this, ws.clone(), window, cx)
                             })),
@@ -1231,7 +1248,7 @@ pub fn render_workspace_panel<T: 'static>(
             render_section_card(
                 "workspace.data-dir",
                 "本地数据存储目录（零 MySQL / 零对象存储）",
-                "包含 tuka.db（SQLite WAL）、media/blobs/、skills/user/、memory/ 与 0600 权限的 config.json。",
+                "包含 tuka.db（SQLite WAL）、media/blobs/、skills/user/、memory/、browser-extension/ 与 config.json。",
                 cx,
             )
             .child(
@@ -1243,23 +1260,47 @@ pub fn render_workspace_panel<T: 'static>(
                     .font_family(theme.mono_font_family.clone())
                     .text_xs(),
             )
-            .child(
-                h_flex().gap_2().child(
-                    Button::new("data-open-btn")
-                        .accessibility_id("tuka.settings.workspace.open-data-dir")
-                        .accessibility_label("在 Finder 中打开本地数据存储目录")
-                        .secondary()
-                        .small()
-                        .label("在 Finder 中打开数据目录")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_open_dir(this, dd.clone(), window, cx)
-                        })),
-                ),
-            ),
+            .child({
+                let ext_dir = std::path::PathBuf::from(&dd)
+                    .join("browser-extension")
+                    .to_string_lossy()
+                    .to_string();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("data-open-btn")
+                            .accessibility_id("tuka.settings.workspace.open-data-dir")
+                            .accessibility_label(if cfg!(target_os = "windows") {
+                                "在资源管理器中打开本地数据存储目录"
+                            } else {
+                                "在 Finder 中打开本地数据存储目录"
+                            })
+                            .secondary()
+                            .small()
+                            .label(if cfg!(target_os = "windows") {
+                                "在资源管理器中打开数据目录"
+                            } else {
+                                "在 Finder 中打开数据目录"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_open_dir(this, dd.clone(), window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("ext-open-btn")
+                            .accessibility_id("tuka.settings.workspace.open-browser-extension")
+                            .accessibility_label("打开 Edge/Chrome Browser Bridge 扩展目录")
+                            .secondary()
+                            .small()
+                            .label("打开 Browser Bridge 扩展目录")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_open_dir(this, ext_dir.clone(), window, cx)
+                            })),
+                    )
+            }),
         )
         .into_any_element()
 }
-
 
 #[cfg(test)]
 mod tests {

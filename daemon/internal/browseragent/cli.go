@@ -187,6 +187,7 @@ func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]st
 
 func defaultRunCLICommand(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error) {
 	cmd := exec.CommandContext(ctx, abBin, args...)
+	configureCLICommand(cmd)
 	cmd.Env = env
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
@@ -281,10 +282,13 @@ func (m *Manager) executeCLI(ctx context.Context, sess *ManagedSession, abBin st
 		env = append(env, "AGENT_BROWSER_SCREENSHOT_DIR="+sess.ScreenshotDir)
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	runOnce := func() (cliExecResult, error) {
+		cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return m.cfg.runCLICommandFn(cmdCtx, abBin, fullArgs, input.Stdin, env)
+	}
 
-	res, runErr := m.cfg.runCLICommandFn(cmdCtx, abBin, fullArgs, input.Stdin, env)
+	res, runErr := runOnce()
 	if runErr != nil {
 		if errors.Is(runErr, context.Canceled) {
 			return SubagentCLIOutput{}, &tools.ToolError{
@@ -297,6 +301,35 @@ func (m *Manager) executeCLI(ctx context.Context, sess *ManagedSession, abBin st
 			Code:      tools.ErrorUnavailable,
 			Operation: "agent_browser",
 			Detail:    fmt.Sprintf("failed to execute agent-browser: %v", runErr),
+		}
+	}
+
+	// Self-heal wedged CDP connections when running through the browser extension relay:
+	// agent-browser's background daemon blocks subsequent commands while waiting on
+	// a hung CDP call. Resetting the relay's CDP socket immediately unblocks the
+	// daemon so it reconnects cleanly without requiring a manual extension reconnect.
+	if sess.Mode == ModeExtension && m.relay != nil && ctx.Err() == nil {
+		switch {
+		case res.TimedOut:
+			recovered := m.recoverExtensionConnection(ctx, sess, "cli_timeout")
+			if recovered && isIdempotentReadCommand(cleaned) {
+				if retryRes, retryErr := runOnce(); retryErr == nil {
+					res = retryRes
+				}
+			} else if recovered {
+				note := "[tuka] CDP bridge connection timed out and was automatically reset; retry or inspect current page state."
+				if strings.TrimSpace(res.Stderr) == "" {
+					res.Stderr = note
+				} else {
+					res.Stderr = strings.TrimRight(res.Stderr, "\n") + "\n" + note
+				}
+			}
+		case res.ExitCode != 0 && isTransientExtensionDisconnectError(res):
+			if m.recoverExtensionConnection(ctx, sess, "transient_cdp_error") {
+				if retryRes, retryErr := runOnce(); retryErr == nil {
+					res = retryRes
+				}
+			}
 		}
 	}
 
@@ -315,4 +348,74 @@ func (m *Manager) executeCLI(ctx context.Context, sess *ManagedSession, abBin st
 		out.ScreenshotPath = shotPath
 	}
 	return out, nil
+}
+
+func (m *Manager) recoverExtensionConnection(ctx context.Context, sess *ManagedSession, reason string) bool {
+	if m == nil || m.relay == nil || sess == nil || sess.Mode != ModeExtension {
+		return false
+	}
+	m.relay.ResetCDPClient(reason)
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, defaultRelayProbeTimeout)
+	probeErr := m.relay.PingExtension(probeCtx)
+	probeCancel()
+	if probeErr == nil && m.relay.Connected() {
+		return true
+	}
+
+	m.cfg.Logger.Warn("browser extension unhealthy after CLI failure; waiting for auto-reconnect",
+		"reason", reason, "error", probeErr)
+	waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
+	ok := m.relay.WaitConnected(waitCtx)
+	waitCancel()
+	return ok
+}
+
+func isIdempotentReadCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "get", "snapshot", "read", "screenshot":
+		return true
+	case "tab":
+		return len(args) >= 2 && strings.ToLower(strings.TrimSpace(args[1])) == "list"
+	default:
+		return false
+	}
+}
+
+func isTransientExtensionDisconnectError(res cliExecResult) bool {
+	if res.TimedOut || res.ExitCode == 0 {
+		return false
+	}
+	combined := strings.ToLower(res.Stderr + "\n" + res.Stdout)
+	if strings.Contains(combined, "tab_gone") {
+		return false
+	}
+	for _, needle := range []string{
+		"unknown or detached sessionid",
+		"browser extension not connected",
+		"client session reset",
+		"503 service unavailable",
+		"connection closed",
+		"connection reset",
+		"connection refused",
+		"session closed",
+		"target closed",
+		"broken pipe",
+		"unexpected eof",
+	} {
+		if strings.Contains(combined, needle) {
+			return true
+		}
+	}
+	if strings.Contains(combined, "websocket") {
+		for _, sub := range []string{"closed", "disconnect", "error", "reset", "eof", "failed", "broken"} {
+			if strings.Contains(combined, sub) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -46,21 +46,21 @@ const (
 var errResponseTooLarge = errors.New("provider response exceeds configured limit")
 
 type Config struct {
-	BaseURL             string
-	APIKey              func(context.Context) (string, error)
-	HTTPClient          *http.Client
-	Model               string
-	VisionModel         string
-	CompactThreshold    int64
-	MaxContextTokens    int64
-	MaxOutputTokens     int64
-	MaxBody             int64
-	MaxEventBytes       int
-	RequestTimeout      time.Duration
-	ExtraHeader         http.Header
-	Logger         *slog.Logger
-	Profile        *ProviderProfile
-	MediaReader    func(ctx context.Context, uri string) ([]byte, string, error)
+	BaseURL          string
+	APIKey           func(context.Context) (string, error)
+	HTTPClient       *http.Client
+	Model            string
+	VisionModel      string
+	CompactThreshold int64
+	MaxContextTokens int64
+	MaxOutputTokens  int64
+	MaxBody          int64
+	MaxEventBytes    int
+	RequestTimeout   time.Duration
+	ExtraHeader      http.Header
+	Logger           *slog.Logger
+	Profile          *ProviderProfile
+	MediaReader      func(ctx context.Context, uri string) ([]byte, string, error)
 }
 
 // ProviderProfile describes the small compatibility surface that differs
@@ -392,8 +392,15 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		if contentType := response.Header.Get("Content-Type"); contentType != "" {
 			mediaType, _, parseErr := mime.ParseMediaType(contentType)
 			if parseErr != nil || mediaType != "text/event-stream" {
+				raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
 				response.Body.Close()
 				cancel()
+				b.cfg.Logger.ErrorContext(requestCtx, provider+" did not return an event stream",
+					"status", response.StatusCode,
+					"content_type", contentType,
+					"body_snippet", logField(sanitize(raw, key)),
+					"model", req.Model,
+				)
 				return nil, contracts.E(contracts.ErrProviderProtocol, provider+" did not return an event stream", parseErr)
 			}
 		}
@@ -1405,10 +1412,28 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if decodeErr != nil {
 				if ctx.Err() != nil {
 					yield(tukemodel.StreamEvent{}, contracts.ContextError(provider+" stream", ctx.Err()))
+				} else if errors.Is(decodeErr, context.DeadlineExceeded) {
+					b.cfg.Logger.WarnContext(ctx, provider+" event stream timed out",
+						"error", decodeErr,
+						"model", b.cfg.Model,
+					)
+					yield(tukemodel.StreamEvent{}, &contracts.Error{
+						Code: contracts.ErrTimeout, Message: provider + " event stream timed out", Cause: decodeErr, Retryable: true,
+					})
+				} else if errors.Is(decodeErr, context.Canceled) {
+					yield(tukemodel.StreamEvent{}, contracts.ContextError(provider+" stream", context.Canceled))
 				} else if errors.Is(decodeErr, sse.ErrEventTooLarge) || errors.Is(decodeErr, errResponseTooLarge) {
 					fail(contracts.ErrOutputLimit, provider+" response exceeded configured limit", decodeErr)
-				} else {
+				} else if errors.Is(decodeErr, sse.ErrInvalidUTF8) {
 					fail(contracts.ErrProviderProtocol, "decode "+provider+" event stream", decodeErr)
+				} else {
+					b.cfg.Logger.WarnContext(ctx, provider+" event stream interrupted",
+						"error", decodeErr,
+						"model", b.cfg.Model,
+					)
+					yield(tukemodel.StreamEvent{}, &contracts.Error{
+						Code: contracts.ErrUnavailable, Message: provider + " event stream interrupted", Cause: decodeErr, Retryable: true,
+					})
 				}
 				return
 			}
@@ -1425,6 +1450,12 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			var payload responses.ResponseStreamEventUnion
 			if err := json.Unmarshal(event.Data, &payload); err != nil {
+				b.cfg.Logger.ErrorContext(ctx, "decode "+provider+" stream event failed",
+					"sse_event", logField(event.Type),
+					"payload_snippet", logField(sanitize(event.Data, secret)),
+					"error", err,
+					"model", b.cfg.Model,
+				)
 				fail(contracts.ErrProviderProtocol, "decode "+provider+" stream event", err)
 				return
 			}
@@ -1743,7 +1774,17 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			yield(tukemodel.StreamEvent{}, contracts.ContextError(provider+" stream", ctx.Err()))
 			return
 		}
-		fail(contracts.ErrProviderProtocol, provider+" stream ended before a terminal response event", nil)
+		b.cfg.Logger.WarnContext(ctx, provider+" stream ended before a terminal response event",
+			"started", started,
+			"text_started", textStarted,
+			"thinking_started", thinkingStarted,
+			"model", b.cfg.Model,
+		)
+		yield(tukemodel.StreamEvent{}, &contracts.Error{
+			Code:      contracts.ErrProviderProtocol,
+			Message:   provider + " stream ended before a terminal response event",
+			Retryable: true,
+		})
 	}
 }
 

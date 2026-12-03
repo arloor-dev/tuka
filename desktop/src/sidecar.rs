@@ -209,6 +209,13 @@ fn spawn_daemon(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
     if let Some(dir) = data_dir {
         cmd.arg("--data-dir").arg(dir);
     }
@@ -271,17 +278,11 @@ fn spawn_daemon(
 
 const MAX_STRAY_HANDSHAKE_LINES: usize = 256;
 
-fn read_ready_handshake<R: BufRead>(
-    reader: &mut R,
-    child: &mut Child,
-) -> Result<ReadyHandshake> {
+fn read_ready_handshake<R: BufRead>(reader: &mut R, child: &mut Child) -> Result<ReadyHandshake> {
     parse_ready_handshake(reader, || child.try_wait().ok().flatten())
 }
 
-fn parse_ready_handshake<R, F>(
-    reader: &mut R,
-    mut child_status: F,
-) -> Result<ReadyHandshake>
+fn parse_ready_handshake<R, F>(reader: &mut R, mut child_status: F) -> Result<ReadyHandshake>
 where
     R: BufRead,
     F: FnMut() -> Option<std::process::ExitStatus>,
@@ -333,28 +334,45 @@ pub fn resolve_daemon_binary() -> Result<PathBuf> {
     if let Ok(explicit) = std::env::var("TUKA_DAEMON_BIN") {
         let path = PathBuf::from(explicit.trim());
         if path.is_file() {
-            return Ok(path);
+            return Ok(normalize_resolved_path(path));
         }
     }
+    let bin_name = format!("tukad{}", std::env::consts::EXE_SUFFIX);
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("tukad"));
-            candidates.push(dir.join("../../daemon/tukad"));
-            candidates.push(dir.join("../../../daemon/tukad"));
+            candidates.push(dir.join(&bin_name));
+            candidates.push(dir.join("../../daemon").join(&bin_name));
+            candidates.push(dir.join("../../../daemon").join(&bin_name));
         }
     }
-    candidates.push(PathBuf::from("./daemon/tukad"));
-    candidates.push(PathBuf::from("../daemon/tukad"));
+    candidates.push(PathBuf::from("./daemon").join(&bin_name));
+    candidates.push(PathBuf::from("../daemon").join(&bin_name));
 
     for candidate in candidates {
         if candidate.is_file() {
-            return Ok(candidate.canonicalize().unwrap_or(candidate));
+            return Ok(normalize_resolved_path(candidate));
         }
     }
     Err(anyhow!(
-        "could not locate `tukad` binary; build it with `cd daemon && go build -o tukad ./cmd/tukad` or set TUKA_DAEMON_BIN"
+        "could not locate `{bin_name}` binary; build it with `cd daemon && go build -o {bin_name} ./cmd/tukad` or set TUKA_DAEMON_BIN"
     ))
+}
+
+fn normalize_resolved_path(path: PathBuf) -> PathBuf {
+    let canonical = path.canonicalize().unwrap_or(path);
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(s) = canonical.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    canonical
 }
 
 fn resolve_builtin_skills_dir(daemon_bin: &Path) -> Option<PathBuf> {
@@ -481,7 +499,14 @@ mod tests {
         }
 
         // Restore valid daemon_bin and verify ensure_running respawns a healthy tukad.
-        manager.inner.lock().unwrap().spawn.as_mut().unwrap().daemon_bin = bin;
+        manager
+            .inner
+            .lock()
+            .unwrap()
+            .spawn
+            .as_mut()
+            .unwrap()
+            .daemon_bin = bin;
         let recovered = manager
             .ensure_running()
             .expect("ensure_running should recover after failed restart")

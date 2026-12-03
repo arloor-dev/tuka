@@ -395,6 +395,18 @@ func TestClassifyErrorPreservesNonRetryableProviderProtocolError(t *testing.T) {
 	}
 }
 
+func TestClassifyErrorDescribesRetryableTruncatedStream(t *testing.T) {
+	view := classifyError(&contracts.Error{
+		Code:      contracts.ErrProviderProtocol,
+		Message:   "OpenAI stream ended before a terminal response event",
+		Retryable: true,
+	})
+	if view.Code != "provider_protocol_error" || !view.Retryable ||
+		view.Message != "模型上游响应流意外中断，请稍后重试。" {
+		t.Fatalf("view = %#v", view)
+	}
+}
+
 func newTestLocalMedia(t *testing.T) *localmedia.Store {
 	t.Helper()
 	db, err := sql.Open(sqlite.DriverName, "file:"+filepath.ToSlash(filepath.Join(t.TempDir(), "media.db")))
@@ -1784,5 +1796,57 @@ func TestSharedChannelRunStatusAndCancellation(t *testing.T) {
 	release()
 	if server.sessionRunning("owner", "shared-session") {
 		t.Fatal("run still active after cleanup")
+	}
+}
+
+func TestRunSSEEmitsKeepalivePingDuringSlowStep(t *testing.T) {
+	service := session.InMemoryService()
+	slowAgent, err := agent.New(agent.Config{
+		Name: "slow_agent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				time.Sleep(80 * time.Millisecond)
+				final := session.NewEvent(ctx, ctx.InvocationID())
+				final.Author = "slow_agent"
+				final.LLMResponse = model.LLMResponse{
+					Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done after wait"}}},
+					TurnComplete: true,
+				}
+				yield(final, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{
+		AppName: "tuke", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Config{
+		AppName:              "tuke",
+		Runner:               run,
+		Sessions:             service,
+		InternalAPIKey:       testInternalAPIKey,
+		SSEKeepaliveInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"message":"slow tool"}`))
+	setTestIdentity(req, "alice")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, ": ping\n\n") {
+		t.Fatalf("expected SSE keepalive ping in body:\n%s", body)
+	}
+	if !strings.Contains(body, "done after wait") || !strings.Contains(body, "event: done\n") {
+		t.Fatalf("expected final event and done frame in body:\n%s", body)
 	}
 }

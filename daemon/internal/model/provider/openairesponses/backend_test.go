@@ -6,15 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/resilience"
 )
 
 func TestResponsesTemporaryStatusCarriesRetryPolicy(t *testing.T) {
@@ -902,6 +905,185 @@ func TestResponsesCleanEOFIsProtocolError(t *testing.T) {
 	}
 	if contracts.CodeOf(gotErr) != contracts.ErrProviderProtocol {
 		t.Fatalf("error = %v, code = %s", gotErr, contracts.CodeOf(gotErr))
+	}
+	var providerErr *contracts.Error
+	if !errors.As(gotErr, &providerErr) || !providerErr.Retryable {
+		t.Fatalf("truncated clean EOF should be retryable: %#v", gotErr)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type failingReadCloser struct {
+	chunks [][]byte
+	err    error
+}
+
+func (r *failingReadCloser) Read(p []byte) (int, error) {
+	if len(r.chunks) > 0 {
+		n := copy(p, r.chunks[0])
+		if n < len(r.chunks[0]) {
+			r.chunks[0] = r.chunks[0][n:]
+		} else {
+			r.chunks = r.chunks[1:]
+		}
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func (r *failingReadCloser) Close() error { return nil }
+
+func TestResponsesMidStreamTransportErrorIsUnavailableAndRetryable(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body: &failingReadCloser{
+					chunks: [][]byte{
+						[]byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_drop\",\"model\":\"gpt-test\"}}\n\n"),
+					},
+					err: io.ErrUnexpectedEOF,
+				},
+			}, nil
+		}),
+	}
+	backend := mustBackend(t, Config{
+		BaseURL: "https://api.example/v1", Model: "gpt-test", HTTPClient: client,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for _, streamErr := range stream {
+		if streamErr != nil {
+			gotErr = streamErr
+		}
+	}
+	var providerErr *contracts.Error
+	if !errors.As(gotErr, &providerErr) || providerErr.Code != contracts.ErrUnavailable || !providerErr.Retryable {
+		t.Fatalf("error = %#v, want retryable ErrUnavailable", gotErr)
+	}
+}
+
+func TestResponsesInvalidUTF8RemainsNonRetryableProtocolError(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body: io.NopCloser(bytes.NewReader([]byte{
+					'd', 'a', 't', 'a', ':', ' ', 0xff, 0xfe, '\n', '\n',
+				})),
+			}, nil
+		}),
+	}
+	backend := mustBackend(t, Config{
+		BaseURL: "https://api.example/v1", Model: "gpt-test", HTTPClient: client,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErr error
+	for _, streamErr := range stream {
+		if streamErr != nil {
+			gotErr = streamErr
+		}
+	}
+	var providerErr *contracts.Error
+	if !errors.As(gotErr, &providerErr) || providerErr.Code != contracts.ErrProviderProtocol || providerErr.Retryable {
+		t.Fatalf("error = %#v, want non-retryable ErrProviderProtocol", gotErr)
+	}
+}
+
+func TestResponsesRetriesMidStreamDisconnectAndTruncatedStream(t *testing.T) {
+	var attempts atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			attempt := attempts.Add(1)
+			switch attempt {
+			case 1:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: &failingReadCloser{
+						chunks: [][]byte{
+							[]byte("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-test\"}}\n\n"),
+							[]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"delta\":\"partial1\"}\n\n"),
+						},
+						err: io.ErrUnexpectedEOF,
+					},
+				}, nil
+			case 2:
+				// Clean EOF before response.completed
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(
+						"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"model\":\"gpt-test\"}}\n\n" +
+							"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"delta\":\"partial2\"}\n\n",
+					)),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(
+						"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_3\",\"model\":\"gpt-test\"}}\n\n" +
+							"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_3\",\"output_index\":0,\"delta\":\"recovered\"}\n\n" +
+							"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"model\":\"gpt-test\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_3\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered\"}]}]}}\n\n",
+					)),
+				}, nil
+			}
+		}),
+	}
+	base := mustBackend(t, Config{
+		BaseURL: "https://api.example/v1", Model: "gpt-test", HTTPClient: client,
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	retrying, err := resilience.NewRetryBackend(base, resilience.RetryConfig{
+		MaxAttempts: 3, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond,
+		Jitter: func(time.Duration) time.Duration { return 0 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := retrying.Stream(context.Background(), tukemodel.Request{
+		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resets int
+	var text strings.Builder
+	var done bool
+	for event, streamErr := range stream {
+		if streamErr != nil {
+			t.Fatalf("unexpected error after retries: %v", streamErr)
+		}
+		switch event.Type {
+		case tukemodel.EventResponseReset:
+			resets++
+			text.Reset()
+		case tukemodel.EventTextDelta:
+			text.WriteString(event.Delta)
+		case tukemodel.EventResponseDone:
+			done = true
+		}
+	}
+	if attempts.Load() != 3 || resets != 2 || !done || text.String() != "recovered" {
+		t.Fatalf("attempts=%d resets=%d done=%v text=%q", attempts.Load(), resets, done, text.String())
 	}
 }
 
