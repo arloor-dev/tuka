@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Tuka Browser Bridge",
+  "version": "0.1.0",
+  "description": "Connect Microsoft Edge / Chrome to local Tuka agent via chrome.debugger without remote debugging approval dialogs.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "alarms",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Tuka Browser Bridge",
+    "default_popup": "popup.html"
+  }
+}

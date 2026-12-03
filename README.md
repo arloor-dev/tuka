@@ -32,7 +32,7 @@
   - 关闭主窗口默认最小化到 **macOS 菜单栏托盘**，保持飞书长连接与定时任务持续后台运行。
 - **基于子代理的浏览器控制（`browser_agent` + `agent-browser`）**：
   - 浏览器交互运行在独立子代理（内存会话上下文隔离）中，网页快照、DOM 细节与多步点击不污染主代理上下文，仅向主代理返回精炼摘要与当前页面元数据。
-  - 默认自动识别并复用用户档案下的 **Microsoft Edge**，未安装 Edge 时自动回退到用户档案下的 **Google Chrome**（若本机浏览器已开启远程调试如 `edge://inspect/#remote-debugging` / `chrome://inspect/#remote-debugging`，则直接 `--pin-tab` 复用已有浏览器窗口；未开启时默认回退为可见新窗口并以轻量只读档案快照启动，不影响用户正在浏览的窗口）。
+  - 默认自动识别并复用用户档案下的 **Microsoft Edge**，未安装 Edge 时自动回退到用户档案下的 **Google Chrome**（优先通过内置的 **Tuka Browser Bridge** MV3 扩展 + 本地 loopback CDP Relay 零弹窗直连当前浏览器；若未安装扩展但开启了 `edge://inspect/#remote-debugging` / `chrome://inspect/#remote-debugging`，则以持久共享的 WebSocket CDP `--pin-tab` 复用已有窗口；均未开启时回退为可见新窗口并以轻量只读档案快照启动）。首次启动 `tukad` 后会自动在 `<data_dir>/browser-extension/` 生成含本地令牌的扩展目录，在 `edge://extensions` 开启开发者模式并“加载解压缩的扩展”即可零弹窗免确认使用。
 - **飞书长连接（WebSocket）+ 桌面安全边界**：
   - 无需公网域名与 Webhook，内网/家庭网络直连。
   - 未配对飞书私聊默认拦截（仅响应 `/bind` 返回 6 位配对码），在桌面端「设置 → 飞书长连接」确认配对后共享本地会话、技能与长期记忆。

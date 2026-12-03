@@ -254,6 +254,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			UserDataDir:      cfg.Tools.Browser.UserDataDir,
 			DefaultProfile:   cfg.Tools.Browser.Profile,
 			AgentBrowserBin:  cfg.Tools.Browser.AgentBrowserBin,
+			EnableRelay:      true,
+			RelayAddr:        cfg.Tools.Browser.RelayAddr,
+			DataDir:          cfg.DataDir,
 			Logger:           logger,
 		})
 		app.addCloser(func(closeCtx context.Context) {

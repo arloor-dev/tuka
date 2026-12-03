@@ -100,6 +100,7 @@ type BrowserToolsConfig struct {
 	ExecutablePath   string
 	UserDataDir      string
 	AgentBrowserBin  string
+	RelayAddr        string
 }
 
 type MemoryConfig struct {

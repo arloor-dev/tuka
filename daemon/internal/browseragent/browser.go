@@ -65,22 +65,31 @@ type ManagerConfig struct {
 	DefaultProfile string
 	// AgentBrowserBin overrides agent-browser binary lookup when non-empty.
 	AgentBrowserBin string
+	// EnableRelay starts the local loopback CDP WebSocket relay for the Tuka
+	// Browser Bridge MV3 extension so live Edge/Chrome can be controlled with
+	// zero "Allow remote debugging?" confirmation popups.
+	EnableRelay bool
+	// RelayAddr overrides the loopback relay bind address (default 127.0.0.1:19222).
+	RelayAddr string
+	// DataDir stores the persistent relay token and synced browser-extension directory.
+	DataDir string
 	// IdleTimeout closes idle managed browser sessions after this duration.
 	IdleTimeout time.Duration
 	Logger      *slog.Logger
 
 	// Test hooks (nil in production).
-	goos            string
-	homeDir         func() (string, error)
-	getenv          func(string) string
-	statFile        func(string) (os.FileInfo, error)
-	lookPath        func(string) (string, error)
-	now             func() time.Time
-	probeCDP        func(ctx context.Context, port string) bool
-	launchBrowser   func(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error)
-	connectSession  func(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error
-	closeABSession  func(ctx context.Context, abBin, abSession string, env []string) error
-	runCLICommandFn func(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error)
+	goos                string
+	allowEmptyExtOrigin bool
+	homeDir             func() (string, error)
+	getenv              func(string) string
+	statFile            func(string) (os.FileInfo, error)
+	lookPath            func(string) (string, error)
+	now                 func() time.Time
+	probeCDP            func(ctx context.Context, port string) bool
+	launchBrowser       func(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error)
+	connectSession      func(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error
+	closeABSession      func(ctx context.Context, abBin, abSession string, env []string) error
+	runCLICommandFn     func(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error)
 }
 
 type launchedBrowser struct {
@@ -143,7 +152,8 @@ type ManagedSession struct {
 
 // Manager owns per-conversation Edge/Chrome processes and staged user profiles.
 type Manager struct {
-	cfg ManagerConfig
+	cfg   ManagerConfig
+	relay *CDPRelay
 
 	mu       sync.Mutex
 	sessions map[string]*ManagedSession
@@ -204,8 +214,30 @@ func NewManager(cfg ManagerConfig) *Manager {
 		runSems:  make(map[string]chan struct{}),
 		stopCh:   make(chan struct{}),
 	}
+	if cfg.EnableRelay {
+		relay, err := startCDPRelay(relayConfig{
+			Addr:                cfg.RelayAddr,
+			DataDir:             cfg.DataDir,
+			Logger:              cfg.Logger,
+			AllowEmptyExtOrigin: cfg.allowEmptyExtOrigin,
+		})
+		if err != nil {
+			cfg.Logger.Warn("browser CDP extension relay failed to start; falling back to direct CDP/staged profile",
+				"addr", cfg.RelayAddr, "error", err)
+		} else {
+			m.relay = relay
+		}
+	}
 	go m.reapLoop()
 	return m
+}
+
+// Relay returns the local browser extension CDP relay if enabled and running.
+func (m *Manager) Relay() *CDPRelay {
+	if m == nil {
+		return nil
+	}
+	return m.relay
 }
 
 func (m *Manager) sessionLock(key string) *sync.Mutex {
@@ -269,6 +301,11 @@ func makeABSessionName(key string) string {
 func makeLiveABSessionName(kind, userDataDir string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(kind)) + "\x00" + filepath.Clean(strings.TrimSpace(userDataDir))))
 	return fmt.Sprintf("tuka-live-%x", sum[:6])
+}
+
+func makeExtensionABSessionName(kind, relayAddr string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(kind)) + "\x00" + strings.TrimSpace(relayAddr)))
+	return fmt.Sprintf("tuka-ext-%x", sum[:6])
 }
 
 // ResolveAgentBrowserBin locates the agent-browser executable.
@@ -729,6 +766,48 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 	}
 	_ = os.Chmod(screenshotDir, 0o700)
 
+	// Case 0: Prefer the Tuka Browser Bridge MV3 extension relay when connected.
+	// It controls the user's live Edge/Chrome directly via chrome.debugger with
+	// zero "Allow remote debugging?" confirmation popups.
+	if strings.TrimSpace(req.Profile) == "" && m.relay != nil && m.relay.Connected() {
+		extBrowser := m.relay.BrowserKind()
+		if extBrowser == "" {
+			extBrowser = spec.Kind
+		}
+		reqBrowser := strings.ToLower(strings.TrimSpace(req.Browser))
+		if reqBrowser == "" || reqBrowser == BrowserAuto || reqBrowser == extBrowser {
+			wsURL := m.relay.CDPWebSocketURL()
+			extSession := makeExtensionABSessionName(extBrowser, m.relay.Addr())
+			abLk := m.abSessionLock(extSession)
+			abLk.Lock()
+			connErr := m.cfg.connectSession(ctx, abBin, extSession, wsURL, true, env)
+			abLk.Unlock()
+			if connErr == nil {
+				extSpec := spec
+				extSpec.Kind = extBrowser
+				sess := &ManagedSession{
+					Key:           key,
+					ABSession:     extSession,
+					Spec:          extSpec,
+					Mode:          ModeExtension,
+					Headed:        true,
+					ScreenshotDir: screenshotDir,
+					cdpURL:        wsURL,
+					pinTab:        true,
+					lastUsed:      m.cfg.now(),
+				}
+				m.mu.Lock()
+				m.sessions[key] = sess
+				m.mu.Unlock()
+				m.cfg.Logger.Info("browser subagent connected via Tuka Browser Bridge extension",
+					"browser", extSpec.Kind, "profile", extSpec.ProfileDir, "session", extSession)
+				return sess, abBin, nil
+			}
+			m.cfg.Logger.Warn("extension bridge CDP connect failed; falling back to direct CDP/staged profile",
+				"browser", extBrowser, "error", connErr)
+		}
+	}
+
 	// Case 1: Always prefer attaching to the user's already-running browser window
 	// when DevToolsActivePort is active (e.g. via edge://inspect/#remote-debugging,
 	// chrome://inspect/#remote-debugging, or --remote-debugging-port) with tab
@@ -831,8 +910,9 @@ func (s *ManagedSession) matches(spec BrowserSpec, headed bool) bool {
 	if s.Spec.Kind != spec.Kind || s.Spec.ProfileDir != spec.ProfileDir {
 		return false
 	}
-	// If attached to a live browser, keep reusing unless caller explicitly switches profile.
-	if s.Mode == ModeAttached {
+	// If attached to a live browser (via extension bridge or direct CDP), keep
+	// reusing unless caller explicitly switches profile.
+	if s.Mode == ModeExtension || s.Mode == ModeAttached {
 		return true
 	}
 	return s.Headed == headed
@@ -841,6 +921,9 @@ func (s *ManagedSession) matches(spec BrowserSpec, headed bool) bool {
 func (m *Manager) isSessionHealthy(ctx context.Context, s *ManagedSession) bool {
 	if s == nil {
 		return false
+	}
+	if s.Mode == ModeExtension {
+		return m.relay != nil && m.relay.Connected() && s.cdpURL != "" && s.cdpURL == m.relay.CDPWebSocketURL()
 	}
 	if s.Mode == ModeAttached {
 		if s.cdpPort == "" || s.cdpURL == "" {
@@ -863,7 +946,7 @@ func (s *ManagedSession) isHealthy() bool {
 	if s == nil {
 		return false
 	}
-	if s.Mode == ModeAttached {
+	if s.Mode == ModeExtension || s.Mode == ModeAttached {
 		return true
 	}
 	return s.owned.alive()
@@ -906,6 +989,7 @@ func (m *Manager) Close(_ context.Context) {
 	m.mu.Unlock()
 
 	abBin, _ := m.ResolveAgentBrowserBin()
+	extSessionsToClose := make(map[string]struct{})
 	for _, key := range keys {
 		lk := m.sessionLock(key)
 		lk.Lock()
@@ -913,9 +997,25 @@ func (m *Manager) Close(_ context.Context) {
 		sess := m.sessions[key]
 		m.mu.Unlock()
 		if sess != nil {
+			if sess.Mode == ModeExtension && sess.ABSession != "" {
+				extSessionsToClose[sess.ABSession] = struct{}{}
+			}
 			m.destroySessionLocked(key, sess, abBin)
 		}
 		lk.Unlock()
+	}
+	// On full manager shutdown, close extension-backed agent-browser daemons
+	// cleanly before stopping our local relay server.
+	if abBin != "" {
+		env := cleanBrowserEnv(m.cfg.getenv)
+		for abSess := range extSessionsToClose {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = m.cfg.closeABSession(closeCtx, abBin, abSess, env)
+			cancel()
+		}
+	}
+	if m.relay != nil {
+		m.relay.Close()
 	}
 }
 
@@ -926,11 +1026,11 @@ func (m *Manager) destroySessionLocked(key string, sess *ManagedSession, abBin s
 	}
 	m.mu.Unlock()
 
-	// Do not tear down the shared agent-browser daemon for ModeAttached live
-	// browser sessions: closing it drops the user-approved CDP WebSocket so the
-	// next browser_agent call (or another conversation) would trigger a new
-	// Chromium/Edge M144+ "Allow remote debugging?" prompt.
-	if sess.Mode != ModeAttached && abBin != "" && sess.ABSession != "" {
+	// Do not tear down the shared agent-browser daemon for live browser modes
+	// (ModeAttached / ModeExtension): closing it drops the shared CDP WebSocket
+	// (and for ModeAttached forces a new Chromium/Edge M144+ "Allow remote
+	// debugging?" dialog on the next call).
+	if sess.Mode != ModeAttached && sess.Mode != ModeExtension && abBin != "" && sess.ABSession != "" {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = m.cfg.closeABSession(closeCtx, abBin, sess.ABSession, cleanBrowserEnv(m.cfg.getenv))
 		cancel()

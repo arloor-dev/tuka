@@ -206,6 +206,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 				ExecutablePath:   getenv("TUKA_BROWSER_EXECUTABLE"),
 				UserDataDir:      getenv("TUKA_BROWSER_USER_DATA_DIR"),
 				AgentBrowserBin:  getenv("TUKA_AGENT_BROWSER_BIN"),
+				RelayAddr:        getenv("TUKA_BROWSER_RELAY_ADDR"),
 			},
 			SkillsDir: builtinSkillsDir,
 		},

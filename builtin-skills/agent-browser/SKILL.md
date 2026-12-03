@@ -14,7 +14,7 @@ Call the `browser_agent` tool with a clear task description and completion crite
 
 - `task` (required): What to accomplish, what data to extract, and when to stop.
 - `url` (optional): Starting URL to open first.
-- `headed` (optional): Defaults to `true` (reuses an already-running browser window when remote debugging is enabled; otherwise falls back to opening a visible browser window). Set `false` only when headless execution is explicitly needed.
+- `headed` (optional): Defaults to `true` (reuses an already-running browser window via the Tuka Browser Bridge extension when installed, or via live WebSocket CDP if remote debugging is enabled; otherwise falls back to opening a visible browser window). Set `false` only when headless execution is explicitly needed.
 - `browser` (optional): Defaults to `auto` (Microsoft Edge under the user's profile; falls back to Google Chrome if Edge is not installed). Can be overridden to `edge` or `chrome`.
 - `profile` (optional): Profile directory or display name (defaults to the browser's active user profile).
 - `close_after` (optional): Defaults to `false` so follow-up browser tasks in the same conversation can reuse open tabs; set `true` to close the managed browser immediately after the task.

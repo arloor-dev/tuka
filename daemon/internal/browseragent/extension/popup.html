@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Tuka Browser Bridge</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      width: 280px;
+      margin: 0;
+      padding: 14px;
+      color: #111827;
+      background: #ffffff;
+    }
+    h1 {
+      font-size: 15px;
+      margin: 0 0 10px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+    .pill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .pill.on {
+      background: #dcfce7;
+      color: #166534;
+    }
+    .pill.off {
+      background: #f3f4f6;
+      color: #4b5563;
+    }
+    .meta {
+      font-size: 11px;
+      color: #6b7280;
+      word-break: break-all;
+      margin: 6px 0 10px;
+    }
+    .err {
+      font-size: 11px;
+      color: #b91c1c;
+      margin-bottom: 8px;
+    }
+    button {
+      width: 100%;
+      padding: 7px 10px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      background: #f9fafb;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:hover {
+      background: #f3f4f6;
+    }
+  </style>
+</head>
+<body>
+  <h1>Tuka Browser Bridge</h1>
+  <div class="row">
+    <span>状态</span>
+    <span id="status" class="pill off">检查中...</span>
+  </div>
+  <div class="row">
+    <span>已附着标签页</span>
+    <span id="tabs">0</span>
+  </div>
+  <div id="relay" class="meta"></div>
+  <div id="err" class="err"></div>
+  <button id="reconnect">重新连接 Tuka</button>
+  <script src="popup.js"></script>
+</body>
+</html>
