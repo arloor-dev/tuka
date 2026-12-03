@@ -18,6 +18,7 @@ func TestContextScopePrecedenceAndProgressiveSkills(t *testing.T) {
 	root := filepath.Join(base, "repo")
 	second := filepath.Join(base, "second")
 	files := map[string]string{
+		filepath.Join(home, ".codex", "AGENTS.md"):                             "codex-user-rule",
 		filepath.Join(home, ".codex", "skills", ".system", "core", "SKILL.md"): "---\nname: core\ndescription: large skill body\n---\n" + strings.Repeat("BODY_CANARY", 10000),
 		filepath.Join(home, ".agents", "AGENTS.md"):                            "user-rule",
 		filepath.Join(base, "AGENTS.md"):                                       "parent-rule",
@@ -44,9 +45,9 @@ func TestContextScopePrecedenceAndProgressiveSkills(t *testing.T) {
 			t.Fatalf("missing %s", text)
 		}
 	}
-	for _, text := range []string{"nested-rule", "SECRET_SKILL_BODY", "PROJECT_SKILL_BODY", "BODY_CANARY"} {
+	for _, text := range []string{"codex-user-rule", "nested-rule", "SECRET_SKILL_BODY", "PROJECT_SKILL_BODY", "BODY_CANARY"} {
 		if strings.Contains(prompt, text) {
-			t.Fatalf("eagerly loaded %s", text)
+			t.Fatalf("unexpectedly loaded %s", text)
 		}
 	}
 	if len(c.Skills) != 2 || c.Skills[0].Description != "project build" || c.Skills[1].Name != "core" {

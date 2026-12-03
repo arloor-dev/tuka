@@ -13,7 +13,7 @@
 
 每次模型调用都会重新读取磁盘上下文，无需重启：
 
-1. 用户规则：`~/.codex/AGENTS.md`、`~/.agents/AGENTS.md`（后者优先）。
+1. 用户规则：`~/.agents/AGENTS.md`。
 2. 项目规则：每个工作区从文件系统根到工作区目录的祖先 `AGENTS.md`，自动去重并标注适用范围。更深层子目录的规则由 Agent 在修改该目录前检查、读取；不会递归加载全仓库规则。
 3. 本地 skills：用户及工作区下的 `.codex/skills/*/SKILL.md`、`.agents/skills/*/SKILL.md`，以及用户 skills 下的 `.system/*/SKILL.md`。仅注入名称、描述与绝对路径，Agent 按需使用 `Read` 加载正文及辅助资源。支持技能目录符号链接。
 4. 同名 skill 按「项目 > 用户、`.agents` > `.codex`」覆盖；多个工作区同名时，列表靠后的目录优先。本地 skill 优先于内置或手动导入的同名 skill；内置/导入技能仍可通过现有 skill 工具使用。

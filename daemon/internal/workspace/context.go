@@ -96,8 +96,8 @@ func (l Loader) Load(roots []string) Context {
 	}
 	skillDirs := []string{}
 	if l.Home != "" {
+		addInstruction(filepath.Join(l.Home, ".agents", "AGENTS.md"), "user")
 		for _, name := range []string{".codex", ".agents"} {
-			addInstruction(filepath.Join(l.Home, name, "AGENTS.md"), "user")
 			skillDirs = append(skillDirs, filepath.Join(l.Home, name, "skills", ".system"), filepath.Join(l.Home, name, "skills"))
 		}
 	}
