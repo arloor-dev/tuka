@@ -687,58 +687,44 @@ fn render_inline_spans(
         return div().child(flat).into_any_element();
     }
 
-    let mut row = h_flex().flex_wrap().items_baseline().gap_0p5();
+    let mut row = h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_baseline()
+        .gap_0p5();
+    // Flex wrapping moves whole spans. Bound each span as well so GPUI
+    // measures its text with a definite width when it occupies a full line.
+    let span_box = || div().min_w_0().max_w_full();
     for (idx, span) in spans.iter().enumerate() {
         match span {
-            InlineSpan::Text(t) => {
-                if expose_text_nodes {
-                    row = row.child(a11y_label(
-                        named_id(format!("{block_id}:span:{idx}")),
-                        t.clone(),
-                    ));
-                } else {
-                    row = row.child(div().child(t.clone()));
-                }
-            }
-            InlineSpan::Strong(t) => {
-                if expose_text_nodes {
-                    row = row.child(
-                        a11y_label(named_id(format!("{block_id}:span:{idx}")), t.clone())
-                            .font_semibold(),
-                    );
-                } else {
-                    row = row.child(div().font_semibold().child(t.clone()));
-                }
-            }
-            InlineSpan::Emphasis(t) => {
+            InlineSpan::Text(t)
+            | InlineSpan::Strong(t)
+            | InlineSpan::Emphasis(t)
+            | InlineSpan::Strikethrough(t) => {
+                let item = match span {
+                    InlineSpan::Strong(_) => span_box().font_semibold(),
+                    InlineSpan::Emphasis(_) => span_box().italic(),
+                    InlineSpan::Strikethrough(_) => {
+                        span_box().line_through().text_color(theme.muted_foreground)
+                    }
+                    _ => span_box(),
+                };
                 if expose_text_nodes {
                     row = row.child(
-                        a11y_label(named_id(format!("{block_id}:span:{idx}")), t.clone()).italic(),
-                    );
-                } else {
-                    row = row.child(div().italic().child(t.clone()));
-                }
-            }
-            InlineSpan::Strikethrough(t) => {
-                if expose_text_nodes {
-                    row = row.child(
-                        a11y_label(named_id(format!("{block_id}:span:{idx}")), t.clone())
-                            .line_through()
-                            .text_color(theme.muted_foreground),
-                    );
-                } else {
-                    row = row.child(
-                        div()
-                            .line_through()
-                            .text_color(theme.muted_foreground)
+                        item.id(named_id(format!("{block_id}:span:{idx}")))
+                            .role(Role::Label)
+                            .aria_label(t.clone())
                             .child(t.clone()),
                     );
+                } else {
+                    row = row.child(item.child(t.clone()));
                 }
             }
             InlineSpan::Code(code) => {
                 if expose_text_nodes {
                     row = row.child(
-                        div()
+                        span_box()
                             .id(named_id(format!("{block_id}:code:{idx}")))
                             .role(Role::Code)
                             .aria_label(code.clone())
@@ -755,7 +741,7 @@ fn render_inline_spans(
                     );
                 } else {
                     row = row.child(
-                        div()
+                        span_box()
                             .px_1p5()
                             .py_px()
                             .rounded_sm()
@@ -780,7 +766,7 @@ fn render_inline_spans(
                     label.clone()
                 };
                 row = row.child(
-                    div()
+                    span_box()
                         .id(named_id(format!("{block_id}:link:{idx}")))
                         .role(Role::Link)
                         .aria_label(spoken_label)
