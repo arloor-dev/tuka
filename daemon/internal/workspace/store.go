@@ -142,6 +142,21 @@ func (s *Store) Get(ctx context.Context, user, id string) (Project, error) {
 	return p, err
 }
 
+func (s *Store) Delete(ctx context.Context, user, id string) error {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM projects WHERE id=? AND user_id=?`, id, user)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
 // SessionRoots accepts both in-memory and SQLite JSON-decoded state.
 func SessionRoots(state session.ReadonlyState, fallback string) []string {
 	if state != nil {
