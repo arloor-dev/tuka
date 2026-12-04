@@ -29,9 +29,11 @@ const (
 	ToolName     = "browser_agent"
 	SubagentName = "tuka_browser_subagent"
 
-	defaultSubagentTimeout   = 5 * time.Minute
-	defaultSubagentMaxCalls  = 30
+	defaultSubagentTimeout   = 15 * time.Minute
+	defaultSubagentMaxCalls  = 200
 	defaultSubagentMaxTokens = int32(8192)
+	finalizeSummaryTimeout   = 30 * time.Second
+	maxRecentStepRecords     = 30
 	maxTaskRunes             = 8000
 	maxSummaryBytes          = 32 << 10
 )
@@ -91,6 +93,8 @@ type BrowserAgentOutput struct {
 	Steps       int      `json:"steps"`
 	Screenshots []string `json:"screenshots,omitempty"`
 	Closed      bool     `json:"closed,omitempty"`
+	Partial     bool     `json:"partial,omitempty"`
+	StopReason  string   `json:"stop_reason,omitempty"`
 }
 
 type subagentService struct {
@@ -238,6 +242,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		stepMu      sync.Mutex
 		steps       int
 		screenshots []string
+		recentSteps []string
 	)
 
 	cliTool, err := functiontool.New(functiontool.Config{
@@ -254,13 +259,15 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, truncateUTF8(cliInput.Args[0], 40))
 		}
 		res, cliErr := s.manager.executeCLI(ctx, sess, abBin, cliInput, shotSeq)
+		record := formatStepRecord(shotSeq, cliInput.Args, res, cliErr)
+		stepMu.Lock()
+		recentSteps = appendBounded(recentSteps, record, maxRecentStepRecords)
+		if cliErr == nil && res.ScreenshotPath != "" {
+			screenshots = append(screenshots, res.ScreenshotPath)
+		}
+		stepMu.Unlock()
 		if cliErr != nil {
 			return SubagentCLIOutput{}, cliErr
-		}
-		if res.ScreenshotPath != "" {
-			stepMu.Lock()
-			screenshots = append(screenshots, res.ScreenshotPath)
-			stepMu.Unlock()
 		}
 		return res, nil
 	})
@@ -319,7 +326,12 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	prompt := buildSubagentPrompt(task, startURL, sess)
 	subSessionID := sess.ABSession + "-" + fmt.Sprintf("%d", time.Now().UnixNano())
 
-	var lastContent *genai.Content
+	var (
+		lastContent       *genai.Content
+		lastAssistantText string
+		stopReason        string
+		stopDetail        string
+	)
 	for event, runErr := range subRunner.Run(
 		runCtx,
 		userID,
@@ -330,15 +342,40 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		},
 	) {
 		if runErr != nil {
-			if runCtx.Err() != nil {
-				return output, contextErr(ToolName, runCtx.Err())
+			// Respect parent/user cancellation immediately.
+			if toolCtx.Err() != nil {
+				return output, contextErr(ToolName, toolCtx.Err())
 			}
-			return output, mapModelError(runErr)
+			stepMu.Lock()
+			executedSteps := steps
+			stepMu.Unlock()
+			switch {
+			case isMaxLLMCallsError(runErr):
+				stopReason = "max_llm_calls_exceeded"
+				stopDetail = runErr.Error()
+			case runCtx.Err() != nil:
+				stopReason = "timeout"
+				stopDetail = runCtx.Err().Error()
+			case executedSteps > 0 || lastAssistantText != "":
+				stopReason = "model_error"
+				stopDetail = runErr.Error()
+			default:
+				return output, mapModelError(runErr)
+			}
+			break
 		}
 		if event == nil {
 			continue
 		}
 		if event.ErrorCode != "" || event.ErrorMessage != "" {
+			stepMu.Lock()
+			executedSteps := steps
+			stepMu.Unlock()
+			if toolCtx.Err() == nil && (executedSteps > 0 || lastAssistantText != "") {
+				stopReason = "subagent_error"
+				stopDetail = fmt.Sprintf("%s: %s", event.ErrorCode, event.ErrorMessage)
+				break
+			}
 			return output, &tools.ToolError{
 				Code:      tools.ErrorUnavailable,
 				Operation: ToolName,
@@ -347,23 +384,60 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		}
 		if !event.Partial && event.LLMResponse.Content != nil {
 			lastContent = event.LLMResponse.Content
+			if text := extractFinalText(event.LLMResponse.Content); text != "" {
+				lastAssistantText = text
+			}
 		}
 	}
 
-	summary := extractFinalText(lastContent)
-	if summary == "" {
-		return output, &tools.ToolError{
-			Code:      tools.ErrorUnavailable,
-			Operation: ToolName,
-			Detail:    "browser subagent completed without returning a summary",
+	probeBaseCtx := runCtx
+	if probeBaseCtx.Err() != nil && toolCtx.Err() == nil {
+		probeBaseCtx = toolCtx
+	}
+	currentURL, pageTitle := s.probePageMeta(probeBaseCtx, sess, abBin)
+
+	stepMu.Lock()
+	totalSteps := steps
+	shots := append([]string(nil), screenshots...)
+	traceSnapshot := append([]string(nil), recentSteps...)
+	stepMu.Unlock()
+
+	var summary string
+	partial := stopReason != ""
+	if partial {
+		s.logger.Warn("browser subagent interrupted; handing off partial progress",
+			"reason", stopReason, "detail", stopDetail, "steps", totalSteps, "url", currentURL)
+		if (stopReason == "max_llm_calls_exceeded" || stopReason == "timeout") && toolCtx.Err() == nil {
+			summary = s.finalizeInterruptedSummary(toolCtx, subSessions, userID, subSessionID, stopReason, stopDetail, totalSteps, currentURL, pageTitle)
+		}
+		if summary == "" {
+			summary = buildInterruptedProgressSummary(stopReason, stopDetail, totalSteps, currentURL, pageTitle, traceSnapshot, lastAssistantText)
+		} else {
+			summary = fmt.Sprintf("[子代理阶段性进展（原因：%s，已执行 %d 步）]\n\n%s", stopReasonLabel(stopReason), totalSteps, summary)
+		}
+	} else {
+		summary = extractFinalText(lastContent)
+		if summary == "" {
+			summary = lastAssistantText
+		}
+		if summary == "" {
+			if totalSteps > 0 {
+				partial = true
+				stopReason = "empty_summary"
+				summary = buildInterruptedProgressSummary(stopReason, "browser subagent completed without returning a summary", totalSteps, currentURL, pageTitle, traceSnapshot, "")
+			} else {
+				return output, &tools.ToolError{
+					Code:      tools.ErrorUnavailable,
+					Operation: ToolName,
+					Detail:    "browser subagent completed without returning a summary",
+				}
+			}
 		}
 	}
 	summary = truncateUTF8(summary, maxSummaryBytes)
 
-	currentURL, pageTitle := s.probePageMeta(runCtx, sess, abBin)
-
 	closed := false
-	if input.CloseAfter {
+	if input.CloseAfter && !partial {
 		s.manager.CloseSession(userID, parentSessionID)
 		closed = true
 	}
@@ -372,11 +446,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	if sess.Spec.ProfileDisplay != "" && sess.Spec.ProfileDisplay != sess.Spec.ProfileDir {
 		profileLabel = fmt.Sprintf("%s (%s)", sess.Spec.ProfileDir, sess.Spec.ProfileDisplay)
 	}
-
-	stepMu.Lock()
-	totalSteps := steps
-	shots := append([]string(nil), screenshots...)
-	stepMu.Unlock()
 
 	return BrowserAgentOutput{
 		Summary:     summary,
@@ -388,6 +457,8 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		Steps:       totalSteps,
 		Screenshots: shots,
 		Closed:      closed,
+		Partial:     partial,
+		StopReason:  stopReason,
 	}, nil
 }
 
@@ -486,4 +557,234 @@ func mapModelError(err error) error {
 	default:
 		return &tools.ToolError{Code: tools.ErrorUnavailable, Operation: ToolName, Detail: fmt.Sprintf("browser subagent failed: %v", err), Retryable: true}
 	}
+}
+
+func (s *subagentService) finalizeInterruptedSummary(
+	parentCtx context.Context,
+	subSessions session.Service,
+	userID, subSessionID, stopReason, stopDetail string,
+	steps int,
+	currentURL, pageTitle string,
+) string {
+	finalizeCtx, cancel := context.WithTimeout(parentCtx, finalizeSummaryTimeout)
+	defer cancel()
+
+	closeOpenSubagentCalls(finalizeCtx, subSessions, SubagentName, userID, subSessionID)
+
+	finalizeAgent, err := llmagent.New(llmagent.Config{
+		Name:        SubagentName,
+		Description: "Finalize browser subagent progress summary without invoking tools.",
+		Instruction: "你是 Tuka 浏览器子代理。你的操作循环已因步数上限或超时被提前终止，现在禁止调用任何工具。请直接基于当前会话中的全部操作历史，向主代理输出精炼、结构化的阶段性进展交接报告：\n" +
+			"1. 已完成的关键操作与已确认创建的资源/数据；\n" +
+			"2. 当前停留的页面状态与进度位置；\n" +
+			"3. 尚未完成的步骤与建议主代理下一步如何继续。",
+		Model: s.model,
+		Mode:  llmagent.ModeChat,
+		GenerateContentConfig: &genai.GenerateContentConfig{
+			MaxOutputTokens: s.maxOutputTokens,
+		},
+		DisallowTransferToParent: true,
+		DisallowTransferToPeers:  true,
+	})
+	if err != nil {
+		return ""
+	}
+	finalizeRunner, err := runner.New(runner.Config{
+		AppName:        SubagentName,
+		Agent:          finalizeAgent,
+		SessionService: subSessions,
+	})
+	if err != nil {
+		return ""
+	}
+
+	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "你的浏览器操作已提前中止（原因：%s，已执行 %d 步", stopReasonLabel(stopReason), steps)
+	if stopDetail != "" {
+		fmt.Fprintf(&prompt, "，详情：%s", truncateUTF8(stopDetail, 200))
+	}
+	prompt.WriteString("）。")
+	if currentURL != "" || pageTitle != "" {
+		fmt.Fprintf(&prompt, "\n当前页面：%s (%s)", pageTitle, currentURL)
+	}
+	prompt.WriteString("\n请立即停止操作，直接总结当前进展并交接给主代理。")
+
+	var lastContent *genai.Content
+	for event, runErr := range finalizeRunner.Run(
+		finalizeCtx,
+		userID,
+		subSessionID,
+		genai.NewContentFromText(prompt.String(), genai.RoleUser),
+		agent.RunConfig{MaxLLMCalls: 1},
+	) {
+		if runErr != nil {
+			s.logger.Debug("browser subagent finalize summary failed", "error", runErr)
+			return ""
+		}
+		if event != nil && !event.Partial && event.LLMResponse.Content != nil {
+			lastContent = event.LLMResponse.Content
+		}
+	}
+	return extractFinalText(lastContent)
+}
+
+func closeOpenSubagentCalls(ctx context.Context, sessions session.Service, appName, userID, sessionID string) {
+	resp, err := sessions.Get(ctx, &session.GetRequest{
+		AppName: appName, UserID: userID, SessionID: sessionID,
+	})
+	if err != nil || resp == nil || resp.Session == nil {
+		return
+	}
+	answered := make(map[string]bool)
+	var open []*genai.FunctionCall
+	var callEvent *session.Event
+	var all []*session.Event
+	for ev := range resp.Session.Events().All() {
+		all = append(all, ev)
+	}
+	for i := len(all) - 1; i >= 0; i-- {
+		ev := all[i]
+		if ev == nil || ev.Partial || ev.Content == nil {
+			continue
+		}
+		var calls []*genai.FunctionCall
+		var hasResp bool
+		for _, p := range ev.Content.Parts {
+			if p == nil {
+				continue
+			}
+			if p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
+				answered[p.FunctionResponse.ID] = true
+				hasResp = true
+			}
+			if p.FunctionCall != nil {
+				calls = append(calls, p.FunctionCall)
+			}
+		}
+		if len(calls) > 0 {
+			for _, c := range calls {
+				if c.ID != "" && !answered[c.ID] {
+					open = append(open, c)
+				}
+			}
+			callEvent = ev
+			break
+		}
+		if !hasResp {
+			break
+		}
+	}
+	if callEvent == nil || len(open) == 0 {
+		return
+	}
+	parts := make([]*genai.Part, 0, len(open))
+	for _, c := range open {
+		parts = append(parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{
+			ID:       c.ID,
+			Name:     c.Name,
+			Response: map[string]any{"error": "subagent interrupted before tool completed"},
+		}})
+	}
+	ev := session.NewEvent(ctx, callEvent.InvocationID)
+	ev.Author = callEvent.Author
+	ev.LLMResponse = adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: parts}}
+	_ = sessions.AppendEvent(ctx, resp.Session, ev)
+}
+
+func buildInterruptedProgressSummary(
+	stopReason, stopDetail string,
+	steps int,
+	currentURL, pageTitle string,
+	recentSteps []string,
+	lastAssistantText string,
+) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[子代理阶段性进展（原因：%s，已执行 %d 步）]\n", stopReasonLabel(stopReason), steps)
+	if stopDetail != "" {
+		fmt.Fprintf(&b, "中断详情：%s\n", truncateUTF8(stopDetail, 300))
+	}
+	if pageTitle != "" || currentURL != "" {
+		fmt.Fprintf(&b, "当前页面：%s %s\n", pageTitle, currentURL)
+	}
+	if lastAssistantText != "" {
+		fmt.Fprintf(&b, "\n最近阶段说明：\n%s\n", truncateUTF8(lastAssistantText, 4096))
+	}
+	if len(recentSteps) > 0 {
+		b.WriteString("\n最近执行轨迹：\n")
+		for _, line := range recentSteps {
+			b.WriteString("- ")
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("\n浏览器会话保持打开，主代理可直接基于上述状态继续调用 browser_agent 完成剩余步骤。")
+	return strings.TrimSpace(b.String())
+}
+
+func isMaxLLMCallsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "max number of llm calls exceeded") ||
+		strings.Contains(lower, "max llm calls")
+}
+
+func stopReasonLabel(reason string) string {
+	switch reason {
+	case "max_llm_calls_exceeded":
+		return "达到单次 LLM 调用上限"
+	case "timeout":
+		return "子代理执行超时"
+	case "model_error":
+		return "模型请求异常中断"
+	case "subagent_error":
+		return "子代理返回错误"
+	case "empty_summary":
+		return "未返回最终文本总结"
+	default:
+		return reason
+	}
+}
+
+func formatStepRecord(step int, args []string, res SubagentCLIOutput, err error) string {
+	cmd := "unknown"
+	if len(args) > 0 {
+		cmd = strings.TrimSpace(args[0])
+	}
+	var detail string
+	switch strings.ToLower(cmd) {
+	case "fill", "type":
+		if len(args) > 1 {
+			detail = fmt.Sprintf("%s %s <redacted>", cmd, truncateUTF8(args[1], 32))
+		} else {
+			detail = cmd + " <redacted>"
+		}
+	case "eval":
+		detail = "eval <script>"
+	default:
+		parts := make([]string, 0, min(len(args), 3))
+		for i := 0; i < len(args) && i < 3; i++ {
+			parts = append(parts, truncateUTF8(args[i], 48))
+		}
+		detail = strings.Join(parts, " ")
+	}
+	if err != nil {
+		return fmt.Sprintf("#%d %s -> error: %s", step, detail, truncateUTF8(err.Error(), 80))
+	}
+	if res.TimedOut {
+		return fmt.Sprintf("#%d %s -> timeout", step, detail)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Sprintf("#%d %s -> exit=%d", step, detail, res.ExitCode)
+	}
+	return fmt.Sprintf("#%d %s -> ok", step, detail)
+}
+
+func appendBounded(slice []string, item string, limit int) []string {
+	slice = append(slice, item)
+	if len(slice) > limit {
+		slice = append([]string(nil), slice[len(slice)-limit:]...)
+	}
+	return slice
 }

@@ -935,6 +935,12 @@ fn render_subagent_card(
     let activate = move |cx: &mut App| inspect(inv.clone(), call.clone(), cx);
     let key_activate = activate.clone();
 
+    let is_partial = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("partial"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let status_pill = if !done {
         h_flex()
             .items_center()
@@ -970,6 +976,19 @@ fn render_subagent_card(
             .text_color(theme.danger)
             .child(Icon::new(IconName::CircleAlert).xsmall())
             .child("执行失败")
+            .into_any_element()
+    } else if is_partial {
+        h_flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded_full()
+            .bg(theme.warning.opacity(0.16))
+            .text_xs()
+            .text_color(theme.warning)
+            .child(Icon::new(IconName::CircleAlert).xsmall())
+            .child("部分完成")
             .into_any_element()
     } else {
         h_flex()

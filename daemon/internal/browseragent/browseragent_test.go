@@ -1057,3 +1057,151 @@ func (m *scriptedParentModel) GenerateContent(_ context.Context, req *adkmodel.L
 		}, nil)
 	}
 }
+
+type loopingSubagentModel struct {
+	calls           int
+	finalizePrompts []string
+}
+
+func (*loopingSubagentModel) Name() string { return "looping-subagent" }
+
+func (m *loopingSubagentModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	m.calls++
+	call := m.calls
+	hasTools := req != nil && req.Config != nil && len(req.Config.Tools) > 0
+	if !hasTools && req != nil {
+		raw, _ := json.Marshal(req.Contents)
+		m.finalizePrompts = append(m.finalizePrompts, string(raw))
+	}
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if !hasTools {
+			yield(&adkmodel.LLMResponse{
+				Content:      genai.NewContentFromText("已完成打开页面与快照，当前停留在 Example Domain，下一步请提交表单。", genai.RoleModel),
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		yield(&adkmodel.LLMResponse{
+			Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+				FunctionCall: &genai.FunctionCall{
+					ID:   fmt.Sprintf("loop-%d", call),
+					Name: "agent_browser",
+					Args: map[string]any{"args": []any{"snapshot", "-i"}},
+				},
+			}}},
+		}, nil)
+	}
+}
+
+func TestSubagentDefaultLimitIs200AndHandoffOnLimitExceeded(t *testing.T) {
+	if defaultSubagentMaxCalls != 200 {
+		t.Fatalf("defaultSubagentMaxCalls = %d, want 200", defaultSubagentMaxCalls)
+	}
+
+	home := t.TempDir()
+	edgeUserData := filepath.Join(home, "Library", "Application Support", "Microsoft Edge")
+	if err := os.MkdirAll(filepath.Join(edgeUserData, "Default"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	edgeBin := "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+
+	m := NewManager(ManagerConfig{
+		goos:            "darwin",
+		AgentBrowserBin: "/fake/agent-browser",
+		homeDir:         func() (string, error) { return home, nil },
+		statFile: func(path string) (os.FileInfo, error) {
+			if path == edgeBin || path == "/fake/agent-browser" {
+				return fakeFileInfo{name: filepath.Base(path)}, nil
+			}
+			return os.Stat(path)
+		},
+		launchBrowser: func(_ context.Context, _ BrowserSpec, _ string, _ bool, _ []string) (*launchedBrowser, error) {
+			done := make(chan struct{})
+			return &launchedBrowser{
+				done:  done,
+				wsURL: "ws://127.0.0.1:41235/devtools/browser/fake",
+				stop:  func() { close(done) },
+			}, nil
+		},
+		connectSession: func(_ context.Context, _, _, _ string, _ bool, _ []string) error { return nil },
+		closeABSession: func(_ context.Context, _, _ string, _ []string) error { return nil },
+		runCLICommandFn: func(_ context.Context, _ string, args []string, _ string, _ []string) (cliExecResult, error) {
+			subArgs := args[4:]
+			if subArgs[0] == "get" && len(subArgs) >= 2 {
+				if subArgs[1] == "url" {
+					return cliExecResult{Stdout: "https://example.com/form"}, nil
+				}
+				if subArgs[1] == "title" {
+					return cliExecResult{Stdout: "Example Form"}, nil
+				}
+			}
+			return cliExecResult{Stdout: "ok"}, nil
+		},
+	})
+	defer m.Close(context.Background())
+
+	subModel := &loopingSubagentModel{}
+	browserTool, err := NewTool(ToolConfig{
+		Manager:     m,
+		Model:       subModel,
+		MaxLLMCalls: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewTool: %v", err)
+	}
+
+	parentModel := &scriptedParentModel{}
+	parentAgent, err := llmagent.New(llmagent.Config{
+		Name:  "parent",
+		Model: parentModel,
+		Tools: []adktool.Tool{browserTool},
+	})
+	if err != nil {
+		t.Fatalf("parent llmagent: %v", err)
+	}
+	parentRunner, err := runner.New(runner.Config{
+		AppName:           "tuka-test",
+		Agent:             parentAgent,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("parent runner: %v", err)
+	}
+
+	for _, runErr := range parentRunner.Run(
+		context.Background(),
+		"alice",
+		"conv-limit",
+		genai.NewContentFromText("fill form", genai.RoleUser),
+		agent.RunConfig{},
+	) {
+		if runErr != nil {
+			t.Fatalf("parent run failed unexpectedly: %v", runErr)
+		}
+	}
+
+	if len(subModel.finalizePrompts) != 1 {
+		t.Fatalf("expected 1 finalize handoff call, got %d", len(subModel.finalizePrompts))
+	}
+	if len(parentModel.seenPromptTexts) < 2 {
+		t.Fatalf("expected parent to receive handoff result, calls=%d", len(parentModel.seenPromptTexts))
+	}
+	secondPrompt := parentModel.seenPromptTexts[1]
+	for _, want := range []string{`"partial":true`, `"stop_reason":"max_llm_calls_exceeded"`, `https://example.com/form`, `Example Form`, `已完成打开页面与快照`} {
+		if !strings.Contains(secondPrompt, want) {
+			t.Fatalf("parent prompt missing %q:\n%s", want, secondPrompt)
+		}
+	}
+}
+
+func TestFormatStepRecordRedactsSensitiveValues(t *testing.T) {
+	got := formatStepRecord(3, []string{"fill", "@e5", "super-secret-password"}, SubagentCLIOutput{}, nil)
+	if strings.Contains(got, "super-secret-password") || !strings.Contains(got, "#3 fill @e5 <redacted> -> ok") {
+		t.Fatalf("unexpected redacted record: %q", got)
+	}
+	gotEval := formatStepRecord(4, []string{"eval", "document.cookie"}, SubagentCLIOutput{}, nil)
+	if strings.Contains(gotEval, "document.cookie") || !strings.Contains(gotEval, "#4 eval <script> -> ok") {
+		t.Fatalf("unexpected eval record: %q", gotEval)
+	}
+}
