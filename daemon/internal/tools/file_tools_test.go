@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -23,6 +24,65 @@ func newTestFileService(t *testing.T) (*FileService, string) {
 		t.Fatalf("NewFileService: %v", err)
 	}
 	return service, workspace
+}
+
+func TestFileServiceUsesBundledRipgrepWithoutPATH(t *testing.T) {
+	if os.Getenv("TUKA_TEST_BUNDLED_RG") == "1" {
+		service, workspace := newTestFileService(t)
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(service.ripgrepExecutable) != filepath.Dir(executable) {
+			t.Fatalf("ripgrep resolved outside bundle: %s", service.ripgrepExecutable)
+		}
+		writeTestFile(t, filepath.Join(workspace, "sample.txt"), "bundled ripgrep works\n")
+		result, err := service.Grep(context.Background(), GrepInput{Pattern: "bundled ripgrep", OutputMode: "content"})
+		if err != nil || !strings.Contains(result.Content, "bundled ripgrep works") {
+			t.Fatalf("Grep without PATH: %+v, %v", result, err)
+		}
+		if _, err := NewFileService(FileServiceConfig{
+			WorkingDirectory: workspace, RipgrepExecutable: filepath.Join(workspace, "missing-rg"),
+		}); err == nil {
+			t.Fatal("explicit invalid ripgrep override must not silently use bundled binary")
+		}
+		return
+	}
+
+	rgPath, err := exec.LookPath("rg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	bundle := t.TempDir()
+	helper := filepath.Join(bundle, "file-tools-test"+suffix)
+	for source, destination := range map[string]string{
+		executable: helper,
+		rgPath:     filepath.Join(bundle, "rg"+suffix),
+	} {
+		data, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(destination, data, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, helper, "-test.run=^TestFileServiceUsesBundledRipgrepWithoutPATH$")
+	cmd.Env = append(os.Environ(), "TUKA_TEST_BUNDLED_RG=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bundled file tool subprocess failed: %v\n%s", err, output)
+	}
 }
 
 func writeTestFile(t *testing.T, path, content string) {

@@ -61,6 +61,8 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 
 打包自包含 macOS 应用：
 
+打包脚本会构建并内置 ripgrep，文件搜索优先使用 `tukad` 同目录下的 `rg`，因此从 Finder 启动时无需 Homebrew PATH。开发运行仍可使用 PATH 中的 ripgrep。
+
 ```bash
 ./scripts/bundle-macos.sh
 open dist/Tuka.app

@@ -93,6 +93,17 @@ func NewFileService(cfg FileServiceConfig) (*FileService, error) {
 	rgName := strings.TrimSpace(cfg.RipgrepExecutable)
 	if rgName == "" {
 		rgName = "rg"
+		if runtime.GOOS == "windows" {
+			rgName += ".exe"
+		}
+		// Finder launches apps with a minimal PATH. Prefer the bundled binary
+		// next to tukad; source/development runs can still use PATH.
+		if executable, executableErr := os.Executable(); executableErr == nil {
+			bundled := filepath.Join(filepath.Dir(executable), rgName)
+			if resolved, bundledErr := exec.LookPath(bundled); bundledErr == nil {
+				rgName = resolved
+			}
+		}
 	}
 	rgPath, err := exec.LookPath(rgName)
 	if err != nil {
