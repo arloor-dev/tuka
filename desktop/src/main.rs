@@ -51,6 +51,50 @@ impl AssetSource for TukaAssets {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac_icon {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    const APP_ICON_ICNS: &[u8] = include_bytes!("../assets/tuka.icns");
+
+    pub fn load_app_icon() -> Option<objc2::rc::Retained<NSImage>> {
+        let data = NSData::with_bytes(APP_ICON_ICNS);
+        NSImage::initWithData(NSImage::alloc(), &data)
+    }
+
+    /// Explicitly sets the macOS Dock icon at runtime so both unbundled dev runs
+    /// (`cargo run` / `scripts/dev.sh`) and `.app` bundles always render Tuka's icon.
+    pub fn apply_dock_icon() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            tracing::warn!("apply_dock_icon called off the macOS main thread");
+            return;
+        };
+        let Some(image) = load_app_icon() else {
+            tracing::warn!("failed to decode embedded tuka.icns for macOS Dock icon");
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe {
+            app.setApplicationIconImage(Some(&image));
+        }
+        app.dockTile().display();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn embedded_icns_decodes_as_nsimage() {
+            let image = load_app_icon().expect("embedded tuka.icns should decode via NSImage");
+            let size = image.size();
+            assert!(size.width > 0.0 && size.height > 0.0);
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_window {
     use gpui::Window;
@@ -183,6 +227,9 @@ fn main() {
     });
 
     app.run(move |cx| {
+        #[cfg(target_os = "macos")]
+        mac_icon::apply_dock_icon();
+
         gpui_component::init(cx);
         #[cfg(target_os = "macos")]
         cx.bind_keys([

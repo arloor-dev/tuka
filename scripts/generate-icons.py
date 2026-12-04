@@ -1,6 +1,9 @@
 """Regenerate native icons from desktop/assets/tuka.svg with Pillow and resvg-py."""
 from io import BytesIO
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 from xml.etree import ElementTree
 
 from PIL import Image
@@ -15,8 +18,36 @@ def render(source, size):
     return Image.open(BytesIO(png)).convert("RGBA")
 
 
+def save_icns(dest: Path):
+    iconutil = shutil.which("iconutil")
+    if iconutil:
+        with tempfile.TemporaryDirectory() as tmp:
+            iconset = Path(tmp) / "tuka.iconset"
+            iconset.mkdir()
+            for base, scale in (
+                (16, 1),
+                (16, 2),
+                (32, 1),
+                (32, 2),
+                (128, 1),
+                (128, 2),
+                (256, 1),
+                (256, 2),
+                (512, 1),
+                (512, 2),
+            ):
+                suffix = f"@{scale}x" if scale > 1 else ""
+                render(svg, base * scale).save(iconset / f"icon_{base}x{base}{suffix}.png")
+            subprocess.run(
+                [iconutil, "--convert", "icns", str(iconset), "--output", str(dest)],
+                check=True,
+            )
+        return
+    render(svg, 1024).save(dest)
+
+
 logo = render(svg, 1024)
-logo.save(assets / "tuka.icns")
+save_icns(assets / "tuka.icns")
 sizes = [(n, n) for n in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
 logo.save(assets / "tuka.ico", sizes=sizes)
 (assets / "tray.rgba").write_bytes(render(svg, 32).tobytes())
