@@ -10,7 +10,7 @@ use crate::ui::markdown_view::{
 };
 use gpui::{
     AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px, svg,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::spinner::Spinner;
@@ -21,10 +21,10 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 pub struct ChatEmptyStateContext {
-    pub project_name: String,
     pub primary_root: String,
     pub has_models: bool,
     pub models_loading: bool,
+    pub dismissed_suggestions: HashSet<usize>,
 }
 
 pub struct ChatTimelineCallbacks {
@@ -36,8 +36,9 @@ pub struct ChatTimelineCallbacks {
     pub on_toggle_tool: Rc<dyn Fn(String, &mut App)>,
     pub on_rollback: Rc<dyn Fn(String, &mut App)>,
     pub on_open_settings: Rc<dyn Fn(&mut App)>,
-    pub on_open_projects: Rc<dyn Fn(&mut gpui::Window, &mut App)>,
     pub on_inspect_file: Rc<dyn Fn(String, &mut App)>,
+    pub on_pick_suggestion: Rc<dyn Fn(String, &mut App)>,
+    pub on_dismiss_suggestion: Rc<dyn Fn(usize, &mut App)>,
 }
 
 /// Formats token counts compactly for UI display (e.g. `3.95M`, `144.7k`, `820`).
@@ -142,11 +143,11 @@ pub fn render_chat_timeline(
         .role(Role::List)
         .aria_label("任务消息记录")
         .w_full()
-        .max_w(px(900.))
+        .max_w(px(780.))
         .mx_auto()
-        .gap_2()
+        .gap_3()
         .px_6()
-        .pt_4()
+        .pt_5()
         .pb_8();
 
     let mut prev_was_assistant = false;
@@ -202,71 +203,149 @@ pub fn render_empty_workbench(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let ring = theme.ring;
 
-    let on_projects = callbacks.on_open_projects.clone();
-    let root_text = if ctx.primary_root.is_empty() {
-        "未选择项目目录".to_string()
-    } else {
-        abbreviate_home(&ctx.primary_root)
-    };
-    let mut container = v_flex()
+    let suggestions: [(usize, IconName, gpui::Hsla, &str, &str); 3] = [
+        (
+            0,
+            IconName::Compass,
+            theme.info,
+            "梳理当前项目结构并总结核心模块",
+            "请快速分析当前工作区项目的目录结构、核心模块、技术栈以及常用构建测试命令。",
+        ),
+        (
+            1,
+            IconName::Sparkles,
+            theme.primary,
+            "排查工作区错误或实现一个新特性",
+            "请先检查当前工作区环境与最近状态，准备好协助我排查问题或实现新特性。",
+        ),
+        (
+            2,
+            IconName::GitBranch,
+            theme.warning,
+            "审查当前 Git 未提交改动并给出建议",
+            "请查看当前仓库的 git status 和未提交 diff，帮我做一次细致的代码审查并指出潜在问题。",
+        ),
+    ];
+
+    let visible_suggestions: Vec<_> = suggestions
+        .into_iter()
+        .filter(|(idx, ..)| !ctx.dismissed_suggestions.contains(idx))
+        .collect();
+
+    let mut inner = v_flex()
         .id("chat-empty-workbench")
         .accessibility_id("tuka.chat.empty")
         .role(Role::Region)
         .aria_label("任务工作台")
         .w_full()
-        .max_w(px(900.))
+        .max_w(px(680.))
         .mx_auto()
-        .px_6()
-        .py_8()
-        .gap_5()
+        .items_center()
+        .gap_6()
+        // Centered subtle Tuka emblem + Antigravity greeting headline
         .child(
             v_flex()
-                .gap_2()
+                .items_center()
+                .gap_4()
+                .pb_4()
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.primary)
-                        .child(Icon::new(IconName::FolderOpen).small())
-                        .child(
-                            a11y_label("empty-pill-project", ctx.project_name.clone()).truncate(),
-                        ),
+                    svg()
+                        .path("tuka/mark.svg")
+                        .size(px(54.))
+                        .text_color(theme.foreground.opacity(0.14)),
                 )
                 .child(
-                    a11y_heading("empty-workbench-title", 2, "今天想完成什么？")
-                        .text_3xl()
-                        .font_semibold(),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            a11y_label("empty-workbench-root", root_text)
-                                .truncate()
-                                .text_sm()
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            Button::new("empty-manage-projects")
-                                .accessibility_id("tuka.chat.empty.manage-projects")
-                                .accessibility_label("配置项目目录")
-                                .tooltip("配置项目目录")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(IconName::Pencil).xsmall())
-                                .on_click(move |_, window, cx| on_projects(window, cx)),
-                        ),
+                    a11y_heading("empty-workbench-title", 1, "你好，今天想构建什么？")
+                        .text_2xl()
+                        .font_medium()
+                        .text_color(theme.foreground),
                 ),
         );
 
+    // Quick-start Antigravity-style suggestion rows
+    if !visible_suggestions.is_empty() {
+        let mut suggestion_list = v_flex()
+            .id("empty-suggestions")
+            .role(Role::List)
+            .aria_label("快捷开始建议")
+            .w_full()
+            .gap_1();
+        for (idx, icon_name, icon_color, title, prompt) in visible_suggestions {
+            let pick_cb = callbacks.on_pick_suggestion.clone();
+            let pick_key_cb = callbacks.on_pick_suggestion.clone();
+            let dismiss_cb = callbacks.on_dismiss_suggestion.clone();
+            let prompt_click = prompt.to_string();
+            let prompt_key = prompt.to_string();
+
+            suggestion_list = suggestion_list.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_lg()
+                    .hover(|s| s.bg(theme.secondary.opacity(0.85)))
+                    .child(
+                        h_flex()
+                            .id(named_id(format!("suggestion:{idx}")))
+                            .role(Role::Button)
+                            .aria_label(title)
+                            .focusable()
+                            .tab_stop(true)
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2p5()
+                            .px_1()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.transparent)
+                            .focus_visible(move |s| s.border_color(ring))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| pick_cb(prompt_click.clone(), cx))
+                            .on_key_down(move |event, _, cx| {
+                                if is_activation_key(event) {
+                                    cx.stop_propagation();
+                                    pick_key_cb(prompt_key.clone(), cx);
+                                }
+                            })
+                            .child(Icon::new(icon_name).small().text_color(icon_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(theme.foreground.opacity(0.86))
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div().opacity(0.45).child(
+                            Button::new(named_id(format!("dismiss-suggestion:{idx}")))
+                                .accessibility_label(format!("隐藏建议：{title}"))
+                                .ghost()
+                                .xsmall()
+                                .icon(
+                                    Icon::new(IconName::X)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .on_click(move |_, _, cx| dismiss_cb(idx, cx)),
+                        ),
+                    ),
+            );
+        }
+        inner = inner.child(suggestion_list);
+    }
+
     if !ctx.models_loading && !ctx.has_models {
         let on_settings = callbacks.on_open_settings.clone();
-        container = container.child(
+        inner = inner.child(
             h_flex()
                 .id("empty-no-models-alert")
                 .accessibility_id("tuka.chat.empty.no-models")
@@ -276,16 +355,18 @@ pub fn render_empty_workbench(
                 .justify_between()
                 .items_center()
                 .gap_3()
-                .p_4()
-                .rounded_lg()
-                .bg(theme.warning.opacity(0.10))
+                .px_4()
+                .py_3()
+                .rounded_xl()
+                .bg(theme.warning.opacity(0.08))
                 .border_1()
-                .border_color(theme.warning.opacity(0.45))
+                .border_color(theme.warning.opacity(0.35))
                 .child(
                     h_flex()
                         .items_center()
                         .gap_2p5()
                         .flex_1()
+                        .min_w_0()
                         .child(
                             Icon::new(IconName::CircleAlert)
                                 .small()
@@ -294,15 +375,16 @@ pub fn render_empty_workbench(
                         .child(
                             v_flex()
                                 .gap_0p5()
+                                .min_w_0()
                                 .child(
                                     a11y_label("empty-no-models-title", "尚未配置可用模型")
-                                        .text_sm()
+                                        .text_xs()
                                         .font_semibold(),
                                 )
                                 .child(
                                     a11y_label(
                                         "empty-no-models-desc",
-                                        "配置 DeepSeek / OpenAI / Grok API Key 后即可直接分析与修改代码仓库。",
+                                        "配置 DeepSeek / OpenAI / Grok API Key 后即可开始开发。",
                                     )
                                     .text_xs()
                                     .text_color(theme.muted_foreground),
@@ -314,7 +396,7 @@ pub fn render_empty_workbench(
                         .accessibility_id("tuka.chat.empty.goto-settings")
                         .accessibility_label("打开设置配置模型")
                         .primary()
-                        .small()
+                        .xsmall()
                         .icon(Icon::new(IconName::Settings).xsmall())
                         .label("配置模型")
                         .on_click(move |_, _, cx| on_settings(cx)),
@@ -322,7 +404,15 @@ pub fn render_empty_workbench(
         );
     }
 
-    container.child(composer).into_any_element()
+    v_flex()
+        .w_full()
+        .min_h_full()
+        .justify_center()
+        .items_center()
+        .px_6()
+        .py_10()
+        .child(inner.child(div().w_full().child(composer)))
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,10 +434,10 @@ fn render_turn(
     if turn.is_user() {
         let mut bubble = v_flex()
             .w_full()
-            .rounded_xl()
+            .rounded(px(16.))
             .border_1()
-            .border_color(theme.primary.opacity(0.18))
-            .bg(theme.accent.opacity(0.55))
+            .border_color(theme.border.opacity(0.8))
+            .bg(theme.secondary.opacity(0.7))
             .px_4()
             .py_3()
             .gap_2();
@@ -453,36 +543,8 @@ fn render_turn(
             );
         }
 
-        let mut header_row = h_flex().w_full().justify_between().items_center().child(
-            h_flex()
-                .items_center()
-                .gap_1p5()
-                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(theme.primary))
-                .child(
-                    a11y_heading(named_id(format!("{turn_id}:heading")), 3, "任务指令")
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground),
-                ),
-        );
-
-        if !turn.event_id.is_empty() {
-            let eid = turn.event_id.clone();
-            let cb = callbacks.on_rollback.clone();
-            header_row = header_row.child(
-                Button::new(named_id(SharedString::from(format!("rb:{turn_id}"))))
-                    .accessibility_id(format!("tuka.chat.turn.{turn_idx}.rollback"))
-                    .accessibility_label("回滚到此轮")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::RotateCcw).xsmall())
-                    .label("回滚到此轮")
-                    .on_click(move |_, _, cx| cb(eid.clone(), cx)),
-            );
-        }
-
-        return v_flex()
-            .id(named_id(turn_id))
+        let mut wrap = v_flex()
+            .id(named_id(turn_id.clone()))
             .accessibility_id(format!("tuka.chat.turn.{turn_idx}"))
             .role(Role::Article)
             .aria_label(format!("第 {} 条，任务指令", turn_idx + 1))
@@ -490,18 +552,37 @@ fn render_turn(
             .aria_size_of_set(total_turns)
             .w_full()
             .pt_2()
-            .gap_1p5()
-            .child(header_row)
-            .child(bubble)
-            .into_any_element();
+            .gap_1()
+            .child(bubble);
+
+        if !turn.event_id.is_empty() {
+            let eid = turn.event_id.clone();
+            let cb = callbacks.on_rollback.clone();
+            wrap = wrap.child(
+                h_flex().w_full().justify_end().child(
+                    div().opacity(0.6).child(
+                        Button::new(named_id(SharedString::from(format!("rb:{turn_id}"))))
+                            .accessibility_id(format!("tuka.chat.turn.{turn_idx}.rollback"))
+                            .accessibility_label("回滚到此轮")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::RotateCcw).xsmall())
+                            .label("回滚到此轮")
+                            .on_click(move |_, _, cx| cb(eid.clone(), cx)),
+                    ),
+                ),
+            );
+        }
+
+        return wrap.into_any_element();
     }
 
-    // Assistant turn: grouped cleanly without repeating "执行记录" headers on multi-step tool chains.
+    // Assistant turn: grouped cleanly without repeating headers on multi-step tool chains.
     let mut card = v_flex()
         .id(named_id(turn_id.clone()))
         .accessibility_id(format!("tuka.chat.turn.{turn_idx}"))
         .role(Role::Article)
-        .aria_label(format!("第 {} 条，Tuka Agent 执行记录", turn_idx + 1))
+        .aria_label(format!("第 {} 条，Tuka 执行记录", turn_idx + 1))
         .aria_position_in_set(turn_idx + 1)
         .aria_size_of_set(total_turns)
         .w_full()
@@ -513,11 +594,16 @@ fn render_turn(
                 .items_center()
                 .gap_1p5()
                 .pt_1()
-                .child(Icon::new(IconName::Bot).xsmall().text_color(theme.primary))
                 .child(
-                    a11y_heading(named_id(format!("{turn_id}:heading")), 3, "Tuka Agent")
+                    svg()
+                        .path("tuka/mark.svg")
+                        .size(px(14.))
+                        .text_color(theme.muted_foreground),
+                )
+                .child(
+                    a11y_heading(named_id(format!("{turn_id}:heading")), 3, "Tuka")
                         .text_xs()
-                        .font_semibold()
+                        .font_medium()
                         .text_color(theme.muted_foreground),
                 ),
         );
@@ -582,10 +668,10 @@ fn render_turn(
             .role(Role::Region)
             .aria_label("思考过程")
             .w_full()
-            .rounded_lg()
+            .rounded_xl()
             .border_1()
-            .border_color(theme.border.opacity(if is_open { 0.85 } else { 0.6 }))
-            .bg(theme.muted.opacity(0.32))
+            .border_color(theme.border.opacity(if is_open { 0.9 } else { 0.65 }))
+            .bg(theme.muted.opacity(0.45))
             .overflow_hidden()
             .child(
                 h_flex().items_center().px_2().py_1().gap_1().child(
@@ -1229,19 +1315,19 @@ fn render_semantic_tool_card(
             .min_w_0()
             .items_center()
             .gap_2()
-            .px_2p5()
+            .px_3()
             .py_1p5()
-            .rounded_md()
+            .rounded_lg()
             .border_1()
             .border_color(if is_err {
                 theme.danger.opacity(0.4)
             } else {
-                theme.border.opacity(0.55)
+                theme.border.opacity(0.8)
             })
             .bg(if is_err {
                 theme.danger.opacity(0.06)
             } else {
-                theme.sidebar.opacity(0.7)
+                theme.sidebar.opacity(0.75)
             })
             .focus_visible(move |s| s.border_color(ring))
             .hover(move |s| s.bg(hover))

@@ -9,6 +9,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Sizable as _, StyledExt, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -51,6 +52,17 @@ impl SettingsTab {
             SettingsTab::Schedules => "schedules",
             SettingsTab::Memory => "memory",
             SettingsTab::Workspace => "workspace",
+        }
+    }
+
+    pub fn icon(self) -> IconName {
+        match self {
+            SettingsTab::Models => IconName::Cpu,
+            SettingsTab::Feishu => IconName::MessageSquare,
+            SettingsTab::Skills => IconName::SlidersHorizontal,
+            SettingsTab::Schedules => IconName::Clock,
+            SettingsTab::Memory => IconName::Brain,
+            SettingsTab::Workspace => IconName::Folder,
         }
     }
 }
@@ -180,17 +192,17 @@ pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> S
         .aria_label(title.to_string())
         .aria_description(subtitle.to_string())
         .w_full()
-        .rounded_xl()
+        .rounded(px(14.))
         .border_1()
-        .border_color(theme.border)
-        .bg(theme.popover)
+        .border_color(theme.border.opacity(0.9))
+        .bg(theme.sidebar.opacity(0.55))
         .p_5()
         .gap_4()
         .child(
             v_flex()
                 .pb_3()
                 .border_b_1()
-                .border_color(theme.border)
+                .border_color(theme.border.opacity(0.75))
                 .gap_1()
                 .child(
                     a11y_heading(
