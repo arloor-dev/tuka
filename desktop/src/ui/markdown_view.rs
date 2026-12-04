@@ -7,8 +7,9 @@ use crate::ui::image_viewer::{
 use crate::ui::selectable_text::{SelectableRichText, selectable_text};
 use gpui::{
     AnyElement, App, ClipboardItem, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _,
-    IntoElement, MouseButton, Orientation, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, StrikethroughStyle, Styled, UnderlineStyle, div, px,
+    IntoElement, MouseButton, Orientation, ParentElement as _, RenderOnce, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled, UnderlineStyle,
+    Window, div, px,
 };
 use gpui::{StyledImage as _, img};
 use gpui_base::GlobalState;
@@ -803,13 +804,44 @@ fn render_native_table(
         table = table.child(r);
     }
 
-    div()
-        .id(named_id(format!("{id}:viewport")))
-        .w_full()
-        .min_w_0()
-        .overflow_x_scrollbar()
-        .child(table)
-        .into_any_element()
+    TableViewport {
+        id,
+        table: table.into_any_element(),
+    }
+    .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct TableViewport {
+    id: SharedString,
+    table: AnyElement,
+}
+
+impl RenderOnce for TableViewport {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = named_id(format!("{}:viewport", self.id));
+        let scroll = window
+            .use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+
+        // The component's overflow_x_scrollbar also maps vertical wheel input to X.
+        div()
+            .id(id)
+            .relative()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .id("table-scroll-area")
+                    .w_full()
+                    .track_scroll(&scroll)
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(self.table),
+            )
+            .horizontal_scrollbar(&scroll)
+    }
 }
 
 fn aligned_cell(align: CellAlign) -> gpui::Div {

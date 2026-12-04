@@ -7494,6 +7494,7 @@ impl TukaApp {
                             .size_full()
                             .track_scroll(&self.timeline_scroll)
                             .overflow_y_scroll()
+                            .restrict_scroll_to_axis()
                             .child(render_chat_timeline(
                                 &self.current_vm,
                                 &self.api,
