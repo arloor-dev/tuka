@@ -24,7 +24,14 @@ pub fn setup_tray(tx: async_channel::Sender<TrayCommand>) -> Option<TrayHandle> 
     let _ = menu.append(&sep);
     let _ = menu.append(&quit_item);
 
-    let icon = build_monogram_icon()?;
+    #[cfg(target_os = "macos")]
+    let (pixels, size) = (
+        include_bytes!("../assets/tray-template.rgba").as_slice(),
+        22,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (pixels, size) = (include_bytes!("../assets/tray.rgba").as_slice(), 32);
+    let icon = Icon::from_rgba(pixels.to_vec(), size, size).ok()?;
     let builder = TrayIconBuilder::new()
         .with_id("com.arloor.tuka.tray")
         .with_tooltip("Tuka Desktop · 本地 Agent & 飞书通道运行中")
@@ -75,67 +82,4 @@ pub fn setup_tray(tx: async_channel::Sender<TrayCommand>) -> Option<TrayHandle> 
     });
 
     Some(TrayHandle { _tray: tray })
-}
-
-/// Generates a crisp monochrome "T" monogram RGBA icon for macOS template mode,
-/// or a high-contrast 32×32 dark badge with crisp white "T" on Windows/Linux
-/// so it remains clearly visible on both Light and Dark taskbars.
-#[cfg(target_os = "macos")]
-fn build_monogram_icon() -> Option<Icon> {
-    let w = 22usize;
-    let h = 22usize;
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let border = (x == 2 || x == w - 3) && y >= 2 && y <= h - 3
-                || (y == 2 || y == h - 3) && x >= 2 && x <= w - 3;
-            let top_bar = y >= 6 && y <= 8 && x >= 6 && x <= w - 7;
-            let stem = x >= 10 && x <= 11 && y >= 8 && y <= h - 6;
-            if border || top_bar || stem {
-                let idx = (y * w + x) * 4;
-                rgba[idx] = 255;
-                rgba[idx + 1] = 255;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    Icon::from_rgba(rgba, w as u32, h as u32).ok()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn build_monogram_icon() -> Option<Icon> {
-    let w = 32usize;
-    let h = 32usize;
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let in_box = x >= 2 && x <= w - 3 && y >= 2 && y <= h - 3;
-            let is_corner = (x == 2 || x == w - 3) && (y == 2 || y == h - 3);
-            if !in_box || is_corner {
-                continue;
-            }
-            let idx = (y * w + x) * 4;
-            let is_border = x == 2 || x == w - 3 || y == 2 || y == h - 3;
-            let top_bar = y >= 8 && y <= 11 && x >= 8 && x <= w - 9;
-            let stem = x >= 14 && x <= 17 && y >= 11 && y <= h - 8;
-            if top_bar || stem {
-                rgba[idx] = 250;
-                rgba[idx + 1] = 250;
-                rgba[idx + 2] = 252;
-                rgba[idx + 3] = 255;
-            } else if is_border {
-                rgba[idx] = 99;
-                rgba[idx + 1] = 102;
-                rgba[idx + 2] = 241;
-                rgba[idx + 3] = 255;
-            } else {
-                rgba[idx] = 24;
-                rgba[idx + 1] = 24;
-                rgba[idx + 2] = 32;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    Icon::from_rgba(rgba, w as u32, h as u32).ok()
 }

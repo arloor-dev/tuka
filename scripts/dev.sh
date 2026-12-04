@@ -3,10 +3,16 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
-echo "[1/2] Building Go ADK v2 sidecar daemon (tukad)..."
+echo "[1/3] Building Go ADK v2 sidecar daemon (tukad)..."
 (cd "$ROOT_DIR/daemon" && go build -o "$ROOT_DIR/daemon/tukad" ./cmd/tukad)
 
-echo "[2/2] Launching Tuka Desktop (Rust + GPUI)..."
+if [ -f "$ROOT_DIR/computer-use/macos/Package.swift" ]; then
+  echo "[2/3] Building native computer-use controller (mac-ctl)..."
+  (cd "$ROOT_DIR/computer-use/macos" && swift build -c release)
+  export TUKA_COMPUTER_CTL_BIN="$ROOT_DIR/computer-use/macos/.build/release/mac-ctl"
+fi
+
+echo "[3/3] Launching Tuka Desktop (Rust + GPUI)..."
 export TUKA_DAEMON_BIN="$ROOT_DIR/daemon/tukad"
 export TUKA_BUILTIN_SKILLS_DIR="$ROOT_DIR/builtin-skills"
 cd "$ROOT_DIR/desktop"

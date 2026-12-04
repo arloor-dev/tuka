@@ -6,18 +6,23 @@ APP_NAME="Tuka.app"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 
-echo "[1/3] Building release tukad (Go ADK v2 daemon)..."
+echo "[1/4] Building release tukad (Go ADK v2 daemon)..."
 (cd "$ROOT_DIR/daemon" && go build -trimpath -ldflags="-s -w" -o "$ROOT_DIR/daemon/tukad" ./cmd/tukad)
 
-echo "[2/3] Building release tuka (Rust GPUI desktop)..."
+echo "[2/4] Building release mac-ctl (Swift native computer-use controller)..."
+(cd "$ROOT_DIR/computer-use/macos" && swift build -c release)
+
+echo "[3/4] Building release tuka (Rust GPUI desktop)..."
 (cd "$ROOT_DIR/desktop" && cargo build --release --bin tuka)
 
-echo "[3/3] Assembling $APP_DIR..."
+echo "[4/4] Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$ROOT_DIR/desktop/target/release/tuka" "$APP_DIR/Contents/MacOS/tuka"
 cp "$ROOT_DIR/daemon/tukad" "$APP_DIR/Contents/MacOS/tukad"
+cp "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "$APP_DIR/Contents/MacOS/mac-ctl"
+cp "$ROOT_DIR/desktop/assets/tuka.icns" "$APP_DIR/Contents/Resources/tuka.icns"
 cp -R "$ROOT_DIR/builtin-skills" "$APP_DIR/Contents/Resources/builtin-skills"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
@@ -33,6 +38,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <string>com.arloor.tuka</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
+  <key>CFBundleIconFile</key>
+  <string>tuka.icns</string>
   <key>CFBundleName</key>
   <string>Tuka</string>
   <key>CFBundleDisplayName</key>

@@ -197,23 +197,44 @@ impl ApiClient {
     pub async fn list_sessions(
         &self,
         query: &str,
-        starred: bool,
-        project_id: &str,
-    ) -> Result<Vec<SessionListItem>> {
-        let mut path = format!(
-            "/api/chat/sessions?limit=100&projectId={}",
-            url_encode(project_id)
-        );
-        if !query.trim().is_empty() {
-            path.push_str("&q=");
-            path.push_str(&url_encode(query.trim()));
+        project: Option<&str>,
+        unread: bool,
+        archived: bool,
+        expanded: bool,
+    ) -> Result<SessionListResponse> {
+        let limit = if expanded { 100 } else { TASK_PREVIEW_LIMIT };
+        let mut path =
+            format!("/api/chat/sessions?limit={limit}&unread={unread}&archived={archived}");
+        if let Some(id) = project {
+            path.push_str(&format!("&projectId={}", url_encode(id)));
         }
-        if starred {
-            path.push_str("&starred=true");
+        if !query.trim().is_empty() {
+            path.push_str(&format!("&q={}", url_encode(query.trim())));
         }
         let resp = self.request(Method::GET, &path).send().await?;
-        let parsed: SessionListResponse = Self::check_json(resp).await?;
-        Ok(parsed.sessions)
+        let mut result: SessionListResponse = Self::check_json(resp).await?;
+        let mut seen: std::collections::HashSet<_> =
+            result.sessions.iter().map(|i| i.id.clone()).collect();
+        while expanded && !result.next_cursor.is_empty() {
+            let resp = self
+                .request(
+                    Method::GET,
+                    &format!("{path}&cursor={}", url_encode(&result.next_cursor)),
+                )
+                .send()
+                .await?;
+            let page: SessionListResponse = Self::check_json(resp).await?;
+            if page.next_cursor == result.next_cursor {
+                return Err(anyhow!("任务分页游标未推进"));
+            }
+            result.sessions.extend(
+                page.sessions
+                    .into_iter()
+                    .filter(|i| seen.insert(i.id.clone())),
+            );
+            result.next_cursor = page.next_cursor;
+        }
+        Ok(result)
     }
 
     pub async fn get_session(&self, session_id: &str) -> Result<SessionDetailResponse> {
@@ -235,30 +256,15 @@ impl ApiClient {
         Self::check_json(resp).await
     }
 
-    pub async fn patch_session(
-        &self,
-        session_id: &str,
-        title: Option<&str>,
-        starred: Option<bool>,
-    ) -> Result<()> {
-        let mut body = serde_json::Map::new();
-        if let Some(t) = title {
-            body.insert("title".into(), Value::String(t.to_string()));
-        }
-        if let Some(s) = starred {
-            body.insert("starred".into(), Value::Bool(s));
-        }
-        let resp = self
-            .request(Method::PATCH, &format!("/api/chat/sessions/{session_id}"))
-            .json(&Value::Object(body))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "patch session failed: {}",
-                resp.text().await.unwrap_or_default()
-            ));
-        }
+    pub async fn update_navigation(&self, id: &str, patch: Value) -> Result<()> {
+        self.request(
+            Method::PATCH,
+            &format!("/api/chat/sessions/{id}/navigation"),
+        )
+        .json(&patch)
+        .send()
+        .await?
+        .error_for_status()?;
         Ok(())
     }
 

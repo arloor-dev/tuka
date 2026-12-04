@@ -11,68 +11,76 @@ import (
 	"github.com/glebarez/sqlite"
 )
 
-func TestListFiltersStarredSessions(t *testing.T) {
-	db, err := sql.Open(sqlite.DriverName, "file:starred-catalog?mode=memory&cache=shared")
+func TestNavigationFilteringAndPinnedPagination(t *testing.T) {
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
-	if _, err := db.Exec(`
- 		CREATE TABLE sessions (
- 			app_name TEXT, user_id TEXT, id TEXT, state TEXT, update_time TIMESTAMP
- 		);
- 		CREATE TABLE events (
- 			app_name TEXT, user_id TEXT, session_id TEXT
- 		);
- 	`); err != nil {
+	defer db.Close()
+	_, err = db.Exec(`PRAGMA foreign_keys=ON;CREATE TABLE sessions(app_name TEXT,user_id TEXT,id TEXT,state TEXT,update_time TIMESTAMP,PRIMARY KEY(app_name,user_id,id));CREATE TABLE events(app_name TEXT,user_id TEXT,session_id TEXT);`)
+	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
-	insert := `INSERT INTO sessions (app_name, user_id, id, state, update_time) VALUES (?, ?, ?, ?, ?)`
-	for _, row := range []struct {
-		id    string
-		state string
-		delta time.Duration
-	}{
-		{"plain", `{"title":"普通对话"}`, 0},
-		{"star-bool", `{"title":"收藏对话","starred":true}`, -time.Minute},
-		{"star-one", `{"title":"数字收藏","starred":1}`, -2 * time.Minute},
-		{"star-false", `{"title":"取消收藏","starred":false}`, -3 * time.Minute},
-	} {
-		if _, err := db.Exec(insert, "tuke", "owner", row.id, row.state, now.Add(row.delta)); err != nil {
-			t.Fatal(err)
-		}
+	ctx := context.Background()
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatal(err)
 	}
-
 	store, err := New(db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	all, err := store.List(context.Background(), Query{AppName: "tuke", UserID: "owner", Limit: 10})
-	if err != nil {
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	newer := now.Add(time.Minute)
+	yes := true
+	for id, at := range map[string]time.Time{"old": now, "new": newer} {
+		if _, err = db.Exec(`INSERT INTO sessions VALUES('app','me',?,'{}',?)`, id, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = store.UpdateNavigation(ctx, "app", "me", "old", NavigationPatch{Pinned: &yes}); err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(all.Items); len(got) != 4 || got[0] != "plain" {
-		t.Fatalf("all = %#v", all.Items)
+	query := Query{AppName: "app", UserID: "me", Limit: 1, Navigation: &NavigationFilter{}}
+	first, err := store.List(ctx, query)
+	if err != nil || !first.HasMore || first.Items[0].ID != "old" {
+		t.Fatalf("first: %+v %v", first, err)
 	}
-	if !all.Items[1].Starred || !all.Items[2].Starred || all.Items[0].Starred || all.Items[3].Starred {
-		t.Fatalf("starred flags = %#v", all.Items)
+	query.After = &Cursor{Pinned: true, UpdatedAt: now, ID: "old"}
+	next, err := store.List(ctx, query)
+	if err != nil || len(next.Items) != 1 || next.Items[0].ID != "new" {
+		t.Fatalf("next: %+v %v", next, err)
 	}
-
-	starred, err := store.List(context.Background(), Query{AppName: "tuke", UserID: "owner", Limit: 10, StarredOnly: true})
-	if err != nil {
+	query.After = nil
+	query.Limit = 2
+	query.Navigation.UnreadOnly = true
+	for _, step := range []struct {
+		at     time.Time
+		unread bool
+	}{{now, true}, {newer, false}, {now, false}} {
+		if err := store.UpdateNavigation(ctx, "app", "me", "new", NavigationPatch{ReadThrough: &step.at}); err != nil {
+			t.Fatal(err)
+		}
+		page, err := store.List(ctx, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(page.Items) == 2) != step.unread {
+			t.Fatalf("%s: %+v", step.at, page)
+		}
+	}
+	if _, err = db.Exec(`UPDATE sessions SET update_time=? WHERE id='new'`, newer.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(starred.Items); len(got) != 2 || got[0] != "star-bool" || got[1] != "star-one" {
-		t.Fatalf("starred = %#v", starred.Items)
+	page, err := store.List(ctx, query)
+	if err != nil || len(page.Items) != 2 {
+		t.Fatalf("new activity: %+v %v", page, err)
 	}
-
-	search, err := store.List(context.Background(), Query{AppName: "tuke", UserID: "owner", Title: "数字", Limit: 10, StarredOnly: true})
-	if err != nil {
+	if _, err = db.Exec(`DELETE FROM sessions`); err != nil {
 		t.Fatal(err)
 	}
-	if got := ids(search.Items); len(got) != 1 || got[0] != "star-one" {
-		t.Fatalf("search = %#v", search.Items)
+	var n int
+	if err = db.QueryRow(`SELECT COUNT(*) FROM session_navigation`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("orphan rows: %d, %v", n, err)
 	}
 }
 

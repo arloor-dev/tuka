@@ -28,6 +28,7 @@ const activityTimeExpression = `COALESCE(
 
 // Cursor is a stable sort key used as either page boundary.
 type Cursor struct {
+	Pinned    bool
 	UpdatedAt time.Time
 	ID        string
 }
@@ -40,7 +41,7 @@ type Query struct {
 	Limit         int
 	After         *Cursor
 	Before        *Cursor
-	StarredOnly   bool
+	Navigation    *NavigationFilter
 	ProjectID     string
 	FilterProject bool
 	// IncludeEmptyFeishu is reserved for channel-side session selection.
@@ -48,14 +49,23 @@ type Query struct {
 	IncludeEmptyFeishu bool
 }
 
+// Channel pickers omit Navigation and retain activity-only ordering.
+type NavigationFilter struct{ UnreadOnly, Archived bool }
+
+type NavigationPatch struct {
+	Pinned      *bool      `json:"pinned"`
+	Archived    *bool      `json:"archived"`
+	ReadThrough *time.Time `json:"readThrough"`
+}
+
 type Item struct {
-	ProjectID string
-	ID        string
-	Title     string
-	Source    string
-	Model     string
-	UpdatedAt time.Time
-	Starred   bool
+	ProjectID                string
+	ID                       string
+	Title                    string
+	Source                   string
+	Model                    string
+	UpdatedAt                time.Time
+	Pinned, Archived, Unread bool
 }
 
 type Page struct {
@@ -64,7 +74,7 @@ type Page struct {
 }
 
 // Store implements the product-level pagination missing from ADK's generic
-// SessionService. It reads only the sessions table and never loads events.
+// SessionService. Desktop navigation flags are independent of chat history.
 type Store struct {
 	db *sql.DB
 }
@@ -89,7 +99,37 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, statement); err != nil {
 		return fmt.Errorf("create session activity index: %w", err)
 	}
-	return nil
+	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_navigation (
+        app_name TEXT NOT NULL, user_id TEXT NOT NULL, id TEXT NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, read_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (app_name, user_id, id),
+        FOREIGN KEY (app_name, user_id, id) REFERENCES sessions(app_name, user_id, id) ON DELETE CASCADE
+    )`)
+	return err
+}
+
+// UpdateNavigation neither appends a chat event nor locks a running turn. A late
+// read receipt must not acknowledge newer activity or regress a newer receipt.
+func (s *Store) UpdateNavigation(ctx context.Context, app, user, id string, patch NavigationPatch) error {
+	var seen *int64
+	if patch.ReadThrough != nil {
+		ms := patch.ReadThrough.UnixMilli()
+		seen = &ms
+	}
+	result, err := s.db.ExecContext(ctx, `INSERT INTO session_navigation(app_name,user_id,id,pinned,archived,read_ms)
+        SELECT app_name,user_id,id,COALESCE(?,0),COALESCE(?,0),MIN(COALESCE(?,0),`+activityTimeExpression+`)
+        FROM sessions WHERE app_name=? AND user_id=? AND id=?
+        ON CONFLICT(app_name,user_id,id) DO UPDATE SET
+            pinned=COALESCE(?,pinned), archived=COALESCE(?,archived), read_ms=MAX(read_ms,excluded.read_ms)`,
+		patch.Pinned, patch.Archived, seen, app, user, id, patch.Pinned, patch.Archived)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return err
 }
 
 func (s *Store) List(ctx context.Context, query Query) (Page, error) {
@@ -107,12 +147,14 @@ func (s *Store) List(ctx context.Context, query Query) (Page, error) {
 	const projectExpression = `COALESCE(CAST(json_extract(state, '$.projectId') AS TEXT), '')`
 	const modelExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(state, '$.modelProvider') AS TEXT)), ''), '')`
 	const sourceExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(state, '$.source') AS TEXT)), ''), '')`
-	const starredExpression = `CASE WHEN json_extract(state, '$.starred') = 1 OR lower(CAST(json_extract(state, '$.starred') AS TEXT)) IN ('true', '1') THEN 1 ELSE 0 END`
-	statement := `
-		WITH candidates AS (
-			SELECT id, ` + projectExpression + ` AS project_id, ` + activityTimeExpression + ` AS activity_time, ` + titleExpression + ` AS title, ` + modelExpression + ` AS model, ` + sourceExpression + ` AS source, ` + starredExpression + ` AS starred
-			FROM sessions
-			WHERE app_name = ? AND user_id = ?`
+	flags, join := `0 AS pinned, 0 AS archived, 0 AS read_ms`, ""
+	if query.Navigation != nil {
+		flags = `COALESCE(n.pinned,0) AS pinned, COALESCE(n.archived,0) AS archived, COALESCE(n.read_ms,0) AS read_ms`
+		join = ` LEFT JOIN session_navigation n USING (app_name,user_id,id)`
+	}
+	statement := `WITH candidates AS (
+        SELECT id, ` + projectExpression + ` AS project_id, ` + activityTimeExpression + ` AS activity_time, ` + titleExpression + ` AS title, ` + modelExpression + ` AS model, ` + sourceExpression + ` AS source, ` + flags + `
+        FROM sessions` + join + ` WHERE app_name = ? AND user_id = ?`
 	args := []any{query.AppName, query.UserID}
 	if query.FilterProject {
 		statement += ` AND ` + projectExpression + ` = ?`
@@ -132,34 +174,36 @@ func (s *Store) List(ctx context.Context, query Query) (Page, error) {
 						AND events.session_id = sessions.id
 				))`
 	}
-	if query.After != nil {
-		statement += ` AND (` + activityTimeExpression + ` < ? OR (` + activityTimeExpression + ` = ? AND id < ?))`
-		activityMillis := query.After.UpdatedAt.UnixMilli()
-		args = append(args, activityMillis, activityMillis, query.After.ID)
-	}
-	if query.Before != nil {
-		statement += ` AND (` + activityTimeExpression + ` > ? OR (` + activityTimeExpression + ` = ? AND id > ?))`
-		activityMillis := query.Before.UpdatedAt.UnixMilli()
-		args = append(args, activityMillis, activityMillis, query.Before.ID)
-	}
-	order := `DESC`
-	if query.Before != nil {
-		order = `ASC`
-	}
-	statement += `
-		)
-		SELECT id, title, model, source, activity_time, starred, project_id
-		FROM candidates
-		WHERE (? = '' OR instr(lower(title), lower(?)) > 0)
-			AND (? = 0 OR starred = 1)
-		ORDER BY activity_time ` + order + `, id ` + order + `
-		LIMIT ?`
+	statement += `) SELECT id,title,model,source,activity_time,project_id,pinned,archived,(activity_time > read_ms)
+        FROM candidates WHERE (? = '' OR instr(lower(title),lower(?)) > 0)`
 	title := strings.TrimSpace(query.Title)
-	starredOnly := 0
-	if query.StarredOnly {
-		starredOnly = 1
+	args = append(args, title, title)
+	if nav := query.Navigation; nav != nil {
+		statement += ` AND archived = ?`
+		args = append(args, nav.Archived)
+		if nav.UnreadOnly {
+			statement += ` AND activity_time > read_ms`
+		}
 	}
-	args = append(args, title, title, starredOnly, query.Limit+1)
+	cursor, cmp, order := query.After, "<", " DESC"
+	if query.Before != nil {
+		cursor, cmp, order = query.Before, ">", " ASC"
+	}
+	if cursor != nil {
+		if query.Navigation != nil {
+			statement += ` AND (pinned,activity_time,id) ` + cmp + ` (?,?,?)`
+			args = append(args, cursor.Pinned)
+		} else {
+			statement += ` AND (activity_time,id) ` + cmp + ` (?,?)`
+		}
+		args = append(args, cursor.UpdatedAt.UnixMilli(), cursor.ID)
+	}
+	statement += ` ORDER BY `
+	if query.Navigation != nil {
+		statement += `pinned` + order + `,`
+	}
+	statement += `activity_time` + order + `,id` + order + ` LIMIT ?`
+	args = append(args, query.Limit+1)
 
 	rows, err := s.db.QueryContext(ctx, statement, args...)
 	if err != nil {
@@ -171,12 +215,10 @@ func (s *Store) List(ctx context.Context, query Query) (Page, error) {
 	for rows.Next() {
 		var item Item
 		var activityMillis int64
-		var starred int
-		if err := rows.Scan(&item.ID, &item.Title, &item.Model, &item.Source, &activityMillis, &starred, &item.ProjectID); err != nil {
+		if err := rows.Scan(&item.ID, &item.Title, &item.Model, &item.Source, &activityMillis, &item.ProjectID, &item.Pinned, &item.Archived, &item.Unread); err != nil {
 			return Page{}, fmt.Errorf("scan session page: %w", err)
 		}
 		item.UpdatedAt = time.UnixMilli(activityMillis).UTC()
-		item.Starred = starred != 0
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {

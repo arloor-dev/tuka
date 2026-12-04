@@ -103,7 +103,6 @@ pub struct SessionViewModel {
     pub title: String,
     pub model: String,
     pub source: String,
-    pub starred: bool,
     pub running: bool,
     pub workspace_roots: Vec<String>,
     pub turns: Vec<DisplayTurn>,
@@ -128,7 +127,6 @@ impl SessionViewModel {
         title: String,
         model: String,
         source: String,
-        starred: bool,
         running: bool,
         events: &[EventView],
     ) -> Self {
@@ -137,7 +135,6 @@ impl SessionViewModel {
             title,
             model,
             source,
-            starred,
             running,
             ..Self::default()
         };
@@ -240,6 +237,7 @@ impl SessionViewModel {
                 let verb = match tc.name.as_str() {
                     "shell" | "bash" | "bash_session" => "正在执行命令",
                     "browser_agent" => "正在使用浏览器子代理",
+                    "computer_agent" => "正在使用桌面操控子代理",
                     "Edit" => "正在编辑文件",
                     "Write" => "正在写入文件",
                     "Read" => "正在读取文件",
@@ -763,7 +761,6 @@ mod tests {
             "测试".into(),
             "deepseek".into(),
             "".into(),
-            false,
             false,
             &[user_ev, canonical],
         );

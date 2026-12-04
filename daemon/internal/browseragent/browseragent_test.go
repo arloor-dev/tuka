@@ -403,9 +403,18 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 	defer m.Close(context.Background())
 
 	subModel := &scriptedSubagentModel{}
+	var actions []string
+	var progressInvocation string
 	browserTool, err := NewTool(ToolConfig{
 		Manager: m,
 		Model:   subModel,
+		OnProgress: func(sid, inv, call string, step int, action string) {
+			if sid != "conv-1" || inv == "" || call != "parent-br-call" || step != len(actions)+1 {
+				t.Errorf("unexpected progress identity or sequence: %q %q %q %d", sid, inv, call, step)
+			}
+			progressInvocation = inv
+			actions = append(actions, action)
+		},
 	})
 	if err != nil {
 		t.Fatalf("NewTool: %v", err)
@@ -445,6 +454,10 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 		}
 	}
 
+	if strings.Join(actions, ",") != "open,snapshot" {
+		t.Fatalf("unexpected browser steps: %v", actions)
+	}
+
 	// Verify subagent ran multiple steps, fallback launched a visible window by default,
 	// and parent NEVER saw the verbose snapshot.
 	if launches.Load() != 1 {
@@ -473,12 +486,25 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get parent session: %v", err)
 	}
+	matchedProgress := false
 	for ev := range sessResp.Session.Events().All() {
+		if ev.InvocationID == progressInvocation && ev.Content != nil {
+			for _, part := range ev.Content.Parts {
+				if part.FunctionCall != nil && part.FunctionCall.ID == "parent-br-call" {
+					matchedProgress = true
+				}
+			}
+		}
 		raw, _ := json.Marshal(ev)
 		if strings.Contains(string(raw), "VERBOSE_SNAPSHOT_ONLY_IN_SUBAGENT") {
 			t.Fatalf("parent session event leaked subagent snapshot!")
 		}
 	}
+
+	if !matchedProgress {
+		t.Fatal("live progress did not match a parent tool call")
+	}
+	actions = nil
 
 	// Turn 2: follow-up in same conversation reuses the SAME Edge instance and closes after.
 	parentModel.closeAfter = true

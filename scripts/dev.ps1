@@ -3,7 +3,9 @@ $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 $DaemonDir = Join-Path $RootDir "daemon"
 $DesktopDir = Join-Path $RootDir "desktop"
+$ComputerWinDir = Join-Path $RootDir "computer-use\windows"
 $DaemonBin = Join-Path $DaemonDir "tukad.exe"
+$ComputerBin = Join-Path $ComputerWinDir "target\release\win-ctl.exe"
 
 Write-Host "[tuka] Building Go ADK v2 daemon (tukad.exe)..." -ForegroundColor Cyan
 Push-Location $DaemonDir
@@ -11,6 +13,17 @@ try {
     go build -o $DaemonBin ./cmd/tukad
 } finally {
     Pop-Location
+}
+
+if (Test-Path (Join-Path $ComputerWinDir "Cargo.toml")) {
+    Write-Host "[tuka] Building native computer-use controller (win-ctl.exe)..." -ForegroundColor Cyan
+    Push-Location $ComputerWinDir
+    try {
+        cargo build --release --bin win-ctl
+    } finally {
+        Pop-Location
+    }
+    $env:TUKA_COMPUTER_CTL_BIN = $ComputerBin
 }
 
 $env:TUKA_DAEMON_BIN = $DaemonBin

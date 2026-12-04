@@ -20,6 +20,8 @@ pub struct ModelInfo {
     pub supports_files: bool,
 }
 
+pub const TASK_PREVIEW_LIMIT: usize = 8;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionListItem {
@@ -33,7 +35,11 @@ pub struct SessionListItem {
     pub model: String,
     pub updated_at: String,
     #[serde(default)]
-    pub starred: bool,
+    pub unread: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,8 +60,6 @@ pub struct SessionSummary {
     pub event_count: i64,
     #[serde(default)]
     pub preview: String,
-    #[serde(default)]
-    pub starred: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

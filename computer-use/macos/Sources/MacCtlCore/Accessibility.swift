@@ -1,0 +1,415 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+public enum Accessibility {
+    public static let interactiveRoles: Set<String> = [
+        "AXButton",
+        "AXTextField",
+        "AXTextArea",
+        "AXSearchField",
+        "AXSecureTextField",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXSwitch",
+        "AXTab",
+        "AXLink",
+        "AXSlider",
+        "AXDisclosureTriangle",
+        "AXIncrementor",
+        "AXComboBox",
+        "AXCell",
+        "AXRow",
+        "AXSegmentedControl",
+    ]
+
+    public static let textRoles: Set<String> = [
+        "AXStaticText",
+        "AXHeading",
+    ]
+
+    private static var sessionDir: URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-ctl", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    public static func sessionFileURL(windowId: UInt32) -> URL {
+        sessionDir.appendingPathComponent("session-\(windowId).json")
+    }
+
+    public static func saveSnapshot(_ snapshot: SnapshotResult) {
+        let url = sessionFileURL(windowId: snapshot.window.windowId)
+        let data = JSONUtil.encode(snapshot, pretty: false).data(using: .utf8) ?? Data()
+        try? data.write(to: url, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    public static func loadSnapshot(windowId: UInt32) -> SnapshotResult? {
+        let url = sessionFileURL(windowId: windowId)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(SnapshotResult.self, from: data)
+    }
+
+    /// Captures a pruned Accessibility tree for `window` without activating the app,
+    /// assigns stable `@e1`, `@e2`... references, and caches them for subsequent commands.
+    public static func snapshot(
+        window: WindowInfo,
+        maxNodes: Int = 250,
+        maxDepth: Int = 16,
+        includeStaticText: Bool = true
+    ) throws -> SnapshotResult {
+        try Permissions.requireAccessibility()
+        let appEl = AXUIElementCreateApplication(window.pid)
+        guard let winEl = findAXWindow(appEl: appEl, target: window) else {
+            let empty = SnapshotResult(
+                window: window,
+                nodeCount: 0,
+                truncated: false,
+                nodes: [],
+                note: "未获取到该窗口的 AXUIElement 节点（可能是自绘 GPU 窗口或窗口尚未暴露辅助功能树），请结合 `screenshot --grid` 使用坐标操作。"
+            )
+            saveSnapshot(empty)
+            return empty
+        }
+
+        var nodes: [AxNode] = []
+        var truncated = false
+        var visited = 0
+        let maxVisited = 4000
+
+        func walk(_ el: AXUIElement, depth: Int, path: [Int]) {
+            if nodes.count >= maxNodes || visited >= maxVisited {
+                truncated = true
+                return
+            }
+            if depth > maxDepth { return }
+            visited += 1
+
+            let role = stringAttr(el, kAXRoleAttribute) ?? ""
+            let subrole = stringAttr(el, kAXSubroleAttribute)
+            let title = cleanText(stringAttr(el, kAXTitleAttribute))
+            let desc = cleanText(stringAttr(el, kAXDescriptionAttribute))
+            let help = cleanText(stringAttr(el, kAXHelpAttribute))
+            let label = desc ?? help
+            let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+            let rawValue = isSecure ? "<redacted>" : cleanValue(el)
+            let enabled = boolAttr(el, kAXEnabledAttribute) ?? true
+            let focused = boolAttr(el, kAXFocusedAttribute) ?? false
+            let actions = actionNames(el)
+
+            let frameAbs = elementFrame(el)
+            let relFrame: RectDTO? = frameAbs.map { abs in
+                RectDTO(
+                    x: abs.origin.x - window.bounds.x,
+                    y: abs.origin.y - window.bounds.y,
+                    w: abs.size.width,
+                    h: abs.size.height
+                )
+            }
+
+            let isInteractive = interactiveRoles.contains(role)
+                || actions.contains("AXPress")
+                || actions.contains("AXConfirm")
+            let isUsefulText = includeStaticText
+                && textRoles.contains(role)
+                && ((title?.isEmpty == false) || (rawValue?.isEmpty == false))
+
+            if depth > 0, (isInteractive || isUsefulText), let rf = relFrame, rf.w >= 2, rf.h >= 2 {
+                // Skip elements completely outside window bounds (virtualized offscreen rows).
+                let insideWindow = (rf.x + rf.w) > -4 && rf.x < (window.bounds.w + 4)
+                    && (rf.y + rf.h) > -4 && rf.y < (window.bounds.h + 4)
+                if insideWindow {
+                    let ref = "@e\(nodes.count + 1)"
+                    nodes.append(AxNode(
+                        ref: ref,
+                        role: role,
+                        subrole: subrole,
+                        title: title,
+                        description: label,
+                        value: rawValue,
+                        enabled: enabled,
+                        focused: focused,
+                        actions: actions.filter { $0 != "AXShowMenu" || isInteractive },
+                        frame: rf,
+                        axPath: path
+                    ))
+                }
+            }
+
+            let children = childElements(el)
+            for (idx, child) in children.enumerated() {
+                if nodes.count >= maxNodes || visited >= maxVisited {
+                    truncated = true
+                    break
+                }
+                walk(child, depth: depth + 1, path: path + [idx])
+            }
+        }
+
+        walk(winEl, depth: 0, path: [])
+
+        let note: String? = nodes.isEmpty
+            ? "该窗口未暴露交互式 AX 控件节点（常见于 Metal/Canvas/GPUI 自绘界面），建议搭配 `screenshot --grid` 使用坐标点击或 `key` 快捷键。"
+            : nil
+
+        let result = SnapshotResult(
+            window: window,
+            nodeCount: nodes.count,
+            truncated: truncated,
+            nodes: nodes,
+            note: note
+        )
+        saveSnapshot(result)
+        return result
+    }
+
+    /// Resolves a `@eN` reference from cached snapshot (refreshing once if needed) to both its metadata and live AXUIElement.
+    public static func resolveRef(
+        _ ref: String,
+        window: WindowInfo
+    ) throws -> (node: AxNode, element: AXUIElement) {
+        try Permissions.requireAccessibility()
+        let normalized = ref.hasPrefix("@") ? ref : "@\(ref)"
+        var cached = loadSnapshot(windowId: window.windowId)
+        if cached == nil {
+            cached = try snapshot(window: window)
+        }
+        guard let snap = cached, let node = snap.nodes.first(where: { $0.ref == normalized }) else {
+            throw MacCtlError(
+                "ref_not_found",
+                "未找到控件引用 \(normalized)。请先对 windowId=\(window.windowId) 执行 `mac-ctl snapshot`。"
+            )
+        }
+
+        let appEl = AXUIElementCreateApplication(window.pid)
+        guard let winEl = findAXWindow(appEl: appEl, target: window) else {
+            throw MacCtlError("ax_window_not_found", "无法定位窗口的 AXUIElement 根节点。")
+        }
+
+        // Fast path: follow stored child-index path and verify role matches.
+        if let direct = elementAtPath(winEl, path: node.axPath) {
+            let liveRole = stringAttr(direct, kAXRoleAttribute) ?? ""
+            let liveTitle = cleanText(stringAttr(direct, kAXTitleAttribute))
+            if liveRole == node.role && (node.title == nil || liveTitle == node.title) {
+                return (node, direct)
+            }
+        }
+
+        // Fallback: search live tree for matching (role, title/description, nearest frame).
+        if let matched = findMatchingElement(winEl: winEl, targetNode: node, window: window) {
+            return (node, matched)
+        }
+
+        throw MacCtlError(
+            "stale_ref",
+            "控件 \(normalized) (\(node.role) \(node.title ?? "")) 在界面中已失效，请重新运行 `snapshot`。"
+        )
+    }
+
+    /// Performs true background semantic press (`AXPress`, fallback `AXConfirm` / `AXPick`).
+    public static func performPress(element: AXUIElement) -> Bool {
+        let actions = actionNames(element)
+        let preferred = ["AXPress", "AXConfirm", "AXPick", "AXOpen"]
+        for act in preferred where actions.contains(act) {
+            if AXUIElementPerformAction(element, act as CFString) == .success {
+                return true
+            }
+        }
+        // Try kAXPressAction directly even if actions list omitted it.
+        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+
+    /// Performs true background text fill via `kAXValueAttribute` (falls back to `AXSelectedText` if supported).
+    public static func performFill(element: AXUIElement, text: String) -> Bool {
+        var settable: DarwinBoolean = false
+        let err = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
+        if err == .success && settable.boolValue {
+            if AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+                return true
+            }
+        }
+        // Some AppKit text views accept AXValue even if settable check returns false; try once.
+        if AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+            return true
+        }
+        return false
+    }
+
+    /// Raises the specific AXWindow without necessarily switching spaces.
+    public static func raiseWindow(window: WindowInfo) {
+        let appEl = AXUIElementCreateApplication(window.pid)
+        if let winEl = findAXWindow(appEl: appEl, target: window) {
+            _ = AXUIElementPerformAction(winEl, kAXRaiseAction as CFString)
+        }
+    }
+
+    // MARK: - Private AX Helpers
+
+    public static func findAXWindow(appEl: AXUIElement, target: WindowInfo) -> AXUIElement? {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value)
+        guard err == .success, let list = value as? [AXUIElement], !list.isEmpty else {
+            // Fallback to focused window.
+            var focused: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+               let f = focused
+            {
+                return (f as! AXUIElement)
+            }
+            return nil
+        }
+
+        // 1. Best match by frame proximity + title.
+        var best: (el: AXUIElement, score: Double)?
+        for win in list {
+            var score = 0.0
+            if let f = elementFrame(win) {
+                let dx = abs(f.origin.x - target.bounds.x)
+                let dy = abs(f.origin.y - target.bounds.y)
+                let dw = abs(f.size.width - target.bounds.w)
+                let dh = abs(f.size.height - target.bounds.h)
+                let delta = dx + dy + dw + dh
+                if delta <= 8.0 {
+                    score += 100.0 - delta
+                } else {
+                    score += max(0.0, 40.0 - delta / 20.0)
+                }
+            }
+            let title = stringAttr(win, kAXTitleAttribute) ?? ""
+            if !target.title.isEmpty && title == target.title {
+                score += 50.0
+            }
+            if best == nil || score > best!.score {
+                best = (win, score)
+            }
+        }
+        return best?.el ?? list.first
+    }
+
+    private static func elementAtPath(_ root: AXUIElement, path: [Int]) -> AXUIElement? {
+        var cur = root
+        for idx in path {
+            let children = childElements(cur)
+            guard idx >= 0 && idx < children.count else { return nil }
+            cur = children[idx]
+        }
+        return cur
+    }
+
+    private static func findMatchingElement(
+        winEl: AXUIElement,
+        targetNode: AxNode,
+        window: WindowInfo
+    ) -> AXUIElement? {
+        var best: (el: AXUIElement, dist: Double)?
+        var visited = 0
+
+        func search(_ el: AXUIElement, depth: Int) {
+            if depth > 16 || visited > 3000 { return }
+            visited += 1
+            let role = stringAttr(el, kAXRoleAttribute) ?? ""
+            if role == targetNode.role {
+                let title = cleanText(stringAttr(el, kAXTitleAttribute))
+                let desc = cleanText(stringAttr(el, kAXDescriptionAttribute))
+                let titleMatch = targetNode.title == nil || title == targetNode.title
+                let descMatch = targetNode.description == nil || desc == targetNode.description
+                if titleMatch && descMatch {
+                    var dist = 0.0
+                    if let f = elementFrame(el) {
+                        let rx = f.origin.x - window.bounds.x
+                        let ry = f.origin.y - window.bounds.y
+                        dist = abs(rx - targetNode.frame.x) + abs(ry - targetNode.frame.y)
+                    }
+                    if best == nil || dist < best!.dist {
+                        best = (el, dist)
+                    }
+                }
+            }
+            for child in childElements(el) {
+                search(child, depth: depth + 1)
+            }
+        }
+
+        search(winEl, depth: 0)
+        return best?.el
+    }
+
+    private static func childElements(_ el: AXUIElement) -> [AXUIElement] {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &value)
+        if err == .success, let arr = value as? [AXUIElement] {
+            return arr
+        }
+        return []
+    }
+
+    private static func stringAttr(_ el: AXUIElement, _ attr: String) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &value) == .success,
+              let str = value as? String
+        else { return nil }
+        return str
+    }
+
+    private static func boolAttr(_ el: AXUIElement, _ attr: String) -> Bool? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &value) == .success else { return nil }
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.boolValue }
+        return nil
+    }
+
+    private static func actionNames(_ el: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success,
+              let arr = names as? [String]
+        else { return [] }
+        return arr
+    }
+
+    private static func cleanText(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        if trimmed.count > 120 {
+            return String(trimmed.prefix(120)) + "…"
+        }
+        return trimmed
+    }
+
+    private static func cleanValue(_ el: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &value) == .success,
+              let value
+        else { return nil }
+        if let s = value as? String {
+            return cleanText(s)
+        }
+        if let n = value as? NSNumber {
+            return n.stringValue
+        }
+        return nil
+    }
+
+    private static func elementFrame(_ el: AXUIElement) -> CGRect? {
+        var posVal: CFTypeRef?
+        var sizeVal: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posVal) == .success,
+              AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeVal) == .success,
+              let posRef = posVal,
+              let sizeRef = sizeVal
+        else { return nil }
+
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posRef as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &sz)
+        else { return nil }
+        return CGRect(origin: pt, size: sz)
+    }
+}

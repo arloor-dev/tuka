@@ -26,7 +26,6 @@ import (
 	"github.com/glebarez/sqlite"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
@@ -39,6 +38,10 @@ type sessionCatalogFunc func(context.Context, sessioncatalog.Query) (sessioncata
 
 func (f sessionCatalogFunc) List(ctx context.Context, query sessioncatalog.Query) (sessioncatalog.Page, error) {
 	return f(ctx, query)
+}
+
+func (sessionCatalogFunc) UpdateNavigation(context.Context, string, string, string, sessioncatalog.NavigationPatch) error {
+	panic("unexpected navigation update")
 }
 
 type countingSessionService struct {
@@ -224,20 +227,20 @@ func TestListSessionsUsesCursorPaginationAndTitleSearch(t *testing.T) {
 	}
 }
 
-func TestListSessionsPassesStarredFilterToCatalog(t *testing.T) {
+func TestListSessionsPassesUnreadFilterToCatalog(t *testing.T) {
 	callCount := 0
 	server, _ := testServer(t, func(cfg *Config) {
 		cfg.SessionCatalog = sessionCatalogFunc(func(_ context.Context, query sessioncatalog.Query) (sessioncatalog.Page, error) {
 			callCount++
-			if !query.StarredOnly || query.Title != "芯片" || query.Limit != 20 {
+			if !query.Navigation.UnreadOnly || query.Title != "芯片" || query.Limit != 20 {
 				t.Fatalf("query = %#v", query)
 			}
 			return sessioncatalog.Page{Items: []sessioncatalog.Item{
-				{ID: "starred-1", Title: "芯片研究", Starred: true, UpdatedAt: time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)},
+				{ID: "unread-1", Title: "芯片研究", Unread: true, UpdatedAt: time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)},
 			}, HasMore: false}, nil
 		})
 	})
-	request := httptest.NewRequest(http.MethodGet, "/api/chat/sessions?limit=20&q=%E8%8A%AF%E7%89%87&starred=true", nil)
+	request := httptest.NewRequest(http.MethodGet, "/api/chat/sessions?limit=20&q=%E8%8A%AF%E7%89%87&unread=true", nil)
 	setTestIdentity(request, "test-user")
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, request)
@@ -250,96 +253,63 @@ func TestListSessionsPassesStarredFilterToCatalog(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &page); err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Sessions) != 1 || page.Sessions[0]["id"] != "starred-1" || page.Sessions[0]["starred"] != true {
+	if len(page.Sessions) != 1 || page.Sessions[0]["id"] != "unread-1" || page.Sessions[0]["unread"] != true {
 		t.Fatalf("sessions = %#v", page.Sessions)
 	}
 }
 
-func TestSessionStarToggleUpdatesState(t *testing.T) {
-	server, sessions := testServer(t)
-	if _, err := sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-star", State: map[string]any{sessionTitleKey: "待收藏"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	star := httptest.NewRequest(http.MethodPatch, "/api/chat/sessions/session-star", strings.NewReader(`{"starred":true}`))
-	setTestIdentity(star, "owner")
-	starRecorder := httptest.NewRecorder()
-	server.ServeHTTP(starRecorder, star)
-	if starRecorder.Code != http.StatusOK || !strings.Contains(starRecorder.Body.String(), `"starred":true`) {
-		t.Fatalf("star status = %d, body = %s", starRecorder.Code, starRecorder.Body.String())
-	}
-
-	list := httptest.NewRequest(http.MethodGet, "/api/chat/sessions", nil)
-	setTestIdentity(list, "owner")
-	listRecorder := httptest.NewRecorder()
-	server.ServeHTTP(listRecorder, list)
-	if listRecorder.Code != http.StatusOK || !strings.Contains(listRecorder.Body.String(), `"starred":true`) {
-		t.Fatalf("list status = %d, body = %s", listRecorder.Code, listRecorder.Body.String())
-	}
-
-	unstar := httptest.NewRequest(http.MethodPatch, "/api/chat/sessions/session-star", strings.NewReader(`{"starred":false}`))
-	setTestIdentity(unstar, "owner")
-	unstarRecorder := httptest.NewRecorder()
-	server.ServeHTTP(unstarRecorder, unstar)
-	if unstarRecorder.Code != http.StatusOK || strings.Contains(unstarRecorder.Body.String(), `"starred":true`) {
-		t.Fatalf("unstar status = %d, body = %s", unstarRecorder.Code, unstarRecorder.Body.String())
-	}
-}
-
-func TestSessionStarToggleKeepsConversationUpdatedAt(t *testing.T) {
-	services, err := runtime.NewPersistentServices(context.Background(), filepath.Join(t.TempDir(), "sessions.db"))
+func TestSessionNavigationRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	services, err := runtime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = services.Close() })
-
-	conversationAt := time.Date(2026, 8, 29, 12, 0, 0, 123_000_000, time.UTC)
-	created, err := services.Sessions.Create(
-		platform.WithTimeProvider(context.Background(), func() time.Time { return conversationAt.Add(-time.Minute) }),
-		&session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "session-star-time"},
-	)
+	defer services.Close()
+	server, _ := testServer(t, func(cfg *Config) { cfg.Sessions = services.Sessions; cfg.SessionCatalog = services.Catalog })
+	_, err = services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "task"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	conversationContext := platform.WithTimeProvider(context.Background(), func() time.Time { return conversationAt })
-	conversation := session.NewEvent(conversationContext, "conversation-turn")
-	conversation.Author = "user"
-	if err := services.Sessions.AppendEvent(conversationContext, created.Session, conversation); err != nil {
-		t.Fatal(err)
+	request := func(method, path, body, user string, status int) []byte {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/chat/sessions"+path, strings.NewReader(body))
+		setTestIdentity(req, user)
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s %s: %d %s", method, path, rec.Code, rec.Body.String())
+		}
+		return rec.Body.Bytes()
 	}
-
-	fake := blockingAgent(t, "unused_agent", make(chan struct{}), make(chan struct{}), func(func(*session.Event, error) bool, agent.InvocationContext) {})
-	server := serverWithAgent(t, fake, services.Sessions)
-	metadataAt := conversationAt.Add(time.Minute)
-	request := httptest.NewRequest(http.MethodPatch, "/api/chat/sessions/session-star-time", strings.NewReader(`{"starred":true}`))
-	request = request.WithContext(platform.WithTimeProvider(request.Context(), func() time.Time { return metadataAt }))
-	setTestIdentity(request, "owner")
-	recorder := httptest.NewRecorder()
-	server.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	list := func(path string) []SessionListItem {
+		t.Helper()
+		var page struct{ Sessions []SessionListItem }
+		if err := json.Unmarshal(request("GET", path, "", "owner", 200), &page); err != nil {
+			t.Fatal(err)
+		}
+		return page.Sessions
 	}
-	var response struct {
-		Session SessionSummary `json:"session"`
+	items := list("?limit=8")
+	if len(items) != 1 || !items[0].Unread {
+		t.Fatal(items)
 	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-		t.Fatal(err)
+	updated := items[0].UpdatedAt
+	request("PATCH", "/task/navigation", `{"archived":true}`, "stranger", 404)
+	request("PATCH", "/task/navigation", `{"pinned":true,"archived":true}`, "owner", 204)
+	if items := list("?limit=8"); len(items) != 0 {
+		t.Fatal(items)
 	}
-	if !response.Session.Starred || response.Session.UpdatedAt != formatSessionActivityTime(conversationAt) {
-		t.Fatalf("session = %#v, want starred at %s", response.Session, formatSessionActivityTime(conversationAt))
+	if items := list("?archived=true"); len(items) != 1 || !items[0].Pinned || !items[0].Archived || items[0].UpdatedAt != updated {
+		t.Fatal(items)
 	}
-
-	stored, err := services.Sessions.Get(context.Background(), &session.GetRequest{
-		AppName: "tuke", UserID: "owner", SessionID: "session-star-time",
-	})
-	if err != nil {
-		t.Fatal(err)
+	request("PATCH", "/task/navigation", `{"readThrough":"`+updated+`","archived":false}`, "owner", 204)
+	if items := list("?unread=true"); len(items) != 0 {
+		t.Fatal(items)
 	}
-	if !stored.Session.LastUpdateTime().Equal(metadataAt) {
-		t.Fatalf("ADK update time = %s, want metadata time %s", stored.Session.LastUpdateTime(), metadataAt)
+	if items := list("?limit=8"); len(items) != 1 || !items[0].Pinned || items[0].Archived || items[0].Unread {
+		t.Fatal(items)
 	}
+	request("GET", "?unread=invalid", "", "owner", 400)
 }
 
 func TestLegacySessionListDoesNotLoadSessionDetails(t *testing.T) {

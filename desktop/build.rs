@@ -1,0 +1,18 @@
+fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=tuka.rc");
+        println!("cargo:rerun-if-changed=assets/tuka.ico");
+        embed_resource::compile_for("tuka.rc", ["tuka"], embed_resource::NONE)
+            .manifest_required()
+            .expect("embed the Tuka window and executable icon");
+    }
+
+    // GPUI's unoptimized Windows layout and rendering frames exceed the default
+    // MSVC main-thread stack during initial workspace rendering.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("PROFILE").as_deref() == Ok("debug")
+    {
+        println!("cargo:rustc-link-arg-bin=tuka=/STACK:16777216");
+    }
+}

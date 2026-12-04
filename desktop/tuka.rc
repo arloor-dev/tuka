@@ -1,0 +1,2 @@
+// GPUI loads icon group 1 when registering its Windows window class.
+1 ICON "assets/tuka.ico"

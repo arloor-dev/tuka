@@ -90,6 +90,8 @@ type ToolsConfig struct {
 	Shell          bool
 	BrowserAgent   bool
 	Browser        BrowserToolsConfig
+	ComputerAgent  bool
+	Computer       ComputerToolsConfig
 	SkillsDir      string
 	RequiredSkills []string
 }
@@ -101,6 +103,10 @@ type BrowserToolsConfig struct {
 	UserDataDir      string
 	AgentBrowserBin  string
 	RelayAddr        string
+}
+
+type ComputerToolsConfig struct {
+	ControlBin string
 }
 
 type MemoryConfig struct {

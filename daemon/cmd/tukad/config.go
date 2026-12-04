@@ -208,6 +208,10 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 				AgentBrowserBin:  getenv("TUKA_AGENT_BROWSER_BIN"),
 				RelayAddr:        getenv("TUKA_BROWSER_RELAY_ADDR"),
 			},
+			ComputerAgent: true,
+			Computer: harness.ComputerToolsConfig{
+				ControlBin: getenv("TUKA_COMPUTER_CTL_BIN"),
+			},
 			SkillsDir: builtinSkillsDir,
 		},
 		HTTP: harness.HTTPConfig{

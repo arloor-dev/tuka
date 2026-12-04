@@ -480,6 +480,13 @@ func TestCDPRelayWaitConnectedAndReadTimeout(t *testing.T) {
 	}
 	defer silentWS.Close()
 
+	// Dial may return before the relay has registered the upgraded connection.
+	connectedCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if !relay.WaitConnected(connectedCtx) {
+		t.Fatal("relay did not register silent extension")
+	}
+
 	if !relay.EverConnected() {
 		t.Fatal("expected EverConnected() == true")
 	}

@@ -1,9 +1,13 @@
 use crate::api::client::ApiClient;
+use crate::api::types::UsageView;
+use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem};
 use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id,
 };
-use crate::ui::markdown_view::{build_inline_diff_lines, render_diff_lines, render_markdown_doc};
+use crate::ui::markdown_view::{
+    build_inline_diff_lines, render_compact_markdown_doc, render_diff_lines, render_markdown_doc,
+};
 use gpui::{
     AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px,
@@ -12,28 +16,114 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
+use reqwest::Url;
 use std::collections::HashSet;
 use std::rc::Rc;
 
 pub struct ChatEmptyStateContext {
     pub project_name: String,
     pub primary_root: String,
-    pub git_branch: String,
-    pub git_dirty_count: usize,
-    pub rules_count: usize,
-    pub skills_count: usize,
     pub has_models: bool,
     pub models_loading: bool,
 }
 
 pub struct ChatTimelineCallbacks {
+    pub latest_steps: std::collections::HashMap<(String, String), String>,
+    pub selected_agent: Option<(String, String)>,
+    pub running: bool,
+    pub on_open_agent: Rc<dyn Fn(String, String, &mut App)>,
     pub on_toggle_thinking: Rc<dyn Fn(String, &mut App)>,
     pub on_toggle_tool: Rc<dyn Fn(String, &mut App)>,
     pub on_rollback: Rc<dyn Fn(String, &mut App)>,
-    pub on_quick_prompt: Rc<dyn Fn(String, &mut App)>,
     pub on_open_settings: Rc<dyn Fn(&mut App)>,
-    pub on_open_projects: Rc<dyn Fn(&mut App)>,
+    pub on_open_projects: Rc<dyn Fn(&mut gpui::Window, &mut App)>,
     pub on_inspect_file: Rc<dyn Fn(String, &mut App)>,
+}
+
+/// Formats token counts compactly for UI display (e.g. `3.95M`, `144.7k`, `820`).
+pub fn format_compact_tokens(tokens: i32) -> String {
+    let n = i64::from(tokens);
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Formats a URL cleanly for compact UI badges by stripping noisy query params.
+pub fn format_short_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            let host = host.strip_prefix("www.").unwrap_or(host);
+            let path = parsed.path().trim_end_matches('/');
+            if path.is_empty() || path == "/" {
+                return host.to_string();
+            }
+            let combined = format!("{host}{path}");
+            if combined.chars().count() > 48 {
+                let prefix: String = combined.chars().take(46).collect();
+                return format!("{prefix}…");
+            }
+            return combined;
+        }
+    }
+    if trimmed.chars().count() > 48 {
+        let prefix: String = trimmed.chars().take(46).collect();
+        format!("{prefix}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Strips noisy PowerShell UTF-8 encoding boilerplate from collapsed shell command previews
+/// so users immediately see the actual command being executed.
+pub fn clean_shell_preview(cmd: &str) -> String {
+    let mut s = cmd.trim();
+    loop {
+        let before = s;
+        for prefix in [
+            "$ErrorActionPreference='Stop';",
+            "$ErrorActionPreference = 'Stop';",
+            "$env:PYTHONUTF8=1;",
+            "$env:PYTHONUTF8 = 1;",
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new();",
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new();",
+            "[Console]::InputEncoding=[Text.UTF8Encoding]::new();",
+            "$OutputEncoding=[Text.UTF8Encoding]::new();",
+            "$OutputEncoding = [Text.UTF8Encoding]::new();",
+            "chcp 65001 > $null;",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+            }
+        }
+        // Also strip generic "[Console]::OutputEncoding=...;" prefix variants
+        if s.starts_with("[Console]::OutputEncoding=") || s.starts_with("$OutputEncoding=") {
+            if let Some(idx) = s.find(';') {
+                s = s[idx + 1..].trim_start();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    let first_line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && *l != "@'" && *l != "@\"")
+        .unwrap_or(cmd.trim());
+    let cleaned = first_line.trim();
+    if cleaned.is_empty() {
+        cmd.lines().next().unwrap_or("").trim().to_string()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 pub fn render_chat_timeline(
@@ -54,19 +144,42 @@ pub fn render_chat_timeline(
         .w_full()
         .max_w(px(900.))
         .mx_auto()
-        .gap_3()
+        .gap_2()
         .px_6()
-        .pt_5()
+        .pt_4()
         .pb_8();
 
     let mut prev_was_assistant = false;
+    let mut group_usage = UsageView::default();
     for (turn_idx, turn) in vm.turns.iter().enumerate() {
+        if turn.is_user() {
+            group_usage = UsageView::default();
+        } else if let Some(u) = &turn.usage {
+            group_usage.input_tokens += u.input_tokens;
+            group_usage.output_tokens += u.output_tokens;
+            group_usage.thinking_tokens += u.thinking_tokens;
+            group_usage.cached_tokens += u.cached_tokens;
+            group_usage.cache_write_tokens += u.cache_write_tokens;
+            group_usage.total_tokens += u.total_tokens;
+        }
         let show_assistant_header = !turn.is_user() && !prev_was_assistant;
+        let is_last_in_group = !turn.is_user()
+            && vm
+                .turns
+                .get(turn_idx + 1)
+                .map(|next| next.is_user())
+                .unwrap_or(true);
+        let turn_group_usage = if is_last_in_group && group_usage.total_tokens > 0 {
+            Some(group_usage.clone())
+        } else {
+            None
+        };
         list = list.child(render_turn(
             turn_idx,
             total_turns,
             turn,
             show_assistant_header,
+            turn_group_usage.as_ref(),
             vm.workspace_roots
                 .first()
                 .map(String::as_str)
@@ -91,144 +204,62 @@ pub fn render_empty_workbench(
     let theme = cx.theme();
 
     let on_projects = callbacks.on_open_projects.clone();
-    let mut pills = h_flex()
-        .id("empty-context-pills")
-        .role(Role::Group)
-        .aria_label("当前工作区概况")
-        .flex_wrap()
-        .gap_2()
-        .items_center();
-    pills = pills.child(
-        h_flex()
-            .id("empty-pill-project")
-            .role(Role::Status)
-            .aria_label(format!("当前项目：{}", ctx.project_name))
-            .items_center()
-            .gap_1p5()
-            .px_2p5()
-            .py_1()
-            .rounded_md()
-            .bg(theme.secondary)
-            .border_1()
-            .border_color(theme.border)
-            .text_xs()
-            .child(
-                Icon::new(IconName::FolderOpen)
-                    .xsmall()
-                    .text_color(theme.primary),
-            )
-            .child(div().font_medium().child(ctx.project_name.clone())),
-    );
-
-    if !ctx.git_branch.is_empty() {
-        let dirty_suffix = if ctx.git_dirty_count > 0 {
-            format!(" · {} 改动", ctx.git_dirty_count)
-        } else {
-            " · 无改动".into()
-        };
-        let git_spoken = if ctx.git_dirty_count > 0 {
-            format!(
-                "Git 分支 {}，{} 处未提交改动",
-                ctx.git_branch, ctx.git_dirty_count
-            )
-        } else {
-            format!("Git 分支 {}，工作树干净", ctx.git_branch)
-        };
-        pills = pills.child(
-            h_flex()
-                .id("empty-pill-git")
-                .role(Role::Status)
-                .aria_label(git_spoken)
-                .items_center()
-                .gap_1p5()
-                .px_2p5()
-                .py_1()
-                .rounded_md()
-                .bg(theme.secondary)
-                .border_1()
-                .border_color(theme.border)
-                .text_xs()
-                .font_family(theme.mono_font_family.clone())
-                .child(Icon::new(IconName::GitBranch).xsmall().text_color(
-                    if ctx.git_dirty_count > 0 {
-                        theme.warning
-                    } else {
-                        theme.success
-                    },
-                ))
-                .child(format!("{}{dirty_suffix}", ctx.git_branch)),
-        );
-    }
-
-    let rules_text = format!("{} 规则 · {} 技能", ctx.rules_count, ctx.skills_count);
-    pills = pills.child(
-        h_flex()
-            .id("empty-pill-rules")
-            .role(Role::Status)
-            .aria_label(format!(
-                "已加载 {} 条规则，{} 个本地技能",
-                ctx.rules_count, ctx.skills_count
-            ))
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme.muted.opacity(0.45))
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(Icon::new(IconName::BookOpen).xsmall())
-            .child(rules_text),
-    );
-
     let root_text = if ctx.primary_root.is_empty() {
-        "尚未绑定本地项目目录".to_string()
+        "未选择项目目录".to_string()
     } else {
         abbreviate_home(&ctx.primary_root)
     };
-
     let mut container = v_flex()
         .id("chat-empty-workbench")
         .accessibility_id("tuka.chat.empty")
         .role(Role::Region)
-        .aria_label("Tuka Coding Agent 工作台")
+        .aria_label("任务工作台")
         .w_full()
         .max_w(px(900.))
         .mx_auto()
         .px_6()
-        .py_6()
+        .py_8()
         .gap_5()
         .child(
             v_flex()
                 .gap_2()
                 .child(
-                    a11y_heading("empty-workbench-title", 2, "开始新任务")
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.primary)
+                        .child(Icon::new(IconName::FolderOpen).small())
+                        .child(
+                            a11y_label("empty-pill-project", ctx.project_name.clone()).truncate(),
+                        ),
+                )
+                .child(
+                    a11y_heading("empty-workbench-title", 2, "今天想完成什么？")
                         .text_3xl()
                         .font_semibold(),
                 )
                 .child(
                     h_flex()
-                        .gap_2()
-                        .flex_wrap()
                         .items_center()
-                        .child(
-                            Icon::new(IconName::FolderOpen)
-                                .small()
-                                .text_color(theme.info),
-                        )
+                        .gap_2()
+                        .min_w_0()
                         .child(
                             a11y_label("empty-workbench-root", root_text)
+                                .truncate()
                                 .text_sm()
                                 .text_color(theme.muted_foreground),
                         )
                         .child(
                             Button::new("empty-manage-projects")
                                 .accessibility_id("tuka.chat.empty.manage-projects")
-                                .accessibility_label("添加项目目录")
+                                .accessibility_label("配置项目目录")
+                                .tooltip("配置项目目录")
                                 .ghost()
                                 .small()
-                                .label("添加目录")
-                                .on_click(move |_, _, cx| on_projects(cx)),
+                                .icon(Icon::new(IconName::Pencil).xsmall())
+                                .on_click(move |_, window, cx| on_projects(window, cx)),
                         ),
                 ),
         );
@@ -291,93 +322,7 @@ pub fn render_empty_workbench(
         );
     }
 
-    let quick_tasks: [(&str, IconName, &str, &str, &str); 4] = [
-        (
-            "qt-arch",
-            IconName::Compass,
-            "梳理仓库架构",
-            "了解目录结构、入口和模块边界",
-            "请先检查当前工作区的目录结构、入口文件和关键模块，给我一份简明的架构说明和开发约定总结。",
-        ),
-        (
-            "qt-review",
-            IconName::FileDiff,
-            "审查当前 Git 变更",
-            "检查未提交的改动与潜在缺陷",
-            "请检查当前工作区的 git status 和 git diff，逐文件做一次严格的代码审查，指出潜在 bug、边界条件和改进建议。",
-        ),
-        (
-            "qt-test",
-            IconName::FlaskConical,
-            "运行测试并定位失败",
-            "运行测试套件并分析失败原因",
-            "请识别当前项目的构建与测试命令并运行测试套件，如有失败请定位根因并修复验证。",
-        ),
-        (
-            "qt-fix",
-            IconName::Bug,
-            "排查并修复问题",
-            "从报错信息或异常行为开始排查",
-            "请帮我排查并修复以下问题（先阅读相关代码并定位根因，再修改并运行验证）：\n",
-        ),
-    ];
-
-    let mut cards = h_flex().w_full().flex_wrap().gap_2();
-    for (id, icon, title, subtitle, prompt) in quick_tasks {
-        let cb_click = callbacks.on_quick_prompt.clone();
-        let cb_key = callbacks.on_quick_prompt.clone();
-        let prompt_click = prompt.to_string();
-        let prompt_key = prompt.to_string();
-        let ring = theme.ring;
-        let card = h_flex()
-            .id(named_id(SharedString::from(id)))
-            .accessibility_id(format!("tuka.chat.quick.{id}"))
-            .role(Role::Button)
-            .aria_label(title)
-            .aria_description(subtitle)
-            .focusable()
-            .tab_stop(true)
-            .items_center()
-            .min_w_0()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .rounded_lg()
-            .bg(theme.popover)
-            .border_1()
-            .border_color(theme.border)
-            .cursor_pointer()
-            .focus_visible(move |s| s.border_color(ring))
-            .hover(|s| {
-                s.border_color(theme.primary.opacity(0.65))
-                    .bg(theme.secondary.opacity(0.5))
-            })
-            .on_click(move |_, _, cx| cb_click(prompt_click.clone(), cx))
-            .on_key_down(move |event, _, cx| {
-                if is_activation_key(event) {
-                    cx.stop_propagation();
-                    cb_key(prompt_key.clone(), cx);
-                }
-            })
-            .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
-            .child(div().text_sm().child(title));
-        cards = cards.child(card);
-    }
-
-    container = container.child(pills).child(composer).child(
-        v_flex()
-            .gap_3()
-            .id("empty-quick-tasks")
-            .role(Role::Group)
-            .aria_label("任务模板")
-            .child(
-                a11y_heading("empty-quick-tasks-heading", 3, "从模板开始")
-                    .text_sm()
-                    .font_semibold(),
-            )
-            .child(cards),
-    );
-    container.into_any_element()
+    container.child(composer).into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -386,6 +331,7 @@ fn render_turn(
     total_turns: usize,
     turn: &DisplayTurn,
     show_assistant_header: bool,
+    group_usage: Option<&UsageView>,
     workspace_root: &str,
     api: &ApiClient,
     expanded_thinking: &HashSet<String>,
@@ -398,8 +344,10 @@ fn render_turn(
     if turn.is_user() {
         let mut bubble = v_flex()
             .w_full()
-            .rounded_lg()
-            .bg(theme.muted)
+            .rounded_xl()
+            .border_1()
+            .border_color(theme.primary.opacity(0.18))
+            .bg(theme.accent.opacity(0.55))
             .px_4()
             .py_3()
             .gap_2();
@@ -613,7 +561,7 @@ fn render_turn(
                     .child(format!("{} · {status_label}", ht.name)),
             );
         }
-        card = card;
+        card = card.child(pills);
     }
 
     // 2. Collapsible Thinking panel
@@ -636,13 +584,11 @@ fn render_turn(
             .w_full()
             .rounded_lg()
             .border_1()
-            .border_color(theme.border.opacity(0.75))
-            .bg(theme.muted.opacity(0.25))
-            .px_2p5()
-            .py_1()
-            .gap_1p5()
+            .border_color(theme.border.opacity(if is_open { 0.85 } else { 0.6 }))
+            .bg(theme.muted.opacity(0.32))
+            .overflow_hidden()
             .child(
-                h_flex().items_center().gap_1().child(
+                h_flex().items_center().px_2().py_1().gap_1().child(
                     Button::new(named_id(SharedString::from(format!("btn:{turn_id}:think"))))
                         .accessibility_id(format!("tuka.chat.turn.{turn_idx}.thinking.toggle"))
                         .accessibility_label(label.clone())
@@ -661,31 +607,48 @@ fn render_turn(
                 ),
             );
         if is_open {
+            let thinking_doc = IncrementalMarkdownDoc::from_complete(&turn.thinking);
             panel = panel.child(
-                a11y_label(
-                    named_id(format!("{turn_id}:thinking:body")),
-                    turn.thinking.clone(),
-                )
-                .pl_2p5()
-                .pb_1p5()
-                .border_l_2()
-                .border_color(theme.border)
-                .text_xs()
-                .line_height(px(19.))
-                .text_color(theme.muted_foreground),
+                div()
+                    .id(named_id(format!("{turn_id}:thinking:body")))
+                    .w_full()
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .bg(theme.background.opacity(0.45))
+                    .child(
+                        div()
+                            .pl_2p5()
+                            .border_l_2()
+                            .border_color(theme.primary.opacity(0.35))
+                            .child(render_compact_markdown_doc(
+                                &format!("{turn_id}:thinkmd"),
+                                &thinking_doc,
+                                workspace_root,
+                                api,
+                                cx,
+                            )),
+                    ),
             );
         }
         card = card.child(panel);
     }
 
     // 3. Semantic Coding Agent Tool Cards
-    for (idx, tc) in turn.tool_calls.iter().enumerate() {
-        let tool_key = format!("tool:{}:{}:{}", turn.key, tc.call_id, idx);
-        let a11y_key = format!("{turn_id}:tool:{idx}");
-        let is_open = expanded_tools.contains(&tool_key);
-        card = card.child(render_semantic_tool_card(
-            &tool_key, &a11y_key, tc, is_open, callbacks, cx,
-        ));
+    if !turn.tool_calls.is_empty() {
+        let mut tools_stack = v_flex().w_full().min_w_0().gap_1p5();
+        for (idx, tc) in turn.tool_calls.iter().enumerate() {
+            let tool_key = format!("tool:{}:{}:{}", turn.key, tc.call_id, idx);
+            let a11y_key = format!("{turn_id}:tool:{idx}");
+            let is_open = expanded_tools.contains(&tool_key);
+            tools_stack = tools_stack.child(render_semantic_tool_card(
+                &tool_key, &a11y_key, tc, is_open, callbacks, cx,
+            ));
+        }
+        card = card.child(tools_stack);
     }
 
     // 4. Incremental Markdown formal output
@@ -731,11 +694,11 @@ fn render_turn(
         );
     }
 
-    // 6. Footer: copy response + token usage
+    // 6. Footer: copy response + aggregated compact token summary (only on final turn of response group)
     let has_text = !turn.markdown.raw_text().is_empty() && !turn.partial;
-    let has_usage = turn.usage.as_ref().is_some_and(|u| u.total_tokens > 0);
-    if has_text || has_usage {
-        let mut footer = h_flex().w_full().justify_between().items_center().pt_0p5();
+    let show_usage = group_usage.filter(|u| u.total_tokens > 0 && !turn.partial);
+    if has_text || show_usage.is_some() {
+        let mut footer = h_flex().w_full().justify_between().items_center().pt_1();
         if has_text {
             let copy_text = turn.markdown.raw_text().to_string();
             footer = footer.child(
@@ -754,33 +717,36 @@ fn render_turn(
             footer = footer.child(div());
         }
 
-        if let Some(usage) = &turn.usage {
-            if usage.total_tokens > 0 {
-                let usage_visible = format!(
-                    "in {} · out {} · cache {} · total {}",
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    usage.cached_tokens,
-                    usage.total_tokens
-                );
-                let usage_spoken = format!(
-                    "Token 用量：输入 {}，输出 {}，缓存 {}，总计 {}",
-                    usage.input_tokens,
-                    usage.output_tokens,
-                    usage.cached_tokens,
-                    usage.total_tokens
-                );
-                footer = footer.child(
-                    a11y_status(
-                        named_id(format!("{turn_id}:usage")),
-                        usage_spoken,
-                        usage_visible,
-                    )
-                    .text_xs()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(theme.muted_foreground),
-                );
-            }
+        if let Some(usage) = show_usage {
+            let cache_pct = if usage.input_tokens > 0 && usage.cached_tokens > 0 {
+                let pct = ((usage.cached_tokens as f64 / usage.input_tokens as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as i64;
+                format!(" · 缓存 {pct}%")
+            } else {
+                String::new()
+            };
+            let usage_visible = format!(
+                "{} tok · 输入 {} · 输出 {}{}",
+                format_compact_tokens(usage.total_tokens),
+                format_compact_tokens(usage.input_tokens),
+                format_compact_tokens(usage.output_tokens),
+                cache_pct,
+            );
+            let usage_spoken = format!(
+                "Token 用量：总计 {}，输入 {}，输出 {}，缓存 {}",
+                usage.total_tokens, usage.input_tokens, usage.output_tokens, usage.cached_tokens
+            );
+            footer = footer.child(
+                a11y_status(
+                    named_id(format!("{turn_id}:usage")),
+                    usage_spoken,
+                    usage_visible,
+                )
+                .text_xs()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(theme.muted_foreground.opacity(0.85)),
+            );
         }
         card = card.child(footer);
     }
@@ -798,6 +764,396 @@ fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
     }
 }
 
+fn render_subagent_card(
+    a11y_key: &str,
+    tc: &ToolCallItem,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let ring = theme.ring;
+    let is_computer = tc.name == "computer_agent";
+    let agent_title = if is_computer {
+        "桌面操控子代理"
+    } else {
+        "浏览器子代理"
+    };
+    let is_selected = callbacks
+        .selected_agent
+        .as_ref()
+        .is_some_and(|(inv, call)| inv == &tc.invocation_id && call == &tc.call_id);
+    let done = tc.completed || !callbacks.running;
+    let is_err = tool_result_has_error(tc);
+    let interrupted = done && !tc.completed;
+    let status_text = if interrupted {
+        "已中断"
+    } else {
+        tool_status_spoken(tc, is_err)
+    };
+
+    let task_raw = arg_str(tc, "task");
+    let task_preview: String = task_raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    let latest_step = callbacks
+        .latest_steps
+        .get(&(tc.invocation_id.clone(), tc.call_id.clone()));
+    let body_preview = if !done {
+        latest_step
+            .map(String::as_str)
+            .unwrap_or(if task_preview.is_empty() {
+                if is_computer {
+                    "正在执行桌面操控…"
+                } else {
+                    "正在执行浏览器操作…"
+                }
+            } else {
+                task_preview.as_str()
+            })
+    } else if !task_preview.is_empty() {
+        task_preview.as_str()
+    } else if is_computer {
+        "桌面应用操控任务"
+    } else {
+        "浏览器自动化任务"
+    };
+
+    let steps_count = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("steps"))
+        .and_then(|v| v.as_u64());
+    let browser_name = res_str(tc, "browser");
+    let page_title = res_str(tc, "page_title");
+    let current_url = res_str(tc, "current_url");
+    let short_url = format_short_url(current_url);
+    let platform_name = res_str(tc, "platform");
+    let target_app = {
+        let from_res = res_str(tc, "target_app");
+        if !from_res.is_empty() {
+            from_res
+        } else {
+            arg_str(tc, "app")
+        }
+    };
+    let target_title = arg_str(tc, "title");
+
+    let inspect = callbacks.on_open_agent.clone();
+    let inv = tc.invocation_id.clone();
+    let call = tc.call_id.clone();
+    let activate = move |cx: &mut App| inspect(inv.clone(), call.clone(), cx);
+    let key_activate = activate.clone();
+
+    let status_pill = if !done {
+        h_flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded_full()
+            .bg(theme.primary.opacity(0.14))
+            .text_xs()
+            .text_color(theme.primary)
+            .child(Spinner::new().xsmall().color(theme.primary))
+            .child("运行中")
+            .into_any_element()
+    } else if interrupted {
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded_full()
+            .bg(theme.muted)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("已中断")
+            .into_any_element()
+    } else if is_err {
+        h_flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded_full()
+            .bg(theme.danger.opacity(0.14))
+            .text_xs()
+            .text_color(theme.danger)
+            .child(Icon::new(IconName::CircleAlert).xsmall())
+            .child("执行失败")
+            .into_any_element()
+    } else {
+        h_flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded_full()
+            .bg(theme.success.opacity(0.14))
+            .text_xs()
+            .text_color(theme.success)
+            .child(Icon::new(IconName::CircleCheck).xsmall())
+            .child("已完成")
+            .into_any_element()
+    };
+
+    let mut header_left = h_flex()
+        .items_center()
+        .gap_2()
+        .flex_1()
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.))
+                .rounded_md()
+                .flex_shrink_0()
+                .bg(if is_err {
+                    theme.danger.opacity(0.14)
+                } else {
+                    theme.primary.opacity(0.14)
+                })
+                .child(Icon::new(IconName::Bot).xsmall().text_color(if is_err {
+                    theme.danger
+                } else {
+                    theme.primary
+                })),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.foreground)
+                .child(agent_title),
+        );
+
+    if let Some(count) = steps_count {
+        header_left = header_left.child(
+            div()
+                .px_1p5()
+                .py_px()
+                .rounded_sm()
+                .bg(theme.secondary)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("共 {count} 步")),
+        );
+    }
+
+    let hover_bg = if is_selected {
+        theme.accent.opacity(0.5)
+    } else {
+        theme.secondary.opacity(0.6)
+    };
+
+    let mut card = v_flex()
+        .id(named_id(format!("{a11y_key}:summary")))
+        .role(Role::Button)
+        .focusable()
+        .tab_stop(true)
+        .aria_label(format!(
+            "{agent_title} {body_preview}，{status_text}，查看详情"
+        ))
+        .w_full()
+        .min_w_0()
+        .rounded_lg()
+        .border_1()
+        .border_color(if is_selected {
+            theme.primary.opacity(0.75)
+        } else if is_err {
+            theme.danger.opacity(0.45)
+        } else {
+            theme.border
+        })
+        .bg(if is_selected {
+            theme.accent.opacity(0.35)
+        } else {
+            theme.sidebar
+        })
+        .px_3()
+        .py_2p5()
+        .gap_1p5()
+        .cursor_pointer()
+        .focus_visible(move |s| s.border_color(ring))
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(move |_, _, cx| activate(cx))
+        .on_key_down(move |event, _, cx| {
+            if is_activation_key(event) {
+                cx.stop_propagation();
+                key_activate(cx);
+            }
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(header_left)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .child(status_pill)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_0p5()
+                                .text_xs()
+                                .text_color(if is_selected {
+                                    theme.primary
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(if is_selected { "已打开" } else { "详情" })
+                                .child(Icon::new(IconName::ChevronRight).xsmall()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .line_height(px(18.))
+                .text_color(theme.foreground.opacity(0.88))
+                .line_clamp(2)
+                .child(body_preview.to_owned()),
+        );
+
+    if is_computer {
+        let has_computer_meta =
+            !platform_name.is_empty() || !target_app.is_empty() || !target_title.is_empty();
+        if has_computer_meta {
+            let mut meta = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .pt_0p5()
+                .text_xs()
+                .text_color(theme.muted_foreground);
+            if !platform_name.is_empty() {
+                let label = match platform_name.to_ascii_lowercase().as_str() {
+                    "windows" => "Windows",
+                    "darwin" | "macos" => "macOS",
+                    _ => platform_name,
+                };
+                meta = meta.child(
+                    div()
+                        .px_1p5()
+                        .py_px()
+                        .rounded_sm()
+                        .bg(theme.secondary)
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.foreground.opacity(0.8))
+                        .child(label.to_owned()),
+                );
+            }
+            if !target_app.is_empty() {
+                meta = meta.child(
+                    div()
+                        .px_1p5()
+                        .py_px()
+                        .rounded_sm()
+                        .bg(theme.secondary)
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.foreground.opacity(0.85))
+                        .child(target_app.to_owned()),
+                );
+            }
+            if !target_title.is_empty() {
+                meta = meta.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(target_title.to_owned()),
+                );
+            }
+            card = card.child(meta);
+        }
+    } else {
+        let has_page_meta =
+            !browser_name.is_empty() || !page_title.is_empty() || !short_url.is_empty();
+        if has_page_meta {
+            let mut meta = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .pt_0p5()
+                .text_xs()
+                .text_color(theme.muted_foreground);
+            meta = meta.child(
+                Icon::new(IconName::ExternalLink)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            );
+            if !browser_name.is_empty() {
+                let lower = browser_name.to_ascii_lowercase();
+                let label = match lower.as_str() {
+                    "edge" => "Edge",
+                    "chrome" => "Chrome",
+                    _ => browser_name,
+                };
+                meta = meta.child(
+                    div()
+                        .px_1p5()
+                        .py_px()
+                        .rounded_sm()
+                        .bg(theme.secondary)
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(theme.foreground.opacity(0.8))
+                        .child(label.to_owned()),
+                );
+            }
+            if !page_title.is_empty() {
+                meta = meta.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(page_title.to_owned()),
+                );
+            } else if !short_url.is_empty() {
+                meta = meta.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(short_url.clone()),
+                );
+            }
+            if !page_title.is_empty() && !short_url.is_empty() {
+                meta = meta.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(200.))
+                        .truncate()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground.opacity(0.8))
+                        .child(short_url),
+                );
+            }
+            card = card.child(meta);
+        }
+    }
+
+    card.into_any_element()
+}
+
 fn render_semantic_tool_card(
     tool_key: &str,
     a11y_key: &str,
@@ -806,6 +1162,146 @@ fn render_semantic_tool_card(
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
+    if matches!(tc.name.as_str(), "browser_agent" | "computer_agent") {
+        return render_subagent_card(a11y_key, tc, callbacks, cx);
+    }
+
+    if !is_open {
+        let theme = cx.theme();
+        let (action, icon_name, icon_color, is_mono) = match tc.name.as_str() {
+            "Read" => ("读取", IconName::FileText, theme.info, true),
+            "Write" => ("写入", IconName::FilePlus, theme.success, true),
+            "Edit" => ("编辑", IconName::FilePen, theme.warning, true),
+            "Grep" => ("搜索", IconName::Search, theme.info, true),
+            "Glob" => ("查找", IconName::FolderOpen, theme.info, true),
+            "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, theme.primary, true),
+            "load_skill" => ("加载技能", IconName::Sparkles, theme.primary, true),
+            other => (other, IconName::Wrench, theme.muted_foreground, true),
+        };
+        let raw_target = ["command", "path", "pattern", "name", "query", "url", "task"]
+            .iter()
+            .map(|k| arg_str(tc, k))
+            .find(|v| !v.is_empty())
+            .unwrap_or("");
+        let target = if matches!(tc.name.as_str(), "shell" | "bash" | "bash_session") {
+            clean_shell_preview(raw_target)
+        } else {
+            raw_target.lines().next().unwrap_or("").trim().to_string()
+        };
+        let preview: String = target.chars().take(96).collect();
+        let done = tc.completed || !callbacks.running;
+        let is_err = tool_result_has_error(tc);
+        let status = if !tc.completed && done {
+            "已中断"
+        } else {
+            tool_status_spoken(tc, is_err)
+        };
+        let key = tool_key.to_string();
+        let toggle = callbacks.on_toggle_tool.clone();
+        let activate = move |cx: &mut App| toggle(key.clone(), cx);
+        let key_activate = activate.clone();
+        let ring = theme.ring;
+        let hover = if is_err {
+            theme.danger.opacity(0.12)
+        } else {
+            theme.secondary.opacity(0.75)
+        };
+        let mut preview_el = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_xs()
+            .text_color(if is_err {
+                theme.danger.opacity(0.9)
+            } else {
+                theme.muted_foreground
+            });
+        if is_mono {
+            preview_el = preview_el.font_family(theme.mono_font_family.clone());
+        }
+        return h_flex()
+            .id(named_id(format!("{a11y_key}:summary")))
+            .role(Role::Button)
+            .focusable()
+            .tab_stop(true)
+            .aria_label(format!("{action} {preview}，{status}，查看详情"))
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1p5()
+            .rounded_md()
+            .border_1()
+            .border_color(if is_err {
+                theme.danger.opacity(0.4)
+            } else {
+                theme.border.opacity(0.55)
+            })
+            .bg(if is_err {
+                theme.danger.opacity(0.06)
+            } else {
+                theme.sidebar.opacity(0.7)
+            })
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(move |s| s.bg(hover))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| activate(cx))
+            .on_key_down(move |event, _, cx| {
+                if is_activation_key(event) {
+                    cx.stop_propagation();
+                    key_activate(cx);
+                }
+            })
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(Icon::new(icon_name).xsmall().text_color(if is_err {
+                theme.danger
+            } else {
+                icon_color
+            }))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.foreground)
+                    .child(action.to_owned()),
+            )
+            .child(preview_el.child(preview))
+            .child(if done && !tc.completed {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_sm()
+                    .bg(theme.muted)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(status)
+                    .into_any_element()
+            } else if is_err {
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_sm()
+                    .bg(theme.danger.opacity(0.14))
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(Icon::new(IconName::CircleAlert).xsmall())
+                    .child("失败")
+                    .into_any_element()
+            } else {
+                render_tool_status_badge(tc, false, cx)
+            })
+            .into_any_element();
+    }
     match tc.name.as_str() {
         "Edit" => render_edit_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
         "Write" => render_write_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
@@ -813,9 +1309,6 @@ fn render_semantic_tool_card(
         "Grep" | "Glob" => render_search_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
         "shell" | "bash" | "bash_session" => {
             render_shell_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx)
-        }
-        "browser_agent" => {
-            render_browser_agent_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx)
         }
         _ => render_generic_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
     }
@@ -1767,6 +2260,8 @@ fn render_shell_tool_card(
             .aria_label("终端命令")
             .aria_value(cmd.to_string())
             .w_full()
+            .max_h(px(260.))
+            .overflow_y_scroll()
             .px_3()
             .py_2()
             .font_family(theme.mono_font_family.clone())
@@ -1801,7 +2296,8 @@ fn render_shell_tool_card(
                     .aria_label("标准输出")
                     .aria_value(out_text.clone())
                     .w_full()
-                    .overflow_x_scroll()
+                    .max_h(px(300.))
+                    .overflow_y_scroll()
                     .px_3()
                     .py_2()
                     .border_t_1()
@@ -1823,7 +2319,8 @@ fn render_shell_tool_card(
                     .aria_label("标准错误输出")
                     .aria_value(err_text.clone())
                     .w_full()
-                    .overflow_x_scroll()
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
                     .px_3()
                     .py_2()
                     .border_t_1()
@@ -1849,206 +2346,6 @@ fn render_shell_tool_card(
                 .border_color(theme.border.opacity(0.6))
                 .text_xs()
                 .text_color(theme.muted_foreground),
-            );
-        }
-    }
-
-    card.into_any_element()
-}
-
-fn render_browser_agent_tool_card(
-    tool_key: &str,
-    a11y_key: &str,
-    tc: &ToolCallItem,
-    is_open: bool,
-    callbacks: &ChatTimelineCallbacks,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let ring = theme.ring;
-    let is_err = tool_result_has_error(tc);
-    let status_word = tool_status_spoken(tc, is_err);
-    let toggle_click = tool_key.to_string();
-    let toggle_key = tool_key.to_string();
-    let cb_click = callbacks.on_toggle_tool.clone();
-    let cb_key = callbacks.on_toggle_tool.clone();
-
-    let task = arg_str(tc, "task");
-    let start_url = arg_str(tc, "url");
-    let browser = res_str(tc, "browser");
-    let profile = res_str(tc, "profile");
-    let current_url = res_str(tc, "current_url");
-    let summary = res_str(tc, "summary");
-    let err_msg = res_str(tc, "error");
-    let steps = tc
-        .result
-        .as_ref()
-        .and_then(|r| r.get("steps"))
-        .and_then(|v| v.as_u64());
-
-    let title_preview = if !task.is_empty() {
-        task.lines().next().unwrap_or(task)
-    } else if !start_url.is_empty() {
-        start_url
-    } else {
-        "浏览器任务"
-    };
-    let card_summary = format!(
-        "浏览器子代理 {}，{status_word}",
-        title_preview.chars().take(80).collect::<String>()
-    );
-
-    let mut meta_parts: Vec<String> = Vec::new();
-    if !browser.is_empty() {
-        if !profile.is_empty() {
-            meta_parts.push(format!("{browser} · {profile}"));
-        } else {
-            meta_parts.push(browser.to_string());
-        }
-    }
-    if let Some(n) = steps {
-        meta_parts.push(format!("{n} 步"));
-    }
-    let meta_badge = meta_parts.join(" · ");
-
-    let mut card = v_flex()
-        .id(named_id(format!("card:{a11y_key}")))
-        .role(Role::Region)
-        .aria_label(card_summary.clone())
-        .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(if is_err {
-            theme.danger.opacity(0.55)
-        } else {
-            theme.border
-        })
-        .bg(theme.sidebar)
-        .overflow_hidden()
-        .child(
-            h_flex()
-                .id(named_id(SharedString::from(format!("hdr:{a11y_key}"))))
-                .accessibility_id(format!("tuka.tool.{a11y_key}.toggle"))
-                .role(Role::Button)
-                .aria_label(card_summary)
-                .aria_expanded(is_open)
-                .focusable()
-                .tab_stop(true)
-                .border_b_1()
-                .border_color(theme.transparent)
-                .focus_visible(move |s| s.border_color(ring))
-                .w_full()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .px_2p5()
-                .py_1p5()
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.secondary.opacity(0.65)))
-                .on_click(move |_, _, cx| cb_click(toggle_click.clone(), cx))
-                .on_key_down(move |event, _, cx| {
-                    if is_activation_key(event) {
-                        cx.stop_propagation();
-                        cb_key(toggle_key.clone(), cx);
-                    }
-                })
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            Icon::new(if is_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .xsmall()
-                            .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            Icon::new(IconName::Compass)
-                                .xsmall()
-                                .text_color(theme.primary),
-                        )
-                        .child(div().text_xs().font_medium().child("浏览器子代理")),
-                )
-                .child(render_tool_status_badge(tc, is_err, cx)),
-        );
-
-    let task_text = if task.is_empty() { title_preview } else { task };
-    let task_body = div()
-        .w_full()
-        .px_3()
-        .py_2()
-        .text_sm()
-        .line_height(px(21.))
-        .child(task_text.to_string());
-    card = card.child(if is_open {
-        task_body
-    } else {
-        task_body.line_clamp(2)
-    });
-    if !meta_badge.is_empty() {
-        card = card.child(
-            div()
-                .px_3()
-                .pb_2()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(meta_badge),
-        );
-    }
-
-    let show_body = is_open || is_err;
-    if show_body {
-        let url = if current_url.is_empty() {
-            start_url
-        } else {
-            current_url
-        };
-        if !url.is_empty() && is_open {
-            card = card.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(theme.border.opacity(0.6))
-                    .bg(theme.secondary.opacity(0.25))
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(url.to_string()),
-            );
-        }
-        if !err_msg.is_empty() {
-            card = card.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.danger.opacity(0.35))
-                    .bg(theme.danger.opacity(0.08))
-                    .text_xs()
-                    .line_height(px(18.))
-                    .text_color(theme.danger)
-                    .child(truncate_text(err_msg, 2000)),
-            );
-        } else if !summary.is_empty() && is_open {
-            card = card.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.border.opacity(0.6))
-                    .text_xs()
-                    .line_height(px(18.))
-                    .text_color(theme.foreground)
-                    .child(summary.to_string()),
             );
         }
     }
@@ -2275,4 +2572,32 @@ fn truncate_text(s: &str, max_bytes: usize) -> String {
         boundary -= 1;
     }
     format!("{}\n…(已截断)", &s[..boundary])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_compact_tokens_readably() {
+        assert_eq!(format_compact_tokens(615), "615");
+        assert_eq!(format_compact_tokens(15293), "15.3k");
+        assert_eq!(format_compact_tokens(144745), "144.7k");
+        assert_eq!(format_compact_tokens(3950208), "3.95M");
+    }
+
+    #[test]
+    fn cleans_windows_utf8_shell_boilerplate_in_preview() {
+        let raw = "$ErrorActionPreference='Stop';$env:PYTHONUTF8=1;[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); git status";
+        assert_eq!(clean_shell_preview(raw), "git status");
+    }
+
+    #[test]
+    fn shortens_long_query_urls() {
+        let url = "https://www.xiaohongshu.com/explore/6b0e45720000000001f01f25a?xsec_token=ABaO8GBpE1bHUf&xsec_source=pc_feed";
+        assert_eq!(
+            format_short_url(url),
+            "xiaohongshu.com/explore/6b0e45720000000001f01f…"
+        );
+    }
 }

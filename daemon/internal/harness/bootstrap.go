@@ -19,6 +19,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
+	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
@@ -51,6 +52,7 @@ type App struct {
 	memories        *usermemory.Service
 	httpServer      *http.Server
 	browserSessions *browseragent.Manager
+	computerCtl     *computeragent.Manager
 	onReady         func(string)
 	closers         []func(context.Context)
 	closed          atomic.Bool
@@ -270,6 +272,18 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
+	if cfg.Tools.ComputerAgent {
+		app.computerCtl = computeragent.NewManager(computeragent.ManagerConfig{
+			ControlBin: cfg.Tools.Computer.ControlBin,
+			Logger:     logger,
+		})
+		if bin, detectErr := app.computerCtl.ResolveBinary(); detectErr == nil {
+			logger.Info("computer subagent ready", "platform", app.computerCtl.Platform(), "binary", bin)
+		} else {
+			logger.Warn("computer subagent binary detection deferred", "error", detectErr)
+		}
+	}
+
 	modelRuntimes := make(map[string]api.ModelRuntime, len(modelStacks))
 	for _, provider := range providers {
 		stack := modelStacks[provider]
@@ -308,7 +322,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				subLLM = stack.LLM
 			}
 			browserTool, browserErr := browseragent.NewTool(browseragent.ToolConfig{
-				Manager:          app.browserSessions,
+				Manager: app.browserSessions,
+				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
+					eventHub.Publish("browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				},
 				Model:            subLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
@@ -318,6 +335,26 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				return app, fmt.Errorf("configure browser_agent: %w", browserErr)
 			}
 			providerTools = append(providerTools, browserTool)
+		}
+		if app.computerCtl != nil {
+			subLLM := stack.SubagentLLM
+			if subLLM == nil {
+				subLLM = stack.LLM
+			}
+			computerTool, computerErr := computeragent.NewTool(computeragent.ToolConfig{
+				Manager: app.computerCtl,
+				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
+					eventHub.Publish("computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				},
+				Model:            subLLM,
+				ModelName:        stack.ModelName,
+				InspectImageTool: inspectTool,
+				Logger:           logger,
+			})
+			if computerErr != nil {
+				return app, fmt.Errorf("configure computer_agent: %w", computerErr)
+			}
+			providerTools = append(providerTools, computerTool)
 		}
 		var skillToolsets []tool.Toolset
 		if skills.builtin != nil || skills.user != nil {

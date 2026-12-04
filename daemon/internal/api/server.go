@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -45,7 +46,6 @@ const (
 	sessionTitleKey       = "title"
 	sessionModelKey       = "modelProvider"
 	sessionSourceKey      = "source"
-	sessionStarredKey     = "starred"
 	sessionSourceSchedule = "schedule"
 	sessionSourceFeishu   = "feishu"
 	defaultModel          = "deepseek"
@@ -77,6 +77,7 @@ type Config struct {
 	Sessions       session.Service
 	SessionCatalog interface {
 		List(context.Context, sessioncatalog.Query) (sessioncatalog.Page, error)
+		UpdateNavigation(context.Context, string, string, string, sessioncatalog.NavigationPatch) error
 	}
 	Logger               *slog.Logger
 	UserHeader           string
@@ -378,6 +379,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}", server.getSession)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/run_events", server.getRunEvents)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/export", server.exportSession)
+	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}/navigation", server.patchSessionNavigation)
 	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}", server.renameSession)
 	mux.HandleFunc("DELETE /api/chat/sessions/{sessionID}", server.deleteSession)
 	mux.HandleFunc("POST /api/chat/run_sse", server.runSSE)
@@ -481,14 +483,19 @@ func (s *Server) listSessions(w http.ResponseWriter, request *http.Request) {
 	limitText := strings.TrimSpace(request.URL.Query().Get("limit"))
 	queryText := strings.TrimSpace(request.URL.Query().Get("q"))
 	cursorText := strings.TrimSpace(request.URL.Query().Get("cursor"))
-	starredOnly, starredOK := parseStarredQuery(request.URL.Query().Get("starred"))
-	if !starredOK {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "starred 必须是 true 或 false")
-		return
+	nav := sessioncatalog.NavigationFilter{}
+	for key, target := range map[string]*bool{"unread": &nav.UnreadOnly, "archived": &nav.Archived} {
+		if request.URL.Query().Has(key) {
+			value, err := strconv.ParseBool(request.URL.Query().Get(key))
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_argument", key+" 必须是 true 或 false")
+				return
+			}
+			*target = value
+		}
 	}
-	// Keep parameter-free requests compatible with older clients. Pagination
-	// is selected by sending limit, q, cursor, or starred.
-	if limitText == "" && queryText == "" && cursorText == "" && !starredOnly && !request.URL.Query().Has("projectId") {
+	// Preserve the unpaginated response for parameter-free legacy clients.
+	if len(request.URL.Query()) == 0 {
 		s.listAllSessions(w, request, userID)
 		return
 	}
@@ -525,7 +532,7 @@ func (s *Server) listSessions(w http.ResponseWriter, request *http.Request) {
 		Title:         queryText,
 		Limit:         limit,
 		After:         after,
-		StarredOnly:   starredOnly,
+		Navigation:    &nav,
 		ProjectID:     request.URL.Query().Get("projectId"),
 		FilterProject: request.URL.Query().Has("projectId"),
 	})
@@ -546,13 +553,13 @@ func (s *Server) listSessions(w http.ResponseWriter, request *http.Request) {
 			Source:    source,
 			Model:     item.Model,
 			UpdatedAt: formatSessionActivityTime(item.UpdatedAt),
-			Starred:   item.Starred,
+			Pinned:    item.Pinned, Archived: item.Archived, Unread: item.Unread,
 		})
 	}
 	nextCursor := ""
 	if page.HasMore && len(page.Items) > 0 {
 		last := page.Items[len(page.Items)-1]
-		nextCursor = encodeSessionCursor(sessioncatalog.Cursor{UpdatedAt: last.UpdatedAt, ID: last.ID})
+		nextCursor = encodeSessionCursor(sessioncatalog.Cursor{UpdatedAt: last.UpdatedAt, ID: last.ID, Pinned: last.Pinned})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessions":   items,
@@ -581,12 +588,13 @@ func (s *Server) listAllSessions(w http.ResponseWriter, request *http.Request, u
 }
 
 type sessionCursorPayload struct {
+	Pinned    bool      `json:"pinned,omitempty"`
 	UpdatedAt time.Time `json:"updatedAt"`
 	ID        string    `json:"id"`
 }
 
 func encodeSessionCursor(cursor sessioncatalog.Cursor) string {
-	payload, _ := json.Marshal(sessionCursorPayload{UpdatedAt: cursor.UpdatedAt, ID: cursor.ID})
+	payload, _ := json.Marshal(sessionCursorPayload{UpdatedAt: cursor.UpdatedAt, ID: cursor.ID, Pinned: cursor.Pinned})
 	return base64.RawURLEncoding.EncodeToString(payload)
 }
 
@@ -602,18 +610,38 @@ func decodeSessionCursor(value string) (sessioncatalog.Cursor, error) {
 	if decoded.UpdatedAt.IsZero() || !safeIdentity.MatchString(decoded.ID) {
 		return sessioncatalog.Cursor{}, errors.New("invalid session cursor")
 	}
-	return sessioncatalog.Cursor{UpdatedAt: decoded.UpdatedAt, ID: decoded.ID}, nil
+	return sessioncatalog.Cursor{UpdatedAt: decoded.UpdatedAt, ID: decoded.ID, Pinned: decoded.Pinned}, nil
 }
 
-func parseStarredQuery(raw string) (starredOnly bool, ok bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "0", "false", "no":
-		return false, true
-	case "1", "true", "yes":
-		return true, true
-	default:
-		return false, false
+func (s *Server) patchSessionNavigation(w http.ResponseWriter, request *http.Request) {
+	user, ok := s.userID(w, request)
+	if !ok {
+		return
 	}
+	id := request.PathValue("sessionID")
+	if !safeIdentity.MatchString(id) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	var patch sessioncatalog.NavigationPatch
+	if err := decodeJSON(request.Body, 4<<10, &patch); err != nil || (patch.Pinned == nil && patch.Archived == nil && patch.ReadThrough == nil) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "请提供 pinned、archived 或 readThrough")
+		return
+	}
+	if s.cfg.SessionCatalog == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "任务目录不可用")
+		return
+	}
+	err := s.cfg.SessionCatalog.UpdateNavigation(request.Context(), s.cfg.AppName, user, id, patch)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	if err != nil {
+		s.internalError(w, "update session navigation", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) storedSession(ctx context.Context, userID, sessionID string) (session.Session, error) {
@@ -735,24 +763,16 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	var input struct {
-		Title   *string `json:"title"`
-		Starred *bool   `json:"starred"`
+		Title string `json:"title"`
 	}
 	if err := decodeJSON(request.Body, 4<<10, &input); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "请求格式无效")
+		writeError(w, http.StatusBadRequest, "invalid_argument", "格式无效")
 		return
 	}
-	if input.Title == nil && input.Starred == nil {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "请提供 title 或 starred")
+	title := compactText(input.Title, 100)
+	if title == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "标题不可为空")
 		return
-	}
-	var title string
-	if input.Title != nil {
-		title = compactText(*input.Title, 100)
-		if title == "" {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "标题不能为空")
-			return
-		}
 	}
 	sessionID := request.PathValue("sessionID")
 	if !safeIdentity.MatchString(sessionID) {
@@ -773,12 +793,7 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 	event := session.NewEvent(request.Context(), "metadata-"+platform.NewUUID(request.Context()))
 	event.Author = "system"
 	event.LLMResponse = model.LLMResponse{}
-	if input.Title != nil {
-		event.Actions.StateDelta[sessionTitleKey] = title
-	}
-	if input.Starred != nil {
-		event.Actions.StateDelta[sessionStarredKey] = *input.Starred
-	}
+	event.Actions.StateDelta[sessionTitleKey] = title
 	if err := s.cfg.Sessions.AppendEvent(request.Context(), stored, event); err != nil {
 		s.internalError(w, "rename session", err)
 		return

@@ -34,11 +34,10 @@ type SessionSummary struct {
 	UpdatedAt      string   `json:"updatedAt"`
 	EventCount     int      `json:"eventCount"`
 	Preview        string   `json:"preview,omitempty"`
-	Starred        bool     `json:"starred,omitempty"`
 }
 
 // SessionListItem is deliberately independent from event history. The list
-// endpoint returns id/title/updatedAt, plus optional model, source, and starred.
+// endpoint returns id/title/updatedAt, plus optional model, source, and navigation flags.
 type SessionListItem struct {
 	ProjectID string `json:"projectId,omitempty"`
 	ID        string `json:"id"`
@@ -46,7 +45,9 @@ type SessionListItem struct {
 	Source    string `json:"source,omitempty"`
 	Model     string `json:"model,omitempty"`
 	UpdatedAt string `json:"updatedAt"`
-	Starred   bool   `json:"starred,omitempty"`
+	Pinned    bool   `json:"pinned,omitempty"`
+	Archived  bool   `json:"archived,omitempty"`
+	Unread    bool   `json:"unread,omitempty"`
 }
 
 type EventPart struct {
@@ -402,7 +403,6 @@ func sessionSummary(value session.Session) SessionSummary {
 		ID: value.ID(), Title: title, Source: sessionStateSource(value), Model: model,
 		UpdatedAt:  formatSessionActivityTime(sessionActivityTime(value)),
 		EventCount: eventCount, Preview: preview,
-		Starred: sessionStateStarred(value),
 	}
 }
 
@@ -420,7 +420,6 @@ func sessionListItem(value session.Session) SessionListItem {
 		Source:    sessionStateSource(value),
 		Model:     sessionStateModel(value),
 		UpdatedAt: formatSessionActivityTime(sessionActivityTime(value)),
-		Starred:   sessionStateStarred(value),
 	}
 }
 
@@ -472,33 +471,6 @@ func sessionStateModel(value session.Session) string {
 	}
 	model, _ := stateModel.(string)
 	return strings.TrimSpace(model)
-}
-
-func sessionStateStarred(value session.Session) bool {
-	stateStarred, err := value.State().Get(sessionStarredKey)
-	if err != nil {
-		return false
-	}
-	switch typed := stateStarred.(type) {
-	case bool:
-		return typed
-	case string:
-		switch strings.ToLower(strings.TrimSpace(typed)) {
-		case "1", "true", "yes":
-			return true
-		}
-	case float64:
-		return typed != 0
-	case int:
-		return typed != 0
-	case int32:
-		return typed != 0
-	case int64:
-		return typed != 0
-	default:
-		return false
-	}
-	return false
 }
 
 func deriveTitle(message string) string {

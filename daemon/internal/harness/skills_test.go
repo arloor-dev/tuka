@@ -20,17 +20,18 @@ import (
 	"google.golang.org/genai"
 )
 
-func TestNewSkillToolsetLoadsBundledAgentBrowser(t *testing.T) {
+func TestNewSkillToolsetLoadsBundledSkills(t *testing.T) {
 	builtin, names, err := loadBuiltinSkills(
 		context.Background(),
 		filepath.Join("..", "..", "..", "builtin-skills"),
-		[]string{"agent-browser"},
+		[]string{"agent-browser", "computer-use"},
 	)
 	if err != nil {
 		t.Fatalf("loadBuiltinSkills: %v", err)
 	}
-	if !slices.Equal(names, []string{"agent-browser"}) {
-		t.Fatalf("built-in skill names = %v, want [agent-browser]", names)
+	wantNames := []string{"agent-browser", "computer-use"}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("built-in skill names = %v, want %v", names, wantNames)
 	}
 	toolset, err := newSkillToolset(context.Background(), builtin, nil, []tool.Tool{namedTool{name: "inspect_image"}})
 	if err != nil {

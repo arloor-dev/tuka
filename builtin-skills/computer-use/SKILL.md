@@ -1,0 +1,29 @@
+---
+name: computer-use
+description: Background-first desktop application automation via Tuka's isolated computer subagent (`computer_agent`), backed by native `win-ctl` (Windows UI Automation + PrintWindow + PostMessageW) and `mac-ctl` (macOS AXUIElement + ScreenCaptureKit + CGEvent). Use when the user needs to inspect, screenshot, click, type, or automate native desktop applications (such as GPUI/Electron/Win32/AppKit apps) outside web browsers.
+---
+
+# computer-use (Subagent Mode)
+
+In Tuka, native desktop application control runs inside an **isolated computer subagent** via the `computer_agent` tool rather than directly in the main agent's shell. This keeps verbose UI Automation / Accessibility trees, annotated screenshots, and multi-step GUI exploration out of the main agent's context window.
+
+## How to use
+
+Call the `computer_agent` tool with a clear task description and completion criteria:
+
+- `task` (required): What desktop operation to perform, what to inspect or verify, and when to stop.
+- `app` (optional): Target application/process name substring (e.g. `tuka`, `notepad`, `WeChat`, `Finder`).
+- `title` (optional): Optional window title substring filter.
+- `window_id` (optional): Optional explicit target window ID (HWND on Windows / CGWindowID on macOS) when known.
+
+## Background-first execution tiers
+
+1. **L1 Semantic Background (`snapshot` + `@eN`)**: Uses Windows UI Automation (`Invoke` / `Toggle` / `Select` / `ExpandCollapse` / `SetValue`) or macOS `AXUIElement` without stealing foreground focus or moving the cursor—even when the window is occluded.
+2. **L2 Window/Process Event (`PostMessageW` / `CGEvent.postToPid`)**: Default for coordinate clicks, scrolling, plain keys, and text typing in `auto` mode—operates in the background without bringing the app to the front.
+3. **L3 Temporary Activation (`--mode activate`)**: Last resort only (global modifier shortcuts like `ctrl+b`, or apps verified via screenshot to ignore background messages), automatically restoring the user's previous foreground window and cursor afterward.
+
+## Important rules
+
+- For web pages and browser workflows, prefer `browser_agent` instead of `computer_agent`.
+- Do **not** invoke `win-ctl` or `mac-ctl` directly in the main agent's `shell` for routine desktop automation—delegate to `computer_agent` so snapshots and visual loops stay isolated.
+- Sensitive system/security/password apps (Windows Settings, Windows Security, UAC, Keychain, 1Password, Bitwarden, etc.) are blocked by default. Never attempt to bypass authentication, UAC, or CAPTCHAs.

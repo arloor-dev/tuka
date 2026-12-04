@@ -59,6 +59,7 @@ const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，�
 
 // ToolConfig wires dependencies for the main-agent browser_agent tool.
 type ToolConfig struct {
+	OnProgress       func(sessionID, invocationID, callID string, step int, action string)
 	Manager          *Manager
 	Model            adkmodel.LLM
 	ModelName        string
@@ -93,6 +94,7 @@ type BrowserAgentOutput struct {
 }
 
 type subagentService struct {
+	onProgress       func(sessionID, invocationID, callID string, step int, action string)
 	manager          *Manager
 	model            adkmodel.LLM
 	modelName        string
@@ -134,6 +136,7 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 	}
 
 	svc := &subagentService{
+		onProgress:       cfg.OnProgress,
 		manager:          cfg.Manager,
 		model:            cfg.Model,
 		modelName:        strings.TrimSpace(cfg.ModelName),
@@ -247,6 +250,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		shotSeq := steps
 		stepMu.Unlock()
 
+		if s.onProgress != nil && len(cliInput.Args) > 0 {
+			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, truncateUTF8(cliInput.Args[0], 40))
+		}
 		res, cliErr := s.manager.executeCLI(ctx, sess, abBin, cliInput, shotSeq)
 		if cliErr != nil {
 			return SubagentCLIOutput{}, cliErr

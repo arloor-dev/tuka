@@ -13,7 +13,7 @@ use crate::api::client::ApiClient;
 use crate::sidecar::SidecarManager;
 use crate::tray::{TrayCommand, setup_tray};
 use crate::ui::app_shell::{
-    CancelRun, NewTask, OpenSettings, ToggleInspector, ToggleSidebar, TukaApp,
+    CancelRun, FocusTaskSearch, NewTask, OpenSettings, ToggleInspector, ToggleSidebar, TukaApp,
 };
 use gpui::{
     AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size,
@@ -161,6 +161,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("cmd-n", NewTask, None),
             KeyBinding::new("cmd-b", ToggleSidebar, None),
+            KeyBinding::new("cmd-k", FocusTaskSearch, None),
             KeyBinding::new("cmd-i", ToggleInspector, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("escape", CancelRun, None),
@@ -169,6 +170,7 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("ctrl-n", NewTask, None),
             KeyBinding::new("ctrl-b", ToggleSidebar, None),
+            KeyBinding::new("ctrl-k", FocusTaskSearch, None),
             KeyBinding::new("ctrl-i", ToggleInspector, None),
             KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("escape", CancelRun, None),
@@ -196,7 +198,7 @@ fn main() {
                 #[cfg(target_os = "windows")]
                 win_window::record_hwnd(window);
 
-                ui::theme::apply(ThemeMode::Light, window, cx);
+                ui::theme::apply(ThemeMode::from(window.appearance()), window, cx);
                 // Closing the main window minimizes Tuka to the system tray,
                 // keeping tukad, Feishu WebSocket long-connection, and scheduled tasks alive.
                 window.on_window_should_close(cx, move |_window, _cx| {

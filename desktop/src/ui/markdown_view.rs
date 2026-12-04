@@ -1,15 +1,18 @@
 use crate::api::client::ApiClient;
 use crate::markdown::incremental::{CellAlign, IncrementalMarkdownDoc, InlineSpan, MdBlock};
-use crate::ui::a11y::{a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id};
+use crate::ui::a11y::{a11y_label, a11y_label_with, a11y_status, named_id};
 use gpui::{
-    AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, Orientation,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled, div, px,
+    AnyElement, App, ClipboardItem, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _,
+    InteractiveText, IntoElement, Orientation, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, StrikethroughStyle, Styled, StyledText, UnderlineStyle, div,
+    px,
 };
 use gpui::{ImageSource, StyledImage as _, img};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use reqwest::Url;
+use std::ops::Range;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,20 +232,57 @@ pub fn render_markdown_doc(
     api: &ApiClient,
     cx: &App,
 ) -> AnyElement {
+    render_markdown_doc_styled(turn_key, doc, workspace_root, api, false, cx)
+}
+
+/// Renders a compact Markdown document (smaller typography & tighter spacing)
+/// suitable for thinking panels and subagent detail drawers.
+pub fn render_compact_markdown_doc(
+    turn_key: &str,
+    doc: &IncrementalMarkdownDoc,
+    workspace_root: &str,
+    api: &ApiClient,
+    cx: &App,
+) -> AnyElement {
+    render_markdown_doc_styled(turn_key, doc, workspace_root, api, true, cx)
+}
+
+fn render_markdown_doc_styled(
+    turn_key: &str,
+    doc: &IncrementalMarkdownDoc,
+    workspace_root: &str,
+    api: &ApiClient,
+    compact: bool,
+    cx: &App,
+) -> AnyElement {
     let mut container = v_flex()
         .id(named_id(format!("{turn_key}:md")))
         .role(Role::Document)
         .aria_label("回复内容")
-        .gap_2()
+        .gap(if compact { px(6.) } else { px(9.) })
         .w_full()
         .min_w_0();
     for (idx, block) in doc.committed_blocks().iter().enumerate() {
         let block_id = SharedString::from(format!("{turn_key}:c:{idx}"));
-        container = container.child(render_block(block_id, block, workspace_root, api, cx));
+        container = container.child(render_block(
+            block_id,
+            block,
+            workspace_root,
+            api,
+            compact,
+            cx,
+        ));
     }
     for (idx, block) in doc.tail_blocks().iter().enumerate() {
         let block_id = SharedString::from(format!("{turn_key}:t:{idx}"));
-        container = container.child(render_block(block_id, block, workspace_root, api, cx));
+        container = container.child(render_block(
+            block_id,
+            block,
+            workspace_root,
+            api,
+            compact,
+            cx,
+        ));
     }
     container.into_any_element()
 }
@@ -281,16 +321,27 @@ fn render_block(
     block: &MdBlock,
     workspace_root: &str,
     api: &ApiClient,
+    compact: bool,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let body_size = if compact { px(12.5) } else { px(14.) };
+    let body_line_height = if compact { px(19.5) } else { px(22.5) };
     match block {
         MdBlock::Heading { level, spans } => {
-            let text_size = match level {
-                1 => px(19.),
-                2 => px(16.5),
-                3 => px(15.),
-                _ => px(14.),
+            let text_size = if compact {
+                match level {
+                    1 => px(15.),
+                    2 => px(14.),
+                    _ => px(13.),
+                }
+            } else {
+                match level {
+                    1 => px(19.),
+                    2 => px(16.5),
+                    3 => px(15.),
+                    _ => px(14.),
+                }
             };
             let heading_label = inline_spans_plain_text(spans);
             let has_interactive_or_media = spans
@@ -318,8 +369,10 @@ fn render_block(
         MdBlock::Paragraph { spans } => div()
             .id(named_id(id.clone()))
             .role(Role::Paragraph)
-            .text_sm()
-            .line_height(px(22.))
+            .w_full()
+            .min_w_0()
+            .text_size(body_size)
+            .line_height(body_line_height)
             .text_color(theme.foreground)
             .child(render_inline_spans(
                 &id,
@@ -333,13 +386,16 @@ fn render_block(
         MdBlock::BlockQuote { spans } => div()
             .id(named_id(id.clone()))
             .role(Role::Blockquote)
+            .w_full()
+            .min_w_0()
             .pl_3()
             .py_1()
             .border_l_2()
             .border_color(theme.primary.opacity(0.6))
             .bg(theme.secondary.opacity(0.25))
             .rounded_r_sm()
-            .text_sm()
+            .text_size(body_size)
+            .line_height(body_line_height)
             .text_color(theme.muted_foreground)
             .child(render_inline_spans(
                 &id,
@@ -456,8 +512,8 @@ fn render_block(
                 } else {
                     "无序列表"
                 })
-                .gap_1()
-                .pl_2();
+                .gap_1p5()
+                .pl_1();
             for (i, item_spans) in items.iter().enumerate() {
                 let bullet = if *ordered {
                     format!("{}.", i + 1)
@@ -471,14 +527,17 @@ fn render_block(
                         .role(Role::ListItem)
                         .aria_position_in_set(i + 1)
                         .aria_size_of_set(item_count)
+                        .w_full()
+                        .min_w_0()
                         .items_start()
-                        .gap_2()
-                        .text_sm()
-                        .line_height(px(21.))
+                        .gap_1p5()
+                        .text_size(body_size)
+                        .line_height(body_line_height)
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_color(theme.muted_foreground)
-                                .min_w(px(18.))
+                                .min_w(if *ordered { px(18.) } else { px(12.) })
                                 .child(bullet),
                         )
                         .child(div().flex_1().min_w_0().child(render_inline_spans(
@@ -659,8 +718,7 @@ fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
     path.starts_with(root).then_some(url)
 }
 
-// Parentheses immediately surrounding a link share its flex item, so line
-// wrapping can move the entire citation while the link stays independently focusable.
+#[cfg(test)]
 fn link_parentheses(spans: &[InlineSpan], index: usize) -> (&str, &str) {
     if !matches!(spans.get(index), Some(InlineSpan::Link { .. })) {
         return ("", "");
@@ -677,6 +735,198 @@ fn link_parentheses(spans: &[InlineSpan], index: usize) -> (&str, &str) {
     ("", "")
 }
 
+struct RichInlineRun {
+    text: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    links: Vec<(Range<usize>, String)>,
+}
+
+fn build_rich_inline_run(spans: &[InlineSpan], workspace_root: &str, cx: &App) -> RichInlineRun {
+    let theme = cx.theme();
+    let mut text = String::new();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut links: Vec<(Range<usize>, String)> = Vec::new();
+
+    for span in spans {
+        match span {
+            InlineSpan::Text(t) => text.push_str(t),
+            InlineSpan::Strong(t) => {
+                if !t.is_empty() {
+                    let start = text.len();
+                    text.push_str(t);
+                    highlights.push((
+                        start..text.len(),
+                        HighlightStyle {
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Emphasis(t) => {
+                if !t.is_empty() {
+                    let start = text.len();
+                    text.push_str(t);
+                    highlights.push((
+                        start..text.len(),
+                        HighlightStyle {
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Strikethrough(t) => {
+                if !t.is_empty() {
+                    let start = text.len();
+                    text.push_str(t);
+                    highlights.push((
+                        start..text.len(),
+                        HighlightStyle {
+                            color: Some(theme.muted_foreground),
+                            strikethrough: Some(StrikethroughStyle {
+                                thickness: px(1.),
+                                color: Some(theme.muted_foreground),
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Code(code) => {
+                if !code.is_empty() {
+                    let start = text.len();
+                    text.push('\u{2009}');
+                    text.push_str(code);
+                    text.push('\u{2009}');
+                    highlights.push((
+                        start..text.len(),
+                        HighlightStyle {
+                            color: Some(theme.accent_foreground),
+                            background_color: Some(theme.secondary),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Link { label, url } => {
+                let shown = if label.is_empty() { url } else { label };
+                if !shown.is_empty() {
+                    let start = text.len();
+                    text.push_str(shown);
+                    let range = start..text.len();
+                    highlights.push((
+                        range.clone(),
+                        HighlightStyle {
+                            color: Some(theme.link),
+                            underline: Some(UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(theme.link),
+                                wavy: false,
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                    let target = workspace_file_url(workspace_root, url)
+                        .map(String::from)
+                        .unwrap_or_else(|| url.clone());
+                    links.push((range, target));
+                }
+            }
+            InlineSpan::LineBreak => text.push('\n'),
+            InlineSpan::Image { .. } => {}
+        }
+    }
+
+    RichInlineRun {
+        text,
+        highlights,
+        links,
+    }
+}
+
+fn render_inline_text_segment(
+    seg_id: &str,
+    spans: &[InlineSpan],
+    expose_text_nodes: bool,
+    workspace_root: &str,
+    cx: &App,
+) -> AnyElement {
+    let run = build_rich_inline_run(spans, workspace_root, cx);
+    let spoken = run.text.replace('\u{2009}', "");
+    let styled = if run.highlights.is_empty() {
+        StyledText::new(run.text)
+    } else {
+        StyledText::new(run.text).with_highlights(run.highlights)
+    };
+
+    let content = if run.links.is_empty() {
+        styled.into_any_element()
+    } else {
+        let ranges: Vec<Range<usize>> = run.links.iter().map(|(r, _)| r.clone()).collect();
+        let targets: Vec<String> = run.links.into_iter().map(|(_, u)| u).collect();
+        InteractiveText::new(named_id(format!("{seg_id}:it")), styled)
+            .on_click(ranges, move |idx, _, cx| {
+                if let Some(target) = targets.get(idx) {
+                    cx.open_url(target);
+                }
+            })
+            .into_any_element()
+    };
+
+    if expose_text_nodes {
+        div()
+            .id(named_id(format!("{seg_id}:text")))
+            .role(Role::Label)
+            .aria_label(spoken)
+            .w_full()
+            .min_w_0()
+            .child(content)
+            .into_any_element()
+    } else {
+        div().w_full().min_w_0().child(content).into_any_element()
+    }
+}
+
+fn render_inline_image(
+    block_id: &str,
+    idx: usize,
+    alt: &str,
+    url: &str,
+    workspace_root: &str,
+    api: &ApiClient,
+) -> AnyElement {
+    let shown = if alt.is_empty() { url } else { alt }.to_string();
+    let source: Option<ImageSource> =
+        if url.starts_with("tuka-media://") || url.starts_with("/api/chat/media/") {
+            Some(api.authenticated_media_url(url).into())
+        } else if url.starts_with("http://") || url.starts_with("https://") {
+            Some(api.authenticated_image_proxy_url(url).into())
+        } else {
+            workspace_file_url(workspace_root, url)
+                .and_then(|url| url.to_file_path().ok())
+                .map(Into::into)
+        };
+    let fallback = format!("图片加载失败：{shown}");
+    let preview = match source {
+        Some(source) => img(source)
+            .max_w_full()
+            .max_h(px(400.))
+            .with_fallback(move || div().child(fallback.clone()).into_any_element())
+            .into_any_element(),
+        None => div().child(fallback).into_any_element(),
+    };
+    div()
+        .id(named_id(format!("{block_id}:img:{idx}")))
+        .role(Role::Image)
+        .aria_label(shown)
+        .max_w_full()
+        .rounded_md()
+        .overflow_hidden()
+        .child(preview)
+        .into_any_element()
+}
+
 fn render_inline_spans(
     block_id: &str,
     spans: &[InlineSpan],
@@ -685,194 +935,50 @@ fn render_inline_spans(
     api: &ApiClient,
     cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
-    // Fast path for plain text paragraphs so line wrapping stays completely native.
-    if spans
-        .iter()
-        .all(|s| matches!(s, InlineSpan::Text(_) | InlineSpan::LineBreak))
-    {
-        let mut flat = String::new();
-        for s in spans {
-            match s {
-                InlineSpan::Text(t) => flat.push_str(t),
-                InlineSpan::LineBreak => flat.push('\n'),
-                _ => {}
-            }
-        }
-        if expose_text_nodes {
-            return a11y_label(named_id(format!("{block_id}:text")), flat).into_any_element();
-        }
-        return div().child(flat).into_any_element();
+    // Render contiguous non-image spans as a single native GPUI StyledText/InteractiveText
+    // so bold, italic, code, and links wrap continuously without breaking Chinese punctuation.
+    if !spans.iter().any(|s| matches!(s, InlineSpan::Image { .. })) {
+        return render_inline_text_segment(block_id, spans, expose_text_nodes, workspace_root, cx);
     }
 
-    let mut row = h_flex()
-        .w_full()
-        .min_w_0()
-        .flex_wrap()
-        .items_baseline()
-        .gap_0p5();
-    // Flex wrapping moves whole spans. Bound each span as well so GPUI
-    // measures its text with a definite width when it occupies a full line.
-    let span_box = || div().min_w_0().max_w_full();
+    let mut stack = v_flex().w_full().min_w_0().gap_2();
+    let mut seg_start = 0usize;
+    let mut seg_idx = 0usize;
     for (idx, span) in spans.iter().enumerate() {
-        match span {
-            InlineSpan::Text(t)
-            | InlineSpan::Strong(t)
-            | InlineSpan::Emphasis(t)
-            | InlineSpan::Strikethrough(t) => {
-                let mut text = t.as_str();
-                if matches!(span, InlineSpan::Text(_)) {
-                    let (_, prefix) = idx
-                        .checked_sub(1)
-                        .map(|i| link_parentheses(spans, i))
-                        .unwrap_or_default();
-                    let (suffix, _) = link_parentheses(spans, idx + 1);
-                    text = &text[prefix.len()..text.len() - suffix.len()];
-                    if text.is_empty() {
-                        continue;
-                    }
-                }
-                let item = match span {
-                    InlineSpan::Strong(_) => span_box().font_semibold(),
-                    InlineSpan::Emphasis(_) => span_box().italic(),
-                    InlineSpan::Strikethrough(_) => {
-                        span_box().line_through().text_color(theme.muted_foreground)
-                    }
-                    _ => span_box(),
-                };
-                if expose_text_nodes {
-                    row = row.child(
-                        item.id(named_id(format!("{block_id}:span:{idx}")))
-                            .role(Role::Label)
-                            .aria_label(text.to_owned())
-                            .child(text.to_owned()),
-                    );
-                } else {
-                    row = row.child(item.child(text.to_owned()));
-                }
+        if let InlineSpan::Image { alt, url } = span {
+            if seg_start < idx {
+                let seg_id = format!("{block_id}:seg:{seg_idx}");
+                seg_idx += 1;
+                stack = stack.child(render_inline_text_segment(
+                    &seg_id,
+                    &spans[seg_start..idx],
+                    expose_text_nodes,
+                    workspace_root,
+                    cx,
+                ));
             }
-            InlineSpan::Code(code) => {
-                if expose_text_nodes {
-                    row = row.child(
-                        span_box()
-                            .id(named_id(format!("{block_id}:code:{idx}")))
-                            .role(Role::Code)
-                            .aria_label(code.clone())
-                            .px_1p5()
-                            .py_px()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(theme.border.opacity(0.7))
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(code.clone()),
-                    );
-                } else {
-                    row = row.child(
-                        span_box()
-                            .px_1p5()
-                            .py_px()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(theme.border.opacity(0.7))
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(code.clone()),
-                    );
-                }
-            }
-            InlineSpan::Link { label, url } => {
-                let target_click = workspace_file_url(workspace_root, url)
-                    .map(String::from)
-                    .unwrap_or_else(|| url.clone());
-                let target_key = target_click.clone();
-                let spoken_label = if label.is_empty() {
-                    url.clone()
-                } else {
-                    label.clone()
-                };
-                let link = span_box()
-                    .id(named_id(format!("{block_id}:link:{idx}")))
-                    .role(Role::Link)
-                    .aria_label(spoken_label)
-                    .aria_description(url.clone())
-                    .focusable()
-                    .tab_stop(true)
-                    .rounded_sm()
-                    .focus_visible(|s| s.bg(theme.ring.opacity(0.15)))
-                    .text_color(theme.link)
-                    .underline()
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(&target_click);
-                    })
-                    .on_key_down(move |event, _, cx| {
-                        if is_activation_key(event) {
-                            cx.stop_propagation();
-                            cx.open_url(&target_key);
-                        }
-                    })
-                    .child(label.clone());
-                let (open, close) = link_parentheses(spans, idx);
-                if open.is_empty() {
-                    row = row.child(link);
-                } else {
-                    row = row.child(
-                        h_flex()
-                            .items_baseline()
-                            .min_w_0()
-                            .max_w_full()
-                            .child(div().flex_none().child(open.to_owned()))
-                            .child(link)
-                            .child(div().flex_none().child(close.to_owned())),
-                    );
-                }
-            }
-            InlineSpan::Image { alt, url } => {
-                let shown = if alt.is_empty() {
-                    url.clone()
-                } else {
-                    alt.clone()
-                };
-                let source: Option<ImageSource> =
-                    if url.starts_with("tuka-media://") || url.starts_with("/api/chat/media/") {
-                        Some(api.authenticated_media_url(url).into())
-                    } else if url.starts_with("http://") || url.starts_with("https://") {
-                        Some(api.authenticated_image_proxy_url(url).into())
-                    } else {
-                        workspace_file_url(workspace_root, url)
-                            .and_then(|url| url.to_file_path().ok())
-                            .map(Into::into)
-                    };
-                let fallback = format!("图片加载失败：{shown}");
-                let preview = match source {
-                    Some(source) => img(source)
-                        .max_w_full()
-                        .max_h(px(400.))
-                        .with_fallback(move || div().child(fallback.clone()).into_any_element())
-                        .into_any_element(),
-                    None => div().child(fallback).into_any_element(),
-                };
-                row = row.child(
-                    div()
-                        .id(named_id(format!("{block_id}:img:{idx}")))
-                        .role(Role::Image)
-                        .aria_label(shown)
-                        .max_w_full()
-                        .overflow_hidden()
-                        .child(preview),
-                );
-            }
-            InlineSpan::LineBreak => {
-                row = row.child(div().w_full().h(px(2.)));
-            }
+            stack = stack.child(render_inline_image(
+                block_id,
+                idx,
+                alt,
+                url,
+                workspace_root,
+                api,
+            ));
+            seg_start = idx + 1;
         }
     }
-    row.into_any_element()
+    if seg_start < spans.len() {
+        let seg_id = format!("{block_id}:seg:{seg_idx}");
+        stack = stack.child(render_inline_text_segment(
+            &seg_id,
+            &spans[seg_start..],
+            expose_text_nodes,
+            workspace_root,
+            cx,
+        ));
+    }
+    stack.into_any_element()
 }
 
 #[cfg(test)]

@@ -1,0 +1,147 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+public struct WindowSelector: Sendable {
+    public var windowId: UInt32?
+    public var app: String?
+    public var title: String?
+    public var pid: Int32?
+
+    public init(windowId: UInt32? = nil, app: String? = nil, title: String? = nil, pid: Int32? = nil) {
+        self.windowId = windowId
+        self.app = app
+        self.title = title
+        self.pid = pid
+    }
+
+    public var isEmpty: Bool {
+        windowId == nil && (app?.isEmpty ?? true) && (title?.isEmpty ?? true) && pid == nil
+    }
+}
+
+public enum WindowManager {
+    /// Lists normal desktop application windows (layer == 0), sorted with frontmost/largest first.
+    public static func listWindows(
+        appFilter: String? = nil,
+        titleFilter: String? = nil,
+        pidFilter: Int32? = nil,
+        includeOffScreen: Bool = true
+    ) -> [WindowInfo] {
+        let options: CGWindowListOption = includeOffScreen
+            ? [.optionAll, .excludeDesktopElements]
+            : [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        var appBundleCache: [Int32: (name: String, bundleId: String)] = [:]
+
+        func resolveAppMeta(_ pid: Int32, fallbackName: String) -> (name: String, bundleId: String) {
+            if let cached = appBundleCache[pid] {
+                return cached
+            }
+            let running = NSRunningApplication(processIdentifier: pid)
+            let name = running?.localizedName ?? fallbackName
+            let bundle = running?.bundleIdentifier ?? ""
+            let meta = (name, bundle)
+            appBundleCache[pid] = meta
+            return meta
+        }
+
+        let appNeedle = appFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let titleNeedle = titleFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var results: [WindowInfo] = []
+        for entry in rawList {
+            let layer = entry[kCGWindowLayer as String] as? Int ?? 0
+            if layer != 0 { continue }
+
+            guard let wid = entry[kCGWindowNumber as String] as? UInt32,
+                  let pid = entry[kCGWindowOwnerPID as String] as? Int32,
+                  let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
+                  let x = boundsDict["X"] as? Double,
+                  let y = boundsDict["Y"] as? Double,
+                  let w = boundsDict["Width"] as? Double,
+                  let h = boundsDict["Height"] as? Double
+            else { continue }
+
+            // Skip tiny utility/helper/status windows.
+            if w < 60 || h < 40 { continue }
+
+            let owner = entry[kCGWindowOwnerName as String] as? String ?? ""
+            let title = entry[kCGWindowName as String] as? String ?? ""
+            let onScreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
+            let meta = resolveAppMeta(pid, fallbackName: owner)
+
+            if let pidFilter, pid != pidFilter { continue }
+            if let appNeedle, !appNeedle.isEmpty {
+                let matchOwner = owner.lowercased().contains(appNeedle)
+                let matchLocalized = meta.name.lowercased().contains(appNeedle)
+                let matchBundle = meta.bundleId.lowercased().contains(appNeedle)
+                if !matchOwner && !matchLocalized && !matchBundle {
+                    continue
+                }
+            }
+            if let titleNeedle, !titleNeedle.isEmpty {
+                if !title.lowercased().contains(titleNeedle) {
+                    continue
+                }
+            }
+
+            results.append(WindowInfo(
+                windowId: wid,
+                pid: pid,
+                appName: meta.name.isEmpty ? owner : meta.name,
+                bundleId: meta.bundleId,
+                title: title,
+                bounds: RectDTO(x: x, y: y, w: w, h: h),
+                isOnScreen: onScreen,
+                isFrontmost: pid == frontPid
+            ))
+        }
+
+        return results
+    }
+
+    /// Resolves a single target window by explicit windowId, pid, app name, and/or title.
+    public static func resolveWindow(_ selector: WindowSelector) throws -> WindowInfo {
+        if selector.isEmpty {
+            throw MacCtlError(
+                "missing_target",
+                "必须指定目标窗口（--window <id>、--app <name> 或 --pid <pid>），禁止无目标盲操作。"
+            )
+        }
+
+        if let wid = selector.windowId {
+            let all = listWindows(includeOffScreen: true)
+            if let found = all.first(where: { $0.windowId == wid }) {
+                return found
+            }
+            throw MacCtlError("window_not_found", "未找到 windowId=\(wid) 的窗口（可能已关闭）。")
+        }
+
+        let candidates = listWindows(
+            appFilter: selector.app,
+            titleFilter: selector.title,
+            pidFilter: selector.pid,
+            includeOffScreen: true
+        )
+        guard !candidates.isEmpty else {
+            let desc = [
+                selector.app.map { "app=\($0)" },
+                selector.title.map { "title=\($0)" },
+                selector.pid.map { "pid=\($0)" },
+            ].compactMap { $0 }.joined(separator: ", ")
+            throw MacCtlError("window_not_found", "未找到匹配的窗口（\(desc)）。请先用 `mac-ctl windows` 查看可用窗口。")
+        }
+
+        // Prefer on-screen windows, then largest area.
+        let sorted = candidates.sorted { a, b in
+            if a.isOnScreen != b.isOnScreen { return a.isOnScreen }
+            return (a.bounds.w * a.bounds.h) > (b.bounds.w * b.bounds.h)
+        }
+        return sorted[0]
+    }
+}

@@ -1,3 +1,5 @@
+<img src="desktop/assets/tuka.svg" width="88" alt="Tuka Logo">
+
 # Tuka
 
 **Tuka** 是从 `tuke` 演进而来的本地 Coding Agent（**Rust + GPUI 桌面端 + Go ADK v2 Sidecar 守护进程 + 飞书长连接**）。
@@ -6,6 +8,7 @@
 
 - 左侧按 **Project → 开发任务** 导航；点击「+ 项目」填写名称，并通过原生文件选择器多选工作区文件夹。可追加、移除目录或更改默认目录。
 - 中间展示任务指令、执行记录、文件路径与 shell 命令；右侧展示任务工作区、已加载的 AGENTS.md / TUKA.md 与本地 skill 目录。无需导入代码文件即可直接在本地仓库开发。
+- 任务列表默认显示前 8 条，使用 Show more / Show less 展开或收起。可筛选未读、合并项目；任务的 `···` 菜单支持置顶、归档及恢复。输入框内可切换新任务使用的模型；已有任务保留原模型。`Ctrl+K`（macOS：`⌘K`）展开侧栏并定位到任务搜索。浏览执行记录时，向上翻阅会暂停跟随输出，点「回到最新」即可恢复。
 - Project 保存在 SQLite。第一个目录是默认 cwd；其他目录使用绝对路径。任务创建时保存目录快照，编辑 Project 只影响新任务，运行中的任务和历史任务不会切换目录。旧会话仍位于「本地任务 / 默认工作区」。工作区是任务上下文，并非文件系统沙箱。
 - 系统提示词以检查仓库、修改代码、运行验证和报告结果为主；工具继承本机 HOME、PATH、常用开发环境和系统代理，不将模型 API Key 注入 shell。
 
@@ -33,16 +36,21 @@
 - **基于子代理的浏览器控制（`browser_agent` + `agent-browser`）**：
   - 浏览器交互运行在独立子代理（内存会话上下文隔离）中，网页快照、DOM 细节与多步点击不污染主代理上下文，仅向主代理返回精炼摘要与当前页面元数据。
   - 默认自动识别并复用用户档案下的 **Microsoft Edge**，未安装 Edge 时自动回退到用户档案下的 **Google Chrome**（优先通过内置的 **Tuka Browser Bridge** MV3 扩展 + 本地 loopback CDP Relay 零弹窗直连当前浏览器；若未安装扩展但开启了 `edge://inspect/#remote-debugging` / `chrome://inspect/#remote-debugging`，则以持久共享的 WebSocket CDP `--pin-tab` 复用已有窗口；均未开启时回退为可见新窗口并以轻量只读档案快照启动）。首次启动 `tukad` 后会自动在 `<data_dir>/browser-extension/` 生成含本地令牌的扩展目录，在 `edge://extensions` 开启开发者模式并“加载解压缩的扩展”即可零弹窗免确认使用。
+- **基于子代理的桌面电脑操控（`computer_agent` + `win-ctl` / `mac-ctl`）**：
+  - 桌面应用交互运行在独立子代理（内存会话隔离）中，底层调用仓库内置的原生控制器 `computer-use/`（Windows 为 Rust + Win32 / UI Automation / PrintWindow `win-ctl.exe`，macOS 为 Swift + AXUIElement / ScreenCaptureKit / CGEvent `mac-ctl`）。
+  - 采用**后台优先三层策略**：优先 L1 UIA / AX 语义动作与 L2 窗口后台事件（`PostMessageW` / `CGEvent.postToPid`），不抢前台、不移鼠标；仅在必要时使用 L3 短时激活并自动恢复焦点。
+  - **兼容外部 Coding Agent 独立复用**：`computer-use/` 保留完整的独立二进制（CLI + 内置 stdio MCP Server `win-ctl mcp` / `mac-ctl mcp`）与独立 `computer-use/SKILL.md`、`install.ps1` / `install.sh`，可直接供 Antigravity、Claude Code、Codex 等其他 Coding Agent 使用。
 - **飞书长连接（WebSocket）+ 桌面安全边界**：
   - 无需公网域名与 Webhook，内网/家庭网络直连。
   - 未配对飞书私聊默认拦截（仅响应 `/bind` 返回 6 位配对码），在桌面端「设置 → 飞书长连接」确认配对后共享本地会话、技能与长期记忆。
 
 ## 目录结构
 
-- `daemon/`：Go Google ADK Go v2 本地引擎（`tukad`）
+- `daemon/`：Go Google ADK Go v2 本地引擎（`tukad`，含 `browseragent`、`computeragent`、飞书长连接、定时任务等）
 - `desktop/`：Rust GPUI + `gpui-component` 桌面应用（`tuka`）
-- `builtin-skills/`：内置技能（如 `agent-browser`）
-- `scripts/`：开发启动脚本与 macOS `.app` 打包脚本
+- `computer-use/`：跨平台原生桌面操控引擎（`windows/` Rust `win-ctl`、`macos/` Swift `mac-ctl`，支持独立 CLI / Skill / MCP Server）
+- `builtin-skills/`：内置技能（`agent-browser`、`computer-use`）
+- `scripts/`：开发启动脚本与 Windows / macOS 打包脚本
 
 ## 快速开始
 
