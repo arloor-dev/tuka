@@ -286,7 +286,7 @@ fn render_markdown_doc_styled(
         .id(named_id(format!("{turn_key}:md")))
         .role(Role::Document)
         .aria_label("回复内容")
-        .gap(if compact { px(6.) } else { px(9.) })
+        .gap(if compact { px(6.5) } else { px(10.5) })
         .w_full()
         .min_w_0();
     for (idx, block) in doc.committed_blocks().iter().enumerate() {
@@ -355,8 +355,9 @@ fn render_block(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
     let body_size = if compact { px(13.5) } else { px(15.) };
-    let body_line_height = if compact { px(21.) } else { px(25.) };
+    let body_line_height = if compact { px(21.5) } else { px(26.5) };
     match block {
         MdBlock::Heading { level, spans } => {
             let text_size = if compact {
@@ -367,11 +368,18 @@ fn render_block(
                 }
             } else {
                 match level {
-                    1 => px(21.),
-                    2 => px(18.),
+                    1 => px(21.5),
+                    2 => px(18.5),
                     3 => px(16.),
                     _ => px(15.),
                 }
+            };
+            let top_pad = if compact {
+                px(4.)
+            } else if *level <= 2 {
+                px(10.)
+            } else {
+                px(6.)
             };
             let heading_label = inline_spans_plain_text(spans);
             let has_interactive_or_media = spans
@@ -385,7 +393,7 @@ fn render_block(
                 .text_size(text_size)
                 .font_semibold()
                 .text_color(theme.foreground)
-                .pt_1p5()
+                .pt(top_pad)
                 .child(render_inline_spans(
                     &id,
                     spans,
@@ -483,6 +491,14 @@ fn render_block(
                     .into_any_element()
             };
 
+            let line_count = code.lines().count();
+            let code_header_text = if line_count > 1 {
+                format!("{lang_label} · {line_count} 行")
+            } else {
+                lang_label.clone()
+            };
+            let card_border = crate::ui::theme::subtle_card_border(is_dark);
+
             v_flex()
                 .id(named_id(id.clone()))
                 .role(Role::Code)
@@ -490,8 +506,8 @@ fn render_block(
                 .w_full()
                 .rounded(px(10.))
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted.opacity(0.7))
+                .border_color(card_border)
+                .bg(theme.muted.opacity(0.75))
                 .overflow_hidden()
                 .child(
                     h_flex()
@@ -501,7 +517,7 @@ fn render_block(
                         .py_1p5()
                         .bg(theme.sidebar)
                         .border_b_1()
-                        .border_color(theme.border.opacity(0.85))
+                        .border_color(card_border)
                         .child(
                             h_flex()
                                 .items_center()
@@ -515,7 +531,7 @@ fn render_block(
                                     a11y_label_with(
                                         named_id(format!("{id}:lang")),
                                         format!("代码语言：{lang_label}"),
-                                        lang_label.clone(),
+                                        code_header_text,
                                     )
                                     .text_xs()
                                     .font_family(theme.mono_font_family.clone())
@@ -903,7 +919,9 @@ fn build_rich_inline_run(spans: &[InlineSpan], workspace_root: &str, cx: &App) -
                         start..text.len(),
                         HighlightStyle {
                             color: Some(theme.accent_foreground),
-                            background_color: Some(theme.secondary),
+                            background_color: Some(crate::ui::theme::inline_code_bg(
+                                theme.mode.is_dark(),
+                            )),
                             ..Default::default()
                         },
                     ));

@@ -2,14 +2,14 @@ use crate::api::types::*;
 use crate::autostart::AutostartStatus;
 use crate::ui::a11y::{a11y_alert, a11y_heading, a11y_label, a11y_status, named_id};
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
-    Window, div, px,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Disableable as _, Sizable as _, StyledExt, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,8 +220,31 @@ impl SettingsInputs {
 }
 
 pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> Stateful<Div> {
+    render_section_card_with_badge(id, title, subtitle, None, cx)
+}
+
+fn render_section_card_with_badge(
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    badge: Option<AnyElement>,
+    cx: &App,
+) -> Stateful<Div> {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
+    let mut header_row = h_flex().w_full().justify_between().items_center().gap_3().child(
+        a11y_heading(
+            named_id(format!("settings-card:{id}:title")),
+            2,
+            title.to_string(),
+        )
+        .text_base()
+        .font_semibold()
+        .text_color(theme.foreground),
+    );
+    if let Some(badge) = badge {
+        header_row = header_row.child(badge);
+    }
     v_flex()
         .id(named_id(format!("settings-card:{id}")))
         .accessibility_id(format!("tuka.settings.{id}"))
@@ -242,25 +265,101 @@ pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> S
                 .border_b_1()
                 .border_color(theme.border.opacity(0.7))
                 .gap_1()
-                .child(
-                    a11y_heading(
-                        named_id(format!("settings-card:{id}:title")),
-                        2,
-                        title.to_string(),
-                    )
-                    .text_base()
-                    .font_semibold()
-                    .text_color(theme.foreground),
-                )
+                .child(header_row)
                 .child(
                     a11y_label(
                         named_id(format!("settings-card:{id}:subtitle")),
                         subtitle.to_string(),
                     )
-                    .text_size(px(13.5))
+                    .text_size(px(13.))
                     .text_color(theme.muted_foreground),
                 ),
         )
+}
+
+fn render_config_badge(configured: bool, text: &str, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let (dot_color, bg_color, text_color, border_color) = if configured {
+        (
+            theme.success,
+            theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+            theme.success,
+            theme.success.opacity(0.30),
+        )
+    } else {
+        (
+            crate::ui::theme::quiet_text(is_dark),
+            theme.muted,
+            theme.muted_foreground,
+            crate::ui::theme::subtle_card_border(is_dark),
+        )
+    };
+    h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(bg_color)
+        .border_1()
+        .border_color(border_color)
+        .text_xs()
+        .font_medium()
+        .text_color(text_color)
+        .child(div().size(px(6.)).rounded_full().bg(dot_color))
+        .child(text.to_string())
+        .into_any_element()
+}
+
+fn render_copyable_path_box(
+    id: &'static str,
+    a11y_id: &'static str,
+    path: String,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let copy_val = path.clone();
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pl_3()
+        .pr_1p5()
+        .py_1p5()
+        .rounded(px(9.))
+        .bg(theme.secondary.opacity(0.75))
+        .border_1()
+        .border_color(crate::ui::theme::subtle_card_border(is_dark))
+        .child(
+            a11y_label(id, path)
+                .accessibility_id(a11y_id)
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(theme.foreground.opacity(0.88)),
+        )
+        .child(
+            Button::new(named_id(SharedString::from(format!("copy-{id}"))))
+                .accessibility_label("复制路径")
+                .tooltip("复制路径")
+                .ghost()
+                .xsmall()
+                .icon(
+                    Icon::new(IconName::Copy)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                }),
+        )
+        .into_any_element()
 }
 
 pub fn render_labeled_input(
@@ -300,59 +399,115 @@ pub fn render_models_panel<T: 'static>(
     selected_default_model: &str,
     cx: &mut Context<T>,
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
-    on_save: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let ring = theme.ring;
+    let quiet = crate::ui::theme::quiet_text(is_dark);
+    let gemini_configured = settings.gemini.has_api_key
+        || !settings.gemini.project.trim().is_empty()
+        || !settings.gemini.credentials_file.trim().is_empty()
+        || !settings.gemini.base_url.trim().is_empty();
+
+    let providers = [
+        ("deepseek", "DeepSeek", settings.deepseek.has_api_key),
+        ("openai", "OpenAI", settings.openai.has_api_key),
+        ("grok", "Grok", settings.grok.has_api_key),
+        ("gemini", "Gemini", gemini_configured),
+    ];
+
     let mut default_bar = h_flex()
         .id("default-model-group")
         .accessibility_id("tuka.settings.models.default-group")
         .role(Role::Group)
         .aria_label("默认对话模型选择")
+        .w_full()
         .p_1()
         .gap_1()
-        .rounded(px(10.))
+        .rounded(px(11.))
         .bg(theme.muted)
         .border_1()
-        .border_color(crate::ui::theme::subtle_card_border(is_dark))
+        .border_color(card_border)
         .items_center();
-    for prov in ["deepseek", "openai", "grok", "gemini"] {
+    for (prov, display_name, configured) in providers {
         let active = selected_default_model == prov;
         let prov_s = prov.to_string();
-        let mut btn = Button::new(named_id(SharedString::from(format!("dm:{prov}"))))
+        let dot_color = if configured { theme.success } else { quiet.opacity(0.55) };
+        let mut seg = h_flex()
+            .id(named_id(SharedString::from(format!("dm:{prov}"))))
             .accessibility_id(format!("tuka.settings.models.default.{prov}"))
-            .accessibility_label(format!("默认模型 {prov}"))
-            .toggled(active)
-            .small()
-            .rounded_md()
-            .label(prov);
-        btn = if active {
-            btn.primary()
-        } else {
-            btn.ghost()
-        };
-        default_bar = default_bar.child(btn.on_click(cx.listener(move |this, _, window, cx| {
-            on_select_default(this, prov_s.clone(), window, cx);
-        })));
+            .role(Role::Button)
+            .aria_label(format!("默认模型 {display_name}"))
+            .aria_selected(active)
+            .focusable()
+            .tab_stop(true)
+            .flex_1()
+            .h(px(34.))
+            .justify_center()
+            .items_center()
+            .gap_1p5()
+            .px_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if active {
+                card_border
+            } else {
+                theme.transparent
+            })
+            .bg(if active {
+                theme.popover
+            } else {
+                theme.transparent
+            })
+            .text_size(px(13.5))
+            .font_weight(if active {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(move |s| {
+                if active {
+                    s.bg(theme.popover)
+                } else {
+                    s.bg(theme.popover.opacity(0.55)).text_color(theme.foreground)
+                }
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_select_default(this, prov_s.clone(), window, cx);
+            }))
+            .child(div().size(px(6.5)).rounded_full().bg(dot_color))
+            .child(display_name);
+        if active {
+            seg = seg.shadow_xs();
+        }
+        default_bar = default_bar.child(seg);
     }
 
     let ds_hint = if settings.deepseek.has_api_key {
-        format!("已配置 ({})", settings.deepseek.api_key_masked)
+        format!("密钥已保存在本机 ({})", settings.deepseek.api_key_masked)
     } else {
-        "未配置".into()
+        "尚未填写 API Key · 密钥仅保存在本机".into()
     };
     let oa_hint = if settings.openai.has_api_key {
-        format!("已配置 ({})", settings.openai.api_key_masked)
+        format!("密钥已保存在本机 ({})", settings.openai.api_key_masked)
     } else {
-        "未配置".into()
+        "尚未填写 API Key".into()
     };
     let gr_hint = if settings.grok.has_api_key {
-        format!("已配置 ({})", settings.grok.api_key_masked)
+        format!("密钥已保存在本机 ({})", settings.grok.api_key_masked)
     } else {
-        "未配置".into()
+        "尚未填写 API Key".into()
     };
     let gm_hint = if settings.gemini.has_api_key {
-        format!("已配置 API Key ({})", settings.gemini.api_key_masked)
+        format!("已配置 API Key ({}) · 支持 Vertex AI 与 GCP ADC", settings.gemini.api_key_masked)
     } else if !settings.gemini.project.trim().is_empty() {
         let loc = if settings.gemini.location.trim().is_empty() {
             "global"
@@ -365,7 +520,7 @@ pub fn render_models_panel<T: 'static>(
     } else if !settings.gemini.base_url.trim().is_empty() {
         "已配置自定义端点".into()
     } else {
-        "未配置".into()
+        "填写 Vertex AI API Key，或填写 GCP Project ID 配合本机 gcloud ADC / 服务账号 JSON".into()
     };
 
     v_flex()
@@ -375,16 +530,21 @@ pub fn render_models_panel<T: 'static>(
             render_section_card(
                 "models.default",
                 "默认对话模型",
-                "决定桌面端新建会话、飞书新会话与定时任务的默认模型。",
+                "决定桌面端新建会话、飞书新会话与定时任务的默认模型；绿点表示已完成密钥配置。",
                 cx,
             )
             .child(default_bar),
         )
         .child(
-            render_section_card(
+            render_section_card_with_badge(
                 "models.deepseek",
                 "DeepSeek",
-                &format!("状态：{ds_hint} · 密钥保存在本机"),
+                &ds_hint,
+                Some(render_config_badge(
+                    settings.deepseek.has_api_key,
+                    if settings.deepseek.has_api_key { "已配置" } else { "未配置" },
+                    cx,
+                )),
                 cx,
             )
             .child(
@@ -417,10 +577,15 @@ pub fn render_models_panel<T: 'static>(
             )),
         )
         .child(
-            render_section_card(
+            render_section_card_with_badge(
                 "models.openai",
                 "OpenAI (Responses API)",
-                &format!("状态：{oa_hint}"),
+                &oa_hint,
+                Some(render_config_badge(
+                    settings.openai.has_api_key,
+                    if settings.openai.has_api_key { "已配置" } else { "未配置" },
+                    cx,
+                )),
                 cx,
             )
             .child(
@@ -453,10 +618,15 @@ pub fn render_models_panel<T: 'static>(
             )),
         )
         .child(
-            render_section_card(
+            render_section_card_with_badge(
                 "models.grok",
                 "Grok (Responses API)",
-                &format!("状态：{gr_hint}"),
+                &gr_hint,
+                Some(render_config_badge(
+                    settings.grok.has_api_key,
+                    if settings.grok.has_api_key { "已配置" } else { "未配置" },
+                    cx,
+                )),
                 cx,
             )
             .child(
@@ -489,10 +659,15 @@ pub fn render_models_panel<T: 'static>(
             )),
         )
         .child(
-            render_section_card(
+            render_section_card_with_badge(
                 "models.gemini",
                 "Gemini (GCP Vertex AI)",
-                &format!("状态：{gm_hint} · 填写 Vertex AI API Key，或填写 GCP Project ID 配合本机 gcloud ADC / 服务账号 JSON"),
+                &gm_hint,
+                Some(render_config_badge(
+                    gemini_configured,
+                    if gemini_configured { "已配置" } else { "未配置" },
+                    cx,
+                )),
                 cx,
             )
             .child(
@@ -556,26 +731,6 @@ pub fn render_models_panel<T: 'static>(
                     )),
             ),
         )
-        .child(
-            h_flex()
-                .justify_end()
-                .gap_2()
-                .child(
-                    a11y_label("models-save-hint", "保存后自动应用配置，可能需要几秒钟")
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                )
-                .child(
-                    Button::new("save-models-btn")
-                        .accessibility_id("tuka.settings.models.save")
-                        .accessibility_label("保存模型配置并生效")
-                        .primary()
-                        .label("保存并生效")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_save(this, window, cx);
-                        })),
-                ),
-        )
         .into_any_element()
 }
 
@@ -593,16 +748,50 @@ pub fn render_feishu_panel<T: 'static>(
     on_unbind: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
-    let (conn_label, conn_spoken) = match status.state.as_str() {
-        "connected" => ("● 长连接在线 (WebSocket)", "长连接在线，WebSocket 已连接"),
-        "connecting" | "reconnecting" => ("◐ 正在连接飞书长连接...", "正在连接飞书长连接"),
-        "error" => ("✕ 连接异常", "飞书长连接异常"),
-        "disabled" | "" => (
-            "○ 未启用（请填写 AppID 与 AppSecret）",
-            "飞书长连接未启用，请填写 App ID 与 App Secret",
-        ),
-        other => (other, other),
-    };
+    let is_dark = theme.mode.is_dark();
+    let (conn_label, conn_spoken, conn_dot, conn_badge_bg, conn_badge_fg, conn_badge_border) =
+        match status.state.as_str() {
+            "connected" => (
+                "长连接在线 (WebSocket)",
+                "长连接在线，WebSocket 已连接",
+                theme.success,
+                theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.success,
+                theme.success.opacity(0.32),
+            ),
+            "connecting" | "reconnecting" => (
+                "正在连接飞书长连接…",
+                "正在连接飞书长连接",
+                theme.warning,
+                theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.warning,
+                theme.warning.opacity(0.32),
+            ),
+            "error" => (
+                "连接异常",
+                "飞书长连接异常",
+                theme.danger,
+                theme.danger.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.danger,
+                theme.danger.opacity(0.32),
+            ),
+            "disabled" | "" => (
+                "未启用（请填写 AppID 与 AppSecret）",
+                "飞书长连接未启用，请填写 App ID 与 App Secret",
+                crate::ui::theme::quiet_text(is_dark),
+                theme.muted,
+                theme.muted_foreground,
+                crate::ui::theme::subtle_card_border(is_dark),
+            ),
+            other => (
+                other,
+                other,
+                theme.muted_foreground,
+                theme.muted,
+                theme.muted_foreground,
+                crate::ui::theme::subtle_card_border(is_dark),
+            ),
+        };
 
     let mut bind_card = render_section_card(
         "feishu.pairing",
@@ -735,26 +924,55 @@ pub fn render_feishu_panel<T: 'static>(
         .role(Role::Region)
         .aria_label("连接状态")
         .w_full()
-        .rounded_xl()
+        .rounded(px(14.))
         .border_1()
-        .border_color(theme.border)
+        .border_color(crate::ui::theme::subtle_card_border(is_dark))
         .bg(theme.popover)
+        .shadow_xs()
         .p_5()
-        .gap_4()
+        .gap_3()
         .child(
-            v_flex()
-                .gap_0p5()
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_3()
                 .child(
-                    a11y_heading("settings-card:feishu.status:title", 2, "连接状态")
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(theme.foreground),
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            a11y_heading("settings-card:feishu.status:title", 2, "连接状态")
+                                .text_base()
+                                .font_semibold()
+                                .text_color(theme.foreground),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("无需公网域名与 Webhook，内网/家庭网络直连"),
+                        ),
                 )
                 .child(
-                    a11y_status("feishu-conn-status", conn_spoken, conn_label)
+                    h_flex()
+                        .id("feishu-conn-status")
                         .accessibility_id("tuka.settings.feishu.conn-status")
+                        .role(Role::Status)
+                        .aria_label(conn_spoken.to_string())
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(conn_badge_bg)
+                        .border_1()
+                        .border_color(conn_badge_border)
                         .text_xs()
-                        .text_color(theme.muted_foreground),
+                        .font_medium()
+                        .text_color(conn_badge_fg)
+                        .child(div().size(px(7.)).rounded_full().bg(conn_dot))
+                        .child(conn_label.to_string()),
                 ),
         );
     if !status.error.is_empty() {
@@ -857,17 +1075,20 @@ pub fn render_schedules_panel<T: 'static>(
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let ring = theme.ring;
     let mut kind_bar = h_flex()
         .id("schedule-kind-group")
         .accessibility_id("tuka.settings.schedules.kind-group")
         .role(Role::Group)
         .aria_label("定时执行频率")
+        .w_full()
         .p_1()
         .gap_1()
-        .rounded(px(10.))
+        .rounded(px(11.))
         .bg(theme.muted)
         .border_1()
-        .border_color(crate::ui::theme::subtle_card_border(is_dark))
+        .border_color(card_border)
         .items_center();
     for (k, label) in [
         ("daily", "每天"),
@@ -876,21 +1097,58 @@ pub fn render_schedules_panel<T: 'static>(
     ] {
         let ks = k.to_string();
         let active = draft_kind == k;
-        let mut btn = Button::new(named_id(SharedString::from(format!("skind:{k}"))))
+        let mut seg = h_flex()
+            .id(named_id(SharedString::from(format!("skind:{k}"))))
             .accessibility_id(format!("tuka.settings.schedules.kind.{k}"))
-            .accessibility_label(format!("执行频率：{label}"))
-            .toggled(active)
-            .xsmall()
-            .rounded_md()
-            .label(label);
-        btn = if active {
-            btn.primary()
-        } else {
-            btn.ghost()
-        };
-        kind_bar = kind_bar.child(btn.on_click(cx.listener(move |this, _, window, cx| {
-            on_pick_kind(this, ks.clone(), window, cx);
-        })));
+            .role(Role::Button)
+            .aria_label(format!("执行频率：{label}"))
+            .aria_selected(active)
+            .focusable()
+            .tab_stop(true)
+            .flex_1()
+            .h(px(32.))
+            .justify_center()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if active {
+                card_border
+            } else {
+                theme.transparent
+            })
+            .bg(if active {
+                theme.popover
+            } else {
+                theme.transparent
+            })
+            .text_size(px(13.))
+            .font_weight(if active {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            })
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(move |s| {
+                if active {
+                    s.bg(theme.popover)
+                } else {
+                    s.bg(theme.popover.opacity(0.55)).text_color(theme.foreground)
+                }
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_pick_kind(this, ks.clone(), window, cx);
+            }))
+            .child(label);
+        if active {
+            seg = seg.shadow_xs();
+        }
+        kind_bar = kind_bar.child(seg);
     }
 
     let create_card = render_section_card(
@@ -1247,15 +1505,12 @@ pub fn render_workspace_panel<T: 'static>(
             ),
     );
     if !autostart.target_display.is_empty() {
-        autostart_card = autostart_card.child(
-            a11y_label("autostart-target-path", autostart.target_display.clone())
-                .accessibility_id("tuka.settings.workspace.autostart-target")
-                .p_2p5()
-                .rounded_md()
-                .bg(theme.secondary)
-                .font_family(theme.mono_font_family.clone())
-                .text_xs(),
-        );
+        autostart_card = autostart_card.child(render_copyable_path_box(
+            "autostart-target-path",
+            "tuka.settings.workspace.autostart-target",
+            autostart.target_display.clone(),
+            cx,
+        ));
     }
 
     v_flex()
@@ -1269,15 +1524,12 @@ pub fn render_workspace_panel<T: 'static>(
                 "shell、Read、Write、Edit、Grep、Glob 的默认工作目录，与本地数据目录严格隔离。",
                 cx,
             )
-            .child(
-                a11y_label("workspace-dir-path", ws.clone())
-                    .accessibility_id("tuka.settings.workspace.path")
-                    .p_2p5()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs(),
-            )
+            .child(render_copyable_path_box(
+                "workspace-dir-path",
+                "tuka.settings.workspace.path",
+                ws.clone(),
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap_2()
@@ -1286,7 +1538,7 @@ pub fn render_workspace_panel<T: 'static>(
                             .accessibility_id("tuka.settings.workspace.pick")
                             .accessibility_label("选择 Agent 工作区目录")
                             .primary()
-                            .small()
+                            .icon(Icon::new(IconName::FolderOpen).xsmall())
                             .label("选择工作区目录")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_pick_workspace(this, window, cx)
@@ -1301,7 +1553,7 @@ pub fn render_workspace_panel<T: 'static>(
                                 "在 Finder 中打开工作区目录"
                             })
                             .secondary()
-                            .small()
+                            .icon(Icon::new(IconName::ExternalLink).xsmall())
                             .label(if cfg!(target_os = "windows") {
                                 "在资源管理器中打开"
                             } else {
@@ -1320,15 +1572,12 @@ pub fn render_workspace_panel<T: 'static>(
                 "包含 tuka.db（SQLite WAL）、media/blobs/、memory/、browser-extension/ 与 config.json。",
                 cx,
             )
-            .child(
-                a11y_label("data-dir-path", dd.clone())
-                    .accessibility_id("tuka.settings.workspace.data-dir")
-                    .p_2p5()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs(),
-            )
+            .child(render_copyable_path_box(
+                "data-dir-path",
+                "tuka.settings.workspace.data-dir",
+                dd.clone(),
+                cx,
+            ))
             .child({
                 let ext_dir = std::path::PathBuf::from(&dd)
                     .join("browser-extension")
@@ -1336,6 +1585,7 @@ pub fn render_workspace_panel<T: 'static>(
                     .to_string();
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
                     .child(
                         Button::new("data-open-btn")
                             .accessibility_id("tuka.settings.workspace.open-data-dir")
@@ -1345,7 +1595,7 @@ pub fn render_workspace_panel<T: 'static>(
                                 "在 Finder 中打开本地数据存储目录"
                             })
                             .secondary()
-                            .small()
+                            .icon(Icon::new(IconName::ExternalLink).xsmall())
                             .label(if cfg!(target_os = "windows") {
                                 "在资源管理器中打开数据目录"
                             } else {
@@ -1360,7 +1610,7 @@ pub fn render_workspace_panel<T: 'static>(
                             .accessibility_id("tuka.settings.workspace.open-browser-extension")
                             .accessibility_label("打开 Edge/Chrome Browser Bridge 扩展目录")
                             .secondary()
-                            .small()
+                            .icon(Icon::new(IconName::Layers).xsmall())
                             .label("打开 Browser Bridge 扩展目录")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_open_dir(this, ext_dir.clone(), window, cx)

@@ -114,6 +114,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		return app, err
 	}
 
+	runScreenshotDirs := []string{filepath.Join(dataDir, "browser-runs"), filepath.Join(dataDir, "computer-runs")}
 	toolDeniedDirectories := []string{filepath.Dir(databasePath)}
 	if absData, err := filepath.Abs(dataDir); err == nil {
 		if absDBDir, err2 := filepath.Abs(filepath.Dir(databasePath)); err2 == nil && absData != absDBDir {
@@ -362,7 +363,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 					DeniedDirectories: toolDeniedDirectories,
 				},
 				MediaReader: mediaStore.ReadByURI,
-				RunDirs:     []string{filepath.Join(dataDir, "browser-runs"), filepath.Join(dataDir, "computer-runs")},
+				RunDirs:     runScreenshotDirs,
 			})
 			if inspectErr != nil {
 				return app, fmt.Errorf("configure inspect_image: %w", inspectErr)
@@ -521,6 +522,18 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	var feishuStatusFn func() (string, string)
 	if cfg.Feishu.AppID != "" && len(modelRuntimes) > 0 {
+		imageFiles, imageFilesErr := webtools.NewFileService(webtools.FileServiceConfig{
+			WorkingDirectory:  workspaceDir,
+			DeniedDirectories: toolDeniedDirectories,
+		})
+		if imageFilesErr != nil {
+			logger.Warn("Feishu local image reader unavailable", "error", imageFilesErr)
+		}
+		feishuImages := &feishuImageFetcher{
+			compositeImageFetcher: imageFetcher,
+			files:                 imageFiles,
+			runDirs:               runScreenshotDirs,
+		}
 		feishuRuntimes := make(map[string]feishu.ModelRuntime, len(modelRuntimes))
 		for name, rt := range modelRuntimes {
 			feishuRuntimes[name] = feishu.ModelRuntime{
@@ -537,7 +550,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			AgentName:           cfg.AgentName,
 			Binder:              feishuBinder,
 			ModelResolver:       settingsStore,
-			Images:              imageFetcher,
+			Images:              feishuImages,
 			Media:               mediaStore,
 			StrictAccess:        true,
 			AllowUnboundDM:      cfg.Feishu.AllowUnboundDM,
@@ -656,6 +669,24 @@ func (c *compositeImageFetcher) FetchImage(ctx context.Context, rawURL string) (
 		return nil, "", fmt.Errorf("remote image fetcher unavailable")
 	}
 	return c.remote.FetchImage(ctx, rawURL)
+}
+
+// feishuImageFetcher also serves native paths emitted by the agent. The HTTP
+// image proxy uses compositeImageFetcher directly and accepts no native paths.
+type feishuImageFetcher struct {
+	*compositeImageFetcher
+	files   *webtools.FileService
+	runDirs []string
+}
+
+func (f *feishuImageFetcher) FetchImage(ctx context.Context, source string) ([]byte, string, error) {
+	if _, ok := localmedia.ParseReference(source); !ok && filepath.IsAbs(source) {
+		if f.files == nil {
+			return nil, "", fmt.Errorf("local image reader unavailable")
+		}
+		return f.files.ReadLocalImage(ctx, source, f.runDirs, 0)
+	}
+	return f.compositeImageFetcher.FetchImage(ctx, source)
 }
 
 func assembleTools(

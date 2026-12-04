@@ -2,10 +2,20 @@ package feishu
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	lark "github.com/larksuite/oapi-sdk-go/v3"
 )
 
 type fakeCardImageFetcher struct {
@@ -57,12 +67,12 @@ func TestRenderCardMarkdownUploadsExternalImagesAndDegradesFailures(t *testing.T
 	content := "外观：\n![家越07 外观](https://img.example/a.jpg)\n\n![](https://img.example/bad.png)"
 
 	pending := renderCardMarkdown(ctx, content, images, false)
-	if pending != "外观：\n[家越07 外观](https://img.example/a.jpg)\n\n[图片](https://img.example/bad.png)" {
+	if !strings.HasPrefix(pending, "外观：\n") || !strings.Contains(pending, "[图片](https://img.example/bad.png)") {
 		t.Fatalf("pending render = %q", pending)
 	}
 	waitSettled(t, images)
 	final := renderCardMarkdown(ctx, content, images, true)
-	if final != "外观：\n![家越07 外观](img_v3_uploaded)\n\n[图片](https://img.example/bad.png)" {
+	if final != "外观：\n![家越07 外观](img_v3_uploaded)\n\n[图片](https://img.example/bad.png)（图片上传失败）" {
 		t.Fatalf("final render = %q", final)
 	}
 
@@ -90,5 +100,117 @@ func TestRenderCardMarkdownHoldsBackIncompleteTrailingImage(t *testing.T) {
 	}
 	if got := renderCardMarkdown(ctx, "看图：![外观", nil, true); got != "看图：![外观" {
 		t.Fatalf("final render must keep text, got %q", got)
+	}
+}
+
+func TestRenderCardMarkdownAcceptsFileURLsAndSkipsImageExamples(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "screen shot.png")
+	urlPath := filepath.ToSlash(source)
+	if !strings.HasPrefix(urlPath, "/") {
+		urlPath = "/" + urlPath
+	}
+	imageURL := (&url.URL{Scheme: "file", Path: urlPath}).String()
+	examplePath := filepath.Join(filepath.Dir(source), "example.png")
+	example := "![例子](" + filepath.ToSlash(examplePath) + ")"
+	preserved := "`" + example + "`" + "\n\n~~~markdown\n" + example + "\n~~~\n\n\\" + example + "\n"
+	content := preserved + "![截图](<" + imageURL + ">)"
+	fetcher := &fakeCardImageFetcher{}
+	images := &cardImages{resolver: newCardImageResolver(fetcher, fakeImageUploader{}, nil)}
+	renderCardMarkdown(t.Context(), content, images, false)
+	waitSettled(t, images)
+	if got, want := renderCardMarkdown(t.Context(), content, images, true), preserved+"![截图](img_v3_uploaded)"; got != want {
+		t.Fatalf("render = %q, want %q", got, want)
+	}
+	if fetcher.count(source) != 1 || fetcher.count(examplePath) != 0 {
+		t.Fatal("expected only the file URL image to be fetched")
+	}
+}
+
+func TestCardKitStreamUploadsLocalImageAndKeepsTextOnFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		uploadResponse string
+		wantImage      string
+	}{
+		{"uploaded", "{\"code\":0,\"data\":{\"image_key\":\"img_v3_screenshot\"}}", "![截图](img_v3_screenshot)"},
+		{"upload rejected", "{\"code\":99991672,\"msg\":\"upload forbidden\"}", "截图（图片上传失败）"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := filepath.Join(t.TempDir(), "wechat login (clean).png")
+			updates := make(chan string, 5)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/open-apis/auth/v3/tenant_access_token/internal":
+					fmt.Fprint(w, "{\"code\":0,\"tenant_access_token\":\"test\",\"expire\":7200}")
+				case "/open-apis/im/v1/images":
+					image, _, err := r.FormFile("image")
+					if err != nil {
+						t.Error(err)
+						http.Error(w, "missing image", http.StatusBadRequest)
+						return
+					}
+					defer r.MultipartForm.RemoveAll()
+					defer image.Close()
+					if data, err := io.ReadAll(image); err != nil || string(data) != "png" || r.FormValue("image_type") != "message" {
+						t.Errorf("upload payload = %q, %v", data, err)
+					}
+					fmt.Fprint(w, tc.uploadResponse)
+				case "/open-apis/cardkit/v1/cards/card/elements/stream_md/content":
+					var body struct{ Content string }
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					if strings.Contains(body.Content, "wechat login") {
+						fmt.Fprint(w, "{\"code\":200570,\"msg\":\"card contains invalid image keys\"}")
+						return
+					}
+					updates <- body.Content
+					fmt.Fprint(w, "{\"code\":0}")
+				case "/open-apis/cardkit/v1/cards/card/settings":
+					fmt.Fprint(w, "{\"code\":0}")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			client := lark.NewClient("test-app", "test-secret", lark.WithOpenBaseUrl(server.URL))
+			fetcher := &fakeCardImageFetcher{}
+			resolver := newCardImageResolver(fetcher, larkImageUploader{client: client}, nil)
+			stream := &cardKitStream{
+				client: client, cardID: "card", elementID: streamElementID,
+				images: &cardImages{resolver: resolver},
+			}
+			ctx := t.Context()
+			if err := stream.Append(ctx, "截图在这里：\n![截图]("); err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.Append(ctx, filepath.ToSlash(source)+")\n后续文字"); err != nil {
+				t.Fatal(err)
+			}
+			if err := stream.Close(ctx); err != nil {
+				t.Fatal(err)
+			}
+			close(updates)
+			var final string
+			for update := range updates {
+				final = update
+			}
+			if want := "截图在这里：\n" + tc.wantImage + "\n后续文字"; final != want {
+				t.Fatalf("final card = %q, want %q", final, want)
+			}
+			if got := fetcher.count(source); got != 1 {
+				t.Fatalf("local image read %d times", got)
+			}
+
+			// The same filename can contain a new screenshot on the next card.
+			next := &cardImages{resolver: resolver}
+			renderCardMarkdown(ctx, stream.content, next, false)
+			waitSettled(t, next)
+			if got := fetcher.count(source); got != 2 {
+				t.Fatalf("next card reused mutable image, reads = %d", got)
+			}
+		})
 	}
 }

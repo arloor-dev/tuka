@@ -203,10 +203,24 @@ func (s *inspectImageService) load(ctx context.Context, input normalizedInspectI
 }
 
 func (s *inspectImageService) loadPath(ctx context.Context, path string) (loadedImage, error) {
-	if err := ctx.Err(); err != nil {
-		return loadedImage{}, contextToolError(inspectImageName, err)
+	data, mimeType, err := s.files.ReadLocalImage(ctx, path, s.runDirs, s.maxBytes)
+	if err != nil {
+		return loadedImage{}, rewriteToolOperation(err, inspectImageName)
 	}
-	resolved, err := s.files.resolveExistingPath(path, inspectImageName)
+	return loadedImage{data: data, mimeType: mimeType, source: path}, nil
+}
+
+// ReadLocalImage uses the file tool's path rules, with a narrow exception for
+// browser and computer run screenshots. A non-positive maxBytes uses 10 MiB.
+func (s *FileService) ReadLocalImage(ctx context.Context, path string, runDirs []string, maxBytes int64) ([]byte, string, error) {
+	const operation = "read_image"
+	if maxBytes <= 0 || maxBytes > maxInspectImageBytes {
+		maxBytes = maxInspectImageBytes
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", contextToolError(operation, err)
+	}
+	resolved, err := s.resolveExistingPath(path, operation)
 	var file *os.File
 	if err != nil {
 		originalErr := err
@@ -214,7 +228,7 @@ func (s *inspectImageService) loadPath(ctx context.Context, path string) (loaded
 		// Grant only <session>/<run>/screenshots/{shot-,crop-}* images, and use
 		// OpenInRoot so symlinks cannot escape into config, tokens, or the DB.
 		matched := false
-		for _, root := range s.runDirs {
+		for _, root := range runDirs {
 			rel, relErr := filepath.Rel(root, path)
 			parts := strings.Split(filepath.ToSlash(rel), "/")
 			ext := strings.ToLower(filepath.Ext(path))
@@ -228,55 +242,55 @@ func (s *inspectImageService) loadPath(ctx context.Context, path string) (loaded
 			break
 		}
 		if !matched {
-			return loadedImage{}, rewriteToolOperation(originalErr, inspectImageName)
+			return nil, "", rewriteToolOperation(originalErr, operation)
 		}
 		resolved = path
 	} else {
 		if isSensitiveFile(resolved) {
-			return loadedImage{}, toolError(ErrorPermissionDenied, inspectImageName, "sensitive files cannot be read", nil)
+			return nil, "", toolError(ErrorPermissionDenied, operation, "sensitive files cannot be read", nil)
 		}
 		info, statErr := os.Stat(resolved)
 		if statErr != nil {
-			return loadedImage{}, filesystemToolError(inspectImageName, "file is unavailable", statErr)
+			return nil, "", filesystemToolError(operation, "file is unavailable", statErr)
 		}
 		if !info.Mode().IsRegular() {
-			return loadedImage{}, toolError(ErrorInvalidArgument, inspectImageName, "image must be a regular file", nil)
+			return nil, "", toolError(ErrorInvalidArgument, operation, "image must be a regular file", nil)
 		}
 		file, err = os.Open(resolved)
 	}
 	if err != nil {
-		return loadedImage{}, filesystemToolError(inspectImageName, "file could not be opened", err)
+		return nil, "", filesystemToolError(operation, "file could not be opened", err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return loadedImage{}, filesystemToolError(inspectImageName, "file is unavailable", err)
+		return nil, "", filesystemToolError(operation, "file is unavailable", err)
 	}
 	if !info.Mode().IsRegular() {
-		return loadedImage{}, toolError(ErrorInvalidArgument, inspectImageName, fmt.Sprintf("%q is not a regular file", path), nil)
+		return nil, "", toolError(ErrorInvalidArgument, operation, fmt.Sprintf("%q is not a regular file", path), nil)
 	}
-	if info.Size() > s.maxBytes {
-		return loadedImage{}, toolError(ErrorOutputLimit, inspectImageName, "image exceeds 10 MiB", nil)
+	if info.Size() > maxBytes {
+		return nil, "", toolError(ErrorOutputLimit, operation, "image exceeds 10 MiB", nil)
 	}
 
-	data, overflow, err := readBounded(file, s.maxBytes)
+	data, overflow, err := readBounded(file, maxBytes)
 	if err != nil {
 		if ctx.Err() != nil {
-			return loadedImage{}, contextToolError(inspectImageName, ctx.Err())
+			return nil, "", contextToolError(operation, ctx.Err())
 		}
-		return loadedImage{}, filesystemToolError(inspectImageName, "file could not be read", err)
+		return nil, "", filesystemToolError(operation, "file could not be read", err)
 	}
 	if overflow {
-		return loadedImage{}, toolError(ErrorOutputLimit, inspectImageName, "image exceeds 10 MiB", nil)
+		return nil, "", toolError(ErrorOutputLimit, operation, "image exceeds 10 MiB", nil)
 	}
 	if kind := mediaKind(data, resolved); kind == "video" {
-		return loadedImage{}, toolError(ErrorUnsupportedMedia, inspectImageName, "video files are not supported", nil)
+		return nil, "", toolError(ErrorUnsupportedMedia, operation, "video files are not supported", nil)
 	}
 	mimeType, err := classifyInspectImage(data)
 	if err != nil {
-		return loadedImage{}, err
+		return nil, "", err
 	}
-	return loadedImage{data: data, mimeType: mimeType, source: path}, nil
+	return data, mimeType, nil
 }
 
 func (s *inspectImageService) loadURL(ctx context.Context, rawURL string) (loadedImage, error) {

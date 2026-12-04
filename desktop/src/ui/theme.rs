@@ -83,5 +83,15 @@ pub fn user_bubble_bg(is_dark: bool) -> Hsla {
 
 /// Quiet tertiary text color (e.g., compact timestamps like `1m`, `9h`).
 pub fn quiet_text(is_dark: bool) -> Hsla {
-    rgb(if is_dark { 0x6e7483 } else { 0x98948a }).into()
+    rgb(if is_dark { 0x6e7483 } else { 0x928e84 }).into()
+}
+
+/// Soft warm inline-code pill fill that stays legible inside prose without feeling harsh.
+pub fn inline_code_bg(is_dark: bool) -> Hsla {
+    rgb(if is_dark { 0x262934 } else { 0xf1efe9 }).into()
+}
+
+/// Subtle elevated badge fill for micro tags and metadata chips inside cards.
+pub fn subtle_pill_bg(is_dark: bool) -> Hsla {
+    rgb(if is_dark { 0x242731 } else { 0xf4f2ec }).into()
 }

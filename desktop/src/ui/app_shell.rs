@@ -207,6 +207,8 @@ pub struct TukaApp {
 
     // Feedback banner & image lightbox
     banner_message: Option<(String, bool)>,
+    copied_key: Option<String>,
+    copied_seq: u64,
     image_viewer: Option<ImageViewerState>,
     image_viewer_focus: FocusHandle,
     image_viewer_focus_pending: bool,
@@ -364,6 +366,8 @@ impl TukaApp {
             composer_input,
             settings_inputs,
             banner_message: None,
+            copied_key: None,
+            copied_seq: 0,
             image_viewer: None,
             image_viewer_focus,
             image_viewer_focus_pending: false,
@@ -379,6 +383,27 @@ impl TukaApp {
     fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         self.banner_message = Some((msg.into(), is_error));
         cx.notify();
+    }
+
+    fn copy_with_feedback(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_seq = self.copied_seq.wrapping_add(1);
+        let seq = self.copied_seq;
+        self.copied_key = Some(key);
+        cx.notify();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = rt
+                .spawn(async { tokio::time::sleep(Duration::from_millis(1800)).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_seq == seq {
+                    this.copied_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_image_viewer(
@@ -2039,8 +2064,18 @@ impl TukaApp {
             self.selected_diff_path.clear();
             self.selected_diff = None;
             cx.notify();
-        } else if self.search_visible && self.search_input.read(cx).value().trim().is_empty() {
-            self.search_visible = false;
+        } else if self.search_visible {
+            if !self.search_input.read(cx).value().trim().is_empty() {
+                self.search_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.reset_task_list(cx);
+            } else {
+                self.search_visible = false;
+                cx.notify();
+            }
+        } else if self.active_page != ActivePage::Chat {
+            self.active_page = ActivePage::Chat;
+            self.focus_handle.focus(window, cx);
             cx.notify();
         } else if self.active_page == ActivePage::Chat && self.inspector_visible {
             self.close_inspector();
@@ -3303,15 +3338,17 @@ impl TukaApp {
                 let folder_click = id.to_owned();
                 let folder_key = id.to_owned();
                 let target = id.to_owned();
+                let proj_group: SharedString = format!("proj-row:{id}").into();
                 let mut row = h_flex()
                     .id(named_id(format!("project-row:{id}")))
+                    .group(proj_group.clone())
                     .w_full()
                     .items_center()
                     .gap_0p5()
                     .px_1()
                     .mt_1()
-                    .rounded_lg()
-                    .hover(|s| s.bg(theme.secondary))
+                    .rounded(px(9.))
+                    .hover(|s| s.bg(theme.popover.opacity(0.65)))
                     .child(
                         h_flex()
                             .id(named_id(format!("project:{id}")))
@@ -3323,7 +3360,7 @@ impl TukaApp {
                             .flex_1()
                             .min_w_0()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .px_1p5()
                             .py_1p5()
                             .rounded_lg()
@@ -3346,12 +3383,25 @@ impl TukaApp {
                             }))
                             .child(
                                 Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .xsmall()
+                                .text_color(theme.muted_foreground.opacity(0.75)),
+                            )
+                            .child(
+                                Icon::new(if expanded {
                                     IconName::FolderOpen
                                 } else {
                                     IconName::Folder
                                 })
-                                .small()
-                                .text_color(theme.muted_foreground),
+                                .xsmall()
+                                .text_color(if expanded {
+                                    theme.foreground.opacity(0.82)
+                                } else {
+                                    theme.muted_foreground
+                                }),
                             )
                             .child(
                                 div()
@@ -3359,9 +3409,13 @@ impl TukaApp {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
-                                    .font_medium()
+                                    .font_weight(if expanded {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
                                     .text_color(if expanded {
-                                        theme.foreground.opacity(0.92)
+                                        theme.foreground.opacity(0.95)
                                     } else {
                                         theme.muted_foreground
                                     })
@@ -3369,21 +3423,24 @@ impl TukaApp {
                             ),
                     )
                     .child(
-                        div().opacity(0.6).child(
-                            Button::new(named_id(format!("project-new:{id}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Plus).xsmall())
-                                .tooltip(format!("在 {name} 中新建对话"))
-                                .accessibility_label(format!("在 {name} 中新建对话"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.selected_project = target.clone();
-                                    this.expanded_project = Some(target.clone());
-                                    this.start_new_chat(cx);
-                                    this.reset_task_list(cx);
-                                    this.composer_input.focus_handle(cx).focus(window, cx);
-                                })),
-                        ),
+                        div()
+                            .opacity(if expanded { 0.45 } else { 0.0 })
+                            .group_hover(proj_group.clone(), |s| s.opacity(0.95))
+                            .child(
+                                Button::new(named_id(format!("project-new:{id}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Plus).xsmall())
+                                    .tooltip(format!("在 {name} 中新建对话"))
+                                    .accessibility_label(format!("在 {name} 中新建对话"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.selected_project = target.clone();
+                                        this.expanded_project = Some(target.clone());
+                                        this.start_new_chat(cx);
+                                        this.reset_task_list(cx);
+                                        this.composer_input.focus_handle(cx).focus(window, cx);
+                                    })),
+                            ),
                     );
                 if let Some(project) = project.cloned() {
                     let app_menu = cx.weak_entity();
@@ -3391,22 +3448,25 @@ impl TukaApp {
                     let project_for_ctx = project;
                     let app_ctx = app_menu.clone();
                     row = row.child(
-                        div().opacity(0.6).child(
-                            Button::new(named_id(format!("project-menu:{id}")))
-                                .accessibility_id(format!("tuka.sidebar.project.{id}.menu"))
-                                .accessibility_label(format!("项目操作：{name}"))
-                                .tooltip("项目操作")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Ellipsis).xsmall())
-                                .dropdown_menu(move |menu, _, _| {
-                                    populate_project_popup_menu(
-                                        menu,
-                                        app_menu.clone(),
-                                        project_for_btn.clone(),
-                                    )
-                                }),
-                        ),
+                        div()
+                            .opacity(if expanded { 0.45 } else { 0.0 })
+                            .group_hover(proj_group, |s| s.opacity(0.95))
+                            .child(
+                                Button::new(named_id(format!("project-menu:{id}")))
+                                    .accessibility_id(format!("tuka.sidebar.project.{id}.menu"))
+                                    .accessibility_label(format!("项目操作：{name}"))
+                                    .tooltip("项目操作")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Icon::new(IconName::Ellipsis).xsmall())
+                                    .dropdown_menu(move |menu, _, _| {
+                                        populate_project_popup_menu(
+                                            menu,
+                                            app_menu.clone(),
+                                            project_for_btn.clone(),
+                                        )
+                                    }),
+                            ),
                     );
                     tree = tree.child(row.context_menu(move |menu, _, _| {
                         populate_project_popup_menu(menu, app_ctx.clone(), project_for_ctx.clone())
@@ -4143,33 +4203,65 @@ impl TukaApp {
             .gap_2p5();
 
         if !self.git_status.is_repo {
+            let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
             return col.child(
                 v_flex()
                     .id("inspector-git-no-repo")
                     .role(Role::Status)
                     .aria_label("未检测到 Git 仓库。选择一个 Git 仓库目录，即可查看分支、变更文件和逐行差异。")
-                    .p_4()
-                    .gap_2()
-                    .rounded_lg()
+                    .p_5()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background.opacity(0.5))
+                    .border_color(card_border)
+                    .bg(theme.popover)
+                    .shadow_xs()
                     .child(
                         h_flex()
+                            .size(px(38.))
+                            .justify_center()
                             .items_center()
-                            .gap_1p5()
+                            .rounded(px(10.))
+                            .bg(theme.muted)
+                            .border_1()
+                            .border_color(card_border)
                             .child(
                                 Icon::new(IconName::GitBranch)
                                     .small()
                                     .text_color(theme.muted_foreground),
-                            )
-                            .child(div().text_xs().font_semibold().child("未检测到 Git 仓库")),
+                            ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("选择一个 Git 仓库目录，即可查看分支、变更文件和逐行差异。"),
+                        v_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child("未检测到 Git 仓库"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("打开一个 Git 仓库作为项目，即可在此查看分支、改动文件与逐行 Diff。"),
+                            ),
+                    )
+                    .child(
+                        Button::new("inspector-git-open-folder")
+                            .accessibility_id("tuka.inspector.git.open-folder")
+                            .accessibility_label("打开本地 Git 仓库目录")
+                            .secondary()
+                            .small()
+                            .icon(Icon::new(IconName::FolderPlus).xsmall())
+                            .label("打开本地项目文件夹…")
+                            .disabled(self.project_saving)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.quick_add_project(window, cx);
+                            })),
                     ),
             );
         }
@@ -4769,6 +4861,7 @@ impl TukaApp {
         }
 
         // Workspace roots with quick actions (Finder, Terminal, Copy)
+        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
         if !self.workspace_context.roots.is_empty() {
             let root_count = self.workspace_context.roots.len();
             let mut roots_list = v_flex()
@@ -4776,11 +4869,13 @@ impl TukaApp {
                 .accessibility_id("tuka.inspector.context.roots")
                 .role(Role::List)
                 .aria_label("工作区目录")
-                .gap_3();
+                .gap_2();
             for (index, path) in self.workspace_context.roots.iter().enumerate() {
                 let p_finder = path.clone();
                 let p_term = path.clone();
                 let p_copy = path.clone();
+                let copy_key = format!("insp-root-copy:{index}");
+                let is_copied = self.copied_key.as_deref() == Some(copy_key.as_str());
                 let kind = if index == 0 {
                     "默认工作目录"
                 } else {
@@ -4794,11 +4889,12 @@ impl TukaApp {
                         .aria_position_in_set(index + 1)
                         .aria_size_of_set(root_count)
                         .gap_1()
-                        .p_2p5()
-                        .rounded_lg()
+                        .p_3()
+                        .rounded(px(10.))
                         .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.background.opacity(0.55))
+                        .border_color(card_border)
+                        .bg(theme.popover)
+                        .shadow_xs()
                         .child(
                             h_flex()
                                 .justify_between()
@@ -4808,7 +4904,7 @@ impl TukaApp {
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(if index == 0 {
-                                            theme.primary
+                                            theme.foreground
                                         } else {
                                             theme.muted_foreground
                                         }),
@@ -4826,9 +4922,14 @@ impl TukaApp {
                                             .accessibility_label(format!(
                                                 "在终端中打开 {short_path}"
                                             ))
+                                            .tooltip("在终端中打开")
                                             .ghost()
                                             .xsmall()
-                                            .icon(Icon::new(IconName::Terminal).xsmall())
+                                            .icon(
+                                                Icon::new(IconName::Terminal)
+                                                    .xsmall()
+                                                    .text_color(theme.muted_foreground),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, _| {
                                                 this.open_in_terminal(p_term.clone());
                                             })),
@@ -4845,9 +4946,18 @@ impl TukaApp {
                                             } else {
                                                 format!("在 Finder 中打开 {short_path}")
                                             })
+                                            .tooltip(if cfg!(target_os = "windows") {
+                                                "在资源管理器中打开"
+                                            } else {
+                                                "在 Finder 中打开"
+                                            })
                                             .ghost()
                                             .xsmall()
-                                            .icon(Icon::new(IconName::ExternalLink).xsmall())
+                                            .icon(
+                                                Icon::new(IconName::ExternalLink)
+                                                    .xsmall()
+                                                    .text_color(theme.muted_foreground),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, _| {
                                                 this.open_in_finder(p_finder.clone());
                                             })),
@@ -4862,14 +4972,29 @@ impl TukaApp {
                                             .accessibility_label(format!(
                                                 "复制目录路径 {short_path}"
                                             ))
+                                            .tooltip(if is_copied { "已复制路径" } else { "复制路径" })
                                             .ghost()
                                             .xsmall()
-                                            .icon(Icon::new(IconName::Copy).xsmall())
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                            .icon(
+                                                Icon::new(if is_copied {
+                                                    IconName::CircleCheck
+                                                } else {
+                                                    IconName::Copy
+                                                })
+                                                .xsmall()
+                                                .text_color(if is_copied {
+                                                    theme.success
+                                                } else {
+                                                    theme.muted_foreground
+                                                }),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_with_feedback(
+                                                    copy_key.clone(),
                                                     p_copy.clone(),
-                                                ));
-                                            }),
+                                                    cx,
+                                                );
+                                            })),
                                         ),
                                 ),
                         )
@@ -4877,7 +5002,8 @@ impl TukaApp {
                             a11y_label(named_id(format!("insp-root:{index}:path")), short_path)
                                 .text_xs()
                                 .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.muted_foreground),
+                                .text_color(theme.muted_foreground)
+                                .truncate(),
                         ),
                 );
             }
@@ -4946,18 +5072,22 @@ impl TukaApp {
                         .role(Role::ListItem)
                         .aria_position_in_set(idx + 1)
                         .aria_size_of_set(rule_count)
-                        .gap_0p5()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(theme.secondary.opacity(0.35))
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(card_border)
+                        .bg(theme.popover)
                         .child(
                             a11y_label(
                                 named_id(format!("insp-rule:{idx}:path")),
                                 abbreviate_home(&rule.path),
                             )
                             .text_xs()
-                            .font_family(theme.mono_font_family.clone()),
+                            .font_medium()
+                            .font_family(theme.mono_font_family.clone())
+                            .truncate(),
                         )
                         .child(
                             a11y_label(
@@ -5013,41 +5143,46 @@ impl TukaApp {
                         .role(Role::ListItem)
                         .aria_position_in_set(idx + 1)
                         .aria_size_of_set(skill_count)
-                        .gap_1()
-                        .rounded_md()
-                        .bg(theme.secondary.opacity(0.25))
+                        .gap_1p5()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(card_border)
+                        .bg(theme.popover)
                         .px_2()
-                        .py_1()
+                        .py_1p5()
                         .child(
                             h_flex()
                                 .justify_between()
                                 .items_center()
+                                .gap_1p5()
                                 .child(
-                                    Button::new(named_id(SharedString::from(format!(
-                                        "context-skill:{idx}:{key}"
-                                    ))))
-                                    .accessibility_id(format!(
-                                        "tuka.inspector.context.skill.{idx}.toggle"
-                                    ))
-                                    .accessibility_label(format!("技能 {}", skill.name))
-                                    .aria_expanded(expanded)
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(
-                                        Icon::new(if expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .xsmall(),
-                                    )
-                                    .label(skill.name.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.expanded_skills.remove(&key) {
-                                            this.expanded_skills.insert(key.clone());
-                                        }
-                                        cx.notify();
-                                    })),
+                                    div().flex_1().min_w_0().child(
+                                        Button::new(named_id(SharedString::from(format!(
+                                            "context-skill:{idx}:{key}"
+                                        ))))
+                                        .accessibility_id(format!(
+                                            "tuka.inspector.context.skill.{idx}.toggle"
+                                        ))
+                                        .accessibility_label(format!("技能 {}", skill.name))
+                                        .aria_expanded(expanded)
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(
+                                            Icon::new(if expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .xsmall(),
+                                        )
+                                        .label(skill.name.clone())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.expanded_skills.remove(&key) {
+                                                this.expanded_skills.insert(key.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                    ),
                                 )
                                 .child(
                                     Button::new(named_id(SharedString::from(format!(
@@ -5058,7 +5193,8 @@ impl TukaApp {
                                         "tuka.inspector.context.skill.{idx}.use"
                                     ))
                                     .accessibility_label(format!("在指令中引用技能 {}", skill.name))
-                                    .ghost()
+                                    .tooltip("插入技能引用到输入框")
+                                    .secondary()
                                     .xsmall()
                                     .label("引用")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -5121,15 +5257,48 @@ impl TukaApp {
 
         if touched.is_empty() {
             let empty_msg = "当前任务尚未通过 Edit / Write 修改任何文件。";
+            let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
             return col.child(
-                a11y_status("inspector-touched-empty", empty_msg, empty_msg)
-                    .p_4()
-                    .rounded_lg()
+                v_flex()
+                    .id("inspector-touched-empty")
+                    .role(Role::Status)
+                    .aria_label(empty_msg)
+                    .p_5()
+                    .gap_2p5()
+                    .items_center()
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background.opacity(0.45))
-                    .text_xs()
-                    .text_color(theme.muted_foreground),
+                    .border_color(card_border)
+                    .bg(theme.popover)
+                    .shadow_xs()
+                    .child(
+                        h_flex()
+                            .size(px(38.))
+                            .justify_center()
+                            .items_center()
+                            .rounded(px(10.))
+                            .bg(theme.muted)
+                            .border_1()
+                            .border_color(card_border)
+                            .child(
+                                Icon::new(IconName::FilePen)
+                                    .small()
+                                    .text_color(theme.muted_foreground),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("暂无本轮改动文件"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(empty_msg),
+                    ),
             );
         }
 
@@ -5408,17 +5577,41 @@ impl TukaApp {
                     .child(title.clone()),
             );
             if let Some(b) = badge {
+                let is_feishu = item.source == "feishu";
+                let badge_icon = if is_feishu {
+                    IconName::MessageSquare
+                } else {
+                    IconName::Clock
+                };
+                let badge_tip = if is_feishu {
+                    "来自飞书"
+                } else {
+                    "定时任务"
+                };
                 title_row = title_row.child(
-                    div()
-                        .px_1p5()
-                        .py_px()
-                        .rounded(px(4.))
-                        .bg(theme.accent.opacity(if active { 0.85 } else { 0.7 }))
+                    h_flex()
+                        .id(named_id(format!("sess-src:{}", item.id)))
+                        .tooltip(move |window, cx| Tooltip::new(badge_tip).build(window, cx))
+                        .size(px(18.))
                         .flex_shrink_0()
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .text_color(theme.muted_foreground)
-                        .child(b),
+                        .justify_center()
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(if is_feishu {
+                            theme.info.opacity(if is_dark { 0.18 } else { 0.11 })
+                        } else {
+                            theme.warning.opacity(if is_dark { 0.18 } else { 0.12 })
+                        })
+                        .aria_label(b)
+                        .child(
+                            Icon::new(badge_icon)
+                                .size(px(10.5))
+                                .text_color(if is_feishu {
+                                    theme.info
+                                } else {
+                                    theme.warning
+                                }),
+                        ),
                 );
             }
 
@@ -5455,6 +5648,7 @@ impl TukaApp {
             let row_group: SharedString = format!("sess-row:{}", item.id).into();
             let mut row_el = h_flex()
                 .group(row_group.clone())
+                .relative()
                 .w_full()
                 .items_center()
                 .pr_0p5()
@@ -5474,7 +5668,7 @@ impl TukaApp {
                     if active {
                         s.bg(theme.popover)
                     } else {
-                        s.bg(theme.popover.opacity(0.55))
+                        s.bg(theme.popover.opacity(0.6))
                     }
                 })
                 .child(open.child(title_row).children(has_sub.then_some(sub_row)))
@@ -5552,7 +5746,18 @@ impl TukaApp {
                         ),
                 );
             if active {
-                row_el = row_el.shadow_xs();
+                row_el = row_el
+                    .shadow_xs()
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(2.))
+                            .top(px(7.))
+                            .bottom(px(7.))
+                            .w(px(2.5))
+                            .rounded_full()
+                            .bg(theme.primary.opacity(0.85)),
+                    );
             }
             list = list.child(row_el);
         }
@@ -5573,12 +5778,15 @@ impl TukaApp {
                     .aria_expanded(self.show_all_tasks)
                     .focusable()
                     .tab_stop(true)
-                    .px_2()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
                     .py_1p5()
-                    .rounded_md()
-                    .text_size(px(13.))
+                    .rounded(px(8.))
+                    .text_size(px(12.5))
+                    .font_medium()
                     .text_color(quiet)
-                    .hover(|s| s.text_color(theme.foreground).bg(theme.secondary))
+                    .hover(|s| s.text_color(theme.foreground).bg(theme.popover.opacity(0.65)))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_all_tasks = !this.show_all_tasks;
@@ -5589,6 +5797,14 @@ impl TukaApp {
                         this.refresh_sessions(cx);
                         cx.notify();
                     }))
+                    .child(
+                        Icon::new(if self.show_all_tasks {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .xsmall(),
+                    )
                     .child(label),
             );
         }
@@ -5717,13 +5933,19 @@ impl TukaApp {
 
         // 2. Collapsible Search box (opened via top bar Search icon or Ctrl+K / ⌘K)
         if self.search_visible || search_query_active {
+            let result_hint = if search_query_active {
+                format!("找到 {} 条匹配 · Esc 清除", self.sessions.len())
+            } else {
+                "按名称筛选任务 · Esc 关闭".to_string()
+            };
             sidebar = sidebar.child(
-                div()
+                v_flex()
                     .id("sidebar-search-region")
                     .role(Role::Search)
                     .aria_label("搜索对话")
                     .px_2p5()
                     .pb_2()
+                    .gap_1()
                     .child(
                         Input::new(&self.search_input)
                             .role(Role::SearchInput)
@@ -5735,6 +5957,13 @@ impl TukaApp {
                                     .text_color(theme.muted_foreground),
                             )
                             .cleanable(true),
+                    )
+                    .child(
+                        div()
+                            .px_1()
+                            .text_size(px(11.5))
+                            .text_color(quiet)
+                            .child(result_hint),
                     ),
             );
         }
@@ -5872,6 +6101,11 @@ impl TukaApp {
             nav_memory = nav_memory.shadow_xs();
         }
 
+        let settings_tip = if cfg!(target_os = "macos") {
+            "打开设置 (⌘,)"
+        } else {
+            "打开设置 (Ctrl+,)"
+        };
         let mut settings_nav = h_flex()
             .id("open-settings-btn")
             .accessibility_id("tuka.sidebar.settings")
@@ -5882,14 +6116,15 @@ impl TukaApp {
                 "设置，快捷键 Ctrl 逗号"
             })
             .aria_selected(on_settings)
+            .tooltip(move |window, cx| Tooltip::new(settings_tip).build(window, cx))
             .focusable()
             .tab_stop(true)
+            .h(px(30.))
             .flex_1()
             .items_center()
-            .gap_2p5()
+            .gap_2()
             .px_2p5()
-            .py_2()
-            .rounded(px(9.))
+            .rounded(px(8.))
             .border_1()
             .border_color(if on_settings {
                 card_border
@@ -5906,20 +6141,20 @@ impl TukaApp {
                 if on_settings {
                     s.bg(theme.popover)
                 } else {
-                    s.bg(theme.popover.opacity(0.55))
+                    s.bg(theme.popover.opacity(0.65))
                 }
             })
             .cursor_pointer()
-            .text_sm()
+            .text_size(px(13.5))
             .font_weight(if on_settings {
                 gpui::FontWeight::SEMIBOLD
             } else {
-                gpui::FontWeight::NORMAL
+                gpui::FontWeight::MEDIUM
             })
             .text_color(if on_settings {
                 theme.foreground
             } else {
-                theme.foreground.opacity(0.88)
+                theme.foreground.opacity(0.84)
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.open_settings_tab(SettingsTab::Models, cx);
@@ -5932,7 +6167,7 @@ impl TukaApp {
             }))
             .child(
                 Icon::new(IconName::Settings)
-                    .small()
+                    .xsmall()
                     .text_color(if on_settings {
                         theme.foreground
                     } else {
@@ -5982,18 +6217,19 @@ impl TukaApp {
                                     .accessibility_id("tuka.statusbar.feishu")
                                     .role(Role::Button)
                                     .aria_label(feishu_tip)
+                                    .tooltip(move |window, cx| Tooltip::new(feishu_tip).build(window, cx))
                                     .focusable()
                                     .tab_stop(true)
-                                    .h(px(26.))
-                                    .px_2()
+                                    .h(px(30.))
+                                    .px_2p5()
                                     .gap_1p5()
                                     .justify_center()
                                     .items_center()
-                                    .rounded_full()
-                                    .bg(theme.popover.opacity(0.7))
+                                    .rounded(px(8.))
+                                    .bg(theme.popover.opacity(0.75))
                                     .border_1()
                                     .border_color(card_border)
-                                    .hover(|s| s.bg(theme.popover))
+                                    .hover(move |s| s.bg(theme.popover).border_color(hover_border))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.open_settings_tab(SettingsTab::Feishu, cx);
@@ -6002,34 +6238,40 @@ impl TukaApp {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme.muted_foreground)
+                                            .font_medium()
+                                            .text_color(theme.foreground.opacity(0.78))
                                             .child("飞书"),
                                     ),
                             )
                             .child(
-                                Button::new("theme-toggle-btn")
+                                h_flex()
+                                    .id("theme-toggle-btn")
                                     .accessibility_id("tuka.statusbar.theme-toggle")
-                                    .accessibility_label(if is_dark {
+                                    .role(Role::Button)
+                                    .aria_label(if is_dark {
                                         "切换到浅色主题"
                                     } else {
                                         "切换到深色主题"
                                     })
-                                    .tooltip(if is_dark {
-                                        "切换到浅色模式"
-                                    } else {
-                                        "切换到深色模式"
-                                    })
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(
-                                        Icon::new(if is_dark {
-                                            IconName::Sun
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(if is_dark {
+                                            "切换到浅色模式"
                                         } else {
-                                            IconName::Moon
+                                            "切换到深色模式"
                                         })
-                                        .xsmall()
-                                        .text_color(theme.muted_foreground),
-                                    )
+                                        .build(window, cx)
+                                    })
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .size(px(30.))
+                                    .justify_center()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(theme.popover.opacity(0.75))
+                                    .border_1()
+                                    .border_color(card_border)
+                                    .hover(move |s| s.bg(theme.popover).border_color(hover_border))
+                                    .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.is_dark = !this.is_dark;
                                         let mode = if this.is_dark {
@@ -6039,7 +6281,16 @@ impl TukaApp {
                                         };
                                         crate::ui::theme::apply(mode, window, cx);
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .child(
+                                        Icon::new(if is_dark {
+                                            IconName::Sun
+                                        } else {
+                                            IconName::Moon
+                                        })
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                    ),
                             ),
                     ),
             );
@@ -6069,6 +6320,7 @@ impl TukaApp {
             .as_ref()
             .filter(|(sid, _, _)| self.inspector_visible && sid == &self.current_vm.session_id)
             .map(|(_, inv, call)| (inv.clone(), call.clone()));
+        let copy_entity = entity.clone();
         let callbacks = ChatTimelineCallbacks {
             latest_steps: self
                 .agent_steps
@@ -6082,6 +6334,12 @@ impl TukaApp {
                 .collect(),
             selected_agent,
             running: self.current_vm.running,
+            copied_key: self.copied_key.clone(),
+            on_copy_text: Rc::new(move |key, text, cx| {
+                copy_entity.update(cx, |app, cx| {
+                    app.copy_with_feedback(key, text, cx);
+                });
+            }),
             on_open_agent: Rc::new(move |inv, call, cx| {
                 agent_entity.update(cx, |app, cx| {
                     let target = (app.current_vm.session_id.clone(), inv, call);
@@ -6190,6 +6448,8 @@ impl TukaApp {
             .unwrap_or_default();
         let empty_ctx = ChatEmptyStateContext {
             primary_root: primary_root.clone(),
+            project_name: self.active_project_name(),
+            is_git_repo: self.git_status.is_repo,
             has_models: !self.models.is_empty(),
             models_loading: self.models_loading,
             dismissed_suggestions: self.dismissed_suggestions.clone(),
@@ -6201,22 +6461,41 @@ impl TukaApp {
             && !(self.diff_fullscreen && !self.selected_diff_path.is_empty());
 
         let touched_count = self.current_vm.touched_files().len();
+        let active_proj_name = self.active_project_name();
         let chat_title = if self.current_vm.title.is_empty() {
-            format!("{} · 新对话", self.active_project_name())
+            "新对话".to_string()
         } else {
             self.current_vm.title.clone()
         };
 
-        // Lightweight Header Bar (only shown in active conversation / diff view; Home stays pure white like Antigravity!)
+        // Lightweight Header Bar with crisp breadcrumb (Project / Task Title) — zero duplication with top chrome
         let header_left = h_flex()
             .items_center()
-            .gap_2()
+            .gap_1p5()
             .flex_1()
             .min_w_0()
             .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(IconName::Folder).xsmall())
+                    .child(active_proj_name),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(crate::ui::theme::quiet_text(self.is_dark))
+                    .child("/"),
+            )
+            .child(
                 a11y_heading("chat-title", 1, chat_title)
                     .accessibility_id("tuka.chat.title")
-                    .text_size(px(15.))
+                    .min_w_0()
+                    .text_size(px(14.5))
                     .font_semibold()
                     .text_color(theme.foreground)
                     .truncate(),
@@ -6294,32 +6573,33 @@ impl TukaApp {
             );
         }
 
-        // Composer model picker (clean subtle pill even when locked to an existing session)
+        // Composer model picker: distinct clickable selector on new chats vs clearly read-only badge on existing chats
         let model_locked = !self.current_vm.session_id.is_empty();
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
         let model_selector = if model_locked {
+            let locked_model = self.current_vm.model.clone();
+            let locked_tip = format!("当前对话已锁定模型 {locked_model}（新建对话可切换其他模型）");
             h_flex()
                 .id("chat-model-locked")
                 .accessibility_id("tuka.chat.model-locked")
                 .role(Role::Status)
-                .aria_label(format!("当前任务已锁定模型：{}", self.current_vm.model))
+                .aria_label(format!("当前任务已锁定模型：{locked_model}"))
+                .tooltip(move |window, cx| Tooltip::new(locked_tip.clone()).build(window, cx))
                 .items_center()
                 .gap_1()
                 .px_2p5()
                 .py_1()
                 .rounded_full()
-                .bg(theme.muted)
-                .border_1()
-                .border_color(card_border)
-                .text_size(px(13.))
+                .bg(theme.muted.opacity(0.65))
+                .text_xs()
                 .font_medium()
-                .text_color(theme.muted_foreground)
+                .text_color(crate::ui::theme::quiet_text(self.is_dark))
                 .child(
                     Icon::new(IconName::Sparkles)
                         .xsmall()
-                        .text_color(theme.muted_foreground),
+                        .text_color(crate::ui::theme::quiet_text(self.is_dark)),
                 )
-                .child(self.current_vm.model.clone())
+                .child(locked_model)
                 .into_any_element()
         } else {
             let models = self.models.clone();
@@ -6333,8 +6613,15 @@ impl TukaApp {
             Button::new("chat-model-selector")
                 .accessibility_id("tuka.chat.model-selector")
                 .accessibility_label(format!("选择模型，当前：{label}"))
-                .ghost()
+                .tooltip("切换新对话使用的模型")
+                .secondary()
                 .small()
+                .rounded_full()
+                .icon(
+                    Icon::new(IconName::Sparkles)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
                 .label(label.to_owned())
                 .dropdown_caret(true)
                 .disabled(
@@ -6485,9 +6772,10 @@ impl TukaApp {
                 .into_any_element()
         };
 
+        let quiet_sep = crate::ui::theme::quiet_text(self.is_dark).opacity(0.55);
         let mut context_strip_left = h_flex()
             .items_center()
-            .gap_1p5()
+            .gap_1()
             .min_w_0()
             .flex_wrap()
             .child(
@@ -6519,6 +6807,7 @@ impl TukaApp {
                         }
                     })),
             )
+            .child(div().text_xs().text_color(quiet_sep).child("·"))
             .child(project_picker);
 
         if self.git_status.is_repo && !self.git_status.branch.is_empty() {
@@ -6528,39 +6817,44 @@ impl TukaApp {
             } else {
                 self.git_status.branch.clone()
             };
-            context_strip_left = context_strip_left.child(
-                Button::new("composer-git-pill")
-                    .accessibility_id("tuka.chat.composer.git")
-                    .accessibility_label(format!("Git 分支 {branch_label}，点击查看变更"))
-                    .ghost()
-                    .xsmall()
-                    .icon(
-                        Icon::new(IconName::GitBranch)
-                            .xsmall()
-                            .text_color(if dirty > 0 {
-                                theme.warning
-                            } else {
-                                theme.muted_foreground
-                            }),
-                    )
-                    .label(branch_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_inspector_responsive();
-                        this.selected_agent = None;
-                        this.inspector_tab = InspectorTab::Changes;
-                        this.refresh_git_status(cx);
-                        cx.notify();
-                    })),
-            );
+            context_strip_left = context_strip_left
+                .child(div().text_xs().text_color(quiet_sep).child("·"))
+                .child(
+                    Button::new("composer-git-pill")
+                        .accessibility_id("tuka.chat.composer.git")
+                        .accessibility_label(format!("Git 分支 {branch_label}，点击查看变更"))
+                        .ghost()
+                        .xsmall()
+                        .icon(
+                            Icon::new(IconName::GitBranch)
+                                .xsmall()
+                                .text_color(if dirty > 0 {
+                                    theme.warning
+                                } else {
+                                    theme.muted_foreground
+                                }),
+                        )
+                        .label(branch_label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_inspector_responsive();
+                            this.selected_agent = None;
+                            this.inspector_tab = InspectorTab::Changes;
+                            this.refresh_git_status(cx);
+                            cx.notify();
+                        })),
+                );
         } else if !primary_root.is_empty() {
-            context_strip_left = context_strip_left.child(
-                div()
-                    .text_xs()
-                    .text_color(crate::ui::theme::quiet_text(self.is_dark))
-                    .truncate()
-                    .max_w(px(220.))
-                    .child(abbreviate_home(&primary_root)),
-            );
+            context_strip_left = context_strip_left
+                .child(div().text_xs().text_color(quiet_sep).child("·"))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(crate::ui::theme::quiet_text(self.is_dark))
+                        .truncate()
+                        .max_w(px(240.))
+                        .child(abbreviate_home(&primary_root)),
+                );
         }
 
         let att_count = self.pending_attachments.len();
@@ -6847,7 +7141,18 @@ impl TukaApp {
             || (self.composer_input.read(cx).value().trim().is_empty()
                 && self.pending_attachments.is_empty());
 
+        let has_draft_input = !self.composer_input.read(cx).value().trim().is_empty()
+            || !self.pending_attachments.is_empty();
         let mut bottom_right = h_flex().items_center().gap_1p5();
+        if !self.current_vm.running && has_draft_input && !send_disabled {
+            bottom_right = bottom_right.child(
+                div()
+                    .text_xs()
+                    .text_color(crate::ui::theme::quiet_text(self.is_dark))
+                    .pr_0p5()
+                    .child("Enter 发送"),
+            );
+        }
         if self.models_error.is_some() {
             bottom_right = bottom_right.child(
                 Button::new("retry-models")
@@ -6974,21 +7279,21 @@ impl TukaApp {
                     .child(
                         h_flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .flex_wrap()
                             .child(
                                 Button::new("attach-file-btn")
                                     .accessibility_id("tuka.chat.composer.attach")
                                     .accessibility_label("添加图片或文件附件")
-                                    .ghost()
+                                    .secondary()
                                     .small()
                                     .rounded_full()
                                     .icon(
                                         Icon::new(IconName::Plus)
                                             .small()
-                                            .text_color(theme.muted_foreground),
+                                            .text_color(theme.foreground.opacity(0.75)),
                                     )
-                                    .tooltip("添加附件")
+                                    .tooltip("添加图片或文件附件")
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.pick_attachment(cx)),
                                     ),
@@ -6998,7 +7303,7 @@ impl TukaApp {
                     .child(bottom_right),
             );
 
-        let composer_box = v_flex()
+        let mut composer_box = v_flex()
             .id("chat-composer")
             .accessibility_id("tuka.chat.composer")
             .role(Role::Region)
@@ -7012,8 +7317,13 @@ impl TukaApp {
                 focused_border
             } else {
                 card_border
-            })
-            .shadow_sm()
+            });
+        composer_box = if composer_focused {
+            composer_box.shadow_md()
+        } else {
+            composer_box.shadow_sm()
+        };
+        let composer_box = composer_box
             .child(
                 h_flex()
                     .w_full()
@@ -8673,53 +8983,37 @@ impl TukaApp {
                     ),
             );
 
-        // Subtle centered context pill on active conversations / settings so wide windows feel balanced
-        let center_context: Option<(String, String)> = match self.active_page {
-            ActivePage::Chat if in_session => {
-                let title = if self.current_vm.title.is_empty() {
-                    "新对话".to_string()
-                } else {
-                    self.current_vm.title.clone()
-                };
-                Some((self.active_project_name(), title))
-            }
-            ActivePage::Settings => Some(("设置".to_string(), self.settings_tab.label().to_string())),
-            ActivePage::Projects => Some(("项目管理".to_string(), "配置工作区目录".to_string())),
-            _ => None,
-        };
-        let center_cluster = if let Some((scope, detail)) = center_context {
-            h_flex()
+        // Keep top chrome serene and avoid duplicating titles already shown inside the sheet header
+        let center_cluster = match self.active_page {
+            ActivePage::Settings => h_flex()
                 .flex_1()
                 .min_w_0()
                 .justify_center()
                 .items_center()
                 .px_4()
                 .child(
-                    h_flex()
-                        .max_w(px(540.))
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .text_sm()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(quiet)
-                                .child(scope),
-                        )
-                        .child(div().flex_shrink_0().text_color(quiet.opacity(0.6)).child("/"))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_medium()
-                                .text_color(theme.foreground.opacity(0.85))
-                                .child(detail),
-                        ),
+                    div()
+                        .text_size(px(13.))
+                        .font_medium()
+                        .text_color(theme.muted_foreground)
+                        .child("偏好设置"),
                 )
-                .into_any_element()
-        } else {
-            div().flex_1().into_any_element()
+                .into_any_element(),
+            ActivePage::Projects => h_flex()
+                .flex_1()
+                .min_w_0()
+                .justify_center()
+                .items_center()
+                .px_4()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_medium()
+                        .text_color(theme.muted_foreground)
+                        .child("项目管理"),
+                )
+                .into_any_element(),
+            ActivePage::Chat => div().flex_1().into_any_element(),
         };
 
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
@@ -9033,7 +9327,6 @@ impl TukaApp {
                     this.default_model = dm;
                     cx.notify();
                 },
-                |this, window, cx| this.save_models_settings(window, cx),
             ),
             SettingsTab::Feishu => render_feishu_panel(
                 &self.settings,
@@ -9281,7 +9574,9 @@ impl TukaApp {
         let border = cx.theme().border;
         let tab_label = self.settings_tab.label();
         let tab_key = self.settings_tab.key();
-        v_flex()
+        let show_models_sticky_bar = self.settings_tab == SettingsTab::Models;
+        let saving_models = self.settings_saving;
+        let mut settings_root = v_flex()
             .id("settings-workspace")
             .accessibility_id("tuka.settings.main")
             .role(Role::Main)
@@ -9304,7 +9599,8 @@ impl TukaApp {
                     .child(
                         Button::new("back-to-chat-btn")
                             .accessibility_id("tuka.settings.back-to-chat")
-                            .accessibility_label("返回工作台")
+                            .accessibility_label("返回对话")
+                            .tooltip("返回对话 (Esc)")
                             .ghost()
                             .small()
                             .icon(Icon::new(IconName::ArrowLeft).small())
@@ -9335,12 +9631,60 @@ impl TukaApp {
                             .child(
                                 a11y_heading("settings-page-title", 1, tab_label)
                                     .accessibility_id("tuka.settings.title")
-                                    .text_2xl()
+                                    .text_xl()
                                     .font_semibold(),
                             )
                             .child(body),
                     ),
-            )
+            );
+
+        if show_models_sticky_bar {
+            settings_root = settings_root.child(
+                h_flex()
+                    .id("settings-models-sticky-footer")
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(header_bg)
+                    .border_t_1()
+                    .border_color(border.opacity(0.75))
+                    .px_6()
+                    .py_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .max_w(px(820.))
+                            .mx_auto()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                a11y_label(
+                                    "models-save-hint",
+                                    "保存后自动重载模型配置，密钥仅保存在本机",
+                                )
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(
+                                Button::new("save-models-btn")
+                                    .accessibility_id("tuka.settings.models.save")
+                                    .accessibility_label("保存模型配置并生效")
+                                    .primary()
+                                    .disabled(saving_models)
+                                    .label(if saving_models {
+                                        "保存中…"
+                                    } else {
+                                        "保存并生效"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_models_settings(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        settings_root
     }
 }
 

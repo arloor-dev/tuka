@@ -26,6 +26,8 @@ use std::rc::Rc;
 
 pub struct ChatEmptyStateContext {
     pub primary_root: String,
+    pub project_name: String,
+    pub is_git_repo: bool,
     pub has_models: bool,
     pub models_loading: bool,
     pub dismissed_suggestions: HashSet<usize>,
@@ -35,6 +37,8 @@ pub struct ChatTimelineCallbacks {
     pub latest_steps: std::collections::HashMap<(String, String), String>,
     pub selected_agent: Option<(String, String)>,
     pub running: bool,
+    pub copied_key: Option<String>,
+    pub on_copy_text: Rc<dyn Fn(String, String, &mut App)>,
     pub on_open_agent: Rc<dyn Fn(String, String, &mut App)>,
     pub on_toggle_thinking: Rc<dyn Fn(String, &mut App)>,
     pub on_toggle_tool: Rc<dyn Fn(String, &mut App)>,
@@ -375,13 +379,33 @@ pub fn render_empty_workbench(
     let card_border = crate::ui::theme::subtle_card_border(is_dark);
     let hover_border = crate::ui::theme::focused_card_border(is_dark);
 
+    let third_suggestion = if ctx.is_git_repo {
+        (
+            2,
+            IconName::GitBranch,
+            theme.warning,
+            "审查 Git 未提交改动",
+            "逐行检查当前 Diff，指出风险与优化建议",
+            "请查看当前仓库的 git status 和未提交 diff，帮我做一次细致的代码审查并指出潜在问题。",
+        )
+    } else {
+        (
+            2,
+            IconName::Terminal,
+            theme.warning,
+            "检查环境或执行本机任务",
+            "查看目录文件、运行命令或协助处理本机事务",
+            "请先查看当前工作区内的文件与环境状态，告诉我接下来可以怎么协助你处理任务。",
+        )
+    };
+
     let suggestions: [(usize, IconName, gpui::Hsla, &str, &str, &str); 3] = [
         (
             0,
             IconName::Compass,
             theme.info,
             "梳理项目结构",
-            "快速了解目录架构、核心模块与构建命令",
+            "快速掌握目录架构、核心模块与构建方式",
             "请快速分析当前工作区项目的目录结构、核心模块、技术栈以及常用构建测试命令。",
         ),
         (
@@ -389,17 +413,10 @@ pub fn render_empty_workbench(
             IconName::Sparkles,
             theme.primary,
             "排查问题或开发新特性",
-            "检查工作区状态，定位报错或推进功能实现",
+            "定位报错原因、理清调用链路并推进实现",
             "请先检查当前工作区环境与最近状态，准备好协助我排查问题或实现新特性。",
         ),
-        (
-            2,
-            IconName::GitBranch,
-            theme.warning,
-            "审查 Git 未提交改动",
-            "逐行检查当前 Diff 并指出潜在风险与建议",
-            "请查看当前仓库的 git status 和未提交 diff，帮我做一次细致的代码审查并指出潜在问题。",
-        ),
+        third_suggestion,
     ];
 
     let visible_suggestions: Vec<_> = suggestions
@@ -407,10 +424,63 @@ pub fn render_empty_workbench(
         .filter(|(idx, ..)| !ctx.dismissed_suggestions.contains(idx))
         .collect();
 
-    let subtitle = if ctx.primary_root.trim().is_empty() {
-        "输入任务指令、贴入报错，或直接让 Tuka 检查本地项目".to_string()
+    let workspace_badge = if ctx.primary_root.trim().is_empty() {
+        div()
+            .max_w(px(560.))
+            .truncate()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child("输入任务指令、贴入报错，或直接让 Tuka 检查本地项目")
+            .into_any_element()
     } else {
-        format!("当前工作区 · {}", ctx.primary_root)
+        let short_root = abbreviate_home(&ctx.primary_root);
+        let project_label = if ctx.project_name.trim().is_empty() {
+            "默认工作区".to_string()
+        } else {
+            ctx.project_name.clone()
+        };
+        h_flex()
+            .max_w(px(560.))
+            .items_center()
+            .gap_1p5()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+            .border_1()
+            .border_color(card_border)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(
+                Icon::new(if ctx.is_git_repo {
+                    IconName::GitBranch
+                } else {
+                    IconName::FolderOpen
+                })
+                .xsmall()
+                .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_medium()
+                    .text_color(theme.foreground.opacity(0.82))
+                    .child(project_label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(theme.muted_foreground.opacity(0.55))
+                    .child("·"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme.mono_font_family.clone())
+                    .child(short_root),
+            )
+            .into_any_element()
     };
 
     let mut inner = v_flex()
@@ -419,7 +489,7 @@ pub fn render_empty_workbench(
         .role(Role::Region)
         .aria_label("任务工作台")
         .w_full()
-        .max_w(px(720.))
+        .max_w(px(740.))
         .mx_auto()
         .items_center()
         .gap_6()
@@ -431,7 +501,7 @@ pub fn render_empty_workbench(
                 .pb_1()
                 .child(
                     h_flex()
-                        .size(px(52.))
+                        .size(px(54.))
                         .justify_center()
                         .items_center()
                         .rounded(px(16.))
@@ -443,7 +513,7 @@ pub fn render_empty_workbench(
                             svg()
                                 .path("tuka/mark.svg")
                                 .size(px(28.))
-                                .text_color(theme.foreground.opacity(0.86)),
+                                .text_color(theme.foreground.opacity(0.88)),
                         ),
                 )
                 .child(
@@ -452,14 +522,7 @@ pub fn render_empty_workbench(
                         .font_semibold()
                         .text_color(theme.foreground),
                 )
-                .child(
-                    div()
-                        .max_w(px(560.))
-                        .truncate()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(subtitle),
-                ),
+                .child(workspace_badge),
         )
         .child(div().w_full().child(composer));
 
@@ -539,15 +602,17 @@ pub fn render_empty_workbench(
             let prompt_click = prompt.to_string();
             let prompt_key = prompt.to_string();
 
+            let card_group: SharedString = format!("sugg-card:{idx}").into();
             suggestion_grid = suggestion_grid.child(
                 v_flex()
                     .id(named_id(format!("suggestion:{idx}")))
+                    .group(card_group.clone())
                     .role(Role::Button)
                     .aria_label(title)
                     .focusable()
                     .tab_stop(true)
                     .flex_1()
-                    .min_w(px(196.))
+                    .min_w(px(208.))
                     .gap_2()
                     .p_3p5()
                     .rounded(px(12.))
@@ -556,7 +621,7 @@ pub fn render_empty_workbench(
                     .border_color(card_border)
                     .shadow_xs()
                     .focus_visible(move |s| s.border_color(ring))
-                    .hover(move |s| s.bg(theme.muted).border_color(hover_border))
+                    .hover(move |s| s.bg(theme.muted.opacity(0.65)).border_color(hover_border))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| pick_cb(prompt_click.clone(), cx))
                     .on_key_down(move |event, _, cx| {
@@ -576,7 +641,7 @@ pub fn render_empty_workbench(
                                     .justify_center()
                                     .items_center()
                                     .rounded(px(8.))
-                                    .bg(icon_color.opacity(0.10))
+                                    .bg(icon_color.opacity(0.11))
                                     .child(Icon::new(icon_name).xsmall().text_color(icon_color)),
                             )
                             .child(
@@ -588,12 +653,23 @@ pub fn render_empty_workbench(
                                     .font_semibold()
                                     .text_color(theme.foreground)
                                     .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .opacity(0.0)
+                                    .group_hover(card_group, |s| s.opacity(0.75))
+                                    .child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                    ),
                             ),
                     )
                     .child(
                         div()
                             .text_size(px(13.))
-                            .line_height(px(19.))
+                            .line_height(px(19.5))
                             .text_color(theme.muted_foreground)
                             .line_clamp(2)
                             .child(desc),
@@ -796,8 +872,10 @@ fn render_turn(
             );
         }
 
+        let user_group: SharedString = format!("user-turn-group:{turn_idx}").into();
         let mut wrap = v_flex()
             .id(named_id(turn_id.clone()))
+            .group(user_group.clone())
             .accessibility_id(format!("tuka.chat.turn.{turn_idx}"))
             .role(Role::Article)
             .aria_label(format!("第 {} 条，任务指令", turn_idx + 1))
@@ -813,16 +891,19 @@ fn render_turn(
             let cb = callbacks.on_rollback.clone();
             wrap = wrap.child(
                 h_flex().w_full().justify_end().child(
-                    div().opacity(0.6).child(
-                        Button::new(named_id(SharedString::from(format!("rb:{turn_id}"))))
-                            .accessibility_id(format!("tuka.chat.turn.{turn_idx}.rollback"))
-                            .accessibility_label("回滚到此轮")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::RotateCcw).xsmall())
-                            .label("回滚到此轮")
-                            .on_click(move |_, _, cx| cb(eid.clone(), cx)),
-                    ),
+                    div()
+                        .opacity(0.0)
+                        .group_hover(user_group, |s| s.opacity(0.85))
+                        .child(
+                            Button::new(named_id(SharedString::from(format!("rb:{turn_id}"))))
+                                .accessibility_id(format!("tuka.chat.turn.{turn_idx}.rollback"))
+                                .accessibility_label("回滚到此轮")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::RotateCcw).xsmall())
+                                .label("回滚到此轮")
+                                .on_click(move |_, _, cx| cb(eid.clone(), cx)),
+                        ),
                 ),
             );
         }
@@ -831,6 +912,8 @@ fn render_turn(
     }
 
     // Assistant turn: grouped cleanly without repeating headers on multi-step tool chains.
+    let is_dark = theme.mode.is_dark();
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
     let mut card = v_flex()
         .id(named_id(turn_id.clone()))
         .accessibility_id(format!("tuka.chat.turn.{turn_idx}"))
@@ -845,19 +928,29 @@ fn render_turn(
         card = card.child(
             h_flex()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
                 .pt_1()
                 .child(
-                    svg()
-                        .path("tuka/mark.svg")
-                        .size(px(16.))
-                        .text_color(theme.muted_foreground),
+                    h_flex()
+                        .size(px(22.))
+                        .justify_center()
+                        .items_center()
+                        .rounded(px(7.))
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(card_border)
+                        .child(
+                            svg()
+                                .path("tuka/mark.svg")
+                                .size(px(13.))
+                                .text_color(theme.foreground.opacity(0.84)),
+                        ),
                 )
                 .child(
                     a11y_heading(named_id(format!("{turn_id}:heading")), 3, "Tuka")
-                        .text_sm()
-                        .font_medium()
-                        .text_color(theme.muted_foreground),
+                        .text_size(px(13.5))
+                        .font_semibold()
+                        .text_color(theme.foreground.opacity(0.8)),
                 ),
         );
     }
@@ -918,17 +1011,41 @@ fn render_turn(
             .pt_1p5();
         if has_text {
             let copy_text = turn.markdown.raw_text().to_string();
+            let copy_key = format!("copy-turn:{turn_id}");
+            let is_copied = callbacks.copied_key.as_deref() == Some(copy_key.as_str());
+            let on_copy = callbacks.on_copy_text.clone();
             footer = footer.child(
-                Button::new(named_id(SharedString::from(format!("copy-turn:{turn_id}"))))
-                    .accessibility_id(format!("tuka.chat.turn.{turn_idx}.copy"))
-                    .accessibility_label("复制本轮回答")
-                    .ghost()
-                    .xsmall()
-                    .icon(Icon::new(IconName::Copy).xsmall())
-                    .label("复制回答")
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                    }),
+                div()
+                    .opacity(if is_copied { 1.0 } else { 0.68 })
+                    .hover(|s| s.opacity(1.0))
+                    .child(
+                        Button::new(named_id(SharedString::from(copy_key.clone())))
+                            .accessibility_id(format!("tuka.chat.turn.{turn_idx}.copy"))
+                            .accessibility_label(if is_copied {
+                                "已复制本轮回答"
+                            } else {
+                                "复制本轮回答"
+                            })
+                            .ghost()
+                            .xsmall()
+                            .icon(
+                                Icon::new(if is_copied {
+                                    IconName::CircleCheck
+                                } else {
+                                    IconName::Copy
+                                })
+                                .xsmall()
+                                .text_color(if is_copied {
+                                    theme.success
+                                } else {
+                                    theme.muted_foreground
+                                }),
+                            )
+                            .label(if is_copied { "已复制" } else { "复制回答" })
+                            .on_click(move |_, _, cx| {
+                                on_copy(copy_key.clone(), copy_text.clone(), cx);
+                            }),
+                    ),
             );
         } else {
             footer = footer.child(div());
@@ -1007,6 +1124,9 @@ fn render_activity_group(
     let key_toggle = toggle.clone();
     let keyboard_key = key.clone();
     let ring = theme.ring;
+    let is_dark = theme.mode.is_dark();
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let hover_border = crate::ui::theme::focused_card_border(is_dark);
     let mut header = h_flex()
         .id(named_id(format!("{key}:toggle")))
         .accessibility_id(format!("tuka.chat.activity.{first_idx}.toggle"))
@@ -1022,14 +1142,19 @@ fn render_activity_group(
         .min_w_0()
         .items_center()
         .gap_2()
-        .px_2p5()
+        .px_3()
         .py_1p5()
-        .rounded_md()
+        .rounded(px(9.))
+        .bg(theme.muted.opacity(if expanded { 0.85 } else { 0.55 }))
         .border_1()
-        .border_color(theme.transparent)
-        .text_size(px(13.5))
+        .border_color(if expanded {
+            card_border
+        } else {
+            card_border.opacity(0.65)
+        })
+        .text_size(px(13.))
         .text_color(theme.muted_foreground)
-        .hover(|s| s.bg(theme.secondary.opacity(0.5)))
+        .hover(move |s| s.bg(theme.secondary).border_color(hover_border))
         .focus_visible(move |s| s.border_color(ring))
         .cursor_pointer()
         .on_click(move |_, _, cx| toggle(click_key.clone(), cx))
@@ -1511,7 +1636,7 @@ fn render_subagent_card(
     let hover_bg = if is_selected {
         theme.popover
     } else {
-        theme.muted
+        theme.muted.opacity(0.6)
     };
 
     let mut card = v_flex()
@@ -1533,15 +1658,11 @@ fn render_subagent_card(
         } else {
             card_border
         })
-        .bg(if is_selected {
-            theme.popover
-        } else {
-            theme.sidebar.opacity(0.75)
-        })
+        .bg(theme.popover)
         .shadow_xs()
         .px_3p5()
-        .py_2p5()
-        .gap_1p5()
+        .py_3()
+        .gap_2()
         .cursor_pointer()
         .focus_visible(move |s| s.border_color(ring))
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
@@ -1597,8 +1718,10 @@ fn render_subagent_card(
                     div()
                         .px_1p5()
                         .py_px()
-                        .rounded_sm()
-                        .bg(theme.secondary)
+                        .rounded(px(5.))
+                        .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                        .border_1()
+                        .border_color(card_border)
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(theme.foreground.opacity(0.8))
@@ -1610,8 +1733,10 @@ fn render_subagent_card(
                     div()
                         .px_1p5()
                         .py_px()
-                        .rounded_sm()
-                        .bg(theme.secondary)
+                        .rounded(px(5.))
+                        .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                        .border_1()
+                        .border_color(card_border)
                         .flex_shrink_0()
                         .text_xs()
                         .font_family(theme.mono_font_family.clone())
@@ -1658,8 +1783,10 @@ fn render_subagent_card(
                     div()
                         .px_1p5()
                         .py_px()
-                        .rounded_sm()
-                        .bg(theme.secondary)
+                        .rounded(px(5.))
+                        .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                        .border_1()
+                        .border_color(card_border)
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(theme.foreground.opacity(0.8))

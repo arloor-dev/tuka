@@ -146,8 +146,8 @@ type Config struct {
 	ModelResolver     DefaultModelResolver
 	SessionCatalog    SessionCatalog
 	SessionSelections SessionSelectionStore
-	// Images fetches external or local Markdown images in answers so they can be
-	// re-uploaded as Feishu image keys. Nil leaves them as links.
+	// Images fetches external, stored and local Markdown images in answers so
+	// they can be uploaded and displayed as Feishu images.
 	Images ImageFetcher
 	// Media persists inbound Feishu images into the local content-addressed store.
 	Media *localmedia.Store

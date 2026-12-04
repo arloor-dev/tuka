@@ -5,7 +5,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,15 +23,22 @@ const (
 	cardImageCacheEntries  = 512
 )
 
-// cardImageRe matches complete Markdown images with an HTTP(S) or local media
-// destination and an optional title. Feishu card Markdown only renders
-// image_key destinations, so these are rewritten before every card update.
-var cardImageRe = regexp.MustCompile(`!\[([^\]\n]*)\]\(((?:https?://|tuka-media://|/api/chat/media/)[^)\s]+)(?:\s+"[^"\n]*")?\)`)
+// The card accepts Feishu image keys in Markdown. Match image destinations
+// including angle-wrapped paths, spaces and one level of balanced parentheses.
+// Skip code blocks, inline code and escaped image syntax.
+const cardImagePattern = `!\[([^\]\n]*)\]\((<[^>\n]+>|(?:\\[()]|\([^()\n]*\)|[^()\n])*?)\s*(?:\s+"[^"\n]*")?\)`
 
-var completeImageRe = regexp.MustCompile(`!\[[^\]\n]*\]\([^)\n]*\)`)
+var (
+	cardImageRe    = regexp.MustCompile(cardImagePattern)
+	cardMarkdownRe = regexp.MustCompile(
+		"(?ms:^[ \\t]{0,3}`{3,}[^\\n]*\\n.*?(?:^[ \\t]{0,3}`{3,}[ \\t]*$|\\z))|" +
+			`(?ms:^[ \t]{0,3}~{3,}[^\n]*\n.*?(?:^[ \t]{0,3}~{3,}[ \t]*$|\z))|` +
+			"`+[^`\\n]*`+|" + `\\[\\!]|` + cardImagePattern,
+	)
+	feishuImageKeyRe = regexp.MustCompile(`^img_[A-Za-z0-9_-]+$`)
+)
 
-// ImageFetcher downloads one public raster image under the process SSRF
-// policy. The harness shares the product API's image proxy fetcher.
+// ImageFetcher retrieves a raster image for upload to Feishu.
 type ImageFetcher interface {
 	FetchImage(ctx context.Context, rawURL string) ([]byte, string, error)
 }
@@ -68,22 +78,20 @@ func (u larkImageUploader) UploadImage(ctx context.Context, data []byte) (string
 type cardImage struct {
 	done chan struct{}
 	key  string
-	err  error
 }
 
-func (c *cardImage) result() (key string, ready bool) {
+func (c *cardImage) result() (key string, settled bool) {
 	select {
 	case <-c.done:
-		return c.key, c.err == nil
+		return c.key, true
 	default:
 		return "", false
 	}
 }
 
-// cardImageResolver turns external image URLs into Feishu image keys. Uploads
-// run in the background so a slow origin never stalls the text stream.
-// Successful keys are cached process-wide; failures are dropped from the
-// cache once settled so a later message retries.
+// cardImageResolver uploads images in the background so a slow upload never
+// stalls text streaming. Local paths are mutable and only cached by one card.
+// Successful keys for other sources are cached across cards.
 type cardImageResolver struct {
 	fetcher  ImageFetcher
 	uploader imageUploader
@@ -107,59 +115,69 @@ func newCardImageResolver(fetcher ImageFetcher, uploader imageUploader, logger *
 	}
 }
 
-func (r *cardImageResolver) resolve(ctx context.Context, rawURL string) *cardImage {
+func (r *cardImageResolver) resolve(ctx context.Context, source string, localFile bool) *cardImage {
+	if localFile {
+		entry := &cardImage{done: make(chan struct{})}
+		go r.upload(context.WithoutCancel(ctx), source, entry, false)
+		return entry
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if entry := r.entries[rawURL]; entry != nil {
+	if entry := r.entries[source]; entry != nil {
 		return entry
 	}
 	entry := &cardImage{done: make(chan struct{})}
-	r.entries[rawURL] = entry
-	r.order = append(r.order, rawURL)
+	r.entries[source] = entry
+	r.order = append(r.order, source)
 	for len(r.order) > cardImageCacheEntries {
 		delete(r.entries, r.order[0])
 		r.order = r.order[1:]
 	}
-	go r.upload(context.WithoutCancel(ctx), rawURL, entry)
+	go r.upload(context.WithoutCancel(ctx), source, entry, true)
 	return entry
 }
 
-func (r *cardImageResolver) upload(ctx context.Context, rawURL string, entry *cardImage) {
+func (r *cardImageResolver) upload(ctx context.Context, source string, entry *cardImage, cached bool) {
 	ctx, cancel := context.WithTimeout(ctx, cardImageUploadTimeout)
 	defer cancel()
-	data, _, err := r.fetcher.FetchImage(ctx, rawURL)
+	defer close(entry.done)
+	data, _, err := r.fetcher.FetchImage(ctx, source)
 	if err == nil {
-		entry.key, err = r.uploader.UploadImage(ctx, data)
+		var key string
+		key, err = r.uploader.UploadImage(ctx, data)
+		if err == nil {
+			entry.key = key
+			return
+		}
 	}
-	entry.err = err
-	if err != nil {
-		r.logger.Warn("resolve Feishu card image", "url", rawURL, "error", err)
+	r.logger.Warn("resolve Feishu card image", "source", source, "error", err)
+	if cached {
 		r.mu.Lock()
-		if r.entries[rawURL] == entry {
-			delete(r.entries, rawURL)
+		if r.entries[source] == entry {
+			delete(r.entries, source)
+			r.order = slices.DeleteFunc(r.order, func(key string) bool { return key == source })
 		}
 		r.mu.Unlock()
 	}
-	close(entry.done)
 }
 
 // cardImages is one card's view of the resolver. It pins every entry it has
-// seen so a settled failure stays a link for this card instead of retrying
+// seen so a settled failure stays visible on this card instead of retrying
 // on each update.
 type cardImages struct {
 	resolver *cardImageResolver
 	seen     map[string]*cardImage
 }
 
-func (c *cardImages) entry(ctx context.Context, rawURL string) *cardImage {
-	if entry := c.seen[rawURL]; entry != nil {
+func (c *cardImages) entry(ctx context.Context, source string, localFile bool) *cardImage {
+	if entry := c.seen[source]; entry != nil {
 		return entry
 	}
 	if c.seen == nil {
 		c.seen = make(map[string]*cardImage)
 	}
-	entry := c.resolver.resolve(ctx, rawURL)
-	c.seen[rawURL] = entry
+	entry := c.resolver.resolve(ctx, source, localFile)
+	c.seen[source] = entry
 	return entry
 }
 
@@ -174,31 +192,83 @@ func (c *cardImages) wait(ctx context.Context) {
 	}
 }
 
-// renderCardMarkdown rewrites external Markdown images for Feishu. Resolved
-// images use their image_key; pending or failed ones degrade to a link. While
-// streaming, a trailing image whose syntax is still incomplete is held back so
-// raw "![..." never flashes in the card.
+// renderCardMarkdown holds back partial image syntax while streaming. Pending
+// uploads use safe placeholders, so adjacent text can still reach the card.
 func renderCardMarkdown(ctx context.Context, content string, images *cardImages, final bool) string {
 	if !final {
 		if start := strings.LastIndex(content, "!["); start >= 0 {
-			if tail := content[start:]; !strings.Contains(tail, "\n") && !completeImageRe.MatchString(tail) {
+			if tail := content[start:]; !strings.Contains(tail, "\n") && !cardImageRe.MatchString(tail) {
 				content = content[:start]
 			}
 		}
 	}
-	if images == nil || images.resolver == nil {
-		return content
-	}
-	return cardImageRe.ReplaceAllStringFunc(content, func(match string) string {
+	return cardMarkdownRe.ReplaceAllStringFunc(content, func(match string) string {
 		groups := cardImageRe.FindStringSubmatch(match)
-		alt, rawURL := groups[1], groups[2]
-		if key, ok := images.entry(ctx, rawURL).result(); ok {
-			return "![" + alt + "](" + key + ")"
+		if groups == nil || groups[0] != match {
+			return match
 		}
+		alt := groups[1]
+		source := strings.TrimSpace(groups[2])
+		source = strings.TrimSuffix(strings.TrimPrefix(source, "<"), ">")
+		if feishuImageKeyRe.MatchString(source) {
+			return match
+		}
+
 		label := strings.TrimSpace(alt)
 		if label == "" {
 			label = "图片"
 		}
-		return "[" + label + "](" + rawURL + ")"
+		lower := strings.ToLower(source)
+		remote := strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
+		stored := strings.HasPrefix(source, "tuka-media://") || strings.HasPrefix(source, "/api/chat/media/")
+		localFile := false
+		if !remote && !stored {
+			source = localCardImagePath(source)
+			localFile = source != ""
+		}
+
+		fallback := label
+		if remote {
+			fallback = "[" + label + "](" + groups[2] + ")"
+		}
+		if images != nil && images.resolver != nil && (remote || stored || localFile) {
+			key, settled := images.entry(ctx, source, localFile).result()
+			if key != "" {
+				return "![" + alt + "](" + key + ")"
+			}
+			if !settled && !final {
+				if remote {
+					return fallback
+				}
+				return fallback + "（图片上传中）"
+			}
+		}
+		return fallback + "（图片上传失败）"
 	})
+}
+
+func localCardImagePath(source string) string {
+	if strings.HasPrefix(strings.ToLower(source), "file://") {
+		u, err := url.Parse(source)
+		if err != nil || u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
+			return ""
+		}
+		source = u.Path
+		if filepath.VolumeName(strings.TrimPrefix(source, "/")) != "" {
+			source = strings.TrimPrefix(source, "/")
+		}
+	}
+	if !filepath.IsAbs(source) {
+		return ""
+	}
+	source = filepath.Clean(source)
+	if filepath.Separator == '\\' {
+		// Reject UNC shares, device paths and alternate data streams.
+		volume := filepath.VolumeName(source)
+		relative := strings.TrimPrefix(strings.TrimPrefix(source, volume), "\\")
+		if len(volume) != 2 || !filepath.IsLocal(relative) {
+			return ""
+		}
+	}
+	return source
 }
