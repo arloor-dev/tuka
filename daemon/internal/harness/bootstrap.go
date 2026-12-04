@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,7 +33,9 @@ import (
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/userskill"
 	"github.com/arloor/tuka/daemon/internal/workspace"
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/tool"
@@ -186,6 +189,27 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				"sessionId": q.SessionID,
 				"requestId": q.RequestID,
 				"status":    res.Status,
+			})
+		},
+	})
+	steerBroker := hitl.NewSteerBroker()
+	steerBroker.AddHooks(hitl.SteerHooks{
+		OnQueued: func(msg hitl.SteerMessage) {
+			eventHub.Publish("run_steered", map[string]any{
+				"sessionId": msg.SessionID,
+				"steer":     msg,
+			})
+		},
+		OnDelivered: func(_ string, sessionID, target string, messages []hitl.SteerMessage) {
+			ids := make([]string, 0, len(messages))
+			for _, m := range messages {
+				ids = append(ids, m.ID)
+			}
+			eventHub.Publish("run_steer_delivered", map[string]any{
+				"sessionId": sessionID,
+				"target":    target,
+				"ids":       ids,
+				"messages":  messages,
 			})
 		},
 	})
@@ -347,6 +371,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				Model:            subLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
+				Steer:            steerBroker,
 				Logger:           logger,
 			})
 			if browserErr != nil {
@@ -367,6 +392,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				Model:            subLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
+				Steer:            steerBroker,
 				Logger:           logger,
 			})
 			if computerErr != nil {
@@ -382,18 +408,58 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			}
 			skillToolsets = append(skillToolsets, agentSkillToolset)
 		}
+		beforeMainModelSteer := func(ctx agent.Context, req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if steerBroker != nil && ctx != nil {
+				allSteers, _ := steerBroker.ConsumeForInvocation(ctx.UserID(), ctx.SessionID(), ctx.InvocationID(), "main")
+				if len(allSteers) > 0 {
+					hitl.InjectSteeringIntoRequest(req, allSteers)
+				}
+			}
+			return nil, nil
+		}
+		afterMainToolPublish := func(ctx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
+			if ctx == nil || eventHub == nil {
+				return nil, nil
+			}
+			callID := strings.TrimSpace(ctx.FunctionCallID())
+			sessionID := strings.TrimSpace(ctx.SessionID())
+			if callID == "" || sessionID == "" {
+				return nil, nil
+			}
+			payload := map[string]any{
+				"sessionId":    sessionID,
+				"invocationId": strings.TrimSpace(ctx.InvocationID()),
+				"callId":       callID,
+			}
+			if t != nil {
+				payload["name"] = t.Name()
+			}
+			if toolErr != nil {
+				payload["result"] = map[string]any{"error": toolErr.Error()}
+			} else if result != nil {
+				if raw, err := json.Marshal(result); err == nil && len(raw) <= 64<<10 {
+					payload["result"] = result
+				}
+			}
+			eventHub.Publish("tool_completed", payload)
+			return nil, nil
+		}
 		agentCfg := agentapp.Config{
 			Name: cfg.AgentName, Description: cfg.Description, Instruction: cfg.Instruction,
 			Model: stack.LLM, Tools: providerTools, Toolsets: skillToolsets,
 			MaxOutputTokens:      stack.MaxOutputTokens,
-			BeforeModelCallbacks: []llmagent.BeforeModelCallback{workspaceLoader.BeforeModel},
+			BeforeModelCallbacks: []llmagent.BeforeModelCallback{beforeMainModelSteer, workspaceLoader.BeforeModel},
 			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{workspaceLoader.BeforeTool},
+			AfterToolCallbacks:   []llmagent.AfterToolCallback{afterMainToolPublish},
 			OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{webtools.RecoverToolError},
 		}
 		if cfg.Telemetry != nil {
 			toolTracker := telemetry.NewToolTracker(cfg.Telemetry.Metrics)
 			agentCfg.BeforeToolCallbacks = append(agentCfg.BeforeToolCallbacks, toolTracker.BeforeTool)
-			agentCfg.AfterToolCallbacks = []llmagent.AfterToolCallback{toolTracker.AfterTool}
+			agentCfg.AfterToolCallbacks = append(agentCfg.AfterToolCallbacks, toolTracker.AfterTool)
 		}
 		rootAgent, agentErr := cfg.NewAgent(agentCfg)
 		if agentErr != nil {
@@ -522,6 +588,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		Settings:           settingsStore,
 		Events:             eventHub,
 		Questions:          questionBroker,
+		Steer:              steerBroker,
 		FeishuStatus:       feishuStatusFn,
 		AgentName:          cfg.AgentName,
 		Skills:             skillService,

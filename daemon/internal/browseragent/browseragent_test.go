@@ -2,6 +2,7 @@ package browseragent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -9,6 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"iter"
 	"net"
@@ -22,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -284,6 +289,28 @@ func TestNormalizeScreenshotArgs(t *testing.T) {
 	wantRel := filepath.Join(dir, "page.png")
 	if path != wantRel || !slices.Equal(args, []string{"screenshot", wantRel}) {
 		t.Fatalf("relative screenshot = (%v, %q), want %q", args, path, wantRel)
+	}
+
+	args, path = normalizeScreenshotArgs([]string{"screenshot", ".menu-preview"}, dir, 5)
+	wantSel := filepath.Join(dir, "shot-5.png")
+	if path != wantSel || !slices.Equal(args, []string{"screenshot", ".menu-preview", wantSel}) {
+		t.Fatalf("selector screenshot = (%v, %q), want selector preserved + %q", args, path, wantSel)
+	}
+
+	args, path = normalizeScreenshotArgs([]string{"screenshot", "#preview", "custom.png"}, dir, 6)
+	wantSelPath := filepath.Join(dir, "custom.png")
+	if path != wantSelPath || !slices.Equal(args, []string{"screenshot", "#preview", wantSelPath}) {
+		t.Fatalf("selector+path screenshot = (%v, %q), want %q", args, path, wantSelPath)
+	}
+
+	if isShot, full, hasSel := inspectScreenshotArgs([]string{"screenshot", ".menu-preview"}); !isShot || full || !hasSel {
+		t.Fatalf("inspectScreenshotArgs selector = (%v,%v,%v)", isShot, full, hasSel)
+	}
+	if isShot, full, hasSel := inspectScreenshotArgs([]string{"screenshot", "--full"}); !isShot || !full || hasSel {
+		t.Fatalf("inspectScreenshotArgs full = (%v,%v,%v)", isShot, full, hasSel)
+	}
+	if isShot, full, hasSel := inspectScreenshotArgs([]string{"screenshot", "--annotate"}); !isShot || full || hasSel {
+		t.Fatalf("inspectScreenshotArgs viewport = (%v,%v,%v)", isShot, full, hasSel)
 	}
 }
 
@@ -1093,9 +1120,12 @@ func (m *loopingSubagentModel) GenerateContent(_ context.Context, req *adkmodel.
 	}
 }
 
-func TestSubagentDefaultLimitIs200AndHandoffOnLimitExceeded(t *testing.T) {
-	if defaultSubagentMaxCalls != 200 {
-		t.Fatalf("defaultSubagentMaxCalls = %d, want 200", defaultSubagentMaxCalls)
+func TestSubagentDefaultLimitIs150AndHandoffOnLimitExceeded(t *testing.T) {
+	if defaultSubagentMaxCalls != 150 {
+		t.Fatalf("defaultSubagentMaxCalls = %d, want 150", defaultSubagentMaxCalls)
+	}
+	if defaultSubagentTimeout != 10*time.Minute {
+		t.Fatalf("defaultSubagentTimeout = %v, want 10m", defaultSubagentTimeout)
 	}
 
 	home := t.TempDir()
@@ -1203,5 +1233,552 @@ func TestFormatStepRecordRedactsSensitiveValues(t *testing.T) {
 	gotEval := formatStepRecord(4, []string{"eval", "document.cookie"}, SubagentCLIOutput{}, nil)
 	if strings.Contains(gotEval, "document.cookie") || !strings.Contains(gotEval, "#4 eval <script> -> ok") {
 		t.Fatalf("unexpected eval record: %q", gotEval)
+	}
+}
+
+type steeringSubagentModel struct {
+	calls           int
+	seenContents    []string
+	onStep1Finished func()
+}
+
+func (m *steeringSubagentModel) Name() string { return "steering-subagent-model" }
+
+func (m *steeringSubagentModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		m.calls++
+		var sb strings.Builder
+		for _, c := range req.Contents {
+			if c == nil {
+				continue
+			}
+			for _, p := range c.Parts {
+				if p != nil && p.Text != "" {
+					sb.WriteString(p.Text)
+					sb.WriteByte('\n')
+				}
+			}
+		}
+		m.seenContents = append(m.seenContents, sb.String())
+		if m.calls == 1 {
+			yield(&adkmodel.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "cli-steer-1",
+							Name: "agent_browser",
+							Args: map[string]any{"args": []any{"snapshot", "-i"}},
+						},
+					}},
+				},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		yield(&adkmodel.LLMResponse{
+			Content:      genai.NewContentFromText("已按用户引导完成拖动。", genai.RoleModel),
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestBrowserSubagentReceivesMidRunSteering(t *testing.T) {
+	home := t.TempDir()
+	edgeBin := filepath.Join(home, "edge-bin")
+	if err := os.WriteFile(edgeBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	abBin := filepath.Join(home, "agent-browser")
+	if err := os.WriteFile(abBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	steer := hitl.NewSteerBroker()
+	m := NewManager(ManagerConfig{
+		DataDir: filepath.Join(home, "data"),
+		goos:    "darwin",
+		homeDir: func() (string, error) { return home, nil },
+		statFile: func(path string) (os.FileInfo, error) {
+			if path == "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" {
+				return os.Stat(edgeBin)
+			}
+			return os.Stat(path)
+		},
+		lookPath: func(file string) (string, error) {
+			if file == "agent-browser" {
+				return abBin, nil
+			}
+			return "", errors.New("not found")
+		},
+		launchBrowser: func(_ context.Context, _ BrowserSpec, _ string, _ bool, _ []string) (*launchedBrowser, error) {
+			done := make(chan struct{})
+			return &launchedBrowser{done: done, wsURL: "ws://127.0.0.1:41236/devtools/browser/fake", stop: func() { close(done) }}, nil
+		},
+		connectSession: func(_ context.Context, _, _, _ string, _ bool, _ []string) error { return nil },
+		closeABSession: func(_ context.Context, _, _ string, _ []string) error { return nil },
+		runCLICommandFn: func(_ context.Context, _ string, args []string, _ string, _ []string) (cliExecResult, error) {
+			if len(args) > 4 && args[4] == "snapshot" {
+				// Simulate the user steering while the subagent is mid-step.
+				if _, err := steer.Enqueue("alice", "conv-steer", `你要拖动的是下面的并列三列":"，而不是胶囊本身`); err != nil {
+					t.Errorf("steer enqueue: %v", err)
+				}
+			}
+			return cliExecResult{Stdout: "ok"}, nil
+		},
+	})
+	defer m.Close(context.Background())
+
+	subModel := &steeringSubagentModel{}
+	browserTool, err := NewTool(ToolConfig{
+		Manager: m,
+		Model:   subModel,
+		Steer:   steer,
+	})
+	if err != nil {
+		t.Fatalf("NewTool: %v", err)
+	}
+
+	parentModel := &scriptedParentModel{}
+	parentAgent, err := llmagent.New(llmagent.Config{
+		Name:  "parent",
+		Model: parentModel,
+		Tools: []adktool.Tool{browserTool},
+	})
+	if err != nil {
+		t.Fatalf("parent llmagent: %v", err)
+	}
+	parentRunner, err := runner.New(runner.Config{
+		AppName:           "tuka-test",
+		Agent:             parentAgent,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("parent runner: %v", err)
+	}
+
+	for _, runErr := range parentRunner.Run(
+		context.Background(),
+		"alice",
+		"conv-steer",
+		genai.NewContentFromText("调整菜单顺序", genai.RoleUser),
+		agent.RunConfig{},
+	) {
+		if runErr != nil {
+			t.Fatalf("parent run failed: %v", runErr)
+		}
+	}
+
+	if subModel.calls != 2 {
+		t.Fatalf("expected 2 subagent LLM calls, got %d", subModel.calls)
+	}
+	if !strings.Contains(subModel.seenContents[1], `你要拖动的是下面的并列三列":"，而不是胶囊本身`) {
+		t.Fatalf("subagent step 2 did not receive steering guidance:\n%s", subModel.seenContents[1])
+	}
+}
+
+func TestBrowserSubagentStopsImmediatelyOnCancel(t *testing.T) {
+	home := t.TempDir()
+	edgeBin := filepath.Join(home, "edge-bin")
+	if err := os.WriteFile(edgeBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	abBin := filepath.Join(home, "agent-browser")
+	if err := os.WriteFile(abBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var cliCalls atomic.Int32
+	m := NewManager(ManagerConfig{
+		DataDir: filepath.Join(home, "data"),
+		goos:    "darwin",
+		homeDir: func() (string, error) { return home, nil },
+		statFile: func(path string) (os.FileInfo, error) {
+			if path == "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" {
+				return os.Stat(edgeBin)
+			}
+			return os.Stat(path)
+		},
+		lookPath: func(file string) (string, error) {
+			if file == "agent-browser" {
+				return abBin, nil
+			}
+			return "", errors.New("not found")
+		},
+		launchBrowser: func(_ context.Context, _ BrowserSpec, _ string, _ bool, _ []string) (*launchedBrowser, error) {
+			done := make(chan struct{})
+			return &launchedBrowser{done: done, wsURL: "ws://127.0.0.1:41237/devtools/browser/fake", stop: func() { close(done) }}, nil
+		},
+		connectSession: func(_ context.Context, _, _, _ string, _ bool, _ []string) error { return nil },
+		closeABSession: func(_ context.Context, _, _ string, _ []string) error { return nil },
+		runCLICommandFn: func(ctx context.Context, _ string, _ []string, _ string, _ []string) (cliExecResult, error) {
+			cliCalls.Add(1)
+			cancel()
+			<-ctx.Done()
+			return cliExecResult{}, ctx.Err()
+		},
+	})
+	defer m.Close(context.Background())
+
+	subModel := &loopingSubagentModel{}
+	browserTool, err := NewTool(ToolConfig{
+		Manager:     m,
+		Model:       subModel,
+		MaxLLMCalls: 10,
+	})
+	if err != nil {
+		t.Fatalf("NewTool: %v", err)
+	}
+
+	parentModel := &scriptedParentModel{}
+	parentAgent, err := llmagent.New(llmagent.Config{
+		Name:  "parent",
+		Model: parentModel,
+		Tools: []adktool.Tool{browserTool},
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
+			func(ctx agent.Context, _ *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, nil
+			},
+		},
+		OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{tools.RecoverToolError},
+	})
+	if err != nil {
+		t.Fatalf("parent llmagent: %v", err)
+	}
+	parentRunner, err := runner.New(runner.Config{
+		AppName:           "tuka-test",
+		Agent:             parentAgent,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("parent runner: %v", err)
+	}
+
+	var gotErr error
+	for _, runErr := range parentRunner.Run(
+		runCtx,
+		"alice",
+		"conv-cancel",
+		genai.NewContentFromText("drag menu", genai.RoleUser),
+		agent.RunConfig{},
+	) {
+		if runErr != nil {
+			gotErr = runErr
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("expected cancelled run to return an error")
+	}
+	if cliCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 CLI call before immediate stop, got %d", cliCalls.Load())
+	}
+	if subModel.calls != 1 {
+		t.Fatalf("expected subagent to stop after 1 LLM call without retrying, got %d", subModel.calls)
+	}
+	if len(subModel.finalizePrompts) != 0 {
+		t.Fatalf("cancelled subagent must not run finalize summary, got %d", len(subModel.finalizePrompts))
+	}
+}
+
+type visionCaptureSubagentModel struct {
+	calls           int
+	imagesPerCall   []int
+	headersPerCall  []string
+	lastShotPath    string
+}
+
+func (m *visionCaptureSubagentModel) Name() string { return "vision-capture-sub" }
+
+func (m *visionCaptureSubagentModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		m.calls++
+		imgCount := 0
+		var headers []string
+		for _, c := range req.Contents {
+			if c == nil {
+				continue
+			}
+			for _, p := range c.Parts {
+				if p == nil {
+					continue
+				}
+				if p.InlineData != nil {
+					imgCount++
+				}
+				if p.Text != "" && strings.Contains(p.Text, "Ephemeral") {
+					headers = append(headers, p.Text)
+				}
+				if p.FunctionResponse != nil && p.FunctionResponse.Name == "agent_browser" {
+					if sp, ok := p.FunctionResponse.Response["screenshot_path"].(string); ok && sp != "" {
+						m.lastShotPath = sp
+					}
+				}
+			}
+		}
+		m.imagesPerCall = append(m.imagesPerCall, imgCount)
+		m.headersPerCall = append(m.headersPerCall, strings.Join(headers, "\n"))
+
+		switch m.calls {
+		case 1:
+			yield(&adkmodel.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						genai.NewPartFromFunctionCall("agent_browser", map[string]any{
+							"args": []any{"screenshot"},
+						}),
+					},
+				},
+				TurnComplete: true,
+			}, nil)
+		case 2:
+			yield(&adkmodel.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						genai.NewPartFromFunctionCall("crop_screenshot", map[string]any{
+							"path":   m.lastShotPath,
+							"x":      200,
+							"y":      300,
+							"width":  300,
+							"height": 150,
+							"grid":   true,
+						}),
+					},
+				},
+				TurnComplete: true,
+			}, nil)
+		case 3:
+			yield(&adkmodel.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						genai.NewPartFromFunctionCall("agent_browser", map[string]any{
+							"args": []any{"click", "@e1"},
+						}),
+					},
+				},
+				TurnComplete: true,
+			}, nil)
+		default:
+			yield(&adkmodel.LLMResponse{
+				Content:      genai.NewContentFromText("视觉确认完成并已点击。", genai.RoleModel),
+				TurnComplete: true,
+			}, nil)
+		}
+	}
+}
+
+func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
+	home := t.TempDir()
+	edgeBin := filepath.Join(home, "edge")
+	abBin := filepath.Join(home, "agent-browser")
+	if err := os.WriteFile(edgeBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeDummyPNG := func(p string, w, h int) error {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		img.SetRGBA(10, 10, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			return err
+		}
+		return os.WriteFile(p, buf.Bytes(), 0o600)
+	}
+
+	m := NewManager(ManagerConfig{
+		goos:    "darwin",
+		homeDir: func() (string, error) { return home, nil },
+		lookPath: func(file string) (string, error) {
+			if file == "agent-browser" {
+				return abBin, nil
+			}
+			return "", errors.New("not found")
+		},
+		ExecutablePath: edgeBin,
+		launchBrowser: func(_ context.Context, _ BrowserSpec, _ string, _ bool, _ []string) (*launchedBrowser, error) {
+			done := make(chan struct{})
+			return &launchedBrowser{done: done, wsURL: "ws://127.0.0.1:41239/devtools/browser/fake", stop: func() { close(done) }}, nil
+		},
+		connectSession: func(_ context.Context, _, _, _ string, _ bool, _ []string) error { return nil },
+		closeABSession: func(_ context.Context, _, _ string, _ []string) error { return nil },
+		runCLICommandFn: func(_ context.Context, _ string, args []string, _ string, _ []string) (cliExecResult, error) {
+			for i, a := range args {
+				switch a {
+				case "screenshot":
+					shotPath := args[len(args)-1]
+					if err := writeDummyPNG(shotPath, 2000, 1000); err != nil {
+						return cliExecResult{}, err
+					}
+					return cliExecResult{Stdout: shotPath}, nil
+				case "eval":
+					return cliExecResult{Stdout: "--- AGENT_BROWSER_PAGE_CONTENT nonce=test123 ---\n\"{\\\"w\\\":1000,\\\"h\\\":500,\\\"dpr\\\":2,\\\"scrollX\\\":0,\\\"scrollY\\\":40,\\\"url\\\":\\\"https://example.com/bot\\\",\\\"title\\\":\\\"Bot Config\\\"}\"\n--- END_AGENT_BROWSER_PAGE_CONTENT nonce=test123 ---"}, nil
+				case "click":
+					return cliExecResult{Stdout: "clicked"}, nil
+				case "get":
+					if i+1 < len(args) && args[i+1] == "url" {
+						return cliExecResult{Stdout: "https://example.com/bot"}, nil
+					}
+					return cliExecResult{Stdout: "Bot Config"}, nil
+				}
+			}
+			return cliExecResult{Stdout: "ok"}, nil
+		},
+	})
+	defer m.Close(context.Background())
+
+	subModel := &visionCaptureSubagentModel{}
+	browserTool, err := NewTool(ToolConfig{
+		Manager:     m,
+		Model:       subModel,
+		MaxLLMCalls: 10,
+	})
+	if err != nil {
+		t.Fatalf("NewTool: %v", err)
+	}
+
+	parentModel := &scriptedParentModel{}
+	parentAgent, err := llmagent.New(llmagent.Config{
+		Name:  "parent",
+		Model: parentModel,
+		Tools: []adktool.Tool{browserTool},
+	})
+	if err != nil {
+		t.Fatalf("parent llmagent: %v", err)
+	}
+	parentRunner, err := runner.New(runner.Config{
+		AppName:           "tuka-test",
+		Agent:             parentAgent,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("parent runner: %v", err)
+	}
+
+	var toolOutput BrowserAgentOutput
+	for ev, runErr := range parentRunner.Run(
+		context.Background(),
+		"alice",
+		"conv-vision",
+		genai.NewContentFromText("inspect drag handle", genai.RoleUser),
+		agent.RunConfig{},
+	) {
+		if runErr != nil {
+			t.Fatalf("parentRunner.Run: %v", runErr)
+		}
+		if ev == nil || ev.LLMResponse.Content == nil {
+			continue
+		}
+		for _, p := range ev.LLMResponse.Content.Parts {
+			if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
+				raw, _ := json.Marshal(p.FunctionResponse.Response)
+				_ = json.Unmarshal(raw, &toolOutput)
+			}
+		}
+	}
+
+	// Scheme A verification:
+	// Call 1 (initial): 0 images
+	// Call 2 (after screenshot): 1 image (full viewport screenshot with CSS viewport metadata)
+	// Call 3 (after crop_screenshot): 1 image (zoomed crop only — Call 2 image NOT retained!)
+	// Call 4 (after click): 0 images (pure text prefix — no lingering images!)
+	wantImages := []int{0, 1, 1, 0}
+	if !slices.Equal(subModel.imagesPerCall, wantImages) {
+		t.Fatalf("imagesPerCall = %v, want %v", subModel.imagesPerCall, wantImages)
+	}
+	if !strings.Contains(subModel.headersPerCall[1], "viewport (CSS viewport px): 1000x500") {
+		t.Fatalf("call 2 missing CSS viewport metadata: %q", subModel.headersPerCall[1])
+	}
+	if !strings.Contains(subModel.headersPerCall[2], "crop (CSS viewport px): x=200, y=300, width=300, height=150") {
+		t.Fatalf("call 3 missing CSS crop metadata: %q", subModel.headersPerCall[2])
+	}
+	if len(toolOutput.Screenshots) != 2 {
+		t.Fatalf("expected 2 recorded screenshots (full + crop), got %v", toolOutput.Screenshots)
+	}
+	if len(toolOutput.ScreenshotDetails) != 2 {
+		t.Fatalf("expected 2 screenshot_details records, got %+v", toolOutput.ScreenshotDetails)
+	}
+	if toolOutput.ScreenshotDetails[0].URL != "https://example.com/bot" ||
+		toolOutput.ScreenshotDetails[0].Title != "Bot Config" ||
+		toolOutput.ScreenshotDetails[0].Kind != "viewport" ||
+		toolOutput.ScreenshotDetails[0].Step != 1 {
+		t.Fatalf("unexpected screenshot_details[0]: %+v", toolOutput.ScreenshotDetails[0])
+	}
+	if toolOutput.ScreenshotDetails[1].Kind != "crop" {
+		t.Fatalf("unexpected screenshot_details[1]: %+v", toolOutput.ScreenshotDetails[1])
+	}
+}
+
+func TestParseViewportMetaStripsContentBoundaries(t *testing.T) {
+	t.Parallel()
+	raw := "--- AGENT_BROWSER_PAGE_CONTENT nonce=abc123 ---\r\n" +
+		`"{\"w\":920,\"h\":918,\"dpr\":2,\"scrollX\":0,\"scrollY\":360,\"url\":\"https://open.larkoffice.com/app/cli_123/bot\",\"title\":\"机器人\"}"` +
+		"\r\n--- END_AGENT_BROWSER_PAGE_CONTENT nonce=abc123 ---\r\n"
+	probed := parseProbedPageSnapshot(raw, true)
+	if probed == nil || probed.Viewport == nil {
+		t.Fatalf("expected non-nil probed viewport from boundary-wrapped stdout")
+	}
+	if probed.Viewport.Width != 920 || probed.Viewport.Height != 918 || probed.Viewport.DevicePixelRatio != 2 || !probed.Viewport.CoordinateMapped {
+		t.Fatalf("unexpected viewport: %+v", probed.Viewport)
+	}
+	if probed.URL != "https://open.larkoffice.com/app/cli_123/bot" || probed.Title != "机器人" {
+		t.Fatalf("unexpected page meta: url=%q title=%q", probed.URL, probed.Title)
+	}
+}
+
+func TestLooksLikeScreenshotFilePathDistinguishesSelectorsAndPaths(t *testing.T) {
+	t.Parallel()
+	selectors := []string{
+		`.min-h-\[504px\]`,
+		`.w-1/2`,
+		`div.min-h-\[504px\]`,
+		`a[href="/app/bot"]`,
+		`#main-panel`,
+		`@e12`,
+		`.preview`,
+		`section > div`,
+	}
+	for _, sel := range selectors {
+		if looksLikeScreenshotFilePath(sel) {
+			t.Errorf("looksLikeScreenshotFilePath(%q) = true, want false (CSS selector)", sel)
+		}
+		norm, shotPath := normalizeScreenshotArgs([]string{"screenshot", sel}, "/tmp/shots", 42)
+		if shotPath != filepath.Join("/tmp/shots", "shot-42.png") {
+			t.Errorf("normalizeScreenshotArgs selector %q: shotPath = %q, want shot-42.png (args=%v)", sel, shotPath, norm)
+		}
+		if len(norm) != 3 || norm[1] != sel {
+			t.Errorf("normalizeScreenshotArgs selector %q corrupted args: %v", sel, norm)
+		}
+	}
+
+	paths := []string{
+		"shot.png",
+		"out.JPG",
+		"/tmp/page.png",
+		"/tmp/custom-shot",
+		"./shot",
+		"../shot",
+		"~/Desktop/shot",
+		`C:\Users\alice\shot.png`,
+		`C:\Users\alice\shot`,
+		`.\shot`,
+		`..\shot`,
+		"shots/page1",
+	}
+	for _, p := range paths {
+		if !looksLikeScreenshotFilePath(p) {
+			t.Errorf("looksLikeScreenshotFilePath(%q) = false, want true (file path)", p)
+		}
 	}
 }

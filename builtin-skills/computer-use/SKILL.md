@@ -1,6 +1,8 @@
 ---
 name: computer-use
 description: Background-first desktop application automation via Tuka's isolated computer subagent (`computer_agent`), backed by native `win-ctl` (Windows UI Automation + PrintWindow + PostMessageW) and `mac-ctl` (macOS AXUIElement + ScreenCaptureKit + CGEvent). Use when the user needs to inspect, screenshot, click, type, or automate native desktop applications (such as GPUI/Electron/Win32/AppKit apps) outside web browsers.
+metadata:
+  adk_additional_tools: inspect_image
 ---
 
 # computer-use (Subagent Mode)
@@ -31,3 +33,4 @@ The macOS controller returns compact text for agents, with window IDs shown as `
 - For web pages and browser workflows, prefer `browser_agent` instead of `computer_agent`.
 - Do **not** invoke `win-ctl` or `mac-ctl` directly in the main agent's `shell` for routine desktop automation—delegate to `computer_agent` so snapshots and visual loops stay isolated.
 - Sensitive system/security/password apps (Windows Settings, Windows Security, UAC, Keychain, 1Password, Bitwarden, etc.) are blocked by default. Never attempt to bypass authentication, UAC, or CAPTCHAs.
+- When `computer_agent` returns `screenshot_details` (or `screenshots`) and you genuinely need to visually verify a window state yourself, pick the exact screenshot `path` using `screenshot_details` (`step`, `kind`, `label`, `app`, `title`, `window_id`) rather than guessing by filename, and call `inspect_image` with that path. Avoid redundant `inspect_image` calls when the subagent already verified the outcome cleanly.

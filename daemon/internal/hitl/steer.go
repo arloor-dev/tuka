@@ -1,0 +1,263 @@
+package hitl
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
+)
+
+const (
+	maxSteerMessageRunes = 4000
+	maxQueuedSteers      = 16
+)
+
+var (
+	ErrInvalidSteer = errors.New("invalid steer message")
+	ErrSteerFull    = errors.New("too many queued steer messages")
+)
+
+// SteerMessage is a mid-run user guidance note queued for an active session.
+type SteerMessage struct {
+	ID        string `json:"id"`
+	SessionID string `json:"sessionId"`
+	UserID    string `json:"userId,omitempty"`
+	Text      string `json:"text"`
+	CreatedAt string `json:"createdAt"`
+}
+
+// SteerHooks observe mid-run steering lifecycle transitions.
+// Callbacks are always invoked without holding the broker lock.
+type SteerHooks struct {
+	OnQueued    func(SteerMessage)
+	OnDelivered func(userID, sessionID, target string, messages []SteerMessage)
+}
+
+type invocationKey struct {
+	userID       string
+	sessionID    string
+	invocationID string
+}
+
+// SteerBroker coordinates live mid-run steering instructions between HTTP/UI
+// clients and active main-agent or subagent execution loops.
+type SteerBroker struct {
+	mu      sync.Mutex
+	queued  map[sessionKey][]SteerMessage
+	applied map[invocationKey][]SteerMessage
+	hooks   []SteerHooks
+	now     func() time.Time
+}
+
+// NewSteerBroker constructs an empty steering broker.
+func NewSteerBroker() *SteerBroker {
+	return &SteerBroker{
+		queued:  make(map[sessionKey][]SteerMessage),
+		applied: make(map[invocationKey][]SteerMessage),
+		now:     time.Now,
+	}
+}
+
+// AddHooks registers lifecycle callbacks invoked when steers are queued or delivered.
+func (b *SteerBroker) AddHooks(h SteerHooks) {
+	if b == nil || (h.OnQueued == nil && h.OnDelivered == nil) {
+		return
+	}
+	b.mu.Lock()
+	b.hooks = append(b.hooks, h)
+	b.mu.Unlock()
+}
+
+// Enqueue appends a user steering instruction for an active session.
+func (b *SteerBroker) Enqueue(userID, sessionID, text string) (SteerMessage, error) {
+	if b == nil {
+		return SteerMessage{}, ErrInvalidSteer
+	}
+	uid := strings.TrimSpace(userID)
+	sid := strings.TrimSpace(sessionID)
+	clean := strings.TrimSpace(text)
+	if uid == "" || sid == "" || clean == "" || !utf8.ValidString(clean) {
+		return SteerMessage{}, fmt.Errorf("%w: userId, sessionId, and valid UTF-8 message are required", ErrInvalidSteer)
+	}
+	if utf8.RuneCountInString(clean) > maxSteerMessageRunes {
+		return SteerMessage{}, fmt.Errorf("%w: steer message exceeds %d characters", ErrInvalidSteer, maxSteerMessageRunes)
+	}
+
+	msg := SteerMessage{
+		ID:        uuid.NewString(),
+		SessionID: sid,
+		UserID:    uid,
+		Text:      clean,
+		CreatedAt: b.now().UTC().Format(time.RFC3339Nano),
+	}
+
+	key := sessionKey{userID: uid, sessionID: sid}
+	b.mu.Lock()
+	if len(b.queued[key]) >= maxQueuedSteers {
+		b.mu.Unlock()
+		return SteerMessage{}, ErrSteerFull
+	}
+	b.queued[key] = append(b.queued[key], msg)
+	hooks := append([]SteerHooks(nil), b.hooks...)
+	b.mu.Unlock()
+
+	for _, h := range hooks {
+		if h.OnQueued != nil {
+			h.OnQueued(msg)
+		}
+	}
+	return msg, nil
+}
+
+// Pending returns a snapshot of queued (not yet delivered) steering messages for one session.
+func (b *SteerBroker) Pending(userID, sessionID string) []SteerMessage {
+	if b == nil {
+		return nil
+	}
+	key := sessionKey{userID: strings.TrimSpace(userID), sessionID: strings.TrimSpace(sessionID)}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	list := b.queued[key]
+	if len(list) == 0 {
+		return nil
+	}
+	return append([]SteerMessage(nil), list...)
+}
+
+// Drain atomically pops all queued steering messages for (userID, sessionID).
+func (b *SteerBroker) Drain(userID, sessionID, target string) []SteerMessage {
+	if b == nil {
+		return nil
+	}
+	uid := strings.TrimSpace(userID)
+	sid := strings.TrimSpace(sessionID)
+	key := sessionKey{userID: uid, sessionID: sid}
+	b.mu.Lock()
+	list := b.queued[key]
+	if len(list) == 0 {
+		b.mu.Unlock()
+		return nil
+	}
+	delete(b.queued, key)
+	hooks := append([]SteerHooks(nil), b.hooks...)
+	b.mu.Unlock()
+
+	for _, h := range hooks {
+		if h.OnDelivered != nil {
+			h.OnDelivered(uid, sid, target, append([]SteerMessage(nil), list...))
+		}
+	}
+	return list
+}
+
+// ConsumeForInvocation drains any queued steers into the invocation's sticky list
+// and returns all steers accumulated for that invocation so far, plus the newly
+// drained messages from this call.
+func (b *SteerBroker) ConsumeForInvocation(userID, sessionID, invocationID, target string) (all []SteerMessage, newlyDelivered []SteerMessage) {
+	if b == nil {
+		return nil, nil
+	}
+	uid := strings.TrimSpace(userID)
+	sid := strings.TrimSpace(sessionID)
+	inv := strings.TrimSpace(invocationID)
+	if uid == "" || sid == "" {
+		return nil, nil
+	}
+	sKey := sessionKey{userID: uid, sessionID: sid}
+	iKey := invocationKey{userID: uid, sessionID: sid, invocationID: inv}
+
+	b.mu.Lock()
+	queued := b.queued[sKey]
+	if len(queued) > 0 {
+		delete(b.queued, sKey)
+		if inv != "" {
+			b.applied[iKey] = append(b.applied[iKey], queued...)
+		}
+	}
+	if inv != "" && len(b.applied[iKey]) > 0 {
+		all = append([]SteerMessage(nil), b.applied[iKey]...)
+	} else if len(queued) > 0 {
+		all = append([]SteerMessage(nil), queued...)
+	}
+	newlyDelivered = append([]SteerMessage(nil), queued...)
+	hooks := append([]SteerHooks(nil), b.hooks...)
+	b.mu.Unlock()
+
+	if len(newlyDelivered) > 0 {
+		for _, h := range hooks {
+			if h.OnDelivered != nil {
+				h.OnDelivered(uid, sid, target, append([]SteerMessage(nil), newlyDelivered...))
+			}
+		}
+	}
+	return all, newlyDelivered
+}
+
+// ClearSession removes all queued and invocation-scoped steering messages for one session.
+func (b *SteerBroker) ClearSession(userID, sessionID string) {
+	if b == nil {
+		return
+	}
+	uid := strings.TrimSpace(userID)
+	sid := strings.TrimSpace(sessionID)
+	sKey := sessionKey{userID: uid, sessionID: sid}
+	b.mu.Lock()
+	delete(b.queued, sKey)
+	for k := range b.applied {
+		if k.userID == uid && k.sessionID == sid {
+			delete(b.applied, k)
+		}
+	}
+	b.mu.Unlock()
+}
+
+// FormatSteeringPrompt formats accumulated mid-run user guidance messages into a
+// clear instruction block that preserves order and prioritizes latest user input.
+func FormatSteeringPrompt(messages []SteerMessage) string {
+	if len(messages) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[用户实时补充引导 — 请立即优先按以下最新指示调整当前操作与后续步骤，不要重复此前已被纠正的做法]\n")
+	for i, msg := range messages {
+		if len(messages) == 1 {
+			b.WriteString(msg.Text)
+		} else {
+			fmt.Fprintf(&b, "%d. %s", i+1, msg.Text)
+		}
+		if i < len(messages)-1 {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// InjectSteeringIntoRequest appends a formatted steering guidance block into req.Contents
+// in a provider-compatible way (merging into a trailing RoleUser content so alternating
+// role constraints such as Gemini's remain satisfied, while OpenAI/Grok/DeepSeek split
+// tool responses followed by user text cleanly).
+func InjectSteeringIntoRequest(req *adkmodel.LLMRequest, messages []SteerMessage) {
+	if req == nil || len(messages) == 0 {
+		return
+	}
+	text := FormatSteeringPrompt(messages)
+	if text == "" {
+		return
+	}
+	if n := len(req.Contents); n > 0 && req.Contents[n-1] != nil && req.Contents[n-1].Role == genai.RoleUser {
+		cloned := *req.Contents[n-1]
+		parts := make([]*genai.Part, len(cloned.Parts), len(cloned.Parts)+1)
+		copy(parts, cloned.Parts)
+		parts = append(parts, genai.NewPartFromText(text))
+		cloned.Parts = parts
+		req.Contents[n-1] = &cloned
+		return
+	}
+	req.Contents = append(req.Contents, genai.NewContentFromText(text, genai.RoleUser))
+}

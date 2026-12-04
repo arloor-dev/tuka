@@ -77,6 +77,25 @@ public enum Accessibility {
         return try? JSONDecoder().decode(SnapshotResult.self, from: data)
     }
 
+    /// Container roles that should never be pressed as a substitute for a coordinate click.
+    private static let nonPressableContainerRoles: Set<String> = [
+        "AXWindow",
+        "AXApplication",
+        "AXScrollArea",
+        "AXWebArea",
+        "AXSplitGroup",
+        "AXToolbar",
+        "AXSheet",
+        "AXDialog",
+    ]
+
+    /// Requests Electron/Chromium applications to expose their Accessibility tree on demand.
+    /// Non-Electron apps safely ignore this attribute with `.attributeUnsupported`.
+    @discardableResult
+    public static func enableManualAccessibility(appEl: AXUIElement) -> Bool {
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
+    }
+
     /// Captures a pruned Accessibility tree for `window` without activating the app,
     /// assigns stable `@e1`, `@e2`... references, and caches them for subsequent commands.
     public static func snapshot(
@@ -87,106 +106,124 @@ public enum Accessibility {
     ) throws -> SnapshotResult {
         try Permissions.requireAccessibility()
         let appEl = AXUIElementCreateApplication(window.pid)
-        guard let winEl = findAXWindow(appEl: appEl, target: window) else {
+        let enabledManual = enableManualAccessibility(appEl: appEl)
+        var winElOpt = findAXWindow(appEl: appEl, target: window)
+        if winElOpt == nil && enabledManual && window.isOnScreen {
+            usleep(60_000)
+            winElOpt = findAXWindow(appEl: appEl, target: window)
+        }
+        guard let winEl = winElOpt else {
+            let note = window.isOnScreen
+                ? "未获取到该窗口的 AXUIElement 节点（可能是自绘 GPU 窗口或窗口尚未暴露辅助功能树），请结合 `screenshot --grid` 使用坐标操作。"
+                : "该窗口当前处于离屏状态（可能位于其他桌面空间/全屏空间或已最小化/隐藏），macOS 辅助功能 API 无法直接读取其控件树；建议先切到对应桌面空间，或结合 `screenshot --grid` 查看。"
             let empty = SnapshotResult(
                 window: window,
                 nodeCount: 0,
                 truncated: false,
                 nodes: [],
-                note: "未获取到该窗口的 AXUIElement 节点（可能是自绘 GPU 窗口或窗口尚未暴露辅助功能树），请结合 `screenshot --grid` 使用坐标操作。"
+                note: note
             )
             saveSnapshot(empty)
             return empty
         }
 
-        var nodes: [AxNode] = []
-        var truncated = false
-        var visited = 0
-        let maxVisited = 4000
+        func collectNodes(from root: AXUIElement) -> (nodes: [AxNode], truncated: Bool) {
+            var nodes: [AxNode] = []
+            var truncated = false
+            var visited = 0
+            let maxVisited = 4000
 
-        func walk(_ el: AXUIElement, depth: Int, semanticDepth: Int, path: [Int]) {
-            if nodes.count >= maxNodes || visited >= maxVisited {
-                truncated = true
-                return
-            }
-            if depth > maxDepth { return }
-            visited += 1
-
-            let role = stringAttr(el, kAXRoleAttribute) ?? ""
-            let subrole = stringAttr(el, kAXSubroleAttribute)
-            let title = cleanText(stringAttr(el, kAXTitleAttribute))
-            let desc = cleanText(stringAttr(el, kAXDescriptionAttribute))
-            let help = cleanText(stringAttr(el, kAXHelpAttribute))
-            let label = desc ?? help
-            let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
-            let rawValue = isSecure ? "<redacted>" : cleanValue(el)
-            let enabled = boolAttr(el, kAXEnabledAttribute) ?? true
-            let focused = boolAttr(el, kAXFocusedAttribute) ?? false
-            let actions = actionNames(el)
-
-            let frameAbs = elementFrame(el)
-            let relFrame: RectDTO? = frameAbs.map { abs in
-                RectDTO(
-                    x: abs.origin.x - window.bounds.x,
-                    y: abs.origin.y - window.bounds.y,
-                    w: abs.size.width,
-                    h: abs.size.height
-                )
-            }
-
-            let hasLabel = (title?.isEmpty == false) || (label?.isEmpty == false) || (rawValue?.isEmpty == false)
-            let hasDirectAction = actions.contains("AXPress") || actions.contains("AXConfirm") || actions.contains("AXPick")
-            let isPrunableEmptyContainer = prunableContainerRoles.contains(role) && !hasLabel && !hasDirectAction
-
-            let isInteractive = !isPrunableEmptyContainer && (
-                interactiveRoles.contains(role)
-                || actions.contains("AXPress")
-                || actions.contains("AXConfirm")
-            )
-            let isUsefulText = includeStaticText
-                && textRoles.contains(role)
-                && ((title?.isEmpty == false) || (rawValue?.isEmpty == false))
-
-            var emitted = false
-            if depth > 0, (isInteractive || isUsefulText), let rf = relFrame, rf.w >= 2, rf.h >= 2 {
-                // Skip elements completely outside window bounds (virtualized offscreen rows).
-                let insideWindow = (rf.x + rf.w) > -4 && rf.x < (window.bounds.w + 4)
-                    && (rf.y + rf.h) > -4 && rf.y < (window.bounds.h + 4)
-                if insideWindow {
-                    let ref = "@e\(nodes.count + 1)"
-                    nodes.append(AxNode(
-                        ref: ref,
-                        role: role,
-                        subrole: subrole,
-                        title: title,
-                        description: label,
-                        value: rawValue,
-                        enabled: enabled,
-                        focused: focused,
-                        actions: actions.filter { $0 != "AXShowMenu" || isInteractive },
-                        frame: rf,
-                        axPath: path,
-                        depth: min(semanticDepth, 4)
-                    ))
-                    emitted = true
-                }
-            }
-
-            let nextSemanticDepth = (depth > 0 && (emitted || semanticContainerRoles.contains(role)))
-                ? min(semanticDepth + 1, 4)
-                : semanticDepth
-
-            let children = childElements(el)
-            for (idx, child) in children.enumerated() {
+            func walk(_ el: AXUIElement, depth: Int, semanticDepth: Int, path: [Int]) {
                 if nodes.count >= maxNodes || visited >= maxVisited {
                     truncated = true
-                    break
+                    return
                 }
-                walk(child, depth: depth + 1, semanticDepth: nextSemanticDepth, path: path + [idx])
+                if depth > maxDepth { return }
+                visited += 1
+
+                let role = stringAttr(el, kAXRoleAttribute) ?? ""
+                let subrole = stringAttr(el, kAXSubroleAttribute)
+                let title = cleanText(stringAttr(el, kAXTitleAttribute))
+                let desc = cleanText(stringAttr(el, kAXDescriptionAttribute))
+                let help = cleanText(stringAttr(el, kAXHelpAttribute))
+                let label = desc ?? help
+                let isSecure = role == "AXSecureTextField" || subrole == "AXSecureTextField"
+                let rawValue = isSecure ? "<redacted>" : cleanValue(el)
+                let enabled = boolAttr(el, kAXEnabledAttribute) ?? true
+                let focused = boolAttr(el, kAXFocusedAttribute) ?? false
+                let actions = actionNames(el)
+
+                let frameAbs = elementFrame(el)
+                let relFrame: RectDTO? = frameAbs.map { abs in
+                    RectDTO(
+                        x: abs.origin.x - window.bounds.x,
+                        y: abs.origin.y - window.bounds.y,
+                        w: abs.size.width,
+                        h: abs.size.height
+                    )
+                }
+
+                let hasLabel = (title?.isEmpty == false) || (label?.isEmpty == false) || (rawValue?.isEmpty == false)
+                let hasDirectAction = actions.contains("AXPress") || actions.contains("AXConfirm") || actions.contains("AXPick")
+                let isPrunableEmptyContainer = prunableContainerRoles.contains(role) && !hasLabel && !hasDirectAction
+
+                let isInteractive = !isPrunableEmptyContainer && (
+                    interactiveRoles.contains(role)
+                    || actions.contains("AXPress")
+                    || actions.contains("AXConfirm")
+                )
+                let isUsefulText = includeStaticText
+                    && textRoles.contains(role)
+                    && ((title?.isEmpty == false) || (rawValue?.isEmpty == false))
+
+                var emitted = false
+                if depth > 0, (isInteractive || isUsefulText), let rf = relFrame, rf.w >= 2, rf.h >= 2 {
+                    // Skip elements completely outside window bounds (virtualized offscreen rows).
+                    let insideWindow = (rf.x + rf.w) > -4 && rf.x < (window.bounds.w + 4)
+                        && (rf.y + rf.h) > -4 && rf.y < (window.bounds.h + 4)
+                    if insideWindow {
+                        let ref = "@e\(nodes.count + 1)"
+                        nodes.append(AxNode(
+                            ref: ref,
+                            role: role,
+                            subrole: subrole,
+                            title: title,
+                            description: label,
+                            value: rawValue,
+                            enabled: enabled,
+                            focused: focused,
+                            actions: actions.filter { $0 != "AXShowMenu" || isInteractive },
+                            frame: rf,
+                            axPath: path,
+                            depth: min(semanticDepth, 4)
+                        ))
+                        emitted = true
+                    }
+                }
+
+                let nextSemanticDepth = (depth > 0 && (emitted || semanticContainerRoles.contains(role)))
+                    ? min(semanticDepth + 1, 4)
+                    : semanticDepth
+
+                let children = childElements(el)
+                for (idx, child) in children.enumerated() {
+                    if nodes.count >= maxNodes || visited >= maxVisited {
+                        truncated = true
+                        break
+                    }
+                    walk(child, depth: depth + 1, semanticDepth: nextSemanticDepth, path: path + [idx])
+                }
             }
+
+            walk(root, depth: 0, semanticDepth: 0, path: [])
+            return (nodes, truncated)
         }
 
-        walk(winEl, depth: 0, semanticDepth: 0, path: [])
+        var (nodes, truncated) = collectNodes(from: winEl)
+        if nodes.isEmpty && enabledManual {
+            usleep(60_000)
+            (nodes, truncated) = collectNodes(from: winEl)
+        }
 
         let note: String? = nodes.isEmpty
             ? "该窗口未暴露交互式 AX 控件节点（常见于 Metal/Canvas/GPUI 自绘界面），建议搭配 `screenshot --grid` 使用坐标点击或 `key` 快捷键。"
@@ -222,6 +259,7 @@ public enum Accessibility {
         }
 
         let appEl = AXUIElementCreateApplication(window.pid)
+        _ = enableManualAccessibility(appEl: appEl)
         guard let winEl = findAXWindow(appEl: appEl, target: window) else {
             throw MacCtlError("ax_window_not_found", "无法定位窗口的 AXUIElement 根节点。")
         }
@@ -257,6 +295,80 @@ public enum Accessibility {
         }
         // Try kAXPressAction directly even if actions list omitted it.
         return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+
+    /// L1.5 background upgrade for raw coordinate clicks: resolves the AX element at `(rx, ry)` inside
+    /// `window` (scoped to `window.pid` and verified against the target `AXWindow`) and performs an
+    /// explicit `AXPress`/`AXConfirm`/`AXPick` without activating the app or moving the cursor.
+    /// Returns a compact description of the pressed control when handled, or `nil` to fall back to L2.
+    public static func performPressAt(window: WindowInfo, rx: Double, ry: Double) -> String? {
+        guard Permissions.hasAccessibility() else { return nil }
+        let appEl = AXUIElementCreateApplication(window.pid)
+        _ = enableManualAccessibility(appEl: appEl)
+        guard let targetWinEl = findAXWindow(appEl: appEl, target: window) else {
+            return nil
+        }
+
+        let absX = window.bounds.x + rx
+        let absY = window.bounds.y + ry
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appEl, Float(absX), Float(absY), &hitRef) == .success,
+              let startEl = hitRef
+        else {
+            return nil
+        }
+
+        // Verify the hit element belongs to the intended window (important for multi-window apps).
+        if let hitWin = owningWindow(of: startEl) {
+            if !CFEqual(hitWin, targetWinEl) {
+                if let f = elementFrame(hitWin) {
+                    let delta = abs(f.origin.x - window.bounds.x) + abs(f.origin.y - window.bounds.y)
+                        + abs(f.size.width - window.bounds.w) + abs(f.size.height - window.bounds.h)
+                    if delta > 8.0 {
+                        return nil
+                    }
+                } else {
+                    return nil
+                }
+            }
+        }
+
+        let pt = CGPoint(x: absX, y: absY)
+        let explicitActions = ["AXPress", "AXConfirm", "AXPick"]
+        var current: AXUIElement? = startEl
+        for _ in 0..<5 {
+            guard let el = current else { break }
+            let role = stringAttr(el, kAXRoleAttribute) ?? ""
+            if nonPressableContainerRoles.contains(role) {
+                break
+            }
+
+            let actions = actionNames(el)
+            let enabled = boolAttr(el, kAXEnabledAttribute) ?? true
+            let frameOk: Bool
+            if let f = elementFrame(el) {
+                let expanded = f.insetBy(dx: -2, dy: -2)
+                let coversAlmostWholeWindow = f.width >= window.bounds.w * 0.9 && f.height >= window.bounds.h * 0.9
+                frameOk = expanded.contains(pt) && (!coversAlmostWholeWindow || interactiveRoles.contains(role))
+            } else {
+                frameOk = false
+            }
+
+            if enabled && frameOk, let act = explicitActions.first(where: { actions.contains($0) }) {
+                if AXUIElementPerformAction(el, act as CFString) == .success {
+                    let subrole = stringAttr(el, kAXSubroleAttribute)
+                    let short = OutputFormatter.shortRole(role: role, subrole: subrole)
+                    let label = cleanText(stringAttr(el, kAXTitleAttribute))
+                        ?? cleanText(stringAttr(el, kAXDescriptionAttribute))
+                    if let label, !label.isEmpty {
+                        return "\(short) \"\(label)\""
+                    }
+                    return short
+                }
+            }
+            current = parentElement(el)
+        }
+        return nil
     }
 
     /// Performs true background text fill via `kAXValueAttribute` (falls back to `AXSelectedText` if supported).
@@ -372,6 +484,32 @@ public enum Accessibility {
 
         search(winEl, depth: 0)
         return best?.el
+    }
+
+    private static func parentElement(_ el: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &value) == .success,
+              let ref = value
+        else { return nil }
+        return (ref as! AXUIElement)
+    }
+
+    private static func owningWindow(of el: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &value) == .success,
+           let ref = value
+        {
+            return (ref as! AXUIElement)
+        }
+        var cur: AXUIElement? = el
+        for _ in 0..<24 {
+            guard let node = cur else { break }
+            if stringAttr(node, kAXRoleAttribute) == "AXWindow" {
+                return node
+            }
+            cur = parentElement(node)
+        }
+        return nil
     }
 
     private static func childElements(_ el: AXUIElement) -> [AXUIElement] {

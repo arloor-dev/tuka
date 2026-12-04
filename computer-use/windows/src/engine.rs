@@ -4,6 +4,7 @@ use crate::models::{
     ActionOptions, ActionResult, CtlResult, DoctorResult, ExecutionMode, RequestedMode,
     ScreenshotResult, SnapshotResult, WindowInfo, WindowSelector,
 };
+use crate::overlay;
 use crate::safety;
 use crate::screen_capture;
 use crate::window_manager;
@@ -128,6 +129,7 @@ pub fn click_ref(
 
     let cx = node.frame.center_x();
     let cy = node.frame.center_y();
+    overlay::notify_click(&win, cx, cy, Some(&node.frame), right_button, double_click);
     let label = node
         .title
         .as_deref()
@@ -199,6 +201,7 @@ pub fn click_coords(
 ) -> CtlResult<ActionResult> {
     let win = window_manager::resolve_window(selector)?;
     safety::check_allowed(&win, opts.allow_sensitive)?;
+    overlay::notify_click(&win, rx, ry, None, right_button, double_click);
 
     let (mode, restored) = if opts.mode == RequestedMode::Activate {
         let restored = event_injector::with_temporary_activation(&win, opts.restore_focus, || {
@@ -234,6 +237,7 @@ pub fn fill_ref(
 
     let cx = node.frame.center_x();
     let cy = node.frame.center_y();
+    overlay::notify_fill(&win, cx, cy, Some(&node.frame));
     let count = text.chars().count();
 
     let (mode, restored, detail) = if opts.mode != RequestedMode::Activate
@@ -284,6 +288,7 @@ pub fn key(
     let win = window_manager::resolve_window(selector)?;
     safety::check_allowed(&win, opts.allow_sensitive)?;
     let ks = event_injector::parse_keystroke(combo)?;
+    overlay::notify_key(&win, combo);
 
     // On Windows, modifier combos (Ctrl+B, Alt+F4, etc.) are checked via GetKeyState by
     // most apps, so PostMessageW ignores them unless activated. In `auto` mode: plain keys
@@ -324,6 +329,7 @@ pub fn type_text(
 ) -> CtlResult<ActionResult> {
     let win = window_manager::resolve_window(selector)?;
     safety::check_allowed(&win, opts.allow_sensitive)?;
+    overlay::notify_type(&win);
     let count = text.chars().count();
 
     let (mode, restored) = if opts.mode == RequestedMode::Activate {
@@ -358,6 +364,7 @@ pub fn scroll(
 ) -> CtlResult<ActionResult> {
     let win = window_manager::resolve_window(selector)?;
     safety::check_allowed(&win, opts.allow_sensitive)?;
+    overlay::notify_scroll(&win, rx, ry, dx, dy);
 
     let (mode, restored) = if opts.mode == RequestedMode::Activate {
         let restored = event_injector::with_temporary_activation(&win, opts.restore_focus, || {

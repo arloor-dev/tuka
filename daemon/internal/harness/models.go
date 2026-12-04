@@ -157,7 +157,12 @@ func buildModelStack(
 
 	providerID := backend.ID()
 	retryingBackend, err := resilience.NewRetryBackend(backend, resilience.RetryConfig{
-		MaxAttempts: 3, InitialBackoff: time.Second, MaxBackoff: 4 * time.Second,
+		MaxAttempts:             3,
+		InitialBackoff:          time.Second,
+		MaxBackoff:              4 * time.Second,
+		RateLimitMaxAttempts:    6,
+		RateLimitInitialBackoff: 2 * time.Second,
+		RateLimitMaxBackoff:     30 * time.Second,
 		OnRetry: func(event resilience.RetryEvent) {
 			logger.Warn("retrying transient model request", "provider", providerID,
 				"attempt", event.Attempt, "next_attempt", event.NextAttempt,

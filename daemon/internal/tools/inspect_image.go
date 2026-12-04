@@ -37,7 +37,7 @@ const inspectImageInstruction = `你是 Tuke 的图片检查器。输入中的�
 
 // InspectImageInput accepts exactly one image source plus an optional focus question.
 type InspectImageInput struct {
-	Path     string `json:"path,omitempty" jsonschema:"Workspace file path to a JPEG, PNG, WebP, or GIF image. Relative paths resolve against the working directory."`
+	Path     string `json:"path,omitempty" jsonschema:"Local file path (absolute or relative to the working directory) to a JPEG, PNG, WebP, or GIF image, including subagent screenshot paths."`
 	URL      string `json:"url,omitempty" jsonschema:"Absolute public HTTP(S) URL of a JPEG, PNG, WebP, or GIF image. No credentials."`
 	Question string `json:"question,omitempty" jsonschema:"What to look for in the image. Optional; defaults to a full visible-content description."`
 }
@@ -84,11 +84,11 @@ func NewInspectImageTool(cfg InspectImageConfig) (adktool.Tool, error) {
 	}
 	return functiontool.New(functiontool.Config{
 		Name: inspectImageName,
-		Description: "Inspect a JPEG, PNG, WebP, or GIF image from a workspace path or a public HTTP(S) URL. " +
+		Description: "Inspect a JPEG, PNG, WebP, or GIF image from a local file path (absolute or relative to the working directory) or a public HTTP(S) URL. " +
 			"Uses the current conversation's model provider to describe visible content. " +
 			"Provide exactly one of path or url. Optional question focuses the inspection. " +
 			"Do not use this for images the user already attached in the current turn; those are already visible. " +
-			"Use this for workspace screenshots, downloaded images, and image URLs. " +
+			"Use this for workspace images, subagent screenshots, downloaded images, and image URLs. " +
 			"Read and web_fetch cannot return image pixels.",
 	}, func(ctx agent.Context, input InspectImageInput) (InspectImageOutput, error) {
 		return service.Inspect(ctx, input)

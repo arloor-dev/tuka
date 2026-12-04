@@ -61,11 +61,12 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 
 打包自包含 macOS 应用：
 
-打包脚本会构建并内置 ripgrep，文件搜索优先使用 `tukad` 同目录下的 `rg`，因此从 Finder 启动时无需 Homebrew PATH。开发运行仍可使用 PATH 中的 ripgrep。
+打包脚本会构建并内置 ripgrep，文件搜索优先使用 `tukad` 同目录下的 `rg`，因此从 Finder 启动时无需 Homebrew PATH。脚本默认在用户登录钥匙串中自动创建并复用本地持久化签名证书（`Tuka Local Code Signing`，也可通过 `TUKA_CODESIGN_IDENTITY` 指定），避免 ad-hoc 重编译导致 macOS 辅助功能/屏幕录制等 TCC 权限每次失效。
 
 ```bash
-./scripts/bundle-macos.sh
-open dist/Tuka.app
+./scripts/bundle-macos.sh            # 生成 dist/Tuka.app
+./scripts/bundle-macos.sh --install  # 生成并安装到 /Applications/Tuka.app
+open /Applications/Tuka.app
 ```
 
 Windows 打包与覆盖安装（在 Windows PowerShell 中运行）：

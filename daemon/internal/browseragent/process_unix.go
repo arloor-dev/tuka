@@ -12,7 +12,17 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func configureCLICommand(_ *exec.Cmd) {}
+func configureCLICommand(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
+		}
+		// Terminate the CLI process group immediately on context cancellation
+		// so orphaned helpers cannot hold stdout/stderr pipes open.
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+}
 
 func terminateProcessTree(cmd *exec.Cmd, done <-chan struct{}) {
 	if cmd == nil || cmd.Process == nil {

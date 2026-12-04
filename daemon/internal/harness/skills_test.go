@@ -41,7 +41,7 @@ func TestNewSkillToolsetLoadsBundledSkills(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Tools: %v", err)
 	}
-	want := []string{"list_skills", "load_skill", "load_skill_resource"}
+	want := []string{"list_skills", "load_skill", "load_skill_resource", "inspect_image"}
 	if len(tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d", len(tools), len(want))
 	}

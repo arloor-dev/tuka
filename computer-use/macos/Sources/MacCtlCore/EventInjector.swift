@@ -67,6 +67,12 @@ public enum EventInjector {
         throw MacCtlError("invalid_key", "不支持的按键名：\(key)")
     }
 
+    /// Returns true only when the caller explicitly requested foreground activation (`--mode activate`).
+    /// Both `.auto` and `.background` default to non-activating L2 background event delivery.
+    public static func shouldActivate(for mode: RequestedMode) -> Bool {
+        mode == .activate
+    }
+
     /// Sends a key combination either directly to `target.pid` (L2 background) or via short activation (L3).
     public static func sendKey(
         window: WindowInfo,
@@ -77,14 +83,14 @@ public enum EventInjector {
         try Permissions.requireAccessibility()
         let parsed = try parseKeystroke(combo)
 
-        if mode == .activate {
+        if shouldActivate(for: mode) {
             let restored = withTemporaryActivation(window: window, restoreFocus: restoreFocus) {
                 postKey(parsed, pid: nil)
             }
             return (.activated, restored)
         }
 
-        // L2 true background process-targeted key delivery via CGEvent.postToPid!
+        // L2 true background process-targeted key delivery via CGEvent.postToPid.
         postKey(parsed, pid: window.pid)
         return (.pidEvent, false)
     }
@@ -97,7 +103,7 @@ public enum EventInjector {
         restoreFocus: Bool
     ) throws -> (ExecutionMode, Bool) {
         try Permissions.requireAccessibility()
-        if mode == .activate {
+        if shouldActivate(for: mode) {
             let restored = withTemporaryActivation(window: window, restoreFocus: restoreFocus) {
                 postUnicodeText(text, pid: nil)
             }
@@ -107,8 +113,35 @@ public enum EventInjector {
         return (.pidEvent, false)
     }
 
+    /// Sends a coordinate click followed by Unicode text typing in a single activation scope when `mode == .activate`,
+    /// or completely in the background via `CGEvent.postToPid` in `.auto` / `.background` modes.
+    public static func sendClickAndType(
+        window: WindowInfo,
+        rx: Double,
+        ry: Double,
+        text: String,
+        mode: RequestedMode,
+        restoreFocus: Bool
+    ) throws -> (ExecutionMode, Bool) {
+        try Permissions.requireAccessibility()
+        let pt = CGPoint(x: window.bounds.x + rx, y: window.bounds.y + ry)
+
+        if shouldActivate(for: mode) {
+            let restored = withTemporaryActivation(window: window, restoreFocus: restoreFocus) {
+                postMouseClick(at: pt, windowId: window.windowId, rightButton: false, doubleClick: false, pid: nil)
+                postUnicodeText(text, pid: nil)
+            }
+            return (.activated, restored)
+        }
+
+        postMouseClick(at: pt, windowId: window.windowId, rightButton: false, doubleClick: false, pid: window.pid)
+        postUnicodeText(text, pid: window.pid)
+        return (.pidEvent, false)
+    }
+
     /// Sends a coordinate click relative to `window.bounds`.
-    /// In `.background` mode uses `CGEvent.postToPid`; in `.activate` or `.auto` (for raw coords) can briefly activate & restore focus.
+    /// Defaults to non-activating `CGEvent.postToPid` in `.auto` and `.background` modes;
+    /// only activates the target window when `mode == .activate`.
     public static func sendClick(
         window: WindowInfo,
         rx: Double,
@@ -121,19 +154,20 @@ public enum EventInjector {
         try Permissions.requireAccessibility()
         let pt = CGPoint(x: window.bounds.x + rx, y: window.bounds.y + ry)
 
-        if mode == .background {
-            postMouseClick(at: pt, windowId: window.windowId, rightButton: rightButton, doubleClick: doubleClick, pid: window.pid)
-            return (.pidEvent, false)
+        if shouldActivate(for: mode) {
+            let restored = withTemporaryActivation(window: window, restoreFocus: restoreFocus) {
+                postMouseClick(at: pt, windowId: window.windowId, rightButton: rightButton, doubleClick: doubleClick, pid: nil)
+            }
+            return (.activated, restored)
         }
 
-        // Raw coordinate clicks on custom GPU/AppKit windows work most reliably with brief activation + instant focus restore.
-        let restored = withTemporaryActivation(window: window, restoreFocus: restoreFocus) {
-            postMouseClick(at: pt, windowId: window.windowId, rightButton: rightButton, doubleClick: doubleClick, pid: nil)
-        }
-        return (.activated, restored)
+        postMouseClick(at: pt, windowId: window.windowId, rightButton: rightButton, doubleClick: doubleClick, pid: window.pid)
+        return (.pidEvent, false)
     }
 
     /// Sends smooth pixel scroll events at relative window coordinates `(rx, ry)`.
+    /// Defaults to non-activating `CGEvent.postToPid` in `.auto` and `.background` modes;
+    /// only activates the target window when `mode == .activate`.
     public static func sendScroll(
         window: WindowInfo,
         rx: Double,
@@ -146,15 +180,15 @@ public enum EventInjector {
         try Permissions.requireAccessibility()
         let pt = CGPoint(x: window.bounds.x + rx, y: window.bounds.y + ry)
 
-        if mode == .background {
-            postScroll(at: pt, dx: dx, dy: dy, pid: window.pid)
-            return (.pidEvent, false)
+        if shouldActivate(for: mode) {
+            let restored = withTemporaryActivation(window: window, restoreFocus: restoreFocus) {
+                postScroll(at: pt, windowId: window.windowId, dx: dx, dy: dy, pid: nil)
+            }
+            return (.activated, restored)
         }
 
-        let restored = withTemporaryActivation(window: window, restoreFocus: restoreFocus) {
-            postScroll(at: pt, dx: dx, dy: dy, pid: nil)
-        }
-        return (.activated, restored)
+        postScroll(at: pt, windowId: window.windowId, dx: dx, dy: dy, pid: window.pid)
+        return (.pidEvent, false)
     }
 
     // MARK: - Low-level CGEvent Delivery
@@ -222,10 +256,10 @@ public enum EventInjector {
             }
         }
 
-        if pid == nil {
-            deliver(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: btn))
-            usleep(30_000)
-        }
+        // Send mouseMoved first so AppKit/Electron/GPUI update internal hover/cursor state
+        // before receiving button down/up (postToPid does not move the physical system cursor).
+        deliver(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: btn))
+        usleep(pid == nil ? 30_000 : 15_000)
 
         let clicks = doubleClick ? 2 : 1
         for clickState in 1...clicks {
@@ -238,15 +272,24 @@ public enum EventInjector {
             deliver(up)
             usleep(40_000)
         }
-        usleep(80_000)
+        usleep(60_000)
     }
 
-    private static func postScroll(at pt: CGPoint, dx: Int32, dy: Int32, pid: Int32?) {
-        if pid == nil {
-            let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
-            move?.post(tap: .cghidEventTap)
-            usleep(30_000)
+    private static func postScroll(at pt: CGPoint, windowId: UInt32, dx: Int32, dy: Int32, pid: Int32?) {
+        func deliver(_ ev: CGEvent?) {
+            guard let ev else { return }
+            ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowId))
+            ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowId))
+            if let pid {
+                ev.postToPid(pid)
+            } else {
+                ev.post(tap: .cghidEventTap)
+            }
         }
+
+        deliver(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))
+        usleep(pid == nil ? 30_000 : 15_000)
+
         let steps = 6
         let stepY = dy / Int32(steps)
         let stepX = dx / Int32(steps)
@@ -260,25 +303,22 @@ public enum EventInjector {
                 wheel3: 0
             ) {
                 ev.location = pt
-                if let pid {
-                    ev.postToPid(pid)
-                } else {
-                    ev.post(tap: .cghidEventTap)
-                }
+                deliver(ev)
             }
             usleep(22_000)
         }
-        usleep(80_000)
+        usleep(60_000)
     }
 
     /// Briefly brings `window`'s owning app to the front for L3 interaction,
-    /// then immediately restores the user's previous frontmost application when `restoreFocus` is true.
+    /// then immediately restores the user's previous mouse cursor and frontmost application when `restoreFocus` is true.
     private static func withTemporaryActivation(
         window: WindowInfo,
         restoreFocus: Bool,
         body: () -> Void
     ) -> Bool {
         let prevFront = NSWorkspace.shared.frontmostApplication
+        let prevCursor = CGEvent(source: nil)?.location
         let wasDifferent = prevFront != nil && prevFront?.processIdentifier != window.pid
 
         if wasDifferent {
@@ -289,10 +329,13 @@ public enum EventInjector {
 
         body()
 
+        if let prevCursor {
+            CGWarpMouseCursorPosition(prevCursor)
+        }
+
         if restoreFocus && wasDifferent, let prev = prevFront {
-            usleep(50_000)
-            prev.activate(options: [.activateAllWindows])
-            return true
+            usleep(30_000)
+            return restoreFrontmost(app: prev)
         }
         return false
     }
@@ -302,19 +345,50 @@ public enum EventInjector {
             app.activate(options: [.activateAllWindows])
         }
         Accessibility.raiseWindow(window: window)
-        // Use System Events fallback if macOS 14+ cooperative activation kept the previous app active.
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            proc.arguments = [
-                "-e",
-                "tell application \"System Events\" to set frontmost of first process whose unix id is \(pid) to true",
-            ]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
-            try? proc.run()
-            proc.waitUntilExit()
+        if waitForFrontmost(pid: pid, timeoutMs: 40) {
+            usleep(20_000)
+            return
         }
-        usleep(120_000)
+        // Use System Events fallback if macOS 14+ cooperative activation kept the previous app active.
+        activateViaSystemEvents(pid: pid)
+        Accessibility.raiseWindow(window: window)
+        _ = waitForFrontmost(pid: pid, timeoutMs: 120)
+        usleep(20_000)
+    }
+
+    private static func restoreFrontmost(app: NSRunningApplication) -> Bool {
+        let pid = app.processIdentifier
+        app.activate(options: [.activateAllWindows])
+        if waitForFrontmost(pid: pid, timeoutMs: 40) {
+            return true
+        }
+        // macOS 14+ cooperative activation often ignores NSRunningApplication.activate from a background CLI.
+        activateViaSystemEvents(pid: pid)
+        return waitForFrontmost(pid: pid, timeoutMs: 150)
+    }
+
+    private static func waitForFrontmost(pid: Int32, timeoutMs: Int) -> Bool {
+        let stepUs: useconds_t = 10_000
+        let maxSteps = max(1, timeoutMs / 10)
+        for _ in 0..<maxSteps {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                return true
+            }
+            usleep(stepUs)
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
+
+    private static func activateViaSystemEvents(pid: Int32) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = [
+            "-e",
+            "tell application \"System Events\" to set frontmost of first process whose unix id is \(pid) to true",
+        ]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
     }
 }

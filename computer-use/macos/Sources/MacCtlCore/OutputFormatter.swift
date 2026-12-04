@@ -104,13 +104,18 @@ public enum OutputFormatter {
     // MARK: - Screenshot / Action / Error
 
     public static func formatScreenshot(_ res: ScreenshotResult) -> String {
+        let logicalW = max(0, Int(res.window.bounds.w.rounded()))
+        let logicalH = max(0, Int(res.window.bounds.h.rounded()))
         var parts: [String] = [
             "ok screenshot",
             "wid=\(res.window.windowId)",
             "\(res.width)x\(res.height)",
-            "method=\(res.captureMethod)",
-            "path=\(res.path)",
         ]
+        if logicalW > 0 && logicalH > 0 {
+            parts.append("logical=\(logicalW)x\(logicalH)")
+        }
+        parts.append("method=\(res.captureMethod)")
+        parts.append("path=\(res.path)")
         if res.annotated {
             parts.append("annotated=true")
             parts.append("nodes=\(res.nodeCount)")

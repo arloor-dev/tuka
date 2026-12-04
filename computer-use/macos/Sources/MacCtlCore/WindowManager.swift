@@ -21,12 +21,37 @@ public struct WindowSelector: Sendable {
 }
 
 public enum WindowManager {
+    /// Returns true for tiny utility windows, macOS cursor indicator helpers, and untitled offscreen
+    /// chrome/title-bar strips (e.g. Chromium/Electron 41–44px companion strips) that cause noise or misclicks.
+    public static func shouldExcludeWindow(
+        owner: String,
+        bundleId: String,
+        title: String,
+        bounds: RectDTO,
+        isOnScreen: Bool
+    ) -> Bool {
+        if bounds.w < 60 || bounds.h < 40 {
+            return true
+        }
+        if owner == "CursorUIViewService" || bundleId == "com.apple.CursorUIViewService" {
+            return true
+        }
+        if title.isEmpty && bounds.h <= 60 && (bounds.y + bounds.h) <= 0 {
+            return true
+        }
+        if !isOnScreen && title.isEmpty && bounds.h <= 48 && bounds.w >= 300 {
+            return true
+        }
+        return false
+    }
+
     /// Lists normal desktop application windows (layer == 0), sorted with frontmost/largest first.
     public static func listWindows(
         appFilter: String? = nil,
         titleFilter: String? = nil,
         pidFilter: Int32? = nil,
-        includeOffScreen: Bool = true
+        includeOffScreen: Bool = true,
+        includeHelperStrips: Bool = false
     ) -> [WindowInfo] {
         let options: CGWindowListOption = includeOffScreen
             ? [.optionAll, .excludeDesktopElements]
@@ -67,13 +92,23 @@ public enum WindowManager {
                   let h = boundsDict["Height"] as? Double
             else { continue }
 
-            // Skip tiny utility/helper/status windows.
-            if w < 60 || h < 40 { continue }
-
             let owner = entry[kCGWindowOwnerName as String] as? String ?? ""
             let title = entry[kCGWindowName as String] as? String ?? ""
             let onScreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
             let meta = resolveAppMeta(pid, fallbackName: owner)
+            let bounds = RectDTO(x: x, y: y, w: w, h: h)
+
+            if includeHelperStrips {
+                if w < 60 || h < 40 { continue }
+            } else if shouldExcludeWindow(
+                owner: owner,
+                bundleId: meta.bundleId,
+                title: title,
+                bounds: bounds,
+                isOnScreen: onScreen
+            ) {
+                continue
+            }
 
             if let pidFilter, pid != pidFilter { continue }
             if let appNeedle, !appNeedle.isEmpty {
@@ -96,7 +131,7 @@ public enum WindowManager {
                 appName: meta.name.isEmpty ? owner : meta.name,
                 bundleId: meta.bundleId,
                 title: title,
-                bounds: RectDTO(x: x, y: y, w: w, h: h),
+                bounds: bounds,
                 isOnScreen: onScreen,
                 isFrontmost: pid == frontPid
             ))
@@ -115,7 +150,7 @@ public enum WindowManager {
         }
 
         if let wid = selector.windowId {
-            let all = listWindows(includeOffScreen: true)
+            let all = listWindows(includeOffScreen: true, includeHelperStrips: true)
             if let found = all.first(where: { $0.windowId == wid }) {
                 return found
             }

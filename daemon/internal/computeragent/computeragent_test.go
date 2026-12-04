@@ -1,14 +1,21 @@
 package computeragent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -249,5 +256,441 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 	}
 	if len(progressActions) != 2 || progressActions[0] != "windows" || progressActions[1] != "screenshot" {
 		t.Fatalf("unexpected progress actions: %#v", progressActions)
+	}
+}
+
+type recordingScriptedModel struct {
+	scriptedModel
+	imagesPerCall  []int
+	headersPerCall []string
+}
+
+func (m *recordingScriptedModel) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	count := 0
+	var headers []string
+	for _, c := range req.Contents {
+		if c == nil {
+			continue
+		}
+		for _, p := range c.Parts {
+			if p == nil {
+				continue
+			}
+			if p.InlineData != nil {
+				count++
+			}
+			if p.Text != "" && strings.Contains(p.Text, "Ephemeral") {
+				headers = append(headers, p.Text)
+			}
+		}
+	}
+	m.imagesPerCall = append(m.imagesPerCall, count)
+	m.headersPerCall = append(m.headersPerCall, strings.Join(headers, "\n"))
+	return m.scriptedModel.GenerateContent(ctx, req, stream)
+}
+
+func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
+	t.Parallel()
+	if defaultSubagentMaxCalls != 150 {
+		t.Fatalf("defaultSubagentMaxCalls = %d, want 150", defaultSubagentMaxCalls)
+	}
+	if defaultSubagentTimeout != 10*time.Minute {
+		t.Fatalf("defaultSubagentTimeout = %v, want 10m", defaultSubagentTimeout)
+	}
+
+	binDir := t.TempDir()
+	fakeBin := filepath.Join(binDir, "win-ctl.exe")
+	if err := os.WriteFile(fakeBin, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+
+	writeDummyPNG := func(p string) error {
+		img := image.NewRGBA(image.Rect(0, 0, 800, 600))
+		img.SetRGBA(5, 5, color.RGBA{R: 0, G: 200, B: 255, A: 255})
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			return err
+		}
+		return os.WriteFile(p, buf.Bytes(), 0o600)
+	}
+
+	mgr := NewManager(ManagerConfig{
+		goos:       "windows",
+		ControlBin: fakeBin,
+		runCLICommandFn: func(_ context.Context, _ string, args []string) (cliExecResult, error) {
+			if len(args) > 0 && args[0] == "screenshot" {
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "-o" {
+						if err := writeDummyPNG(args[i+1]); err != nil {
+							return cliExecResult{}, err
+						}
+					}
+				}
+				return cliExecResult{Stdout: `{"width":800,"height":600}`}, nil
+			}
+			return cliExecResult{Stdout: `{"ok":true}`}, nil
+		},
+	})
+
+	subModel := &recordingScriptedModel{
+		scriptedModel: scriptedModel{
+			responses: []*adkmodel.LLMResponse{
+				{
+					Content: &genai.Content{
+						Role: genai.RoleModel,
+						Parts: []*genai.Part{
+							genai.NewPartFromFunctionCall("computer_ctl", map[string]any{
+								"args": []any{"screenshot", "--window", "999", "--grid"},
+							}),
+						},
+					},
+				},
+				{
+					Content: &genai.Content{
+						Role: genai.RoleModel,
+						Parts: []*genai.Part{
+							genai.NewPartFromFunctionCall("computer_ctl", map[string]any{
+								"args": []any{"click", "--window", "999", "400", "300"},
+							}),
+						},
+					},
+				},
+				{
+					Content: genai.NewContentFromText("已完成桌面截图与点击。", genai.RoleModel),
+				},
+			},
+		},
+	}
+
+	compTool, err := NewTool(ToolConfig{
+		Manager: mgr,
+		Model:   subModel,
+	})
+	if err != nil {
+		t.Fatalf("NewTool error: %v", err)
+	}
+
+	parentModel := &scriptedModel{
+		responses: []*adkmodel.LLMResponse{
+			{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						genai.NewPartFromFunctionCall(ToolName, map[string]any{
+							"task": "截图并点击窗口中心",
+							"app":  "tuka",
+						}),
+					},
+				},
+			},
+			{
+				Content: genai.NewContentFromText("done", genai.RoleModel),
+			},
+		},
+	}
+
+	parentAgent, err := llmagent.New(llmagent.Config{
+		Name:  "test_parent",
+		Model: parentModel,
+		Tools: []adktool.Tool{compTool},
+		Mode:  llmagent.ModeChat,
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New error: %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "tuka_test",
+		Agent:             parentAgent,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New error: %v", err)
+	}
+
+	for _, runErr := range r.Run(context.Background(), "u1", "s-vision", genai.NewContentFromText("test", genai.RoleUser), agent.RunConfig{}) {
+		if runErr != nil {
+			t.Fatalf("runner.Run error: %v", runErr)
+		}
+	}
+
+	wantImages := []int{0, 1, 0}
+	if !slices.Equal(subModel.imagesPerCall, wantImages) {
+		t.Fatalf("imagesPerCall = %v, want %v (ephemeral tail attachment)", subModel.imagesPerCall, wantImages)
+	}
+	if !strings.Contains(subModel.headersPerCall[1], "viewport (window logical px): 800x600") {
+		t.Fatalf("call 2 missing window logical px viewport metadata: %q", subModel.headersPerCall[1])
+	}
+}
+
+type fakeOverlayHandle struct {
+	addr   string
+	closed bool
+}
+
+func (f *fakeOverlayHandle) Addr() string { return f.addr }
+func (f *fakeOverlayHandle) Close()       { f.closed = true }
+
+func TestOverlaySessionStartsLazilyOnActionAndClosesCleanly(t *testing.T) {
+	t.Parallel()
+
+	startCount := 0
+	var handle *fakeOverlayHandle
+	mgr := NewManager(ManagerConfig{
+		goos: "darwin",
+		startOverlayFn: func(_ context.Context, _ string) (overlayHandle, error) {
+			startCount++
+			handle = &fakeOverlayHandle{addr: "127.0.0.1:51234"}
+			return handle, nil
+		},
+	})
+
+	sess := newOverlaySession(mgr, "/tmp/mac-ctl", nil)
+	defer sess.Close()
+
+	// Read-only commands must not spawn the overlay process.
+	if addr := sess.AddrForArgs(context.Background(), []string{"windows", "--app", "tuka"}); addr != "" {
+		t.Fatalf("expected empty addr for windows, got %q", addr)
+	}
+	if addr := sess.AddrForArgs(context.Background(), []string{"snapshot", "--window", "42"}); addr != "" {
+		t.Fatalf("expected empty addr for snapshot, got %q", addr)
+	}
+	if startCount != 0 {
+		t.Fatalf("expected 0 overlay starts for read-only commands, got %d", startCount)
+	}
+
+	// First visual action lazily starts the overlay once and reuses it across actions.
+	if addr := sess.AddrForArgs(context.Background(), []string{"click", "--window", "42", "@e1"}); addr != "127.0.0.1:51234" {
+		t.Fatalf("click overlay addr = %q, want 127.0.0.1:51234", addr)
+	}
+	if addr := sess.AddrForArgs(context.Background(), []string{"scroll", "--window", "42", "200", "200", "--dy", "-300"}); addr != "127.0.0.1:51234" {
+		t.Fatalf("scroll overlay addr = %q, want 127.0.0.1:51234", addr)
+	}
+	if startCount != 1 {
+		t.Fatalf("expected 1 lazy overlay start, got %d", startCount)
+	}
+
+	sess.Close()
+	if handle == nil || !handle.closed {
+		t.Fatalf("expected overlay handle to be closed")
+	}
+	if addr := sess.AddrForArgs(context.Background(), []string{"click", "--window", "42", "@e2"}); addr != "" {
+		t.Fatalf("expected empty addr after close, got %q", addr)
+	}
+}
+
+func TestComputerSubagentRetinaCropMapsLogicalCoordsWindowsAndMacOS(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		goos         string
+		binName      string
+		imgW, imgH   int
+		stdout       string
+		wantLogicalW int
+		wantLogicalH int
+		wantDPR      float64
+		wantApp      string
+		wantTitle    string
+		wantWid      uint64
+	}{
+		{
+			name:         "windows_hidpi_150_retina_json",
+			goos:         "windows",
+			binName:      "win-ctl.exe",
+			imgW:         1800,
+			imgH:         1200,
+			stdout:       `{"window":{"windowId":42,"appName":"tuka.exe","title":"Tuka","bounds":{"x":0,"y":0,"w":1200,"h":800}},"path":"shot.png","width":1800,"height":1200,"grid":true}`,
+			wantLogicalW: 1200,
+			wantLogicalH: 800,
+			wantDPR:      1.5,
+			wantApp:      "tuka.exe",
+			wantTitle:    "Tuka",
+			wantWid:      42,
+		},
+		{
+			name:         "macos_2x_retina_compact",
+			goos:         "darwin",
+			binName:      "mac-ctl",
+			imgW:         1600,
+			imgH:         1200,
+			stdout:       "ok screenshot wid=88 1600x1200 logical=800x600 method=screencapturekit path=/tmp/shot.png grid=true",
+			wantLogicalW: 800,
+			wantLogicalH: 600,
+			wantDPR:      2,
+			wantWid:      88,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			fakeBin := filepath.Join(binDir, tc.binName)
+			if err := os.WriteFile(fakeBin, []byte("stub"), 0o600); err != nil {
+				t.Fatalf("write stub binary: %v", err)
+			}
+
+			var capturedShotPath string
+			mgr := NewManager(ManagerConfig{
+				goos:       tc.goos,
+				ControlBin: fakeBin,
+				runCLICommandFn: func(_ context.Context, _ string, args []string) (cliExecResult, error) {
+					if len(args) > 0 && args[0] == "screenshot" {
+						for i := 0; i < len(args)-1; i++ {
+							if args[i] == "-o" {
+								capturedShotPath = args[i+1]
+								img := image.NewRGBA(image.Rect(0, 0, tc.imgW, tc.imgH))
+								img.SetRGBA(10, 10, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+								var buf bytes.Buffer
+								if err := png.Encode(&buf, img); err != nil {
+									return cliExecResult{}, err
+								}
+								if err := os.WriteFile(capturedShotPath, buf.Bytes(), 0o600); err != nil {
+									return cliExecResult{}, err
+								}
+							}
+						}
+						return cliExecResult{Stdout: tc.stdout}, nil
+					}
+					return cliExecResult{Stdout: "ok"}, nil
+				},
+			})
+
+			var subCall int
+			var headers []string
+			subModel := &dynamicComputerTestModel{
+				onCall: func(req *adkmodel.LLMRequest) *adkmodel.LLMResponse {
+					subCall++
+					var hdr []string
+					for _, c := range req.Contents {
+						if c == nil {
+							continue
+						}
+						for _, p := range c.Parts {
+							if p != nil && strings.Contains(p.Text, "Ephemeral") {
+								hdr = append(hdr, p.Text)
+							}
+						}
+					}
+					headers = append(headers, strings.Join(hdr, "\n"))
+					switch subCall {
+					case 1:
+						return &adkmodel.LLMResponse{
+							Content: &genai.Content{
+								Role: genai.RoleModel,
+								Parts: []*genai.Part{
+									genai.NewPartFromFunctionCall("computer_ctl", map[string]any{
+										"args": []any{"screenshot", "--window", "88", "--retina", "--grid"},
+									}),
+								},
+							},
+						}
+					case 2:
+						return &adkmodel.LLMResponse{
+							Content: &genai.Content{
+								Role: genai.RoleModel,
+								Parts: []*genai.Part{
+									genai.NewPartFromFunctionCall("crop_screenshot", map[string]any{
+										"path":   capturedShotPath,
+										"x":      100,
+										"y":      120,
+										"width":  200,
+										"height": 150,
+									}),
+								},
+							},
+						}
+					default:
+						return &adkmodel.LLMResponse{
+							Content: genai.NewContentFromText("已定位图标坐标。", genai.RoleModel),
+						}
+					}
+				},
+			}
+
+			compTool, err := NewTool(ToolConfig{Manager: mgr, Model: subModel})
+			if err != nil {
+				t.Fatalf("NewTool: %v", err)
+			}
+			parentModel := &scriptedModel{
+				responses: []*adkmodel.LLMResponse{
+					{
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{
+								genai.NewPartFromFunctionCall(ToolName, map[string]any{"task": "检查高分屏小图标"}),
+							},
+						},
+					},
+					{Content: genai.NewContentFromText("done", genai.RoleModel)},
+				},
+			}
+			parentAgent, err := llmagent.New(llmagent.Config{
+				Name:  "test_parent",
+				Model: parentModel,
+				Tools: []adktool.Tool{compTool},
+				Mode:  llmagent.ModeChat,
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New: %v", err)
+			}
+			r, err := runner.New(runner.Config{
+				AppName:           "tuka_test",
+				Agent:             parentAgent,
+				SessionService:    session.InMemoryService(),
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New: %v", err)
+			}
+			var toolOutput ComputerAgentOutput
+			for ev, runErr := range r.Run(context.Background(), "u1", "s-retina", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+				if runErr != nil {
+					t.Fatalf("runner.Run: %v", runErr)
+				}
+				if ev == nil || ev.LLMResponse.Content == nil {
+					continue
+				}
+				for _, p := range ev.LLMResponse.Content.Parts {
+					if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
+						raw, _ := json.Marshal(p.FunctionResponse.Response)
+						_ = json.Unmarshal(raw, &toolOutput)
+					}
+				}
+			}
+
+			wantVPHeader := fmt.Sprintf("viewport (window logical px): %dx%d", tc.wantLogicalW, tc.wantLogicalH)
+			if len(headers) < 3 || !strings.Contains(headers[1], wantVPHeader) {
+				t.Fatalf("call 2 missing logical viewport header %q: got %q", wantVPHeader, headers)
+			}
+			if !strings.Contains(headers[2], "crop (window logical px): x=100, y=120, width=200, height=150") {
+				t.Fatalf("call 3 missing logical crop metadata: %q", headers[2])
+			}
+			if len(toolOutput.ScreenshotDetails) != 2 {
+				t.Fatalf("expected 2 screenshot_details, got %+v", toolOutput.ScreenshotDetails)
+			}
+			first := toolOutput.ScreenshotDetails[0]
+			if first.WindowID != tc.wantWid || first.App != tc.wantApp || first.Title != tc.wantTitle || first.Kind != "window" {
+				t.Fatalf("unexpected screenshot_details[0]: %+v", first)
+			}
+			if toolOutput.ScreenshotDetails[1].Kind != "crop" {
+				t.Fatalf("unexpected screenshot_details[1]: %+v", toolOutput.ScreenshotDetails[1])
+			}
+		})
+	}
+}
+
+type dynamicComputerTestModel struct {
+	onCall func(req *adkmodel.LLMRequest) *adkmodel.LLMResponse
+}
+
+func (m *dynamicComputerTestModel) Name() string { return "dynamic-test" }
+
+func (m *dynamicComputerTestModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		resp := m.onCall(req)
+		resp.TurnComplete = true
+		yield(resp, nil)
 	}
 }

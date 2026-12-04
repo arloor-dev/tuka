@@ -131,6 +131,25 @@ pub struct AnswerQuestionRequest {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerMessage {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum SteerRunOutcome {
+    Queued(SteerMessage),
+    NotRunning,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
@@ -141,6 +160,8 @@ pub struct SessionDetailResponse {
     pub running: bool,
     #[serde(default)]
     pub pending_question: Option<PendingQuestion>,
+    #[serde(default)]
+    pub pending_steers: Vec<SteerMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +175,8 @@ pub struct RunEventsResponse {
     pub running: bool,
     #[serde(default)]
     pub pending_question: Option<PendingQuestion>,
+    #[serde(default)]
+    pub pending_steers: Vec<SteerMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

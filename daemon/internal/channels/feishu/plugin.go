@@ -55,8 +55,9 @@ const (
 	// same attachment contract to the agent.
 	maxImagesPerMessage = 4
 	maxImageBytes       = 10 << 20
-	maxImageTotalBytes  = 20 << 20
-	maxDeepSeekImageDim = 8192
+	maxImageTotalBytes         = 20 << 20
+	maxDeepSeekImageDim        = 8192
+	defaultMainTurnMaxLLMCalls = 300
 )
 
 var imagePlaceholderRe = regexp.MustCompile(`!\[[^\]]*\]\(([^)\s]+)\)`)
@@ -1076,9 +1077,8 @@ func (p *Plugin) streamAgent(ctx context.Context, runtime ModelRuntime, modelNam
 
 	input := genai.NewContentFromText(prompt, genai.RoleUser)
 	input.Parts = append(input.Parts, imageParts...)
-	// Keep interactive and scheduled runs on the pre-v2.7 unlimited policy.
 	events := runtime.Runner.Run(ctx, userID, sessionID, input, agent.RunConfig{
-		StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: -1,
+		StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
 	}, options...)
 	var delivered bool
 	streamedResponses := make(map[string]bool)
@@ -1846,18 +1846,57 @@ func answerText(content *genai.Content) string {
 }
 
 func userFacingError(err error) string {
-	var contractErr *contracts.Error
-	if errors.As(err, &contractErr) && contractErr.Code == contracts.ErrInvalidArgument {
-		return "\n\n" + contractErr.Message
-	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "\n\n响应超时，请稍后重试。"
 	case errors.Is(err, context.Canceled):
 		return "\n\n请求已取消。"
-	default:
-		return "\n\n处理消息失败，请稍后重试。"
+	case isMaxLLMCallsError(err):
+		return fmt.Sprintf("\n\n本轮对话已达到单轮最多 %d 次模型调用上限，请继续发送消息以接着执行。", defaultMainTurnMaxLLMCalls)
 	}
+	var contractErr *contracts.Error
+	if errors.As(err, &contractErr) {
+		switch contractErr.Code {
+		case contracts.ErrInvalidArgument:
+			if msg := strings.TrimSpace(contractErr.Message); msg != "" {
+				return "\n\n" + msg
+			}
+			return "\n\n模型服务未接受当前请求，请调整内容后重试。"
+		case contracts.ErrUnavailable:
+			return "\n\n模型上游服务暂时不可用或连接中断，请稍后重试。"
+		case contracts.ErrRateLimited:
+			return "\n\n模型上游请求过多，请稍后重试。"
+		case contracts.ErrTimeout:
+			return "\n\n模型上游响应超时，请稍后重试。"
+		case contracts.ErrAuthRequired:
+			return "\n\n模型服务鉴权失败，请联系管理员检查上游凭据。"
+		case contracts.ErrPermissionDenied:
+			return "\n\n模型服务拒绝了当前请求，请联系管理员检查上游权限。"
+		case contracts.ErrOutputLimit:
+			return "\n\n回答达到模型输出上限，请缩小问题范围后重试。"
+		case contracts.ErrProviderProtocol:
+			if contractErr.Retryable {
+				return "\n\n模型上游响应流意外中断，请稍后重试。"
+			}
+			return "\n\n模型上游返回了无法识别的响应。"
+		case contracts.ErrUnsupportedCapability:
+			return "\n\n当前模型不支持这项请求能力。"
+		case contracts.ErrBudgetExceeded:
+			return "\n\n本次请求超出模型资源预算，请缩小问题范围后重试。"
+		case contracts.ErrCancelled:
+			return "\n\n请求已取消。"
+		}
+	}
+	return "\n\n处理消息失败，请稍后重试。"
+}
+
+func isMaxLLMCallsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "max number of llm calls exceeded") ||
+		strings.Contains(lower, "max llm calls")
 }
 
 type slogAdapter struct {

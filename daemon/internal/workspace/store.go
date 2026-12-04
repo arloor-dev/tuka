@@ -83,14 +83,33 @@ func Within(parent, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (s *Store) Save(ctx context.Context, user, id, name string, roots []string) (Project, error) {
-	name = strings.TrimSpace(name)
-	if name == "" || len([]rune(name)) > 100 {
-		return Project{}, fmt.Errorf("项目名称需要 1 到 100 个字符")
+func deriveProjectName(root string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(root))
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = cleaned
 	}
+	runes := []rune(strings.TrimSpace(base))
+	if len(runes) == 0 {
+		return "workspace"
+	}
+	if len(runes) > 100 {
+		return string(runes[:100])
+	}
+	return string(runes)
+}
+
+func (s *Store) Save(ctx context.Context, user, id, name string, roots []string) (Project, error) {
 	normalized, err := NormalizeRoots(roots, s.denied)
 	if err != nil {
 		return Project{}, err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = deriveProjectName(normalized[0])
+	}
+	if len([]rune(name)) > 100 {
+		return Project{}, fmt.Errorf("项目名称不能超过 100 个字符")
 	}
 	data, _ := json.Marshal(normalized)
 	p := Project{ID: id, Name: name, Roots: normalized, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}

@@ -242,6 +242,10 @@ import Testing
     let actionText = OutputFormatter.formatAction(action)
     #expect(actionText == "ok click [ax] wid=88: AXPress @e1 | screenshot=/tmp/a.png")
 
+    let shot = ScreenshotResult(window: win, path: "/tmp/shot.png", width: 1600, height: 1200, captureMethod: "screencapturekit", annotated: false, grid: true, nodeCount: 0)
+    let shotText = OutputFormatter.formatScreenshot(shot)
+    #expect(shotText == "ok screenshot wid=88 1600x1200 logical=800x600 method=screencapturekit path=/tmp/shot.png grid=true")
+
     // Legacy cached AxNode JSON without `depth` field must decode cleanly.
     let legacyJSON = #"{"actions":["AXPress"],"axPath":[0,1],"enabled":true,"focused":false,"frame":{"h":20,"w":40,"x":5,"y":6},"ref":"@e1","role":"AXButton","title":"OK"}"#
     let decoded = try JSONDecoder().decode(AxNode.self, from: Data(legacyJSON.utf8))
@@ -298,4 +302,111 @@ import Testing
     removed.nodeCount = 0
     let removal = OutputFormatter.formatSnapshot(removed, options: SnapshotFormatOptions(previous: before))
     #expect(removal.contains("diff: +0 ~0 -7"))
+}
+
+@Test func doctorReportsStaleSignatureGuidanceWhenPermissionsMissing() {
+    let ok = Permissions.doctor(screenRecording: true, accessibility: true, macOSVersion: "15.7")
+    #expect(ok.ok)
+    #expect(ok.hints.isEmpty)
+
+    let missingAx = Permissions.doctor(screenRecording: true, accessibility: false, macOSVersion: "15.7")
+    #expect(!missingAx.ok)
+    #expect(missingAx.hints.contains { $0.contains("辅助功能") })
+    #expect(missingAx.hints.contains { $0.contains("TCC") && $0.contains("「-」") })
+
+    let missingBoth = Permissions.doctor(screenRecording: false, accessibility: false, macOSVersion: "15.7")
+    #expect(!missingBoth.ok)
+    #expect(missingBoth.hints.count == 3)
+    let formatted = OutputFormatter.formatDoctor(missingBoth)
+    #expect(formatted.contains("fail doctor | 15.7 | screenRecording=false accessibility=false"))
+    #expect(formatted.contains("ad-hoc"))
+}
+
+@Test func autoAndBackgroundModesDoNotActivateByDefault() {
+    #expect(!EventInjector.shouldActivate(for: .auto))
+    #expect(!EventInjector.shouldActivate(for: .background))
+    #expect(EventInjector.shouldActivate(for: .activate))
+}
+
+@Test func windowExclusionFiltersCursorNoiseAndOffscreenChromeStrips() {
+    #expect(WindowManager.shouldExcludeWindow(
+        owner: "CursorUIViewService",
+        bundleId: "com.apple.CursorUIViewService",
+        title: "",
+        bounds: RectDTO(x: 0, y: 0, w: 84, h: 77),
+        isOnScreen: false
+    ))
+    // Edge offscreen 41px title-bar strip.
+    #expect(WindowManager.shouldExcludeWindow(
+        owner: "Microsoft Edge",
+        bundleId: "com.microsoft.edgemac",
+        title: "",
+        bounds: RectDTO(x: 0, y: 0, w: 1920, h: 41),
+        isOnScreen: false
+    ))
+    // VS Code offscreen 44px strip at y=-44.
+    #expect(WindowManager.shouldExcludeWindow(
+        owner: "Code",
+        bundleId: "com.microsoft.VSCode",
+        title: "",
+        bounds: RectDTO(x: 0, y: -44, w: 1920, h: 44),
+        isOnScreen: false
+    ))
+    // Electron fullscreen title-bar strip at y=-44 (even when marked on-screen for frontmost app).
+    #expect(WindowManager.shouldExcludeWindow(
+        owner: "Antigravity",
+        bundleId: "com.google.antigravity",
+        title: "",
+        bounds: RectDTO(x: 0, y: -44, w: 1920, h: 44),
+        isOnScreen: true
+    ))
+    // Real main windows must remain visible even when offscreen or untitled.
+    #expect(!WindowManager.shouldExcludeWindow(
+        owner: "Microsoft Edge",
+        bundleId: "com.microsoft.edgemac",
+        title: "新建标签页",
+        bounds: RectDTO(x: 0, y: 113, w: 1920, h: 967),
+        isOnScreen: false
+    ))
+    #expect(!WindowManager.shouldExcludeWindow(
+        owner: "活动监视器",
+        bundleId: "com.apple.ActivityMonitor",
+        title: "",
+        bounds: RectDTO(x: 234, y: 59, w: 1274, h: 780),
+        isOnScreen: false
+    ))
+    #expect(!WindowManager.shouldExcludeWindow(
+        owner: "Tuka",
+        bundleId: "com.arloor.tuka",
+        title: "",
+        bounds: RectDTO(x: 280, y: 80, w: 1360, h: 889),
+        isOnScreen: true
+    ))
+}
+
+@Test func cursorOverlayEndpointParsingAndEventRoundTrip() throws {
+    let ep1 = CursorOverlayClient.parseLoopbackEndpoint("127.0.0.1:54321")
+    #expect(ep1?.host == "127.0.0.1")
+    #expect(ep1?.port == 54321)
+
+    let ep2 = CursorOverlayClient.parseLoopbackEndpoint("localhost:9999")
+    #expect(ep2?.host == "127.0.0.1")
+    #expect(ep2?.port == 9999)
+
+    #expect(CursorOverlayClient.parseLoopbackEndpoint("192.168.1.5:9999") == nil)
+    #expect(CursorOverlayClient.parseLoopbackEndpoint("127.0.0.1:0") == nil)
+    #expect(CursorOverlayClient.parseLoopbackEndpoint("invalid") == nil)
+
+    let event = OverlayEvent(
+        action: "click",
+        x: 520.5,
+        y: 310.0,
+        rect: RectDTO(x: 480, y: 295, w: 80, h: 30),
+        app: "Tuka",
+        label: "点击",
+        background: false
+    )
+    let encoded = try JSONEncoder().encode(event)
+    let decoded = try JSONDecoder().decode(OverlayEvent.self, from: encoded)
+    #expect(decoded == event)
 }

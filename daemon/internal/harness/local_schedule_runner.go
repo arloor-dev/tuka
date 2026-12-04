@@ -77,7 +77,7 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	runCtx := hitl.WithMode(ctx, hitl.ModeNonInteractive)
 	for _, runErr := range rt.Runner.Run(runCtx, ownerUserID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
-		MaxLLMCalls:   -1,
+		MaxLLMCalls:   300,
 	}) {
 		if runErr != nil {
 			return sessionID, runErr

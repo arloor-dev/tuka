@@ -55,8 +55,9 @@ const (
 	maxImageBytes         = 10 << 20
 	maxImageTotalBytes    = 20 << 20
 	maxImagesPerTurn      = 4
-	maxFilesPerTurn       = 4
-	maxAttachmentsTurn    = 4
+	maxFilesPerTurn            = 4
+	maxAttachmentsTurn         = 4
+	defaultMainTurnMaxLLMCalls = 300
 )
 
 var safeIdentity = regexp.MustCompile(`^[A-Za-z0-9@._:+-]{1,160}$`)
@@ -100,6 +101,8 @@ type Config struct {
 	Events *EventHub
 	// Questions coordinates in-turn Human-in-the-Loop user questions.
 	Questions *hitl.Broker
+	// Steer coordinates live mid-run user guidance for active runs and subagents.
+	Steer *hitl.SteerBroker
 	// FeishuStatus reports the live Feishu WebSocket state ("disabled", "connected", ...).
 	FeishuStatus func() (state, lastError string)
 	// AgentName and ModelSystem identify the agent and model provider on
@@ -388,6 +391,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}", server.renameSession)
 	mux.HandleFunc("DELETE /api/chat/sessions/{sessionID}", server.deleteSession)
 	mux.HandleFunc("POST /api/chat/run_sse", server.runSSE)
+	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/steer", server.steerRun)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/cancel", server.cancelRun)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/rollback", server.rollbackSession)
 	mux.HandleFunc("GET /api/chat/image_proxy", server.proxyImage)
@@ -729,6 +733,11 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			payload["pendingQuestion"] = pending
 		}
 	}
+	if s.cfg.Steer != nil {
+		if pendingSteers := s.cfg.Steer.Pending(userID, stored.ID()); len(pendingSteers) > 0 {
+			payload["pendingSteers"] = pendingSteers
+		}
+	}
 	writeJSON(w, http.StatusOK, payload)
 }
 
@@ -771,6 +780,11 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 			payload["pendingQuestion"] = pending
 		}
 	}
+	if s.cfg.Steer != nil {
+		if pendingSteers := s.cfg.Steer.Pending(userID, sessionID); len(pendingSteers) > 0 {
+			payload["pendingSteers"] = pendingSteers
+		}
+	}
 	writeJSON(w, http.StatusOK, payload)
 }
 
@@ -796,6 +810,17 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
+	publishedRunStart := false
+	defer func() {
+		if publishedRunStart && s.cfg.Events != nil {
+			s.cfg.Events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "desktop"})
+		}
+	}()
+	defer func() {
+		if s.cfg.Steer != nil {
+			s.cfg.Steer.ClearSession(userID, sessionID)
+		}
+	}()
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
@@ -833,6 +858,17 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
+	publishedRunStart := false
+	defer func() {
+		if publishedRunStart && s.cfg.Events != nil {
+			s.cfg.Events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "desktop"})
+		}
+	}()
+	defer func() {
+		if s.cfg.Steer != nil {
+			s.cfg.Steer.ClearSession(userID, sessionID)
+		}
+	}()
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
@@ -869,6 +905,53 @@ func (s *Server) sessionRunning(userID, sessionID string) bool {
 	return s.runs.running(userID, sessionID)
 }
 
+// steerRun queues a live mid-run guidance message for an active session.
+// Active subagents (browser_agent / computer_agent) and the main agent inject
+// queued messages before their next model call; messages arriving after the
+// final tool call trigger an immediate follow-up turn on the same run.
+func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
+	userID, ok := s.userID(w, request)
+	if !ok {
+		return
+	}
+	sessionID := request.PathValue("sessionID")
+	if !safeIdentity.MatchString(sessionID) {
+		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
+		return
+	}
+	if s.cfg.Steer == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "当前服务不支持实时引导")
+		return
+	}
+	var input struct {
+		Message string `json:"message"`
+	}
+	if err := decodeJSON(request.Body, maxMessageBytes+1024, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "请求格式无效")
+		return
+	}
+	message := strings.TrimSpace(input.Message)
+	if message == "" || len(message) > maxMessageBytes {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "引导内容不能为空且不能超过 64 KiB")
+		return
+	}
+	if !s.sessionRunning(userID, sessionID) {
+		writeError(w, http.StatusConflict, "not_running", "当前会话未在运行")
+		return
+	}
+	msg, err := s.cfg.Steer.Enqueue(userID, sessionID, message)
+	if err != nil {
+		switch {
+		case errors.Is(err, hitl.ErrSteerFull):
+			writeError(w, http.StatusTooManyRequests, "too_many_requests", "待注入引导指令过多，请稍候")
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"steer": msg})
+}
+
 // cancelRun stops the active run of one session, if any. It is idempotent:
 // the client's stop button may arrive after the run already finished, so a
 // missing run is still a 204.
@@ -881,6 +964,9 @@ func (s *Server) cancelRun(w http.ResponseWriter, request *http.Request) {
 	if !safeIdentity.MatchString(sessionID) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
+	}
+	if s.cfg.Steer != nil {
+		s.cfg.Steer.ClearSession(userID, sessionID)
 	}
 	if guard, ok := s.cfg.Sessions.(interface {
 		CancelRun(string, string, string) bool
@@ -947,6 +1033,17 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
+	publishedRunStart := false
+	defer func() {
+		if publishedRunStart && s.cfg.Events != nil {
+			s.cfg.Events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "desktop"})
+		}
+	}()
+	defer func() {
+		if s.cfg.Steer != nil {
+			s.cfg.Steer.ClearSession(userID, sessionID)
+		}
+	}()
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一条消息")
@@ -1203,6 +1300,10 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 
 	unregister := s.runs.register(userID, sessionID, cancel)
 	defer unregister()
+	if s.cfg.Events != nil {
+		publishedRunStart = true
+		s.cfg.Events.Publish("run_started", map[string]any{"sessionId": sessionID, "source": "desktop"})
+	}
 	if err := writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "session", map[string]any{
 		"sessionId": sessionID, "title": title, "isNew": isNew, "model": selectedModel,
 	}); err != nil {
@@ -1225,11 +1326,6 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	content := genai.NewContentFromText(message, genai.RoleUser)
 	content.Parts = append(content.Parts, imageParts...)
 	content.Parts = append(content.Parts, fileParts...)
-	// Preserve the pre-v2.7 behavior; adopting ADK's model-call budget is a
-	// separate product decision, not part of the dependency upgrade.
-	events := modelRuntime.Runner.Run(runContext, userID, sessionID, content, agent.RunConfig{
-		StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: -1,
-	}, options...)
 	// clientGone flips when the SSE connection breaks. The loop keeps draining
 	// the runner's event iterator regardless: abandoning it would strand the
 	// runner goroutine, drop persisted events, and hold the turn lock.
@@ -1237,43 +1333,63 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	stopKeepalive := stream.startKeepalive(s.cfg.SSEKeepaliveInterval)
 	defer stopKeepalive()
 
-	for event, err := range events {
-		if err != nil {
-			runErr = err
-			view := classifyError(err)
-			s.cfg.Logger.ErrorContext(runContext, "Agent run failed",
-				"session_id", sessionID,
-				"error_code", view.Code,
-				"retryable", view.Retryable,
-				"error", err,
-			)
-			stopKeepalive()
-			if stream.isGone() {
+	currentContent := content
+	currentOptions := options
+	for {
+		events := modelRuntime.Runner.Run(runContext, userID, sessionID, currentContent, agent.RunConfig{
+			StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
+		}, currentOptions...)
+		for event, err := range events {
+			if err != nil {
+				runErr = err
+				view := classifyError(err)
+				s.cfg.Logger.ErrorContext(runContext, "Agent run failed",
+					"session_id", sessionID,
+					"error_code", view.Code,
+					"retryable", view.Retryable,
+					"error", err,
+				)
+				stopKeepalive()
+				if stream.isGone() {
+					return
+				}
+				_ = stream.writeEvent("error", view)
 				return
 			}
-			_ = stream.writeEvent("error", view)
-			return
-		}
-		if event != nil {
-			if usage := event.UsageMetadata; usage != nil {
-				runTokens += int64(usage.TotalTokenCount)
+			if event != nil {
+				if usage := event.UsageMetadata; usage != nil {
+					runTokens += int64(usage.TotalTokenCount)
+				}
+				if !event.Partial && event.Content != nil && event.Content.Role == genai.RoleModel {
+					runOutput = finalAnswerText(event.Content)
+				}
 			}
-			if !event.Partial && event.Content != nil && event.Content.Role == genai.RoleModel {
-				runOutput = finalAnswerText(event.Content)
+			if event == nil || isInternalEvent(event) {
+				continue
 			}
+			view := projection.project(event)
+			if len(view.Parts) == 0 && view.Error == nil && view.Usage == nil && !view.Reset {
+				continue
+			}
+			s.runs.appendEvent(userID, sessionID, view)
+			if stream.isGone() {
+				continue
+			}
+			_ = stream.writeEvent("event", view)
 		}
-		if event == nil || isInternalEvent(event) {
-			continue
+		if runContext.Err() != nil || s.cfg.Steer == nil {
+			break
 		}
-		view := projection.project(event)
-		if len(view.Parts) == 0 && view.Error == nil && view.Usage == nil && !view.Reset {
-			continue
+		followups := s.cfg.Steer.Drain(userID, sessionID, "main")
+		if len(followups) == 0 {
+			break
 		}
-		s.runs.appendEvent(userID, sessionID, view)
-		if stream.isGone() {
-			continue
+		parts := make([]string, 0, len(followups))
+		for _, item := range followups {
+			parts = append(parts, item.Text)
 		}
-		_ = stream.writeEvent("event", view)
+		currentContent = genai.NewContentFromText(strings.Join(parts, "\n\n"), genai.RoleUser)
+		currentOptions = []runner.RunOption{runner.WithYieldUserMessage()}
 	}
 	stopKeepalive()
 	s.applyGeneratedTitle(w, flusher, request, userID, sessionID, generatedTitle)
@@ -1508,6 +1624,8 @@ func classifyError(err error) ErrorView {
 		view.Code, view.Message, view.Retryable = "timeout", "模型响应超时，请稍后重试。", true
 	} else if errors.Is(err, context.Canceled) {
 		view.Code, view.Message = "cancelled", "请求已取消。"
+	} else if isMaxLLMCallsError(err) {
+		view.Code, view.Message = string(contracts.ErrBudgetExceeded), fmt.Sprintf("本轮对话已达到单轮最多 %d 次模型调用上限，请继续发送消息以接着执行。", defaultMainTurnMaxLLMCalls)
 	} else if err != nil {
 		code := contracts.CodeOf(err)
 		if code != contracts.ErrInternal {
@@ -1550,6 +1668,15 @@ func classifyError(err error) ErrorView {
 		}
 	}
 	return view
+}
+
+func isMaxLLMCallsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "max number of llm calls exceeded") ||
+		strings.Contains(lower, "max llm calls")
 }
 
 func (s *Server) internalError(w http.ResponseWriter, operation string, err error) {

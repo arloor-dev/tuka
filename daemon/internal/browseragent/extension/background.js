@@ -5,11 +5,23 @@
 // Also renders an isolated virtual mouse cursor & visual control overlay on
 // attached tabs so users can watch every agent action in real time.
 
-const EXTENSION_VERSION = "0.3.0";
+const EXTENSION_VERSION = "0.4.0";
 const DEFAULT_RELAY_URL = "ws://127.0.0.1:19222/extension";
 const KEEPALIVE_ALARM = "tuka-relay-keepalive";
-const TUKA_TAB_GROUP_TITLE = "Tuka";
-const TUKA_TAB_GROUP_COLOR = "purple";
+const DEFAULT_TAB_GROUP_TITLE = "Tuka";
+const DEFAULT_TAB_GROUP_COLOR = "purple";
+const MAX_TAB_GROUP_TITLE_CHARS = 18;
+const TAB_GROUP_PALETTE = [
+  "blue",
+  "purple",
+  "cyan",
+  "green",
+  "orange",
+  "pink",
+  "yellow",
+  "red",
+];
+const VALID_TAB_GROUP_COLORS = new Set(["grey", ...TAB_GROUP_PALETTE]);
 const HEARTBEAT_INTERVAL_MS = 15000;
 const HEARTBEAT_TIMEOUT_MS = 10000;
 const CONNECT_TIMEOUT_MS = 8000;
@@ -72,10 +84,15 @@ const attachedTabs = new Set();
 const demoAttachedTabs = new Set();
 // In-flight chrome.debugger.attach promises per tabId to avoid duplicate attach races
 const pendingAttaches = new Map();
+// Active intent tab group spec ({ title, color }) pushed by Tuka relay.
+let activeTabGroup = null;
+
 // Tabs created by Target.createTarget recently so tabs.onCreated does not emit duplicates
 const recentlyCreatedTabs = new Set();
-// windowId -> groupId for Tuka's managed tab group per browser window
-const windowTabGroups = new Map();
+// Tabs created by this bridge via Target.createTarget (used to adopt unused blank placeholders)
+const bridgeCreatedTabs = new Set();
+// `${windowId}:${title}` -> groupId for Tuka's named tab groups per browser window
+const namedTabGroups = new Map();
 // windowId -> Promise tail to serialize tab group creation/membership updates
 const tabGroupQueues = new Map();
 // tabId -> { contextId, injected, lastX, lastY, glideArriveAt, typingCooldownUntil }
@@ -204,6 +221,71 @@ async function loadVirtualCursorPreference() {
   return virtualCursorEnabled;
 }
 
+function isBlankUrl(url) {
+  if (!url || typeof url !== "string") {
+    return true;
+  }
+  const lower = url.trim().toLowerCase();
+  return lower === "" || lower === "about:blank";
+}
+
+function hashStringFNV1a(str) {
+  let hash = 2166136261;
+  const bytes = new TextEncoder().encode(str);
+  for (let i = 0; i < bytes.length; i++) {
+    hash ^= bytes[i];
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function colorForTabGroupTitle(title) {
+  const trimmed = typeof title === "string" ? title.trim() : "";
+  if (!trimmed || trimmed.toLowerCase() === DEFAULT_TAB_GROUP_TITLE.toLowerCase()) {
+    return DEFAULT_TAB_GROUP_COLOR;
+  }
+  const idx = hashStringFNV1a(trimmed.toLowerCase()) % TAB_GROUP_PALETTE.length;
+  return TAB_GROUP_PALETTE[idx];
+}
+
+function normalizeTabGroupSpec(rawSpec) {
+  let title =
+    rawSpec && typeof rawSpec.title === "string"
+      ? rawSpec.title.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()
+      : "";
+  if (title) {
+    const chars = Array.from(title);
+    if (chars.length > MAX_TAB_GROUP_TITLE_CHARS) {
+      title = chars.slice(0, MAX_TAB_GROUP_TITLE_CHARS).join("").trim();
+    }
+  }
+  if (!title) {
+    title = DEFAULT_TAB_GROUP_TITLE;
+  }
+  let color =
+    rawSpec && typeof rawSpec.color === "string" ? rawSpec.color.trim().toLowerCase() : "";
+  if (!VALID_TAB_GROUP_COLORS.has(color)) {
+    color = colorForTabGroupTitle(title);
+  }
+  return { title, color };
+}
+
+function currentTabGroupSpec() {
+  return activeTabGroup ? activeTabGroup : { title: DEFAULT_TAB_GROUP_TITLE, color: DEFAULT_TAB_GROUP_COLOR };
+}
+
+function tabGroupCacheKey(windowId, title) {
+  return `${windowId}:${title}`;
+}
+
+function deleteCachedGroupById(groupId) {
+  for (const [key, gid] of namedTabGroups.entries()) {
+    if (gid === groupId) {
+      namedTabGroups.delete(key);
+    }
+  }
+}
+
 function enqueueWindowTabGroup(windowId, fn) {
   const prev = tabGroupQueues.get(windowId) || Promise.resolve();
   const run = prev.then(fn, fn);
@@ -217,7 +299,80 @@ function enqueueWindowTabGroup(windowId, fn) {
   return run;
 }
 
-async function ensureTabInTukaGroup(tabOrId) {
+async function ensureTabInGroupLocked(tabId, rawSpec) {
+  try {
+    const currentTab = await chrome.tabs.get(tabId);
+    if (!currentTab || typeof currentTab.id !== "number") {
+      return null;
+    }
+    const windowId = currentTab.windowId;
+    if (typeof windowId !== "number" || windowId < 0) {
+      return null;
+    }
+
+    const spec = normalizeTabGroupSpec(rawSpec || currentTabGroupSpec());
+    const cacheKey = tabGroupCacheKey(windowId, spec.title);
+
+    let groupId = namedTabGroups.get(cacheKey) ?? null;
+    if (groupId !== null && chrome.tabGroups && typeof chrome.tabGroups.get === "function") {
+      try {
+        const existing = await chrome.tabGroups.get(groupId);
+        if (!existing || existing.windowId !== windowId || (existing.title || "") !== spec.title) {
+          namedTabGroups.delete(cacheKey);
+          groupId = null;
+        }
+      } catch (_) {
+        namedTabGroups.delete(cacheKey);
+        groupId = null;
+      }
+    }
+
+    if (groupId === null && chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
+      try {
+        const groups = await chrome.tabGroups.query({
+          windowId,
+          title: spec.title,
+        });
+        if (Array.isArray(groups) && groups.length > 0 && typeof groups[0].id === "number") {
+          groupId = groups[0].id;
+          namedTabGroups.set(cacheKey, groupId);
+        }
+      } catch (_) {}
+    }
+
+    if (groupId !== null && currentTab.groupId === groupId) {
+      return groupId;
+    }
+
+    if (groupId !== null) {
+      try {
+        await chrome.tabs.group({ groupId, tabIds: [tabId] });
+        return groupId;
+      } catch (_) {
+        namedTabGroups.delete(cacheKey);
+        groupId = null;
+      }
+    }
+
+    const newGroupId = await chrome.tabs.group({ tabIds: [tabId] });
+    namedTabGroups.set(cacheKey, newGroupId);
+    if (chrome.tabGroups && typeof chrome.tabGroups.update === "function") {
+      try {
+        await chrome.tabGroups.update(newGroupId, {
+          title: spec.title,
+          color: spec.color,
+          collapsed: false,
+        });
+      } catch (_) {}
+    }
+    return newGroupId;
+  } catch (_) {
+    // Popup/app windows or closed tabs may reject grouping; never break tab creation.
+    return null;
+  }
+}
+
+async function ensureTabInGroup(tabOrId, groupSpec = null) {
   if (!chrome.tabs || typeof chrome.tabs.group !== "function") {
     return null;
   }
@@ -242,75 +397,205 @@ async function ensureTabInTukaGroup(tabOrId) {
     return null;
   }
 
-  return enqueueWindowTabGroup(initialWindowId, async () => {
+  const spec = normalizeTabGroupSpec(groupSpec || currentTabGroupSpec());
+  return enqueueWindowTabGroup(initialWindowId, () => ensureTabInGroupLocked(tabId, spec));
+}
+
+async function ensureChildTabInOpenerOrActiveGroup(tab) {
+  if (!tab || typeof tab.id !== "number") {
+    return null;
+  }
+  if (typeof tab.openerTabId === "number" && chrome.tabs && typeof chrome.tabs.group === "function") {
     try {
-      const currentTab = await chrome.tabs.get(tabId);
-      if (!currentTab || typeof currentTab.id !== "number") {
-        return null;
-      }
-      const windowId = currentTab.windowId;
-      if (typeof windowId !== "number" || windowId < 0) {
-        return null;
-      }
-
-      let groupId = windowTabGroups.get(windowId) ?? null;
-      if (groupId !== null && chrome.tabGroups && typeof chrome.tabGroups.get === "function") {
-        try {
-          const existing = await chrome.tabGroups.get(groupId);
-          if (!existing || existing.windowId !== windowId) {
-            windowTabGroups.delete(windowId);
-            groupId = null;
+      const opener = await chrome.tabs.get(tab.openerTabId);
+      if (
+        opener &&
+        typeof opener.groupId === "number" &&
+        opener.groupId >= 0 &&
+        typeof opener.windowId === "number" &&
+        opener.windowId === tab.windowId
+      ) {
+        return enqueueWindowTabGroup(tab.windowId, async () => {
+          try {
+            await chrome.tabs.group({ groupId: opener.groupId, tabIds: [tab.id] });
+            return opener.groupId;
+          } catch (_) {
+            return ensureTabInGroupLocked(tab.id, currentTabGroupSpec());
           }
-        } catch (_) {
-          windowTabGroups.delete(windowId);
-          groupId = null;
-        }
+        });
       }
-
-      if (groupId === null && chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
-        try {
-          const groups = await chrome.tabGroups.query({
-            windowId,
-            title: TUKA_TAB_GROUP_TITLE,
-          });
-          if (Array.isArray(groups) && groups.length > 0 && typeof groups[0].id === "number") {
-            groupId = groups[0].id;
-            windowTabGroups.set(windowId, groupId);
-          }
-        } catch (_) {}
-      }
-
-      if (groupId !== null && currentTab.groupId === groupId) {
-        return groupId;
-      }
-
-      if (groupId !== null) {
-        try {
-          await chrome.tabs.group({ groupId, tabIds: [tabId] });
-          return groupId;
-        } catch (_) {
-          windowTabGroups.delete(windowId);
-          groupId = null;
-        }
-      }
-
-      const newGroupId = await chrome.tabs.group({ tabIds: [tabId] });
-      windowTabGroups.set(windowId, newGroupId);
-      if (chrome.tabGroups && typeof chrome.tabGroups.update === "function") {
-        try {
-          await chrome.tabGroups.update(newGroupId, {
-            title: TUKA_TAB_GROUP_TITLE,
-            color: TUKA_TAB_GROUP_COLOR,
-            collapsed: false,
-          });
-        } catch (_) {}
-      }
-      return newGroupId;
     } catch (_) {
-      // Popup/app windows or closed tabs may reject grouping; never break tab creation.
-      return null;
+      // Opener may already be closed; fall through to active intent group.
     }
-  });
+  }
+  return ensureTabInGroup(tab, currentTabGroupSpec());
+}
+
+async function handlePrepareTabGroup(msg) {
+  const spec = normalizeTabGroupSpec(msg);
+  activeTabGroup = spec;
+
+  if (!chrome.tabs || typeof chrome.tabs.group !== "function") {
+    return { found: false, reused: false, adopted: false, title: spec.title, color: spec.color };
+  }
+
+  // 1) Look for an existing tab group with the exact intent title.
+  if (chrome.tabGroups && typeof chrome.tabGroups.query === "function") {
+    try {
+      const groups = await chrome.tabGroups.query({ title: spec.title });
+      if (Array.isArray(groups) && groups.length > 0) {
+        let preferredWindowId = null;
+        if (chrome.windows && typeof chrome.windows.getLastFocused === "function") {
+          try {
+            const win = await chrome.windows.getLastFocused();
+            if (win && typeof win.id === "number") {
+              preferredWindowId = win.id;
+            }
+          } catch (_) {}
+        }
+        const ordered = [...groups].sort((a, b) => {
+          const aPref = preferredWindowId !== null && a.windowId === preferredWindowId ? 0 : 1;
+          const bPref = preferredWindowId !== null && b.windowId === preferredWindowId ? 0 : 1;
+          return aPref - bPref;
+        });
+
+        for (const group of ordered) {
+          if (!group || typeof group.id !== "number") {
+            continue;
+          }
+          const groupTabs = await chrome.tabs.query({ groupId: group.id });
+          const usable = (groupTabs || []).filter((t) => {
+            if (!t || typeof t.id !== "number") {
+              return false;
+            }
+            const url = t.url || t.pendingUrl || "";
+            return !isRestrictedUrl(url);
+          });
+          if (usable.length === 0) {
+            continue;
+          }
+          const chosen =
+            usable.find((t) => attachedTabs.has(t.id) && t.active) ||
+            usable.find((t) => attachedTabs.has(t.id)) ||
+            usable.find((t) => t.active) ||
+            usable[usable.length - 1];
+          if (typeof chosen.windowId === "number") {
+            namedTabGroups.set(tabGroupCacheKey(chosen.windowId, spec.title), group.id);
+          }
+          if (group.collapsed && typeof chrome.tabGroups.update === "function") {
+            try {
+              await chrome.tabGroups.update(group.id, { collapsed: false });
+            } catch (_) {}
+          }
+          return {
+            found: true,
+            reused: true,
+            adopted: false,
+            groupId: group.id,
+            targetId: targetIdForTab(chosen.id),
+            title: spec.title,
+            color: group.color || spec.color,
+          };
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 2) Adopt an unused blank placeholder tab created by this bridge (e.g. initial
+  // connect --pin-tab) so we don't leave behind an orphan "Tuka" group.
+  for (const candidateTabId of Array.from(bridgeCreatedTabs)) {
+    let tab;
+    try {
+      tab = await chrome.tabs.get(candidateTabId);
+    } catch (_) {
+      bridgeCreatedTabs.delete(candidateTabId);
+      continue;
+    }
+    if (!tab || typeof tab.id !== "number" || typeof tab.windowId !== "number" || tab.windowId < 0) {
+      continue;
+    }
+    if (!isBlankUrl(tab.url || tab.pendingUrl || "")) {
+      continue;
+    }
+
+    let eligible = typeof tab.groupId !== "number" || tab.groupId < 0;
+    let inDefaultGroup = false;
+    if (!eligible && chrome.tabGroups && typeof chrome.tabGroups.get === "function") {
+      try {
+        const g = await chrome.tabGroups.get(tab.groupId);
+        if (g && (g.title || "") === DEFAULT_TAB_GROUP_TITLE && spec.title !== DEFAULT_TAB_GROUP_TITLE) {
+          eligible = true;
+          inDefaultGroup = true;
+        }
+      } catch (_) {}
+    }
+    if (!eligible) {
+      continue;
+    }
+
+    const adoptedResult = await enqueueWindowTabGroup(tab.windowId, async () => {
+      try {
+        const fresh = await chrome.tabs.get(tab.id);
+        if (!fresh || !isBlankUrl(fresh.url || fresh.pendingUrl || "")) {
+          return null;
+        }
+        if (
+          inDefaultGroup &&
+          typeof fresh.groupId === "number" &&
+          fresh.groupId >= 0 &&
+          chrome.tabGroups &&
+          typeof chrome.tabGroups.update === "function"
+        ) {
+          const tabsInDefault = await chrome.tabs.query({ groupId: fresh.groupId });
+          if (Array.isArray(tabsInDefault) && tabsInDefault.length === 1) {
+            await chrome.tabGroups.update(fresh.groupId, {
+              title: spec.title,
+              color: spec.color,
+              collapsed: false,
+            });
+            deleteCachedGroupById(fresh.groupId);
+            namedTabGroups.set(tabGroupCacheKey(fresh.windowId, spec.title), fresh.groupId);
+            return {
+              found: true,
+              reused: true,
+              adopted: true,
+              groupId: fresh.groupId,
+              targetId: targetIdForTab(fresh.id),
+              title: spec.title,
+              color: spec.color,
+            };
+          }
+        }
+        const gid = await ensureTabInGroupLocked(fresh.id, spec);
+        if (typeof gid === "number") {
+          return {
+            found: true,
+            reused: true,
+            adopted: true,
+            groupId: gid,
+            targetId: targetIdForTab(fresh.id),
+            title: spec.title,
+            color: spec.color,
+          };
+        }
+        return null;
+      } catch (_) {
+        return null;
+      }
+    });
+
+    if (adoptedResult) {
+      return adoptedResult;
+    }
+  }
+
+  return {
+    found: false,
+    reused: false,
+    adopted: false,
+    title: spec.title,
+    color: spec.color,
+  };
 }
 
 async function setVirtualCursorPreference(enabled) {
@@ -1105,8 +1390,9 @@ async function handleBrowserLevelCommand(method, params) {
       const tab = await chrome.tabs.create({ url, active: false });
       if (typeof tab.id === "number") {
         recentlyCreatedTabs.add(tab.id);
+        bridgeCreatedTabs.add(tab.id);
         setTimeout(() => recentlyCreatedTabs.delete(tab.id), 2000);
-        await ensureTabInTukaGroup(tab);
+        await ensureTabInGroup(tab);
       }
       const info = tabToTargetInfo(tab);
       if (discoverTargets) {
@@ -1327,6 +1613,29 @@ async function handleRelayMessage(raw) {
     await enqueueLifecycle(() => setTakeoverActiveLocked(Boolean(msg.active)));
     return;
   }
+  if (msg.type === "tab_group_context") {
+    activeTabGroup = normalizeTabGroupSpec(msg);
+    return;
+  }
+  if (msg.type === "prepare_tab_group") {
+    const reqId = typeof msg.id === "string" ? msg.id : "";
+    try {
+      const res = await handlePrepareTabGroup(msg);
+      if (reqId) {
+        sendJSON({ type: "tab_group_result", id: reqId, ...res });
+      }
+    } catch (err) {
+      if (reqId) {
+        sendJSON({
+          type: "tab_group_result",
+          id: reqId,
+          found: false,
+          error: String(err && err.message ? err.message : err),
+        });
+      }
+    }
+    return;
+  }
   if (msg.type === "reload_extension") {
     await enqueueLifecycle(() => detachAllTabsLocked());
     try {
@@ -1439,7 +1748,7 @@ async function connectRelay() {
         browser: detectBrowserKind(),
         userAgent: navigator.userAgent || "",
         version: EXTENSION_VERSION,
-        capabilities: ["server_ping", "takeover_state", "tab_groups", "reload_extension"],
+        capabilities: ["server_ping", "takeover_state", "tab_groups", "named_tab_groups", "reload_extension"],
       });
     });
 
@@ -1567,7 +1876,7 @@ chrome.tabs.onCreated.addListener((tab) => {
   }
   const createdByBridge = recentlyCreatedTabs.has(tab.id);
   if (!createdByBridge && typeof tab.openerTabId === "number" && attachedTabs.has(tab.openerTabId)) {
-    ensureTabInTukaGroup(tab);
+    ensureChildTabInOpenerOrActiveGroup(tab);
   }
   if (!discoverTargets) {
     return;
@@ -1619,15 +1928,34 @@ if (chrome.tabGroups && chrome.tabGroups.onRemoved) {
     if (!group || typeof group.id !== "number") {
       return;
     }
-    for (const [winId, gid] of windowTabGroups.entries()) {
+    deleteCachedGroupById(group.id);
+  });
+}
+
+if (chrome.tabGroups && chrome.tabGroups.onUpdated) {
+  chrome.tabGroups.onUpdated.addListener((group) => {
+    if (!group || typeof group.id !== "number") {
+      return;
+    }
+    for (const [key, gid] of namedTabGroups.entries()) {
       if (gid === group.id) {
-        windowTabGroups.delete(winId);
+        const wantKey =
+          typeof group.windowId === "number" && typeof group.title === "string" && group.title
+            ? tabGroupCacheKey(group.windowId, group.title)
+            : "";
+        if (key !== wantKey) {
+          namedTabGroups.delete(key);
+          if (wantKey) {
+            namedTabGroups.set(wantKey, group.id);
+          }
+        }
       }
     }
   });
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  bridgeCreatedTabs.delete(tabId);
   attachedTabs.delete(tabId);
   demoAttachedTabs.delete(tabId);
   clearTabOverlayTracking(tabId);
@@ -1685,6 +2013,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         hasToken: Boolean(cfg.token),
         attachedTabs: attachedTabs.size,
         virtualCursorEnabled: cursorEnabled,
+        activeTabGroup: activeTabGroup ? activeTabGroup.title : "",
       });
     });
     return true;

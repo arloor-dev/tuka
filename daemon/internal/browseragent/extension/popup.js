@@ -3,6 +3,7 @@ async function refresh() {
     const res = await chrome.runtime.sendMessage({ type: "getStatus" });
     const statusEl = document.getElementById("status");
     const tabsEl = document.getElementById("tabs");
+    const tabGroupEl = document.getElementById("tab-group");
     const relayEl = document.getElementById("relay");
     const errEl = document.getElementById("err");
     const toggleEl = document.getElementById("virtual-cursor-toggle");
@@ -15,6 +16,9 @@ async function refresh() {
       statusEl.className = "pill off";
     }
     tabsEl.textContent = String((res && res.attachedTabs) || 0);
+    if (tabGroupEl) {
+      tabGroupEl.textContent = (res && res.activeTabGroup) ? res.activeTabGroup : "-";
+    }
     relayEl.textContent = `Relay: ${(res && res.relayUrl) || "-"}`;
     errEl.textContent = (res && !res.connected && res.lastError) ? res.lastError : "";
     if (toggleEl && res && typeof res.virtualCursorEnabled === "boolean") {

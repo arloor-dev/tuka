@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
@@ -1822,5 +1823,134 @@ func TestRunSSEEmitsKeepalivePingDuringSlowStep(t *testing.T) {
 	}
 	if !strings.Contains(body, "done after wait") || !strings.Contains(body, "event: done\n") {
 		t.Fatalf("expected final event and done frame in body:\n%s", body)
+	}
+}
+
+func TestSteerEndpointValidationAndFollowUpContinuation(t *testing.T) {
+	service := session.InMemoryService()
+	steerBroker := hitl.NewSteerBroker()
+	hub := NewEventHub()
+	subID, sub := hub.subscribe()
+	defer hub.unsubscribe(subID)
+
+	turnStarted := make(chan struct{}, 1)
+	releaseTurn := make(chan struct{})
+	var seenInputs []string
+
+	steerableAgent, err := agent.New(agent.Config{
+		Name: "steerable_agent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				inputText := ""
+				if uc := ctx.UserContent(); uc != nil {
+					for _, p := range uc.Parts {
+						if p != nil {
+							inputText += p.Text
+						}
+					}
+				}
+				seenInputs = append(seenInputs, inputText)
+				if len(seenInputs) == 1 {
+					select {
+					case turnStarted <- struct{}{}:
+					default:
+					}
+					<-releaseTurn
+				}
+				final := session.NewEvent(ctx, ctx.InvocationID())
+				final.Author = "steerable_agent"
+				final.LLMResponse = model.LLMResponse{
+					Content:      genai.NewContentFromText("reply:"+inputText, genai.RoleModel),
+					TurnComplete: true,
+				}
+				yield(final, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{
+		AppName: "tuke", Agent: steerableAgent, SessionService: service, AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Config{
+		AppName:        "tuke",
+		Runner:         run,
+		Sessions:       service,
+		InternalAPIKey: testInternalAPIKey,
+		Steer:          steerBroker,
+		Events:         hub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Create(context.Background(), &session.CreateRequest{
+		AppName: "tuke", UserID: "alice", SessionID: "sess-steer-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Steering an idle session returns 409 not_running so the client can fall back.
+	idleReq := httptest.NewRequest(http.MethodPost, "/api/chat/sessions/sess-steer-1/steer", strings.NewReader(`{"message":"hello"}`))
+	setTestIdentity(idleReq, "alice")
+	idleRec := httptest.NewRecorder()
+	server.ServeHTTP(idleRec, idleReq)
+	if idleRec.Code != http.StatusConflict || !strings.Contains(idleRec.Body.String(), `"not_running"`) {
+		t.Fatalf("idle steer: status=%d body=%s", idleRec.Code, idleRec.Body.String())
+	}
+
+	runRec := httptest.NewRecorder()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"sess-steer-1","message":"first task"}`))
+		setTestIdentity(req, "alice")
+		server.ServeHTTP(runRec, req)
+	}()
+
+	select {
+	case <-turnStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for turn to start")
+	}
+
+	steerReq := httptest.NewRequest(http.MethodPost, "/api/chat/sessions/sess-steer-1/steer", strings.NewReader(`{"message":"change direction"}`))
+	setTestIdentity(steerReq, "alice")
+	steerRec := httptest.NewRecorder()
+	server.ServeHTTP(steerRec, steerReq)
+	if steerRec.Code != http.StatusAccepted {
+		t.Fatalf("active steer: status=%d body=%s", steerRec.Code, steerRec.Body.String())
+	}
+
+	close(releaseTurn)
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for steered run to complete")
+	}
+
+	if len(seenInputs) != 2 || seenInputs[0] != "first task" || seenInputs[1] != "change direction" {
+		t.Fatalf("unexpected seen inputs: %#v", seenInputs)
+	}
+	body := runRec.Body.String()
+	if !strings.Contains(body, "reply:first task") || !strings.Contains(body, "reply:change direction") || !strings.Contains(body, "event: done\n") {
+		t.Fatalf("expected both turns in SSE body:\n%s", body)
+	}
+
+	var eventTypes []string
+	for {
+		select {
+		case evt := <-sub:
+			eventTypes = append(eventTypes, evt.Type)
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
+	if !strings.Contains(strings.Join(eventTypes, ","), "run_started") || !strings.Contains(strings.Join(eventTypes, ","), "run_finished") {
+		t.Fatalf("expected run_started and run_finished hub events, got %v", eventTypes)
 	}
 }

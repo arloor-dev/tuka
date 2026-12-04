@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/tools"
 )
 
@@ -40,12 +41,16 @@ type SubagentCLIInput struct {
 // SubagentCLIOutput is returned to the browser subagent after running one
 // agent-browser command.
 type SubagentCLIOutput struct {
-	Stdout         string `json:"stdout"`
-	Stderr         string `json:"stderr,omitempty"`
-	ExitCode       int    `json:"exit_code"`
-	TimedOut       bool   `json:"timed_out,omitempty"`
-	Truncated      bool   `json:"truncated,omitempty"`
-	ScreenshotPath string `json:"screenshot_path,omitempty"`
+	Stdout         string                       `json:"stdout"`
+	Stderr         string                       `json:"stderr,omitempty"`
+	ExitCode       int                          `json:"exit_code"`
+	TimedOut       bool                         `json:"timed_out,omitempty"`
+	Truncated      bool                         `json:"truncated,omitempty"`
+	ScreenshotPath string                       `json:"screenshot_path,omitempty"`
+	ImageWidth     int                          `json:"image_width,omitempty"`
+	ImageHeight    int                          `json:"image_height,omitempty"`
+	Viewport       *subagentvision.ViewportMeta `json:"viewport,omitempty"`
+	VisionAttached bool                         `json:"vision_attached,omitempty"`
 }
 
 func validateSubagentCLIArgs(args []string) ([]string, error) {
@@ -143,14 +148,14 @@ func validateSubagentCLIArgs(args []string) ([]string, error) {
 }
 
 // normalizeScreenshotArgs ensures screenshot commands write into a predictable
-// path inside screenshotDir when no explicit path is provided, and returns the
-// target path so the subagent can inspect it with inspect_image.
+// path inside screenshotDir when no explicit path is provided, supports
+// `agent-browser screenshot [selector] [path]`, and returns the target path so
+// the subagent can attach it directly or inspect it with inspect_image.
 func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]string, string) {
 	if len(args) == 0 || strings.ToLower(args[0]) != "screenshot" {
 		return args, ""
 	}
-	var targetPath string
-	pathIndex := -1
+	var positional []int
 	skipNext := false
 	for i := 1; i < len(args); i++ {
 		if skipNext {
@@ -160,16 +165,32 @@ func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]st
 		a := args[i]
 		if strings.HasPrefix(a, "-") {
 			switch a {
-			case "--screenshot-dir", "--screenshot-format", "--screenshot-quality", "--selector", "-s":
+			case "--screenshot-dir", "--screenshot-format", "--screenshot-quality", "--threshold", "--selector", "-s":
 				skipNext = true
 			}
 			continue
 		}
-		targetPath = a
-		pathIndex = i
-		break
+		positional = append(positional, i)
 	}
 	out := append([]string(nil), args...)
+	var targetPath string
+	pathIndex := -1
+	switch len(positional) {
+	case 0:
+		// No selector and no output path.
+	case 1:
+		cand := args[positional[0]]
+		if looksLikeScreenshotFilePath(cand) {
+			targetPath = cand
+			pathIndex = positional[0]
+		}
+		// Otherwise the single positional argument is a CSS selector / ref;
+		// append a generated output path below.
+	default:
+		// First positional arg is selector; second is output path.
+		targetPath = args[positional[1]]
+		pathIndex = positional[1]
+	}
 	if targetPath == "" {
 		if screenshotDir == "" {
 			return out, ""
@@ -183,6 +204,89 @@ func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]st
 		out[pathIndex] = targetPath
 	}
 	return out, targetPath
+}
+
+func looksLikeScreenshotFilePath(arg string) bool {
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(trimmed)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
+		return true
+	}
+	// Windows drive-letter paths (e.g. C:\shots\out or C:/shots/out).
+	if len(trimmed) >= 3 &&
+		((trimmed[0] >= 'a' && trimmed[0] <= 'z') || (trimmed[0] >= 'A' && trimmed[0] <= 'Z')) &&
+		trimmed[1] == ':' && (trimmed[2] == '\\' || trimmed[2] == '/') {
+		return true
+	}
+	// Explicit Unix/Windows relative or home paths.
+	if strings.HasPrefix(trimmed, "/") ||
+		strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, `~\`) ||
+		strings.HasPrefix(trimmed, "./") || strings.HasPrefix(trimmed, `.\`) ||
+		strings.HasPrefix(trimmed, "../") || strings.HasPrefix(trimmed, `..\`) {
+		return true
+	}
+	// Reject obvious CSS selectors / refs (including Tailwind escaped class selectors like .min-h-\[504px\]).
+	switch trimmed[0] {
+	case '@', '#', '.', '[', ':', '>', '+', '*':
+		return false
+	}
+	if strings.ContainsAny(trimmed, "[]()=\"'>, :") {
+		return false
+	}
+	if strings.ContainsAny(trimmed, `/\`) {
+		return true
+	}
+	return false
+}
+
+func inspectScreenshotArgs(args []string) (isScreenshot, isFullPage, hasSelector bool) {
+	if len(args) == 0 {
+		return false, false, false
+	}
+	if strings.EqualFold(strings.TrimSpace(args[0]), "agent-browser") {
+		args = args[1:]
+	}
+	if len(args) == 0 || !strings.EqualFold(strings.TrimSpace(args[0]), "screenshot") {
+		return false, false, false
+	}
+	isScreenshot = true
+	positional := 0
+	var firstPos string
+	skipNext := false
+	for i := 1; i < len(args); i++ {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		a := strings.TrimSpace(args[i])
+		if strings.HasPrefix(a, "-") {
+			switch a {
+			case "--full", "-f":
+				isFullPage = true
+			case "--selector", "-s":
+				hasSelector = true
+				skipNext = true
+			case "--screenshot-dir", "--screenshot-format", "--screenshot-quality", "--threshold":
+				skipNext = true
+			default:
+				if strings.HasPrefix(a, "--selector=") || strings.HasPrefix(a, "-s=") {
+					hasSelector = true
+				}
+			}
+			continue
+		}
+		positional++
+		if positional == 1 {
+			firstPos = a
+		}
+	}
+	if positional >= 2 || (positional == 1 && !looksLikeScreenshotFilePath(firstPos)) {
+		hasSelector = true
+	}
+	return isScreenshot, isFullPage, hasSelector
 }
 
 func defaultRunCLICommand(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error) {

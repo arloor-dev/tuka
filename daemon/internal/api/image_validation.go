@@ -7,14 +7,20 @@ import (
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
 	"net/http"
 	"strings"
 
+	"golang.org/x/image/bmp"
+	"golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 )
 
-const deepSeekMaxImageDimension = 8192
+const (
+	deepSeekMaxImageDimension = 8192
+	maxTranscodeDimension     = 16384
+	maxTranscodePixels        = 64_000_000
+)
 
 type imageMetadata struct {
 	MIMEType string
@@ -89,4 +95,54 @@ func imageFormatMatchesMIME(format, mimeType string) bool {
 	default:
 		return false
 	}
+}
+
+func isTIFFMagic(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	return (data[0] == 'I' && data[1] == 'I' && data[2] == 42 && data[3] == 0) ||
+		(data[0] == 'M' && data[1] == 'M' && data[2] == 0 && data[3] == 42)
+}
+
+// transcodeImageToPNG safely decodes clipboard/local BMP or TIFF images and
+// re-encodes them as PNG so downstream storage, display, and model providers
+// operate on standard web image formats.
+func transcodeImageToPNG(data []byte, sourceMIME string) ([]byte, error) {
+	var (
+		cfg image.Config
+		err error
+	)
+	switch sourceMIME {
+	case "image/bmp":
+		cfg, err = bmp.DecodeConfig(bytes.NewReader(data))
+	case "image/tiff":
+		cfg, err = tiff.DecodeConfig(bytes.NewReader(data))
+	default:
+		return nil, errors.New("仅支持 JPEG、PNG、WebP、GIF、BMP 或 TIFF 图片")
+	}
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, errors.New("图片内容无法解析")
+	}
+	if cfg.Width > maxTranscodeDimension || cfg.Height > maxTranscodeDimension ||
+		int64(cfg.Width)*int64(cfg.Height) > maxTranscodePixels {
+		return nil, fmt.Errorf("图片尺寸为 %d×%d，超出可处理上限", cfg.Width, cfg.Height)
+	}
+
+	var img image.Image
+	switch sourceMIME {
+	case "image/bmp":
+		img, err = bmp.Decode(bytes.NewReader(data))
+	case "image/tiff":
+		img, err = tiff.Decode(bytes.NewReader(data))
+	}
+	if err != nil {
+		return nil, errors.New("图片内容无法解析")
+	}
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return nil, errors.New("图片转换为 PNG 失败")
+	}
+	return buf.Bytes(), nil
 }

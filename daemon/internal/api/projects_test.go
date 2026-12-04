@@ -8,6 +8,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -113,6 +114,29 @@ func TestProjectRunSnapshotAndOwnership(t *testing.T) {
 	server.ServeHTTP(response, request)
 	if response.Code != 200 {
 		t.Fatalf("delete project failed: %d %s", response.Code, response.Body.String())
+	}
+
+	// Create project without explicit name derives folder basename automatically.
+	autoDir := filepath.Join(t.TempDir(), "antigravity-demo")
+	if err := os.MkdirAll(autoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(map[string]any{"roots": []string{autoDir}})
+	request = httptest.NewRequest(http.MethodPost, "/api/chat/projects", strings.NewReader(string(payload)))
+	setTestIdentity(request, "test-user")
+	response = httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != 200 {
+		t.Fatalf("create project without name failed: %d %s", response.Code, response.Body.String())
+	}
+	var created struct {
+		Project workspace.Project `json:"project"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Project.Name != "antigravity-demo" {
+		t.Fatalf("derived project name = %q, want %q", created.Project.Name, "antigravity-demo")
 	}
 }
 

@@ -270,3 +270,40 @@ func TestProjectsPersistValidateAndIsolateOwners(t *testing.T) {
 		t.Fatalf("restored %#v", restored)
 	}
 }
+
+func TestProjectSaveDerivesNameFromPrimaryRootWhenOmitted(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open(sqlite.DriverName, filepath.Join(t.TempDir(), "projects_autoname.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := workspace.NewStore(ctx, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	namedRoot := filepath.Join(t.TempDir(), "my-awesome-repo")
+	secondRoot := filepath.Join(t.TempDir(), "shared-lib")
+	for _, dir := range []string{namedRoot, secondRoot} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := store.Save(ctx, "alice", "", "   ", []string{namedRoot, secondRoot})
+	if err != nil {
+		t.Fatalf("save with empty name failed: %v", err)
+	}
+	if p.Name != "my-awesome-repo" {
+		t.Fatalf("got auto-derived name %q, want %q", p.Name, "my-awesome-repo")
+	}
+	updated, err := store.Save(ctx, "alice", p.ID, "", []string{secondRoot, namedRoot})
+	if err != nil {
+		t.Fatalf("update with empty name failed: %v", err)
+	}
+	if updated.Name != "shared-lib" {
+		t.Fatalf("got updated auto-derived name %q, want %q", updated.Name, "shared-lib")
+	}
+	if _, err := store.Save(ctx, "alice", "", strings.Repeat("a", 101), []string{namedRoot}); err == nil {
+		t.Fatal("expected error for >100 rune project name")
+	}
+}

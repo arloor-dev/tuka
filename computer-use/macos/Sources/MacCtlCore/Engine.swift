@@ -107,7 +107,8 @@ public enum Engine {
         )
     }
 
-    /// Clicks either a `@eN` accessibility reference (L1 AXPress → L2/L3 fallback) or relative coordinates `(rx, ry)`.
+    /// Clicks either a `@eN` accessibility reference (L1 AXPress → L2 background event / L3 activate)
+    /// or relative coordinates `(rx, ry)` (L1.5 AX hit-test press → L2 background event / L3 activate).
     public static func click(
         selector: WindowSelector,
         ref: String? = nil,
@@ -126,22 +127,29 @@ public enum Engine {
 
         if let ref, !ref.isEmpty {
             let (node, element) = try Accessibility.resolveRef(ref, window: win)
+            CursorOverlayClient.notifyClick(
+                window: win,
+                rx: node.frame.centerX,
+                ry: node.frame.centerY,
+                targetRect: node.frame,
+                rightButton: rightButton,
+                doubleClick: doubleClick
+            )
             if !rightButton && !doubleClick && options.mode != .activate {
                 if Accessibility.performPress(element: element) {
                     usedMode = .ax
                     detail = "AXPress \(node.ref) (\(node.role) \(node.title ?? node.description ?? ""))"
                 } else {
-                    // Fallback to clicking the center of the resolved element's frame.
+                    // Fallback to clicking the center of the resolved element's frame without escalating auto to activate.
                     let cx = node.frame.centerX
                     let cy = node.frame.centerY
-                    let fallbackMode: RequestedMode = options.mode == .background ? .background : .activate
                     let (m, r) = try EventInjector.sendClick(
                         window: win,
                         rx: cx,
                         ry: cy,
                         rightButton: rightButton,
                         doubleClick: doubleClick,
-                        mode: fallbackMode,
+                        mode: options.mode,
                         restoreFocus: options.restoreFocus
                     )
                     usedMode = m
@@ -157,7 +165,7 @@ public enum Engine {
                     ry: cy,
                     rightButton: rightButton,
                     doubleClick: doubleClick,
-                    mode: options.mode == .background ? .background : .activate,
+                    mode: options.mode,
                     restoreFocus: options.restoreFocus
                 )
                 usedMode = m
@@ -165,18 +173,33 @@ public enum Engine {
                 detail = "click \(node.ref) at (\(Int(cx)), \(Int(cy)))"
             }
         } else if let rx, let ry {
-            let (m, r) = try EventInjector.sendClick(
+            CursorOverlayClient.notifyClick(
                 window: win,
                 rx: rx,
                 ry: ry,
                 rightButton: rightButton,
-                doubleClick: doubleClick,
-                mode: options.mode,
-                restoreFocus: options.restoreFocus
+                doubleClick: doubleClick
             )
-            usedMode = m
-            restored = r
-            detail = "click rel(\(Int(rx)), \(Int(ry)))"
+            if !rightButton && !doubleClick && options.mode != .activate,
+               let hitDesc = Accessibility.performPressAt(window: win, rx: rx, ry: ry)
+            {
+                usedMode = .ax
+                restored = false
+                detail = "AXPress rel(\(Int(rx)), \(Int(ry))) -> \(hitDesc)"
+            } else {
+                let (m, r) = try EventInjector.sendClick(
+                    window: win,
+                    rx: rx,
+                    ry: ry,
+                    rightButton: rightButton,
+                    doubleClick: doubleClick,
+                    mode: options.mode,
+                    restoreFocus: options.restoreFocus
+                )
+                usedMode = m
+                restored = r
+                detail = "click rel(\(Int(rx)), \(Int(ry)))"
+            }
         } else {
             throw MacCtlError("invalid_argument", "click 需要传入 `@eN` 控件引用或 `<rx> <ry>` 窗口相对坐标。")
         }
@@ -203,6 +226,12 @@ public enum Engine {
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
         let (node, element) = try Accessibility.resolveRef(ref, window: win)
+        CursorOverlayClient.notifyFill(
+            window: win,
+            rx: node.frame.centerX,
+            ry: node.frame.centerY,
+            targetRect: node.frame
+        )
 
         var usedMode: ExecutionMode = .ax
         var restored = false
@@ -212,21 +241,15 @@ public enum Engine {
             usedMode = .ax
             detail = "AXSetValue \(node.ref) (\(text.count) chars)"
         } else {
-            // Fallback: focus element via click then type text.
+            // Fallback: click + type in one scope (L2 background in auto/background, single L3 activation in activate).
             let cx = node.frame.centerX
             let cy = node.frame.centerY
-            let targetMode: RequestedMode = options.mode == .background ? .background : .activate
-            _ = try EventInjector.sendClick(
+            let (m, r) = try EventInjector.sendClickAndType(
                 window: win,
                 rx: cx,
                 ry: cy,
-                mode: targetMode,
-                restoreFocus: false
-            )
-            let (m, r) = try EventInjector.sendType(
-                window: win,
                 text: text,
-                mode: targetMode,
+                mode: options.mode,
                 restoreFocus: options.restoreFocus
             )
             usedMode = m
@@ -253,6 +276,7 @@ public enum Engine {
     ) async throws -> ActionResult {
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
+        CursorOverlayClient.notifyKey(window: win, combo: combo)
         let (m, r) = try EventInjector.sendKey(
             window: win,
             combo: combo,
@@ -278,6 +302,7 @@ public enum Engine {
     ) async throws -> ActionResult {
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
+        CursorOverlayClient.notifyType(window: win)
         let (m, r) = try EventInjector.sendType(
             window: win,
             text: text,
@@ -306,6 +331,7 @@ public enum Engine {
     ) async throws -> ActionResult {
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
+        CursorOverlayClient.notifyScroll(window: win, rx: rx, ry: ry, dx: dx, dy: dy)
         let (m, r) = try EventInjector.sendScroll(
             window: win,
             rx: rx,

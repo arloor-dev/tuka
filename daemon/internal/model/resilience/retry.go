@@ -35,7 +35,14 @@ type RetryConfig struct {
 	MaxAttempts    int
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
-	OnRetry        func(RetryEvent)
+	// RateLimitMaxAttempts, RateLimitInitialBackoff, and RateLimitMaxBackoff
+	// optionally override the retry budget and backoff window for
+	// contracts.ErrRateLimited (HTTP 429). Zero values inherit the general
+	// retry settings.
+	RateLimitMaxAttempts    int
+	RateLimitInitialBackoff time.Duration
+	RateLimitMaxBackoff     time.Duration
+	OnRetry                 func(RetryEvent)
 	// Jitter returns an additional delay for a computed backoff. It exists so
 	// callers and tests can override the default 0-25% random jitter.
 	Jitter func(time.Duration) time.Duration
@@ -68,6 +75,18 @@ func NewRetryBackend(backend tukemodel.LLMBackend, cfg RetryConfig) (*RetryBacke
 	}
 	if cfg.MaxBackoff < cfg.InitialBackoff {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "retry max backoff must not be shorter than initial backoff", nil)
+	}
+	if cfg.RateLimitMaxAttempts <= 0 {
+		cfg.RateLimitMaxAttempts = cfg.MaxAttempts
+	}
+	if cfg.RateLimitInitialBackoff <= 0 {
+		cfg.RateLimitInitialBackoff = cfg.InitialBackoff
+	}
+	if cfg.RateLimitMaxBackoff <= 0 {
+		cfg.RateLimitMaxBackoff = max(cfg.MaxBackoff, cfg.RateLimitInitialBackoff)
+	}
+	if cfg.RateLimitMaxBackoff < cfg.RateLimitInitialBackoff {
+		return nil, contracts.E(contracts.ErrInvalidArgument, "rate limit retry max backoff must not be shorter than initial backoff", nil)
 	}
 	if cfg.Jitter == nil {
 		cfg.Jitter = func(delay time.Duration) time.Duration {
@@ -118,7 +137,7 @@ func (b *RetryBackend) Stream(ctx context.Context, request tukemodel.Request) (t
 				yield(tukemodel.StreamEvent{}, contracts.ContextError("model request", contextErr))
 				return
 			}
-			if currentAttempt >= b.cfg.MaxAttempts || !isRetryable(streamErr) {
+			if currentAttempt >= b.maxAttempts(streamErr) || !isRetryable(streamErr) {
 				yield(tukemodel.StreamEvent{}, streamErr)
 				return
 			}
@@ -154,7 +173,7 @@ func (b *RetryBackend) open(ctx context.Context, request tukemodel.Request, firs
 		if contextErr := ctx.Err(); contextErr != nil {
 			return nil, attempt, contracts.ContextError("model request", contextErr)
 		}
-		if attempt >= b.cfg.MaxAttempts || !isRetryable(err) {
+		if attempt >= b.maxAttempts(err) || !isRetryable(err) {
 			return nil, attempt, err
 		}
 
@@ -165,7 +184,7 @@ func (b *RetryBackend) open(ctx context.Context, request tukemodel.Request, firs
 }
 
 func (b *RetryBackend) waitForRetry(ctx context.Context, failedAttempt int, err error) error {
-	delay := b.backoff(failedAttempt)
+	delay := b.backoff(failedAttempt, err)
 	if retryAfter := retryAfter(err); retryAfter > delay {
 		delay = retryAfter
 	}
@@ -180,24 +199,37 @@ func (b *RetryBackend) waitForRetry(ctx context.Context, failedAttempt int, err 
 	return nil
 }
 
-func (b *RetryBackend) backoff(failedAttempt int) time.Duration {
-	delay := b.cfg.InitialBackoff
-	for step := 1; step < failedAttempt && delay < b.cfg.MaxBackoff; step++ {
-		if delay > b.cfg.MaxBackoff/2 {
-			delay = b.cfg.MaxBackoff
+func (b *RetryBackend) maxAttempts(err error) int {
+	if contracts.CodeOf(err) == contracts.ErrRateLimited {
+		return b.cfg.RateLimitMaxAttempts
+	}
+	return b.cfg.MaxAttempts
+}
+
+func (b *RetryBackend) backoff(failedAttempt int, err error) time.Duration {
+	initialBackoff := b.cfg.InitialBackoff
+	maxBackoff := b.cfg.MaxBackoff
+	if contracts.CodeOf(err) == contracts.ErrRateLimited {
+		initialBackoff = b.cfg.RateLimitInitialBackoff
+		maxBackoff = b.cfg.RateLimitMaxBackoff
+	}
+	delay := initialBackoff
+	for step := 1; step < failedAttempt && delay < maxBackoff; step++ {
+		if delay > maxBackoff/2 {
+			delay = maxBackoff
 			break
 		}
 		delay *= 2
 	}
-	if delay > b.cfg.MaxBackoff {
-		delay = b.cfg.MaxBackoff
+	if delay > maxBackoff {
+		delay = maxBackoff
 	}
 	jitter := b.cfg.Jitter(delay)
 	if jitter < 0 {
 		jitter = 0
 	}
-	if jitter > b.cfg.MaxBackoff-delay {
-		jitter = b.cfg.MaxBackoff - delay
+	if jitter > maxBackoff-delay {
+		jitter = maxBackoff - delay
 	}
 	return delay + jitter
 }

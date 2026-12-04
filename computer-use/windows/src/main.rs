@@ -3,6 +3,7 @@ mod engine;
 mod event_injector;
 mod mcp_server;
 mod models;
+mod overlay;
 mod safety;
 mod screen_capture;
 mod window_manager;
@@ -31,6 +32,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--max-depth",
     "--dx",
     "--dy",
+    "--idle-timeout",
 ];
 
 struct ParsedArgs {
@@ -170,6 +172,7 @@ SUBCOMMANDS:
   type <target> <text> [options]           Type Unicode text
   scroll <target> <rx> <ry> [options]      Scroll at relative coords (--dx, --dy, default dy=-300)
   mcp                                      Run stdio JSON-RPC 2.0 MCP Server
+  overlay [--idle-timeout <sec>]           Run click-through floating virtual cursor overlay
   help                                     Show this help message
 
 TARGET FLAGS:
@@ -225,6 +228,14 @@ fn run_cli(args: &[String]) -> i32 {
     if subcmd == "mcp" {
         mcp_server::run_stdio_loop();
         return 0;
+    }
+    if subcmd == "overlay" {
+        let parsed = ParsedArgs::parse(&args[1..]);
+        let timeout = parsed
+            .str_flag(&["--idle-timeout"])
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(180);
+        return overlay::run_overlay(timeout);
     }
 
     let parsed = ParsedArgs::parse(&args[1..]);

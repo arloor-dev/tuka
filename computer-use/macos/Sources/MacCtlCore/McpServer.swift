@@ -121,15 +121,15 @@ public enum McpServer {
             ],
             [
                 "name": "mac_click",
-                "description": "Click an @eN Accessibility element (true background AXPress by default) or relative window coordinates (rx, ry).",
+                "description": "Click an @eN Accessibility element (true background AXPress by default) or relative window coordinates (rx, ry; tries background AX hit-test press then CGEvent.postToPid by default without activating; only activates when mode='activate').",
                 "inputSchema": [
                     "type": "object",
                     "properties": merge([
                         "ref": ["type": "string", "description": "Element reference like @e3 from mac_snapshot."],
                         "rx": ["type": "number", "description": "Relative X coordinate inside window (logical points)."],
                         "ry": ["type": "number", "description": "Relative Y coordinate inside window (logical points)."],
-                        "mode": ["type": "string", "enum": ["auto", "background", "activate"], "description": "Execution mode (default auto)."],
-                        "restoreFocus": ["type": "boolean", "description": "Restore previous frontmost app after fallback activation (default true)."],
+                        "mode": ["type": "string", "enum": ["auto", "background", "activate"], "description": "Execution mode (default auto: background-first without activating; use activate only as fallback)."],
+                        "restoreFocus": ["type": "boolean", "description": "Restore previous frontmost app after explicit activate mode (default true)."],
                         "doubleClick": ["type": "boolean", "description": "Double-click instead of single click."],
                         "rightButton": ["type": "boolean", "description": "Right-click instead of left-click."],
                     ]),

@@ -22,6 +22,7 @@ struct CLIParser {
             "--max-depth",
             "--query", "-q",
             "--dx", "--dy",
+            "--idle-timeout",
         ]
         var i = 0
         while i < rawArgs.count {
@@ -113,6 +114,7 @@ func printUsage() {
       mac-ctl type --window <id> | --app <name> <text> [--mode auto|background|activate] [--wait-ms N] [--screenshot <path>]
       mac-ctl scroll --window <id> | --app <name> <rx> <ry> --dy <px> [--dx <px>] [--mode auto|background|activate]
       mac-ctl mcp                                  # Start stdio JSON-RPC 2.0 MCP server
+      mac-ctl overlay [--idle-timeout <sec>]       # Run click-through floating virtual cursor overlay
 
     OUTPUT: compact text for agents (including errors).
 
@@ -124,7 +126,7 @@ func printUsage() {
 
 @main
 struct MacCtlMain {
-    static func main() async {
+    static func main() {
         let raw = Array(CommandLine.arguments.dropFirst())
         guard let subcommand = raw.first else {
             printUsage()
@@ -136,12 +138,29 @@ struct MacCtlMain {
             exit(0)
         }
 
+        if subcommand == "overlay" {
+            let parsed = CLIParser(Array(raw.dropFirst()))
+            let timeout = Double(parsed.int("--idle-timeout") ?? 180)
+            MainActor.assumeIsolated {
+                CursorOverlayHost.run(idleTimeoutSeconds: timeout)
+            }
+            exit(0)
+        }
+
+        Task {
+            await runAsyncCommand(subcommand: subcommand, args: Array(raw.dropFirst()))
+            exit(0)
+        }
+        dispatchMain()
+    }
+
+    private static func runAsyncCommand(subcommand: String, args: [String]) async {
         if subcommand == "mcp" {
             await McpServer.runStdioLoop()
             return
         }
 
-        let parsed = CLIParser(Array(raw.dropFirst()))
+        let parsed = CLIParser(args)
 
         do {
             switch subcommand {

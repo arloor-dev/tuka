@@ -97,8 +97,17 @@ func (s *Server) uploadMedia(w http.ResponseWriter, request *http.Request) {
 	if strings.HasPrefix(mimeType, "image/") {
 		switch mimeType {
 		case "image/jpeg", "image/png", "image/webp", "image/gif":
+		case "image/bmp", "image/tiff":
+			converted, err := transcodeImageToPNG(data, mimeType)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+				return
+			}
+			data = converted
+			mimeType = "image/png"
+			filename = replaceImageExtensionWithPNG(filename)
 		default:
-			writeError(w, http.StatusBadRequest, "invalid_argument", "仅支持 JPEG、PNG、WebP 或 GIF 图片")
+			writeError(w, http.StatusBadRequest, "invalid_argument", "仅支持 JPEG、PNG、WebP、GIF、BMP 或 TIFF 图片")
 			return
 		}
 		if _, err := validateImageBytes(data, mimeType, 0); err != nil {
@@ -148,14 +157,37 @@ func (s *Server) serveMedia(w http.ResponseWriter, request *http.Request) {
 	_, _ = io.Copy(w, rc)
 }
 
+func replaceImageExtensionWithPNG(filename string) string {
+	trimmed := strings.TrimSpace(filename)
+	if trimmed == "" {
+		return "pasted-image.png"
+	}
+	ext := strings.ToLower(filepath.Ext(trimmed))
+	switch ext {
+	case ".bmp", ".dib", ".tif", ".tiff":
+		base := strings.TrimSuffix(trimmed, filepath.Ext(trimmed))
+		if base == "" {
+			return "pasted-image.png"
+		}
+		return base + ".png"
+	case "":
+		return trimmed + ".png"
+	default:
+		return trimmed
+	}
+}
+
 func detectUploadedMIME(data []byte, filename, declared string) string {
+	if isTIFFMagic(data) {
+		return "image/tiff"
+	}
 	sample := data
 	if len(sample) > 512 {
 		sample = sample[:512]
 	}
 	sniffed := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(sample), ";")[0]))
 	switch sniffed {
-	case "image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf":
+	case "image/jpeg", "image/png", "image/webp", "image/gif", "image/bmp", "application/pdf":
 		return sniffed
 	}
 	ext := strings.ToLower(filepath.Ext(filename))

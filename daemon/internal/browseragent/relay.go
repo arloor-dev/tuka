@@ -33,10 +33,25 @@ const (
 	relayTokenFileName = "browser-relay-token"
 	relayExtDirName    = "browser-extension"
 
-	defaultExtPingInterval = 15 * time.Second
-	defaultExtReadTimeout  = 45 * time.Second
-	defaultExtProbeTimeout = 2500 * time.Millisecond
+	defaultExtPingInterval        = 15 * time.Second
+	defaultExtReadTimeout         = 45 * time.Second
+	defaultExtProbeTimeout        = 2500 * time.Millisecond
+	defaultTabGroupPrepareTimeout = 4 * time.Second
 )
+
+// TabGroupPrepareResult reports the outcome of a prepare_tab_group RPC to the
+// connected browser extension.
+type TabGroupPrepareResult struct {
+	Supported bool   `json:"supported"`
+	Found     bool   `json:"found"`
+	Reused    bool   `json:"reused,omitempty"`
+	Adopted   bool   `json:"adopted,omitempty"`
+	GroupID   int    `json:"groupId,omitempty"`
+	TargetID  string `json:"targetId,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Color     string `json:"color,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
 
 type relayConn struct {
 	ws        *websocket.Conn
@@ -86,22 +101,28 @@ type CDPRelay struct {
 	ln     net.Listener
 	server *http.Server
 
-	mu               sync.RWMutex
-	extConn          *relayConn
-	extBrowser       string
-	extVersion       string
-	extServerPing    bool
-	extTakeoverState bool
-	takeoverCount    int
-	extLastSeen      time.Time
-	everConnected    bool
-	cdpConn          *relayConn
-	connCh           chan struct{}
-	closed           bool
+	mu                sync.RWMutex
+	extConn           *relayConn
+	extBrowser        string
+	extVersion        string
+	extServerPing     bool
+	extTakeoverState  bool
+	extNamedTabGroups bool
+	activeTabGroup    TabGroupSpec
+	takeoverCount     int
+	extLastSeen       time.Time
+	everConnected     bool
+	cdpConn           *relayConn
+	connCh            chan struct{}
+	closed            bool
 
 	pingMu       sync.Mutex
 	pendingPings map[string]chan struct{}
 	pingSeq      atomic.Uint64
+
+	tabGroupMu       sync.Mutex
+	pendingTabGroups map[string]chan TabGroupPrepareResult
+	tabGroupSeq      atomic.Uint64
 }
 
 type relayConfig struct {
@@ -170,6 +191,7 @@ func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
 		ln:                  ln,
 		connCh:              make(chan struct{}),
 		pendingPings:        make(map[string]chan struct{}),
+		pendingTabGroups:    make(map[string]chan TabGroupPrepareResult),
 	}
 
 	mux := http.NewServeMux()
@@ -406,6 +428,126 @@ func (r *CDPRelay) BeginTakeover() func() {
 	}
 }
 
+// SupportsNamedTabGroups reports whether the currently connected extension
+// advertises the "named_tab_groups" capability.
+func (r *CDPRelay) SupportsNamedTabGroups() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return !r.closed && r.extConn != nil && r.extNamedTabGroups
+}
+
+// SetTabGroup updates the active intent tab group context on the relay and
+// pushes it to the connected extension if supported.
+func (r *CDPRelay) SetTabGroup(spec TabGroupSpec) {
+	if r == nil {
+		return
+	}
+	normalized := normalizeTabGroupSpec(spec)
+	r.mu.Lock()
+	r.activeTabGroup = normalized
+	ext := r.extConn
+	supported := !r.closed && ext != nil && r.extNamedTabGroups
+	r.mu.Unlock()
+
+	if supported {
+		payload, _ := json.Marshal(map[string]string{
+			"type":  "tab_group_context",
+			"title": normalized.Title,
+			"color": normalized.Color,
+		})
+		_ = ext.writeText(payload)
+	}
+}
+
+// PrepareTabGroup sets the active intent tab group on the connected extension
+// and asks it to locate an existing tab in that group (or adopt an unused blank
+// placeholder tab). When the connected extension does not support named tab
+// groups, it returns Supported=false without error.
+func (r *CDPRelay) PrepareTabGroup(ctx context.Context, spec TabGroupSpec) (TabGroupPrepareResult, error) {
+	normalized := normalizeTabGroupSpec(spec)
+	if r == nil {
+		return TabGroupPrepareResult{Supported: false, Title: normalized.Title, Color: normalized.Color}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultTabGroupPrepareTimeout)
+		defer cancel()
+	}
+
+	r.mu.Lock()
+	r.activeTabGroup = normalized
+	ext := r.extConn
+	supported := !r.closed && ext != nil && r.extNamedTabGroups
+	r.mu.Unlock()
+
+	if !supported {
+		return TabGroupPrepareResult{
+			Supported: false,
+			Title:     normalized.Title,
+			Color:     normalized.Color,
+		}, nil
+	}
+
+	id := fmt.Sprintf("tg-%d", r.tabGroupSeq.Add(1))
+	ch := make(chan TabGroupPrepareResult, 1)
+	r.tabGroupMu.Lock()
+	r.pendingTabGroups[id] = ch
+	r.tabGroupMu.Unlock()
+	defer func() {
+		r.tabGroupMu.Lock()
+		delete(r.pendingTabGroups, id)
+		r.tabGroupMu.Unlock()
+	}()
+
+	payload, _ := json.Marshal(map[string]string{
+		"type":  "prepare_tab_group",
+		"id":    id,
+		"title": normalized.Title,
+		"color": normalized.Color,
+	})
+	if err := ext.writeText(payload); err != nil {
+		return TabGroupPrepareResult{
+			Supported: true,
+			Title:     normalized.Title,
+			Color:     normalized.Color,
+		}, fmt.Errorf("prepare_tab_group write failed: %w", err)
+	}
+
+	select {
+	case res, ok := <-ch:
+		if !ok {
+			return TabGroupPrepareResult{
+				Supported: true,
+				Title:     normalized.Title,
+				Color:     normalized.Color,
+			}, errors.New("browser extension disconnected during prepare_tab_group")
+		}
+		res.Supported = true
+		if res.Title == "" {
+			res.Title = normalized.Title
+		}
+		if res.Color == "" {
+			res.Color = normalized.Color
+		}
+		if res.Error != "" {
+			return res, errors.New(res.Error)
+		}
+		return res, nil
+	case <-ctx.Done():
+		return TabGroupPrepareResult{
+			Supported: true,
+			Title:     normalized.Title,
+			Color:     normalized.Color,
+		}, fmt.Errorf("prepare_tab_group timed out: %w", ctx.Err())
+	}
+}
+
 // ResetCDPClient closes the active agent-browser CDP client WebSocket (if any)
 // and instructs the extension to detach stale debugger sessions, unblocking any
 // agent-browser daemon stuck waiting on a wedged CDP command without requiring
@@ -442,6 +584,7 @@ func (r *CDPRelay) dropExtensionConn(target *relayConn, reason string) {
 		r.extVersion = ""
 		r.extServerPing = false
 		r.extTakeoverState = false
+		r.extNamedTabGroups = false
 		activeCDP = r.cdpConn
 		r.cdpConn = nil
 		r.notifyConnStateLocked()
@@ -454,6 +597,7 @@ func (r *CDPRelay) dropExtensionConn(target *relayConn, reason string) {
 		activeCDP.close()
 	}
 	r.cancelPendingPings()
+	r.cancelPendingTabGroups()
 }
 
 func (r *CDPRelay) cancelPendingPings() {
@@ -481,6 +625,32 @@ func (r *CDPRelay) resolvePendingPing(id string) {
 	}
 }
 
+func (r *CDPRelay) cancelPendingTabGroups() {
+	r.tabGroupMu.Lock()
+	pending := r.pendingTabGroups
+	r.pendingTabGroups = make(map[string]chan TabGroupPrepareResult)
+	r.tabGroupMu.Unlock()
+	for _, ch := range pending {
+		close(ch)
+	}
+}
+
+func (r *CDPRelay) resolvePendingTabGroup(id string, res TabGroupPrepareResult) {
+	if id == "" {
+		return
+	}
+	r.tabGroupMu.Lock()
+	ch, ok := r.pendingTabGroups[id]
+	if ok {
+		delete(r.pendingTabGroups, id)
+	}
+	r.tabGroupMu.Unlock()
+	if ok {
+		ch <- res
+		close(ch)
+	}
+}
+
 // Close shuts down the relay server and closes any active WebSocket connections.
 func (r *CDPRelay) Close() {
 	if r == nil {
@@ -500,6 +670,7 @@ func (r *CDPRelay) Close() {
 	r.mu.Unlock()
 
 	r.cancelPendingPings()
+	r.cancelPendingTabGroups()
 	if cdp != nil {
 		cdp.close()
 	}
@@ -575,6 +746,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 	r.extVersion = ""
 	r.extServerPing = false
 	r.extTakeoverState = false
+	r.extNamedTabGroups = false
 	r.extLastSeen = now
 	r.everConnected = true
 	r.notifyConnStateLocked()
@@ -630,6 +802,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 			r.extVersion = ""
 			r.extServerPing = false
 			r.extTakeoverState = false
+			r.extNamedTabGroups = false
 			activeCDP = r.cdpConn
 			r.cdpConn = nil
 			r.notifyConnStateLocked()
@@ -641,6 +814,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 		}
 		if wasCurrent {
 			r.cancelPendingPings()
+			r.cancelPendingTabGroups()
 		}
 		if exitErr != nil {
 			r.logger.Info("browser extension disconnected from CDP relay", "error", exitErr)
@@ -672,6 +846,14 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 			Browser      string   `json:"browser"`
 			Version      string   `json:"version"`
 			Capabilities []string `json:"capabilities"`
+			Found        bool     `json:"found"`
+			Reused       bool     `json:"reused"`
+			Adopted      bool     `json:"adopted"`
+			GroupID      int      `json:"groupId"`
+			TargetID     string   `json:"targetId"`
+			Title        string   `json:"title"`
+			Color        string   `json:"color"`
+			Error        string   `json:"error"`
 		}
 		if json.Unmarshal(data, &ctrl) == nil && ctrl.Type != "" {
 			switch ctrl.Type {
@@ -686,6 +868,20 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 				if ctrl.ID != "" {
 					r.resolvePendingPing(ctrl.ID)
 				}
+			case "tab_group_result":
+				if ctrl.ID != "" {
+					r.resolvePendingTabGroup(ctrl.ID, TabGroupPrepareResult{
+						Supported: true,
+						Found:     ctrl.Found,
+						Reused:    ctrl.Reused,
+						Adopted:   ctrl.Adopted,
+						GroupID:   ctrl.GroupID,
+						TargetID:  strings.TrimSpace(ctrl.TargetID),
+						Title:     strings.TrimSpace(ctrl.Title),
+						Color:     strings.TrimSpace(ctrl.Color),
+						Error:     strings.TrimSpace(ctrl.Error),
+					})
+				}
 			case "hello":
 				b := strings.ToLower(strings.TrimSpace(ctrl.Browser))
 				if b != BrowserEdge && b != BrowserChrome {
@@ -693,24 +889,33 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 				}
 				supportsServerPing := false
 				supportsTakeoverState := false
+				supportsNamedTabGroups := false
 				for _, capName := range ctrl.Capabilities {
 					switch strings.ToLower(strings.TrimSpace(capName)) {
 					case "server_ping":
 						supportsServerPing = true
 					case "takeover_state":
 						supportsTakeoverState = true
+					case "named_tab_groups":
+						supportsNamedTabGroups = true
 					}
 				}
 				r.mu.Lock()
 				var syncTakeoverActive *bool
+				var syncTabGroup *TabGroupSpec
 				if r.extConn == conn {
 					r.extBrowser = b
 					r.extVersion = strings.TrimSpace(ctrl.Version)
 					r.extServerPing = supportsServerPing
 					r.extTakeoverState = supportsTakeoverState
+					r.extNamedTabGroups = supportsNamedTabGroups
 					if supportsTakeoverState {
 						active := r.takeoverCount > 0
 						syncTakeoverActive = &active
+					}
+					if supportsNamedTabGroups && r.activeTabGroup.Title != "" {
+						tg := r.activeTabGroup
+						syncTabGroup = &tg
 					}
 					r.notifyConnStateLocked()
 				}
@@ -722,11 +927,20 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 						_ = conn.writeText([]byte(`{"type":"takeover_state","active":false}`))
 					}
 				}
+				if syncTabGroup != nil {
+					payload, _ := json.Marshal(map[string]string{
+						"type":  "tab_group_context",
+						"title": syncTabGroup.Title,
+						"color": syncTabGroup.Color,
+					})
+					_ = conn.writeText(payload)
+				}
 				r.logger.Info("browser extension handshake completed",
 					"browser", b,
 					"version", strings.TrimSpace(ctrl.Version),
 					"server_ping", supportsServerPing,
-					"takeover_state", supportsTakeoverState)
+					"takeover_state", supportsTakeoverState,
+					"named_tab_groups", supportsNamedTabGroups)
 			}
 			continue
 		}

@@ -28,6 +28,32 @@ pub struct ToolCallItem {
     pub completed: bool,
 }
 
+impl ToolCallItem {
+    /// Returns true when the recorded tool result indicates a user-initiated
+    /// stop/interruption rather than an unexpected tool execution error.
+    pub fn is_interrupted_result(&self) -> bool {
+        let Some(res) = &self.result else {
+            return false;
+        };
+        if res
+            .get("error_code")
+            .and_then(|v| v.as_str())
+            .is_some_and(|code| code.eq_ignore_ascii_case("cancelled"))
+        {
+            return true;
+        }
+        let Some(err) = res.get("error").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let lower = err.trim().to_ascii_lowercase();
+        lower.starts_with("interrupted:")
+            || lower.starts_with("aborted:")
+            || lower.contains(": cancelled:")
+            || lower.contains("subagent cancelled")
+            || lower.contains("request was cancelled")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TouchedFileItem {
     pub path: String,
@@ -412,6 +438,52 @@ impl SessionViewModel {
         if !tool_results_inline.is_empty() {
             self.apply_tool_results(&event.invocation_id, &tool_results_inline);
         }
+    }
+
+    /// Applies an early per-tool completion notification emitted while sibling
+    /// parallel tool calls (such as browser_agent/computer_agent) are still running.
+    /// The subsequent canonical merged tool_result event overwrites with full data.
+    pub fn apply_early_tool_result(
+        &mut self,
+        invocation_id: &str,
+        call_id: &str,
+        result: Option<serde_json::Value>,
+    ) -> bool {
+        if call_id.is_empty() {
+            return false;
+        }
+        if !invocation_id.is_empty() {
+            let key = (invocation_id.to_string(), call_id.to_string());
+            if let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key) {
+                if let Some(turn) = self.turns.get_mut(turn_idx) {
+                    if let Some(tool) = turn.tool_calls.get_mut(tool_idx) {
+                        if !tool.completed {
+                            if result.is_some() {
+                                tool.result = result;
+                            }
+                            tool.completed = true;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        for turn in self.turns.iter_mut().rev() {
+            for tool in turn.tool_calls.iter_mut() {
+                if tool.call_id == call_id {
+                    if !tool.completed {
+                        if result.is_some() {
+                            tool.result = result;
+                        }
+                        tool.completed = true;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        false
     }
 
     fn apply_tool_results(&mut self, invocation_id: &str, parts: &[EventPart]) {
@@ -942,5 +1014,121 @@ mod tests {
         );
         vm.apply_event(&resp_ev);
         assert_ne!(vm.active_status_label(), "正在等待你的回复…");
+    }
+
+    #[test]
+    fn interrupted_tool_results_are_distinguished_from_failures() {
+        let make_tc = |result: Value| ToolCallItem {
+            invocation_id: "inv1".into(),
+            call_id: "c1".into(),
+            name: "browser_agent".into(),
+            args: None,
+            result: Some(result),
+            completed: true,
+        };
+        assert!(make_tc(json!({
+            "error": "interrupted: the turn was stopped before this tool returned; its outcome is unknown and it may have partially run"
+        }))
+        .is_interrupted_result());
+        assert!(make_tc(json!({
+            "error": "aborted: tool call has no recorded result"
+        }))
+        .is_interrupted_result());
+        assert!(make_tc(json!({
+            "error": "browser_agent: cancelled: browser subagent cancelled",
+            "error_code": "cancelled"
+        }))
+        .is_interrupted_result());
+        assert!(!make_tc(json!({
+            "error": "navigation failed: net::ERR_CONNECTION_REFUSED"
+        }))
+        .is_interrupted_result());
+    }
+
+    #[test]
+    fn early_tool_result_marks_parallel_tool_completed_before_canonical_merge() {
+        let mut vm = SessionViewModel::new("s-parallel");
+        vm.running = true;
+
+        let call_ev = make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![
+                EventPart {
+                    part_type: "tool_call".into(),
+                    name: "inspect_image".into(),
+                    call_id: "c-img".into(),
+                    args: Some(json!({"path": "/tmp/shot-112.png"})),
+                    ..text_part("")
+                },
+                EventPart {
+                    part_type: "tool_call".into(),
+                    name: "browser_agent".into(),
+                    call_id: "c-br".into(),
+                    args: Some(json!({"task": "check version page"})),
+                    ..text_part("")
+                },
+            ],
+        );
+        vm.apply_event(&call_ev);
+        assert!(!vm.turns[0].tool_calls[0].completed);
+        assert!(!vm.turns[0].tool_calls[1].completed);
+
+        // inspect_image finishes early while browser_agent is still running.
+        assert!(vm.apply_early_tool_result(
+            "inv1",
+            "c-img",
+            Some(json!({"description": "menus in expected order"})),
+        ));
+        assert!(vm.turns[0].tool_calls[0].completed);
+        assert_eq!(
+            vm.turns[0].tool_calls[0].result,
+            Some(json!({"description": "menus in expected order"}))
+        );
+        assert!(!vm.turns[0].tool_calls[1].completed);
+
+        // Duplicate early notification is a no-op once completed.
+        assert!(!vm.apply_early_tool_result("inv1", "c-img", Some(json!({"description": "stale"}))));
+
+        // Later ADK canonical merged tool_result updates both calls cleanly.
+        let merged_resp = make_event(
+            "e2",
+            "R2",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![
+                EventPart {
+                    part_type: "tool_result".into(),
+                    name: "inspect_image".into(),
+                    call_id: "c-img".into(),
+                    result: Some(json!({"description": "canonical image description"})),
+                    ..text_part("")
+                },
+                EventPart {
+                    part_type: "tool_result".into(),
+                    name: "browser_agent".into(),
+                    call_id: "c-br".into(),
+                    result: Some(json!({"summary": "checked"})),
+                    ..text_part("")
+                },
+            ],
+        );
+        vm.apply_event(&merged_resp);
+        assert!(vm.turns[0].tool_calls[0].completed);
+        assert_eq!(
+            vm.turns[0].tool_calls[0].result,
+            Some(json!({"description": "canonical image description"}))
+        );
+        assert!(vm.turns[0].tool_calls[1].completed);
+        assert_eq!(
+            vm.turns[0].tool_calls[1].result,
+            Some(json!({"summary": "checked"}))
+        );
     }
 }

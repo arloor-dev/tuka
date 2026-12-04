@@ -6,6 +6,127 @@ APP_NAME="Tuka.app"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 TOOLS_DIR="$ROOT_DIR/desktop/target/bundle-tools"
+DEFAULT_CERT_NAME="Tuka Local Code Signing"
+INSTALL_APP=0
+INSTALL_DIR="/Applications"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --install)
+      INSTALL_APP=1
+      ;;
+    --install-dir)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "Missing argument for --install-dir" >&2
+        exit 1
+      fi
+      INSTALL_DIR="$1"
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      echo "Usage: $0 [--install] [--install-dir <dir>]" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+find_codesign_sha1() {
+  local name="$1"
+  local keychain="${2:-}"
+  local out
+  if [ -n "$keychain" ]; then
+    out="$(security find-identity -p codesigning "$keychain" 2>/dev/null || true)"
+  else
+    out="$(security find-identity -p codesigning 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$out" | awk -v target="\"$name\"" 'index($0, target) > 0 { print $2; exit }'
+}
+
+ensure_local_codesign_identity() {
+  local login_keychain="$HOME/Library/Keychains/login.keychain-db"
+  local existing_sha1
+  existing_sha1="$(find_codesign_sha1 "$DEFAULT_CERT_NAME" "$login_keychain")"
+  if [ -n "$existing_sha1" ]; then
+    printf '%s\n' "$existing_sha1"
+    return 0
+  fi
+
+  if [ ! -f "$login_keychain" ] || ! command -v openssl >/dev/null 2>&1; then
+    return 1
+  fi
+
+  echo "Creating persistent local code signing certificate ($DEFAULT_CERT_NAME) in login keychain..." >&2
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  local cfg="$tmpdir/openssl.cnf"
+  local key="$tmpdir/key.pem"
+  local crt="$tmpdir/crt.pem"
+  local p12="$tmpdir/cert.p12"
+  local pw="tuka-local-codesign"
+
+  cat > "$cfg" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+
+[dn]
+CN = $DEFAULT_CERT_NAME
+
+[ext]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+subjectKeyIdentifier = hash
+EOF
+
+  if ! openssl req -x509 -newkey rsa:2048 -nodes \
+    -keyout "$key" -out "$crt" -days 3650 -config "$cfg" >/dev/null 2>&1; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  # OpenSSL 3.x defaults to PKCS#12 ciphers that macOS security import rejects unless -legacy is passed;
+  # fall back without -legacy for LibreSSL.
+  if ! openssl pkcs12 -export -legacy -out "$p12" -inkey "$key" -in "$crt" -passout "pass:$pw" >/dev/null 2>&1; then
+    if ! openssl pkcs12 -export -out "$p12" -inkey "$key" -in "$crt" -passout "pass:$pw" >/dev/null 2>&1; then
+      rm -rf "$tmpdir"
+      return 1
+    fi
+  fi
+
+  if ! security import "$p12" -k "$login_keychain" -P "$pw" \
+    -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1; then
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  rm -rf "$tmpdir"
+
+  existing_sha1="$(find_codesign_sha1 "$DEFAULT_CERT_NAME" "$login_keychain")"
+  if [ -n "$existing_sha1" ]; then
+    printf '%s\n' "$existing_sha1"
+    return 0
+  fi
+  return 1
+}
+
+resolve_codesign_identity() {
+  if [ -n "${TUKA_CODESIGN_IDENTITY:-}" ]; then
+    printf '%s\n' "$TUKA_CODESIGN_IDENTITY"
+    return 0
+  fi
+
+  local local_sha1
+  if local_sha1="$(ensure_local_codesign_identity)"; then
+    printf '%s\n' "$local_sha1"
+    return 0
+  fi
+
+  echo "Warning: falling back to ad-hoc codesign (-); macOS Accessibility/Screen Recording TCC grants will reset on every rebuild." >&2
+  printf '%s\n' "-"
+}
 
 echo "[1/5] Building bundled ripgrep (without Homebrew library dependencies)..."
 cargo install ripgrep --version 15.1.0 --locked --no-default-features --root "$TOOLS_DIR"
@@ -64,13 +185,37 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-for binary in tuka tukad mac-ctl rg; do
-  codesign --force --sign - "$APP_DIR/Contents/MacOS/$binary"
+SIGN_IDENTITY="$(resolve_codesign_identity)"
+echo "Signing $APP_DIR with identity: $SIGN_IDENTITY"
+for binary in tukad mac-ctl rg; do
+  codesign --force --sign "$SIGN_IDENTITY" --identifier "com.arloor.tuka.$binary" "$APP_DIR/Contents/MacOS/$binary"
 done
-codesign --force --sign - "$APP_DIR"
+codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
+
+if [ "$SIGN_IDENTITY" != "-" ]; then
+  DESIGNATED_REQ="$(codesign -d -r- "$APP_DIR" 2>&1 || true)"
+  if printf '%s\n' "$DESIGNATED_REQ" | grep -q 'cdhash H"'; then
+    echo "Error: expected stable certificate-based designated requirement, got cdhash requirement:" >&2
+    printf '%s\n' "$DESIGNATED_REQ" >&2
+    exit 1
+  fi
+fi
+
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/rg" --version
 touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Done! Bundle created at: $APP_DIR"
+
+if [ "$INSTALL_APP" -eq 1 ]; then
+  TARGET_APP="$INSTALL_DIR/$APP_NAME"
+  echo "Installing $APP_DIR -> $TARGET_APP..."
+  mkdir -p "$INSTALL_DIR"
+  rm -rf "$TARGET_APP"
+  ditto "$APP_DIR" "$TARGET_APP"
+  codesign --verify --deep --strict "$TARGET_APP"
+  touch "$TARGET_APP"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
+  echo "Installed: $TARGET_APP"
+fi

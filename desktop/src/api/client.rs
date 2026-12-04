@@ -324,6 +324,41 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn steer_run(&self, session_id: &str, message: &str) -> Result<SteerRunOutcome> {
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/chat/sessions/{session_id}/steer"),
+            )
+            .json(&json!({ "message": message }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await.context("read steer_run response")?;
+        if status == reqwest::StatusCode::CONFLICT {
+            if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
+                if err.code == "not_running" {
+                    return Ok(SteerRunOutcome::NotRunning);
+                }
+            }
+        }
+        if !status.is_success() {
+            if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
+                if !err.message.is_empty() {
+                    return Err(anyhow!("{}", err.message));
+                }
+            }
+            return Err(anyhow!("steer run failed ({status}): {text}"));
+        }
+        #[derive(Deserialize)]
+        struct Wrap {
+            steer: SteerMessage,
+        }
+        let wrapped: Wrap = serde_json::from_str(&text)
+            .with_context(|| format!("decode steer_run JSON: {text}"))?;
+        Ok(SteerRunOutcome::Queued(wrapped.steer))
+    }
+
     pub async fn cancel_run(&self, session_id: &str) -> Result<()> {
         let resp = self
             .request(
@@ -379,6 +414,30 @@ impl ApiClient {
         let resp = self
             .request(Method::POST, "/api/chat/media")
             .json(&json!({ "path": local_path.to_string_lossy() }))
+            .send()
+            .await?;
+        #[derive(Deserialize)]
+        struct Wrap {
+            media: MediaObject,
+        }
+        let wrapped: Wrap = Self::check_json(resp).await?;
+        Ok(wrapped.media)
+    }
+
+    pub async fn upload_media_bytes(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+        mime_type: &str,
+    ) -> Result<MediaObject> {
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(mime_type)
+            .with_context(|| format!("invalid media MIME type: {mime_type}"))?;
+        let form = reqwest::multipart::Form::new().part("file", part);
+        let resp = self
+            .request(Method::POST, "/api/chat/media")
+            .multipart(form)
             .send()
             .await?;
         #[derive(Deserialize)]
@@ -754,4 +813,146 @@ fn url_encode(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn upload_media_bytes_sends_multipart_payload_and_parses_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_length = 0usize;
+            let mut header_end = None;
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if raw.len() >= end + content_length {
+                        break;
+                    }
+                }
+            }
+
+            let body = r#"{"media":{"id":"abc123","uri":"tuka-media://abc123","url":"/api/chat/media/abc123","mimeType":"image/png","size":8,"width":1,"height":1,"name":"pasted-image-1.png"}}"#;
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write response");
+            raw
+        });
+
+        let client = ApiClient::new(DaemonEndpoint {
+            base_url: format!("http://{addr}"),
+            token: "secret-token".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let png_sig = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let media = client
+            .upload_media_bytes(png_sig.clone(), "pasted-image-1.png", "image/png")
+            .await
+            .expect("upload_media_bytes should succeed");
+
+        let raw_req = server_thread.join().expect("server thread");
+        let req_text = String::from_utf8_lossy(&raw_req);
+        assert!(req_text.starts_with("POST /api/chat/media HTTP/1.1\r\n"));
+        assert!(req_text.contains("authorization: Bearer secret-token"));
+        assert!(req_text.contains("x-tuke-user-id: local"));
+        assert!(req_text.contains("multipart/form-data"));
+        assert!(req_text.contains("name=\"file\""));
+        assert!(req_text.contains("filename=\"pasted-image-1.png\""));
+        assert!(raw_req.windows(png_sig.len()).any(|w| w == png_sig.as_slice()));
+
+        assert_eq!(media.id, "abc123");
+        assert_eq!(media.uri, "tuka-media://abc123");
+        assert_eq!(media.mime_type, "image/png");
+        assert_eq!(media.name, "pasted-image-1.png");
+    }
+
+    #[tokio::test]
+    async fn steer_run_parses_queued_and_not_running_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = if idx == 0 {
+                    let body = r#"{"steer":{"id":"st-1","sessionId":"sess-1","text":"拖动三列符号","createdAt":"2026-12-04T13:00:00Z"}}"#;
+                    format!(
+                        "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = r#"{"code":"not_running","message":"当前会话未在运行"}"#;
+                    format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                stream.write_all(resp.as_bytes()).expect("write response");
+            }
+        });
+
+        let client = ApiClient::new(DaemonEndpoint {
+            base_url: format!("http://{addr}"),
+            token: "secret-token".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+
+        match client
+            .steer_run("sess-1", "拖动三列符号")
+            .await
+            .expect("queued steer")
+        {
+            SteerRunOutcome::Queued(msg) => {
+                assert_eq!(msg.id, "st-1");
+                assert_eq!(msg.text, "拖动三列符号");
+            }
+            SteerRunOutcome::NotRunning => panic!("expected queued outcome"),
+        }
+
+        match client
+            .steer_run("sess-1", "拖动三列符号")
+            .await
+            .expect("not running steer")
+        {
+            SteerRunOutcome::NotRunning => {}
+            SteerRunOutcome::Queued(_) => panic!("expected not_running outcome"),
+        }
+
+        server_thread.join().expect("server thread");
+    }
 }

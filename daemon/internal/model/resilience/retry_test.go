@@ -202,3 +202,70 @@ func TestRetryBackendHonorsCancellationDuringBackoff(t *testing.T) {
 		t.Fatalf("error=%v calls=%d", err, fixture.calls)
 	}
 }
+
+func TestRetryBackendUsesRelaxedPolicyForRateLimitedFailures(t *testing.T) {
+	rateLimited := func() error {
+		return &contracts.Error{Code: contracts.ErrRateLimited, Message: "at capacity", Retryable: true}
+	}
+	fixture := &retryFixtureBackend{failures: []error{
+		rateLimited(), rateLimited(), rateLimited(), rateLimited(), rateLimited(),
+	}}
+	var delays []time.Duration
+	retrying, err := NewRetryBackend(fixture, RetryConfig{
+		MaxAttempts:             3,
+		InitialBackoff:          time.Second,
+		MaxBackoff:              4 * time.Second,
+		RateLimitMaxAttempts:    6,
+		RateLimitInitialBackoff: 2 * time.Second,
+		RateLimitMaxBackoff:     30 * time.Second,
+		Jitter:                  func(time.Duration) time.Duration { return 0 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retrying.sleep = func(_ context.Context, delay time.Duration) error {
+		delays = append(delays, delay)
+		return nil
+	}
+
+	stream, err := retrying.Stream(context.Background(), tukemodel.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, streamErr := range stream {
+		if streamErr != nil {
+			t.Fatal(streamErr)
+		}
+	}
+	if fixture.calls != 6 {
+		t.Fatalf("calls = %d, want 6", fixture.calls)
+	}
+	wantDelays := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		30 * time.Second,
+	}
+	if len(delays) != len(wantDelays) {
+		t.Fatalf("delays = %v, want %v", delays, wantDelays)
+	}
+	for i := range wantDelays {
+		if delays[i] != wantDelays[i] {
+			t.Fatalf("delays[%d] = %v, want %v (all=%v)", i, delays[i], wantDelays[i], delays)
+		}
+	}
+}
+
+func TestRetryBackendRejectsInvalidRateLimitBackoff(t *testing.T) {
+	_, err := NewRetryBackend(&retryFixtureBackend{}, RetryConfig{
+		MaxAttempts:             3,
+		InitialBackoff:          time.Second,
+		MaxBackoff:              4 * time.Second,
+		RateLimitInitialBackoff: 10 * time.Second,
+		RateLimitMaxBackoff:     5 * time.Second,
+	})
+	if contracts.CodeOf(err) != contracts.ErrInvalidArgument {
+		t.Fatalf("error = %v, want ErrInvalidArgument", err)
+	}
+}

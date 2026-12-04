@@ -2545,3 +2545,100 @@ func TestUnboundPrivateChatKeepsChannelIdentity(t *testing.T) {
 		t.Fatalf("channel-identity sessions = %d err=%v", len(isolated.Sessions), err)
 	}
 }
+
+func TestUserFacingError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "rate limited",
+			err:  &contracts.Error{Code: contracts.ErrRateLimited, Message: "Grok status 429", Retryable: true},
+			want: "\n\n模型上游请求过多，请稍后重试。",
+		},
+		{
+			name: "unavailable",
+			err:  &contracts.Error{Code: contracts.ErrUnavailable, Message: "503", Retryable: true},
+			want: "\n\n模型上游服务暂时不可用或连接中断，请稍后重试。",
+		},
+		{
+			name: "upstream timeout",
+			err:  contracts.E(contracts.ErrTimeout, "upstream timed out", nil),
+			want: "\n\n模型上游响应超时，请稍后重试。",
+		},
+		{
+			name: "context deadline exceeded",
+			err:  fmt.Errorf("run failed: %w", context.DeadlineExceeded),
+			want: "\n\n响应超时，请稍后重试。",
+		},
+		{
+			name: "context canceled",
+			err:  fmt.Errorf("run failed: %w", context.Canceled),
+			want: "\n\n请求已取消。",
+		},
+		{
+			name: "contract cancelled",
+			err:  contracts.E(contracts.ErrCancelled, "cancelled", nil),
+			want: "\n\n请求已取消。",
+		},
+		{
+			name: "auth required",
+			err:  contracts.E(contracts.ErrAuthRequired, "401", nil),
+			want: "\n\n模型服务鉴权失败，请联系管理员检查上游凭据。",
+		},
+		{
+			name: "permission denied",
+			err:  contracts.E(contracts.ErrPermissionDenied, "403", nil),
+			want: "\n\n模型服务拒绝了当前请求，请联系管理员检查上游权限。",
+		},
+		{
+			name: "output limit",
+			err:  contracts.E(contracts.ErrOutputLimit, "max tokens", nil),
+			want: "\n\n回答达到模型输出上限，请缩小问题范围后重试。",
+		},
+		{
+			name: "retryable protocol error",
+			err:  &contracts.Error{Code: contracts.ErrProviderProtocol, Message: "eof", Retryable: true},
+			want: "\n\n模型上游响应流意外中断，请稍后重试。",
+		},
+		{
+			name: "non-retryable protocol error",
+			err:  contracts.E(contracts.ErrProviderProtocol, "malformed", nil),
+			want: "\n\n模型上游返回了无法识别的响应。",
+		},
+		{
+			name: "unsupported capability",
+			err:  contracts.E(contracts.ErrUnsupportedCapability, "no vision", nil),
+			want: "\n\n当前模型不支持这项请求能力。",
+		},
+		{
+			name: "budget exceeded",
+			err:  contracts.E(contracts.ErrBudgetExceeded, "budget", nil),
+			want: "\n\n本次请求超出模型资源预算，请缩小问题范围后重试。",
+		},
+		{
+			name: "invalid argument preserves message",
+			err:  contracts.E(contracts.ErrInvalidArgument, "图片格式不受支持。", nil),
+			want: "\n\n图片格式不受支持。",
+		},
+		{
+			name: "invalid argument empty message falls back",
+			err:  contracts.E(contracts.ErrInvalidArgument, "   ", nil),
+			want: "\n\n模型服务未接受当前请求，请调整内容后重试。",
+		},
+		{
+			name: "internal fallback",
+			err:  fmt.Errorf("unexpected failure"),
+			want: "\n\n处理消息失败，请稍后重试。",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := userFacingError(tc.err); got != tc.want {
+				t.Fatalf("userFacingError(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}

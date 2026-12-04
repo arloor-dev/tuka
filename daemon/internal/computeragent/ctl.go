@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/tools"
 )
 
@@ -43,14 +44,17 @@ type ManagerConfig struct {
 	statFile        func(string) (os.FileInfo, error)
 	lookPath        func(string) (string, error)
 	runCLICommandFn func(ctx context.Context, bin string, args []string) (cliExecResult, error)
+	startOverlayFn  func(ctx context.Context, bin string) (overlayHandle, error)
+	disableOverlay  bool
 }
 
 // Manager resolves the platform-native desktop controller binary and serializes
 // subagent runs so concurrent turns do not fight over desktop UI state.
 type Manager struct {
-	cfg    ManagerConfig
-	logger *slog.Logger
-	runMu  sync.Mutex
+	cfg          ManagerConfig
+	logger       *slog.Logger
+	runMu        sync.Mutex
+	customRunner bool
 }
 
 type cliExecResult struct {
@@ -70,12 +74,16 @@ type SubagentCLIInput struct {
 
 // SubagentCLIOutput is returned to the computer subagent after one CLI invocation.
 type SubagentCLIOutput struct {
-	Stdout         string `json:"stdout"`
-	Stderr         string `json:"stderr,omitempty"`
-	ExitCode       int    `json:"exit_code"`
-	TimedOut       bool   `json:"timed_out,omitempty"`
-	Truncated      bool   `json:"truncated,omitempty"`
-	ScreenshotPath string `json:"screenshot_path,omitempty"`
+	Stdout         string                       `json:"stdout"`
+	Stderr         string                       `json:"stderr,omitempty"`
+	ExitCode       int                          `json:"exit_code"`
+	TimedOut       bool                         `json:"timed_out,omitempty"`
+	Truncated      bool                         `json:"truncated,omitempty"`
+	ScreenshotPath string                       `json:"screenshot_path,omitempty"`
+	ImageWidth     int                          `json:"image_width,omitempty"`
+	ImageHeight    int                          `json:"image_height,omitempty"`
+	Viewport       *subagentvision.ViewportMeta `json:"viewport,omitempty"`
+	VisionAttached bool                         `json:"vision_attached,omitempty"`
 }
 
 // NewManager constructs a desktop computer-use manager.
@@ -101,13 +109,35 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.lookPath == nil {
 		cfg.lookPath = exec.LookPath
 	}
+	customRunner := cfg.runCLICommandFn != nil
 	if cfg.runCLICommandFn == nil {
 		cfg.runCLICommandFn = defaultRunCLICommand
 	}
 	return &Manager{
-		cfg:    cfg,
-		logger: cfg.Logger,
+		cfg:          cfg,
+		logger:       cfg.Logger,
+		customRunner: customRunner,
 	}
+}
+
+func (m *Manager) shouldStartOverlay() bool {
+	if m == nil || m.cfg.disableOverlay || !isOverlayEnabled() {
+		return false
+	}
+	if m.cfg.startOverlayFn != nil {
+		return true
+	}
+	if m.customRunner {
+		return false
+	}
+	return m.cfg.goos == "darwin" || m.cfg.goos == "windows"
+}
+
+func (m *Manager) startOverlay(ctx context.Context, bin string) (overlayHandle, error) {
+	if m.cfg.startOverlayFn != nil {
+		return m.cfg.startOverlayFn(ctx, bin)
+	}
+	return startNativeOverlayProcess(ctx, bin, m.logger)
 }
 
 // Platform returns the configured target operating system ("windows", "darwin", ...).
@@ -463,6 +493,9 @@ func normalizePathInDir(targetPath, screenshotDir string) string {
 func defaultRunCLICommand(ctx context.Context, bin string, args []string) (cliExecResult, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	configureCLICommand(cmd)
+	if addr := overlayAddrFromContext(ctx); addr != "" {
+		cmd.Env = append(os.Environ(), overlayAddrEnv+"="+addr)
+	}
 	stdout := &boundedBuffer{limit: maxCLIOutputBytes}
 	stderr := &boundedBuffer{limit: maxCLIOutputBytes}
 	cmd.Stdout = stdout

@@ -908,6 +908,8 @@ fn render_turn(
 fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
     if !tc.completed {
         "运行中"
+    } else if tc.is_interrupted_result() {
+        "已停止"
     } else if is_error {
         "执行失败"
     } else {
@@ -934,10 +936,10 @@ fn render_subagent_card(
         .as_ref()
         .is_some_and(|(inv, call)| inv == &tc.invocation_id && call == &tc.call_id);
     let done = tc.completed || !callbacks.running;
-    let is_err = tool_result_has_error(tc);
-    let interrupted = done && !tc.completed;
+    let interrupted = (done && !tc.completed) || tc.is_interrupted_result();
+    let is_err = !interrupted && tool_result_has_error(tc);
     let status_text = if interrupted {
-        "已中断"
+        "已停止"
     } else {
         tool_status_spoken(tc, is_err)
     };
@@ -1020,14 +1022,17 @@ fn render_subagent_card(
             .child("运行中")
             .into_any_element()
     } else if interrupted {
-        div()
+        h_flex()
+            .items_center()
+            .gap_1()
             .px_2()
             .py_0p5()
             .rounded_full()
-            .bg(theme.muted)
+            .bg(theme.warning.opacity(0.14))
             .text_xs()
-            .text_color(theme.muted_foreground)
-            .child("已中断")
+            .text_color(theme.warning)
+            .child(Icon::new(IconName::Square).xsmall())
+            .child("已停止")
             .into_any_element()
     } else if is_err {
         h_flex()
@@ -1085,11 +1090,15 @@ fn render_subagent_card(
                 .flex_shrink_0()
                 .bg(if is_err {
                     theme.danger.opacity(0.14)
+                } else if interrupted {
+                    theme.warning.opacity(0.14)
                 } else {
                     theme.primary.opacity(0.14)
                 })
                 .child(Icon::new(IconName::Bot).xsmall().text_color(if is_err {
                     theme.danger
+                } else if interrupted {
+                    theme.warning
                 } else {
                     theme.primary
                 })),
@@ -1499,6 +1508,19 @@ fn render_tool_status_badge(tc: &ToolCallItem, is_error: bool, cx: &App) -> AnyE
             .child("运行中")
             .into_any_element();
     }
+    if tc.is_interrupted_result() {
+        return h_flex()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_px()
+            .rounded_full()
+            .bg(theme.warning.opacity(0.14))
+            .text_xs()
+            .text_color(theme.warning)
+            .child("已停止")
+            .into_any_element();
+    }
     if is_error {
         return Icon::new(IconName::CircleAlert)
             .xsmall()
@@ -1512,6 +1534,9 @@ fn render_tool_status_badge(tc: &ToolCallItem, is_error: bool, cx: &App) -> AnyE
 }
 
 fn tool_result_has_error(tc: &ToolCallItem) -> bool {
+    if tc.is_interrupted_result() {
+        return false;
+    }
     let Some(res) = &tc.result else {
         return false;
     };

@@ -19,7 +19,7 @@ description: Background-first Windows & macOS native desktop computer-use contro
 ## 三层后台优先执行策略
 
 1. **L1 语义后台（首选，`mode: "ax"`）**：Windows 通过 **UI Automation**（`InvokePattern` / `TogglePattern` / `SelectionItemPattern` / `ExpandCollapsePattern` / `ValuePattern`）、macOS 通过 `AXUIElement` 直接操作控件，**完全不切前台、不移动鼠标、窗口被完全遮挡也可点击与输入**（GPUI / AccessKit、Electron、Chromium、Win32 应用均优先尝试 `snapshot`）。
-2. **L2 进程/窗口级事件（次选，`mode: "pid_event"`）**：Windows 默认 `auto` 模式下的坐标点击、滚轮滚动、文本输入、单键均通过 `PostMessageW`（`WM_MOUSEMOVE` + `WM_LBUTTONDOWN`/`WM_LBUTTONUP` / `WM_MOUSEWHEEL` / `WM_CHAR` / `WM_KEYDOWN`）定向投递到目标窗口句柄，**不切前台、不抢鼠标**。
+2. **L2 进程/窗口级事件（次选，`mode: "pid_event"`）**：Windows 默认 `auto` 模式下的坐标点击、滚轮滚动、文本输入、单键均通过 `PostMessageW`（`WM_MOUSEMOVE` + `WM_LBUTTONDOWN`/`WM_LBUTTONUP` / `WM_MOUSEWHEEL` / `WM_CHAR` / `WM_KEYDOWN`）定向投递到目标窗口句柄；macOS 默认 `auto` 模式下坐标点击会先尝试按坐标反查 `AXUIElement` 执行真后台 `AXPress`，未命中时再通过 `CGEvent.postToPid` 定向投递，**均不切前台、不抢鼠标**。
 3. **L3 短时激活兜底（最后手段，`mode: "activated"`）**：仅当发送全局修饰快捷键（如 `ctrl+b`），或确认 L1/L2 后台模式对某个特殊窗口（如 DirectInput/全屏游戏/极少数自绘控件）无效后，才显式传 `--mode activate` / `mode: "activate"` 短暂激活目标窗口并自动还原鼠标指针与用户原前台窗口（`restoredFocus: true`）。**不要主动默认传 `mode: "activate"`，也不要单轮并行发出多个 `activate` 调用。**
 
 ## Windows 标准工作流
