@@ -42,6 +42,7 @@ pub struct ChatTimelineCallbacks {
     pub on_open_settings: Rc<dyn Fn(&mut App)>,
     pub on_inspect_file: Rc<dyn Fn(String, &mut App)>,
     pub on_pick_suggestion: Rc<dyn Fn(String, &mut App)>,
+    #[allow(dead_code)]
     pub on_dismiss_suggestion: Rc<dyn Fn(usize, &mut App)>,
     pub on_preview_image: OnPreviewImage,
 }
@@ -369,28 +370,34 @@ pub fn render_empty_workbench(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
     let ring = theme.ring;
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let hover_border = crate::ui::theme::focused_card_border(is_dark);
 
-    let suggestions: [(usize, IconName, gpui::Hsla, &str, &str); 3] = [
+    let suggestions: [(usize, IconName, gpui::Hsla, &str, &str, &str); 3] = [
         (
             0,
             IconName::Compass,
             theme.info,
-            "梳理当前项目结构并总结核心模块",
+            "梳理项目结构",
+            "快速了解目录架构、核心模块与构建命令",
             "请快速分析当前工作区项目的目录结构、核心模块、技术栈以及常用构建测试命令。",
         ),
         (
             1,
             IconName::Sparkles,
             theme.primary,
-            "排查工作区错误或实现一个新特性",
+            "排查问题或开发新特性",
+            "检查工作区状态，定位报错或推进功能实现",
             "请先检查当前工作区环境与最近状态，准备好协助我排查问题或实现新特性。",
         ),
         (
             2,
             IconName::GitBranch,
             theme.warning,
-            "审查当前 Git 未提交改动并给出建议",
+            "审查 Git 未提交改动",
+            "逐行检查当前 Diff 并指出潜在风险与建议",
             "请查看当前仓库的 git status 和未提交 diff，帮我做一次细致的代码审查并指出潜在问题。",
         ),
     ];
@@ -400,114 +407,61 @@ pub fn render_empty_workbench(
         .filter(|(idx, ..)| !ctx.dismissed_suggestions.contains(idx))
         .collect();
 
+    let subtitle = if ctx.primary_root.trim().is_empty() {
+        "输入任务指令、贴入报错，或直接让 Tuka 检查本地项目".to_string()
+    } else {
+        format!("当前工作区 · {}", ctx.primary_root)
+    };
+
     let mut inner = v_flex()
         .id("chat-empty-workbench")
         .accessibility_id("tuka.chat.empty")
         .role(Role::Region)
         .aria_label("任务工作台")
         .w_full()
-        .max_w(px(680.))
+        .max_w(px(720.))
         .mx_auto()
         .items_center()
         .gap_6()
-        // Centered subtle Tuka emblem + Antigravity greeting headline
+        // Centered luminous Tuka emblem badge + calm studio greeting
         .child(
             v_flex()
                 .items_center()
-                .gap_4()
-                .pb_4()
+                .gap_3()
+                .pb_1()
                 .child(
-                    svg()
-                        .path("tuka/mark.svg")
-                        .size(px(54.))
-                        .text_color(theme.foreground.opacity(0.14)),
+                    h_flex()
+                        .size(px(52.))
+                        .justify_center()
+                        .items_center()
+                        .rounded(px(16.))
+                        .bg(theme.popover)
+                        .border_1()
+                        .border_color(card_border)
+                        .shadow_sm()
+                        .child(
+                            svg()
+                                .path("tuka/mark.svg")
+                                .size(px(28.))
+                                .text_color(theme.foreground.opacity(0.86)),
+                        ),
                 )
                 .child(
                     a11y_heading("empty-workbench-title", 1, "你好，今天想构建什么？")
-                        .text_2xl()
-                        .font_medium()
+                        .text_size(px(28.))
+                        .font_semibold()
                         .text_color(theme.foreground),
+                )
+                .child(
+                    div()
+                        .max_w(px(560.))
+                        .truncate()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(subtitle),
                 ),
-        );
-
-    // Quick-start Antigravity-style suggestion rows
-    if !visible_suggestions.is_empty() {
-        let mut suggestion_list = v_flex()
-            .id("empty-suggestions")
-            .role(Role::List)
-            .aria_label("快捷开始建议")
-            .w_full()
-            .gap_1();
-        for (idx, icon_name, icon_color, title, prompt) in visible_suggestions {
-            let pick_cb = callbacks.on_pick_suggestion.clone();
-            let pick_key_cb = callbacks.on_pick_suggestion.clone();
-            let dismiss_cb = callbacks.on_dismiss_suggestion.clone();
-            let prompt_click = prompt.to_string();
-            let prompt_key = prompt.to_string();
-
-            suggestion_list = suggestion_list.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_lg()
-                    .hover(|s| s.bg(theme.secondary.opacity(0.85)))
-                    .child(
-                        h_flex()
-                            .id(named_id(format!("suggestion:{idx}")))
-                            .role(Role::Button)
-                            .aria_label(title)
-                            .focusable()
-                            .tab_stop(true)
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2p5()
-                            .px_1()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme.transparent)
-                            .focus_visible(move |s| s.border_color(ring))
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| pick_cb(prompt_click.clone(), cx))
-                            .on_key_down(move |event, _, cx| {
-                                if is_activation_key(event) {
-                                    cx.stop_propagation();
-                                    pick_key_cb(prompt_key.clone(), cx);
-                                }
-                            })
-                            .child(Icon::new(icon_name).small().text_color(icon_color))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(theme.foreground.opacity(0.86))
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        div().opacity(0.45).child(
-                            Button::new(named_id(format!("dismiss-suggestion:{idx}")))
-                                .accessibility_label(format!("隐藏建议：{title}"))
-                                .ghost()
-                                .xsmall()
-                                .icon(
-                                    Icon::new(IconName::X)
-                                        .xsmall()
-                                        .text_color(theme.muted_foreground),
-                                )
-                                .on_click(move |_, _, cx| dismiss_cb(idx, cx)),
-                        ),
-                    ),
-            );
-        }
-        inner = inner.child(suggestion_list);
-    }
+        )
+        .child(div().w_full().child(composer));
 
     if !ctx.models_loading && !ctx.has_models {
         let on_settings = callbacks.on_open_settings.clone();
@@ -570,6 +524,85 @@ pub fn render_empty_workbench(
         );
     }
 
+    // Clean elevated quick-start suggestion cards below the composer
+    if !visible_suggestions.is_empty() {
+        let mut suggestion_grid = h_flex()
+            .id("empty-suggestions")
+            .role(Role::List)
+            .aria_label("快捷开始建议")
+            .w_full()
+            .flex_wrap()
+            .gap_2p5();
+        for (idx, icon_name, icon_color, title, desc, prompt) in visible_suggestions {
+            let pick_cb = callbacks.on_pick_suggestion.clone();
+            let pick_key_cb = callbacks.on_pick_suggestion.clone();
+            let prompt_click = prompt.to_string();
+            let prompt_key = prompt.to_string();
+
+            suggestion_grid = suggestion_grid.child(
+                v_flex()
+                    .id(named_id(format!("suggestion:{idx}")))
+                    .role(Role::Button)
+                    .aria_label(title)
+                    .focusable()
+                    .tab_stop(true)
+                    .flex_1()
+                    .min_w(px(196.))
+                    .gap_2()
+                    .p_3p5()
+                    .rounded(px(12.))
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(card_border)
+                    .shadow_xs()
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.bg(theme.muted).border_color(hover_border))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| pick_cb(prompt_click.clone(), cx))
+                    .on_key_down(move |event, _, cx| {
+                        if is_activation_key(event) {
+                            cx.stop_propagation();
+                            pick_key_cb(prompt_key.clone(), cx);
+                        }
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .size(px(26.))
+                                    .flex_shrink_0()
+                                    .justify_center()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(icon_color.opacity(0.10))
+                                    .child(Icon::new(icon_name).xsmall().text_color(icon_color)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(19.))
+                            .text_color(theme.muted_foreground)
+                            .line_clamp(2)
+                            .child(desc),
+                    ),
+            );
+        }
+        inner = inner.child(suggestion_grid);
+    }
+
     v_flex()
         .w_full()
         .min_h_full()
@@ -577,7 +610,7 @@ pub fn render_empty_workbench(
         .items_center()
         .px_6()
         .py_10()
-        .child(inner.child(div().w_full().child(composer)))
+        .child(inner)
         .into_any_element()
 }
 
@@ -596,12 +629,13 @@ fn render_turn(
     let theme = cx.theme();
     let turn_id = format!("turn:{turn_idx}:{}", turn.key);
     if turn.is_user() {
+        let is_dark = theme.mode.is_dark();
         let mut bubble = v_flex()
             .w_full()
-            .rounded(px(16.))
+            .rounded(px(14.))
             .border_1()
-            .border_color(theme.border.opacity(0.8))
-            .bg(theme.secondary.opacity(0.7))
+            .border_color(crate::ui::theme::subtle_card_border(is_dark))
+            .bg(crate::ui::theme::user_bubble_bg(is_dark))
             .px_4()
             .py_3()
             .gap_2();
@@ -744,8 +778,8 @@ fn render_turn(
                 div()
                     .id(named_id(format!("{turn_id}:body")))
                     .role(Role::Paragraph)
-                    .text_sm()
-                    .line_height(px(22.))
+                    .text_size(px(15.))
+                    .line_height(px(24.))
                     .text_color(theme.foreground)
                     .child(
                         div()
@@ -816,12 +850,12 @@ fn render_turn(
                 .child(
                     svg()
                         .path("tuka/mark.svg")
-                        .size(px(14.))
+                        .size(px(16.))
                         .text_color(theme.muted_foreground),
                 )
                 .child(
                     a11y_heading(named_id(format!("{turn_id}:heading")), 3, "Tuka")
-                        .text_xs()
+                        .text_sm()
                         .font_medium()
                         .text_color(theme.muted_foreground),
                 ),
@@ -869,11 +903,19 @@ fn render_turn(
             );
     }
 
-    // 6. Footer: copy response + aggregated compact token summary (only on final turn of response group)
+    // 6. Footer: copy response + aggregated compact token summary (wraps cleanly on narrow panes)
     let has_text = !turn.markdown.raw_text().is_empty() && !turn.partial;
     let show_usage = group_usage.filter(|u| u.total_tokens > 0 && !turn.partial);
     if has_text || show_usage.is_some() {
-        let mut footer = h_flex().w_full().justify_between().items_center().pt_1();
+        let mut footer = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_x_3()
+            .gap_y_1()
+            .pt_1p5();
         if has_text {
             let copy_text = turn.markdown.raw_text().to_string();
             footer = footer.child(
@@ -918,9 +960,11 @@ fn render_turn(
                     usage_spoken,
                     usage_visible,
                 )
+                .min_w_0()
+                .truncate()
                 .text_xs()
                 .font_family(theme.mono_font_family.clone())
-                .text_color(theme.muted_foreground.opacity(0.85)),
+                .text_color(crate::ui::theme::quiet_text(theme.mode.is_dark())),
             );
         }
         card = card.child(footer);
@@ -978,12 +1022,12 @@ fn render_activity_group(
         .min_w_0()
         .items_center()
         .gap_2()
-        .px_2()
+        .px_2p5()
         .py_1p5()
         .rounded_md()
         .border_1()
         .border_color(theme.transparent)
-        .text_xs()
+        .text_size(px(13.5))
         .text_color(theme.muted_foreground)
         .hover(|s| s.bg(theme.secondary.opacity(0.5)))
         .focus_visible(move |s| s.border_color(ring))
@@ -1384,11 +1428,15 @@ fn render_subagent_card(
             .into_any_element()
     };
 
-    let mut header_left = h_flex()
+    let is_dark = theme.mode.is_dark();
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let hover_border = crate::ui::theme::focused_card_border(is_dark);
+    let header_left = h_flex()
         .items_center()
         .gap_2()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .child(
             div()
                 .flex()
@@ -1398,45 +1446,72 @@ fn render_subagent_card(
                 .rounded_md()
                 .flex_shrink_0()
                 .bg(if is_err {
-                    theme.danger.opacity(0.14)
+                    theme.danger.opacity(0.12)
                 } else if interrupted {
-                    theme.warning.opacity(0.14)
+                    theme.warning.opacity(0.12)
                 } else {
-                    theme.primary.opacity(0.14)
+                    theme.primary.opacity(0.08)
                 })
                 .child(Icon::new(IconName::Bot).xsmall().text_color(if is_err {
                     theme.danger
                 } else if interrupted {
                     theme.warning
                 } else {
-                    theme.primary
+                    theme.foreground.opacity(0.85)
                 })),
         )
         .child(
             div()
-                .text_xs()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
                 .font_semibold()
                 .text_color(theme.foreground)
                 .child(agent_title),
         );
 
+    let mut header_right = h_flex()
+        .items_center()
+        .gap_1p5()
+        .flex_shrink_0();
     if let Some(count) = steps_count {
-        header_left = header_left.child(
+        header_right = header_right.child(
             div()
+                .flex_shrink_0()
                 .px_1p5()
                 .py_px()
-                .rounded_sm()
-                .bg(theme.secondary)
+                .rounded_full()
+                .bg(theme.muted)
+                .border_1()
+                .border_color(card_border)
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(format!("共 {count} 步")),
+                .child(format!("{count} 步")),
         );
     }
+    header_right = header_right
+        .child(status_pill)
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_0p5()
+                .text_xs()
+                .font_medium()
+                .text_color(if is_selected {
+                    theme.primary
+                } else {
+                    theme.muted_foreground
+                })
+                .child(if is_selected { "已打开" } else { "详情" })
+                .child(Icon::new(IconName::ChevronRight).xsmall()),
+        );
 
     let hover_bg = if is_selected {
-        theme.accent.opacity(0.5)
+        theme.popover
     } else {
-        theme.secondary.opacity(0.6)
+        theme.muted
     };
 
     let mut card = v_flex()
@@ -1449,26 +1524,27 @@ fn render_subagent_card(
         ))
         .w_full()
         .min_w_0()
-        .rounded_lg()
+        .rounded(px(12.))
         .border_1()
         .border_color(if is_selected {
-            theme.primary.opacity(0.75)
+            theme.primary.opacity(0.55)
         } else if is_err {
             theme.danger.opacity(0.45)
         } else {
-            theme.border
+            card_border
         })
         .bg(if is_selected {
-            theme.accent.opacity(0.35)
+            theme.popover
         } else {
-            theme.sidebar
+            theme.sidebar.opacity(0.75)
         })
-        .px_3()
+        .shadow_xs()
+        .px_3p5()
         .py_2p5()
         .gap_1p5()
         .cursor_pointer()
         .focus_visible(move |s| s.border_color(ring))
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .on_click(move |_, _, cx| activate(cx))
         .on_key_down(move |event, _, cx| {
             if is_activation_key(event) {
@@ -1479,37 +1555,21 @@ fn render_subagent_card(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_x_2()
+                .gap_y_1()
                 .child(header_left)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .flex_shrink_0()
-                        .child(status_pill)
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_0p5()
-                                .text_xs()
-                                .text_color(if is_selected {
-                                    theme.primary
-                                } else {
-                                    theme.muted_foreground
-                                })
-                                .child(if is_selected { "已打开" } else { "详情" })
-                                .child(Icon::new(IconName::ChevronRight).xsmall()),
-                        ),
-                ),
+                .child(header_right),
         )
         .child(
             div()
                 .w_full()
                 .min_w_0()
-                .text_xs()
-                .line_height(px(18.))
+                .text_size(px(13.5))
+                .line_height(px(20.))
                 .text_color(theme.foreground.opacity(0.88))
                 .line_clamp(2)
                 .child(body_preview.to_owned()),

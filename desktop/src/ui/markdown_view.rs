@@ -13,6 +13,7 @@ use gpui::{
 use gpui::{StyledImage as _, img};
 use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use reqwest::Url;
@@ -354,22 +355,22 @@ fn render_block(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let body_size = if compact { px(12.5) } else { px(14.) };
-    let body_line_height = if compact { px(19.5) } else { px(22.5) };
+    let body_size = if compact { px(13.5) } else { px(15.) };
+    let body_line_height = if compact { px(21.) } else { px(25.) };
     match block {
         MdBlock::Heading { level, spans } => {
             let text_size = if compact {
                 match level {
-                    1 => px(15.),
-                    2 => px(14.),
-                    _ => px(13.),
+                    1 => px(16.5),
+                    2 => px(15.),
+                    _ => px(14.),
                 }
             } else {
                 match level {
-                    1 => px(19.),
-                    2 => px(16.5),
-                    3 => px(15.),
-                    _ => px(14.),
+                    1 => px(21.),
+                    2 => px(18.),
+                    3 => px(16.),
+                    _ => px(15.),
                 }
             };
             let heading_label = inline_spans_plain_text(spans);
@@ -472,10 +473,10 @@ fn render_block(
                     .aria_label(code.clone())
                     .w_full()
                     .overflow_x_scroll()
-                    .px_3()
-                    .py_2p5()
-                    .text_xs()
-                    .line_height(px(19.))
+                    .px_3p5()
+                    .py_3()
+                    .text_size(px(13.))
+                    .line_height(px(20.5))
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.foreground)
                     .child(selectable_text(named_id(code_sel_id), code.clone()))
@@ -487,10 +488,10 @@ fn render_block(
                 .role(Role::Code)
                 .aria_label(format!("{lang_label} 代码块"))
                 .w_full()
-                .rounded_lg()
+                .rounded(px(10.))
                 .border_1()
                 .border_color(theme.border)
-                .bg(theme.sidebar)
+                .bg(theme.muted.opacity(0.7))
                 .overflow_hidden()
                 .child(
                     h_flex()
@@ -498,9 +499,9 @@ fn render_block(
                         .items_center()
                         .px_3()
                         .py_1p5()
-                        .bg(theme.secondary.opacity(0.6))
+                        .bg(theme.sidebar)
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(theme.border.opacity(0.85))
                         .child(
                             h_flex()
                                 .items_center()
@@ -594,7 +595,7 @@ fn render_block(
             headers,
             alignments,
             rows,
-        } => render_native_table(id, headers, alignments, rows, cx),
+        } => render_native_table(id, headers, alignments, rows, compact, cx),
         MdBlock::ThematicBreak => div()
             .id(named_id(id))
             .role(Role::Splitter)
@@ -608,12 +609,37 @@ fn render_block(
     }
 }
 
+/// Estimates relative column display weights so long columns receive more horizontal
+/// breathing room instead of forcing rigid equal-width splits.
+fn estimate_table_column_weights(headers: &[String], rows: &[Vec<String>], col_count: usize) -> Vec<f32> {
+    let mut weights = vec![1.0_f32; col_count];
+    let display_len = |s: &str| -> usize {
+        s.chars()
+            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+            .sum::<usize>()
+    };
+    for col in 0..col_count {
+        let mut score = headers.get(col).map(|h| display_len(h)).unwrap_or(4);
+        for row in rows.iter().take(12) {
+            if let Some(cell) = row.get(col) {
+                score = score.max(display_len(cell).min(48));
+            }
+        }
+        // Softly compress the ratio into [0.85, 2.8] so short labels stay readable
+        // while wide columns get ~2.5x–3x space and wrap cleanly.
+        let normalized = ((score as f32).sqrt() / 2.6).clamp(0.85, 2.8);
+        weights[col] = normalized;
+    }
+    weights
+}
+
 /// Renders a standard GFM pipe table as a native GPUI grid table component.
 fn render_native_table(
     id: SharedString,
     headers: &[String],
     alignments: &[CellAlign],
     rows: &[Vec<String>],
+    compact: bool,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -623,6 +649,26 @@ fn render_native_table(
         .max(1);
     let has_header = !headers.is_empty();
     let total_rows = rows.len() + usize::from(has_header);
+    let col_weights = estimate_table_column_weights(headers, rows, col_count);
+
+    // In compact panels (e.g. right-side subagent drawer), let up to 4 columns fit the
+    // viewport naturally without clipping the trailing column, and only force horizontal
+    // scroll when there are truly many columns.
+    let min_table_width = if compact {
+        if col_count <= 4 {
+            px(0.)
+        } else {
+            px(76. * col_count as f32)
+        }
+    } else if col_count <= 4 {
+        px(0.)
+    } else {
+        px(96. * col_count as f32)
+    };
+    let cell_px = if compact { px(7.) } else { px(10.) };
+    let cell_py = if compact { px(7.) } else { px(9.) };
+    let cell_text_size = if compact { px(12.5) } else { px(13.5) };
+    let cell_line_h = if compact { px(18.5) } else { px(20.5) };
 
     let mut table = v_flex()
         .id(named_id(id.clone()))
@@ -631,10 +677,11 @@ fn render_native_table(
         .aria_row_count(total_rows)
         .aria_column_count(col_count)
         .w_full()
-        .min_w(px(96. * col_count as f32))
-        .rounded_lg()
+        .min_w(min_table_width)
+        .rounded(px(10.))
         .border_1()
         .border_color(theme.border)
+        .bg(theme.background)
         .overflow_hidden();
 
     if has_header {
@@ -643,48 +690,55 @@ fn render_native_table(
             .role(Role::Row)
             .aria_row_index(1)
             .w_full()
-            .bg(theme.secondary)
+            .bg(theme.sidebar)
             .border_b_1()
             .border_color(theme.border);
         for col in 0..col_count {
             let label = headers.get(col).cloned().unwrap_or_default();
+            let weight = col_weights[col];
             let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
                 .id(named_id(format!("{id}:th:{col}")))
                 .role(Role::ColumnHeader)
                 .aria_row_index(1)
                 .aria_column_index(col + 1)
                 .aria_label(label.clone())
-                .flex_1()
-                .min_w_0()
-                .px_2()
-                .py_2()
-                .line_height(px(18.))
-                .text_xs()
+                .flex_basis(px(0.))
+                .flex_grow(weight)
+                .flex_shrink(1.0)
+                .min_w(px(if compact { 44. } else { 64. }))
+                .px(cell_px)
+                .py(cell_py)
+                .line_height(cell_line_h)
+                .text_size(cell_text_size)
                 .font_semibold()
-                .text_color(theme.foreground)
+                .text_color(theme.muted_foreground)
                 .child(selectable_text(named_id(format!("{id}:th:{col}:sel")), label));
             header_row = header_row.child(cell);
         }
         table = table.child(header_row);
     }
 
+    let row_count = rows.len();
     for (row_idx, row) in rows.iter().enumerate() {
         let aria_row = row_idx + 1 + usize::from(has_header);
+        let is_last = row_idx + 1 == row_count;
         let mut r = h_flex()
             .id(named_id(format!("{id}:tr:{row_idx}")))
             .role(Role::Row)
             .aria_row_index(aria_row)
             .w_full()
-            .border_b_1()
-            .border_color(theme.border)
             .bg(if row_idx % 2 == 1 {
-                theme.muted.opacity(0.35)
+                theme.muted.opacity(0.45)
             } else {
                 theme.background
             });
+        if !is_last {
+            r = r.border_b_1().border_color(theme.border.opacity(0.75));
+        }
         for col in 0..col_count {
             let val = row.get(col).cloned().unwrap_or_default();
             let trimmed = val.trim();
+            let weight = col_weights[col];
             let cell_sel_id = format!("{id}:td:{row_idx}:{col}:sel");
             let (spoken_val, cell_child): (String, AnyElement) =
                 if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
@@ -718,12 +772,14 @@ fn render_native_table(
                 .aria_row_index(aria_row)
                 .aria_column_index(col + 1)
                 .aria_label(spoken_val)
-                .flex_1()
-                .min_w_0()
-                .px_2()
-                .py_2()
-                .line_height(px(18.))
-                .text_xs()
+                .flex_basis(px(0.))
+                .flex_grow(weight)
+                .flex_shrink(1.0)
+                .min_w(px(if compact { 44. } else { 64. }))
+                .px(cell_px)
+                .py(cell_py)
+                .line_height(cell_line_h)
+                .text_size(cell_text_size)
                 .text_color(theme.foreground)
                 .child(cell_child);
             r = r.child(cell);
@@ -735,7 +791,7 @@ fn render_native_table(
         .id(named_id(format!("{id}:viewport")))
         .w_full()
         .min_w_0()
-        .overflow_x_scroll()
+        .overflow_x_scrollbar()
         .child(table)
         .into_any_element()
 }

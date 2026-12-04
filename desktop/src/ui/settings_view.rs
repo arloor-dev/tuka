@@ -225,6 +225,7 @@ impl SettingsInputs {
 
 pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> Stateful<Div> {
     let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
     v_flex()
         .id(named_id(format!("settings-card:{id}")))
         .accessibility_id(format!("tuka.settings.{id}"))
@@ -234,15 +235,16 @@ pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> S
         .w_full()
         .rounded(px(14.))
         .border_1()
-        .border_color(theme.border.opacity(0.9))
-        .bg(theme.sidebar.opacity(0.55))
+        .border_color(crate::ui::theme::subtle_card_border(is_dark))
+        .bg(theme.popover)
+        .shadow_xs()
         .p_5()
         .gap_4()
         .child(
             v_flex()
                 .pb_3()
                 .border_b_1()
-                .border_color(theme.border.opacity(0.75))
+                .border_color(theme.border.opacity(0.7))
                 .gap_1()
                 .child(
                     a11y_heading(
@@ -250,7 +252,7 @@ pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> S
                         2,
                         title.to_string(),
                     )
-                    .text_sm()
+                    .text_base()
                     .font_semibold()
                     .text_color(theme.foreground),
                 )
@@ -259,7 +261,7 @@ pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> S
                         named_id(format!("settings-card:{id}:subtitle")),
                         subtitle.to_string(),
                     )
-                    .text_xs()
+                    .text_size(px(13.5))
                     .text_color(theme.muted_foreground),
                 ),
         )
@@ -288,7 +290,8 @@ pub fn render_labeled_input(
                 named_id(format!("settings-field:{id}:label")),
                 label.to_string(),
             )
-            .text_xs()
+            .text_size(px(13.))
+            .font_medium()
             .text_color(theme.muted_foreground),
         )
         .child(input)
@@ -304,12 +307,18 @@ pub fn render_models_panel<T: 'static>(
     on_save: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
     let mut default_bar = h_flex()
         .id("default-model-group")
         .accessibility_id("tuka.settings.models.default-group")
         .role(Role::Group)
         .aria_label("默认对话模型选择")
-        .gap_2()
+        .p_1()
+        .gap_1()
+        .rounded(px(10.))
+        .bg(theme.muted)
+        .border_1()
+        .border_color(crate::ui::theme::subtle_card_border(is_dark))
         .items_center();
     for prov in ["deepseek", "openai", "grok", "gemini"] {
         let active = selected_default_model == prov;
@@ -319,11 +328,12 @@ pub fn render_models_panel<T: 'static>(
             .accessibility_label(format!("默认模型 {prov}"))
             .toggled(active)
             .small()
+            .rounded_md()
             .label(prov);
         btn = if active {
             btn.primary()
         } else {
-            btn.secondary()
+            btn.ghost()
         };
         default_bar = default_bar.child(btn.on_click(cx.listener(move |this, _, window, cx| {
             on_select_default(this, prov_s.clone(), window, cx);
@@ -991,12 +1001,19 @@ pub fn render_schedules_panel<T: 'static>(
     on_delete: impl Fn(&mut T, i64, &mut Window, &mut Context<T>) + Copy + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
     let mut kind_bar = h_flex()
         .id("schedule-kind-group")
         .accessibility_id("tuka.settings.schedules.kind-group")
         .role(Role::Group)
         .aria_label("定时执行频率")
-        .gap_2();
+        .p_1()
+        .gap_1()
+        .rounded(px(10.))
+        .bg(theme.muted)
+        .border_1()
+        .border_color(crate::ui::theme::subtle_card_border(is_dark))
+        .items_center();
     for (k, label) in [
         ("daily", "每天"),
         ("weekdays", "工作日"),
@@ -1009,11 +1026,12 @@ pub fn render_schedules_panel<T: 'static>(
             .accessibility_label(format!("执行频率：{label}"))
             .toggled(active)
             .xsmall()
+            .rounded_md()
             .label(label);
         btn = if active {
             btn.primary()
         } else {
-            btn.secondary()
+            btn.ghost()
         };
         kind_bar = kind_bar.child(btn.on_click(cx.listener(move |this, _, window, cx| {
             on_pick_kind(this, ks.clone(), window, cx);

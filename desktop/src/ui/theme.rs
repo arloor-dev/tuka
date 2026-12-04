@@ -4,33 +4,36 @@ use gpui_component::{Theme, ThemeMode};
 pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     Theme::change(mode, Some(window), cx);
     Theme::update(cx, |theme| {
+        theme.font_size = gpui::px(16.);
+        theme.mono_font_size = gpui::px(13.5);
         let color = |light, dark| -> Hsla { rgb(if mode.is_dark() { dark } else { light }).into() };
         let c = &mut theme.colors;
-        // Antigravity-inspired layered surface system:
-        // - `sidebar` is the soft neutral outer chrome (#f7f7f8 light / #101114 dark)
-        // - `background` is the crisp elevated main sheet (#ffffff light / #16171b dark)
-        // - `popover` is pure elevated cards, menus, and inner composer (#ffffff / #1b1d22)
-        c.background = color(0xffffff, 0x16171b);
-        c.sidebar = color(0xf7f7f8, 0x101114);
-        c.popover = color(0xffffff, 0x1b1d22);
-        c.foreground = color(0x18191b, 0xeceef2);
+        // Warm light-first layered studio surface system:
+        // - `sidebar` is a soft warm light-gray / off-white outer chrome (#f4f3ef light / #111215 dark)
+        // - `background` is a crisp luminous white main canvas (#ffffff light / #17181c dark)
+        // - `popover` is pure elevated cards, active pills, and composer (#ffffff light / #1e2026 dark)
+        // - `secondary` / `muted` use gentle warm alabaster tones so surfaces stay distinct and calm
+        c.background = color(0xffffff, 0x17181c);
+        c.sidebar = color(0xf3f2ee, 0x111215);
+        c.popover = color(0xffffff, 0x1e2026);
+        c.foreground = color(0x1b1a17, 0xeeeff3);
         c.popover_foreground = c.foreground;
         c.sidebar_foreground = c.foreground;
-        c.muted_foreground = color(0x6c707a, 0x8d93a1);
-        c.border = color(0xe7e8ec, 0x262830);
+        c.muted_foreground = color(0x6b6860, 0x9095a3);
+        c.border = color(0xe6e4dd, 0x282a33);
         c.sidebar_border = c.border;
-        c.input = color(0xe2e4ea, 0x323540);
-        c.primary = color(0x111214, 0xf2f3f5);
-        c.primary_hover = color(0x26282e, 0xffffff);
-        c.primary_active = color(0x090a0b, 0xd9dce2);
+        c.input = color(0xdcd9d0, 0x343742);
+        c.primary = color(0x1d1c19, 0xf2f3f5);
+        c.primary_hover = color(0x33312c, 0xffffff);
+        c.primary_active = color(0x11110f, 0xd9dce2);
         c.primary_foreground = color(0xffffff, 0x111214);
-        c.ring = color(0x111214, 0xe2e5ec);
-        c.secondary = color(0xf1f2f5, 0x21232a);
+        c.ring = color(0x3b82f6, 0x60a5fa);
+        c.secondary = color(0xf5f4f0, 0x22242c);
         c.secondary_foreground = c.foreground;
-        c.secondary_hover = color(0xe6e8ed, 0x2a2d36);
+        c.secondary_hover = color(0xebe9e2, 0x2b2e38);
         c.secondary_active = c.secondary_hover;
-        c.accent = color(0xebecf0, 0x252831);
-        c.accent_foreground = color(0x111214, 0xf5f6f8);
+        c.accent = color(0xeceae2, 0x262933);
+        c.accent_foreground = color(0x161512, 0xf6f7f9);
         c.button_primary = c.primary;
         c.button_primary_hover = c.primary_hover;
         c.button_primary_active = c.primary_active;
@@ -39,31 +42,46 @@ pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
         c.button_secondary_hover = c.secondary_hover;
         c.button_secondary_active = c.secondary_active;
         c.button_secondary_foreground = c.secondary_foreground;
-        c.muted = color(0xf3f4f6, 0x1d1f25);
+        c.muted = color(0xf7f6f2, 0x1d1f26);
         c.list = c.background;
         c.list_hover = c.secondary;
         c.list_active = c.accent;
         c.list_active_border = c.primary;
-        c.selection = color(0x2563eb, 0x60a5fa).opacity(0.24);
+        c.selection = color(0x2563eb, 0x60a5fa).opacity(0.20);
     });
 }
 
-/// Outer capsule background for the Antigravity-style dual-layer composer.
+/// Soft warm off-white canvas for settings & secondary views so white cards pop cleanly.
+pub fn warm_canvas_bg(is_dark: bool) -> Hsla {
+    rgb(if is_dark { 0x141519 } else { 0xf8f7f4 }).into()
+}
+
+/// Subtle warm strip background inside the unified composer & card headers.
 pub fn composer_shell_bg(is_dark: bool) -> Hsla {
-    rgb(if is_dark { 0x1e2027 } else { 0xf4f4f6 }).into()
+    rgb(if is_dark { 0x1b1d24 } else { 0xf7f6f2 }).into()
 }
 
-/// Pure inner input card background inside the dual-layer composer.
+/// Pure inner input card background for the unified floating composer.
 pub fn composer_card_bg(is_dark: bool) -> Hsla {
-    rgb(if is_dark { 0x141519 } else { 0xffffff }).into()
+    rgb(if is_dark { 0x17181d } else { 0xffffff }).into()
 }
 
-/// Subtle hairline border for floating cards and composer surfaces.
+/// Subtle warm hairline border for floating cards, active sidebar pills, and composer surfaces.
 pub fn subtle_card_border(is_dark: bool) -> Hsla {
-    rgb(if is_dark { 0x2b2e38 } else { 0xe5e6eb }).into()
+    rgb(if is_dark { 0x2c2f3a } else { 0xe5e3dc }).into()
+}
+
+/// Slightly stronger border for hovered or focused floating surfaces.
+pub fn focused_card_border(is_dark: bool) -> Hsla {
+    rgb(if is_dark { 0x454a5c } else { 0xc9c6bc }).into()
+}
+
+/// Warm subtle tint for user message bubbles on the white chat canvas.
+pub fn user_bubble_bg(is_dark: bool) -> Hsla {
+    rgb(if is_dark { 0x22242c } else { 0xf5f4ef }).into()
 }
 
 /// Quiet tertiary text color (e.g., compact timestamps like `1m`, `9h`).
 pub fn quiet_text(is_dark: bool) -> Hsla {
-    rgb(if is_dark { 0x6b7180 } else { 0x989da8 }).into()
+    rgb(if is_dark { 0x6e7483 } else { 0x98948a }).into()
 }

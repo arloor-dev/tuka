@@ -276,7 +276,9 @@ fn main() {
                 #[cfg(target_os = "windows")]
                 win_window::record_hwnd(window);
 
-                ui::theme::apply(ThemeMode::from(window.appearance()), window, cx);
+                // Default to Tuka's warm light palette (soft warm gray + crisp white);
+                // users can still switch to dark mode anytime from the sidebar or menu.
+                ui::theme::apply(ThemeMode::Light, window, cx);
                 // Closing the main window minimizes Tuka to the system tray,
                 // keeping tukad, Feishu WebSocket long-connection, and scheduled tasks alive.
                 window.on_window_should_close(cx, move |_window, _cx| {
