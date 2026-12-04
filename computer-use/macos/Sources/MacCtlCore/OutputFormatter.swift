@@ -46,7 +46,7 @@ public enum OutputFormatter {
             if w.isMinimized { parts.append("[minimized]") }
             if w.isHidden { parts.append("[hidden]") }
             if !w.isOnScreen && !w.isMinimized && !w.isHidden {
-                parts.append("[offscreen]")
+                parts.append(w.isOtherSpace ? "[other-space]" : "[offscreen]")
             }
             lines.append(parts.joined(separator: " "))
         }
@@ -138,6 +138,9 @@ public enum OutputFormatter {
         var line = "\(res.ok ? "ok" : "fail") \(res.action) [\(res.mode.rawValue)] wid=\(res.window.windowId): \(sanitize(res.detail))"
         if res.restoredFocus {
             line += " | restoredFocus=true"
+        }
+        if !res.restoredFocus, let pid = res.previousPid {
+            line += " | previousPid=\(pid)"
         }
         if let shot = res.screenshotPath, !shot.isEmpty {
             line += " | screenshot=\(shot)"

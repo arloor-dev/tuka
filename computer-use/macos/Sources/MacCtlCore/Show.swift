@@ -13,13 +13,15 @@ public struct RunningAppInfo: Codable, Sendable {
 
 extension WindowManager {
     public static func windowlessApps(app: String? = nil, pid: Int32? = nil) -> [RunningAppInfo] {
-        let visible = Set(listWindows(includeOffScreen: false).map(\.pid))
+        let runningApplications = NSWorkspace.shared.runningApplications
+        let candidates = windowlessPids(runningPids: runningApplications.map(\.processIdentifier),
+                                       normalWindows: listWindows(includeOffScreen: true))
         let raw = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
         let trayPids = Set(raw.filter { ($0[kCGWindowLayer as String] as? Int) == 25 }
             .compactMap { $0[kCGWindowOwnerPID as String] as? Int32 })
-        return NSWorkspace.shared.runningApplications.compactMap { running in
+        return runningApplications.compactMap { running in
             let id = running.processIdentifier
-            guard !visible.contains(id), pid == nil || pid == id else { return nil }
+            guard candidates.contains(id), pid == nil || pid == id else { return nil }
             let name = running.localizedName ?? "", bundle = running.bundleIdentifier ?? ""
             if let app, !app.isEmpty, !name.localizedCaseInsensitiveContains(app), !bundle.localizedCaseInsensitiveContains(app) { return nil }
             var extras: CFTypeRef?
@@ -57,9 +59,12 @@ extension Engine {
         let safetyTarget = existing ?? WindowInfo(windowId: 0, pid: pid, appName: running.localizedName ?? "",
             bundleId: running.bundleIdentifier ?? "", title: "", bounds: RectDTO(x: 0, y: 0, w: 0, h: 0), isOnScreen: false, isFrontmost: false)
         try Safety.checkAllowed(safetyTarget, allowSensitive: allowSensitive)
+        var completed = false
+        var activated = false
         defer {
-            if restoreFocus, let previous, previous.processIdentifier != pid,
-               NSWorkspace.shared.frontmostApplication?.processIdentifier != previous.processIdentifier {
+            if (restoreFocus || !completed), let previous,
+               focusReturnPid(mode: .activate, previousPid: previous.processIdentifier, targetPid: pid,
+                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil {
                 _ = EventInjector.restoreFrontmost(app: previous)
             }
         }
@@ -78,22 +83,40 @@ extension Engine {
         func result(_ win: WindowInfo) -> ActionResult {
             var restored = false
             if restoreFocus, let previous, previous.processIdentifier != pid {
-                restored = NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.processIdentifier
-                    || EventInjector.restoreFrontmost(app: previous)
+                let currentPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                restored = currentPid == previous.processIdentifier
+                    || (focusReturnPid(mode: .activate, previousPid: previous.processIdentifier, targetPid: pid,
+                                       currentPid: currentPid) != nil && EventInjector.restoreFrontmost(app: previous))
             }
-            return ActionResult(ok: true, action: "show", mode: .ax, window: win, detail: "visible", restoredFocus: restored)
+            completed = true
+            return ActionResult(ok: true, action: "show", mode: activated ? .activated : .ax, window: win,
+                detail: "visible", restoredFocus: restored,
+                previousPid: focusReturnPid(mode: .activate, previousPid: previous?.processIdentifier, targetPid: pid,
+                                            currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier))
         }
         if let win = visible() { return result(win) }
-        if let existing, existing.isMinimized,
-           let ax = Accessibility.findAXWindow(appEl: AXUIElementCreateApplication(pid), target: existing) {
-            _ = AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        if let existing, existing.isOtherSpace {
+            if restoreFocus { try requireVisible(existing) }
+            activated = true
+            return result(try await activateOtherSpace(existing))
         }
         if running.isHidden || existing?.isHidden == true {
             running.unhide()
             _ = AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXHiddenAttribute as CFString, kCFBooleanFalse)
         }
+        // Hidden apps can also have minimized windows; refresh after unhide before restoring them.
+        if let current = try? WindowManager.resolveWindow(selector), current.isMinimized,
+           let ax = Accessibility.findAXWindow(appEl: AXUIElementCreateApplication(pid), target: current) {
+            _ = AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
         if let win = await poll(0.25) { return result(win) }
-        Accessibility.pressShowStatusItem(pid: pid)
+        // Unhide/unminimize can reveal that the normal window belongs to another Space.
+        if let current = try? WindowManager.resolveWindow(selector), current.isOtherSpace {
+            if restoreFocus { try requireVisible(current) }
+            activated = true
+            return result(try await activateOtherSpace(current))
+        }
+        if existing == nil { Accessibility.pressShowStatusItem(pid: pid) }
         if let win = await poll(0.35) { return result(win) }
         // Standard reopen AppleEvent, addressed by PID (works for unbundled UI helpers too).
         var target = AEAddressDesc(), event = AppleEvent()
@@ -114,6 +137,11 @@ extension Engine {
             NSWorkspace.shared.openApplication(at: url, configuration: config) { _, _ in }
         }
         if let win = await poll(0.55) { return result(win) }
+        if let current = try? WindowManager.resolveWindow(selector), current.isOtherSpace {
+            if restoreFocus { try requireVisible(current) }
+            activated = true
+            return result(try await activateOtherSpace(current))
+        }
         throw MacCtlError("show_failed", "应用未显示目标窗口；请从应用的托盘菜单打开窗口后重试。未发送输入事件。")
     }
 }

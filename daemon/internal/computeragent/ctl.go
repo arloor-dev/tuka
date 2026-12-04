@@ -321,13 +321,6 @@ func (m *Manager) executeCLI(
 		}
 		journal.Record("command_end", map[string]any{"command_id": commandID, "computer_step": seq, "attempt": 1, "duration_ms": time.Since(started).Milliseconds(), "exit_code": res.ExitCode, "timed_out": res.TimedOut, "truncated": res.Truncated, "stdout": subagentrun.BoundedData(stdout), "stderr": subagentrun.BoundedData(stderr), "error": errText, "screenshot_path": shotPath})
 	}
-	if runErr != nil {
-		return SubagentCLIOutput{}, &tools.ToolError{
-			Code:      tools.ErrorUnavailable,
-			Operation: "computer_ctl",
-			Detail:    fmt.Sprintf("failed to execute %s: %v", filepath.Base(bin), runErr),
-		}
-	}
 
 	out := SubagentCLIOutput{
 		Stdout:    strings.TrimSpace(res.Stdout),
@@ -336,6 +329,14 @@ func (m *Manager) executeCLI(
 		TimedOut:  res.TimedOut,
 		Truncated: res.Truncated,
 	}
+	if runErr != nil {
+		return out, &tools.ToolError{
+			Code:      tools.ErrorUnavailable,
+			Operation: "computer_ctl",
+			Detail:    fmt.Sprintf("failed to execute %s: %v", filepath.Base(bin), runErr),
+		}
+	}
+
 	if shotPath != "" && res.ExitCode == 0 {
 		out.ScreenshotPath = shotPath
 	}
@@ -384,18 +385,19 @@ func validateSubagentCLIArgs(args []string) ([]string, error) {
 	}
 
 	allowedSubcommands := map[string]bool{
-		"doctor":       true,
-		"windows":      true,
-		"list-windows": true,
-		"snapshot":     true,
-		"screenshot":   true,
-		"capture":      true,
-		"click":        true,
-		"fill":         true,
-		"key":          true,
-		"type":         true,
-		"scroll":       true,
-		"show":         true,
+		"doctor":        true,
+		"windows":       true,
+		"list-windows":  true,
+		"snapshot":      true,
+		"screenshot":    true,
+		"capture":       true,
+		"click":         true,
+		"fill":          true,
+		"key":           true,
+		"type":          true,
+		"scroll":        true,
+		"show":          true,
+		"restore-focus": true,
 	}
 
 	subcmd := strings.ToLower(strings.TrimSpace(cleaned[0]))

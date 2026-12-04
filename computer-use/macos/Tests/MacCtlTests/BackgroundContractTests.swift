@@ -35,7 +35,7 @@ import Testing
     #expect(!window.isMinimized && !window.isHidden)
     try Engine.requireVisible(window) // Occluded is still on screen.
     window.isOnScreen = false
-    #expect(throws: MacCtlError("window_offscreen", "窗口离屏（托盘或其他 Space）；请先运行 show --window 7 或 show --app \"Example\"。")) { try Engine.requireVisible(window) }
+    #expect(throws: MacCtlError("window_offscreen", "窗口离屏；请先运行 show --window 7 或 show --app \"Example\"。")) { try Engine.requireVisible(window) }
     window.isMinimized = true
     #expect(OutputFormatter.formatWindows([window]).contains("[minimized]"))
     #expect(throws: MacCtlError.self) { try Engine.requireVisible(window) }

@@ -67,3 +67,13 @@ CLI 输出 JSON。检查 `summary`、`partial`、`stop_reason`、`run_id`、`tra
 Windows 的 command 使用 `tukad.exe`。更改配置后刷新 MCP 连接。暴露工具为 `computer_agent`、`computer_status`、`computer_takeover`、`computer_resume`。
 
 普通桌面任务使用上述任务级入口。只有在明确排查原生控制器时，才读取 [底层控制器参考](references/native-controller.md)，其中保留 `mac-ctl` / `win-ctl` 的 CLI 和旧 MCP 用法。
+
+## macOS 跨 Space 与只读任务
+
+- 只读任务直接 `snapshot` / `screenshot`：hidden、minimized、offscreen、其他 Space 均可后台读取，不需要 `show`，不切 Space。
+- 遇到 `show_failed` 或 `window_other_space`，但 `snapshot` 已有节点时，禁止连打 `show`，直接读树。
+- `--query` 同时尝试中文和英文标识：例如「香港」以及 URL/Header 中的 `hongkong`、`account`，不能仅凭中文 `matched=0` 判断不存在。
+- `[other-space]` / `window_other_space` 区分于 `[hidden]`、`[minimized]`、同 Space `[offscreen]` 及 `[tray] [no-window]`；同 Space 遮挡窗口仍是 on-screen。其他 Space 判定基于前台窗口匹配整个活跃显示器矩形及目标正常坐标。
+- 需要点击、滚动或输入时：`show --window <WID> --no-restore-focus` 一次切过去，记录返回的 `previousPid`，完成本段 `click` / `scroll` / `fill` / `key` / `type`，再 `restore-focus --pid <previousPid>`。不要每条命令之间来回切 Space。daemon 在运行正常结束、partial、超时、取消或错误时自动归还尚未恢复的最初前台。
+- `auto` / `background` 对其他 Space 输入报 `window_other_space`；显式 `--mode activate` 允许激活其他 Space 并等待坐标刷新，默认单次操作后恢复焦点，`--no-restore-focus` 保持目标 Space。hidden、minimized、同 Space offscreen、tray 输入仍须先 `show`，禁止直接 activate；取消隐藏/最小化后可能重新判定为其他 Space。
+- 底层 MCP 对应 `mac_show` 的 `restoreFocus: false` 与 `mac_restore_focus` 的 `pid`；直接使用底层 CLI/MCP 时，调用方负责最后归还焦点。

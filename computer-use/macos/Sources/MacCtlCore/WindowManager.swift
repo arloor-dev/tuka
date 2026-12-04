@@ -22,6 +22,52 @@ public struct WindowSelector: Sendable {
 }
 
 public enum WindowManager {
+    // CGDisplayBounds and CGWindowBounds both use the global top-left coordinate system.
+    static func activeDisplayBounds() -> [RectDTO] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map {
+            let r = CGDisplayBounds($0)
+            return RectDTO(x: r.minX, y: r.minY, w: r.width, h: r.height)
+        }
+    }
+
+    static func isFullScreen(bounds: RectDTO, displays: [RectDTO]) -> Bool {
+        // Match the entire display, not its visible work area (menu bar/Dock excluded).
+        displays.contains { d in
+            abs(bounds.x - d.x) <= 1 && abs(bounds.y - d.y) <= 1
+                && abs(bounds.w - d.w) <= 1 && abs(bounds.h - d.h) <= 1
+        }
+    }
+
+    static func isOtherSpace(window: WindowInfo, frontIsFullScreen: Bool, displays: [RectDTO]) -> Bool {
+        let b = window.bounds
+        guard frontIsFullScreen, !window.isOnScreen, !window.isHidden, !window.isMinimized,
+              b.x.isFinite, b.y.isFinite, b.w.isFinite, b.h.isFinite, b.w >= 60, b.h >= 40 else { return false }
+        return displays.contains { d in
+            b.x < d.x + d.w && b.x + b.w > d.x && b.y < d.y + d.h && b.y + b.h > d.y
+        }
+    }
+
+    static func frontHasFullScreenWindow(rawList: [[String: Any]], frontPid: Int32, displays: [RectDTO]) -> Bool {
+        rawList.contains { entry in
+            guard entry[kCGWindowOwnerPID as String] as? Int32 == frontPid,
+                  entry[kCGWindowLayer as String] as? Int == 0,
+                  entry[kCGWindowIsOnscreen as String] as? Bool == true,
+                  let b = entry[kCGWindowBounds as String] as? [String: Any],
+                  let x = b["X"] as? Double, let y = b["Y"] as? Double,
+                  let w = b["Width"] as? Double, let h = b["Height"] as? Double else { return false }
+            return isFullScreen(bounds: RectDTO(x: x, y: y, w: w, h: h), displays: displays)
+        }
+    }
+
+    /// Input is the normal layer-0 list, including hidden/minimized/offscreen windows.
+    static func windowlessPids(runningPids: [Int32], normalWindows: [WindowInfo]) -> Set<Int32> {
+        Set(runningPids).subtracting(normalWindows.map(\.pid))
+    }
+
     /// Returns true for tiny utility windows, macOS cursor indicator helpers, and untitled offscreen
     /// chrome/title-bar strips (e.g. Chromium/Electron 41–44px companion strips) that cause noise or misclicks.
     public static func shouldExcludeWindow(
@@ -63,6 +109,8 @@ public enum WindowManager {
         }
 
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let displays = activeDisplayBounds()
+        let frontIsFullScreen = frontHasFullScreenWindow(rawList: rawList, frontPid: frontPid, displays: displays)
         var appBundleCache: [Int32: (name: String, bundleId: String)] = [:]
 
         func resolveAppMeta(_ pid: Int32, fallbackName: String) -> (name: String, bundleId: String) {
@@ -155,6 +203,7 @@ public enum WindowManager {
                     }
                 }
             }
+            info.isOtherSpace = isOtherSpace(window: info, frontIsFullScreen: frontIsFullScreen, displays: displays)
             results.append(info)
         }
 

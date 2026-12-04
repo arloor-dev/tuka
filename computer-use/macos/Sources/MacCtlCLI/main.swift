@@ -104,6 +104,7 @@ func printUsage() {
     mac-ctl — Background-first macOS Computer Use Controller (CLI + MCP)
 
     USAGE:
+      mac-ctl restore-focus --pid <previousPid>
       mac-ctl doctor
       mac-ctl show (--window <id> | --app <name> | --pid <pid>) [--title <substr>] [--no-restore-focus]
       mac-ctl windows [--app <name>] [--title <substr>] [--pid <pid>] [--on-screen]
@@ -120,7 +121,9 @@ func printUsage() {
 
     OUTPUT: compact text for agents (including errors).
 
-    VISIBILITY: hidden/minimized/offscreen/tray targets must use show first; do not escalate to activate.
+    VISIBILITY: Read-only snapshot/screenshot work directly on hidden/minimized/offscreen/other-Space windows without show or Space switching. After show_failed/window_other_space with snapshot nodes, never repeat show; read the tree. Try Chinese and English --query identifiers (香港, hongkong, account from URL/Header).
+    [other-space]/window_other_space differs from same-Space offscreen and occluded on-screen windows. For interaction: show --window <WID> --no-restore-focus once, keep previousPid, complete the segment, then restore-focus --pid <previousPid>. The daemon returns outstanding focus at run end, including partial/timeout/cancellation/error; direct CLI/MCP callers must restore it themselves.
+    Explicit --mode activate can cross Spaces, wait for refreshed coordinates, then restore focus by default; --no-restore-focus keeps the target Space. Auto/background reject other-Space input. Hidden/minimized/same-Space offscreen/tray input still requires show first; never bypass with activate. Unhide/unminimize may reveal other-Space state.
       show restores the user's focus by default. A successful PID dispatch does not prove the control acted.
       Some AppKit views reject first mouse; pointer delivery may reorder background windows.
 
@@ -191,6 +194,12 @@ struct MacCtlMain {
                 )
                 print(OutputFormatter.formatWindows(list, windowlessApps: parsed.has("--on-screen") || parsed.string("--title", "-t") != nil ? [] :
                     WindowManager.windowlessApps(app: parsed.string("--app", "-a"), pid: parsed.int("--pid").map { Int32($0) })))
+
+            case "restore-focus":
+                guard let rawPid = parsed.string("--pid"), let pid = Int32(rawPid), pid > 0 else {
+                    throw MacCtlError("invalid_argument", "restore-focus 需要 --pid <正整数>。")
+                }
+                print(try Engine.restoreFocus(pid: pid))
 
             case "show":
                 let result = try await Engine.show(selector: parsed.selector(), restoreFocus: !parsed.has("--no-restore-focus"), allowSensitive: parsed.has("--allow-sensitive"))

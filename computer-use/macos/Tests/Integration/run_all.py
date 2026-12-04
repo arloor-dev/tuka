@@ -115,7 +115,7 @@ with tempfile.TemporaryDirectory(prefix='tuka-red-fixtures-') as temporary:
         run('real-app-windows', [binary, 'windows', '--app', options.real_app], timeout=4)
         real_listing = (output/'real-app-windows.log').read_text()
         real_rows = [line for line in real_listing.splitlines() if line.startswith('wid=')]
-        visible_background = [line for line in real_rows if not any(tag in line for tag in ['[offscreen]', '[hidden]', '[minimized]', '[front]'])]
+        visible_background = [line for line in real_rows if not any(tag in line for tag in ['[offscreen]', '[other-space]', '[hidden]', '[minimized]', '[front]'])]
         real_result = dict(scenario='S4.3', name='real-world preflight', status='UNVERIFIED',
                            detail='No visible background target; no input sent.' if not visible_background else 'Read-only preflight found a background target. Real-app scrolling is not attempted by the self-contained suite.',
                            windows=real_listing)

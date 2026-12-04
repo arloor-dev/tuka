@@ -463,7 +463,7 @@ public enum EventInjector {
         return false
     }
 
-    private static func bringFrontmost(pid: Int32, window: WindowInfo) -> Bool {
+    static func bringFrontmost(pid: Int32, window: WindowInfo) -> Bool {
         if let app = NSRunningApplication(processIdentifier: pid) {
             app.activate(options: [.activateAllWindows])
         }

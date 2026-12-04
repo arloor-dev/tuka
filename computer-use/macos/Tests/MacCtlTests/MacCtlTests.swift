@@ -92,7 +92,11 @@ import Testing
 
     let listResp = await McpServer.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
     let tools = (listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
-    #expect(tools?.count == 10)
+    #expect(tools?.count == 11)
+    let restore = tools?.first { $0["name"] as? String == "mac_restore_focus" }
+    let restoreSchema = restore?["inputSchema"] as? [String: Any]
+    #expect(restoreSchema?["required"] as? [String] == ["pid"])
+    #expect(((restoreSchema?["properties"] as? [String: Any])?["pid"] as? [String: Any])?["type"] as? String == "integer")
     let show = tools?.first { $0["name"] as? String == "mac_show" }
     let showProperties = (show?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
     for key in ["windowId", "app", "pid", "title", "restoreFocus"] { #expect(showProperties?[key] != nil) }

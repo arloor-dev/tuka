@@ -6,7 +6,10 @@ import CoreFoundation
 public enum McpServer {
     public static let instructions = """
     PID mouse dispatch may reorder AppKit windows; some views reject first mouse. Verify the observed result.
-    Invisible, minimized, hidden and windowless/tray targets must first use mac_show. Never escalate these to activate. mac_show restores user focus by default.
+    Read-only snapshot/screenshot work directly on hidden/minimized/offscreen/other-Space windows without show or Space switching. After show_failed/window_other_space with snapshot nodes, never repeat show; read the tree. Try Chinese and English --query identifiers (香港, hongkong, account from URL/Header).
+    [other-space]/window_other_space differs from same-Space offscreen and occluded on-screen windows. For interaction: show --window <WID> --no-restore-focus once, keep previousPid, complete the segment, then restore-focus --pid <previousPid>. The daemon returns outstanding focus at run end, including partial/timeout/cancellation/error; direct CLI/MCP callers must restore it themselves.
+    Explicit --mode activate can cross Spaces, wait for refreshed coordinates, then restore focus by default; --no-restore-focus keeps the target Space. Auto/background reject other-Space input. Hidden/minimized/same-Space offscreen/tray input still requires show first; never bypass with activate. Unhide/unminimize may reveal other-Space state.
+    MCP: use mac_show restoreFocus=false, then mac_restore_focus pid=<previousPid>.
     Use the latest snapshot/screenshot to locate the intended scrollable pane, not just the window. Coordinates are logical points from the window's top-left, not normalized fractions or Retina pixels. Use mac_scroll with direction=up/down/left/right and positive amount (default 120). Direction means which content to reveal; the controller maps signs and emits a complete continuous began/changed/ended gesture. Do not calculate signs or compensate for Natural scrolling or Mos in the caller. If unchanged, check pane hit-testing, scroll boundaries and direction before retrying; use mode=activate only after background delivery is demonstrably ineffective. Wait for scrolling/UI updates to settle, then verify visible rows or scrollbar position. An ok result confirms event dispatch, not that the intended pane moved. After clicking a row, verify the selected row and detail title before reading its values. Never change the user's scrolling preferences or quit their utilities as an automation workaround.
     """
 
@@ -100,6 +103,11 @@ public enum McpServer {
                         "onScreenOnly": ["type": "boolean", "description": "Only return on-screen windows (default false)."],
                     ],
                 ],
+            ],
+            [
+                "name": "mac_restore_focus",
+                "description": "Return focus to the original user application after a cross-Space interaction segment.",
+                "inputSchema": ["type": "object", "properties": ["pid": ["type": "integer", "minimum": 1]], "required": ["pid"]],
             ],
             [
                 "name": "mac_show",
@@ -236,6 +244,13 @@ public enum McpServer {
                     includeOffScreen: !onScreenOnly
                 )
                 return toolTextResult(id: id, text: OutputFormatter.formatWindows(res, windowlessApps: onScreenOnly || selector.title != nil ? [] : WindowManager.windowlessApps(app: selector.app, pid: selector.pid)))
+
+            case "mac_restore_focus":
+                guard let number = args["pid"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      let pid = Int32(number.stringValue), pid > 0 else {
+                    throw MacCtlError("invalid_argument", "mac_restore_focus 需要正整数 pid。")
+                }
+                return toolTextResult(id: id, text: try Engine.restoreFocus(pid: pid))
 
             case "mac_show":
                 let res = try await Engine.show(selector: selector, restoreFocus: restoreFocus, allowSensitive: allowSensitive)

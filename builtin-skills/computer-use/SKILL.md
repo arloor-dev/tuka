@@ -42,3 +42,13 @@ The macOS controller returns compact text for agents, with window IDs shown as `
 - Do **not** invoke `win-ctl` or `mac-ctl` directly in the main agent's `shell` for routine desktop automation—delegate to `computer_agent` so snapshots and visual loops stay isolated.
 - Sensitive system/security/password apps (Windows Settings, Windows Security, UAC, Keychain, 1Password, Bitwarden, etc.) are blocked by default. Never attempt to bypass authentication, UAC, or CAPTCHAs.
 - When `computer_agent` returns `screenshot_details` (or `screenshots`) and you genuinely need to visually verify a window state yourself, pick the exact screenshot `path` using `screenshot_details` (`step`, `kind`, `label`, `app`, `title`, `window_id`) rather than guessing by filename, and call `inspect_image` with that path. Avoid redundant `inspect_image` calls when the subagent already verified the outcome cleanly.
+
+## macOS Spaces and read-only tasks
+
+- Read-only tasks use `snapshot` / `screenshot` directly for hidden, minimized, offscreen and other-Space windows, without `show` or switching Spaces.
+- After `show_failed` or `window_other_space`, if snapshot already has nodes, never repeatedly call `show`; read the tree directly.
+- Try both Chinese and English identifiers with `--query`: e.g. 香港 and URL/Header values such as `hongkong` or `account`. A Chinese-only `matched=0` is not evidence of absence.
+- `[other-space]` / `window_other_space` indicates a normal, non-hidden, non-minimized offscreen window while the foreground window fills an active display. Occluded on-screen windows are never other-Space windows. This differs from hidden, minimized, same-Space offscreen and tray/windowless states.
+- For interaction, run `show --window <WID> --no-restore-focus` once, retain `previousPid`, complete a short sequence of click/scroll/fill/key/type, then `restore-focus --pid <previousPid>`. Do not switch back between commands. The daemon returns outstanding original focus on completion, partial results, timeout, cancellation or error.
+- Auto/background input rejects other-Space targets. Explicit `--mode activate` permits a Space transition and waits for refreshed bounds, restoring focus by default; `--no-restore-focus` keeps the target Space. Hidden, minimized, same-Space offscreen and tray input still requires `show` first; never bypass this with activate. Unhide/unminimize can reveal other-Space state.
+- Native MCP equivalents are `mac_show` with `restoreFocus: false` and `mac_restore_focus` with `pid`. Direct CLI/MCP callers own final focus restoration.

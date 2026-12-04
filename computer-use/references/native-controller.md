@@ -126,10 +126,10 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ### macOS 不可见窗口恢复
 
 `windows` 区分 `[minimized]`、`[hidden]`、`[offscreen]`，并额外列出 `[tray] [no-window]` 应用。
-对这些目标先运行 `mac-ctl show --window <id>`，或对零窗口应用运行
+需要输入时对这些目标先运行 `mac-ctl show --window <id>`，或对零窗口应用运行
 `mac-ctl show --app "应用名"` / `--pid <pid>`。可用 `--title` 筛选窗口。
 `show` 默认恢复用户原前台焦点；只有显式 `--no-restore-focus` 才关闭恢复。
-禁止通过 `--mode activate` 代替恢复不可见窗口。只读 snapshot/screenshot 不受输入可见性保护限制。
+隐藏、最小化和同 Space 离屏窗口禁止通过 `--mode activate` 代替恢复。只读 snapshot/screenshot 不受输入可见性保护限制。
 MCP 对应工具为 `mac_show`。
 
 后台表格选行通过 AXSelected 并读回验证；auto 对可观察状态的复选框/开关验证 AXPress，未变化才使用后台点击。
@@ -137,3 +137,13 @@ MCP 对应工具为 `mac_show`。
 macOS 15 AppKit 的普通 PID 鼠标点击仍可能抬升窗口，默认拒绝 first-mouse 的自绘视图也可能丢弃点击。
 `ok [pid_event]` 只表示投递，不保证动作完成或 Z-order 不变；当前尚未满足通用鼠标投递的零抬窗保证。
 不要通过伪造 Command 修饰键、将单击伪装成双击或偷偷激活来绕过这些限制。
+
+## macOS 跨 Space 与只读任务
+
+- 只读任务直接 `snapshot` / `screenshot`：hidden、minimized、offscreen、其他 Space 均可后台读取，不需要 `show`，不切 Space。
+- 遇到 `show_failed` 或 `window_other_space`，但 `snapshot` 已有节点时，禁止连打 `show`，直接读树。
+- `--query` 同时尝试中文和英文标识：例如「香港」以及 URL/Header 中的 `hongkong`、`account`，不能仅凭中文 `matched=0` 判断不存在。
+- `[other-space]` / `window_other_space` 区分于 `[hidden]`、`[minimized]`、同 Space `[offscreen]` 及 `[tray] [no-window]`；同 Space 遮挡窗口仍是 on-screen。其他 Space 判定基于前台窗口匹配整个活跃显示器矩形及目标正常坐标。
+- 需要点击、滚动或输入时：`show --window <WID> --no-restore-focus` 一次切过去，记录返回的 `previousPid`，完成本段 `click` / `scroll` / `fill` / `key` / `type`，再 `restore-focus --pid <previousPid>`。不要每条命令之间来回切 Space。daemon 在运行正常结束、partial、超时、取消或错误时自动归还尚未恢复的最初前台。
+- `auto` / `background` 对其他 Space 输入报 `window_other_space`；显式 `--mode activate` 允许激活其他 Space 并等待坐标刷新，默认单次操作后恢复焦点，`--no-restore-focus` 保持目标 Space。hidden、minimized、同 Space offscreen、tray 输入仍须先 `show`，禁止直接 activate；取消隐藏/最小化后可能重新判定为其他 Space。
+- 底层 MCP 对应 `mac_show` 的 `restoreFocus: false` 与 `mac_restore_focus` 的 `pid`；直接使用底层 CLI/MCP 时，调用方负责最后归还焦点。

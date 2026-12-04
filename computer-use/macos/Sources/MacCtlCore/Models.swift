@@ -28,6 +28,7 @@ public struct WindowInfo: Codable, Equatable, Sendable {
     public var isFrontmost: Bool
     public var isMinimized: Bool
     public var isHidden: Bool
+    public var isOtherSpace: Bool = false
 
     public init(
         windowId: UInt32,
@@ -39,7 +40,8 @@ public struct WindowInfo: Codable, Equatable, Sendable {
         isOnScreen: Bool,
         isFrontmost: Bool,
         isMinimized: Bool = false,
-        isHidden: Bool = false
+        isHidden: Bool = false,
+        isOtherSpace: Bool = false
     ) {
         self.windowId = windowId
         self.pid = pid
@@ -51,10 +53,11 @@ public struct WindowInfo: Codable, Equatable, Sendable {
         self.isFrontmost = isFrontmost
         self.isMinimized = isMinimized
         self.isHidden = isHidden
+        self.isOtherSpace = isOtherSpace
     }
 
     private enum CodingKeys: String, CodingKey {
-        case windowId, pid, appName, bundleId, title, bounds, isOnScreen, isFrontmost, isMinimized, isHidden
+        case windowId, pid, appName, bundleId, title, bounds, isOnScreen, isFrontmost, isMinimized, isHidden, isOtherSpace
     }
 
     public init(from decoder: Decoder) throws {
@@ -69,6 +72,7 @@ public struct WindowInfo: Codable, Equatable, Sendable {
         isFrontmost = try c.decode(Bool.self, forKey: .isFrontmost)
         isMinimized = try c.decodeIfPresent(Bool.self, forKey: .isMinimized) ?? false
         isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
+        isOtherSpace = try c.decodeIfPresent(Bool.self, forKey: .isOtherSpace) ?? false
     }
 }
 
@@ -261,6 +265,7 @@ public struct ActionResult: Codable, Equatable, Sendable {
     public var window: WindowInfo
     public var detail: String
     public var restoredFocus: Bool
+    public var previousPid: Int32? = nil
     public var screenshotPath: String?
 
     public init(
@@ -270,7 +275,8 @@ public struct ActionResult: Codable, Equatable, Sendable {
         window: WindowInfo,
         detail: String,
         restoredFocus: Bool = false,
-        screenshotPath: String? = nil
+        screenshotPath: String? = nil,
+        previousPid: Int32? = nil
     ) {
         self.ok = ok
         self.action = action
@@ -279,6 +285,7 @@ public struct ActionResult: Codable, Equatable, Sendable {
         self.detail = detail
         self.restoredFocus = restoredFocus
         self.screenshotPath = screenshotPath
+        self.previousPid = previousPid
     }
 }
 
