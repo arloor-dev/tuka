@@ -17,66 +17,84 @@
 
 ## 三层后台优先执行策略
 
-1. **L1 语义后台（首选，`mode: "ax"`）**：Windows 通过 **UI Automation**（`InvokePattern` / `TogglePattern` / `SelectionItemPattern` / `ExpandCollapsePattern` / `ValuePattern`）、macOS 通过 `AXUIElement` 直接操作控件，**完全不切前台、不移动鼠标、窗口被完全遮挡也可点击与输入**（GPUI / AccessKit、Electron、Chromium、Win32 应用均优先尝试 `snapshot`）。
-2. **L2 进程/窗口级事件（次选，`mode: "pid_event"`）**：Windows 默认 `auto` 模式下的坐标点击、滚轮滚动、文本输入、单键均通过 `PostMessageW`（`WM_MOUSEMOVE` + `WM_LBUTTONDOWN`/`WM_LBUTTONUP` / `WM_MOUSEWHEEL` / `WM_CHAR` / `WM_KEYDOWN`）定向投递到目标窗口句柄；macOS 默认 `auto` 模式下坐标点击会先尝试按坐标反查 `AXUIElement` 执行真后台 `AXPress`，未命中时再通过 `CGEvent.postToPid` 定向投递，**均不切前台、不抢鼠标**。
+1. **L1 语义后台（首选，`mode: "ax"`）**：Windows 通过 UI Automation（`InvokePattern` / `TogglePattern` / `SelectionItemPattern` / `ExpandCollapsePattern` / `ValuePattern`）、macOS 通过 `AXUIElement` 直接操作 `@eN` 控件。Windows 在 `auto` 模式下读回复选框、选中项和展开/折叠状态，语义动作未得到验证时回退到后台点击。`Invoke` / `AXPress` 成功只表示应用接受了请求。等待界面稳定后检查结果，确认无效时可用 `--mode background` 绕过 `Invoke` / `AXPress`。该模式仍可通过语义选中表格行并读回验证。
+   - **L1.5 坐标语义命中**：Windows 和 macOS 的 `auto` 坐标单击会先用 UIA / AX 尝试命中并操作坐标下的控件。未命中或语义操作失败时，回退到 L2。Windows 在 `background` 模式下只尝试读回验证的行选择，再回退到 L2。
+2. **L2 进程/窗口级事件（`mode: "pid_event"`）**：Windows 使用 `PostMessageW` 投递后台鼠标点击、滚轮、文本和按键。`type` 的 `WM_CHAR` 和单键的 `WM_KEYDOWN` 优先投递到 `hwndFocus` 指向的目标窗内焦点子窗口，找不到时投递到目标窗口。macOS 通过 `CGEvent.postToPid` 定向投递。操作后通过树或截图验证界面状态。
 3. **L3 短时激活兜底（最后手段，`mode: "activated"`）**：仅当发送全局修饰快捷键（如 `ctrl+b`），或确认 L1/L2 后台模式对某个特殊窗口（如 DirectInput/全屏游戏/极少数自绘控件）无效后，才显式传 `--mode activate` / `mode: "activate"` 短暂激活目标窗口并自动还原鼠标指针与用户原前台窗口（`restoredFocus: true`）。**不要主动默认传 `mode: "activate"`，也不要单轮并行发出多个 `activate` 调用。**
 
 ## Windows 标准工作流
 
 ### 1. 环境自检
 ```powershell
-& $WIN_CTL doctor --pretty
+& $WIN_CTL doctor
 ```
-检查 `accessibility`（UI Automation COM）与 `isElevated`（若目标窗口为管理员权限运行，需管理员权限以跨越 UIPI）。
+检查 `accessibility`（UI Automation COM）、`screenLocked` 和 `isElevated`（若目标窗口为管理员权限运行，需管理员权限以跨越 UIPI）。
 
-### 2. 定位目标窗口（锁定 `windowId` / HWND）
+### 2. 定位目标窗口（锁定 `wid=` / HWND）
 ```powershell
-& $WIN_CTL windows --app tuka --pretty
-& $WIN_CTL windows --app msedge --pretty
+& $WIN_CTL windows --app tuka
+& $WIN_CTL windows --app msedge
 ```
-后续所有命令优先传 `--window <windowId>`（避免多窗口歧义）。
+后续示例中的 `$WID` 取自输出的 `wid=`，用 `--window` 指定它可避免多窗口歧义。
 
 ### 3. 后台感知界面（UI Automation 语义树 + 单窗后台截屏）
 - **优先导出语义树**（获取 `@e1`, `@e2`... 控件引用，不激活窗口）：
   ```powershell
-  & $WIN_CTL snapshot --window <WID> --pretty
+  & $WIN_CTL snapshot --window $WID
+  & $WIN_CTL snapshot --window $WID --interactive --query "Submit" --bounds
+  & $WIN_CTL snapshot --window $WID --interactive --query "Submit" --bounds --diff
   ```
 - **后台单窗口截屏**（基于 `PrintWindow(PW_RENDERFULLCONTENT)`，窗口被完全遮挡也能抓图；自动裁掉 DWM 阴影边，默认输出 1x 逻辑像素尺寸，与相对点击坐标 **1:1 对齐**）：
   ```powershell
   # 带 @eN 标注框（Set-of-Mark）
-  & $WIN_CTL screenshot --window <WID> -o $env:TEMP\win.png --annotate
+  & $WIN_CTL screenshot --window $WID -o $env:TEMP\win.png --annotate
 
   # 对 GPUI / DirectX 等自绘界面叠加 100px 坐标网格标尺
-  & $WIN_CTL screenshot --window <WID> -o $env:TEMP\win.png --grid
+  & $WIN_CTL screenshot --window $WID -o $env:TEMP\win.png --grid
   ```
 
 ### 4. 执行交互（后台优先，支持操作后顺手截屏验收）
 > **PowerShell 提示**：`@eN` 在 PowerShell 中会被解析为数组 Splatting 语法，调用 `click` / `fill` 时务必用单引号包裹（例如 `'@e5'`）。
 ```powershell
 # L1 真后台语义点击（推荐）
-& $WIN_CTL click --window <WID> '@e5' --wait-ms 250 --screenshot $env:TEMP\after.png
+& $WIN_CTL click --window $WID '@e5' --wait-ms 250 --screenshot $env:TEMP\after.png
+
+# 已确认 UIA Invoke 无效时，绕过 Invoke 后重试
+& $WIN_CTL click --window $WID '@e5' --mode background
 
 # L1 真后台文本填充
-& $WIN_CTL fill --window <WID> '@e8' "Hello Tuka"
+& $WIN_CTL fill --window $WID '@e8' "Hello Tuka"
 
 # 快捷键（修饰键组合自动 L3 短时激活并还原前台，单键走 L2 后台）
-& $WIN_CTL key --window <WID> ctrl+b --wait-ms 250 --screenshot $env:TEMP\after_key.png
+& $WIN_CTL key --window $WID ctrl+b --wait-ms 250 --screenshot $env:TEMP\after_key.png
 
-# 输入文本（默认 L2 后台 WM_CHAR；对 GPUI/Electron 可加 --mode activate）
-& $WIN_CTL type --window <WID> "search text"
+# 输入文本（默认 L2，向窗内焦点子窗口投递 WM_CHAR）
+& $WIN_CTL type --window $WID "search text"
 
-# 坐标点击（相对窗口左上角 1x 逻辑坐标；默认 L2 后台 PostMessageW，不切前台；仅在确认无效时加 --mode activate）
-& $WIN_CTL click --window <WID> 220 180 --wait-ms 300 --screenshot $env:TEMP\after_click.png
+# 坐标点击（相对窗口左上角的逻辑坐标，依次尝试 L1.5 UIA 命中和 L2 后台 PostMessageW）
+& $WIN_CTL click --window $WID 220 180 --wait-ms 300 --screenshot $env:TEMP\after_click.png
 
 # 滚动（方向语义由控制器转换；默认 L2 后台 WM_MOUSEWHEEL，不切前台）
-& $WIN_CTL scroll --window <WID> 500 300 --direction down --amount 120
+& $WIN_CTL scroll --window $WID 500 300 --direction down --amount 120
 ```
 
-## macOS 紧凑输出
+### 5. 恢复窗口或切换虚拟桌面
+
+```powershell
+# 恢复同桌面的最小化、隐藏或离屏窗口
+& $WIN_CTL show --window $WID
+
+# 临时切换到其他虚拟桌面，记录输出中的 previousPid
+& $WIN_CTL show --window $WID --no-restore-focus
+# 完成该窗口的交互后，使用记录的 PID 恢复焦点
+& $WIN_CTL restore-focus --pid $previousPid
+```
+
+## macOS 和 Windows 紧凑输出
 
 macOS 的 `mac-ctl` 来自本项目 `computer-use/macos/`，Tuka 安装包内已附带二进制。独立构建可在 `computer-use/` 执行 `./install.sh`，然后使用 `./bin/mac-ctl`。
 
-CLI 及 MCP 工具内容统一返回面向 Agent 的紧凑文本，无需输出格式参数。MCP 的 JSON-RPC 协议封装和截图图片块保持不变。
+`mac-ctl` 和 `win-ctl` 的 CLI 及 MCP 工具内容均返回紧凑文本，窗口 ID 显示为 `wid=`，控件引用显示为 `@eN`，无需输出格式参数。MCP 使用 JSON-RPC 封装并内联返回截图图片块。Windows 截图输出示例为 `ok screenshot wid=98765 1200x900 logical=800x600 method=printwindow path=shot.png`，其中 `logical=` 给出交互坐标所用的逻辑尺寸。
 
 ```bash
 "$MAC_CTL" doctor
@@ -88,7 +106,7 @@ CLI 及 MCP 工具内容统一返回面向 Agent 的紧凑文本，无需输出�
 "$MAC_CTL" snapshot --window <WID> --diff            # 相对上次快照的变化
 ```
 
-先获取完整快照，再保持筛选条件一致进行增量读取。`+` / `~` / `-` 分别表示新增 / 修改 / 移除节点；遇到完整快照回退时以完整快照为准，后续点击或输入必须使用最新的 `@eN` 引用。以上输出与筛选行为仅适用于 macOS。
+在两个平台上，先获取完整快照，再保持筛选条件一致进行增量读取。`+` / `~` / `-` 分别表示新增 / 修改 / 移除节点。遇到完整快照回退时以完整快照为准，后续点击或输入使用最新的 `@eN` 引用。
 
 ## 滚动定位与结果验证
 
@@ -104,7 +122,7 @@ CLI 及 MCP 工具内容统一返回面向 Agent 的紧凑文本，无需输出�
 
 ## 作为 MCP Server 接入（Antigravity / MCP 客户端）
 
-同一二进制内置 stdio JSON-RPC 2.0 MCP Server（支持 `win_doctor`、`win_list_windows`、`win_snapshot`、`win_screenshot`、`win_click`、`win_fill`、`win_key`、`win_type`、`win_scroll`，其中 `win_screenshot` 直接内联返回 PNG 图像块）：
+`win-ctl` 内置 stdio JSON-RPC 2.0 MCP Server，提供 `win_doctor`、`win_list_windows`、`win_snapshot`、`win_screenshot`、`win_click`、`win_fill`、`win_key`、`win_type`、`win_scroll`、`win_show`、`win_restore_focus`。`win_screenshot` 内联返回 PNG 图像块。
 
 ```json
 {
@@ -123,27 +141,22 @@ CLI 及 MCP 工具内容统一返回面向 Agent 的紧凑文本，无需输出�
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-### macOS 不可见窗口恢复
+## macOS 和 Windows 不可见窗口恢复
 
-`windows` 区分 `[minimized]`、`[hidden]`、`[offscreen]`，并额外列出 `[tray] [no-window]` 应用。
-需要输入时对这些目标先运行 `mac-ctl show --window <id>`，或对零窗口应用运行
-`mac-ctl show --app "应用名"` / `--pid <pid>`。可用 `--title` 筛选窗口。
-`show` 默认恢复用户原前台焦点；只有显式 `--no-restore-focus` 才关闭恢复。
-隐藏、最小化和同 Space 离屏窗口禁止通过 `--mode activate` 代替恢复。只读 snapshot/screenshot 不受输入可见性保护限制。
-MCP 对应工具为 `mac_show`。
+两平台的 `windows` 均区分 `[minimized]`、`[hidden]`、`[offscreen]`，并列出 `[tray] [no-window]` 应用。对这些目标发送输入前，使用对应平台的 `show --window <WID>`，或对零窗口应用使用 `show --app "应用名"` / `show --pid <pid>`。可用 `--title` 筛选窗口。`show` 默认恢复用户原前台焦点，显式 `--no-restore-focus` 可保留目标焦点。隐藏、最小化、同 Space 或同桌面离屏及托盘目标禁止通过 `--mode activate` 代替恢复。对应 MCP 工具为 `mac_show` / `win_show`。
 
-后台表格选行通过 AXSelected 并读回验证；auto 对可观察状态的复选框/开关验证 AXPress，未变化才使用后台点击。
-无状态按钮的异步业务结果无法仅凭 AXPress 返回值证明，调用后仍需检查界面；不得盲目重复动作。
+macOS 后台表格选行通过 AXSelected 并读回验证。`auto` 对可观察状态的复选框/开关验证 AXPress，未变化才使用后台点击。无状态按钮需要在调用后检查界面，避免盲目重复动作。
 macOS 15 AppKit 的普通 PID 鼠标点击仍可能抬升窗口，默认拒绝 first-mouse 的自绘视图也可能丢弃点击。
 `ok [pid_event]` 只表示投递，不保证动作完成或 Z-order 不变；当前尚未满足通用鼠标投递的零抬窗保证。
 不要通过伪造 Command 修饰键、将单击伪装成双击或偷偷激活来绕过这些限制。
 
-## macOS 跨 Space 与只读任务
+## 跨 Space / 跨虚拟桌面与只读任务
 
-- 只读任务直接 `snapshot` / `screenshot`：hidden、minimized、offscreen、其他 Space 均可后台读取，不需要 `show`，不切 Space。
-- 遇到 `show_failed` 或 `window_other_space`，但 `snapshot` 已有节点时，禁止连打 `show`，直接读树。
+- macOS 的 hidden、minimized、offscreen 及其他 Space 窗口均可直接 `snapshot` / `screenshot`，无需 `show` 或切换 Space。
+- Windows 当前桌面被遮挡的窗口及 `[other-desktop]` 窗口均可直接 `snapshot` / `screenshot`，无需切换虚拟桌面。`[minimized]` 窗口报告 Win32 最小化边界，若只读返回空内容或占位结果，先 `show` 再读。
+- 遇到 `show_failed`、`window_other_space` 或 `window_other_desktop`，但 `snapshot` 已有节点时，禁止连打 `show`，直接读树。
 - `--query` 同时尝试中文和英文标识：例如「香港」以及 URL/Header 中的 `hongkong`、`account`，不能仅凭中文 `matched=0` 判断不存在。
-- `[other-space]` / `window_other_space` 区分于 `[hidden]`、`[minimized]`、同 Space `[offscreen]` 及 `[tray] [no-window]`；同 Space 遮挡窗口仍是 on-screen。其他 Space 判定基于前台窗口匹配整个活跃显示器矩形及目标正常坐标。
-- 需要点击、滚动或输入时：`show --window <WID> --no-restore-focus` 一次切过去，记录返回的 `previousPid`，完成本段 `click` / `scroll` / `fill` / `key` / `type`，再 `restore-focus --pid <previousPid>`。不要每条命令之间来回切 Space。daemon 在运行正常结束、partial、超时、取消或错误时自动归还尚未恢复的最初前台。
-- `auto` / `background` 对其他 Space 输入报 `window_other_space`；显式 `--mode activate` 允许激活其他 Space 并等待坐标刷新，默认单次操作后恢复焦点，`--no-restore-focus` 保持目标 Space。hidden、minimized、同 Space offscreen、tray 输入仍须先 `show`，禁止直接 activate；取消隐藏/最小化后可能重新判定为其他 Space。
-- 底层 MCP 对应 `mac_show` 的 `restoreFocus: false` 与 `mac_restore_focus` 的 `pid`；直接使用底层 CLI/MCP 时，调用方负责最后归还焦点。
+- macOS 通过 `[other-space]` / `window_other_space` 标记其他 Space，判定基于前台窗口匹配整个活跃显示器矩形及目标正常坐标。Windows 通过 `[other-desktop]` / `window_other_desktop` 标记其他虚拟桌面。两平台均将当前 Space 或桌面上被遮挡的窗口视为 on-screen。
+- 跨 Space 或跨虚拟桌面需交互时，用 `show --window <WID> --no-restore-focus` 切换一次，记录 `previousPid`，完成本段 `click` / `scroll` / `fill` / `key` / `type` 后执行 `restore-focus --pid <previousPid>`。daemon 在运行正常结束、partial、超时、取消或错误时自动归还尚未恢复的最初前台。
+- `auto` / `background` 对其他 Space 或虚拟桌面上的输入返回相应的可见性错误。显式 `--mode activate` 会切换并等待目标可用，默认在单次操作后恢复焦点。`--no-restore-focus` 保持目标 Space 或虚拟桌面。窗口取消隐藏或最小化后若被识别为其他 Space 或虚拟桌面，按上述跨桌面流程处理。
+- 底层 MCP 对应 macOS 的 `mac_show` / `mac_restore_focus` 和 Windows 的 `win_show` / `win_restore_focus`。显示时传 `restoreFocus: false`，归还焦点时将 `previousPid` 传给 `pid`。直接使用底层 CLI/MCP 时，调用方负责最后归还焦点。

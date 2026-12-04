@@ -3,13 +3,17 @@ mod engine;
 mod event_injector;
 mod mcp_server;
 mod models;
+mod output_formatter;
 mod overlay;
 mod safety;
 mod screen_capture;
+mod show;
+mod tray;
 mod window_manager;
 
 use crate::models::{
-    ActionOptions, CtlError, CtlResult, RequestedMode, ScrollInput, WindowSelector, to_json_string,
+    ActionOptions, CtlError, CtlResult, RequestedMode, ScrollInput, SnapshotFormatOptions,
+    WindowSelector,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +34,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--screenshot",
     "--max-nodes",
     "--max-depth",
+    "--query",
+    "-q",
     "--direction",
     "--amount",
     "--idle-timeout",
@@ -164,6 +170,8 @@ USAGE:
 SUBCOMMANDS:
   doctor                                   Check UI Automation & environment readiness
   windows | list-windows [filters]         Discover desktop windows (--app, --title, --pid, --on-screen)
+  show <target> [--no-restore-focus]       Reveal a hidden, minimized, or offscreen window
+  restore-focus --pid <PID>                Return focus to the previous foreground window
   snapshot <target> [options]              Capture UI Automation semantic tree (@e1, @e2...)
   screenshot | capture <target> [outPath]  Capture background window PNG (--out/-o, --retina, --annotate, --grid)
   click <target> <@eN | rx ry> [options]   Click semantic ref or relative logical coords (--right, --double)
@@ -181,38 +189,39 @@ TARGET FLAGS:
   --title, -t <text>    Target window title substring
   --pid <PID>           Target owning process PID
 
+SNAPSHOT FLAGS:
+  --max-nodes <N>                     Maximum emitted nodes (default: 250)
+  --max-depth <N>                     Maximum UI Automation traversal depth (default: 16)
+  --interactive / --no-text           Omit static text
+  --query, -q <text>                  Filter nodes by case-insensitive substring
+  --bounds / --with-bounds            Include window-relative logical bounds per node
+  --diff                              Compare with the previous cached snapshot for the window
+
 ACTION FLAGS:
   --mode <auto|background|activate>   Execution tier (default: auto)
   --background / --activate           Shorthand mode flags
-  --no-restore-focus                  Do not restore previous foreground window after L3 activation
+  --no-restore-focus                  Keep the target foreground after activation or show
   --wait-ms <ms>                      Delay after action (default: 150)
   --screenshot <path>                 Capture post-action 1x PNG
   --annotate / --grid                 Overlay @eN boxes or 100px coordinate grid
   --allow-sensitive                   Allow operating blocked system/password apps
-  --pretty                            Pretty-print JSON output"#
+
+CLICK MODES
+  auto tries L1 UIA press for a ref or L1.5 UIA hit-testing for coordinates, then L2 background PostMessageW.
+  background bypasses UIA Invoke and other press patterns. It tries verified selection, then L2 PostMessageW.
+  Right and double clicks go straight to L2 in auto and background.
+  activate uses L3 SendInput with temporary foreground activation.
+
+WINDOW VISIBILITY
+  Snapshot and screenshot are read-only and can target hidden, minimized, offscreen, or other-desktop windows.
+  Use show before input to hidden, tray, minimized, or same-desktop offscreen windows, even with --mode activate.
+  For [other-desktop], use show --window <HWND> --no-restore-focus, save previousPid, then
+  run restore-focus --pid <previousPid> when done. Explicit --mode activate can also switch
+  desktops for one action and return focus by default. Auto/background reject other-desktop input.
+
+OUTPUT
+  Command results and errors use compact text. Legacy --pretty is accepted."#
     );
-}
-
-fn emit_json<T: serde::Serialize>(val: &T, pretty: bool) -> i32 {
-    match to_json_string(val, pretty) {
-        Ok(s) => {
-            println!("{s}");
-            0
-        }
-        Err(err) => emit_error(&err, pretty),
-    }
-}
-
-fn emit_error(err: &CtlError, pretty: bool) -> i32 {
-    let resp = err.to_response();
-    if let Ok(s) = to_json_string(&resp, pretty) {
-        println!("{s}");
-    } else {
-        println!(
-            "{{\"code\":\"encode_error\",\"error\":\"JSON encode failed\",\"ok\":false}}"
-        );
-    }
-    1
 }
 
 fn run_cli(args: &[String]) -> i32 {
@@ -235,25 +244,32 @@ fn run_cli(args: &[String]) -> i32 {
             .str_flag(&["--idle-timeout"])
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(180);
-        return overlay::run_overlay(timeout);
+        return match overlay::run_overlay(timeout) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("{}", output_formatter::format_error(&err.to_response()));
+                1
+            }
+        };
     }
 
     let parsed = ParsedArgs::parse(&args[1..]);
-    let pretty = parsed.has_flag(&["--pretty"]);
 
-    match dispatch_cli(subcmd, &parsed, pretty) {
+    match dispatch_cli(subcmd, &parsed) {
         Ok(code) => code,
-        Err(err) => emit_error(&err, pretty),
+        Err(err) => {
+            println!("{}", output_formatter::format_error(&err.to_response()));
+            1
+        }
     }
 }
 
-fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i32> {
-    match subcmd {
+fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs) -> CtlResult<i32> {
+    let output = match subcmd {
         "doctor" => {
             let res = engine::doctor();
-            let ok = res.ok;
-            let _ = emit_json(&res, pretty);
-            Ok(if ok { 0 } else { 2 })
+            println!("{}", output_formatter::format_doctor(&res));
+            return Ok(if res.ok { 0 } else { 2 });
         }
         "windows" | "list-windows" => {
             let app = parsed.str_flag(&["--app", "-a"]);
@@ -267,7 +283,30 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
             let include_offscreen = !parsed.has_flag(&["--on-screen"]);
             let res =
                 engine::list_windows(app.as_deref(), title.as_deref(), pid, include_offscreen);
-            Ok(emit_json(&res, pretty))
+            let apps = if include_offscreen && title.is_none() {
+                window_manager::windowless_apps(app.as_deref(), pid)
+            } else {
+                Vec::new()
+            };
+            output_formatter::format_windows(&res, &apps)
+        }
+        "show" => {
+            if parsed.has_flag(&["--window", "-w", "--pid", "--app", "-a", "--title", "-t"]) {
+                return Err(CtlError::new("invalid_argument", "show 的目标参数缺少值。"));
+            }
+            let res = engine::show(
+                &parsed.selector()?,
+                !parsed.has_flag(&["--no-restore-focus"]),
+                parsed.has_flag(&["--allow-sensitive"]),
+            )?;
+            output_formatter::format_action(&res)
+        }
+        "restore-focus" => {
+            let pid = parsed.str_flag(&["--pid"])
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|&pid| pid > 0)
+                .ok_or_else(|| CtlError::new("invalid_argument", "restore-focus 需要正整数 --pid。"))?;
+            engine::restore_focus(pid)?
         }
         "snapshot" => {
             let sel = parsed.selector()?;
@@ -279,11 +318,17 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
                 .str_flag(&["--max-depth"])
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(16);
-            let include_text = !parsed.has_flag(&["--no-text"]);
+            let include_text = !parsed.has_flag(&["--interactive", "--no-text"]);
             let allow_sensitive = parsed.has_flag(&["--allow-sensitive"]);
-            let res =
-                engine::snapshot(&sel, max_nodes, max_depth, include_text, allow_sensitive)?;
-            Ok(emit_json(&res, pretty))
+            let (res, previous) = engine::snapshot_with_previous(
+                &sel, max_nodes, max_depth, include_text, allow_sensitive,
+            )?;
+            let options = SnapshotFormatOptions {
+                with_bounds: parsed.has_flag(&["--bounds", "--with-bounds"]),
+                query: parsed.str_flag(&["--query", "-q"]),
+                previous: previous.filter(|_| parsed.has_flag(&["--diff"])),
+            };
+            output_formatter::format_snapshot(&res, &options)
         }
         "screenshot" | "capture" => {
             let sel = parsed.selector()?;
@@ -306,7 +351,7 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
             let allow_sensitive = parsed.has_flag(&["--allow-sensitive"]);
             let res =
                 engine::screenshot(&sel, &out_path, retina, annotate, grid, allow_sensitive)?;
-            Ok(emit_json(&res, pretty))
+            output_formatter::format_screenshot(&res)
         }
         "click" => {
             let sel = parsed.selector()?;
@@ -321,7 +366,7 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
                     double_click,
                     &opts,
                 )?;
-                Ok(emit_json(&res, pretty))
+                output_formatter::format_action(&res)
             } else if parsed.positionals.len() >= 2 {
                 let rx = parsed.positionals[0].parse::<f64>().map_err(|_| {
                     CtlError::new(
@@ -336,12 +381,12 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
                     )
                 })?;
                 let res = engine::click_coords(&sel, rx, ry, right_button, double_click, &opts)?;
-                Ok(emit_json(&res, pretty))
+                output_formatter::format_action(&res)
             } else {
-                Err(CtlError::new(
+                return Err(CtlError::new(
                     "invalid_argument",
                     "click 需要传入 <@eN> 或 <rx> <ry>。",
-                ))
+                ));
             }
         }
         "fill" => {
@@ -355,7 +400,7 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
             }
             let res =
                 engine::fill_ref(&sel, &parsed.positionals[0], &parsed.positionals[1], &opts)?;
-            Ok(emit_json(&res, pretty))
+            output_formatter::format_action(&res)
         }
         "key" => {
             let sel = parsed.selector()?;
@@ -364,7 +409,7 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
                 CtlError::new("invalid_argument", "key 需要传入 <combo>（如 ctrl+b）。")
             })?;
             let res = engine::key(&sel, combo, &opts)?;
-            Ok(emit_json(&res, pretty))
+            output_formatter::format_action(&res)
         }
         "type" => {
             let sel = parsed.selector()?;
@@ -374,7 +419,7 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
                 .first()
                 .ok_or_else(|| CtlError::new("invalid_argument", "type 需要传入 <text>。"))?;
             let res = engine::type_text(&sel, text, &opts)?;
-            Ok(emit_json(&res, pretty))
+            output_formatter::format_action(&res)
         }
         "scroll" => {
             let sel = parsed.selector()?;
@@ -408,13 +453,17 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
                 parsed.str_flag(&["--amount"]).as_deref(),
             )?;
             let res = engine::scroll(&sel, rx, ry, &input, &opts)?;
-            Ok(emit_json(&res, pretty))
+            output_formatter::format_action(&res)
         }
-        other => Err(CtlError::new(
-            "unknown_command",
-            format!("未知子命令：{other}（运行 `win-ctl help` 查看用法）"),
-        )),
-    }
+        other => {
+            return Err(CtlError::new(
+                "unknown_command",
+                format!("未知子命令：{other}（运行 `win-ctl help` 查看用法）"),
+            ));
+        }
+    };
+    println!("{output}");
+    Ok(0)
 }
 
 fn main() {
@@ -439,6 +488,183 @@ mod tests {
             bounds: RectDTO::new(100.0, 100.0, 800.0, 600.0),
             is_on_screen: true,
             is_frontmost: false,
+            is_hidden: false,
+            is_minimized: false,
+            is_other_desktop: false,
+        }
+    }
+
+    #[test]
+    fn legacy_visibility_and_lock_fields_default_to_false() {
+        let mut raw = serde_json::to_value(sample_window("Editor", "editor.exe")).unwrap();
+        for field in ["isHidden", "isMinimized", "isOtherDesktop"] {
+            raw.as_object_mut().unwrap().remove(field);
+        }
+        let win: WindowInfo = serde_json::from_value(raw).unwrap();
+        assert!(!win.is_hidden && !win.is_minimized && !win.is_other_desktop);
+
+        let doctor: crate::models::DoctorResult = serde_json::from_value(serde_json::json!({
+            "ok": true, "accessibility": true, "screenRecording": true, "isElevated": false,
+            "hints": [], "platform": "windows", "osVersion": "Windows"
+        }))
+        .unwrap();
+        assert!(!doctor.screen_locked);
+    }
+
+    #[test]
+    fn visibility_guard_prioritizes_hidden_minimized_and_other_desktop() {
+        let mut win = sample_window("Editor", "editor.exe");
+        assert!(engine::require_visible(&win).is_ok());
+        win.is_on_screen = false;
+        win.is_hidden = true;
+        win.is_minimized = true;
+        win.is_other_desktop = true;
+        let error = engine::require_visible(&win).unwrap_err();
+        assert_eq!(error.code, "window_hidden");
+        assert!(error.message.contains("show --app \"Editor\""));
+        win.is_hidden = false;
+        let error = engine::require_visible(&win).unwrap_err();
+        assert_eq!(error.code, "window_minimized");
+        assert!(error.message.contains("show --window 987654"));
+        win.is_minimized = false;
+        let error = engine::require_visible(&win).unwrap_err();
+        assert_eq!(error.code, "window_other_desktop");
+        for hint in [
+            "snapshot/screenshot",
+            "show --window 987654 --no-restore-focus",
+            "restore-focus --pid <previousPid>",
+        ] {
+            assert!(error.message.contains(hint));
+        }
+        win.is_other_desktop = false;
+        assert_eq!(
+            engine::require_visible(&win).unwrap_err().code,
+            "window_offscreen"
+        );
+    }
+
+    #[test]
+    fn focus_return_requires_explicit_activation_and_target_still_foreground() {
+        for requested in [
+            RequestedMode::Auto,
+            RequestedMode::Background,
+            RequestedMode::Activate,
+        ] {
+            for previous in [None, Some(0), Some(12), Some(34)] {
+                for current in [None, Some(0), Some(12), Some(34), Some(56)] {
+                    let expected = (requested == RequestedMode::Activate
+                        && previous == Some(12)
+                        && current == Some(34))
+                    .then_some(12);
+                    assert_eq!(
+                        event_injector::focus_return_pid(requested, previous, 34, current),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cli_show_and_restore_focus_validate_arguments() {
+        let parse = |args: &[&str]| {
+            ParsedArgs::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let show_args = parse(&[
+            "--app",
+            "Tray App",
+            "--title=Main",
+            "--no-restore-focus",
+            "--allow-sensitive",
+        ]);
+        let sel = show_args.selector().unwrap();
+        assert_eq!(sel.app.as_deref(), Some("Tray App"));
+        assert_eq!(sel.title.as_deref(), Some("Main"));
+        assert!(show_args.has_flag(&["--no-restore-focus"]));
+        assert!(show_args.has_flag(&["--allow-sensitive"]));
+        assert_eq!(
+            dispatch_cli("show", &parse(&[])).unwrap_err().code,
+            "missing_target"
+        );
+        assert_eq!(
+            dispatch_cli("show", &parse(&["--window"]))
+                .unwrap_err()
+                .code,
+            "invalid_argument"
+        );
+        assert_eq!(
+            dispatch_cli("show", &parse(&["--pid", "-1"]))
+                .unwrap_err()
+                .code,
+            "invalid_argument"
+        );
+        assert_eq!(
+            dispatch_cli("show", &parse(&["--window=0"]))
+                .unwrap_err()
+                .code,
+            "app_not_found"
+        );
+        for flags in [
+            &[][..],
+            &["--pid"],
+            &["--pid=0"],
+            &["--pid", "-1"],
+            &["--pid", "true"],
+            &["--pid=4294967296"],
+        ] {
+            assert_eq!(
+                dispatch_cli("restore-focus", &parse(flags))
+                    .unwrap_err()
+                    .code,
+                "invalid_argument"
+            );
+        }
+        assert_eq!(
+            dispatch_cli("restore-focus", &parse(&["--pid", "4294967295"]))
+                .unwrap_err()
+                .code,
+            "app_not_found"
+        );
+    }
+
+    #[test]
+    fn mcp_show_and_restore_focus_validate_arguments() {
+        let call = |name: &str, arguments: serde_json::Value| -> serde_json::Value {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            let line = mcp_server::handle_line(&request.to_string()).unwrap();
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"].clone()
+        };
+        let result = call("win_show", serde_json::json!({}));
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("error [missing_target]")
+        );
+        for json in [
+            "{}",
+            "{\"pid\":true}",
+            "{\"pid\":false}",
+            "{\"pid\":0}",
+            "{\"pid\":-1}",
+            "{\"pid\":1.5}",
+            "{\"pid\":4294967296}",
+            "{\"pid\":null}",
+            "{\"pid\":\"42\"}",
+        ] {
+            let result = call("win_restore_focus", serde_json::from_str(json).unwrap());
+            assert_eq!(result["isError"], true);
+            assert!(
+                result["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("error [invalid_argument]"),
+                "{json}"
+            );
         }
     }
 
@@ -486,8 +712,12 @@ mod tests {
 
     #[test]
     fn snapshot_session_cache_round_trips_cleanly() {
-        let snap = SnapshotResult {
-            window: sample_window("Calculator", "CalculatorApp.exe"),
+        let window_id = u64::MAX - u64::from(std::process::id());
+        let mut snap = SnapshotResult {
+            window: WindowInfo {
+                window_id,
+                ..sample_window("Calculator", "CalculatorApp.exe")
+            },
             node_count: 1,
             truncated: false,
             nodes: vec![AxNode {
@@ -502,13 +732,23 @@ mod tests {
                 actions: vec!["Invoke".to_string()],
                 frame: RectDTO::new(12.0, 180.0, 50.0, 50.0),
                 ax_path: vec![0, 2, 1],
+                depth: 2,
             }],
             note: None,
         };
         accessibility::save_snapshot(&snap).expect("save snapshot");
-        let loaded = accessibility::load_snapshot(987654).expect("load snapshot");
+        let loaded = accessibility::load_snapshot(window_id).expect("load snapshot");
         assert_eq!(loaded, snap);
-        let _ = std::fs::remove_file(accessibility::cache_path(987654));
+        let path = accessibility::cache_path(window_id);
+        let mut legacy = serde_json::to_value(&snap).unwrap();
+        legacy["nodes"][0].as_object_mut().unwrap().remove("depth");
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        assert_eq!(accessibility::load_snapshot(window_id).unwrap().nodes[0].depth, 0);
+
+        snap.nodes[0].depth = 3;
+        accessibility::save_snapshot(&snap).expect("replace cached snapshot");
+        assert_eq!(accessibility::load_snapshot(window_id).unwrap(), snap);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -533,12 +773,34 @@ mod tests {
         let instructions = init_val["result"]["instructions"].as_str().unwrap_or("");
         assert!(instructions.contains("win_snapshot"));
         assert!(instructions.contains("activate"));
+        assert!(instructions.contains("compact text"));
 
-        // tools/list -> 9 tools
+        // tools/list -> 11 tools
         let list_reply =
             mcp_server::handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let list_val: serde_json::Value = serde_json::from_str(&list_reply).unwrap();
-        assert_eq!(list_val["result"]["tools"].as_array().unwrap().len(), 9);
+        let tools = list_val["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+        let show = tools.iter().find(|tool| tool["name"] == "win_show").unwrap();
+        assert_eq!(show["inputSchema"]["properties"]["restoreFocus"]["type"], "boolean");
+        let restore = tools.iter().find(|tool| tool["name"] == "win_restore_focus").unwrap();
+        assert_eq!(restore["inputSchema"]["required"], serde_json::json!(["pid"]));
+        assert_eq!(restore["inputSchema"]["properties"]["pid"]["minimum"], 1);
+        let windows = tools.iter().find(|tool| tool["name"] == "win_list_windows").unwrap();
+        let window_props = &windows["inputSchema"]["properties"];
+        assert_eq!(window_props["pid"]["type"], "integer");
+        assert_eq!(window_props["onScreenOnly"]["type"], "boolean");
+        let snapshot = tools.iter().find(|tool| tool["name"] == "win_snapshot").unwrap();
+        let snapshot_props = &snapshot["inputSchema"]["properties"];
+        for (field, kind) in [
+            ("maxDepth", "integer"),
+            ("interactiveOnly", "boolean"),
+            ("withBounds", "boolean"),
+            ("query", "string"),
+            ("diff", "boolean"),
+        ] {
+            assert_eq!(snapshot_props[field]["type"], kind, "{field}");
+        }
 
         // tools/call win_doctor -> isError == false
         let doc_reply = mcp_server::handle_line(
@@ -547,6 +809,18 @@ mod tests {
         .unwrap();
         let doc_val: serde_json::Value = serde_json::from_str(&doc_reply).unwrap();
         assert_eq!(doc_val["result"]["isError"], false);
+        let doctor = doc_val["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(doctor.starts_with("ok doctor | ") || doctor.starts_with("fail doctor | "));
+        assert!(doctor.contains(" | screenRecording=true accessibility="));
+        assert!(doctor.contains(" elevated="));
+
+        let windows_reply = mcp_server::handle_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"win_list_windows","arguments":{"pid":0,"onScreenOnly":true}}}"#,
+        )
+        .unwrap();
+        let windows_val: serde_json::Value = serde_json::from_str(&windows_reply).unwrap();
+        assert_eq!(windows_val["result"]["isError"], false);
+        assert_eq!(windows_val["result"]["content"][0]["text"], "# 0 windows");
     }
 
     #[test]
@@ -562,6 +836,27 @@ mod tests {
         assert_eq!(parsed.str_flag(&["--amount"]).as_deref(), Some("-400"));
         assert_eq!(parsed.positionals, vec!["500", "300"]);
         assert!(parsed.has_flag(&["--pretty"]));
+    }
+
+    #[test]
+    fn cli_parser_accepts_snapshot_filters_and_aliases() {
+        for flags in [
+            vec!["--interactive", "--query", "Save changes", "--bounds", "--diff"],
+            vec!["--no-text", "-q", "Save changes", "--with-bounds", "--diff"],
+            vec!["--diff", "--query=Save changes", "--bounds", "--interactive"],
+        ] {
+            let args = flags.into_iter().map(String::from).collect::<Vec<_>>();
+            let parsed = ParsedArgs::parse(&args);
+            assert!(parsed.has_flag(&["--interactive", "--no-text"]));
+            assert_eq!(parsed.str_flag(&["--query", "-q"]).as_deref(), Some("Save changes"));
+            assert!(parsed.has_flag(&["--bounds", "--with-bounds"]));
+            assert!(parsed.has_flag(&["--diff"]));
+            assert!(parsed.positionals.is_empty());
+        }
+
+        let defaults = ParsedArgs::parse(&[]);
+        assert!(!defaults.has_flag(&["--interactive", "--no-text", "--bounds", "--with-bounds", "--diff"]));
+        assert_eq!(defaults.str_flag(&["--query", "-q"]), None);
     }
 
     #[test]
@@ -583,8 +878,8 @@ mod tests {
             let mut args = vec!["--window", "0", "1", "1"];
             args.extend(flags);
             let args = args.into_iter().map(String::from).collect::<Vec<_>>();
-            let error = dispatch_cli("scroll", &ParsedArgs::parse(&args), false).unwrap_err();
-            assert_eq!(error.code, "invalid_argument");
+            let error = dispatch_cli("scroll", &ParsedArgs::parse(&args)).unwrap_err();
+            assert!(output_formatter::format_error(&error.to_response()).starts_with("error [invalid_argument]: "));
         }
         let listing: serde_json::Value = serde_json::from_str(&mcp_server::handle_line(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
@@ -607,7 +902,7 @@ mod tests {
             let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"win_scroll","arguments":args}});
             let response: serde_json::Value = serde_json::from_str(&mcp_server::handle_line(&request.to_string()).unwrap()).unwrap();
             assert_eq!(response["result"]["isError"], true);
-            assert!(response["result"]["content"][0]["text"].as_str().unwrap().contains("invalid_argument"));
+            assert!(response["result"]["content"][0]["text"].as_str().unwrap().starts_with("error [invalid_argument]: "));
         }
     }
 

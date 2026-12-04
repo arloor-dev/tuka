@@ -1,5 +1,5 @@
 use crate::event_injector::logical_to_physical_screen;
-use crate::models::{RectDTO, WindowInfo};
+use crate::models::{CtlError, CtlResult, RectDTO, WindowInfo};
 use crate::window_manager::{hwnd_from_id, is_window_cloaked, physical_window_rect, window_dpi_scale};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -293,18 +293,11 @@ struct OverlayState {
 
 static STATE_CELL: Mutex<Option<usize>> = Mutex::new(None);
 
-pub fn run_overlay(idle_timeout_secs: u64) -> i32 {
-    let sock = match UdpSocket::bind("127.0.0.1:0") {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error [overlay_bind_failed]: {e}");
-            return 1;
-        }
-    };
-    let Ok(local_addr) = sock.local_addr() else {
-        eprintln!("error [overlay_bind_failed]: failed to query bound port");
-        return 1;
-    };
+pub fn run_overlay(idle_timeout_secs: u64) -> CtlResult<()> {
+    let sock = UdpSocket::bind("127.0.0.1:0")
+        .map_err(|e| CtlError::new("overlay_bind_failed", e.to_string()))?;
+    let local_addr = sock.local_addr()
+        .map_err(|_| CtlError::new("overlay_bind_failed", "failed to query bound port"))?;
 
     let queue: Arc<Mutex<VecDeque<OverlayEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
 
@@ -340,8 +333,7 @@ pub fn run_overlay(idle_timeout_secs: u64) -> i32 {
             Some(hinstance.into()),
             None,
         ) else {
-            eprintln!("error [overlay_window_failed]: failed to create cursor window");
-            return 1;
+            return Err(CtlError::new("overlay_window_failed", "failed to create cursor window"));
         };
 
         let Ok(highlight_hwnd) = CreateWindowExW(
@@ -359,8 +351,7 @@ pub fn run_overlay(idle_timeout_secs: u64) -> i32 {
             None,
         ) else {
             let _ = DestroyWindow(cursor_hwnd);
-            eprintln!("error [overlay_window_failed]: failed to create highlight window");
-            return 1;
+            return Err(CtlError::new("overlay_window_failed", "failed to create highlight window"));
         };
 
         let _ = SetWindowDisplayAffinity(cursor_hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -483,7 +474,7 @@ pub fn run_overlay(idle_timeout_secs: u64) -> i32 {
         drop(state);
     }
 
-    0
+    Ok(())
 }
 
 unsafe extern "system" fn overlay_wnd_proc(

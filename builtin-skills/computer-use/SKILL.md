@@ -28,12 +28,12 @@ Call the `computer_agent` tool with a clear task description and completion crit
 ## Background-first execution tiers
 
 1. **L1 Semantic Background (`snapshot` + `@eN`)**: Uses Windows UI Automation (`Invoke` / `Toggle` / `Select` / `ExpandCollapse` / `SetValue`) or macOS `AXUIElement` without stealing foreground focus or moving the cursor—even when the window is occluded.
-2. **L2 Window/Process Event (`PostMessageW` / `CGEvent.postToPid`)**: Default for coordinate clicks, scrolling, plain keys, and text typing in `auto` mode—operates in the background without bringing the app to the front.
+2. **L2 Window/Process Event (`PostMessageW` / `CGEvent.postToPid`)**: Handles scrolling, plain keys, text typing, and coordinate clicks when L1.5 semantic hit-testing cannot act. Runs in the background.
 3. **L3 Temporary Activation (`--mode activate`)**: Last resort only (global modifier shortcuts like `ctrl+b`, or apps verified via screenshot to ignore background messages), automatically restoring the user's previous foreground window and cursor afterward.
 
-## macOS output
+## Compact output (macOS & Windows)
 
-The macOS controller returns compact text for agents, with window IDs shown as `wid` and controls as `@eN`. The subagent can use `snapshot --interactive`, `--query <text>`, `--bounds`, or `--diff` to reduce output. Take a full snapshot first, keep the same filtering options for incremental reads, and use the latest references after each snapshot. A diff uses `+` / `~` / `-` for added / modified / removed nodes and falls back to a full snapshot when necessary.
+Both `mac-ctl` and `win-ctl` return compact text for agents, with window IDs shown as `wid=` and controls as `@eN`. The subagent can use `snapshot --interactive` for interactive controls, `--query <text>` to match text, `--bounds` to include coordinates, and `--diff` for changes. Take a full snapshot first, keep the same filtering options for incremental reads, and use the latest references after each snapshot. A diff uses `+` / `~` / `-` for added / modified / removed nodes and falls back to a full snapshot when necessary.
 
 ## Important rules
 
@@ -43,12 +43,13 @@ The macOS controller returns compact text for agents, with window IDs shown as `
 - Sensitive system/security/password apps (Windows Settings, Windows Security, UAC, Keychain, 1Password, Bitwarden, etc.) are blocked by default. Never attempt to bypass authentication, UAC, or CAPTCHAs.
 - When `computer_agent` returns `screenshot_details` (or `screenshots`) and you genuinely need to visually verify a window state yourself, pick the exact screenshot `path` using `screenshot_details` (`step`, `kind`, `label`, `app`, `title`, `window_id`) rather than guessing by filename, and call `inspect_image` with that path. Avoid redundant `inspect_image` calls when the subagent already verified the outcome cleanly.
 
-## macOS Spaces and read-only tasks
+## Spaces / Virtual Desktops and read-only tasks
 
-- Read-only tasks use `snapshot` / `screenshot` directly for hidden, minimized, offscreen and other-Space windows, without `show` or switching Spaces.
-- After `show_failed` or `window_other_space`, if snapshot already has nodes, never repeatedly call `show`; read the tree directly.
+- On macOS, read hidden, minimized, offscreen and other-Space windows directly with `snapshot` / `screenshot` without `show` or switching Spaces.
+- On Windows, read occluded windows on the current desktop and `[other-desktop]` windows directly with `snapshot` / `screenshot` without switching desktops. A `[minimized]` window reports Win32 minimized bounds. If inspection returns empty or stub output, use `show` before retrying.
+- After `show_failed`, `window_other_space` or `window_other_desktop`, use the snapshot directly when it already contains nodes. Avoid repeated `show` calls.
 - Try both Chinese and English identifiers with `--query`: e.g. 香港 and URL/Header values such as `hongkong` or `account`. A Chinese-only `matched=0` is not evidence of absence.
-- `[other-space]` / `window_other_space` indicates a normal, non-hidden, non-minimized offscreen window while the foreground window fills an active display. Occluded on-screen windows are never other-Space windows. This differs from hidden, minimized, same-Space offscreen and tray/windowless states.
-- For interaction, run `show --window <WID> --no-restore-focus` once, retain `previousPid`, complete a short sequence of click/scroll/fill/key/type, then `restore-focus --pid <previousPid>`. Do not switch back between commands. The daemon returns outstanding original focus on completion, partial results, timeout, cancellation or error.
-- Auto/background input rejects other-Space targets. Explicit `--mode activate` permits a Space transition and waits for refreshed bounds, restoring focus by default; `--no-restore-focus` keeps the target Space. Hidden, minimized, same-Space offscreen and tray input still requires `show` first; never bypass this with activate. Unhide/unminimize can reveal other-Space state.
-- Native MCP equivalents are `mac_show` with `restoreFocus: false` and `mac_restore_focus` with `pid`. Direct CLI/MCP callers own final focus restoration.
+- macOS marks other-Space windows with `[other-space]` and reports `window_other_space` for blocked input. Its detection uses an offscreen window with normal bounds while the foreground window fills an active display. Windows uses `[other-desktop]` and `window_other_desktop` for windows on another virtual desktop. Occluded windows on the current Space or desktop remain on-screen.
+- For interaction across Spaces or virtual desktops, run `show --window <WID> --no-restore-focus` once, retain `previousPid`, complete the click/scroll/fill/key/type sequence, then run `restore-focus --pid <previousPid>`. Switch back after the sequence. The daemon returns outstanding original focus on completion, partial results, timeout, cancellation or error.
+- Auto/background input rejects other-Space and other-desktop targets. Explicit `--mode activate` can switch for one action and restore focus by default. `--no-restore-focus` keeps the target Space or desktop. For hidden, minimized, same-Space or same-desktop offscreen, and tray targets, use `show` before input, including in activate mode. Restoring a hidden or minimized window can reveal other-Space or other-desktop state.
+- Native MCP equivalents are `mac_show` and `mac_restore_focus` on macOS, and `win_show` and `win_restore_focus` on Windows. Pass `restoreFocus: false` to `show` and pass `previousPid` as `pid` to restore focus. Direct CLI/MCP callers restore focus at the end of the sequence.

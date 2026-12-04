@@ -33,10 +33,37 @@ func TestRestoreFocusArgsAndCrossSpacePrompt(t *testing.T) {
 	}
 }
 
+func TestWindowsVirtualDesktopPrompt(t *testing.T) {
+	for _, required := range []string{"[other-desktop]", "window_other_desktop"} {
+		if !strings.Contains(computerSubagentInstruction, required) {
+			t.Errorf("missing Windows prompt contract %q", required)
+		}
+	}
+	if strings.Contains(computerSubagentInstruction, "以上筛选参数仅用于 macOS") {
+		t.Error("snapshot filters must be documented for both platforms")
+	}
+}
+
+func TestParseDesktopScreenshotMetaWindowsCompact(t *testing.T) {
+	stdout := "ok screenshot wid=98765 1200x900 logical=800x600 method=printwindow path=shot.png annotated=true grid=true"
+	want := desktopScreenshotMeta{WindowID: 98765, LogicalWidth: 800, LogicalHeight: 600, Annotated: true, Grid: true}
+	if got := parseDesktopScreenshotMeta(stdout, nil); got != want {
+		t.Errorf("parseDesktopScreenshotMeta = %+v, want %+v", got, want)
+	}
+}
+
 func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
-	for _, name := range []string{"completed", "explicit", "multiple", "cli_error", "cleanup_failed", "wrong_pid", "restore_failed", "cancelled", "model_error", "partial", "timeout", "snapshot_text", "forged_title", "screenshot_tail"} {
-		t.Run(name, func(t *testing.T) {
-			bin := filepath.Join(t.TempDir(), "mac-ctl")
+	for _, testName := range []string{
+		"completed", "explicit", "multiple", "cli_error", "cleanup_failed", "wrong_pid", "restore_failed", "cancelled", "model_error", "partial", "timeout", "snapshot_text", "forged_title", "screenshot_tail",
+		"windows/completed", "windows/explicit", "windows/wrong_pid", "windows/cleanup_failed", "windows/cancelled", "windows/timeout", "windows/partial",
+	} {
+		t.Run(testName, func(t *testing.T) {
+			name, windows := strings.CutPrefix(testName, "windows/")
+			platform, cliName, executable := "darwin", "mac-ctl", "mac-ctl"
+			if windows {
+				platform, cliName, executable = "windows", "win-ctl", "win-ctl.exe"
+			}
+			bin := filepath.Join(t.TempDir(), executable)
 			if err := os.WriteFile(bin, []byte("stub"), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -44,8 +71,15 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			defer cancel()
 			var restored []string
 			actionCount := 0
-			mgr := NewManager(ManagerConfig{goos: "darwin", ControlBin: bin, runCLICommandFn: func(cmdCtx context.Context, _ string, args []string) (cliExecResult, error) {
+			mgr := NewManager(ManagerConfig{goos: platform, ControlBin: bin, runCLICommandFn: func(cmdCtx context.Context, gotBin string, args []string) (cliExecResult, error) {
+				if gotBin != bin {
+					t.Errorf("controller path = %q, want %q", gotBin, bin)
+				}
 				if args[0] == "restore-focus" {
+					if len(args) != 3 || args[1] != "--pid" {
+						t.Errorf("unexpected restore-focus arguments: %q", args)
+						return cliExecResult{ExitCode: 1}, nil
+					}
 					restored = append(restored, args[2])
 					if name == "restore_failed" && len(restored) == 1 {
 						return cliExecResult{ExitCode: 1}, nil
@@ -97,7 +131,7 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			commands := [][]any{first}
 			switch name {
 			case "explicit", "restore_failed":
-				commands = append(commands, []any{"mac-ctl", "restore-focus", "--pid", "42"})
+				commands = append(commands, []any{executable, "restore-focus", "--pid", "42"})
 			case "wrong_pid":
 				commands = append(commands, []any{"restore-focus", "--pid", "99"})
 			case "multiple", "cancelled", "timeout":
@@ -134,11 +168,34 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			if name == "cancelled" && err == nil {
 				t.Error("expected cancellation")
 			}
-			if (name == "partial" || name == "timeout" || name == "model_error") && !out.Partial {
-				t.Errorf("expected partial: %+v", out)
+			if name != "cancelled" {
+				var wantStopReason string
+				switch name {
+				case "partial":
+					wantStopReason = "max_llm_calls_exceeded"
+				case "timeout":
+					wantStopReason = "timeout"
+				case "model_error":
+					wantStopReason = "subagent_error"
+				}
+				if out.Partial != (wantStopReason != "") || out.StopReason != wantStopReason {
+					t.Errorf("unexpected run status: partial=%v stop_reason=%q, want stop_reason=%q", out.Partial, out.StopReason, wantStopReason)
+				}
 			}
-			if name == "cleanup_failed" && !strings.Contains(out.Summary, "焦点自动归还失败") {
-				t.Errorf("missing focus failure report: %+v", out)
+			if name == "cleanup_failed" {
+				want := "焦点自动归还失败；请执行 " + cliName + " restore-focus --pid 42。"
+				if !strings.Contains(out.Summary, want) {
+					t.Errorf("summary = %q, want it to contain %q", out.Summary, want)
+				}
+			}
+			if name == "explicit" {
+				trace, err := os.ReadFile(out.TracePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(trace), `"type":"focus_restore"`) {
+					t.Error("explicit restore must clear the pending focus lease")
+				}
 			}
 			want := []string{"42"}
 			if name == "wrong_pid" {

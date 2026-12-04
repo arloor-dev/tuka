@@ -17,7 +17,9 @@ for diagnostics:
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-This runs unit tests, builds `bin\win-ctl.exe` and `bin\tukad.exe`, installs the Agent Skill to `%USERPROFILE%\.tuka\skills\win-computer-use\`, and runs `win-ctl doctor --pretty`.
+This runs unit tests, builds `bin\win-ctl.exe` and `bin\tukad.exe`, installs the Agent Skill to `%USERPROFILE%\.tuka\skills\win-computer-use\`, and runs `win-ctl doctor`.
+
+Like `mac-ctl`, `win-ctl` returns compact agent output with `wid=` window IDs and `@eN` control references. Windows snapshots support `--interactive`, `--query`, `--bounds`, and `--diff`. Window listings report `[minimized]`, `[hidden]`, `[offscreen]`, `[other-desktop]`, and `[tray] [no-window]`. Use `show` to reveal a window and `restore-focus --pid <previousPid>` after temporarily switching desktops for interaction. The daemon automatically returns outstanding focus when the task ends. See the [native controller reference](references/native-controller.md) for commands and examples.
 
 ### Windows MCP Server Configuration (`%USERPROFILE%\.gemini\config\mcp_config.json`)
 

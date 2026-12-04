@@ -67,4 +67,4 @@ if ($InstallSkill) {
 }
 
 Write-Host "[win-ctl] Running doctor check..." -ForegroundColor Cyan
-& $OutExe doctor --pretty
+& $OutExe doctor

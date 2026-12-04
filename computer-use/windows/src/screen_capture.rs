@@ -170,10 +170,11 @@ pub fn capture_window(
 
     let (mut img, method) = match capture_print_window(hwnd, raw_w, raw_h) {
         Ok(captured) if !captured.is_all_black() => (captured, "printwindow".to_string()),
-        _ => {
+        _ if window.is_on_screen => {
             let fallback = capture_bitblt(raw_rect.left, raw_rect.top, raw_w, raw_h)?;
             (fallback, "bitblt".to_string())
         }
+        _ => return Err(CtlError::new("capture_failed", "目标窗口不在屏幕上，且未提供可用的窗口图像。")),
     };
 
     // Crop out invisible Windows DWM drop-shadow borders if DWM extended bounds are inset

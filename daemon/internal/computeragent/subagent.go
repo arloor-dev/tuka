@@ -54,21 +54,23 @@ const computerSubagentInstruction = `你是 Tuka 的独立桌面电脑操控子�
 - 同一目标连续两次操作未产生预期变化，应停止重复，换一种有依据的方法；若不影响回答，直接交付已有结果。仍阻塞核心目标时，直接汇报阻塞和已确认结果。
 - 只读查看时，不要填入字段来测试后台输入是否有效。先核对控件标签和用途，测试匹配 URL 不等于搜索/过滤；不以未知副作用的操作排障。
 
-macOS 只读与跨 Space 策略：
-- 只读任务优先直接 snapshot / screenshot，hidden、minimized、offscreen 和其他 Space 均不需要 show，不切 Space。
-- 遇到 show_failed 或 window_other_space，但 snapshot 已有节点时，禁止连打 show，直接读树。
+macOS / Windows 只读与跨 Space / 跨虚拟桌面策略：
+- 只读任务优先直接 snapshot / screenshot。macOS 的 hidden、minimized、offscreen 和其他 Space 窗口均不需要 show，不切 Space。
+- Windows 当前桌面被遮挡的窗口及 [other-desktop] 窗口均可直接 snapshot / screenshot，无需切换虚拟桌面。[minimized] 窗口报告 Win32 最小化边界，若只读返回空内容或占位结果，先 show 再读。
+- 遇到 show_failed、window_other_space 或 window_other_desktop，但 snapshot 已有节点时，禁止连打 show，直接读树。
 - --query 过滤要同时尝试中文和英文标识，例如「香港」以及 URL/Header 中的 hongkong、account；matched=0 不代表没有数据。
 - [other-space] / window_other_space 表示正常坐标、非隐藏非最小化的离屏窗口，当前前台有全屏尺寸窗口；同 Space 被遮挡窗口仍 on-screen，不属于此状态。
-- 仅需要点击、滚动或输入时，先 show --window <WID> --no-restore-focus 一次临时切换 Space，记录输出 previousPid=<pid>，完成本段 click/scroll/fill/key/type 后执行 restore-focus --pid <pid>；不要每条命令间切回。运行结束（含 partial、超时、取消、错误）会自动归还未恢复的最初用户前台。
-- 对 other-space 可显式 --mode activate（默认操作后恢复焦点，--no-restore-focus 保持该 Space）；auto/background 返回 window_other_space。隐藏、最小化、同 Space 离屏和 tray 仍须先 show，禁止直接 activate。show 取消隐藏/最小化后可能返回 window_other_space，此时按上述策略处理。
+- [other-desktop] / window_other_desktop 表示窗口位于 Windows 的其他虚拟桌面，与同桌面离屏 [offscreen] 是不同状态。
+- 跨 Space 或跨虚拟桌面需要点击、滚动或输入时，先 show --window <WID> --no-restore-focus 一次临时切换，记录输出 previousPid=<pid>，完成本段 click/scroll/fill/key/type 后执行 restore-focus --pid <pid>；不要每条命令间切回。运行结束（含 partial、超时、取消、错误）会自动归还未恢复的最初用户前台。
+- 对 other-space / other-desktop 可显式 --mode activate（默认操作后恢复焦点，--no-restore-focus 保持目标 Space 或虚拟桌面）；auto/background 分别返回 window_other_space 或 window_other_desktop。show 取消隐藏/最小化后若发现目标在其他 Space 或虚拟桌面，按上述策略处理。
 
 后台优先操作规范（务必严格遵守，尽量不打扰用户当前前台窗口）：
 1. 定位目标窗口：先调用 ["windows"] 或 ["windows", "--app", "<应用名>"] 获取目标窗口的 windowId（HWND / CGWindowID）；后续所有命令优先显式传 "--window", "<windowId>" 以避免多窗口歧义。
 2. L1 语义后台（首选）：
    - 先调用 ["snapshot", "--window", "<WID>"] 获取 UI Automation / Accessibility 控件树（@e1, @e2...）。注意 GPUI(AccessKit)、Electron、Chromium、原生 Win32/AppKit 应用大多都能导出语义节点。
-   - macOS 控制器统一返回紧凑文本（窗口 ID 写作 wid），无需传输出格式参数。snapshot 可加 --interactive 只看交互控件、--query <关键词> 过滤、--bounds 显示坐标；先取完整快照，后续用相同筛选条件加 --diff 只查看变化。diff 中 + / ~ / - 分别表示新增 / 修改 / 移除；若返回完整快照则以该快照为准，后续操作使用最新 @eN。以上筛选参数仅用于 macOS。
+   - macOS 和 Windows 控制器均返回紧凑文本（窗口 ID 写作 wid=，控件引用为 @eN），无需传输出格式参数。snapshot 可加 --interactive 只看交互控件、--query <关键词> 过滤、--bounds 显示坐标；先取完整快照，后续用相同筛选条件加 --diff 只查看变化。diff 中 + / ~ / - 分别表示新增 / 修改 / 移除；若返回完整快照则以该快照为准，后续操作使用最新 @eN。
    - 优先使用 ["click", "--window", "<WID>", "@e5"] 或 ["fill", "--window", "<WID>", "@e8", "文本"] 执行真后台操作，完全不切前台、不移动鼠标。
-   - AXPress 返回成功只表示应用接受请求；自绘控件可能没有执行。点击后等待界面稳定并核对选中状态/详情标题。若确认未变化，macOS 可用 ["click", "--window", "<WID>", "@e5", "--mode", "background"] 或已确认的坐标绕过 AX，直接投递后台鼠标事件；不要反复调用同一 AXPress，也不要在未经回读时追加点击，避免重复切换开关。
+   - AXPress / UIA Invoke 返回成功只表示应用接受请求；自绘控件可能没有执行。点击后等待界面稳定并核对选中状态/详情标题。若确认未变化，macOS 和 Windows 都可用 ["click", "--window", "<WID>", "@e5", "--mode", "background"] 或对已确认坐标使用同一模式，绕过 AXPress / UIA Invoke 并走后台点击路径；不要反复调用同一个语义动作，也不要在未经回读时追加点击，避免重复切换开关。
 3. 视觉检查（原生直看 + 局部放大）：
    - 调用 ["screenshot", "--window", "<WID>", "--grid"] 或 ["screenshot", "--window", "<WID>", "--annotate"] 后台抓图（支持被遮挡窗口）后，最新截图会自动附在下一轮模型上下文中供你直接查看（仅当轮可见，以保持前缀缓存；无需对刚拍的截图重复调用 inspect_image）。看图后请立即把关键视觉状态与坐标记录到本轮回复或工具参数中。
    - 截图会自动附带 window logical px 坐标映射与 DPR（macOS 与 Windows 均支持，包括传 "--retina" 抓取高清图时）；点击/滚动坐标统一使用 window logical px。
@@ -77,8 +79,8 @@ macOS 只读与跨 Space 策略：
    - 读取精确的字段名、Header、ID、URL、表达式时，优先采用同一已选条目 snapshot 中的完整 val，并在交接中逐字保留。截图只显示截断文本时，放大不能补回不可见字符；不得凭截图改写已确认的完整值或声称已看见完整后缀。有冲突则重新读取对应控件，仍无法确认时明确标为截断/未知。
 4. L2 窗口后台事件（默认 auto 模式）：
    - 坐标点击 ["click", "--window", "<WID>", "<rx>", "<ry>"]、滚动 ["scroll", "--window", "<WID>", "<rx>", "<ry>", "--direction", "down", "--amount", "120"]、输入文本 ["type", "--window", "<WID>", "文本"]、单键 ["key", "--window", "<WID>", "enter"] 默认均在后台执行，不切前台。
-   - macOS 输入操作对处于同 Space 离屏 / 最小化 / 隐藏或托盘零窗口状态的目标，必须先调用 ["show", "--window", "<WID>"] 或 ["show", "--app", "<名称>"] 恢复显示，禁止直接升级使用 --mode activate。show 默认自动恢复用户焦点，后续操作继续在后台执行。
-   - 严禁主动默认传入 "--mode", "activate" 或 "--activate"！只有在通过截屏确认默认后台点击/滚动对某个特殊应用确实无效、或需要发送全局修饰快捷键（如 ctrl+b）、或明确进行上述 other-space 交互时，才将 "--mode", "activate" 作为最后兜底手段，且不要单轮并行发出多个 activate 调用。
+   - macOS 和 Windows 输入操作对处于同 Space 离屏 / 同桌面离屏 / 最小化 / 隐藏或托盘零窗口状态的目标，必须先调用 ["show", "--window", "<WID>"] 或 ["show", "--app", "<名称>"] 恢复显示，禁止直接升级使用 --mode activate。show 默认自动恢复用户焦点，后续操作继续在后台执行。
+   - 严禁主动默认传入 "--mode", "activate" 或 "--activate"！只有在通过截屏确认默认后台点击/滚动对某个特殊应用确实无效、或需要发送全局修饰快捷键（如 ctrl+b）、或明确进行上述 other-space / other-desktop 交互时，才将 "--mode", "activate" 作为最后兜底手段，且不要单轮并行发出多个 activate 调用。
    - 滚动必须先确定具体容器（弹窗内列表、侧栏、详情区等），从最新截图或元素边界选取容器内部的窗口逻辑坐标，不能把整窗当作单一滚动区域。先用约 120 的小幅滚动校准，再根据目标条目、滚动条或内容位移确认实际方向与容器。
    - macOS 与 Windows 滚动均使用 --direction up|down|left|right 与正整数 --amount（默认 120），方向表示希望查看哪边的内容。控制器负责平台符号映射，macOS 发送完整开始/变化/结束手势；amount 在 macOS 是像素请求量，在 Windows 是滚轮单位（120 为一格，最大 32767），实际距离由应用决定。不要自行按自然滚动或 Mos 设置取反，不要更改用户设置或退出滚轮工具。
    - 工具返回 ok 只代表已发送事件。等待动画/界面更新稳定后重新截图或读取相同范围的快照，确认目标容器实际移动；不变时检查容器命中、边界、方向，再判断后台投递是否无效，禁止在同一位置重复同一无效参数。必要时反向小幅试滚，并记录该窗口的实际方向。点击条目后，也必须核对选中状态和详情标题，不能先宣称选中成功再读取旧详情。
@@ -320,6 +322,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	)
 
 	// Serialize CLI segments and retain the first user foreground PID until it is returned.
+	platform := s.manager.Platform()
 	var focusMu sync.Mutex
 	var previousPid int64
 
@@ -384,7 +387,11 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		journal.Record("focus_restore", map[string]any{"pid": previousPid, "exit_code": res.ExitCode, "timed_out": res.TimedOut, "success": restoreErr == nil && res.ExitCode == 0 && !res.TimedOut})
 		if restoreErr != nil || res.ExitCode != 0 || res.TimedOut {
 			s.logger.Warn("failed to return desktop focus", "pid", previousPid, "error", restoreErr, "exit_code", res.ExitCode)
-			output.Summary += fmt.Sprintf("\n焦点自动归还失败；请执行 mac-ctl restore-focus --pid %d。", previousPid)
+			cliName := "mac-ctl"
+			if platform == "windows" {
+				cliName = "win-ctl"
+			}
+			output.Summary += fmt.Sprintf("\n焦点自动归还失败；请执行 %s restore-focus --pid %d。", cliName, previousPid)
 		}
 	}()
 
@@ -437,7 +444,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		focusMu.Lock()
 		defer focusMu.Unlock()
 		res, cliErr := s.manager.executeCLI(execCtx, bin, cliInput, screenshotDir, shotSeq)
-		if s.manager.Platform() == "darwin" {
+		if platform == "darwin" || platform == "windows" {
 			args, validationErr := validateSubagentCLIArgs(cliInput.Args)
 			if validationErr == nil {
 				if strings.EqualFold(strings.TrimSpace(args[0]), "restore-focus") {
@@ -834,8 +841,8 @@ func (s *subagentService) attachScreenshotVision(
 }
 
 // parseDesktopScreenshotMeta extracts logical window dimensions and window
-// metadata from both Windows win-ctl JSON output and macOS mac-ctl compact text
-// output so both 1x and --retina HiDPI captures map accurately to window logical px.
+// metadata from mac-ctl and win-ctl compact text or legacy win-ctl JSON, so
+// both 1x and --retina HiDPI captures map accurately to window logical px.
 func parseDesktopScreenshotMeta(stdout string, args []string) desktopScreenshotMeta {
 	var meta desktopScreenshotMeta
 	for _, a := range args {
@@ -884,7 +891,7 @@ func parseDesktopScreenshotMeta(stdout string, args []string) desktopScreenshotM
 			return meta
 		}
 	}
-	// macOS compact text format:
+	// Compact text format shared by mac-ctl and win-ctl:
 	// "ok screenshot wid=88 1600x1200 logical=800x600 method=screencapturekit path=... annotated=true grid=true"
 	// or action line: "ok click [ax] wid=88: ... | screenshot=..."
 	for _, tok := range strings.Fields(trimmed) {

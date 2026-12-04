@@ -35,7 +35,13 @@ pub struct WindowInfo {
     pub bounds: RectDTO,
     pub bundle_id: String,
     pub is_frontmost: bool,
+    #[serde(default)]
+    pub is_hidden: bool,
+    #[serde(default)]
+    pub is_minimized: bool,
     pub is_on_screen: bool,
+    #[serde(default)]
+    pub is_other_desktop: bool,
     pub pid: u32,
     pub title: String,
     pub window_id: u64,
@@ -51,6 +57,18 @@ pub struct DoctorResult {
     pub os_version: String,
     pub platform: String,
     pub screen_recording: bool,
+    #[serde(default)]
+    pub screen_locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningAppInfo {
+    pub pid: u32,
+    pub name: String,
+    pub bundle_id: String,
+    pub is_hidden: bool,
+    pub is_tray: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +76,8 @@ pub struct DoctorResult {
 pub struct AxNode {
     pub actions: Vec<String>,
     pub ax_path: Vec<usize>,
+    #[serde(default)]
+    pub depth: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub enabled: bool,
@@ -83,6 +103,13 @@ pub struct SnapshotResult {
     pub note: Option<String>,
     pub truncated: bool,
     pub window: WindowInfo,
+}
+
+#[derive(Debug, Default)]
+pub struct SnapshotFormatOptions {
+    pub with_bounds: bool,
+    pub query: Option<String>,
+    pub previous: Option<SnapshotResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -113,6 +140,8 @@ pub struct ActionResult {
     pub detail: String,
     pub mode: ExecutionMode,
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_pid: Option<u32>,
     pub restored_focus: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot_path: Option<String>,
@@ -225,19 +254,6 @@ impl fmt::Display for CtlError {
 impl std::error::Error for CtlError {}
 
 pub type CtlResult<T> = Result<T, CtlError>;
-
-/// Serializes any Serialize value with sorted object keys (deterministic JSON output).
-pub fn to_json_string<T: Serialize>(value: &T, pretty: bool) -> CtlResult<String> {
-    let val = serde_json::to_value(value)
-        .map_err(|e| CtlError::new("encode_error", format!("JSON 编码失败：{e}")))?;
-    let sorted = sort_json_value(val);
-    let res = if pretty {
-        serde_json::to_string_pretty(&sorted)
-    } else {
-        serde_json::to_string(&sorted)
-    };
-    res.map_err(|e| CtlError::new("encode_error", format!("JSON 序列化失败：{e}")))
-}
 
 pub fn sort_json_value(val: serde_json::Value) -> serde_json::Value {
     match val {

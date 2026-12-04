@@ -1,12 +1,19 @@
-use crate::models::{CtlError, CtlResult, WindowInfo};
-use crate::window_manager::{hwnd_from_id, physical_window_rect, window_dpi_scale};
+use crate::models::{CtlError, CtlResult, RequestedMode, WindowInfo};
+use crate::window_manager::{
+    hwnd_from_id, id_from_hwnd, is_window_cloaked, physical_window_rect, raw_window_rect,
+    require_unlocked_session, window_dpi_scale, window_pid,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_ADD,
@@ -18,13 +25,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE,
-    ChildWindowFromPointEx, GCL_STYLE, GetClassLongW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowThreadProcessId, IsIconic, PostMessageW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOW, SetCursorPos,
-    SetForegroundWindow, ShowWindow, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_RBUTTONUP,
+    ChildWindowFromPointEx, EnumWindows, GCL_STYLE, GUITHREADINFO, GW_HWNDPREV, GWL_EXSTYLE,
+    GetClassLongW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SET_WINDOW_POS_FLAGS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SetCursorPos, SetForegroundWindow, SetWindowPos, WM_CHAR,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
 };
+use windows::core::BOOL;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedKeystroke {
@@ -156,69 +166,344 @@ pub fn logical_to_physical_screen(window: &WindowInfo, rx: f64, ry: f64) -> (i32
     }
 }
 
-/// Temporarily activates the target window, executes `body`, and optionally restores
-/// the previous foreground window and mouse cursor position.
-pub fn with_temporary_activation<F>(
-    window: &WindowInfo,
-    restore_focus: bool,
-    body: F,
-) -> CtlResult<bool>
-where
-    F: FnOnce() -> CtlResult<()>,
-{
-    let target_hwnd = hwnd_from_id(window.window_id);
-    let prev_fg = unsafe { GetForegroundWindow() };
-    let mut prev_cursor = POINT::default();
-    let has_cursor = unsafe { GetCursorPos(&mut prev_cursor).is_ok() };
-
-    let was_different = !prev_fg.0.is_null() && prev_fg != target_hwnd;
-
-    bring_window_to_front(target_hwnd, window.pid);
-    thread::sleep(Duration::from_millis(120));
-
-    let res = body();
-
-    let mut restored = false;
-    if has_cursor {
-        unsafe {
-            let _ = SetCursorPos(prev_cursor.x, prev_cursor.y);
-        }
-    }
-    if restore_focus && was_different {
-        thread::sleep(Duration::from_millis(50));
-        bring_window_to_front(prev_fg, 0);
-        restored = true;
-    }
-
-    res?;
-    Ok(restored)
+pub(crate) fn windows_ahead(hwnd: HWND) -> impl Iterator<Item = HWND> {
+    let mut visited = HashSet::from([id_from_hwnd(hwnd)]);
+    std::iter::successors(Some(hwnd), |&current| unsafe {
+        GetWindow(current, GW_HWNDPREV).ok()
+    })
+    .skip(1)
+    // Windows can reorder during the walk and lead back to an already visited handle.
+    .take_while(move |&window| visited.insert(id_from_hwnd(window)))
 }
 
-fn bring_window_to_front(hwnd: HWND, pid: u32) {
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+pub(crate) fn lowest_displaced_cover(
+    z_order_top_to_bottom: &[u64],
+    target: u64,
+    covers_bottom_to_top: &[u64],
+) -> Option<u64> {
+    let target_index = z_order_top_to_bottom.iter().position(|&id| id == target)?;
+    let behind_target = &z_order_top_to_bottom[target_index + 1..];
+    if covers_bottom_to_top
+        .iter()
+        .any(|cover| behind_target.contains(cover))
+    {
+        return covers_bottom_to_top
+            .iter()
+            .copied()
+            .find(|cover| z_order_top_to_bottom.contains(cover));
+    }
+    None
+}
+
+pub(crate) struct CoverZOrderGuard {
+    target_id: u64,
+    covers_bottom_to_top: Vec<u64>,
+}
+
+impl CoverZOrderGuard {
+    pub(crate) fn capture(target: HWND) -> Self {
+        let mut covers_bottom_to_top = Vec::new();
+        if let Some(target_rect) = raw_window_rect(target) {
+            covers_bottom_to_top.extend(
+                windows_ahead(target)
+                    .filter(|&window| {
+                        (unsafe {
+                            IsWindowVisible(window).as_bool()
+                                && !IsIconic(window).as_bool()
+                                && (GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0)
+                                    == 0
+                        }) && raw_window_rect(window).is_some_and(|rect| {
+                            rect.left.max(target_rect.left) < rect.right.min(target_rect.right)
+                                && rect.top.max(target_rect.top)
+                                    < rect.bottom.min(target_rect.bottom)
+                        }) && !is_window_cloaked(window)
+                    })
+                    .map(id_from_hwnd),
+            );
         }
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
+        Self {
+            target_id: id_from_hwnd(target),
+            covers_bottom_to_top,
         }
-        let cur_tid = GetCurrentThreadId();
-        let fg_hwnd = GetForegroundWindow();
-        let fg_tid = if !fg_hwnd.0.is_null() {
-            GetWindowThreadProcessId(fg_hwnd, None)
-        } else {
-            0
+    }
+
+    pub(crate) fn guard<T>(&self, body: impl FnOnce() -> T) -> T {
+        if self.covers_bottom_to_top.is_empty() {
+            return body();
+        }
+
+        thread::scope(|scope| {
+            let (stop, stopped) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                while stopped.recv_timeout(Duration::from_millis(4))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    self.restore_async();
+                }
+            });
+            let result = body();
+            // Disconnecting wakes the watchdog before the scope joins it, including on unwind.
+            drop(stop);
+            result
+        })
+    }
+
+    fn restore_async(&self) {
+        // The UIA call may be waiting on the target's input thread.
+        self.restore_z_order(SWP_ASYNCWINDOWPOS);
+    }
+
+    fn restore_z_order(&self, flags: SET_WINDOW_POS_FLAGS) {
+        unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+            unsafe { &mut *(data.0 as *mut Vec<u64>) }.push(id_from_hwnd(hwnd));
+            true.into()
+        }
+
+        let mut order = Vec::new();
+        if unsafe { EnumWindows(Some(collect), LPARAM(&mut order as *mut Vec<u64> as isize)) }
+            .is_ok()
+            && let Some(cover) =
+                lowest_displaced_cover(&order, self.target_id, &self.covers_bottom_to_top)
+        {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd_from_id(self.target_id),
+                    Some(hwnd_from_id(cover)),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | flags,
+                );
+            }
+        }
+    }
+
+    fn wait_and_restore(&self, duration: Duration) {
+        if self.covers_bottom_to_top.is_empty() {
+            thread::sleep(duration);
+            return;
+        }
+        let deadline = Instant::now() + duration;
+        loop {
+            self.restore_z_order(SET_WINDOW_POS_FLAGS::default());
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+
+    pub(crate) fn restore(mut self) {
+        self.settle();
+        self.covers_bottom_to_top.clear();
+    }
+
+    fn settle(&self) {
+        if !self.covers_bottom_to_top.is_empty() {
+            // UIA Invoke can return before a native button processes its posted BM_CLICK.
+            self.wait_and_restore(Duration::from_millis(25));
+        }
+    }
+}
+
+impl Drop for CoverZOrderGuard {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+pub fn focus_return_pid(
+    mode: RequestedMode,
+    previous_pid: Option<u32>,
+    target_pid: u32,
+    current_pid: Option<u32>,
+) -> Option<u32> {
+    previous_pid.filter(|&pid| {
+        mode == RequestedMode::Activate
+            && pid > 0
+            && pid != target_pid
+            && current_pid == Some(target_pid)
+    })
+}
+
+pub struct FocusReturn {
+    previous_hwnd: HWND,
+    previous_pid: Option<u32>,
+    target_pid: u32,
+    completed: bool,
+}
+
+impl FocusReturn {
+    pub fn capture(target_pid: u32) -> Self {
+        let previous_hwnd = unsafe { GetForegroundWindow() };
+        let previous_pid = window_pid(previous_hwnd).filter(|&pid| pid != target_pid);
+        if let Some(pid) = previous_pid {
+            cache_focus_window(pid, previous_hwnd);
+        }
+        Self {
+            previous_hwnd,
+            previous_pid,
+            target_pid,
+            completed: false,
+        }
+    }
+
+    fn return_pid(&self) -> Option<u32> {
+        focus_return_pid(
+            RequestedMode::Activate,
+            self.previous_pid,
+            self.target_pid,
+            window_pid(unsafe { GetForegroundWindow() }),
+        )
+    }
+
+    fn restore(&self) -> bool {
+        let Some(pid) = self.return_pid() else {
+            return false;
         };
+        if !is_visible_window_of_pid(self.previous_hwnd, pid) || self.return_pid() != Some(pid) {
+            return false;
+        }
+        bring_window_to_front(self.previous_hwnd, pid);
+        wait_for_foreground(self.previous_hwnd, Duration::from_millis(300))
+    }
+
+    pub fn finish(mut self, restore_focus: bool) -> (bool, Option<u32>) {
+        let restored = restore_focus && self.restore();
+        self.completed = true;
+        (restored, if restored { None } else { self.return_pid() })
+    }
+}
+
+impl Drop for FocusReturn {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.restore();
+        }
+    }
+}
+
+fn focus_cache_path(pid: u32) -> PathBuf {
+    std::env::temp_dir()
+        .join("win-ctl")
+        .join(format!("focus-pid-{pid}.json"))
+}
+
+fn cache_focus_window(pid: u32, hwnd: HWND) {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let path = focus_cache_path(pid);
+    let temp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+    ));
+    let result = std::fs::create_dir_all(path.parent().expect("cache directory"))
+        .and_then(|()| {
+            std::fs::write(
+                &temp,
+                serde_json::json!({"windowId": id_from_hwnd(hwnd)}).to_string(),
+            )
+        })
+        .and_then(|()| std::fs::rename(&temp, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+}
+
+pub fn is_visible_window_of_pid(hwnd: HWND, pid: u32) -> bool {
+    (unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() })
+        && window_pid(hwnd) == Some(pid)
+}
+
+pub fn cached_focus_window(pid: u32) -> Option<HWND> {
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(focus_cache_path(pid)).ok()?).ok()?;
+    let id = json.get("windowId")?.as_u64()?;
+    let hwnd = hwnd_from_id(id);
+    (id_from_hwnd(hwnd) == id && is_visible_window_of_pid(hwnd, pid)).then_some(hwnd)
+}
+
+fn wait_for_foreground(hwnd: HWND, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn require_foreground(window: &WindowInfo) -> CtlResult<()> {
+    require_unlocked_session()?;
+    let hwnd = hwnd_from_id(window.window_id);
+    if unsafe { GetForegroundWindow() != hwnd || IsIconic(hwnd).as_bool() }
+        || !is_visible_window_of_pid(hwnd, window.pid)
+        || is_window_cloaked(hwnd)
+    {
+        return Err(CtlError::new(
+            "activation_failed",
+            "目标窗口不在前台；未继续发送输入事件。",
+        ));
+    }
+    Ok(())
+}
+
+/// Keep the previous foreground window guarded through input and post-action work.
+pub fn with_temporary_activation(
+    window: &WindowInfo,
+    restore_focus: bool,
+    cross_desktop_focus: Option<FocusReturn>,
+    body: impl FnOnce() -> CtlResult<()>,
+) -> CtlResult<(bool, Option<u32>)> {
+    let target = hwnd_from_id(window.window_id);
+    let already_activated = cross_desktop_focus.is_some();
+    let focus = cross_desktop_focus.unwrap_or_else(|| FocusReturn::capture(window.pid));
+    if !already_activated && unsafe { GetForegroundWindow() } != target {
+        if is_visible_window_of_pid(target, window.pid) {
+            bring_window_to_front(target, window.pid);
+            if wait_for_foreground(target, Duration::from_millis(300)) {
+                // Allow the target to process its activation before injecting input.
+                thread::sleep(Duration::from_millis(120));
+            }
+        }
+    }
+    require_foreground(window)?;
+
+    let mut cursor = POINT::default();
+    let has_cursor = unsafe { GetCursorPos(&mut cursor).is_ok() };
+    let result = body();
+    if has_cursor {
+        unsafe {
+            let _ = SetCursorPos(cursor.x, cursor.y);
+        }
+    }
+    result?;
+    Ok(focus.finish(restore_focus))
+}
+
+pub fn bring_window_to_front(hwnd: HWND, pid: u32) -> bool {
+    unsafe {
+        if GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd).as_bool() {
+            return true;
+        }
+        let _ = AllowSetForegroundWindow(pid);
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
         let target_tid = GetWindowThreadProcessId(hwnd, None);
-        let attached_fg = fg_tid != 0 && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attached_target = target_tid != 0 && target_tid != cur_tid
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
             && AttachThreadInput(cur_tid, target_tid, true).as_bool();
 
         let _ = BringWindowToTop(hwnd);
-        let _ = SetForegroundWindow(hwnd);
+        let activated = SetForegroundWindow(hwnd).as_bool();
 
         if attached_target {
             let _ = AttachThreadInput(cur_tid, target_tid, false);
@@ -226,6 +511,7 @@ fn bring_window_to_front(hwnd: HWND, pid: u32) {
         if attached_fg {
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
+        activated
     }
 }
 
@@ -256,9 +542,26 @@ fn find_deepest_child(root: HWND, screen_x: i32, screen_y: i32) -> (HWND, POINT)
     }
 }
 
+fn resolve_keyboard_target(hwnd: HWND) -> HWND {
+    let mut gui_info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        if tid != 0 && GetGUIThreadInfo(tid, &mut gui_info).is_ok() {
+            let focus = gui_info.hwndFocus;
+            if !focus.0.is_null() && (focus == hwnd || IsChild(hwnd, focus).as_bool()) {
+                return focus;
+            }
+        }
+    }
+    hwnd
+}
+
 /// L2 background key press via PostMessageW (no activation).
 pub fn post_key_background(window: &WindowInfo, ks: &ParsedKeystroke) -> CtlResult<()> {
-    let hwnd = hwnd_from_id(window.window_id);
+    let hwnd = resolve_keyboard_target(hwnd_from_id(window.window_id));
     unsafe {
         if ks.ctrl {
             let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_CONTROL.0 as usize), LPARAM(0));
@@ -295,7 +598,7 @@ pub fn post_key_background(window: &WindowInfo, ks: &ParsedKeystroke) -> CtlResu
 
 /// L2 background Unicode text typing via WM_CHAR.
 pub fn post_unicode_text_background(window: &WindowInfo, text: &str) -> CtlResult<()> {
-    let hwnd = hwnd_from_id(window.window_id);
+    let hwnd = resolve_keyboard_target(hwnd_from_id(window.window_id));
     unsafe {
         for ch in text.chars() {
             if ch == '\n' {
@@ -332,12 +635,13 @@ pub fn split_scroll_deltas(total: i32, max_steps: i32) -> Vec<i32> {
 }
 
 /// L2 background mouse click via PostMessageW to deepest child window at (rx, ry).
-pub fn post_mouse_click_background(
+pub(crate) fn post_mouse_click_background(
     window: &WindowInfo,
     rx: f64,
     ry: f64,
     right_button: bool,
     double_click: bool,
+    covers: &CoverZOrderGuard,
 ) -> CtlResult<()> {
     let hwnd = hwnd_from_id(window.window_id);
     let (sx, sy) = logical_to_physical_screen(window, rx, ry);
@@ -353,11 +657,11 @@ pub fn post_mouse_click_background(
         // Send WM_MOUSEMOVE first so frameworks like GPUI/Electron/Qt update internal
         // hover/cursor state before handling button down/up in the background.
         let _ = PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), lp);
-        thread::sleep(Duration::from_millis(15));
+        covers.wait_and_restore(Duration::from_millis(15));
 
         PostMessageW(Some(target), down_msg, wparam, lp)
             .map_err(|e| CtlError::new("internal_error", format!("PostMessageW click 失败：{e}")))?;
-        thread::sleep(Duration::from_millis(40));
+        covers.wait_and_restore(Duration::from_millis(40));
         let _ = PostMessageW(Some(target), up_msg, WPARAM(0), lp);
         if double_click {
             // Windows classes without CS_DBLCLKS (such as GPUI) track double-clicks from
@@ -368,13 +672,13 @@ pub fn post_mouse_click_background(
             } else {
                 down_msg
             };
-            thread::sleep(Duration::from_millis(40));
+            covers.wait_and_restore(Duration::from_millis(40));
             let _ = PostMessageW(Some(target), second_down, wparam, lp);
-            thread::sleep(Duration::from_millis(40));
+            covers.wait_and_restore(Duration::from_millis(40));
             let _ = PostMessageW(Some(target), up_msg, WPARAM(0), lp);
         }
     }
-    thread::sleep(Duration::from_millis(80));
+    covers.wait_and_restore(Duration::from_millis(80));
     Ok(())
 }
 
@@ -651,4 +955,31 @@ pub fn send_scroll_hid(window: &WindowInfo, rx: f64, ry: f64, dx: i32, dy: i32) 
     }
     thread::sleep(Duration::from_millis(80));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lowest_displaced_cover;
+
+    #[test]
+    fn target_behind_covers_needs_no_restoration() {
+        assert_eq!(lowest_displaced_cover(&[3, 2, 1], 1, &[2, 3]), None);
+    }
+
+    #[test]
+    fn target_above_single_cover_restores_behind_it() {
+        assert_eq!(lowest_displaced_cover(&[3, 1, 2], 1, &[2]), Some(2));
+    }
+
+    #[test]
+    fn target_above_multiple_covers_restores_behind_lowest_captured_cover() {
+        assert_eq!(lowest_displaced_cover(&[1, 3, 2], 1, &[2, 3]), Some(2));
+        assert_eq!(lowest_displaced_cover(&[1, 2, 3], 1, &[2, 3]), Some(2));
+        assert_eq!(lowest_displaced_cover(&[2, 1, 3], 1, &[2, 3]), Some(2));
+    }
+
+    #[test]
+    fn closed_cover_is_skipped_during_restoration() {
+        assert_eq!(lowest_displaced_cover(&[1, 3], 1, &[2, 3]), Some(3));
+    }
 }

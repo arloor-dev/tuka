@@ -58,8 +58,13 @@ const BLOCKED_APP_NAMES: &[&str] = &[
     "consent",
 ];
 
+#[cfg(test)]
 pub fn is_sensitive(window: &WindowInfo) -> bool {
-    let bid = window.bundle_id.trim().to_ascii_lowercase();
+    is_sensitive_app(&window.app_name, &window.bundle_id)
+}
+
+fn is_sensitive_app(app_name: &str, bundle_id: &str) -> bool {
+    let bid = bundle_id.trim().to_ascii_lowercase();
     let bid_stem = bid.strip_suffix(".exe").unwrap_or(&bid);
     for prefix in BLOCKED_BUNDLE_PREFIXES {
         if bid == *prefix
@@ -71,7 +76,7 @@ pub fn is_sensitive(window: &WindowInfo) -> bool {
         }
     }
 
-    let app = window.app_name.trim().to_ascii_lowercase();
+    let app = app_name.trim().to_ascii_lowercase();
     let app_stem = app.strip_suffix(".exe").unwrap_or(&app);
     for blocked in BLOCKED_APP_NAMES {
         if app == *blocked || app_stem == *blocked {
@@ -82,12 +87,20 @@ pub fn is_sensitive(window: &WindowInfo) -> bool {
 }
 
 pub fn check_allowed(window: &WindowInfo, allow_sensitive: bool) -> CtlResult<()> {
-    if !allow_sensitive && is_sensitive(window) {
+    check_allowed_app(&window.app_name, &window.bundle_id, allow_sensitive)
+}
+
+pub(crate) fn check_allowed_app(
+    app_name: &str,
+    bundle_id: &str,
+    allow_sensitive: bool,
+) -> CtlResult<()> {
+    if !allow_sensitive && is_sensitive_app(app_name, bundle_id) {
         return Err(CtlError::new(
             "blocked_sensitive_app",
             format!(
                 "出于安全策略，默认禁止操作敏感系统/密码应用：{} ({})。如确需操作请显式传入 --allow-sensitive。",
-                window.app_name, window.bundle_id
+                app_name, bundle_id
             ),
         ));
     }

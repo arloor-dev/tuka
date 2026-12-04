@@ -1,26 +1,31 @@
 use crate::accessibility;
-use crate::event_injector;
+use crate::event_injector::{self, CoverZOrderGuard};
 use crate::models::{
-    ActionOptions, ActionResult, CtlResult, DoctorResult, ExecutionMode, RequestedMode,
-    ScreenshotResult, SnapshotResult, ScrollInput, WindowInfo, WindowSelector,
+    ActionOptions, ActionResult, CtlError, CtlResult, DoctorResult, ExecutionMode, RequestedMode,
+    ScreenshotResult, ScrollInput, SnapshotResult, WindowInfo, WindowSelector,
 };
 use crate::overlay;
 use crate::safety;
 use crate::screen_capture;
+use crate::show::activate_other_desktop;
 use crate::window_manager;
 use std::thread;
 use std::time::Duration;
+use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Security::{
-    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 pub fn doctor() -> DoctorResult {
+    let screen_locked = window_manager::is_screen_locked();
     let uia_ok = accessibility::init_uia().is_ok();
     let is_elevated = check_process_elevated();
     let os_version = read_windows_version();
     let mut hints = Vec::new();
+    if screen_locked {
+        hints.push("当前 Windows 屏幕已锁定，辅助功能与输入投递不可用，请先解锁屏幕。".to_string());
+    }
     if !uia_ok {
         hints.push("UI Automation COM 初始化失败，请检查当前用户桌面会话权限。".to_string());
     }
@@ -31,10 +36,11 @@ pub fn doctor() -> DoctorResult {
         );
     }
     DoctorResult {
-        ok: uia_ok,
+        ok: uia_ok && !screen_locked,
         platform: "windows".to_string(),
         os_version,
         screen_recording: true,
+        screen_locked,
         accessibility: uia_ok,
         is_elevated,
         hints,
@@ -63,16 +69,41 @@ fn check_process_elevated() -> bool {
 }
 
 fn read_windows_version() -> String {
-    if let Ok(out) = std::process::Command::new("cmd.exe")
-        .args(["/c", "ver"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !text.is_empty() {
-            return text;
-        }
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    if unsafe { RtlGetVersion(&mut version).is_ok() } {
+        return format!(
+            "Windows {}.{}.{}",
+            version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber
+        );
     }
     "Windows".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_windows_version;
+
+    #[test]
+    fn windows_version_is_clean_ascii() {
+        let version = read_windows_version();
+        assert!(
+            version.is_ascii() && !version.contains('\u{fffd}'),
+            "{version:?}"
+        );
+        let components: Vec<_> = version
+            .strip_prefix("Windows ")
+            .unwrap()
+            .split('.')
+            .collect();
+        assert_eq!(components.len(), 3, "{version}");
+        assert!(
+            components.iter().all(|part| part.parse::<u32>().is_ok()),
+            "{version}"
+        );
+    }
 }
 
 pub fn list_windows(
@@ -84,16 +115,127 @@ pub fn list_windows(
     window_manager::list_windows(app, title, pid, include_offscreen)
 }
 
-pub fn snapshot(
+pub use crate::show::{restore_focus, show};
+
+pub fn require_visible(win: &WindowInfo) -> CtlResult<()> {
+    if win.is_hidden {
+        return Err(CtlError::new(
+            "window_hidden",
+            format!(
+                "窗口已隐藏；请先运行 show --window {} 或 show --app \"{}\"。",
+                win.window_id, win.app_name
+            ),
+        ));
+    }
+    if win.is_minimized {
+        return Err(CtlError::new(
+            "window_minimized",
+            format!("窗口已最小化；请先运行 show --window {}。", win.window_id),
+        ));
+    }
+    if win.is_other_desktop {
+        return Err(CtlError::new(
+            "window_other_desktop",
+            format!(
+                "窗口位于其他虚拟桌面；只读可直接 snapshot/screenshot，不需要 show。需要点击、滚动或输入时，使用 show --window {} --no-restore-focus 临时切换虚拟桌面，完成本段操作后用 restore-focus --pid <previousPid> 恢复原前台。",
+                win.window_id
+            ),
+        ));
+    }
+    if !win.is_on_screen {
+        return Err(CtlError::new(
+            "window_offscreen",
+            format!(
+                "窗口离屏；请先运行 show --window {} 或 show --app \"{}\"。",
+                win.window_id, win.app_name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_input(
+    selector: &WindowSelector,
+    opts: &ActionOptions,
+) -> CtlResult<(WindowInfo, Option<event_injector::FocusReturn>)> {
+    window_manager::require_unlocked_session()?;
+    let mut win = window_manager::resolve_window(selector)?;
+    safety::check_allowed(&win, opts.allow_sensitive)?;
+    let mut focus = None;
+    if win.is_other_desktop
+        && opts.mode == RequestedMode::Activate
+        && !win.is_hidden
+        && !win.is_minimized
+    {
+        focus = Some(event_injector::FocusReturn::capture(win.pid));
+        win = activate_other_desktop(&win)?;
+        safety::check_allowed(&win, opts.allow_sensitive)?;
+    }
+    require_visible(&win)?;
+    Ok((win, focus))
+}
+
+fn activated_action(
+    win: WindowInfo,
+    action: &str,
+    detail: String,
+    opts: &ActionOptions,
+    focus: Option<event_injector::FocusReturn>,
+    send: impl FnOnce(&WindowInfo) -> CtlResult<()>,
+) -> CtlResult<ActionResult> {
+    let mut screenshot_path = None;
+    let (restored_focus, previous_pid) =
+        event_injector::with_temporary_activation(&win, opts.restore_focus, focus, || {
+            send(&win)?;
+            screenshot_path = post_action_wait_and_capture(&win, opts)?;
+            Ok(())
+        })?;
+    Ok(ActionResult {
+        ok: true,
+        action: action.into(),
+        mode: ExecutionMode::Activated,
+        window: win,
+        detail,
+        restored_focus,
+        previous_pid,
+        screenshot_path,
+    })
+}
+
+fn background_result(
+    win: WindowInfo,
+    action: &str,
+    detail: String,
+    mode: ExecutionMode,
+    opts: &ActionOptions,
+    covers: CoverZOrderGuard,
+) -> CtlResult<ActionResult> {
+    covers.restore();
+    let screenshot_path = post_action_wait_and_capture(&win, opts)?;
+    Ok(ActionResult {
+        ok: true,
+        action: action.into(),
+        mode,
+        window: win,
+        detail,
+        restored_focus: false,
+        previous_pid: None,
+        screenshot_path,
+    })
+}
+
+pub fn snapshot_with_previous(
     selector: &WindowSelector,
     max_nodes: usize,
     max_depth: usize,
     include_static_text: bool,
     allow_sensitive: bool,
-) -> CtlResult<SnapshotResult> {
+) -> CtlResult<(SnapshotResult, Option<SnapshotResult>)> {
     let win = window_manager::resolve_window(selector)?;
     safety::check_allowed(&win, allow_sensitive)?;
-    accessibility::snapshot(&win, max_nodes, max_depth, include_static_text)
+    let previous = accessibility::load_snapshot(win.window_id);
+    let current = accessibility::snapshot(&win, max_nodes, max_depth, include_static_text)?;
+    Ok((current, previous))
 }
 
 pub fn screenshot(
@@ -123,72 +265,58 @@ pub fn click_ref(
     double_click: bool,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let win = window_manager::resolve_window(selector)?;
-    safety::check_allowed(&win, opts.allow_sensitive)?;
+    let (win, focus) = prepare_input(selector, opts)?;
     let (el, node) = accessibility::resolve_ref(&win, node_ref)?;
 
     let cx = node.frame.center_x();
     let cy = node.frame.center_y();
     overlay::notify_click(&win, cx, cy, Some(&node.frame), right_button, double_click);
-    let label = node
-        .title
-        .as_deref()
-        .or(node.description.as_deref())
-        .unwrap_or("");
-
-    let (mode, restored, detail) =
-        if !right_button && !double_click && opts.mode != RequestedMode::Activate {
-            if accessibility::perform_press(&el) {
-                (
-                    ExecutionMode::Ax,
-                    false,
-                    format!("UIA Invoke {} ({} {})", node.node_ref, node.role, label),
-                )
-            } else {
-                // In both `auto` and `background` modes, fall back to L2 non-activating
-                // PostMessageW click instead of stealing foreground focus.
-                event_injector::post_mouse_click_background(&win, cx, cy, false, false)?;
-                (
-                    ExecutionMode::PidEvent,
-                    false,
-                    format!(
-                        "background click {} at ({}, {})",
-                        node.node_ref, cx as i32, cy as i32
-                    ),
-                )
+    let position = format!("{} at ({}, {})", node.node_ref, cx as i32, cy as i32);
+    if opts.mode == RequestedMode::Activate {
+        return activated_action(
+            win,
+            "click",
+            format!("click {position}"),
+            opts,
+            focus,
+            |win| event_injector::send_mouse_click_hid(win, cx, cy, right_button, double_click),
+        );
+    }
+    let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
+    if !right_button && !double_click {
+        let detail = match opts.mode {
+            RequestedMode::Background
+                if covers.guard(|| accessibility::perform_select_row(&el)) =>
+            {
+                Some(format!("UIA Select {}", node.node_ref))
             }
-        } else if opts.mode == RequestedMode::Activate {
-            let restored =
-                event_injector::with_temporary_activation(&win, opts.restore_focus, || {
-                    event_injector::send_mouse_click_hid(&win, cx, cy, right_button, double_click)
-                })?;
-            (
-                ExecutionMode::Activated,
-                restored,
-                format!("click {} at ({}, {})", node.node_ref, cx as i32, cy as i32),
-            )
-        } else {
-            event_injector::post_mouse_click_background(&win, cx, cy, right_button, double_click)?;
-            (
-                ExecutionMode::PidEvent,
-                false,
-                format!(
-                    "background click {} at ({}, {})",
-                    node.node_ref, cx as i32, cy as i32
-                ),
-            )
+            RequestedMode::Auto if covers.guard(|| accessibility::perform_press(&el)) => {
+                let label = node
+                    .title
+                    .as_deref()
+                    .or(node.description.as_deref())
+                    .unwrap_or("");
+                Some(format!(
+                    "UIA Press {} ({} {})",
+                    node.node_ref, node.role, label
+                ))
+            }
+            _ => None,
         };
+        if let Some(detail) = detail {
+            return background_result(win, "click", detail, ExecutionMode::Ax, opts, covers);
+        }
+    }
 
-    let shot_path = post_action_wait_and_capture(&win, opts)?;
-    Ok(ActionResult {
-        ok: true,
-        action: "click".to_string(),
-        mode,
-        window: win,
-        detail,
-        restored_focus: restored,
-        screenshot_path: shot_path,
-    })
+    event_injector::post_mouse_click_background(&win, cx, cy, right_button, double_click, &covers)?;
+    background_result(
+        win,
+        "click",
+        format!("background click {position}"),
+        ExecutionMode::PidEvent,
+        opts,
+        covers,
+    )
 }
 
 pub fn click_coords(
@@ -199,30 +327,27 @@ pub fn click_coords(
     double_click: bool,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let win = window_manager::resolve_window(selector)?;
-    safety::check_allowed(&win, opts.allow_sensitive)?;
+    let (win, focus) = prepare_input(selector, opts)?;
     overlay::notify_click(&win, rx, ry, None, right_button, double_click);
+    let detail = format!("click rel({}, {})", rx as i32, ry as i32);
 
-    let (mode, restored) = if opts.mode == RequestedMode::Activate {
-        let restored = event_injector::with_temporary_activation(&win, opts.restore_focus, || {
-            event_injector::send_mouse_click_hid(&win, rx, ry, right_button, double_click)
-        })?;
-        (ExecutionMode::Activated, restored)
-    } else {
-        event_injector::post_mouse_click_background(&win, rx, ry, right_button, double_click)?;
-        (ExecutionMode::PidEvent, false)
-    };
-
-    let shot_path = post_action_wait_and_capture(&win, opts)?;
-    Ok(ActionResult {
-        ok: true,
-        action: "click".to_string(),
-        mode,
-        window: win,
-        detail: format!("click rel({}, {})", rx as i32, ry as i32),
-        restored_focus: restored,
-        screenshot_path: shot_path,
-    })
+    if opts.mode == RequestedMode::Activate {
+        return activated_action(win, "click", detail, opts, focus, |win| {
+            event_injector::send_mouse_click_hid(win, rx, ry, right_button, double_click)
+        });
+    }
+    let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
+    if !right_button
+        && !double_click
+        && let Some(hit_desc) = covers.guard(|| {
+            accessibility::perform_press_at(&win, rx, ry, opts.mode == RequestedMode::Background)
+        })
+    {
+        let detail = format!("UIA Press rel({}, {}) -> {hit_desc}", rx as i32, ry as i32);
+        return background_result(win, "click", detail, ExecutionMode::Ax, opts, covers);
+    }
+    event_injector::post_mouse_click_background(&win, rx, ry, right_button, double_click, &covers)?;
+    background_result(win, "click", detail, ExecutionMode::PidEvent, opts, covers)
 }
 
 pub fn fill_ref(
@@ -231,53 +356,50 @@ pub fn fill_ref(
     text: &str,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let win = window_manager::resolve_window(selector)?;
-    safety::check_allowed(&win, opts.allow_sensitive)?;
+    let (win, focus) = prepare_input(selector, opts)?;
     let (el, node) = accessibility::resolve_ref(&win, node_ref)?;
 
     let cx = node.frame.center_x();
     let cy = node.frame.center_y();
     overlay::notify_fill(&win, cx, cy, Some(&node.frame));
     let count = text.chars().count();
+    let target = format!("{} ({count} chars)", node.node_ref);
 
-    let (mode, restored, detail) = if opts.mode != RequestedMode::Activate
-        && accessibility::perform_fill(&el, text)
-    {
-        (
+    if opts.mode == RequestedMode::Activate {
+        return activated_action(
+            win,
+            "fill",
+            format!("fallback click+type {target}"),
+            opts,
+            focus,
+            |win| {
+                event_injector::send_mouse_click_hid(win, cx, cy, false, false)?;
+                event_injector::require_foreground(win)?;
+                event_injector::send_unicode_text_hid(text)
+            },
+        );
+    }
+    let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
+    if covers.guard(|| accessibility::perform_fill(&el, text)) {
+        return background_result(
+            win,
+            "fill",
+            format!("UIA SetValue {target}"),
             ExecutionMode::Ax,
-            false,
-            format!("UIA SetValue {} ({count} chars)", node.node_ref),
-        )
-    } else if opts.mode == RequestedMode::Activate {
-        let restored = event_injector::with_temporary_activation(&win, opts.restore_focus, || {
-            event_injector::send_mouse_click_hid(&win, cx, cy, false, false)?;
-            event_injector::send_unicode_text_hid(text)
-        })?;
-        (
-            ExecutionMode::Activated,
-            restored,
-            format!("fallback click+type {} ({count} chars)", node.node_ref),
-        )
-    } else {
-        event_injector::post_mouse_click_background(&win, cx, cy, false, false)?;
-        event_injector::post_unicode_text_background(&win, text)?;
-        (
-            ExecutionMode::PidEvent,
-            false,
-            format!("background click+type {} ({count} chars)", node.node_ref),
-        )
-    };
-
-    let shot_path = post_action_wait_and_capture(&win, opts)?;
-    Ok(ActionResult {
-        ok: true,
-        action: "fill".to_string(),
-        mode,
-        window: win,
-        detail,
-        restored_focus: restored,
-        screenshot_path: shot_path,
-    })
+            opts,
+            covers,
+        );
+    }
+    event_injector::post_mouse_click_background(&win, cx, cy, false, false, &covers)?;
+    event_injector::post_unicode_text_background(&win, text)?;
+    background_result(
+        win,
+        "fill",
+        format!("background click+type {target}"),
+        ExecutionMode::PidEvent,
+        opts,
+        covers,
+    )
 }
 
 pub fn key(
@@ -285,41 +407,25 @@ pub fn key(
     combo: &str,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let win = window_manager::resolve_window(selector)?;
-    safety::check_allowed(&win, opts.allow_sensitive)?;
+    let (win, focus) = prepare_input(selector, opts)?;
     let ks = event_injector::parse_keystroke(combo)?;
     overlay::notify_key(&win, combo);
+    let detail = format!("key {combo}");
 
-    // On Windows, modifier combos (Ctrl+B, Alt+F4, etc.) are checked via GetKeyState by
-    // most apps, so PostMessageW ignores them unless activated. In `auto` mode: plain keys
-    // use L2 background PostMessageW, while modifier combos use L3 brief activation + focus
-    // restore; `--mode background` always forces L2 PostMessageW.
+    // Modifier combos typically rely on GetKeyState and need real keyboard input in auto mode.
     let use_activated = match opts.mode {
         RequestedMode::Activate => true,
         RequestedMode::Background => false,
         RequestedMode::Auto => ks.has_modifiers(),
     };
-
-    let (mode, restored) = if use_activated {
-        let restored = event_injector::with_temporary_activation(&win, opts.restore_focus, || {
+    if use_activated {
+        return activated_action(win, "key", detail, opts, focus, |_| {
             event_injector::send_key_hid(&ks)
-        })?;
-        (ExecutionMode::Activated, restored)
-    } else {
-        event_injector::post_key_background(&win, &ks)?;
-        (ExecutionMode::PidEvent, false)
-    };
-
-    let shot_path = post_action_wait_and_capture(&win, opts)?;
-    Ok(ActionResult {
-        ok: true,
-        action: "key".to_string(),
-        mode,
-        window: win,
-        detail: format!("key {combo}"),
-        restored_focus: restored,
-        screenshot_path: shot_path,
-    })
+        });
+    }
+    let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
+    event_injector::post_key_background(&win, &ks)?;
+    background_result(win, "key", detail, ExecutionMode::PidEvent, opts, covers)
 }
 
 pub fn type_text(
@@ -327,31 +433,18 @@ pub fn type_text(
     text: &str,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let win = window_manager::resolve_window(selector)?;
-    safety::check_allowed(&win, opts.allow_sensitive)?;
+    let (win, focus) = prepare_input(selector, opts)?;
     overlay::notify_type(&win);
-    let count = text.chars().count();
+    let detail = format!("type {} chars", text.chars().count());
 
-    let (mode, restored) = if opts.mode == RequestedMode::Activate {
-        let restored = event_injector::with_temporary_activation(&win, opts.restore_focus, || {
+    if opts.mode == RequestedMode::Activate {
+        return activated_action(win, "type", detail, opts, focus, |_| {
             event_injector::send_unicode_text_hid(text)
-        })?;
-        (ExecutionMode::Activated, restored)
-    } else {
-        event_injector::post_unicode_text_background(&win, text)?;
-        (ExecutionMode::PidEvent, false)
-    };
-
-    let shot_path = post_action_wait_and_capture(&win, opts)?;
-    Ok(ActionResult {
-        ok: true,
-        action: "type".to_string(),
-        mode,
-        window: win,
-        detail: format!("type {count} chars"),
-        restored_focus: restored,
-        screenshot_path: shot_path,
-    })
+        });
+    }
+    let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
+    event_injector::post_unicode_text_background(&win, text)?;
+    background_result(win, "type", detail, ExecutionMode::PidEvent, opts, covers)
 }
 
 pub fn scroll(
@@ -361,31 +454,22 @@ pub fn scroll(
     input: &ScrollInput,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
+    let (win, focus) = prepare_input(selector, opts)?;
     let (dx, dy) = (input.dx, input.dy);
-    let win = window_manager::resolve_window(selector)?;
-    safety::check_allowed(&win, opts.allow_sensitive)?;
     overlay::notify_scroll(&win, rx, ry, dx, dy);
+    let detail = format!(
+        "scroll rel({}, {}) direction={} amount={}",
+        rx as i32, ry as i32, input.direction, input.amount
+    );
 
-    let (mode, restored) = if opts.mode == RequestedMode::Activate {
-        let restored = event_injector::with_temporary_activation(&win, opts.restore_focus, || {
-            event_injector::send_scroll_hid(&win, rx, ry, dx, dy)
-        })?;
-        (ExecutionMode::Activated, restored)
-    } else {
-        event_injector::post_scroll_background(&win, rx, ry, dx, dy)?;
-        (ExecutionMode::PidEvent, false)
-    };
-
-    let shot_path = post_action_wait_and_capture(&win, opts)?;
-    Ok(ActionResult {
-        ok: true,
-        action: "scroll".to_string(),
-        mode,
-        window: win,
-        detail: format!("scroll rel({}, {}) direction={} amount={}", rx as i32, ry as i32, input.direction, input.amount),
-        restored_focus: restored,
-        screenshot_path: shot_path,
-    })
+    if opts.mode == RequestedMode::Activate {
+        return activated_action(win, "scroll", detail, opts, focus, |win| {
+            event_injector::send_scroll_hid(win, rx, ry, dx, dy)
+        });
+    }
+    let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
+    event_injector::post_scroll_background(&win, rx, ry, dx, dy)?;
+    background_result(win, "scroll", detail, ExecutionMode::PidEvent, opts, covers)
 }
 
 fn post_action_wait_and_capture(
@@ -408,7 +492,6 @@ fn post_action_wait_and_capture(
     } else {
         Vec::new()
     };
-    let shot =
-        screen_capture::capture_window(win, out_path, false, &nodes, opts.grid_screenshot)?;
+    let shot = screen_capture::capture_window(win, out_path, false, &nodes, opts.grid_screenshot)?;
     Ok(Some(shot.path))
 }
