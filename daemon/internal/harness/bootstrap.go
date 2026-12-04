@@ -641,7 +641,14 @@ func validateConfig(cfg Config) error {
 			return fmt.Errorf("duplicate model id %q", id)
 		}
 		seen[id] = struct{}{}
-		if strings.TrimSpace(modelCfg.APIKey) == "" {
+		if modelCfg.Provider == ProviderGemini {
+			if strings.TrimSpace(modelCfg.APIKey) == "" &&
+				strings.TrimSpace(modelCfg.Project) == "" &&
+				strings.TrimSpace(modelCfg.CredentialsFile) == "" &&
+				strings.TrimSpace(modelCfg.BaseURL) == "" {
+				return fmt.Errorf("model %q requires an API key, GCP project/credentials, or base URL", id)
+			}
+		} else if strings.TrimSpace(modelCfg.APIKey) == "" {
 			return fmt.Errorf("model %q API key is required", id)
 		}
 	}

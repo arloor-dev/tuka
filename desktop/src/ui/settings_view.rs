@@ -65,6 +65,12 @@ pub struct SettingsInputs {
     pub grok_key: Entity<InputState>,
     pub grok_base: Entity<InputState>,
     pub grok_model: Entity<InputState>,
+    pub gemini_key: Entity<InputState>,
+    pub gemini_model: Entity<InputState>,
+    pub gemini_project: Entity<InputState>,
+    pub gemini_location: Entity<InputState>,
+    pub gemini_credentials_file: Entity<InputState>,
+    pub gemini_base: Entity<InputState>,
 
     pub feishu_app_id: Entity<InputState>,
     pub feishu_app_secret: Entity<InputState>,
@@ -105,6 +111,25 @@ impl SettingsInputs {
             }),
             grok_base: cx.new(|cx| InputState::new(window, cx).placeholder("https://api.x.ai/v1")),
             grok_model: cx.new(|cx| InputState::new(window, cx).placeholder("grok-4.6")),
+            gemini_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Vertex AI API Key（留空保持现有密钥或走 GCP 项目凭证）")
+            }),
+            gemini_model: cx
+                .new(|cx| InputState::new(window, cx).placeholder("gemini-4-hydrogen")),
+            gemini_project: cx
+                .new(|cx| InputState::new(window, cx).placeholder("GCP Project ID（使用 ADC/服务账号时填写）")),
+            gemini_location: cx
+                .new(|cx| InputState::new(window, cx).placeholder("global")),
+            gemini_credentials_file: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("服务账号 JSON 路径（留空自动使用本机 gcloud ADC）")
+            }),
+            gemini_base: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("可选：自定义 Vertex AI Base URL（留空按 Location 自动推导）")
+            }),
 
             feishu_app_id: cx.new(|cx| InputState::new(window, cx).placeholder("cli_xxxxxxxx")),
             feishu_app_secret: cx.new(|cx| {
@@ -157,6 +182,21 @@ impl SettingsInputs {
         });
         self.grok_model.update(cx, |s, cx| {
             s.set_value(settings.grok.model.clone(), window, cx)
+        });
+        self.gemini_model.update(cx, |s, cx| {
+            s.set_value(settings.gemini.model.clone(), window, cx)
+        });
+        self.gemini_project.update(cx, |s, cx| {
+            s.set_value(settings.gemini.project.clone(), window, cx)
+        });
+        self.gemini_location.update(cx, |s, cx| {
+            s.set_value(settings.gemini.location.clone(), window, cx)
+        });
+        self.gemini_credentials_file.update(cx, |s, cx| {
+            s.set_value(settings.gemini.credentials_file.clone(), window, cx)
+        });
+        self.gemini_base.update(cx, |s, cx| {
+            s.set_value(settings.gemini.base_url.clone(), window, cx)
         });
         self.feishu_app_id.update(cx, |s, cx| {
             s.set_value(settings.feishu.app_id.clone(), window, cx)
@@ -259,7 +299,7 @@ pub fn render_models_panel<T: 'static>(
         .aria_label("默认对话模型选择")
         .gap_2()
         .items_center();
-    for prov in ["deepseek", "openai", "grok"] {
+    for prov in ["deepseek", "openai", "grok", "gemini"] {
         let active = selected_default_model == prov;
         let prov_s = prov.to_string();
         let mut btn = Button::new(named_id(SharedString::from(format!("dm:{prov}"))))
@@ -290,6 +330,22 @@ pub fn render_models_panel<T: 'static>(
     };
     let gr_hint = if settings.grok.has_api_key {
         format!("已配置 ({})", settings.grok.api_key_masked)
+    } else {
+        "未配置".into()
+    };
+    let gm_hint = if settings.gemini.has_api_key {
+        format!("已配置 API Key ({})", settings.gemini.api_key_masked)
+    } else if !settings.gemini.project.trim().is_empty() {
+        let loc = if settings.gemini.location.trim().is_empty() {
+            "global"
+        } else {
+            settings.gemini.location.trim()
+        };
+        format!("已配置 GCP 项目 ({} · {})", settings.gemini.project.trim(), loc)
+    } else if !settings.gemini.credentials_file.trim().is_empty() {
+        "已配置服务账号 JSON".into()
+    } else if !settings.gemini.base_url.trim().is_empty() {
+        "已配置自定义端点".into()
     } else {
         "未配置".into()
     };
@@ -413,6 +469,74 @@ pub fn render_models_panel<T: 'static>(
                 Some(InputContentType::Url),
                 cx,
             )),
+        )
+        .child(
+            render_section_card(
+                "models.gemini",
+                "Gemini (GCP Vertex AI)",
+                &format!("状态：{gm_hint} · 填写 Vertex AI API Key，或填写 GCP Project ID 配合本机 gcloud ADC / 服务账号 JSON"),
+                cx,
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(render_labeled_input(
+                        "models.gemini.key",
+                        "Vertex AI API Key（可选）",
+                        "Gemini Vertex AI API Key",
+                        &inputs.gemini_key,
+                        Some(InputContentType::Password),
+                        cx,
+                    ))
+                    .child(render_labeled_input(
+                        "models.gemini.model",
+                        "模型名",
+                        "Gemini 模型名",
+                        &inputs.gemini_model,
+                        None,
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(render_labeled_input(
+                        "models.gemini.project",
+                        "GCP Project ID",
+                        "GCP Project ID",
+                        &inputs.gemini_project,
+                        None,
+                        cx,
+                    ))
+                    .child(render_labeled_input(
+                        "models.gemini.location",
+                        "Location（默认 global）",
+                        "GCP Location",
+                        &inputs.gemini_location,
+                        None,
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(render_labeled_input(
+                        "models.gemini.credentials-file",
+                        "服务账号 / ADC JSON 路径（可选）",
+                        "GCP Credentials JSON 文件路径",
+                        &inputs.gemini_credentials_file,
+                        None,
+                        cx,
+                    ))
+                    .child(render_labeled_input(
+                        "models.gemini.base",
+                        "Base URL（可选）",
+                        "Gemini Vertex AI Base URL",
+                        &inputs.gemini_base,
+                        Some(InputContentType::Url),
+                        cx,
+                    )),
+            ),
         )
         .child(
             h_flex()

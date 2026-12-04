@@ -254,6 +254,12 @@ pub struct ProviderView {
     #[serde(default)]
     pub vision_model: String,
     #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub credentials_file: String,
+    #[serde(default)]
     pub max_input_tokens: i64,
     #[serde(default)]
     pub max_output_tokens: i32,
@@ -298,6 +304,8 @@ pub struct PublicSettings {
     pub openai: ProviderView,
     #[serde(default)]
     pub grok: ProviderView,
+    #[serde(default)]
+    pub gemini: ProviderView,
     #[serde(default)]
     pub feishu: FeishuSettingsView,
     #[serde(default)]
@@ -490,7 +498,7 @@ pub struct WorkspaceGitDiff {
 
 #[cfg(test)]
 mod tests {
-    use super::ModelsResponse;
+    use super::{ModelsResponse, PublicSettings};
 
     #[test]
     fn model_catalog_matches_daemon_object_response() {
@@ -499,7 +507,8 @@ mod tests {
             "defaultModel":"deepseek",
             "models":[
                 {"name":"deepseek","supportsImages":true,"supportsFiles":false},
-                {"name":"openai","supportsImages":true,"supportsFiles":true}
+                {"name":"openai","supportsImages":true,"supportsFiles":true},
+                {"name":"gemini","supportsImages":true,"supportsFiles":true}
             ]
         }"#,
         )
@@ -511,11 +520,35 @@ mod tests {
                 .iter()
                 .map(|m| m.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["deepseek", "openai"]
+            vec!["deepseek", "openai", "gemini"]
         );
         assert!(response.models[0].supports_images);
         assert!(!response.models[0].supports_files);
         assert!(response.models[1].supports_files);
+        assert!(response.models[2].supports_images);
+        assert!(response.models[2].supports_files);
+    }
+
+    #[test]
+    fn public_settings_deserializes_gcp_gemini_fields() {
+        let settings: PublicSettings = serde_json::from_str(
+            r#"{
+            "defaultModel":"gemini",
+            "gemini":{
+                "hasApiKey":false,
+                "model":"gemini-4-hydrogen",
+                "project":"my-gcp-project",
+                "location":"global",
+                "credentialsFile":"/path/to/sa.json"
+            }
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.default_model, "gemini");
+        assert_eq!(settings.gemini.model, "gemini-4-hydrogen");
+        assert_eq!(settings.gemini.project, "my-gcp-project");
+        assert_eq!(settings.gemini.location, "global");
+        assert_eq!(settings.gemini.credentials_file, "/path/to/sa.json");
     }
 
     #[test]

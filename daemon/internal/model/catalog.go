@@ -46,6 +46,23 @@ func MapThinking(provider string, requested ThinkingLevel, allowDowngrade bool) 
 				return "xhigh", nil
 			}
 		}
+	case "gemini":
+		switch requested {
+		case "", ThinkingOff:
+			return "none", nil
+		case ThinkingLow:
+			return "LOW", nil
+		case ThinkingMedium:
+			return "MEDIUM", nil
+		case ThinkingHigh:
+			return "HIGH", nil
+		case ThinkingXHigh:
+			return "XHIGH", nil
+		case ThinkingMax:
+			if allowDowngrade {
+				return "XHIGH", nil
+			}
+		}
 	}
 	if allowDowngrade {
 		return "high", nil

@@ -655,8 +655,9 @@ func TestListModelsReportsConfiguredProviders(t *testing.T) {
 		cfg.Runtimes = map[string]ModelRuntime{
 			"deepseek": {Runner: cfg.Runner, ModelSystem: "deepseek"},
 			"grok":     {Runner: cfg.Runner, ModelSystem: "grok"},
+			"gemini":   {Runner: cfg.Runner, ModelSystem: "gemini"},
 		}
-		cfg.Models = []string{"deepseek", "grok"}
+		cfg.Models = []string{"deepseek", "grok", "gemini"}
 		cfg.DefaultModel = "deepseek"
 	})
 
@@ -678,7 +679,7 @@ func TestListModelsReportsConfiguredProviders(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.DefaultModel != "deepseek" || len(body.Models) != 2 {
+	if body.DefaultModel != "deepseek" || len(body.Models) != 3 {
 		t.Fatalf("body = %#v", body)
 	}
 	if body.Models[0].Name != "deepseek" || !body.Models[0].SupportsImages || body.Models[0].SupportsFiles {
@@ -686,6 +687,9 @@ func TestListModelsReportsConfiguredProviders(t *testing.T) {
 	}
 	if body.Models[1].Name != "grok" || !body.Models[1].SupportsImages || body.Models[1].SupportsFiles {
 		t.Fatalf("grok entry = %#v", body.Models[1])
+	}
+	if body.Models[2].Name != "gemini" || !body.Models[2].SupportsImages || !body.Models[2].SupportsFiles {
+		t.Fatalf("gemini entry = %#v", body.Models[2])
 	}
 }
 

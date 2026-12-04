@@ -71,4 +71,36 @@ func TestSettingsPersistenceAndRedaction(t *testing.T) {
 	if restart {
 		t.Fatalf("expected restartRequired=false when only defaultModel changes")
 	}
+
+	// Gemini GCP Vertex AI settings persist project, location, credentialsFile and redact apiKey.
+	gmProject := "my-gcp-project"
+	gmLocation := "global"
+	gmCreds := "/tmp/sa.json"
+	gmModel := "gemini-4-hydrogen"
+	gmKey := "AIza-secret-vertex-key-9999"
+	restart, err = store.Update(ctx, UpdateRequest{
+		Gemini: &ProviderUpdateRequest{
+			APIKey:          &gmKey,
+			Project:         &gmProject,
+			Location:        &gmLocation,
+			CredentialsFile: &gmCreds,
+			Model:           &gmModel,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !restart {
+		t.Fatalf("expected restartRequired=true when Gemini settings change")
+	}
+	pub, err = store.Public(ctx, "/tmp/ws", "deepseek")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pub.Gemini.HasAPIKey || pub.Gemini.APIKeyMasked == gmKey {
+		t.Fatalf("expected redacted Gemini API key, got %+v", pub.Gemini)
+	}
+	if pub.Gemini.Project != gmProject || pub.Gemini.Location != gmLocation || pub.Gemini.CredentialsFile != gmCreds || pub.Gemini.Model != gmModel {
+		t.Fatalf("unexpected Gemini public view: %+v", pub.Gemini)
+	}
 }

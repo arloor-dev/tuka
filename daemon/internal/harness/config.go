@@ -20,6 +20,7 @@ const (
 	ProviderOpenAI   = "openai"
 	ProviderDeepSeek = "deepseek"
 	ProviderGrok     = "grok"
+	ProviderGemini   = "gemini"
 
 	defaultAddr            = "127.0.0.1:18789"
 	defaultSSEWriteTimeout = 30 * time.Second
@@ -70,6 +71,9 @@ type ModelConfig struct {
 	VisionModel           string
 	APIKey                string
 	BaseURL               string
+	Project               string
+	Location              string
+	CredentialsFile       string
 	MaxOutputTokens       int32
 	MaxInputTokens        int64
 	CompactThreshold      int64

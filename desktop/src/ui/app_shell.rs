@@ -1079,6 +1079,14 @@ impl TukaApp {
                 "apiKey": self.settings_inputs.grok_key.read(cx).value().to_string(),
                 "baseUrl": self.settings_inputs.grok_base.read(cx).value().to_string(),
                 "model": self.settings_inputs.grok_model.read(cx).value().to_string(),
+            },
+            "gemini": {
+                "apiKey": self.settings_inputs.gemini_key.read(cx).value().to_string(),
+                "model": self.settings_inputs.gemini_model.read(cx).value().to_string(),
+                "project": self.settings_inputs.gemini_project.read(cx).value().to_string(),
+                "location": self.settings_inputs.gemini_location.read(cx).value().to_string(),
+                "credentialsFile": self.settings_inputs.gemini_credentials_file.read(cx).value().to_string(),
+                "baseUrl": self.settings_inputs.gemini_base.read(cx).value().to_string(),
             }
         });
         self.apply_settings_update(payload, window, cx);
@@ -1154,6 +1162,9 @@ impl TukaApp {
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         this.settings_inputs
                             .grok_key
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.settings_inputs
+                            .gemini_key
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         this.settings_inputs
                             .feishu_app_secret

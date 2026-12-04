@@ -1012,7 +1012,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	if len(s.cfg.Runtimes) == 0 {
-		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型 API Key，请先在设置中填写 DeepSeek、OpenAI 或 Grok 的密钥")
+		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型凭据，请先在设置中配置 DeepSeek、OpenAI、Grok 或 GCP Gemini")
 		return
 	}
 	modelRuntime := s.cfg.Runtimes[selectedModel]
@@ -1279,7 +1279,7 @@ func (s *Server) listModels(w http.ResponseWriter, _ *http.Request) {
 
 func modelSupportsImages(model string) bool {
 	switch model {
-	case "openai", "grok", "deepseek":
+	case "openai", "grok", "deepseek", "gemini":
 		return true
 	default:
 		return false
@@ -1287,7 +1287,7 @@ func modelSupportsImages(model string) bool {
 }
 
 func modelSupportsFiles(model string) bool {
-	return model == "openai"
+	return model == "openai" || model == "gemini"
 }
 
 func supportedDocument(name, mimeType string) bool {

@@ -18,6 +18,7 @@ type Protocol string
 const (
 	ProtocolOpenAIChat      Protocol = "openai_chat"
 	ProtocolOpenAIResponses Protocol = "openai_responses"
+	ProtocolGeminiVertex    Protocol = "gemini_vertex"
 )
 
 const (

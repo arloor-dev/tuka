@@ -12,6 +12,7 @@ import (
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
+	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
@@ -42,9 +43,12 @@ func buildModelStack(
 	modelName := modelCfg.Model
 	maxOutputTokens := modelCfg.MaxOutputTokens
 	if maxOutputTokens <= 0 {
-		if modelCfg.Provider == ProviderGrok {
+		switch modelCfg.Provider {
+		case ProviderGrok:
 			maxOutputTokens = grok.DefaultMaxOutputTokens
-		} else {
+		case ProviderGemini:
+			maxOutputTokens = gemini.DefaultMaxOutputTokens
+		default:
 			maxOutputTokens = agentapp.DefaultMaxOutputTokens
 		}
 	}
@@ -111,6 +115,42 @@ func buildModelStack(
 			serverAddress = grok.DefaultBaseURL
 		}
 		logger.Info("Grok Responses backend ready", "configured_model", modelName, "context_budget_tokens", hardInputTokens)
+	case ProviderGemini:
+		var apiKeyFn func(context.Context) (string, error)
+		if modelCfg.APIKey != "" {
+			key := modelCfg.APIKey
+			apiKeyFn = func(context.Context) (string, error) { return key, nil }
+		}
+		value, err := gemini.New(gemini.Config{
+			BaseURL:          modelCfg.BaseURL,
+			Model:            modelName,
+			APIKey:           apiKeyFn,
+			Project:          modelCfg.Project,
+			Location:         modelCfg.Location,
+			CredentialsFile:  modelCfg.CredentialsFile,
+			HTTPClient:       modelClient,
+			MaxContextTokens: hardInputTokens,
+			MaxOutputTokens:  int64(maxOutputTokens),
+			Logger:           logger,
+			MediaReader:      modelCfg.MediaReader,
+		})
+		if err != nil {
+			return configuredModelStack{}, fmt.Errorf("configure Gemini Vertex AI backend: %w", err)
+		}
+		backend = value
+		serverAddress = modelCfg.BaseURL
+		if serverAddress == "" {
+			if modelCfg.APIKey != "" {
+				serverAddress = gemini.DefaultBaseURL
+			} else {
+				serverAddress = gemini.DefaultBaseURLForLocation(modelCfg.Location)
+			}
+		}
+		logger.Info("Gemini Vertex AI backend ready",
+			"configured_model", modelName,
+			"project", modelCfg.Project,
+			"location", modelCfg.Location,
+			"context_budget_tokens", hardInputTokens)
 	default:
 		return configuredModelStack{}, fmt.Errorf("unsupported model provider %q", modelCfg.Provider)
 	}

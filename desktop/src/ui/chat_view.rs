@@ -302,7 +302,7 @@ pub fn render_empty_workbench(
                                 .child(
                                     a11y_label(
                                         "empty-no-models-desc",
-                                        "配置 DeepSeek / OpenAI / Grok API Key 后即可直接分析与修改代码仓库。",
+                                        "配置 DeepSeek / OpenAI / Grok / GCP Gemini 凭据后即可直接分析与修改代码仓库。",
                                     )
                                     .text_xs()
                                     .text_color(theme.muted_foreground),

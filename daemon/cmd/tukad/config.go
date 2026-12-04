@@ -14,6 +14,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
+	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 )
@@ -65,6 +66,12 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 	dsKey := firstNonEmpty(getenv("DEEPSEEK_API_KEY"), fileCfg.DeepSeek.APIKey)
 	oaKey := firstNonEmpty(getenv("OPENAI_API_KEY"), fileCfg.OpenAI.APIKey)
 	grKey := firstNonEmpty(getenv("GROK_API_KEY"), fileCfg.Grok.APIKey)
+	gmKey := firstNonEmpty(getenv("VERTEX_API_KEY"), getenv("GEMINI_API_KEY"), getenv("GOOGLE_API_KEY"), fileCfg.Gemini.APIKey)
+	gmProject := firstNonEmpty(getenv("GOOGLE_CLOUD_PROJECT"), getenv("GCP_PROJECT"), fileCfg.Gemini.Project)
+	gmLocation := firstNonEmpty(getenv("GOOGLE_CLOUD_LOCATION"), getenv("GOOGLE_CLOUD_REGION"), fileCfg.Gemini.Location, gemini.DefaultLocation)
+	gmCredsFile := firstNonEmpty(getenv("GOOGLE_APPLICATION_CREDENTIALS"), fileCfg.Gemini.CredentialsFile)
+	gmBaseURL := firstNonEmpty(getenv("GOOGLE_VERTEX_BASE_URL"), getenv("GEMINI_BASE_URL"), fileCfg.Gemini.BaseURL)
+	gmEnabled := gmKey != "" || gmProject != "" || gmCredsFile != "" || gmBaseURL != ""
 
 	var models []harness.ModelConfig
 	if dsKey != "" {
@@ -88,6 +95,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		}
 		if grKey != "" {
 			dsCfg.WebSearchModel = harness.ProviderGrok
+		} else if gmEnabled {
+			dsCfg.WebSearchModel = harness.ProviderGemini
 		}
 		models = append(models, dsCfg)
 	}
@@ -133,6 +142,29 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 				{Type: tukemodel.HostedToolXSearch, EnableImageUnderstanding: true, EnableVideoUnderstanding: true},
 				{Type: tukemodel.HostedToolCode},
 			},
+		})
+	}
+	if gmEnabled {
+		maxInput := fileCfg.Gemini.MaxInputTokens
+		if maxInput <= 0 {
+			maxInput = gemini.DefaultMaxContextTokens
+		}
+		models = append(models, harness.ModelConfig{
+			ID:                    harness.ProviderGemini,
+			Provider:              harness.ProviderGemini,
+			Model:                 firstNonEmpty(getenv("GEMINI_MODEL"), fileCfg.Gemini.Model, gemini.DefaultModel),
+			APIKey:                gmKey,
+			BaseURL:               gmBaseURL,
+			Project:               gmProject,
+			Location:              gmLocation,
+			CredentialsFile:       gmCredsFile,
+			MaxOutputTokens:       positiveOrDefault32(fileCfg.Gemini.MaxOutputTokens, gemini.DefaultMaxOutputTokens),
+			MaxInputTokens:        maxInput,
+			TriggerRatio:          triggerRatio,
+			EventRetentionSize:    &retention,
+			EnableLocalCompaction: true,
+			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
+			WebSearchModel:        harness.ProviderGemini,
 		})
 	}
 

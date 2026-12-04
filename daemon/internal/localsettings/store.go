@@ -28,6 +28,9 @@ type ProviderConfig struct {
 	BaseURL         string `json:"baseUrl,omitempty"`
 	Model           string `json:"model,omitempty"`
 	VisionModel     string `json:"visionModel,omitempty"`
+	Project         string `json:"project,omitempty"`
+	Location        string `json:"location,omitempty"`
+	CredentialsFile string `json:"credentialsFile,omitempty"`
 	MaxInputTokens  int64  `json:"maxInputTokens,omitempty"`
 	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
 }
@@ -67,6 +70,7 @@ type FileConfig struct {
 	DeepSeek     ProviderConfig  `json:"deepseek,omitempty"`
 	OpenAI       ProviderConfig  `json:"openai,omitempty"`
 	Grok         ProviderConfig  `json:"grok,omitempty"`
+	Gemini       ProviderConfig  `json:"gemini,omitempty"`
 	Feishu       FeishuConfig    `json:"feishu,omitempty"`
 	Memory       MemoryConfig    `json:"memory,omitempty"`
 	Context      ContextConfig   `json:"context,omitempty"`
@@ -80,6 +84,9 @@ type ProviderView struct {
 	BaseURL         string `json:"baseUrl,omitempty"`
 	Model           string `json:"model,omitempty"`
 	VisionModel     string `json:"visionModel,omitempty"`
+	Project         string `json:"project,omitempty"`
+	Location        string `json:"location,omitempty"`
+	CredentialsFile string `json:"credentialsFile,omitempty"`
 	MaxInputTokens  int64  `json:"maxInputTokens,omitempty"`
 	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
 }
@@ -101,6 +108,7 @@ type PublicView struct {
 	DeepSeek     ProviderView    `json:"deepseek"`
 	OpenAI       ProviderView    `json:"openai"`
 	Grok         ProviderView    `json:"grok"`
+	Gemini       ProviderView    `json:"gemini"`
 	Feishu       FeishuView      `json:"feishu"`
 	Memory       MemoryConfig    `json:"memory"`
 	Context      ContextConfig   `json:"context"`
@@ -116,6 +124,7 @@ type UpdateRequest struct {
 	DeepSeek     *ProviderUpdateRequest `json:"deepseek,omitempty"`
 	OpenAI       *ProviderUpdateRequest `json:"openai,omitempty"`
 	Grok         *ProviderUpdateRequest `json:"grok,omitempty"`
+	Gemini       *ProviderUpdateRequest `json:"gemini,omitempty"`
 	Feishu       *FeishuUpdateRequest   `json:"feishu,omitempty"`
 	Memory       *MemoryConfig          `json:"memory,omitempty"`
 	Context      *ContextConfig         `json:"context,omitempty"`
@@ -127,6 +136,9 @@ type ProviderUpdateRequest struct {
 	BaseURL         *string `json:"baseUrl,omitempty"`
 	Model           *string `json:"model,omitempty"`
 	VisionModel     *string `json:"visionModel,omitempty"`
+	Project         *string `json:"project,omitempty"`
+	Location        *string `json:"location,omitempty"`
+	CredentialsFile *string `json:"credentialsFile,omitempty"`
 	MaxInputTokens  *int64  `json:"maxInputTokens,omitempty"`
 	MaxOutputTokens *int32  `json:"maxOutputTokens,omitempty"`
 }
@@ -283,6 +295,7 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 		DeepSeek:     redactProvider(cfg.DeepSeek),
 		OpenAI:       redactProvider(cfg.OpenAI),
 		Grok:         redactProvider(cfg.Grok),
+		Gemini:       redactProvider(cfg.Gemini),
 		Feishu: FeishuView{
 			AppID:               cfg.Feishu.AppID,
 			HasAppSecret:        strings.TrimSpace(cfg.Feishu.AppSecret) != "",
@@ -330,6 +343,11 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 	}
 	if req.Grok != nil {
 		if applyProviderUpdate(&cfg.Grok, *req.Grok) {
+			restartRequired = true
+		}
+	}
+	if req.Gemini != nil {
+		if applyProviderUpdate(&cfg.Gemini, *req.Gemini) {
 			restartRequired = true
 		}
 	}
@@ -448,6 +466,27 @@ func applyProviderUpdate(dst *ProviderConfig, patch ProviderUpdateRequest) bool 
 			changed = true
 		}
 	}
+	if patch.Project != nil {
+		val := strings.TrimSpace(*patch.Project)
+		if val != dst.Project {
+			dst.Project = val
+			changed = true
+		}
+	}
+	if patch.Location != nil {
+		val := strings.TrimSpace(*patch.Location)
+		if val != dst.Location {
+			dst.Location = val
+			changed = true
+		}
+	}
+	if patch.CredentialsFile != nil {
+		val := strings.TrimSpace(*patch.CredentialsFile)
+		if val != dst.CredentialsFile {
+			dst.CredentialsFile = val
+			changed = true
+		}
+	}
 	if patch.MaxInputTokens != nil && *patch.MaxInputTokens != dst.MaxInputTokens {
 		dst.MaxInputTokens = *patch.MaxInputTokens
 		changed = true
@@ -502,6 +541,9 @@ func redactProvider(p ProviderConfig) ProviderView {
 		BaseURL:         p.BaseURL,
 		Model:           p.Model,
 		VisionModel:     p.VisionModel,
+		Project:         p.Project,
+		Location:        p.Location,
+		CredentialsFile: p.CredentialsFile,
 		MaxInputTokens:  p.MaxInputTokens,
 		MaxOutputTokens: p.MaxOutputTokens,
 	}
