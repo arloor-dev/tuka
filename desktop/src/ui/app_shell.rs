@@ -1,9 +1,11 @@
 use crate::api::client::ApiClient;
 use crate::api::types::*;
+use crate::autostart::AutostartStatus;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::sidecar::SidecarManager;
 use crate::state::message_queue::MessageQueue;
 use crate::state::session_vm::{SessionViewModel, ToolCallItem};
+use crate::tray::TrayHandle;
 use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_heading_with, a11y_label, a11y_label_with, a11y_status,
     is_activation_key, named_id,
@@ -38,6 +40,7 @@ use gpui_component::input::{
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::spinner::Spinner;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, ThemeMode, WindowExt as _,
     h_flex, v_flex,
@@ -56,6 +59,7 @@ actions!(
         FocusTaskSearch,
         ToggleSidebar,
         ToggleInspector,
+        CloseInspector,
         OpenSettings,
         NavigateBack,
         NavigateForward,
@@ -187,6 +191,7 @@ pub struct TukaApp {
 
     // Management data
     settings: PublicSettings,
+    autostart_status: AutostartStatus,
     feishu_status: FeishuRuntimeStatus,
     feishu_bind: FeishuBindStatus,
     schedules: Vec<ScheduleView>,
@@ -347,6 +352,7 @@ impl TukaApp {
             project_name,
             project_saving: false,
             settings: PublicSettings::default(),
+            autostart_status: crate::autostart::status(),
             feishu_status: FeishuRuntimeStatus::default(),
             feishu_bind: FeishuBindStatus::default(),
             schedules: Vec::new(),
@@ -956,8 +962,36 @@ impl TukaApp {
     fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.active_page = ActivePage::Settings;
         self.settings_tab = tab;
+        self.autostart_status = crate::autostart::status();
         self.record_nav(NavEntry::Settings(tab));
         self.refresh_management_tabs(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_autostart(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match crate::autostart::set_enabled(enabled) {
+            Ok(status) => {
+                let actual = status.enabled;
+                self.autostart_status = status;
+                if let Some(tray) = cx.try_global::<TrayHandle>() {
+                    tray.set_autostart_checked(actual);
+                }
+                if actual {
+                    self.set_banner("已开启开机自启动（登录后将在托盘静默运行）", false, cx);
+                } else {
+                    self.set_banner("已关闭开机自启动", false, cx);
+                }
+            }
+            Err(err) => {
+                let status = crate::autostart::status();
+                let actual = status.enabled;
+                self.autostart_status = status;
+                if let Some(tray) = cx.try_global::<TrayHandle>() {
+                    tray.set_autostart_checked(actual);
+                }
+                self.set_banner(format!("更新开机自启动失败：{err}"), true, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1695,10 +1729,47 @@ impl TukaApp {
     }
 
     fn toggle_inspector_responsive(&mut self) {
-        if self.inspector_visible {
-            self.inspector_visible = false;
-        } else {
-            self.open_inspector_responsive();
+        let mut state = RightSidebarState {
+            on_chat_page: self.active_page == ActivePage::Chat,
+            compact_viewport: self.is_compact_viewport(),
+            sidebar_visible: self.sidebar_visible,
+            inspector_visible: self.inspector_visible,
+            has_selected_agent: self.selected_agent.is_some(),
+            diff_fullscreen: self.diff_fullscreen,
+            has_selected_diff: !self.selected_diff_path.is_empty(),
+        };
+        if state.toggle() {
+            self.sidebar_visible = state.sidebar_visible;
+            self.inspector_visible = state.inspector_visible;
+        }
+    }
+
+    fn close_inspector(&mut self) -> bool {
+        let mut state = RightSidebarState {
+            on_chat_page: self.active_page == ActivePage::Chat,
+            compact_viewport: self.is_compact_viewport(),
+            sidebar_visible: self.sidebar_visible,
+            inspector_visible: self.inspector_visible,
+            has_selected_agent: self.selected_agent.is_some(),
+            diff_fullscreen: self.diff_fullscreen,
+            has_selected_diff: !self.selected_diff_path.is_empty(),
+        };
+        if !state.close() {
+            return false;
+        }
+        self.inspector_visible = false;
+        self.selected_agent = None;
+        self.diff_fullscreen = false;
+        self.selected_diff_path.clear();
+        self.selected_diff = None;
+        true
+    }
+
+    fn restore_focus_after_inspector_hide(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer_input.focus_handle(cx).is_focused(window)
+            && !self.search_input.focus_handle(cx).is_focused(window)
+        {
+            self.focus_handle.focus(window, cx);
         }
     }
 
@@ -1970,6 +2041,10 @@ impl TukaApp {
             cx.notify();
         } else if self.search_visible && self.search_input.read(cx).value().trim().is_empty() {
             self.search_visible = false;
+            cx.notify();
+        } else if self.active_page == ActivePage::Chat && self.inspector_visible {
+            self.close_inspector();
+            self.restore_focus_after_inspector_hide(window, cx);
             cx.notify();
         }
     }
@@ -3818,6 +3893,11 @@ impl TukaApp {
         let dirty_count = self.git_status.files.len();
         let touched = self.current_vm.touched_files();
 
+        let close_inspector_tooltip = if cfg!(target_os = "macos") {
+            "关闭右侧边栏 (⌘⇧B / Esc)"
+        } else {
+            "关闭右侧边栏 (Ctrl+Shift+B / Esc)"
+        };
         let tab_bar = h_flex()
             .id("inspector-tab-list")
             .accessibility_id("tuka.inspector.tabs")
@@ -3828,12 +3908,14 @@ impl TukaApp {
             .h(px(46.))
             .flex_shrink_0()
             .items_center()
+            .gap_1p5()
             .px_2p5()
             .border_b_1()
             .border_color(border_color.opacity(0.75))
             .child(
                 h_flex()
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
                     .gap_0p5()
                     .p_0p5()
@@ -3888,6 +3970,20 @@ impl TukaApp {
                         },
                         cx,
                     )),
+            )
+            .child(
+                Button::new("close-inspector")
+                    .accessibility_id("tuka.inspector.close")
+                    .accessibility_label(close_inspector_tooltip)
+                    .tooltip(close_inspector_tooltip)
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::X).xsmall())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_inspector();
+                        this.restore_focus_after_inspector_hide(window, cx);
+                        cx.notify();
+                    })),
             );
 
         let (panel_key, panel_label, body): (&str, &str, gpui::AnyElement) =
@@ -8307,11 +8403,19 @@ impl TukaApp {
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X).xsmall())
-                            .tooltip("关闭子代理详情")
-                            .accessibility_label("关闭子代理详情")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selected_agent = None;
-                                this.inspector_visible = false;
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "关闭子代理详情 (⌘⇧B / Esc)"
+                            } else {
+                                "关闭子代理详情 (Ctrl+Shift+B / Esc)"
+                            })
+                            .accessibility_label(if cfg!(target_os = "macos") {
+                                "关闭子代理详情，快捷键 Command Shift B 或 Esc"
+                            } else {
+                                "关闭子代理详情，快捷键 Ctrl Shift B 或 Esc"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_inspector();
+                                this.restore_focus_after_inspector_hide(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -8620,19 +8724,26 @@ impl TukaApp {
 
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
         if self.active_page == ActivePage::Chat {
+            let insp_tooltip = match (self.inspector_visible, cfg!(target_os = "macos")) {
+                (true, true) => "收起右侧边栏 (⌘⌥B / ⌘I) · 关闭 (⌘⇧B)",
+                (false, true) => "展开右侧边栏 (⌘⌥B / ⌘I)",
+                (true, false) => "收起右侧边栏 (Ctrl+Alt+B / Ctrl+I) · 关闭 (Ctrl+Shift+B)",
+                (false, false) => "展开右侧边栏 (Ctrl+Alt+B / Ctrl+I)",
+            };
             let mut insp_btn = h_flex()
                 .id("top-toggle-inspector")
                 .accessibility_id("tuka.chat.toggle-inspector")
                 .role(Role::Button)
                 .aria_label(match (self.inspector_visible, cfg!(target_os = "macos")) {
-                    (true, true) => "收起工作区检视器，快捷键 Command I",
-                    (false, true) => "展开工作区检视器，快捷键 Command I",
-                    (true, false) => "收起工作区检视器，快捷键 Ctrl I",
-                    (false, false) => "展开工作区检视器，快捷键 Ctrl I",
+                    (true, true) => "收起右侧边栏，快捷键 Command Option B 或 Command I",
+                    (false, true) => "展开右侧边栏，快捷键 Command Option B 或 Command I",
+                    (true, false) => "收起右侧边栏，快捷键 Ctrl Alt B 或 Ctrl I",
+                    (false, false) => "展开右侧边栏，快捷键 Ctrl Alt B 或 Ctrl I",
                 })
                 .aria_expanded(self.inspector_visible)
                 .focusable()
                 .tab_stop(true)
+                .tooltip(move |window, cx| Tooltip::new(insp_tooltip).build(window, cx))
                 .h(px(28.))
                 .px_2p5()
                 .gap_1p5()
@@ -8665,14 +8776,20 @@ impl TukaApp {
                 } else {
                     theme.muted_foreground
                 })
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_inspector_responsive();
+                    if !this.inspector_visible {
+                        this.restore_focus_after_inspector_hide(window, cx);
+                    }
                     cx.notify();
                 }))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                     if is_activation_key(event) {
                         cx.stop_propagation();
                         this.toggle_inspector_responsive();
+                        if !this.inspector_visible {
+                            this.restore_focus_after_inspector_hide(window, cx);
+                        }
                         cx.notify();
                     }
                 }))
@@ -8742,16 +8859,20 @@ impl TukaApp {
                     );
 
                     menu = menu.item(
-                        PopupMenuItem::new(if inspector_open {
-                            "隐藏右侧工作区检视器"
-                        } else {
-                            "显示右侧工作区检视器"
+                        PopupMenuItem::new(match (inspector_open, cfg!(target_os = "macos")) {
+                            (true, true) => "收起右侧边栏 (⌘⌥B)",
+                            (false, true) => "展开右侧边栏 (⌘⌥B)",
+                            (true, false) => "收起右侧边栏 (Ctrl+Alt+B)",
+                            (false, false) => "展开右侧边栏 (Ctrl+Alt+B)",
                         })
                         .icon(IconName::PanelRight)
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             let _ = app_inspector.update(cx, |this, cx| {
                                 this.active_page = ActivePage::Chat;
                                 this.toggle_inspector_responsive();
+                                if !this.inspector_visible {
+                                    this.restore_focus_after_inspector_hide(window, cx);
+                                }
                                 cx.notify();
                             });
                         }),
@@ -9123,7 +9244,9 @@ impl TukaApp {
             ),
             SettingsTab::Workspace => render_workspace_panel(
                 &self.settings,
+                &self.autostart_status,
                 cx,
+                |this, enabled, _, cx| this.toggle_autostart(enabled, cx),
                 |this, window, cx| {
                     let rt = this.rt.clone();
                     cx.spawn_in(window, async move |this, cx| {
@@ -9417,9 +9540,18 @@ impl Render for TukaApp {
                 this.toggle_sidebar_responsive();
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
+            .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
                 this.toggle_inspector_responsive();
+                if !this.inspector_visible {
+                    this.restore_focus_after_inspector_hide(window, cx);
+                }
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseInspector, window, cx| {
+                if this.close_inspector() {
+                    this.restore_focus_after_inspector_hide(window, cx);
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.open_settings_tab(SettingsTab::Models, cx);
@@ -9971,5 +10103,97 @@ mod tests {
         );
         assert_eq!(matched.map(|p| p.id.as_str()), Some("p1"));
         assert!(find_existing_project_by_roots(&existing, &["/nonexistent/a".into()]).is_none());
+    }
+
+    #[test]
+    fn right_sidebar_toggle_and_close_transitions_behave_consistently() {
+        let mut state = RightSidebarState {
+            on_chat_page: true,
+            compact_viewport: false,
+            sidebar_visible: true,
+            inspector_visible: false,
+            has_selected_agent: false,
+            diff_fullscreen: false,
+            has_selected_diff: false,
+        };
+
+        // Toggling on chat page expands, then collapses while preserving subagent context.
+        assert!(state.toggle());
+        assert!(state.inspector_visible);
+        assert!(state.sidebar_visible);
+
+        state.has_selected_agent = true;
+        state.has_selected_diff = true;
+        assert!(state.toggle());
+        assert!(!state.inspector_visible);
+        assert!(state.has_selected_agent);
+
+        // Re-opening on compact viewport collapses left sidebar to protect chat width.
+        state.compact_viewport = true;
+        assert!(state.toggle());
+        assert!(state.inspector_visible);
+        assert!(!state.sidebar_visible);
+
+        // Explicit close resets inspector visibility, selected subagent, and diff state.
+        state.diff_fullscreen = true;
+        assert!(state.close());
+        assert!(!state.inspector_visible);
+        assert!(!state.has_selected_agent);
+        assert!(!state.diff_fullscreen);
+        assert!(!state.has_selected_diff);
+        // Closing when already closed is a no-op.
+        assert!(!state.close());
+
+        // Off the chat page, toggle will not silently open an invisible right sidebar.
+        state.on_chat_page = false;
+        assert!(!state.toggle());
+        assert!(!state.inspector_visible);
+        // But if it was somehow visible, toggle still allows hiding it.
+        state.inspector_visible = true;
+        assert!(state.toggle());
+        assert!(!state.inspector_visible);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RightSidebarState {
+    on_chat_page: bool,
+    compact_viewport: bool,
+    sidebar_visible: bool,
+    inspector_visible: bool,
+    has_selected_agent: bool,
+    diff_fullscreen: bool,
+    has_selected_diff: bool,
+}
+
+impl RightSidebarState {
+    fn toggle(&mut self) -> bool {
+        if self.inspector_visible {
+            self.inspector_visible = false;
+            true
+        } else if self.on_chat_page {
+            self.inspector_visible = true;
+            if self.compact_viewport {
+                self.sidebar_visible = false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close(&mut self) -> bool {
+        if !self.inspector_visible
+            && !self.has_selected_agent
+            && !self.diff_fullscreen
+            && !self.has_selected_diff
+        {
+            return false;
+        }
+        self.inspector_visible = false;
+        self.has_selected_agent = false;
+        self.diff_fullscreen = false;
+        self.has_selected_diff = false;
+        true
     }
 }

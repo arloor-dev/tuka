@@ -57,6 +57,8 @@ type App struct {
 	scheduler       *scheduletask.Scheduler
 	memories        *usermemory.Service
 	httpServer      *http.Server
+	eventHub        *api.EventHub
+	cancelAPIRuns   context.CancelFunc
 	browserSessions *browseragent.Manager
 	computerCtl     *computeragent.Manager
 	onReady         func(string)
@@ -172,6 +174,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	home, _ := os.UserHomeDir()
 	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
 	eventHub := api.NewEventHub()
+	app.eventHub = eventHub
 	controlRuns := controlrun.New()
 	app.controlRuns = controlRuns
 	workerExecutable, err := os.Executable()
@@ -592,6 +595,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	})
 	scheduleService.BindScheduler(app.scheduler)
 
+	apiContext, cancelAPIRuns := context.WithCancel(context.Background())
+	app.cancelAPIRuns = cancelAPIRuns
 	apiConfig := api.Config{
 		BrowserTasks:       browserTasks,
 		ComputerTasks:      computerTasks,
@@ -615,6 +620,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		Media:              mediaStore,
 		Settings:           settingsStore,
 		Events:             eventHub,
+		DaemonContext:      apiContext,
 		Questions:          questionBroker,
 		Steer:              steerBroker,
 		FeishuStatus:       feishuStatusFn,
@@ -783,6 +789,7 @@ func (a *App) Close(ctx context.Context) {
 	if a == nil || !a.closed.CompareAndSwap(false, true) {
 		return
 	}
+	a.stopAPI()
 	if a.controlRuns != nil {
 		a.controlRuns.Close()
 	}
@@ -796,6 +803,13 @@ func (a *App) Close(ctx context.Context) {
 	}
 	for i := len(closers) - 1; i >= 0; i-- {
 		closers[i](ctx)
+	}
+}
+
+func (a *App) stopAPI() {
+	a.eventHub.Close()
+	if a.cancelAPIRuns != nil {
+		a.cancelAPIRuns()
 	}
 }
 
@@ -813,6 +827,7 @@ func (a *App) Run(ctx context.Context) error {
 
 	httpServer := &http.Server{
 		Addr: boundAddr, Handler: a.Handler,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
 		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 1 << 20,
 		ErrorLog: slog.NewLogLogger(a.logger.Handler(), slog.LevelError),
@@ -853,6 +868,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		return err
 	case <-ctx.Done():
+		a.stopAPI()
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return httpServer.Shutdown(shutdownContext)

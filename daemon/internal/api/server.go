@@ -104,6 +104,8 @@ type Config struct {
 	Settings *localsettings.Store
 	// Events fans out real-time SSE notifications to connected desktop clients.
 	Events *EventHub
+	// DaemonContext cancels work that intentionally survives a client disconnect.
+	DaemonContext context.Context
 	// Questions coordinates in-turn Human-in-the-Loop user questions.
 	Questions *hitl.Broker
 	// Steer coordinates live mid-run user guidance for active runs and subagents.
@@ -338,6 +340,9 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.DaemonContext == nil {
+		cfg.DaemonContext = context.Background()
 	}
 	if cfg.UserHeader == "" {
 		cfg.UserHeader = defaultUserHeader
@@ -1055,6 +1060,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	defer release()
 	runContext, cancel := context.WithCancel(context.WithoutCancel(request.Context()))
 	defer cancel()
+	stopDaemonCancel := context.AfterFunc(s.cfg.DaemonContext, cancel)
+	defer stopDaemonCancel()
 	runContext = hitl.WithMode(runContext, hitl.ModeInteractive)
 	if guard, ok := s.cfg.Sessions.(interface {
 		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
@@ -1291,7 +1298,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	var generatedTitle *titleJob
 	if isNew && modelRuntime.TitleGenerator != nil && len([]rune(compactText(message, maxMessageBytes))) >= titleGenerationMinRunes {
-		generatedTitle = s.generateTitleAsync(request.Context(), modelRuntime.TitleGenerator, message)
+		generatedTitle = s.generateTitleAsync(modelRuntime.TitleGenerator, message)
 	}
 
 	// The run is detached from the request context: a client that backgrounds
@@ -1479,13 +1486,13 @@ type titleJob struct {
 }
 
 // generateTitleAsync runs the title model off the request path: the first
-// SSE frame and the run itself must not wait for it. The detached context
-// keeps generation alive after a client disconnect; TitleGenerator.Timeout
+// SSE frame and the run itself must not wait for it. The daemon context
+// keeps generation alive after a client disconnect. TitleGenerator.Timeout
 // still bounds it, so the result channel always receives exactly one value.
-func (s *Server) generateTitleAsync(ctx context.Context, generator *TitleGenerator, message string) *titleJob {
+func (s *Server) generateTitleAsync(generator *TitleGenerator, message string) *titleJob {
 	result := make(chan titleResult, 1)
 	go func() {
-		title, err := generator.Generate(context.WithoutCancel(ctx), message)
+		title, err := generator.Generate(s.cfg.DaemonContext, message)
 		result <- titleResult{title: title, err: err}
 	}()
 	return &titleJob{results: result, generator: generator, message: message}
@@ -1506,6 +1513,8 @@ func (s *Server) applyGeneratedTitle(w http.ResponseWriter, flusher http.Flusher
 	}
 	var result titleResult
 	select {
+	case <-s.cfg.DaemonContext.Done():
+		return
 	case result = <-job.results:
 	case <-time.After(titleApplyWait):
 		go s.persistLateTitle(userID, sessionID, job)
@@ -1527,6 +1536,8 @@ func (s *Server) applyGeneratedTitle(w http.ResponseWriter, flusher http.Flusher
 	// own bounded lifetime.
 	persistContext, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), 10*time.Second)
 	defer cancel()
+	stopDaemonCancel := context.AfterFunc(s.cfg.DaemonContext, cancel)
+	defer stopDaemonCancel()
 	if err := s.persistTitle(persistContext, userID, sessionID, result.title); err != nil {
 		s.cfg.Logger.Warn("persist generated session title", "session", sessionID, "error", err)
 		return
@@ -1546,7 +1557,12 @@ func (s *Server) persistLateTitle(userID, sessionID string, job *titleJob) {
 	if job == nil {
 		return
 	}
-	result := <-job.results
+	var result titleResult
+	select {
+	case <-s.cfg.DaemonContext.Done():
+		return
+	case result = <-job.results:
+	}
 	if result.err != nil && !job.retried {
 		result, _ = s.retryTitleIfNeeded(job, result, 0)
 	}
@@ -1560,14 +1576,18 @@ func (s *Server) persistLateTitle(userID, sessionID string, job *titleJob) {
 			release = acquired
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-s.cfg.DaemonContext.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	if release == nil {
 		s.cfg.Logger.Warn("skip generated session title; session is busy", "session", sessionID)
 		return
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(s.cfg.DaemonContext, 10*time.Second)
 	defer cancel()
 	if err := s.persistTitle(ctx, userID, sessionID, result.title); err != nil {
 		s.cfg.Logger.Warn("persist generated session title", "session", sessionID, "error", err)
@@ -1581,17 +1601,20 @@ func (s *Server) retryTitleIfNeeded(job *titleJob, result titleResult, wait time
 	s.cfg.Logger.Info("retrying session title generation", "error", result.err)
 	done := make(chan titleResult, 1)
 	go func() {
-		title, err := job.generator.Generate(context.Background(), job.message)
+		title, err := job.generator.Generate(s.cfg.DaemonContext, job.message)
 		done <- titleResult{title: title, err: err}
 	}()
 	pending := &titleJob{results: done, generator: job.generator, message: job.message, retried: true}
-	if wait <= 0 {
-		return <-done, nil
+	var timeout <-chan time.Time
+	if wait > 0 {
+		timeout = time.After(wait)
 	}
 	select {
+	case <-s.cfg.DaemonContext.Done():
+		return titleResult{err: s.cfg.DaemonContext.Err()}, nil
 	case retried := <-done:
 		return retried, nil
-	case <-time.After(wait):
+	case <-timeout:
 		return result, pending
 	}
 }

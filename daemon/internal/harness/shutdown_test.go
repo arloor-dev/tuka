@@ -1,0 +1,145 @@
+package harness
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"iter"
+	"log/slog"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/api"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+)
+
+func TestAppShutdownWithOpenStreams(t *testing.T) {
+	const appName = "shutdown_test"
+	runStarted := make(chan struct{})
+	fake, err := agent.New(agent.Config{
+		Name: "blocking_agent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				close(runStarted)
+				<-ctx.Done()
+				yield(nil, ctx.Err())
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := session.InMemoryService()
+	run, err := runner.New(runner.Config{
+		AppName: appName, Agent: fake, SessionService: sessions, AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const token = "shutdown-test-token-123456789012345"
+	apiCtx, cancelAPI := context.WithCancel(t.Context())
+	defer cancelAPI()
+	eventsHub := api.NewEventHub()
+	server, err := api.NewServer(api.Config{
+		AppName: appName, Runner: run, Sessions: sessions,
+		InternalAPIKey: token, DefaultUserID: "local", Events: eventsHub,
+		DaemonContext: apiCtx,
+		FeishuStatus:  func() (string, string) { return "disabled", "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep a request open whose only exit is cancellation of the HTTP base context.
+	mux := http.NewServeMux()
+	mux.Handle("/", server)
+	mux.HandleFunc("GET /wait-for-shutdown", func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	ready := make(chan string, 1)
+	app := &App{
+		Addr: "127.0.0.1:0", Handler: mux, AppName: appName, logger: slog.Default(),
+		eventHub: eventsHub, cancelAPIRuns: cancelAPI,
+		onReady: func(addr string) { ready <- addr },
+	}
+	defer app.Close(t.Context())
+	resourcesClosed := false
+	app.addCloser(func(context.Context) { resourcesClosed = true })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- app.Run(ctx) }()
+
+	var addr string
+	select {
+	case addr = <-ready:
+	case err := <-stopped:
+		t.Fatalf("App.Run exited before listening: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not start")
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	open := func(method, path, body string) *bufio.Reader {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, "http://"+addr+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s returned %s", path, resp.Status)
+		}
+		return bufio.NewReader(resp.Body)
+	}
+
+	events := open(http.MethodGet, "/api/chat/events", "")
+	if line, err := events.ReadString('\n'); err != nil || line != "event: feishu_status\n" {
+		t.Fatalf("initial SSE frame: %q, %v", line, err)
+	}
+	open(http.MethodGet, "/wait-for-shutdown", "")
+	open(http.MethodPost, "/api/chat/run_sse", `{"message":"hello"}`)
+	select {
+	case <-runStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("chat run did not start")
+	}
+
+	const limit = 750 * time.Millisecond
+	start := time.Now()
+	cancel()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("App.Run shutdown: %v", err)
+		}
+	case <-time.After(limit):
+		t.Fatal("App.Run did not shut down with streams still connected")
+	}
+	if _, err := io.Copy(io.Discard, events); err != nil {
+		t.Fatalf("global event stream ended with %v, want EOF", err)
+	}
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), limit)
+	defer cancelClose()
+	app.Close(closeCtx)
+	if !resourcesClosed {
+		t.Fatal("App.Close did not run resource cleanup")
+	}
+	elapsed := time.Since(start)
+	if elapsed >= limit {
+		t.Fatalf("daemon shutdown and cleanup took %v", elapsed)
+	}
+	t.Logf("daemon shutdown and cleanup took %v", elapsed)
+}

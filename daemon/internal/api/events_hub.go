@@ -49,9 +49,27 @@ func (h *EventHub) Publish(eventType string, payload map[string]any) {
 	}
 }
 
+// Close disconnects all subscribers and prevents new subscriptions.
+func (h *EventHub) Close() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, ch := range h.clients {
+		close(ch)
+	}
+	h.clients = nil
+}
+
 func (h *EventHub) subscribe() (int, <-chan GlobalEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.clients == nil {
+		ch := make(chan GlobalEvent)
+		close(ch)
+		return 0, ch
+	}
 	h.nextID++
 	id := h.nextID
 	ch := make(chan GlobalEvent, 64)

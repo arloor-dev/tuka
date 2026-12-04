@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod autostart;
 mod http;
 mod instance;
 mod markdown;
@@ -11,21 +12,24 @@ mod ui;
 
 use crate::api::client::ApiClient;
 use crate::sidecar::SidecarManager;
-use crate::tray::{TrayCommand, setup_tray};
+use crate::tray::{TrayCommand, TrayHandle, setup_tray};
 use crate::ui::app_shell::{
-    CancelRun, FocusTaskSearch, NavigateBack, NavigateForward, NewTask, OpenSettings,
-    ToggleInspector, ToggleSidebar, TukaApp,
+    CancelRun, CloseInspector, FocusTaskSearch, NavigateBack, NavigateForward, NewTask,
+    OpenSettings, ToggleInspector, ToggleSidebar, TukaApp,
 };
 use gpui::{
-    AppContext as _, AssetSource, Bounds, KeyBinding, Result, SharedString, TitlebarOptions,
-    WindowBounds, WindowOptions, px, size,
+    AppContext as _, AssetSource, Bounds, Entity, KeyBinding, Result, SharedString,
+    TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use gpui_component::{Root, ThemeMode};
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 /// Minimal monochrome Tuka silhouette SVG for Antigravity-style chrome & empty emblem.
 const TUKA_MARK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
@@ -203,6 +207,9 @@ fn main() {
         .build()
         .expect("start tokio runtime");
     let rt_handle = tokio_rt.handle().clone();
+    let tokio_rt = Rc::new(Cell::new(Some(tokio_rt)));
+    #[cfg(target_os = "macos")]
+    let tokio_for_native_quit = tokio_rt.clone();
 
     let sidecar = SidecarManager::start_or_connect().unwrap_or_else(|err| {
         show_fatal_startup_error(&format!("无法启动本地 tukad 引擎：{err}"));
@@ -213,6 +220,9 @@ fn main() {
     let quitting = Arc::new(AtomicBool::new(false));
     let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
 
+    let start_hidden = autostart::is_autostart_launch();
+    let autostart_status = autostart::status();
+
     let gpui_http = Arc::new(crate::http::ReqwestHttpClient::new(rt_handle.clone()));
     let app = gpui_platform::application()
         .with_assets(TukaAssets)
@@ -221,6 +231,9 @@ fn main() {
     let quitting_for_run = quitting.clone();
 
     app.on_reopen(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        }
         #[cfg(target_os = "windows")]
         win_window::show_main_window();
         cx.activate(true);
@@ -231,31 +244,36 @@ fn main() {
         mac_icon::apply_dock_icon();
 
         gpui_component::init(cx);
-        #[cfg(target_os = "macos")]
-        cx.bind_keys([
-            KeyBinding::new("cmd-n", NewTask, None),
-            KeyBinding::new("cmd-b", ToggleSidebar, None),
-            KeyBinding::new("cmd-k", FocusTaskSearch, None),
-            KeyBinding::new("cmd-i", ToggleInspector, None),
-            KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("cmd-[", NavigateBack, None),
-            KeyBinding::new("cmd-]", NavigateForward, None),
-            KeyBinding::new("escape", CancelRun, None),
-        ]);
-        #[cfg(not(target_os = "macos"))]
-        cx.bind_keys([
-            KeyBinding::new("ctrl-n", NewTask, None),
-            KeyBinding::new("ctrl-b", ToggleSidebar, None),
-            KeyBinding::new("ctrl-k", FocusTaskSearch, None),
-            KeyBinding::new("ctrl-i", ToggleInspector, None),
-            KeyBinding::new("ctrl-,", OpenSettings, None),
-            KeyBinding::new("alt-left", NavigateBack, None),
-            KeyBinding::new("alt-right", NavigateForward, None),
-            KeyBinding::new("escape", CancelRun, None),
-        ]);
+        cx.bind_keys(app_key_bindings());
 
-        if let Some(tray_handle) = setup_tray(tray_tx) {
+        if let Some(tray_handle) = setup_tray(
+            tray_tx,
+            autostart_status.supported,
+            autostart_status.enabled,
+        ) {
             cx.set_global(tray_handle);
+        }
+
+        // AppKit can terminate the process without returning from app.run().
+        #[cfg(target_os = "macos")]
+        {
+            let sidecar = sidecar_for_run.clone();
+            cx.on_app_quit(move |_| {
+                let runtime = tokio_for_native_quit.take();
+                let sidecar = sidecar.clone();
+                let (done_tx, done_rx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    if let Some(runtime) = runtime {
+                        runtime.shutdown_background();
+                    }
+                    sidecar.shutdown();
+                    let _ = done_tx.try_send(());
+                });
+                async move {
+                    let _ = done_rx.recv().await;
+                }
+            })
+            .detach();
         }
 
         let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
@@ -263,6 +281,8 @@ fn main() {
         let window_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(980.), px(640.))),
+            show: !start_hidden,
+            focus: !start_hidden,
             titlebar: Some(TitlebarOptions {
                 title: Some("Tuka".into()),
                 appears_transparent: false,
@@ -271,6 +291,7 @@ fn main() {
             ..Default::default()
         };
 
+        let mut app_entity: Option<Entity<TukaApp>> = None;
         let main_window = cx
             .open_window(window_opts, |window, cx| {
                 #[cfg(target_os = "windows")]
@@ -302,29 +323,54 @@ fn main() {
                         cx,
                     )
                 });
+                app_entity = Some(view.clone());
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .ok();
 
-        let sidecar_quit = sidecar_for_run.clone();
         let quitting_tray = quitting_for_run.clone();
         cx.spawn(async move |cx| {
             while let Ok(cmd) = tray_rx.recv().await {
                 match cmd {
                     TrayCommand::ShowWindow => {
-                        #[cfg(target_os = "windows")]
-                        win_window::show_main_window();
                         let _ = cx.update(|cx| {
                             if let Some(win) = main_window {
                                 let _ = win.update(cx, |_, window, _| window.activate_window());
                             }
+                            #[cfg(target_os = "windows")]
+                            win_window::show_main_window();
                             cx.activate(true);
+                        });
+                    }
+                    TrayCommand::ToggleAutostart => {
+                        let _ = cx.update(|cx| {
+                            let target_enabled = !autostart::is_enabled();
+                            if let Some(app_view) = &app_entity {
+                                app_view.update(cx, |this, cx| {
+                                    this.toggle_autostart(target_enabled, cx);
+                                });
+                            } else {
+                                let actual_enabled = match autostart::set_enabled(target_enabled) {
+                                    Ok(status) => status.enabled,
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "toggle autostart from tray failed");
+                                        autostart::is_enabled()
+                                    }
+                                };
+                                if let Some(tray) = cx.try_global::<TrayHandle>() {
+                                    tray.set_autostart_checked(actual_enabled);
+                                }
+                            }
                         });
                     }
                     TrayCommand::QuitApp => {
                         quitting_tray.store(true, Ordering::SeqCst);
-                        sidecar_quit.shutdown();
-                        let _ = cx.update(|cx| cx.quit());
+                        let _ = cx.update(|cx| {
+                            if cx.try_global::<TrayHandle>().is_some() {
+                                drop(cx.remove_global::<TrayHandle>());
+                            }
+                            cx.quit();
+                        });
                         break;
                     }
                 }
@@ -332,9 +378,68 @@ fn main() {
         })
         .detach();
 
-        cx.activate(true);
+        if !start_hidden {
+            cx.activate(true);
+        }
     });
 
+    if let Some(runtime) = tokio_rt.take() {
+        runtime.shutdown_timeout(Duration::from_millis(200));
+    }
     sidecar.shutdown();
-    drop(tokio_rt);
+}
+
+#[cfg(target_os = "macos")]
+fn app_key_bindings() -> Vec<KeyBinding> {
+    macos_key_bindings()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn app_key_bindings() -> Vec<KeyBinding> {
+    non_macos_key_bindings()
+}
+
+#[allow(dead_code)]
+fn macos_key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-n", NewTask, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-k", FocusTaskSearch, None),
+        KeyBinding::new("cmd-alt-b", ToggleInspector, None),
+        KeyBinding::new("cmd-i", ToggleInspector, None),
+        KeyBinding::new("cmd-shift-b", CloseInspector, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-[", NavigateBack, None),
+        KeyBinding::new("cmd-]", NavigateForward, None),
+        KeyBinding::new("escape", CancelRun, None),
+    ]
+}
+
+#[allow(dead_code)]
+fn non_macos_key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-n", NewTask, None),
+        KeyBinding::new("ctrl-b", ToggleSidebar, None),
+        KeyBinding::new("ctrl-k", FocusTaskSearch, None),
+        KeyBinding::new("ctrl-alt-b", ToggleInspector, None),
+        KeyBinding::new("ctrl-i", ToggleInspector, None),
+        KeyBinding::new("ctrl-shift-b", CloseInspector, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("alt-left", NavigateBack, None),
+        KeyBinding::new("alt-right", NavigateForward, None),
+        KeyBinding::new("escape", CancelRun, None),
+    ]
+}
+
+#[cfg(test)]
+mod keybinding_tests {
+    use super::*;
+
+    #[test]
+    fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
+        let mac = macos_key_bindings();
+        let win = non_macos_key_bindings();
+        assert_eq!(mac.len(), 10);
+        assert_eq!(win.len(), 10);
+    }
 }

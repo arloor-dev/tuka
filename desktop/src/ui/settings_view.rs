@@ -1,4 +1,5 @@
 use crate::api::types::*;
+use crate::autostart::AutostartStatus;
 use crate::ui::a11y::{a11y_alert, a11y_heading, a11y_label, a11y_status, named_id};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
@@ -8,7 +9,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Sizable as _, StyledExt, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable as _, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1191,16 +1192,76 @@ pub fn render_memory_panel<T: 'static>(
 
 pub fn render_workspace_panel<T: 'static>(
     settings: &PublicSettings,
+    autostart: &AutostartStatus,
     cx: &mut Context<T>,
+    on_toggle_autostart: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_pick_workspace: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_open_dir: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
     let ws = settings.workspace_dir.clone();
     let dd = settings.data_dir.clone();
+    let autostart_subtitle = if cfg!(target_os = "windows") {
+        "登录 Windows 时自动静默启动到系统托盘（通过当前用户注册表 Run 项），保持飞书长连接与定时任务持续在线。"
+    } else if cfg!(target_os = "macos") {
+        "登录 macOS 时自动静默启动到菜单栏托盘（通过用户 LaunchAgent），保持飞书长连接与定时任务持续在线。"
+    } else {
+        "当前平台暂不支持开机自启动集成。"
+    };
+    let mut autostart_card = render_section_card(
+        "workspace.autostart",
+        "开机自启动",
+        autostart_subtitle,
+        cx,
+    )
+    .child(
+        h_flex()
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        a11y_label("autostart-enabled-label", "登录系统时自动启动 Tuka")
+                            .text_sm()
+                            .font_medium(),
+                    )
+                    .child(
+                        a11y_label("autostart-detail", autostart.detail.clone())
+                            .accessibility_id("tuka.settings.workspace.autostart-detail")
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
+            .child(
+                Switch::new("autostart-enabled-switch")
+                    .accessibility_label("登录系统时自动启动 Tuka")
+                    .checked(autostart.enabled)
+                    .disabled(!autostart.supported)
+                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                        on_toggle_autostart(this, *checked, window, cx);
+                    })),
+            ),
+    );
+    if !autostart.target_display.is_empty() {
+        autostart_card = autostart_card.child(
+            a11y_label("autostart-target-path", autostart.target_display.clone())
+                .accessibility_id("tuka.settings.workspace.autostart-target")
+                .p_2p5()
+                .rounded_md()
+                .bg(theme.secondary)
+                .font_family(theme.mono_font_family.clone())
+                .text_xs(),
+        );
+    }
+
     v_flex()
         .w_full()
         .gap_4()
+        .child(autostart_card)
         .child(
             render_section_card(
                 "workspace.agent-dir",

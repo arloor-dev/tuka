@@ -1,26 +1,46 @@
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
+    ToggleAutostart,
     QuitApp,
 }
 
 pub struct TrayHandle {
     pub _tray: TrayIcon,
+    autostart_item: CheckMenuItem,
+}
+
+impl TrayHandle {
+    pub fn set_autostart_checked(&self, checked: bool) {
+        self.autostart_item.set_checked(checked);
+    }
 }
 
 impl gpui::Global for TrayHandle {}
 
 /// Creates the system tray icon (macOS menu bar / Windows notification area)
 /// and forwards menu/click actions over `tx`.
-pub fn setup_tray(tx: async_channel::Sender<TrayCommand>) -> Option<TrayHandle> {
+pub fn setup_tray(
+    tx: async_channel::Sender<TrayCommand>,
+    autostart_supported: bool,
+    autostart_enabled: bool,
+) -> Option<TrayHandle> {
     let menu = Menu::new();
     let show_item = MenuItem::with_id("tuka.show", "显示 Tuka 主窗口", true, None);
+    let autostart_item = CheckMenuItem::with_id(
+        "tuka.autostart",
+        "开机自启动",
+        autostart_supported,
+        autostart_enabled,
+        None,
+    );
     let sep = PredefinedMenuItem::separator();
     let quit_item = MenuItem::with_id("tuka.quit", "完全退出 Tuka", true, None);
     let _ = menu.append(&show_item);
+    let _ = menu.append(&autostart_item);
     let _ = menu.append(&sep);
     let _ = menu.append(&quit_item);
 
@@ -55,6 +75,9 @@ pub fn setup_tray(tx: async_channel::Sender<TrayCommand>) -> Option<TrayHandle> 
                     "tuka.show" => {
                         let _ = tx_menu.send_blocking(TrayCommand::ShowWindow);
                     }
+                    "tuka.autostart" => {
+                        let _ = tx_menu.send_blocking(TrayCommand::ToggleAutostart);
+                    }
                     "tuka.quit" => {
                         let _ = tx_menu.send_blocking(TrayCommand::QuitApp);
                     }
@@ -81,5 +104,8 @@ pub fn setup_tray(tx: async_channel::Sender<TrayCommand>) -> Option<TrayHandle> 
         }
     });
 
-    Some(TrayHandle { _tray: tray })
+    Some(TrayHandle {
+        _tray: tray,
+        autostart_item,
+    })
 }

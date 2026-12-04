@@ -182,7 +182,7 @@ fn stop_running_child(mut current: RunningChild, grace: Duration) {
             let _ = current.child.wait();
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -433,8 +433,9 @@ mod tests {
     }
 
     #[test]
-    fn spawns_real_tukad_and_handshakes_and_exits_on_drop() {
+    fn real_tukad_shuts_down_gracefully_with_an_open_event_stream() {
         let Ok(bin) = resolve_daemon_binary() else {
+            eprintln!("skipping shutdown regression test: build tukad or set TUKA_DAEMON_BIN");
             return;
         };
         let temp =
@@ -456,10 +457,45 @@ mod tests {
                 running: Some(child),
                 shutting_down: false,
             })),
-            endpoint: Arc::new(Mutex::new(ep)),
+            endpoint: Arc::new(Mutex::new(ep.clone())),
         };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = runtime.block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            client
+                .get(format!("{}/api/chat/events", ep.base_url))
+                .bearer_auth(&ep.token)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+        });
+
+        let discovery_file = temp.join("computer-endpoint.json");
+        assert!(discovery_file.is_file());
+        let start = Instant::now();
         manager.shutdown();
+        let elapsed = start.elapsed();
+        let endpoint_removed = !discovery_file.exists();
+        let stream_result = runtime.block_on(response.text());
         let _ = std::fs::remove_dir_all(&temp);
+
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "shutdown took {elapsed:?}"
+        );
+        assert!(endpoint_removed, "tukad skipped its deferred cleanup");
+        assert!(
+            stream_result
+                .expect("event stream should close cleanly")
+                .starts_with("event: feishu_status\n")
+        );
     }
 
     #[test]
