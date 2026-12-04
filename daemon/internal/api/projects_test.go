@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,7 +14,10 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"github.com/glebarez/sqlite"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
 )
 
 func TestProjectRunSnapshotAndOwnership(t *testing.T) {
@@ -108,5 +113,116 @@ func TestProjectRunSnapshotAndOwnership(t *testing.T) {
 	server.ServeHTTP(response, request)
 	if response.Code != 200 {
 		t.Fatalf("delete project failed: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestNewSessionWorkspaceAvailableImmediatelyOnSessionSSEEvent(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open(sqlite.DriverName, filepath.Join(t.TempDir(), "projects_race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := workspace.NewStore(ctx, db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	p, err := store.Save(ctx, "test-user", "", "project", []string{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	releaseAgent := make(chan struct{})
+	slowAgent, err := agent.New(agent.Config{
+		Name: "slow-race-agent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				select {
+				case <-releaseAgent:
+				case <-ctx.Done():
+					return
+				}
+				ev := session.NewEvent(ctx, ctx.InvocationID())
+				ev.Author = "slow-race-agent"
+				ev.Content = genai.NewContentFromText("done", genai.RoleModel)
+				yield(ev, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	service := session.InMemoryService()
+	adkRunner, err := runner.New(runner.Config{
+		AppName: "tuke", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Config{
+		AppName: "tuke", AgentName: "slow-race-agent",
+		Runner: adkRunner, Sessions: service, Projects: store, WorkspaceDir: root,
+		InternalAPIKey: testInternalAPIKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	defer close(releaseAgent)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/chat/run_sse",
+		strings.NewReader(`{"message":"hello","projectId":"`+p.ID+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setTestIdentity(req, "test-user")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("run_sse status = %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	var sessionEventJSON string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "event: session" && scanner.Scan() {
+			sessionEventJSON = strings.TrimPrefix(scanner.Text(), "data: ")
+			break
+		}
+	}
+	if sessionEventJSON == "" {
+		t.Fatal("did not receive session SSE event")
+	}
+	var sessionPayload struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal([]byte(sessionEventJSON), &sessionPayload); err != nil || sessionPayload.SessionID == "" {
+		t.Fatalf("invalid session event payload: %q (%v)", sessionEventJSON, err)
+	}
+
+	// While the agent is still blocked, workspace lookup for the newly created
+	// sessionId must already succeed with 200 OK instead of 404.
+	wsReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		ts.URL+"/api/chat/workspace?sessionId="+sessionPayload.SessionID+"&projectId="+p.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setTestIdentity(wsReq, "test-user")
+	wsResp, err := ts.Client().Do(wsReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsResp.Body.Close()
+	if wsResp.StatusCode != http.StatusOK {
+		t.Fatalf("workspace lookup immediately after session SSE event returned %d, want 200", wsResp.StatusCode)
 	}
 }

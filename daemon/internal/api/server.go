@@ -1138,10 +1138,6 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusInternalServerError, "unavailable", "当前服务器不支持流式响应")
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
-	w.WriteHeader(http.StatusOK)
 	title := deriveTitle(message)
 	if message == "" {
 		if len(input.Files) > 0 {
@@ -1150,12 +1146,34 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			title = "图片分析"
 		}
 	}
+	if existingSession != nil {
+		title = sessionSummary(existingSession).Title
+	}
+	initialState := map[string]any{
+		sessionTitleKey: title, sessionModelKey: selectedModel,
+		workspace.ProjectKey: projectID, workspace.RootsKey: roots,
+		"createdAt": time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	precreated := false
+	if isNew && s.cfg.Sessions != nil {
+		// Persist the new session before exposing sessionId over SSE so immediate
+		// follow-up calls (workspace context, git status, session list) never race
+		// with Runner.Run's lazy AutoCreateSession.
+		if _, createErr := s.cfg.Sessions.Create(runContext, &session.CreateRequest{
+			AppName: s.cfg.AppName, UserID: userID, SessionID: sessionID, State: initialState,
+		}); createErr != nil {
+			s.internalError(w, "create session", createErr)
+			return
+		}
+		precreated = true
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
 	var generatedTitle *titleJob
 	if isNew && modelRuntime.TitleGenerator != nil && len([]rune(compactText(message, maxMessageBytes))) >= titleGenerationMinRunes {
 		generatedTitle = s.generateTitleAsync(request.Context(), modelRuntime.TitleGenerator, message)
-	}
-	if existingSession != nil {
-		title = sessionSummary(existingSession).Title
 	}
 
 	// The run is detached from the request context: a client that backgrounds
@@ -1182,12 +1200,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	var runErr error
 	defer func() { runSpans.End(runTokens, runOutput, runErr) }()
 	options := []runner.RunOption{runner.WithYieldUserMessage()}
-	if isNew {
-		options = append(options, runner.WithStateDelta(map[string]any{
-			sessionTitleKey: title, sessionModelKey: selectedModel,
-			workspace.ProjectKey: projectID, workspace.RootsKey: roots,
-			"createdAt": time.Now().UTC().Format(time.RFC3339Nano),
-		}))
+	if isNew && !precreated {
+		options = append(options, runner.WithStateDelta(initialState))
 	}
 	projection := s.projector()
 	content := genai.NewContentFromText(message, genai.RoleUser)
