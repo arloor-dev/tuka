@@ -140,7 +140,6 @@ pub struct TukaApp {
     control_action_pending: bool,
     pending_steers: HashMap<String, Vec<SteerMessage>>,
     message_queue: MessageQueue,
-    delivered_steers: HashMap<String, (String, Vec<String>)>,
     pending_questions: HashMap<String, PendingQuestion>,
     question_drafts: HashMap<String, QuestionDraft>,
     task_filter: TaskFilter,
@@ -306,7 +305,6 @@ impl TukaApp {
             control_action_pending: false,
             pending_steers: HashMap::new(),
             message_queue: MessageQueue::default(),
-            delivered_steers: HashMap::new(),
             pending_questions: HashMap::new(),
             question_drafts: HashMap::new(),
             task_filter: TaskFilter::Active,
@@ -765,7 +763,6 @@ impl TukaApp {
                                 if evt.event_type == "run_finished" {
                                     this.cancelling_sessions.remove(sid);
                                     this.pending_steers.remove(sid);
-                                    this.delivered_steers.remove(sid);
                                     this.send_next_queued_message(sid.to_string(), cx);
                                     if let Some(old) = this.pending_questions.remove(sid) {
                                         this.question_drafts.remove(&old.request_id);
@@ -823,35 +820,6 @@ impl TukaApp {
                                     if queue.is_empty() {
                                         this.pending_steers.remove(sid);
                                     }
-                                }
-                                let target_label = match evt
-                                    .payload
-                                    .get("target")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("main")
-                                {
-                                    "browser_agent" => "浏览器子代理",
-                                    "computer_agent" => "桌面操控子代理",
-                                    _ => "主代理",
-                                }
-                                .to_string();
-                                let texts: Vec<String> = evt
-                                    .payload
-                                    .get("messages")
-                                    .and_then(|v| v.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|v| {
-                                                v.get("text")
-                                                    .and_then(|t| t.as_str())
-                                                    .map(String::from)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                if !texts.is_empty() {
-                                    this.delivered_steers
-                                        .insert(sid.to_string(), (target_label, texts));
                                 }
                             }
                         }
@@ -1075,7 +1043,6 @@ impl TukaApp {
                         if !is_running {
                             this.running_sessions.remove(&sid);
                             this.cancelling_sessions.remove(&sid);
-                            this.delivered_steers.remove(&sid);
                             this.send_next_queued_message(sid.clone(), cx);
                         }
                         this.refresh_workspace(cx);
@@ -1211,7 +1178,6 @@ impl TukaApp {
                         this.running_sessions.remove(&session_id);
                         this.cancelling_sessions.remove(&session_id);
                         this.pending_steers.remove(&session_id);
-                        this.delivered_steers.remove(&session_id);
                         let page = this.active_page;
                         this.load_session(session_id.clone(), cx);
                         this.active_page = page;
@@ -1326,10 +1292,10 @@ impl TukaApp {
                     if !entry.iter().any(|m| m.id == steer.id) {
                         entry.push(steer);
                     }
-                    this.set_banner("已发送实时引导，将在下一步自动注入", false, cx);
                     if !this.running_sessions.contains(&sid) {
                         this.send_next_queued_message(sid, cx);
                     }
+                    cx.notify();
                 }
                 Ok(Ok(SteerRunOutcome::NotRunning)) => {
                     // Preserve the original session and FIFO order if the run just ended.
@@ -1626,7 +1592,6 @@ impl TukaApp {
                             this.running_sessions.remove(&sid);
                             this.cancelling_sessions.remove(&sid);
                             this.pending_steers.remove(&sid);
-                            this.delivered_steers.remove(&sid);
                             if let Some(old) = this.pending_questions.remove(&sid) {
                                 this.question_drafts.remove(&old.request_id);
                             }
@@ -1645,7 +1610,6 @@ impl TukaApp {
                             this.running_sessions.remove(&sid);
                             this.cancelling_sessions.remove(&sid);
                             this.pending_steers.remove(&sid);
-                            this.delivered_steers.remove(&sid);
                             if let Some(old) = this.pending_questions.remove(&sid) {
                                 this.question_drafts.remove(&old.request_id);
                             }
@@ -1669,7 +1633,6 @@ impl TukaApp {
                     this.running_sessions.remove(&sid);
                     this.cancelling_sessions.remove(&sid);
                     this.pending_steers.remove(&sid);
-                    this.delivered_steers.remove(&sid);
                     if !sid.is_empty() && !this.session_loading {
                         let page = this.active_page;
                         this.load_session(sid, cx);
@@ -1968,7 +1931,6 @@ impl TukaApp {
                                         this.running_sessions.remove(&sid);
                                         this.cancelling_sessions.remove(&sid);
                                         this.pending_steers.remove(&sid);
-                                        this.delivered_steers.remove(&sid);
                                         let page = this.active_page;
                                         this.load_session(sid.clone(), cx);
                                         this.active_page = page;
@@ -6089,7 +6051,6 @@ impl TukaApp {
                                 this.running_sessions.remove(&sid);
                                 this.cancelling_sessions.remove(&sid);
                                 this.pending_steers.remove(&sid);
-                                this.delivered_steers.remove(&sid);
                                 let cur = this.current_vm.session_id.clone();
                                 this.load_session(cur, cx);
                                 this.refresh_sessions(cx);
@@ -7300,11 +7261,7 @@ impl TukaApp {
                 .get(&self.current_vm.session_id)
                 .cloned()
                 .unwrap_or_default();
-            let delivered_steer = self
-                .delivered_steers
-                .get(&self.current_vm.session_id)
-                .cloned();
-            if !queued_steers.is_empty() || delivered_steer.is_some() {
+            if !queued_steers.is_empty() {
                 let mut steer_strip = v_flex()
                     .w_full()
                     .max_w(px(780.))
@@ -7334,29 +7291,6 @@ impl TukaApp {
                                     .child(format!("{preview}{suffix}")),
                             ),
                     );
-                }
-                if let Some((target, texts)) = delivered_steer {
-                    if let Some(last) = texts.last() {
-                        let preview: String = last.chars().take(72).collect();
-                        let suffix = if last.chars().count() > 72 { "…" } else { "" };
-                        steer_strip = steer_strip.child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .px_2p5()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme.secondary.opacity(0.65))
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("已注入{target}："))
-                                .child(
-                                    div()
-                                        .text_color(theme.foreground)
-                                        .child(format!("{preview}{suffix}")),
-                                ),
-                        );
-                    }
                 }
                 root = root.child(steer_strip);
             }
