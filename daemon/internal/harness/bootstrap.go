@@ -611,9 +611,16 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	apiContext, cancelAPIRuns := context.WithCancel(context.Background())
 	app.cancelAPIRuns = cancelAPIRuns
 	apiConfig := api.Config{
-		BrowserTasks:       browserTasks,
-		ComputerTasks:      computerTasks,
-		ControlRuns:        controlRuns,
+		BrowserTasks:  browserTasks,
+		ComputerTasks: computerTasks,
+		ControlRuns:   controlRuns,
+		BrowserBridgeConnected: func() bool {
+			if app.browserSessions == nil {
+				return false
+			}
+			relay := app.browserSessions.Relay()
+			return relay != nil && relay.Connected()
+		},
 		AppName:            cfg.AppName,
 		Sessions:           services.Sessions,
 		Runtimes:           modelRuntimes,

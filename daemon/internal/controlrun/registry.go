@@ -46,6 +46,8 @@ type Lease struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 	acquired, finished bool
+	retrying           bool
+	retryCleanup       func(context.Context) error
 }
 
 func New() *Registry { return &Registry{runs: map[string]*Lease{}, slot: make(chan struct{}, 1)} }
@@ -66,7 +68,7 @@ func (r *Registry) Begin(ctx context.Context, user, sessionID, kind, target stri
 	if len(r.runs) > 100 {
 		var oldest *Lease
 		for _, v := range r.runs {
-			if v.finished && (oldest == nil || v.view.UpdatedAt.Before(oldest.view.UpdatedAt)) {
+			if v.finished && v.view.Status != "stop_failed" && (oldest == nil || v.view.UpdatedAt.Before(oldest.view.UpdatedAt)) {
 				oldest = v
 			}
 		}
@@ -151,12 +153,13 @@ func (l *Lease) Finish(err error) {
 }
 
 // CleanupFailed keeps the device blocked when revocation cannot be confirmed.
-func (l *Lease) CleanupFailed(err error) {
+func (l *Lease) CleanupFailed(err error, retry func(context.Context) error) {
 	r := l.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.human = true
 	l.view.Status = "stop_failed"
+	l.retryCleanup = retry
 	l.view.Error = err.Error()
 }
 func (r *Registry) Snapshot(user string) Snapshot {
@@ -191,6 +194,42 @@ func (r *Registry) Takeover(user, id string) bool {
 	}
 	return true
 }
+
+// RetryStop repeats the failed cleanup while leaving the device locked for human control.
+func (r *Registry) RetryStop(ctx context.Context, user, id string) (bool, error) {
+	r.mu.Lock()
+	l := r.runs[id]
+	if l == nil || l.view.UserID != user || l.view.Status != "stop_failed" {
+		r.mu.Unlock()
+		return false, nil
+	}
+	if !l.finished || l.retrying {
+		r.mu.Unlock()
+		return true, errors.New("正在停止，请稍候")
+	}
+	retry := l.retryCleanup
+	if retry == nil {
+		r.mu.Unlock()
+		return true, errors.New("当前操控方式无法重试停止")
+	}
+	l.retrying = true
+	r.mu.Unlock()
+
+	err := retry(ctx)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l.retrying = false
+	l.view.UpdatedAt = time.Now().UTC()
+	if err != nil {
+		l.view.Error = err.Error()
+		return true, err
+	}
+	l.view.Status = "handed_over"
+	l.view.Error = ""
+	l.retryCleanup = nil
+	return true, nil
+}
+
 func (r *Registry) Resume() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()

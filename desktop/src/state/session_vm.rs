@@ -77,7 +77,7 @@ pub struct DisplayTurn {
     pub author: String,
     pub partial: bool,
     pub timestamp: String,
-    pub thinking: String,
+    pub thinking: IncrementalMarkdownDoc,
     pub markdown: IncrementalMarkdownDoc,
     pub images: Vec<ImageAttachmentView>,
     pub files: Vec<FileAttachmentView>,
@@ -97,7 +97,7 @@ impl DisplayTurn {
             author: event.author.clone(),
             partial: event.partial,
             timestamp: event.timestamp.clone(),
-            thinking: String::new(),
+            thinking: IncrementalMarkdownDoc::new(),
             markdown: IncrementalMarkdownDoc::new(),
             images: Vec::new(),
             files: Vec::new(),
@@ -106,6 +106,10 @@ impl DisplayTurn {
             usage: event.usage.clone(),
             error: event.error.clone(),
         }
+    }
+
+    pub fn thinking_key(&self, index: usize) -> String {
+        format!("think:{}:{index}", self.invocation_id)
     }
 
     pub fn is_user(&self) -> bool {
@@ -284,7 +288,7 @@ impl SessionViewModel {
                 if !turn.markdown.raw_text().is_empty() {
                     return "正在撰写结论与代码说明…".into();
                 }
-                if !turn.thinking.is_empty() {
+                if !turn.thinking.raw_text().is_empty() {
                     return "正在推理与规划改动…".into();
                 }
             }
@@ -371,10 +375,11 @@ impl SessionViewModel {
         canonical.partial = false;
 
         let mut full_text = String::new();
+        let mut full_thinking = String::new();
         let mut tool_results_inline = Vec::new();
         for part in &event.parts {
             match part.part_type.as_str() {
-                "thinking" => canonical.thinking.push_str(&part.text),
+                "thinking" => full_thinking.push_str(&part.text),
                 "text" => full_text.push_str(&part.text),
                 "image" => canonical.images.push(ImageAttachmentView {
                     name: part.name.clone(),
@@ -404,6 +409,8 @@ impl SessionViewModel {
             canonical.markdown.replace_all(&full_text);
         }
 
+        canonical.thinking.replace_all(&full_thinking);
+
         // Replace matching partial preview in place if present.
         if let Some(prev_idx) = self.partial_by_response.remove(&resp_key) {
             if prev_idx < self.turns.len() && self.turns[prev_idx].partial {
@@ -422,7 +429,7 @@ impl SessionViewModel {
             }
         }
 
-        let has_visible = !canonical.thinking.is_empty()
+        let has_visible = !canonical.thinking.raw_text().is_empty()
             || !canonical.markdown.raw_text().is_empty()
             || !canonical.images.is_empty()
             || !canonical.files.is_empty()
@@ -568,7 +575,7 @@ fn response_identity(event: &EventView) -> String {
 fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
     for part in parts {
         match part.part_type.as_str() {
-            "thinking" => turn.thinking.push_str(&part.text),
+            "thinking" => turn.thinking.push_delta(&part.text),
             "text" => turn.markdown.push_delta(&part.text),
             "hosted_tool_status" => upsert_hosted_tool(&mut turn.hosted_tools, part),
             "tool_call" => turn.tool_calls.push(ToolCallItem {
@@ -670,7 +677,7 @@ mod tests {
             ));
         }
         assert_eq!(vm.turns.len(), 1);
-        assert_eq!(vm.turns[0].thinking, "The user");
+        assert_eq!(vm.turns[0].thinking.raw_text(), "The user");
         assert_eq!(vm.turns[0].markdown.raw_text(), "你好");
 
         vm.apply_event(&make_event(
@@ -718,7 +725,7 @@ mod tests {
         ));
         assert_eq!(vm.turns.len(), 1);
         assert!(!vm.turns[0].partial);
-        assert_eq!(vm.turns[0].thinking, "完整思考");
+        assert_eq!(vm.turns[0].thinking.raw_text(), "完整思考");
         assert_eq!(vm.turns[0].markdown.raw_text(), "完整回答");
     }
 
@@ -825,7 +832,7 @@ mod tests {
 
         assert_eq!(live.turns.len(), 2);
         assert!(!live.turns[1].partial);
-        assert_eq!(live.turns[1].thinking, "分析中");
+        assert_eq!(live.turns[1].thinking.raw_text(), "分析中");
         assert_eq!(live.turns[1].markdown.raw_text(), "重新生成成功");
         assert_eq!(live.turns[1].hosted_tools.len(), 1);
         assert_eq!(live.turns[1].hosted_tools[0].status, "completed");
@@ -844,7 +851,10 @@ mod tests {
             replay.turns[1].markdown.raw_text(),
             live.turns[1].markdown.raw_text()
         );
-        assert_eq!(replay.turns[1].thinking, live.turns[1].thinking);
+        assert_eq!(
+            replay.turns[1].thinking.raw_text(),
+            live.turns[1].thinking.raw_text()
+        );
     }
 
     #[test]

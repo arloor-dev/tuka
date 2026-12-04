@@ -83,7 +83,7 @@ pub fn user_bubble_bg(is_dark: bool) -> Hsla {
 
 /// Quiet tertiary text color (e.g., compact timestamps like `1m`, `9h`).
 pub fn quiet_text(is_dark: bool) -> Hsla {
-    rgb(if is_dark { 0x6e7483 } else { 0x928e84 }).into()
+    rgb(if is_dark { 0x989eae } else { 0x666259 }).into()
 }
 
 /// Soft warm inline-code pill fill that stays legible inside prose without feeling harsh.

@@ -6,6 +6,7 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -101,6 +102,8 @@ pub fn render_question_panel(
     draft: &QuestionDraft,
     is_dark: bool,
     callbacks: &QuestionPanelCallbacks,
+    focus: &gpui::FocusHandle,
+    on_enter: impl Fn(bool, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -115,11 +118,43 @@ pub fn render_question_panel(
     let can_submit = draft.can_submit(pending, cx);
     let unanswered_count = total.saturating_sub(answered_count);
 
+    let options = current
+        .options
+        .iter()
+        .map(|option| option.label.clone())
+        .collect::<Vec<_>>();
+    let input_focus = draft
+        .custom_inputs
+        .get(&current.id)
+        .map(|input| gpui::Focusable::focus_handle(input, cx));
+    let question_id = current.id.clone();
+    let toggle = callbacks.on_toggle_option.clone();
+    let submitting = draft.submitting;
     let mut card = v_flex()
         .id(named_id(format!("hitl-panel:{}", pending.request_id)))
         .accessibility_id("tuka.chat.question-panel")
         .role(Role::Region)
         .aria_label("Agent 向你提问")
+        .track_focus(focus)
+        .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+            let key = &event.keystroke;
+            let in_input = input_focus
+                .as_ref()
+                .is_some_and(|focus| focus.is_focused(window));
+            if submitting || in_input {
+                return;
+            }
+            if key.key == "enter" && !key.modifiers.shift && !key.modifiers.alt {
+                cx.stop_propagation();
+                on_enter(key.modifiers.control || key.modifiers.platform, cx);
+            } else if !key.modifiers.modified()
+                && let Ok(index @ 1..=9) = key.key.parse::<usize>()
+                && let Some(label) = options.get(index - 1)
+            {
+                cx.stop_propagation();
+                toggle(question_id.clone(), label.clone(), cx);
+            }
+        })
         .w_full()
         .rounded(px(16.))
         .bg(theme.popover)
@@ -202,7 +237,7 @@ pub fn render_question_panel(
                 .role(Role::Button)
                 .aria_label(tab_title.clone())
                 .focusable()
-                .tab_stop(true)
+                .tab_stop(!draft.submitting)
                 .items_center()
                 .gap_1()
                 .px_2p5()
@@ -233,9 +268,13 @@ pub fn render_question_panel(
                 .cursor_pointer()
                 .focus_visible(move |s| s.border_color(ring))
                 .hover(|s| s.bg(theme.secondary))
-                .on_click(move |_, _, cx| on_tab_click(idx, cx))
+                .on_click(move |_, _, cx| {
+                    if !submitting {
+                        on_tab_click(idx, cx);
+                    }
+                })
                 .on_key_down(move |ev, _, cx| {
-                    if is_activation_key(ev) {
+                    if !submitting && is_activation_key(ev) && ev.keystroke.key != "enter" {
                         cx.stop_propagation();
                         on_tab_key(idx, cx);
                     }
@@ -332,7 +371,7 @@ pub fn render_question_panel(
                     });
                 if is_selected {
                     box_el = box_el.child(
-                        Icon::new(IconName::CircleCheck)
+                        Icon::new(IconName::Check)
                             .xsmall()
                             .text_color(theme.primary_foreground),
                     );
@@ -403,7 +442,7 @@ pub fn render_question_panel(
                     .role(Role::Button)
                     .aria_label(opt.label.clone())
                     .focusable()
-                    .tab_stop(true)
+                    .tab_stop(!draft.submitting)
                     .w_full()
                     .items_start()
                     .gap_2p5()
@@ -425,10 +464,12 @@ pub fn render_question_panel(
                     .focus_visible(move |s| s.border_color(ring))
                     .hover(|s| s.bg(theme.secondary.opacity(0.85)))
                     .on_click(move |_, _, cx| {
-                        toggle_click(qid_click.clone(), label_click.clone(), cx)
+                        if !submitting {
+                            toggle_click(qid_click.clone(), label_click.clone(), cx);
+                        }
                     })
                     .on_key_down(move |ev, _, cx| {
-                        if is_activation_key(ev) {
+                        if !submitting && is_activation_key(ev) && ev.keystroke.key != "enter" {
                             cx.stop_propagation();
                             toggle_key(qid_key.clone(), label_key.clone(), cx);
                         }
@@ -452,11 +493,21 @@ pub fn render_question_panel(
                 Input::new(input_entity)
                     .accessibility_id(format!("tuka.chat.question.input.{}", current.id))
                     .aria_label(input_label)
+                    .disabled(draft.submitting)
                     .small(),
             ),
         );
     }
-    card = card.child(body);
+    card = card.child(
+        div()
+            .id("question-scroll")
+            .w_full()
+            .min_h_0()
+            .max_h(px(240.))
+            .restrict_scroll_to_axis()
+            .overflow_y_scrollbar()
+            .child(body),
+    );
 
     // Footer action bar
     let on_dismiss = callbacks.on_dismiss.clone();

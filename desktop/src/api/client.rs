@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
+// Keep preview transfers within the same object limit as daemon/internal/localmedia.
+pub(crate) const MAX_MEDIA_BYTES: usize = 50 << 20;
+
 #[derive(Clone)]
 pub struct ApiClient {
     http: Client,
@@ -72,6 +75,62 @@ impl ApiClient {
             url_encode(target_url.trim()),
             url_encode(&ep.token)
         )
+    }
+
+    pub async fn download_preview_image(
+        &self,
+        source: &str,
+    ) -> Result<std::sync::Arc<gpui::Image>> {
+        let endpoint = self.endpoint();
+        let origin = reqwest::Url::parse(&endpoint.base_url)?;
+        let mut url = reqwest::Url::parse(source).map_err(|_| anyhow::anyhow!("图片地址无效"))?;
+        anyhow::ensure!(
+            url.origin() == origin.origin()
+                && (url.path().starts_with("/api/chat/media/")
+                    || url.path() == "/api/chat/image_proxy"),
+            "图片未通过本地媒体服务加载"
+        );
+        let query = url
+            .query_pairs()
+            .filter(|(key, _)| key != "token")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+        url.set_query(None);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(endpoint.token)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("无法连接本地媒体服务"))?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "媒体服务返回 {}",
+            response.status()
+        );
+        let format = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                gpui::ImageFormat::from_mime_type(value.split(';').next().unwrap_or("").trim())
+            })
+            .ok_or_else(|| anyhow::anyhow!("不支持此图片格式"))?;
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        use futures_util::StreamExt as _;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| anyhow::anyhow!("下载图片中断"))?;
+            anyhow::ensure!(
+                bytes.len() + chunk.len() <= MAX_MEDIA_BYTES,
+                "图片超过 50 MiB"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)))
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -298,6 +357,19 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn rename_session(&self, id: &str, title: &str) -> Result<()> {
+        let response = self
+            .request(
+                Method::PATCH,
+                &format!("/api/chat/sessions/{}", url_encode(id)),
+            )
+            .json(&serde_json::json!({"title": title}))
+            .send()
+            .await?;
+        Self::check_json::<Value>(response).await?;
+        Ok(())
+    }
+
     pub async fn update_navigation(&self, id: &str, patch: Value) -> Result<()> {
         self.request(
             Method::PATCH,
@@ -376,7 +448,7 @@ impl ApiClient {
         };
         Self::check_json(
             self.request(Method::POST, &path)
-                .timeout(std::time::Duration::from_secs(3))
+                .timeout(std::time::Duration::from_secs(12))
                 .send()
                 .await?,
         )
@@ -546,6 +618,17 @@ impl ApiClient {
             .context("connect global events")?;
         if !resp.status().is_success() {
             return Err(anyhow!("global events HTTP {}", resp.status()));
+        }
+        if tx
+            .send(GlobalEvent {
+                event_type: "global_connected".into(),
+                payload: serde_json::Value::Null,
+                timestamp: String::new(),
+            })
+            .await
+            .is_err()
+        {
+            return Ok(());
         }
         let mut stream = resp.bytes_stream();
         let mut buffer = String::new();

@@ -18,23 +18,23 @@ use crate::ui::app_shell::{
     OpenSettings, ToggleInspector, ToggleSidebar, TukaApp,
 };
 use gpui::{
-    AppContext as _, AssetSource, Bounds, Entity, KeyBinding, Result, SharedString,
-    TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AppContext as _, AssetSource, Entity, KeyBinding, Result, SharedString, TitlebarOptions,
+    WindowOptions, px, size,
 };
 use gpui_component::{Root, ThemeMode};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Minimal monochrome Tuka silhouette SVG for Antigravity-style chrome & empty emblem.
 const TUKA_MARK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <path fill-rule="evenodd" d="M10 51c5-7 7-14 8-23 1-9 6-15 15-15h10c9 0 15 7 15 17v5c-4-4-8-6-14-6h-5v3c0 11-8 19-20 19h-9zm19-32.2a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4z" fill="currentColor"/>
 </svg>"#;
+
+#[cfg(target_os = "macos")]
+gpui::actions!(tuka, [QuitTuka]);
 
 struct TukaAssets;
 
@@ -145,7 +145,7 @@ mod win_window {
 
 fn show_fatal_startup_error(msg: &str) {
     eprintln!("{msg}");
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         rfd::MessageDialog::new()
             .set_title("Tuka 启动失败")
@@ -215,9 +215,11 @@ fn main() {
         show_fatal_startup_error(&format!("无法启动本地 tukad 引擎：{err}"));
         std::process::exit(1);
     });
-    let api = ApiClient::new(sidecar.endpoint());
+    let endpoint = sidecar.endpoint();
+    let preferences_path = std::path::Path::new(&endpoint.data_dir).join("desktop-ui.json");
+    let preferences = ui::preferences::DesktopPreferences::load(&preferences_path);
+    let api = ApiClient::new(endpoint);
 
-    let quitting = Arc::new(AtomicBool::new(false));
     let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
 
     let start_hidden = autostart::is_autostart_launch();
@@ -228,7 +230,6 @@ fn main() {
         .with_assets(TukaAssets)
         .with_http_client(gpui_http);
     let sidecar_for_run = sidecar.clone();
-    let quitting_for_run = quitting.clone();
 
     app.on_reopen(|cx| {
         for window in cx.windows() {
@@ -245,6 +246,23 @@ fn main() {
 
         gpui_component::init(cx);
         cx.bind_keys(app_key_bindings());
+
+        #[cfg(target_os = "macos")]
+        {
+            use gpui::{Menu, MenuItem};
+            cx.set_menus([
+                Menu::new("Tuka").items([
+                    MenuItem::action("设置…", OpenSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("退出 Tuka", QuitTuka),
+                ]),
+                Menu::new("文件").items([MenuItem::action("新建对话", NewTask)]),
+                Menu::new("视图").items([
+                    MenuItem::action("切换侧栏", ToggleSidebar),
+                    MenuItem::action("切换检视器", ToggleInspector),
+                ]),
+            ]);
+        }
 
         if let Some(tray_handle) = setup_tray(
             tray_tx,
@@ -276,10 +294,11 @@ fn main() {
             .detach();
         }
 
-        let bounds = Bounds::centered(None, size(px(1360.), px(860.)), cx);
-        let quitting_close = quitting_for_run.clone();
+        let has_tray = cx.try_global::<TrayHandle>().is_some();
+        let start_hidden = start_hidden && has_tray;
+        let bounds = preferences.window_bounds(cx);
         let window_opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
             window_min_size: Some(size(px(980.), px(640.))),
             show: !start_hidden,
             focus: !start_hidden,
@@ -297,38 +316,62 @@ fn main() {
                 #[cfg(target_os = "windows")]
                 win_window::record_hwnd(window);
 
-                // Default to Tuka's warm light palette (soft warm gray + crisp white);
-                // users can still switch to dark mode anytime from the sidebar or menu.
-                ui::theme::apply(ThemeMode::Light, window, cx);
-                // Closing the main window minimizes Tuka to the system tray,
-                // keeping tukad, Feishu WebSocket long-connection, and scheduled tasks alive.
-                window.on_window_should_close(cx, move |_window, _cx| {
-                    if quitting_close.load(Ordering::SeqCst) {
-                        true
-                    } else {
-                        #[cfg(target_os = "windows")]
-                        win_window::hide_main_window();
-                        #[cfg(not(target_os = "windows"))]
-                        _cx.hide();
-                        false
-                    }
-                });
+                ui::theme::apply(if preferences.dark { ThemeMode::Dark } else { ThemeMode::Light }, window, cx);
 
                 let view = cx.new(|cx| {
                     TukaApp::new(
                         rt_handle.clone(),
                         sidecar_for_run.clone(),
                         api.clone(),
+                        preferences.clone(),
+                        preferences_path.clone(),
                         window,
                         cx,
                     )
+                });
+                let app_for_close = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    let hide_to_tray = has_tray;
+                    if !hide_to_tray && app_for_close.update(cx, |app, cx| app.confirm_close(cx)).unwrap_or(false) {
+                        return false;
+                    }
+                    let show_hint = app_for_close.update(cx, |app, _| {
+                        app.save_window_preferences(window, hide_to_tray)
+                    }).unwrap_or(false);
+                    if !hide_to_tray {
+                        cx.quit();
+                        return true;
+                    }
+                    #[cfg(target_os = "windows")]
+                    win_window::hide_main_window();
+                    #[cfg(not(target_os = "windows"))]
+                    cx.hide();
+                    if show_hint {
+                        cx.spawn(async move |_| {
+                            rfd::AsyncMessageDialog::new()
+                                .set_title("Tuka 已最小化到托盘")
+                                .set_description("点击系统托盘中的 Tuka 图标可重新打开窗口。")
+                                .show().await;
+                        }).detach();
+                    }
+                    false
                 });
                 app_entity = Some(view.clone());
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .ok();
 
-        let quitting_tray = quitting_for_run.clone();
+        #[cfg(target_os = "macos")]
+        {
+            let quit_view = app_entity.clone();
+            cx.on_action(move |_: &QuitTuka, cx| {
+                if let (Some(win), Some(view)) = (main_window, &quit_view) {
+                    let _ = win.update(cx, |_, window, cx| view.update(cx, |app, cx| app.request_quit(window, cx)));
+                } else {
+                    cx.quit();
+                }
+            });
+        }
         cx.spawn(async move |cx| {
             while let Ok(cmd) = tray_rx.recv().await {
                 match cmd {
@@ -364,14 +407,16 @@ fn main() {
                         });
                     }
                     TrayCommand::QuitApp => {
-                        quitting_tray.store(true, Ordering::SeqCst);
                         let _ = cx.update(|cx| {
-                            if cx.try_global::<TrayHandle>().is_some() {
-                                drop(cx.remove_global::<TrayHandle>());
+                            if let (Some(win), Some(view)) = (main_window, &app_entity) {
+                                #[cfg(target_os = "windows")]
+                                win_window::show_main_window();
+                                cx.activate(true);
+                                let _ = win.update(cx, |_, window, cx| view.update(cx, |app, cx| app.request_quit(window, cx)));
+                            } else {
+                                cx.quit();
                             }
-                            cx.quit();
                         });
-                        break;
                     }
                 }
             }
@@ -402,11 +447,12 @@ fn app_key_bindings() -> Vec<KeyBinding> {
 #[allow(dead_code)]
 fn macos_key_bindings() -> Vec<KeyBinding> {
     vec![
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-q", QuitTuka, None),
         KeyBinding::new("cmd-n", NewTask, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-k", FocusTaskSearch, None),
         KeyBinding::new("cmd-alt-b", ToggleInspector, None),
-        KeyBinding::new("cmd-i", ToggleInspector, None),
         KeyBinding::new("cmd-shift-b", CloseInspector, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-[", NavigateBack, None),
@@ -422,7 +468,6 @@ fn non_macos_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-k", FocusTaskSearch, None),
         KeyBinding::new("ctrl-alt-b", ToggleInspector, None),
-        KeyBinding::new("ctrl-i", ToggleInspector, None),
         KeyBinding::new("ctrl-shift-b", CloseInspector, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("alt-left", NavigateBack, None),
@@ -439,7 +484,7 @@ mod keybinding_tests {
     fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
         let mac = macos_key_bindings();
         let win = non_macos_key_bindings();
-        assert_eq!(mac.len(), 10);
-        assert_eq!(win.len(), 10);
+        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 10 } else { 9 });
+        assert_eq!(win.len(), 9);
     }
 }

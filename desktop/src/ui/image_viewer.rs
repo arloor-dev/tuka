@@ -9,8 +9,10 @@ use gpui::{
     ParentElement as _, Pixels, Point, Role, ScrollDelta, ScrollEvent,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img, point, px, rgba,
 };
+use gpui_base::FocusTrapElement as _;
 use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use std::collections::HashSet;
@@ -119,8 +121,10 @@ impl ImageViewerState {
         if delta_y.abs() < f32::EPSILON {
             return;
         }
-        let factor = if delta_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
-        self.set_zoom(self.zoom * factor);
+        self.zoom = (self.zoom * 1.15_f32.powf(delta_y.clamp(-8.0, 8.0))).clamp(MIN_ZOOM, MAX_ZOOM);
+        if self.zoom <= 1.0 {
+            self.pan = Point::default();
+        }
     }
 
     pub fn toggle_zoom_fit(&mut self) {
@@ -194,7 +198,7 @@ pub fn resolve_markdown_image_source(
 ) -> Option<(ImageSource, Option<String>)> {
     if url.starts_with("tuka-media://") || url.starts_with("/api/chat/media/") {
         let auth = api.authenticated_media_url(url);
-        Some((auth.clone().into(), Some(auth)))
+        Some((auth.into(), None))
     } else if url.starts_with("http://") || url.starts_with("https://") {
         Some((
             api.authenticated_image_proxy_url(url).into(),
@@ -234,18 +238,56 @@ fn collect_block_images(
     out: &mut Vec<ImagePreviewItem>,
 ) {
     match block {
-        MdBlock::Heading { spans, .. }
-        | MdBlock::Paragraph { spans }
-        | MdBlock::BlockQuote { spans } => {
+        MdBlock::Heading { spans, .. } | MdBlock::Paragraph { spans } => {
             collect_inline_images(block_id, spans, workspace_root, api, out);
         }
-        MdBlock::List { items, .. } => {
-            for (i, item_spans) in items.iter().enumerate() {
-                let item_id = format!("{block_id}:li:{i}");
-                collect_inline_images(&item_id, item_spans, workspace_root, api, out);
+        MdBlock::BlockQuote { blocks } => {
+            for (i, block) in blocks.iter().enumerate() {
+                collect_block_images(
+                    &format!("{block_id}:quote:{i}"),
+                    block,
+                    workspace_root,
+                    api,
+                    out,
+                );
             }
         }
-        MdBlock::CodeBlock { .. } | MdBlock::Table { .. } | MdBlock::ThematicBreak => {}
+        MdBlock::List { items, .. } => {
+            for (i, item) in items.iter().enumerate() {
+                for (j, block) in item.iter().enumerate() {
+                    collect_block_images(
+                        &format!("{block_id}:li:{i}:{j}"),
+                        block,
+                        workspace_root,
+                        api,
+                        out,
+                    );
+                }
+            }
+        }
+        MdBlock::Table { headers, rows, .. } => {
+            for (col, spans) in headers.iter().enumerate() {
+                collect_inline_images(
+                    &format!("{block_id}:th:{col}"),
+                    spans,
+                    workspace_root,
+                    api,
+                    out,
+                );
+            }
+            for (row, cells) in rows.iter().enumerate() {
+                for (col, spans) in cells.iter().enumerate() {
+                    collect_inline_images(
+                        &format!("{block_id}:td:{row}:{col}"),
+                        spans,
+                        workspace_root,
+                        api,
+                        out,
+                    );
+                }
+            }
+        }
+        MdBlock::CodeBlock { .. } | MdBlock::ThematicBreak => {}
     }
 }
 
@@ -300,18 +342,19 @@ pub fn collect_conversation_images(
                         key: format!("{turn_id}:img:{img_idx}"),
                         source: full_url.clone().into(),
                         title,
-                        open_target: Some(full_url),
+                        open_target: None,
                     });
                 }
             }
             continue;
         }
 
-        if !turn.thinking.is_empty() && expanded_thinking.contains(&format!("think:{}", turn.key)) {
-            let thinking_doc = IncrementalMarkdownDoc::from_complete(&turn.thinking);
+        if !turn.thinking.raw_text().is_empty()
+            && expanded_thinking.contains(&turn.thinking_key(turn_idx))
+        {
             out.extend(collect_markdown_images(
                 &format!("{turn_id}:thinkmd"),
-                &thinking_doc,
+                &turn.thinking,
                 workspace_root,
                 api,
             ));
@@ -361,7 +404,8 @@ pub fn collect_subagent_images(
 
 /// Callbacks wired from the root app to drive lightbox interactions.
 pub struct ImageViewerCallbacks {
-    pub on_close: Rc<dyn Fn(&mut App)>,
+    pub on_transfer: Rc<dyn Fn(ImagePreviewItem, bool, &mut App)>,
+    pub on_close: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_prev: Rc<dyn Fn(&mut App)>,
     pub on_next: Rc<dyn Fn(&mut App)>,
     pub on_select: Rc<dyn Fn(usize, &mut App)>,
@@ -381,6 +425,7 @@ pub struct ImageViewerCallbacks {
 pub fn render_image_viewer_overlay(
     viewer: &ImageViewerState,
     focus_handle: &FocusHandle,
+    feedback: Option<&str>,
     callbacks: ImageViewerCallbacks,
     window: &Window,
     cx: &App,
@@ -469,6 +514,32 @@ pub fn render_image_viewer_overlay(
                 .on_click(move |_, _, cx| reset_btn_cb(cx)),
         );
 
+    for (id, label, icon, save) in [
+        ("copy-viewer-image", "复制图片", IconName::Copy, false),
+        ("save-viewer-image", "另存为", IconName::Download, true),
+    ] {
+        let item = current.clone();
+        let transfer = callbacks.on_transfer.clone();
+        top_actions = top_actions.child(
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .tooltip(label)
+                .accessibility_label(label)
+                .icon(Icon::new(icon).xsmall().text_color(fg_bright))
+                .on_click(move |_, _, cx| transfer(item.clone(), save, cx)),
+        );
+    }
+    if let Some(feedback) = feedback {
+        top_actions = top_actions.child(
+            div()
+                .id("viewer-image-feedback")
+                .role(Role::Status)
+                .text_xs()
+                .text_color(fg_bright)
+                .child(feedback.to_owned()),
+        );
+    }
     if let Some(target) = current.open_target.clone() {
         let open_cb = callbacks.on_open_external.clone();
         top_actions = top_actions.child(
@@ -494,7 +565,7 @@ pub fn render_image_viewer_overlay(
             .ghost()
             .xsmall()
             .icon(Icon::new(IconName::X).small().text_color(fg_bright))
-            .on_click(move |_, _, cx| close_btn_cb(cx)),
+            .on_click(move |_, window, cx| close_btn_cb(window, cx)),
     );
 
     let top_bar = h_flex()
@@ -547,6 +618,8 @@ pub fn render_image_viewer_overlay(
     let toggle_zoom_cb = callbacks.on_toggle_zoom.clone();
     let drag_move_cb = callbacks.on_drag_move.clone();
     let drag_end_cb = callbacks.on_drag_end.clone();
+    let drag_out_cb = callbacks.on_drag_end.clone();
+    let drag_released_cb = callbacks.on_drag_end.clone();
     let backdrop_close_cb = callbacks.on_close.clone();
 
     let is_zoomed = viewer.zoom > 1.01;
@@ -584,6 +657,16 @@ pub fn render_image_viewer_overlay(
                 .w(display_w)
                 .h(display_h)
                 .object_fit(ObjectFit::Contain)
+                .with_loading(move || {
+                    div()
+                        .w(display_w)
+                        .h(display_h)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Spinner::new().small().color(fg_bright.into()))
+                        .into_any_element()
+                })
                 .with_fallback(move || {
                     div()
                         .px_4()
@@ -617,21 +700,30 @@ pub fn render_image_viewer_overlay(
             };
             wheel_cb(delta_y, cx);
         })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             GlobalState::suppress_text_selection(cx);
             cx.stop_propagation();
-            backdrop_close_cb(cx);
+            backdrop_close_cb(window, cx);
         })
         .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
             if is_dragging {
                 cx.stop_propagation();
-                drag_move_cb(event.position, base_w, base_h, cx);
+                if event.pressed_button == Some(MouseButton::Left) {
+                    drag_move_cb(event.position, base_w, base_h, cx);
+                } else {
+                    drag_released_cb(cx);
+                }
             }
         })
         .on_mouse_up(MouseButton::Left, move |_, _, cx| {
             if is_dragging {
                 cx.stop_propagation();
                 drag_end_cb(cx);
+            }
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+            if is_dragging {
+                drag_out_cb(cx);
             }
         })
         .child(image_surface);
@@ -730,13 +822,13 @@ pub fn render_image_viewer_overlay(
         .size_full()
         .bg(overlay_bg)
         .occlude()
-        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
             let key = event.keystroke.key.as_str();
             let key_char = event.keystroke.key_char.as_deref();
             match key {
                 "escape" => {
                     cx.stop_propagation();
-                    key_close(cx);
+                    key_close(window, cx);
                 }
                 "left" => {
                     cx.stop_propagation();
@@ -836,7 +928,9 @@ pub fn render_image_viewer_overlay(
         overlay = overlay.child(strip);
     }
 
-    overlay.into_any_element()
+    overlay
+        .focus_trap("image-viewer-trap", focus_handle)
+        .into_any_element()
 }
 
 #[cfg(test)]

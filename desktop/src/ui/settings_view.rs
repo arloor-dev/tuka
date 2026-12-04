@@ -1,17 +1,24 @@
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
-use crate::ui::a11y::{a11y_alert, a11y_heading, a11y_label, a11y_status, named_id};
+use crate::ui::a11y::{
+    a11y_alert, a11y_heading, a11y_label, a11y_status, is_activation_key, named_id,
+};
+use crate::ui::app_shell::copy_button;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
+    Window, div, px,
 };
+use gpui_base::Selectable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
 use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex};
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{
+    ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex,
+};
 use gpui_kit_assets::IconName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,12 +135,11 @@ impl SettingsInputs {
                     .masked(true)
                     .placeholder("Vertex AI API Key（留空保持现有密钥或走 GCP 项目凭证）")
             }),
-            gemini_model: cx
-                .new(|cx| InputState::new(window, cx).placeholder("gemini-4-hydrogen")),
-            gemini_project: cx
-                .new(|cx| InputState::new(window, cx).placeholder("GCP Project ID（使用 ADC/服务账号时填写）")),
-            gemini_location: cx
-                .new(|cx| InputState::new(window, cx).placeholder("global")),
+            gemini_model: cx.new(|cx| InputState::new(window, cx).placeholder("gemini-4-hydrogen")),
+            gemini_project: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("GCP Project ID（使用 ADC/服务账号时填写）")
+            }),
+            gemini_location: cx.new(|cx| InputState::new(window, cx).placeholder("global")),
             gemini_credentials_file: cx.new(|cx| {
                 InputState::new(window, cx)
                     .placeholder("服务账号 JSON 路径（留空自动使用本机 gcloud ADC）")
@@ -183,7 +189,7 @@ impl SettingsInputs {
         }
     }
 
-    pub fn hydrate_from(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
+    pub fn hydrate_models(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
         self.deepseek_base.update(cx, |s, cx| {
             s.set_value(settings.deepseek.base_url.clone(), window, cx)
         });
@@ -220,6 +226,20 @@ impl SettingsInputs {
         self.google_ai_studio_model.update(cx, |s, cx| {
             s.set_value(settings.google_ai_studio.model.clone(), window, cx)
         });
+        for key in [
+            &self.deepseek_key,
+            &self.openai_key,
+            &self.grok_key,
+            &self.gemini_key,
+            &self.google_ai_studio_key,
+        ] {
+            key.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    pub fn hydrate_feishu(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
+        self.feishu_app_secret
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.feishu_app_id.update(cx, |s, cx| {
             s.set_value(settings.feishu.app_id.clone(), window, cx)
         });
@@ -230,6 +250,53 @@ impl SettingsInputs {
                 cx,
             )
         });
+    }
+
+    pub fn models_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
+        [
+            (&self.deepseek_key, ""),
+            (&self.openai_key, ""),
+            (&self.grok_key, ""),
+            (&self.gemini_key, ""),
+            (&self.google_ai_studio_key, ""),
+            (&self.deepseek_base, settings.deepseek.base_url.as_str()),
+            (&self.deepseek_model, settings.deepseek.model.as_str()),
+            (&self.openai_base, settings.openai.base_url.as_str()),
+            (&self.openai_model, settings.openai.model.as_str()),
+            (&self.grok_base, settings.grok.base_url.as_str()),
+            (&self.grok_model, settings.grok.model.as_str()),
+            (&self.gemini_base, settings.gemini.base_url.as_str()),
+            (&self.gemini_model, settings.gemini.model.as_str()),
+            (&self.gemini_project, settings.gemini.project.as_str()),
+            (&self.gemini_location, settings.gemini.location.as_str()),
+            (
+                &self.gemini_credentials_file,
+                settings.gemini.credentials_file.as_str(),
+            ),
+            (
+                &self.google_ai_studio_model,
+                settings.google_ai_studio.model.as_str(),
+            ),
+        ]
+        .into_iter()
+        .any(|(input, saved)| input.read(cx).value().as_str() != saved)
+    }
+
+    pub fn feishu_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
+        self.feishu_app_id.read(cx).value().as_str() != settings.feishu.app_id
+            || !self.feishu_app_secret.read(cx).value().is_empty()
+            || self
+                .feishu_allowed_groups
+                .read(cx)
+                .value()
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ne(settings
+                    .feishu
+                    .allowed_group_chat_ids
+                    .iter()
+                    .map(String::as_str))
     }
 }
 
@@ -246,16 +313,21 @@ fn render_section_card_with_badge(
 ) -> Stateful<Div> {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
-    let mut header_row = h_flex().w_full().justify_between().items_center().gap_3().child(
-        a11y_heading(
-            named_id(format!("settings-card:{id}:title")),
-            2,
-            title.to_string(),
-        )
-        .text_base()
-        .font_semibold()
-        .text_color(theme.foreground),
-    );
+    let mut header_row = h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap_3()
+        .child(
+            a11y_heading(
+                named_id(format!("settings-card:{id}:title")),
+                2,
+                title.to_string(),
+            )
+            .text_base()
+            .font_semibold()
+            .text_color(theme.foreground),
+        );
     if let Some(badge) = badge {
         header_row = header_row.child(badge);
     }
@@ -336,6 +408,7 @@ fn render_copyable_path_box(
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
     let copy_val = path.clone();
+    let path_tooltip = path.clone();
     h_flex()
         .w_full()
         .items_center()
@@ -351,6 +424,7 @@ fn render_copyable_path_box(
         .child(
             a11y_label(id, path)
                 .accessibility_id(a11y_id)
+                .tooltip(move |window, cx| Tooltip::new(path_tooltip.clone()).build(window, cx))
                 .flex_1()
                 .min_w_0()
                 .truncate()
@@ -358,21 +432,13 @@ fn render_copyable_path_box(
                 .text_xs()
                 .text_color(theme.foreground.opacity(0.88)),
         )
-        .child(
-            Button::new(named_id(SharedString::from(format!("copy-{id}"))))
-                .accessibility_label("复制路径")
-                .tooltip("复制路径")
-                .ghost()
-                .xsmall()
-                .icon(
-                    Icon::new(IconName::Copy)
-                        .xsmall()
-                        .text_color(theme.muted_foreground),
-                )
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-                }),
-        )
+        .child(copy_button(
+            format!("copy-{id}"),
+            copy_val,
+            "复制路径",
+            None,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -389,6 +455,9 @@ pub fn render_labeled_input(
         .accessibility_id(format!("tuka.settings.{id}"))
         .aria_label(aria_label.to_string());
     if let Some(ct) = content_type {
+        if matches!(ct, InputContentType::Password) {
+            input = input.mask_toggle();
+        }
         input = input.content_type(ct);
     }
     v_flex()
@@ -407,14 +476,18 @@ pub fn render_labeled_input(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_models_panel<T: 'static>(
     settings: &PublicSettings,
     inputs: &SettingsInputs,
     selected_default_model: &str,
     use_google_ai_studio: bool,
+    keys_to_clear: &std::collections::HashSet<String>,
     cx: &mut Context<T>,
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_select_gemini_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_clear_key: impl Fn(&mut T, &str, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_pick_gemini_file: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
@@ -452,8 +525,11 @@ pub fn render_models_panel<T: 'static>(
         .items_center();
     for (prov, display_name, configured) in providers {
         let active = selected_default_model == prov;
-        let prov_s = prov.to_string();
-        let dot_color = if configured { theme.success } else { quiet.opacity(0.55) };
+        let dot_color = if configured {
+            theme.success
+        } else {
+            quiet.opacity(0.55)
+        };
         let mut seg = h_flex()
             .id(named_id(SharedString::from(format!("dm:{prov}"))))
             .accessibility_id(format!("tuka.settings.models.default.{prov}"))
@@ -496,12 +572,19 @@ pub fn render_models_panel<T: 'static>(
                 if active {
                     s.bg(theme.popover)
                 } else {
-                    s.bg(theme.popover.opacity(0.55)).text_color(theme.foreground)
+                    s.bg(theme.popover.opacity(0.55))
+                        .text_color(theme.foreground)
                 }
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
-                on_select_default(this, prov_s.clone(), window, cx);
+                on_select_default(this, prov.to_string(), window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event, window, cx| {
+                if is_activation_key(event) {
+                    cx.stop_propagation();
+                    on_select_default(this, prov.to_string(), window, cx);
+                }
             }))
             .child(div().size(px(6.5)).rounded_full().bg(dot_color))
             .child(display_name);
@@ -511,6 +594,21 @@ pub fn render_models_panel<T: 'static>(
         default_bar = default_bar.child(seg);
     }
 
+    let clear_key = |provider: &'static str, configured: bool| {
+        let clearing = keys_to_clear.contains(provider);
+        Button::new(named_id(format!("clear-key:{provider}")))
+            .ghost()
+            .xsmall()
+            .label(if clearing {
+                "撤销清除密钥"
+            } else {
+                "清除已保存密钥"
+            })
+            .disabled(!configured)
+            .on_click(
+                cx.listener(move |this, _, window, cx| on_clear_key(this, provider, window, cx)),
+            )
+    };
     let ds_hint = if settings.deepseek.has_api_key {
         format!("密钥已保存在本机 ({})", settings.deepseek.api_key_masked)
     } else {
@@ -536,14 +634,21 @@ pub fn render_models_panel<T: 'static>(
             "使用在 Google AI Studio 创建的 API Key".into()
         }
     } else if settings.gemini.has_api_key {
-        format!("已配置 API Key ({}) · 支持 Vertex AI 与 GCP ADC", settings.gemini.api_key_masked)
+        format!(
+            "已配置 API Key ({}) · 支持 Vertex AI 与 GCP ADC",
+            settings.gemini.api_key_masked
+        )
     } else if !settings.gemini.project.trim().is_empty() {
         let loc = if settings.gemini.location.trim().is_empty() {
             "global"
         } else {
             settings.gemini.location.trim()
         };
-        format!("已配置 GCP 项目 ({} · {})", settings.gemini.project.trim(), loc)
+        format!(
+            "已配置 GCP 项目 ({} · {})",
+            settings.gemini.project.trim(),
+            loc
+        )
     } else if !settings.gemini.credentials_file.trim().is_empty() {
         "已配置服务账号 JSON".into()
     } else if !settings.gemini.base_url.trim().is_empty() {
@@ -559,7 +664,7 @@ pub fn render_models_panel<T: 'static>(
             render_section_card(
                 "models.default",
                 "默认对话模型",
-                "决定桌面端新建会话、飞书新会话与定时任务的默认模型；绿点表示已完成密钥配置。",
+                "点击保存后生效。默认模型用于新建桌面对话、飞书对话与定时任务。",
                 cx,
             )
             .child(default_bar),
@@ -571,7 +676,11 @@ pub fn render_models_panel<T: 'static>(
                 &ds_hint,
                 Some(render_config_badge(
                     settings.deepseek.has_api_key,
-                    if settings.deepseek.has_api_key { "已配置" } else { "未配置" },
+                    if settings.deepseek.has_api_key {
+                        "已配置"
+                    } else {
+                        "未配置"
+                    },
                     cx,
                 )),
                 cx,
@@ -587,6 +696,7 @@ pub fn render_models_panel<T: 'static>(
                         Some(InputContentType::Password),
                         cx,
                     ))
+                    .child(clear_key("deepseek", settings.deepseek.has_api_key))
                     .child(render_labeled_input(
                         "models.deepseek.model",
                         "模型名",
@@ -612,7 +722,11 @@ pub fn render_models_panel<T: 'static>(
                 &oa_hint,
                 Some(render_config_badge(
                     settings.openai.has_api_key,
-                    if settings.openai.has_api_key { "已配置" } else { "未配置" },
+                    if settings.openai.has_api_key {
+                        "已配置"
+                    } else {
+                        "未配置"
+                    },
                     cx,
                 )),
                 cx,
@@ -628,6 +742,7 @@ pub fn render_models_panel<T: 'static>(
                         Some(InputContentType::Password),
                         cx,
                     ))
+                    .child(clear_key("openai", settings.openai.has_api_key))
                     .child(render_labeled_input(
                         "models.openai.model",
                         "模型名",
@@ -653,7 +768,11 @@ pub fn render_models_panel<T: 'static>(
                 &gr_hint,
                 Some(render_config_badge(
                     settings.grok.has_api_key,
-                    if settings.grok.has_api_key { "已配置" } else { "未配置" },
+                    if settings.grok.has_api_key {
+                        "已配置"
+                    } else {
+                        "未配置"
+                    },
                     cx,
                 )),
                 cx,
@@ -669,6 +788,7 @@ pub fn render_models_panel<T: 'static>(
                         Some(InputContentType::Password),
                         cx,
                     ))
+                    .child(clear_key("grok", settings.grok.has_api_key))
                     .child(render_labeled_input(
                         "models.grok.model",
                         "模型名",
@@ -694,7 +814,11 @@ pub fn render_models_panel<T: 'static>(
                 &gm_hint,
                 Some(render_config_badge(
                     gemini_configured,
-                    if gemini_configured { "已配置" } else { "未配置" },
+                    if gemini_configured {
+                        "已配置"
+                    } else {
+                        "未配置"
+                    },
                     cx,
                 )),
                 cx,
@@ -732,65 +856,75 @@ pub fn render_models_panel<T: 'static>(
             })
             .when(!use_google_ai_studio, |card| {
                 card.child(
-                        h_flex()
-                            .gap_3()
-                            .child(render_labeled_input(
-                                "models.gemini.key",
-                                "Vertex AI API Key（可选）",
-                                "Gemini Vertex AI API Key",
-                                &inputs.gemini_key,
-                                Some(InputContentType::Password),
-                                cx,
-                            ))
-                            .child(render_labeled_input(
-                                "models.gemini.model",
-                                "模型名",
-                                "Gemini 模型名",
-                                &inputs.gemini_model,
-                                None,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(render_labeled_input(
-                                "models.gemini.project",
-                                "GCP Project ID",
-                                "GCP Project ID",
-                                &inputs.gemini_project,
-                                None,
-                                cx,
-                            ))
-                            .child(render_labeled_input(
-                                "models.gemini.location",
-                                "Location（默认 global）",
-                                "GCP Location",
-                                &inputs.gemini_location,
-                                None,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(render_labeled_input(
-                                "models.gemini.credentials-file",
-                                "服务账号 / ADC JSON 路径（可选）",
-                                "GCP Credentials JSON 文件路径",
-                                &inputs.gemini_credentials_file,
-                                None,
-                                cx,
-                            ))
-                            .child(render_labeled_input(
-                                "models.gemini.base",
-                                "Base URL（可选）",
-                                "Gemini Vertex AI Base URL",
-                                &inputs.gemini_base,
-                                Some(InputContentType::Url),
-                                cx,
-                            )),
-                    )
+                    h_flex()
+                        .gap_3()
+                        .child(render_labeled_input(
+                            "models.gemini.key",
+                            "Vertex AI API Key（可选）",
+                            "Gemini Vertex AI API Key",
+                            &inputs.gemini_key,
+                            Some(InputContentType::Password),
+                            cx,
+                        ))
+                        .child(clear_key("gemini", settings.gemini.has_api_key))
+                        .child(render_labeled_input(
+                            "models.gemini.model",
+                            "模型名",
+                            "Gemini 模型名",
+                            &inputs.gemini_model,
+                            None,
+                            cx,
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(render_labeled_input(
+                            "models.gemini.project",
+                            "GCP Project ID",
+                            "GCP Project ID",
+                            &inputs.gemini_project,
+                            None,
+                            cx,
+                        ))
+                        .child(render_labeled_input(
+                            "models.gemini.location",
+                            "Location（默认 global）",
+                            "GCP Location",
+                            &inputs.gemini_location,
+                            None,
+                            cx,
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(render_labeled_input(
+                            "models.gemini.credentials-file",
+                            "服务账号 / ADC JSON 路径（可选）",
+                            "GCP Credentials JSON 文件路径",
+                            &inputs.gemini_credentials_file,
+                            None,
+                            cx,
+                        ))
+                        .child(
+                            Button::new("gemini-pick-file")
+                                .secondary()
+                                .xsmall()
+                                .label("选择 JSON")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_pick_gemini_file(this, window, cx)
+                                })),
+                        )
+                        .child(render_labeled_input(
+                            "models.gemini.base",
+                            "Base URL（可选）",
+                            "Gemini Vertex AI Base URL",
+                            &inputs.gemini_base,
+                            Some(InputContentType::Url),
+                            cx,
+                        )),
+                )
             }),
         )
         .into_any_element()
@@ -1093,14 +1227,14 @@ pub fn render_feishu_panel<T: 'static>(
                     .child(
                         a11y_label(
                             "feishu-allow-unbound-label",
-                            "允许未配对飞书私聊直接访问（不推荐，默认关闭）",
+                            "允许未配对飞书私聊直接访问（保存后生效）",
                         )
                         .text_xs()
                         .text_color(theme.muted_foreground),
                     )
                     .child(
                         Switch::new("feishu-allow-unbound")
-                            .accessibility_label("允许未配对飞书私聊直接访问（不推荐，默认关闭）")
+                            .accessibility_label("允许未配对飞书私聊直接访问（保存后生效）")
                             .checked(allow_unbound_dm)
                             .on_click(cx.listener(move |this, checked: &bool, window, cx| {
                                 on_toggle_unbound(this, *checked, window, cx);
@@ -1128,8 +1262,11 @@ pub fn render_schedules_panel<T: 'static>(
     schedules: &[ScheduleView],
     inputs: &SettingsInputs,
     draft_kind: &str,
+    weekday: i32,
+    validation: Option<&str>,
     cx: &mut Context<T>,
     on_pick_kind: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_weekday: impl Fn(&mut T, i32, &mut Window, &mut Context<T>) + Copy + 'static,
     on_create: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_run_now: impl Fn(&mut T, i64, &mut Window, &mut Context<T>) + Copy + 'static,
     on_open_session: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
@@ -1155,9 +1292,8 @@ pub fn render_schedules_panel<T: 'static>(
     for (k, label) in [
         ("daily", "每天"),
         ("weekdays", "工作日"),
-        ("weekly", "每周一"),
+        ("weekly", "每周"),
     ] {
-        let ks = k.to_string();
         let active = draft_kind == k;
         let mut seg = h_flex()
             .id(named_id(SharedString::from(format!("skind:{k}"))))
@@ -1199,12 +1335,19 @@ pub fn render_schedules_panel<T: 'static>(
                 if active {
                     s.bg(theme.popover)
                 } else {
-                    s.bg(theme.popover.opacity(0.55)).text_color(theme.foreground)
+                    s.bg(theme.popover.opacity(0.55))
+                        .text_color(theme.foreground)
                 }
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
-                on_pick_kind(this, ks.clone(), window, cx);
+                on_pick_kind(this, k.to_string(), window, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event, window, cx| {
+                if is_activation_key(event) {
+                    cx.stop_propagation();
+                    on_pick_kind(this, k.to_string(), window, cx);
+                }
             }))
             .child(label);
         if active {
@@ -1240,6 +1383,41 @@ pub fn render_schedules_panel<T: 'static>(
             )),
     )
     .child(kind_bar)
+    .when(draft_kind == "weekly", |card| {
+        let mut weekdays = h_flex().gap_1().flex_wrap();
+        for (name, day) in [
+            ("一", 1),
+            ("二", 2),
+            ("三", 3),
+            ("四", 4),
+            ("五", 5),
+            ("六", 6),
+            ("日", 0),
+        ] {
+            let btn = Button::new(named_id(format!("weekday:{day}")))
+                .xsmall()
+                .label(format!("周{name}"))
+                .selected(day == weekday);
+            weekdays = weekdays.child(
+                if day == weekday {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                }
+                .on_click(
+                    cx.listener(move |this, _, window, cx| on_weekday(this, day, window, cx)),
+                ),
+            );
+        }
+        card.child(weekdays)
+    })
+    .when_some(validation, |card, message| {
+        card.child(
+            a11y_alert("schedule-validation", message.to_owned())
+                .text_xs()
+                .text_color(theme.danger),
+        )
+    })
     .child(
         Textarea::new(&inputs.sched_prompt)
             .accessibility_id("tuka.settings.schedules.prompt")
@@ -1373,6 +1551,7 @@ pub fn render_memory_panel<T: 'static>(
     memory_enabled: bool,
     entries: &[MemoryEntryView],
     selected_path: &str,
+    editor_disabled: bool,
     inputs: &SettingsInputs,
     cx: &mut Context<T>,
     on_toggle_enabled: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
@@ -1391,10 +1570,12 @@ pub fn render_memory_panel<T: 'static>(
         h_flex()
             .justify_between()
             .items_center()
-            .child(a11y_label("memory-enabled-label", "启用长期记忆与后台提炼").text_sm())
+            .child(
+                a11y_label("memory-enabled-label", "启用长期记忆与后台提炼（实时生效）").text_sm(),
+            )
             .child(
                 Switch::new("memory-enabled-switch")
-                    .accessibility_label("启用长期记忆与后台提炼")
+                    .accessibility_label("启用长期记忆与后台提炼（实时生效）")
                     .checked(memory_enabled)
                     .on_click(cx.listener(move |this, checked: &bool, window, cx| {
                         on_toggle_enabled(this, *checked, window, cx);
@@ -1470,6 +1651,7 @@ pub fn render_memory_panel<T: 'static>(
                     Textarea::new(&inputs.memory_editor)
                         .accessibility_id("tuka.settings.memory.editor")
                         .aria_label(editor_aria_label)
+                        .disabled(editor_disabled)
                         .h(px(260.)),
                 )
                 .child(
@@ -1483,6 +1665,7 @@ pub fn render_memory_panel<T: 'static>(
                                 .danger()
                                 .small()
                                 .label("删除该记忆")
+                                .disabled(editor_disabled)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_delete_entry(this, window, cx)
                                 })),
@@ -1494,6 +1677,7 @@ pub fn render_memory_panel<T: 'static>(
                                 .primary()
                                 .small()
                                 .label("保存修改")
+                                .disabled(editor_disabled)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_save_entry(this, window, cx)
                                 })),
@@ -1528,44 +1712,42 @@ pub fn render_workspace_panel<T: 'static>(
     } else {
         "当前平台暂不支持开机自启动集成。"
     };
-    let mut autostart_card = render_section_card(
-        "workspace.autostart",
-        "开机自启动",
-        autostart_subtitle,
-        cx,
-    )
-    .child(
-        h_flex()
-            .justify_between()
-            .items_center()
-            .gap_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        a11y_label("autostart-enabled-label", "登录系统时自动启动 Tuka")
+    let mut autostart_card =
+        render_section_card("workspace.autostart", "开机自启动", autostart_subtitle, cx).child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            a11y_label(
+                                "autostart-enabled-label",
+                                "登录系统时自动启动 Tuka（实时生效）",
+                            )
                             .text_sm()
                             .font_medium(),
-                    )
-                    .child(
-                        a11y_label("autostart-detail", autostart.detail.clone())
-                            .accessibility_id("tuka.settings.workspace.autostart-detail")
-                            .text_xs()
-                            .text_color(theme.muted_foreground),
-                    ),
-            )
-            .child(
-                Switch::new("autostart-enabled-switch")
-                    .accessibility_label("登录系统时自动启动 Tuka")
-                    .checked(autostart.enabled)
-                    .disabled(!autostart.supported)
-                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                        on_toggle_autostart(this, *checked, window, cx);
-                    })),
-            ),
-    );
+                        )
+                        .child(
+                            a11y_label("autostart-detail", autostart.detail.clone())
+                                .accessibility_id("tuka.settings.workspace.autostart-detail")
+                                .text_xs()
+                                .text_color(theme.muted_foreground),
+                        ),
+                )
+                .child(
+                    Switch::new("autostart-enabled-switch")
+                        .accessibility_label("登录系统时自动启动 Tuka（实时生效）")
+                        .checked(autostart.enabled)
+                        .disabled(!autostart.supported)
+                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                            on_toggle_autostart(this, *checked, window, cx);
+                        })),
+                ),
+        );
     if !autostart.target_display.is_empty() {
         autostart_card = autostart_card.child(render_copyable_path_box(
             "autostart-target-path",

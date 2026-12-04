@@ -69,10 +69,11 @@ var errInvalidSessionID = errors.New("invalid session id")
 const MinimumInternalAPIKeyBytes = 32
 
 type Config struct {
-	BrowserTasks  map[string]*browseragent.TaskRunner
-	ComputerTasks map[string]*computeragent.TaskRunner
-	ControlRuns   *controlrun.Registry
-	AppName       string
+	BrowserTasks           map[string]*browseragent.TaskRunner
+	ComputerTasks          map[string]*computeragent.TaskRunner
+	ControlRuns            *controlrun.Registry
+	BrowserBridgeConnected func() bool
+	AppName                string
 	// Runner is retained for simple embedders and tests. Production supplies
 	// Runtimes so each conversation can be permanently bound to one provider.
 	Runner   *runner.Runner

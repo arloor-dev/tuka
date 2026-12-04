@@ -1,6 +1,12 @@
 package api
 
-import "net/http"
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/controlrun"
+)
 
 func (s *Server) controlRuns(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.userID(w, r)
@@ -14,7 +20,15 @@ func (s *Server) controlRuns(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		if r.PathValue("runID") != "" {
-			if !s.cfg.ControlRuns.Takeover(user, r.PathValue("runID")) {
+			id := r.PathValue("runID")
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			defer cancel()
+			retried, err := s.cfg.ControlRuns.RetryStop(ctx, user, id)
+			if err != nil {
+				writeError(w, http.StatusConflict, "still_stopping", err.Error())
+				return
+			}
+			if !retried && !s.cfg.ControlRuns.Takeover(user, id) {
 				writeError(w, http.StatusNotFound, "not_found", "操控任务不存在")
 				return
 			}
@@ -23,5 +37,13 @@ func (s *Server) controlRuns(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, s.cfg.ControlRuns.Snapshot(user))
+	var bridgeConnected *bool
+	if s.cfg.BrowserBridgeConnected != nil {
+		connected := s.cfg.BrowserBridgeConnected()
+		bridgeConnected = &connected
+	}
+	writeJSON(w, http.StatusOK, struct {
+		controlrun.Snapshot
+		BrowserBridgeConnected *bool `json:"browserBridgeConnected,omitempty"`
+	}{s.cfg.ControlRuns.Snapshot(user), bridgeConnected})
 }

@@ -77,12 +77,40 @@ func TestFailedRevocationNeverReportsHandedOver(t *testing.T) {
 	r := New()
 	l, _ := r.Begin(context.Background(), "u", "s", "browser_agent", "Edge")
 	r.Takeover("u", l.view.ID)
-	l.CleanupFailed(errors.New("no ack"))
+	l.CleanupFailed(errors.New("no ack"), nil)
 	l.Finish(context.Canceled)
 	if r.Snapshot("u").Runs[0].Status != "stop_failed" {
 		t.Fatal(r.Snapshot("u"))
 	}
 	if r.Resume() == nil {
 		t.Fatal("resumed with unknown browser state")
+	}
+}
+
+func TestRetryStopRequiresOwnershipAndConfirmedCleanup(t *testing.T) {
+	r := New()
+	l, _ := r.Begin(context.Background(), "u", "s", "browser_agent", "Edge")
+	r.Takeover("u", l.view.ID)
+	attempts := 0
+	l.CleanupFailed(errors.New("no ack"), func(context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("still no ack")
+		}
+		return nil
+	})
+	l.Finish(context.Canceled)
+	if attempted, _ := r.RetryStop(context.Background(), "other", l.view.ID); attempted {
+		t.Fatal("another user retried cleanup")
+	}
+	if attempted, err := r.RetryStop(context.Background(), "u", l.view.ID); !attempted || err == nil || r.Resume() == nil {
+		t.Fatal("failed cleanup must remain blocked")
+	}
+	if attempted, err := r.RetryStop(context.Background(), "u", l.view.ID); !attempted || err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	snapshot := r.Snapshot("u")
+	if !snapshot.HumanControl || snapshot.Runs[0].Status != "handed_over" || r.Resume() != nil {
+		t.Fatal(snapshot)
 	}
 }

@@ -18,8 +18,12 @@ pub struct MessageQueue {
 }
 
 impl MessageQueue {
-    pub fn push(&mut self, request: RunSSERequest) -> usize {
-        let sid = request.session_id.clone().expect("queued session");
+    pub fn push(&mut self, request: RunSSERequest) -> Option<usize> {
+        let sid = request
+            .session_id
+            .as_ref()
+            .filter(|sid| !sid.is_empty())?
+            .clone();
         self.next_id += 1;
         let id = self.next_id;
         self.messages.entry(sid).or_default().push(QueuedMessage {
@@ -27,7 +31,7 @@ impl MessageQueue {
             request,
             sending: false,
         });
-        id
+        Some(id)
     }
 
     pub fn messages(&self, sid: &str) -> &[QueuedMessage] {
@@ -55,6 +59,26 @@ impl MessageQueue {
         }
         msg.sending = true;
         Some(msg.request.clone())
+    }
+
+    pub fn begin_idle(&mut self, sid: &str, id: usize) -> Option<RunSSERequest> {
+        if self.active.contains(sid) || self.messages(sid).iter().any(|message| message.sending) {
+            return None;
+        }
+        let request = self.begin(sid, id)?;
+        self.start_run(sid);
+        Some(request)
+    }
+
+    pub fn take_for_edit(&mut self, sid: &str, id: usize) -> Option<RunSSERequest> {
+        let request = self
+            .messages(sid)
+            .iter()
+            .find(|message| message.id == id && !message.sending)?
+            .request
+            .clone();
+        self.remove(sid, id);
+        Some(request)
     }
 
     pub fn start_run(&mut self, sid: &str) {
@@ -115,11 +139,35 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_paused_row_sends_that_row_and_keeps_fifo_paused() {
+        let mut queue = MessageQueue::default();
+        let first = queue.push(request("a", "first")).unwrap();
+        let second = queue.push(request("a", "second")).unwrap();
+        queue.pause("a");
+        assert_eq!(queue.begin_idle("a", second).unwrap().message, "second");
+        assert!(queue.begin_idle("a", first).is_none());
+        assert!(queue.take_for_edit("a", second).is_none());
+        queue.remove("a", second);
+        queue.finish_run("a");
+        assert!(queue.next("a").is_none());
+        queue.resume("a");
+        assert_eq!(queue.next("a"), Some(first));
+    }
+
+    #[test]
+    fn rejects_requests_without_a_session() {
+        let mut queue = MessageQueue::default();
+        let mut message = request("a", "message");
+        message.session_id = None;
+        assert!(queue.push(message).is_none());
+    }
+
+    #[test]
     fn fifo_is_session_scoped_and_waits_for_the_entire_run() {
         let mut q = MessageQueue::default();
-        let first = q.push(request("a", "first"));
-        let second = q.push(request("a", "second"));
-        let other = q.push(request("b", "other"));
+        let first = q.push(request("a", "first")).unwrap();
+        let second = q.push(request("a", "second")).unwrap();
+        let other = q.push(request("b", "other")).unwrap();
         assert_eq!(q.next("a"), Some(first));
         q.begin("a", first).unwrap();
         assert!(q.begin("a", first).is_none());
@@ -141,8 +189,8 @@ mod tests {
             mime_type: "text/plain".into(),
             url: "tuka-media://file".into(),
         });
-        let first = q.push(with_file);
-        let steer = q.push(request("a", "change direction"));
+        let first = q.push(with_file).unwrap();
+        let steer = q.push(request("a", "change direction")).unwrap();
         assert_eq!(q.begin("a", steer).unwrap().message, "change direction");
         q.remove("a", steer);
         assert_eq!(q.next("a"), Some(first));
@@ -157,7 +205,7 @@ mod tests {
     #[test]
     fn stop_or_failure_pauses_automatic_sending_until_resumed() {
         let mut q = MessageQueue::default();
-        let id = q.push(request("a", "pending"));
+        let id = q.push(request("a", "pending")).unwrap();
         q.pause("a");
         q.finish_run("a");
         assert_eq!(q.next("a"), None);

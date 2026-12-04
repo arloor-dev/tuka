@@ -4,13 +4,46 @@
   <meta charset="utf-8" />
   <title>Tuka Browser Bridge</title>
   <style>
+    :root {
+      color-scheme: light dark;
+      --canvas: #f7f5ef;
+      --surface: #fffdf9;
+      --quiet: #655e53;
+      --text: #27241f;
+      --border: #d8d2c7;
+      --hover: #ece8de;
+      --accent: #795633;
+      --success-bg: #e2eee3;
+      --success: #276041;
+      --warning-bg: #f8e9d2;
+      --warning-hover: #f2d9b7;
+      --warning: #733d14;
+      --danger: #9e2d27;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #242323;
+        --surface: #302e2d;
+        --quiet: #b7afa4;
+        --text: #f1ede5;
+        --border: #55504b;
+        --hover: #3d3935;
+        --accent: #aa8158;
+        --success-bg: #203e2f;
+        --success: #a2d6b2;
+        --warning-bg: #472e1d;
+        --warning-hover: #5b3b23;
+        --warning: #ffd3a5;
+        --danger: #ffa7a2;
+      }
+    }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
       width: 292px;
       margin: 0;
       padding: 14px;
-      color: #111827;
-      background: #ffffff;
+      color: var(--text);
+      background: var(--canvas);
     }
     h1 {
       font-size: 15px;
@@ -22,7 +55,7 @@
     .ver {
       font-size: 11px;
       font-weight: 500;
-      color: #6b7280;
+      color: var(--quiet);
     }
     .row {
       display: flex;
@@ -38,12 +71,12 @@
       font-size: 12px;
     }
     .pill.on {
-      background: #dcfce7;
-      color: #166534;
+      background: var(--success-bg);
+      color: var(--success);
     }
     .pill.off {
-      background: #f3f4f6;
-      color: #4b5563;
+      background: var(--hover);
+      color: var(--quiet);
     }
     .switch {
       position: relative;
@@ -61,7 +94,7 @@
       position: absolute;
       cursor: pointer;
       inset: 0;
-      background: #d1d5db;
+      background: var(--border);
       border-radius: 999px;
       transition: background 180ms ease;
     }
@@ -72,37 +105,37 @@
       width: 14px;
       left: 3px;
       top: 3px;
-      background: #ffffff;
+      background: var(--surface);
       border-radius: 50%;
       box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
       transition: transform 180ms ease;
     }
     .switch input:checked + .slider {
-      background: #6366f1;
+      background: var(--accent);
     }
     .switch input:checked + .slider::before {
       transform: translateX(16px);
     }
     .divider {
       height: 1px;
-      background: #e5e7eb;
+      background: var(--border);
       margin: 10px 0;
     }
     .meta {
       font-size: 11px;
-      color: #6b7280;
+      color: var(--quiet);
       word-break: break-all;
       margin: 6px 0 10px;
     }
     .err {
       font-size: 11px;
-      color: #b91c1c;
+      color: var(--danger);
       margin-bottom: 8px;
       min-height: 0;
     }
     .hint {
       font-size: 11px;
-      color: #4f46e5;
+      color: var(--text);
       margin-bottom: 8px;
     }
     .actions {
@@ -113,29 +146,36 @@
     button {
       width: 100%;
       padding: 7px 10px;
-      border: 1px solid #d1d5db;
+      border: 1px solid var(--border);
       border-radius: 6px;
-      background: #f9fafb;
-      color: #111827;
+      background: var(--surface);
+      color: var(--text);
       cursor: pointer;
       font-size: 13px;
       font-weight: 500;
       transition: background 140ms ease, border-color 140ms ease;
     }
     button:hover {
-      background: #f3f4f6;
+      background: var(--hover);
     }
-    button.primary {
-      background: #eef2ff;
-      border-color: #c7d2fe;
-      color: #4338ca;
+    button.takeover {
+      background: var(--warning-bg);
+      border-color: var(--warning);
+      color: var(--warning);
     }
-    button.primary:hover {
-      background: #e0e7ff;
+    button.takeover:hover {
+      background: var(--warning-hover);
+    }
+    button:focus-visible, .switch input:focus-visible + .slider {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
     }
     button:disabled {
       opacity: 0.6;
       cursor: default;
+      background: var(--surface);
+      color: var(--quiet);
+      border-color: var(--border);
     }
   </style>
 </head>
@@ -160,16 +200,16 @@
   <div class="row">
     <span>虚拟鼠标与视觉提示</span>
     <label class="switch" title="在 Agent 操作页面时显示虚拟鼠标指针、点击波纹与控制边框">
-      <input type="checkbox" id="virtual-cursor-toggle" checked />
+      <input type="checkbox" id="virtual-cursor-toggle" aria-label="虚拟鼠标与视觉提示" checked />
       <span class="slider"></span>
     </label>
   </div>
   <div id="relay" class="meta"></div>
-  <div id="hint" class="hint"></div>
-  <div id="err" class="err"></div>
+  <div id="hint" class="hint" role="status"></div>
+  <div id="err" class="err" role="alert"></div>
   <div class="actions">
-    <button id="takeover" class="primary">我要接管，停止 Agent 操作</button>
-    <button id="preview" class="primary">在当前页预览虚拟鼠标</button>
+    <button id="takeover" class="takeover" disabled>我要接管，停止 Agent 操作</button>
+    <button id="preview">在当前页预览虚拟鼠标</button>
     <button id="reconnect">重新连接 Tuka</button>
   </div>
   <script src="popup.js"></script>

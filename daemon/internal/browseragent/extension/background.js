@@ -70,22 +70,31 @@ let cachedOverlayScript = null;
 let relayControlsTakeover = false;
 let takeoverActive = false;
 let controlAllowed = true;
+let controlRevocationConfirmed = false;
 const controlOperations = new Set();
 const debuggerOperations = new Set();
+const unconfirmedDetachTabs = new Set();
 async function changeControlLease(allow) {
+  controlRevocationConfirmed = false;
   if (allow) { controlAllowed = true; return; }
   controlAllowed = false;
   clientGeneration++;
   // Raw debugger promises remain tracked when their timeout wrappers expire.
   await withTimeout(Promise.allSettled([...controlOperations, ...debuggerOperations, ...tabInputQueues.values(), ...pendingAttaches.values()]), 8000, "停止浏览器操作");
   await enqueueLifecycle(async () => {
-    const tabs = [...attachedTabs];
-    await detachAllTabsLocked();
+    const tabs = new Set([...attachedTabs, ...unconfirmedDetachTabs]);
+    await detachAllTabsLocked(tabs);
     const targets = await chrome.debugger.getTargets();
-    if (targets.some(t => tabs.includes(t.tabId) && t.attached)) {
+    const stillAttached = new Set(targets.filter(target => target.attached).map(target => target.tabId));
+    for (const tabId of tabs) {
+      if (stillAttached.has(tabId)) unconfirmedDetachTabs.add(tabId);
+      else unconfirmedDetachTabs.delete(tabId);
+    }
+    if (unconfirmedDetachTabs.size > 0) {
       throw new Error("浏览器调试连接尚未释放");
     }
   });
+  controlRevocationConfirmed = true;
 }
 
 // Serializes client reset / attach / detach transitions so a transient probe
@@ -1103,25 +1112,31 @@ async function setTakeoverActiveLocked(active) {
   }
 }
 
-async function detachAllTabsLocked() {
+async function detachAllTabsLocked(retryTabs = []) {
   clientGeneration++;
   discoverTargets = false;
   takeoverActive = false;
-  const tabs = Array.from(attachedTabs);
+  const tabs = new Set([...attachedTabs, ...retryTabs]);
   sessionToTab.clear();
   tabToSessions.clear();
   for (const tabId of tabs) {
     await destroyOverlayOnTab(tabId, false);
     attachedTabs.delete(tabId);
     clearTabOverlayTracking(tabId);
+    unconfirmedDetachTabs.add(tabId);
     try {
+      const detach = chrome.debugger.detach({ tabId });
+      debuggerOperations.add(detach);
+      const dropPending = () => debuggerOperations.delete(detach);
+      detach.then(dropPending, dropPending);
       await withTimeout(
-        chrome.debugger.detach({ tabId }),
+        detach,
         DEBUGGER_DETACH_TIMEOUT_MS,
         `chrome.debugger.detach(${tabId})`
       );
+      unconfirmedDetachTabs.delete(tabId);
     } catch (_) {
-      // Tab may already be closed or detached.
+      // Keep the tab until a revocation attempt can verify whether it detached.
     }
   }
 }
@@ -1822,6 +1837,7 @@ async function connectRelay() {
     socket.addEventListener("close", (event) => {
       if (ws === socket) {
         controlAllowed = false;
+        controlRevocationConfirmed = false;
         ws = null;
         wsConnectingSince = 0;
         connected = false;
@@ -2058,14 +2074,22 @@ chrome.runtime.onStartup.addListener(() => {
   connectRelay();
 });
 
+function hasControllableBrowserTask() {
+  return connected && controlAllowed && (relayControlsTakeover ? takeoverActive : attachedTabs.size > 0);
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") {
     return false;
   }
   if (msg.type === "humanTakeover") {
-    controlAllowed=false; // Reject new input immediately, before the relay round trip.
-    sendJSON({type:"human_takeover"});
-    sendResponse({ok:true});
+    if (!hasControllableBrowserTask()) {
+      sendResponse({ ok: false, error: "当前没有可接管的浏览器操作。" });
+      return false;
+    }
+    controlRevocationConfirmed = false;
+    controlAllowed = false; // Reject new input before the relay round trip.
+    sendResponse({ ok: sendJSON({ type: "human_takeover" }) });
     return false;
   }
   if (msg.type === "getStatus") {
@@ -2074,6 +2098,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         connected,
         takeoverActive,
         controlAllowed,
+        controlRevocationConfirmed,
+        hasActiveControl: hasControllableBrowserTask(),
         lastError,
         relayUrl: cfg.relayUrl,
         hasToken: Boolean(cfg.token),

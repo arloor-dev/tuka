@@ -1,8 +1,8 @@
 use gpui::{
-    App, BorderStyle, Bounds, Corners, CursorStyle, Edges, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, StyledText, Subscription,
-    TextLayout, Window, px, transparent_black,
+    AnyTooltip, App, AppContext as _, BorderStyle, Bounds, Corners, CursorStyle, Edges, Element,
+    ElementId, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    SharedString, StyledText, Subscription, TextLayout, Window, px, transparent_black,
 };
 use gpui_base::{
     TextSelection, TextSelectionCoverage, TextSelectionHandle, TextSelectionRegistration,
@@ -57,6 +57,7 @@ pub struct SelectableRichText {
     text: SharedString,
     styled_text: StyledText,
     links: Vec<(Range<usize>, String)>,
+    workspace_root: String,
     document_order: u64,
     selection_color: Option<Hsla>,
 }
@@ -69,6 +70,7 @@ impl SelectableRichText {
             styled_text: StyledText::new(text.clone()),
             text,
             links: Vec::new(),
+            workspace_root: String::new(),
             document_order: next_document_order(),
             selection_color: None,
         }
@@ -82,8 +84,13 @@ impl SelectableRichText {
         self
     }
 
-    pub fn with_links(mut self, links: Vec<(Range<usize>, String)>) -> Self {
+    pub fn with_links(
+        mut self,
+        links: Vec<(Range<usize>, String)>,
+        workspace_root: String,
+    ) -> Self {
         self.links = links;
+        self.workspace_root = workspace_root;
         self
     }
 
@@ -331,10 +338,30 @@ impl Element for SelectableRichText {
             cx,
         );
 
-        let hovering_link = hitbox.is_hovered(window)
-            && link_at_position(&layout, &self.links, window.mouse_position()).is_some();
+        let hovered_url = hitbox
+            .is_hovered(window)
+            .then(|| link_at_position(&layout, &self.links, window.mouse_position()))
+            .flatten();
+        if let Some(url) = &hovered_url {
+            let target = crate::ui::markdown_view::safe_markdown_url(&self.workspace_root, url)
+                .map_or_else(|| url.clone(), |url| url.to_string());
+            let view = cx.new(|_| gpui_component::tooltip::Tooltip::new(target));
+            let hitbox = hitbox.clone();
+            let layout = layout.clone();
+            let links = self.links.clone();
+            let url = url.clone();
+            window.set_tooltip(AnyTooltip {
+                view: view.into(),
+                mouse_position: window.mouse_position(),
+                check_visible_and_update: Rc::new(move |_, window, _| {
+                    hitbox.is_hovered(window)
+                        && link_at_position(&layout, &links, window.mouse_position()).as_ref()
+                            == Some(&url)
+                }),
+            });
+        }
         window.set_cursor_style(
-            if hovering_link {
+            if hovered_url.is_some() {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::IBeam
@@ -343,6 +370,22 @@ impl Element for SelectableRichText {
         );
 
         if !self.links.is_empty() {
+            let hover_hitbox = hitbox.clone();
+            let hover_layout = layout.clone();
+            let hover_links = self.links.clone();
+            let last_hover = Rc::new(RefCell::new(hovered_url));
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                if phase.bubble() {
+                    let next = hover_hitbox
+                        .is_hovered(window)
+                        .then(|| link_at_position(&hover_layout, &hover_links, event.position))
+                        .flatten();
+                    if *last_hover.borrow() != next {
+                        *last_hover.borrow_mut() = next;
+                        window.refresh();
+                    }
+                }
+            });
             let down_hitbox = hitbox.clone();
             let down_layout = layout.clone();
             let down_links = self.links.clone();
@@ -363,6 +406,7 @@ impl Element for SelectableRichText {
             let up_layout = layout;
             let up_links = self.links.clone();
             let up_pressed = state.pressed_link.clone();
+            let workspace_root = self.workspace_root.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if !phase.bubble() || event.button != MouseButton::Left {
                     return;
@@ -378,8 +422,10 @@ impl Element for SelectableRichText {
                 }
                 if link_at_position(&up_layout, &up_links, event.position).as_deref()
                     == Some(press_url.as_str())
+                    && let Some(url) =
+                        crate::ui::markdown_view::safe_markdown_url(&workspace_root, &press_url)
                 {
-                    cx.open_url(&press_url);
+                    cx.open_url(url.as_str());
                 }
             });
         }

@@ -33,16 +33,16 @@ pub enum MdBlock {
         code: String,
     },
     BlockQuote {
-        spans: Vec<InlineSpan>,
+        blocks: Vec<MdBlock>,
     },
     List {
-        ordered: bool,
-        items: Vec<Vec<InlineSpan>>,
+        start: Option<u64>,
+        items: Vec<Vec<MdBlock>>,
     },
     Table {
-        headers: Vec<String>,
+        headers: Vec<Vec<InlineSpan>>,
         alignments: Vec<CellAlign>,
-        rows: Vec<Vec<String>>,
+        rows: Vec<Vec<Vec<InlineSpan>>>,
     },
     ThematicBreak,
 }
@@ -90,7 +90,9 @@ impl IncrementalMarkdownDoc {
             return;
         }
         self.raw_full.push_str(delta);
-        self.advance_committed_boundary();
+        if delta.contains('\n') {
+            self.advance_committed_boundary();
+        }
         let active_slice = &self.raw_full[self.committed_offset..];
         self.tail = if active_slice.trim().is_empty() {
             Vec::new()
@@ -179,7 +181,24 @@ fn find_safe_commit_offset(text: &str) -> Option<usize> {
 
         offset += line_len;
     }
-    last_safe
+    let mut last_safe = last_safe?;
+    // Blank lines can belong to loose lists and indented code. Keep the
+    // containing block open until a later separator proves it has ended.
+    for (event, range) in parser(text).into_offset_iter() {
+        if range.start >= last_safe {
+            continue;
+        }
+        if matches!(
+            event,
+            Event::Start(
+                Tag::List(_) | Tag::BlockQuote(_) | Tag::CodeBlock(CodeBlockKind::Indented)
+            )
+        ) && (range.end >= last_safe || text[range.end..last_safe].trim().is_empty())
+        {
+            last_safe = range.start;
+        }
+    }
+    (last_safe > 0).then_some(last_safe)
 }
 
 fn parse_opening_fence(trimmed: &str) -> Option<(char, usize)> {
@@ -200,240 +219,176 @@ fn is_closing_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
+fn parser(markdown: &str) -> Parser<'_> {
+    Parser::new_ext(
+        markdown,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    )
+}
+
+fn flush_paragraph(spans: &mut Vec<InlineSpan>, blocks: &mut Vec<MdBlock>) {
+    if !spans.is_empty() {
+        blocks.push(MdBlock::Paragraph {
+            spans: std::mem::take(spans),
+        });
+    }
+}
+
 pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
-
-    let parser = Parser::new_ext(markdown, opts);
+    // Each item and quote owns its blocks. A child container can therefore
+    // finish without replacing its parent's text or changing its order.
+    let mut parents = Vec::new();
+    let mut lists = Vec::<(Option<u64>, Vec<Vec<MdBlock>>)>::new();
     let mut blocks = Vec::new();
+    let mut spans = Vec::new();
+    let mut heading = 0;
+    let mut code_block: Option<(String, String)> = None;
+    let mut table = (Vec::new(), Vec::new(), Vec::new());
+    let mut row = Vec::new();
+    let mut strong = 0usize;
+    let mut emphasis = 0usize;
+    let mut strike = 0usize;
+    let mut link: Option<(String, String)> = None;
+    let mut image: Option<(String, String)> = None;
 
-    let mut in_heading: Option<u8> = None;
-    let mut in_paragraph = false;
-    let mut in_blockquote = false;
-    let mut in_code_block: Option<(String, String)> = None;
-    let mut in_list: Option<(bool, Vec<Vec<InlineSpan>>)> = None;
-    let mut in_list_item = false;
-
-    let mut in_table = false;
-    let mut table_aligns: Vec<CellAlign> = Vec::new();
-    let mut table_headers: Vec<String> = Vec::new();
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
-    let mut in_table_head = false;
-    let mut current_row: Vec<String> = Vec::new();
-    let mut current_cell = String::new();
-    let mut in_table_cell = false;
-
-    let mut current_spans: Vec<InlineSpan> = Vec::new();
-    let mut strong_depth = 0usize;
-    let mut em_depth = 0usize;
-    let mut strike_depth = 0usize;
-    let mut active_link: Option<(String, String)> = None;
-    let mut active_image: Option<(String, String)> = None;
-
-    for event in parser {
+    for event in parser(markdown) {
         match event {
             Event::Start(tag) => match tag {
-                Tag::Heading { level, .. } => {
-                    in_heading = Some(heading_level_u8(level));
-                    current_spans.clear();
+                Tag::Heading { level, .. } => heading = heading_level_u8(level),
+                Tag::List(start) => {
+                    flush_paragraph(&mut spans, &mut blocks);
+                    lists.push((start, Vec::new()));
                 }
-                Tag::Paragraph => {
-                    if !in_list_item && !in_blockquote {
-                        in_paragraph = true;
-                        current_spans.clear();
-                    }
-                }
-                Tag::BlockQuote(_) => {
-                    in_blockquote = true;
-                    current_spans.clear();
+                Tag::Item | Tag::BlockQuote(_) => {
+                    flush_paragraph(&mut spans, &mut blocks);
+                    parents.push(std::mem::take(&mut blocks));
                 }
                 Tag::CodeBlock(kind) => {
-                    let lang = match kind {
+                    flush_paragraph(&mut spans, &mut blocks);
+                    let language = match kind {
                         CodeBlockKind::Fenced(info) => {
-                            info.split_whitespace().next().unwrap_or("").to_string()
+                            info.split_whitespace().next().unwrap_or("").to_owned()
                         }
                         CodeBlockKind::Indented => String::new(),
                     };
-                    in_code_block = Some((lang, String::new()));
+                    code_block = Some((language, String::new()));
                 }
-                Tag::List(start) => {
-                    in_list = Some((start.is_some(), Vec::new()));
-                }
-                Tag::Item => {
-                    in_list_item = true;
-                    current_spans.clear();
-                }
-                Tag::Table(aligns) => {
-                    in_table = true;
-                    table_aligns = aligns
+                Tag::Table(alignments) => {
+                    flush_paragraph(&mut spans, &mut blocks);
+                    table.1 = alignments
                         .into_iter()
-                        .map(|a| match a {
+                        .map(|alignment| match alignment {
                             Alignment::Center => CellAlign::Center,
                             Alignment::Right => CellAlign::Right,
                             _ => CellAlign::Left,
                         })
                         .collect();
-                    table_headers.clear();
-                    table_rows.clear();
                 }
-                Tag::TableHead => {
-                    in_table_head = true;
-                    current_row.clear();
-                }
-                Tag::TableRow => {
-                    current_row.clear();
-                }
-                Tag::TableCell => {
-                    in_table_cell = true;
-                    current_cell.clear();
-                }
-                Tag::Strong => strong_depth += 1,
-                Tag::Emphasis => em_depth += 1,
-                Tag::Strikethrough => strike_depth += 1,
-                Tag::Link { dest_url, .. } => {
-                    active_link = Some((String::new(), dest_url.to_string()));
-                }
+                Tag::Strong => strong += 1,
+                Tag::Emphasis => emphasis += 1,
+                Tag::Strikethrough => strike += 1,
+                Tag::Link { dest_url, .. } => link = Some((String::new(), dest_url.into_string())),
                 Tag::Image { dest_url, .. } => {
-                    active_image = Some((String::new(), dest_url.to_string()));
+                    image = Some((String::new(), dest_url.into_string()))
                 }
                 _ => {}
             },
-            Event::End(tag_end) => match tag_end {
-                TagEnd::Heading(_) => {
-                    if let Some(level) = in_heading.take() {
-                        blocks.push(MdBlock::Heading {
-                            level,
-                            spans: std::mem::take(&mut current_spans),
-                        });
-                    }
-                }
-                TagEnd::Paragraph => {
-                    if in_paragraph {
-                        in_paragraph = false;
-                        if !current_spans.is_empty() {
-                            blocks.push(MdBlock::Paragraph {
-                                spans: std::mem::take(&mut current_spans),
-                            });
-                        }
-                    } else if in_blockquote && !current_spans.is_empty() {
-                        current_spans.push(InlineSpan::LineBreak);
-                    }
-                }
-                TagEnd::BlockQuote(_) => {
-                    in_blockquote = false;
-                    if !current_spans.is_empty() {
-                        blocks.push(MdBlock::BlockQuote {
-                            spans: std::mem::take(&mut current_spans),
-                        });
-                    }
-                }
-                TagEnd::CodeBlock => {
-                    if let Some((language, code)) = in_code_block.take() {
-                        blocks.push(MdBlock::CodeBlock { language, code });
-                    }
-                }
+            Event::End(tag) => match tag {
+                TagEnd::Heading(_) => blocks.push(MdBlock::Heading {
+                    level: heading,
+                    spans: std::mem::take(&mut spans),
+                }),
+                TagEnd::Paragraph => flush_paragraph(&mut spans, &mut blocks),
                 TagEnd::Item => {
-                    in_list_item = false;
-                    if let Some((_, ref mut items)) = in_list {
-                        items.push(std::mem::take(&mut current_spans));
+                    flush_paragraph(&mut spans, &mut blocks);
+                    if let (Some(parent), Some((_, items))) = (parents.pop(), lists.last_mut()) {
+                        items.push(std::mem::replace(&mut blocks, parent));
                     }
                 }
                 TagEnd::List(_) => {
-                    if let Some((ordered, items)) = in_list.take() {
-                        if !items.is_empty() {
-                            blocks.push(MdBlock::List { ordered, items });
-                        }
+                    if let Some((start, items)) = lists.pop() {
+                        blocks.push(MdBlock::List { start, items });
                     }
                 }
-                TagEnd::TableCell => {
-                    in_table_cell = false;
-                    current_row.push(std::mem::take(&mut current_cell));
-                }
-                TagEnd::TableHead => {
-                    in_table_head = false;
-                    table_headers = std::mem::take(&mut current_row);
-                }
-                TagEnd::TableRow => {
-                    if !in_table_head && !current_row.is_empty() {
-                        table_rows.push(std::mem::take(&mut current_row));
+                TagEnd::BlockQuote(_) => {
+                    flush_paragraph(&mut spans, &mut blocks);
+                    if let Some(parent) = parents.pop() {
+                        let children = std::mem::replace(&mut blocks, parent);
+                        blocks.push(MdBlock::BlockQuote { blocks: children });
                     }
                 }
+                TagEnd::CodeBlock => {
+                    if let Some((language, code)) = code_block.take() {
+                        blocks.push(MdBlock::CodeBlock { language, code });
+                    }
+                }
+                TagEnd::TableCell => row.push(std::mem::take(&mut spans)),
+                TagEnd::TableHead => table.0 = std::mem::take(&mut row),
+                TagEnd::TableRow => table.2.push(std::mem::take(&mut row)),
                 TagEnd::Table => {
-                    in_table = false;
+                    let (headers, alignments, rows) = std::mem::take(&mut table);
                     blocks.push(MdBlock::Table {
-                        headers: std::mem::take(&mut table_headers),
-                        alignments: std::mem::take(&mut table_aligns),
-                        rows: std::mem::take(&mut table_rows),
+                        headers,
+                        alignments,
+                        rows,
                     });
                 }
-                TagEnd::Strong => strong_depth = strong_depth.saturating_sub(1),
-                TagEnd::Emphasis => em_depth = em_depth.saturating_sub(1),
-                TagEnd::Strikethrough => strike_depth = strike_depth.saturating_sub(1),
+                TagEnd::Strong => strong = strong.saturating_sub(1),
+                TagEnd::Emphasis => emphasis = emphasis.saturating_sub(1),
+                TagEnd::Strikethrough => strike = strike.saturating_sub(1),
                 TagEnd::Link => {
-                    if let Some((label, url)) = active_link.take() {
-                        let shown = if label.is_empty() { url.clone() } else { label };
-                        current_spans.push(InlineSpan::Link { label: shown, url });
+                    if let Some((label, url)) = link.take() {
+                        let label = if label.is_empty() { url.clone() } else { label };
+                        spans.push(InlineSpan::Link { label, url });
                     }
                 }
                 TagEnd::Image => {
-                    if let Some((alt, url)) = active_image.take() {
-                        current_spans.push(InlineSpan::Image { alt, url });
+                    if let Some((alt, url)) = image.take() {
+                        spans.push(InlineSpan::Image { alt, url });
                     }
                 }
                 _ => {}
             },
-            Event::Text(text) => {
-                if let Some((_, ref mut code)) = in_code_block {
-                    code.push_str(&text);
-                } else if in_table && in_table_cell {
-                    current_cell.push_str(&text);
-                } else if let Some((ref mut alt, _)) = active_image {
-                    alt.push_str(&text);
-                } else if let Some((ref mut label, _)) = active_link {
-                    label.push_str(&text);
-                } else if strike_depth > 0 {
-                    current_spans.push(InlineSpan::Strikethrough(text.to_string()));
-                } else if strong_depth > 0 {
-                    current_spans.push(InlineSpan::Strong(text.to_string()));
-                } else if em_depth > 0 {
-                    current_spans.push(InlineSpan::Emphasis(text.to_string()));
+            Event::Text(ref text) | Event::Code(ref text) => {
+                if let Some((_, code)) = &mut code_block {
+                    code.push_str(text);
+                } else if let Some((alt, _)) = &mut image {
+                    alt.push_str(text);
+                } else if let Some((label, _)) = &mut link {
+                    label.push_str(text);
                 } else {
-                    current_spans.push(InlineSpan::Text(text.to_string()));
-                }
-            }
-            Event::Code(code) => {
-                if in_table && in_table_cell {
-                    current_cell.push('`');
-                    current_cell.push_str(&code);
-                    current_cell.push('`');
-                } else if let Some((ref mut label, _)) = active_link {
-                    label.push_str(&code);
-                } else {
-                    current_spans.push(InlineSpan::Code(code.to_string()));
+                    let span = if matches!(event, Event::Code(_)) {
+                        InlineSpan::Code
+                    } else if strike > 0 {
+                        InlineSpan::Strikethrough
+                    } else if strong > 0 {
+                        InlineSpan::Strong
+                    } else if emphasis > 0 {
+                        InlineSpan::Emphasis
+                    } else {
+                        InlineSpan::Text
+                    };
+                    spans.push(span(text.to_string()));
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
-                if in_table && in_table_cell {
-                    current_cell.push(' ');
-                } else if let Some((_, ref mut code)) = in_code_block {
-                    code.push('\n');
+                if let Some((label, _)) = image.as_mut().or(link.as_mut()) {
+                    label.push(' ');
                 } else {
-                    current_spans.push(InlineSpan::LineBreak);
+                    spans.push(InlineSpan::LineBreak);
                 }
             }
             Event::Rule => {
+                flush_paragraph(&mut spans, &mut blocks);
                 blocks.push(MdBlock::ThematicBreak);
             }
-            Event::TaskListMarker(checked) => {
-                current_spans.push(InlineSpan::Text(
-                    if checked { "[x] " } else { "[ ] " }.into(),
-                ));
-            }
+            Event::TaskListMarker(checked) => spans.push(InlineSpan::Text(
+                if checked { "[x] " } else { "[ ] " }.into(),
+            )),
             _ => {}
         }
     }
+    flush_paragraph(&mut spans, &mut blocks);
     blocks
 }
 
@@ -451,6 +406,60 @@ fn heading_level_u8(level: HeadingLevel) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_lists_keep_numbering_and_item_content_across_streaming() {
+        let text = "Intro\n\n3. Parent\n\n   7. Child\n\n   After child\n4. Sibling\n\nEnd.";
+        let expected = parse_blocks(text);
+        let MdBlock::List {
+            start: Some(3),
+            items,
+        } = &expected[1]
+        else {
+            panic!("outer list: {expected:?}")
+        };
+        assert_eq!(items.len(), 2);
+        assert!(
+            matches!(
+                items[0].as_slice(),
+                [
+                    MdBlock::Paragraph { .. },
+                    MdBlock::List { start: Some(7), .. },
+                    MdBlock::Paragraph { .. }
+                ]
+            ),
+            "{:?}",
+            items[0]
+        );
+        let mut doc = IncrementalMarkdownDoc::new();
+        for ch in text.chars() {
+            doc.push_delta(ch.encode_utf8(&mut [0; 4]));
+        }
+        doc.finalize();
+        assert_eq!(doc.all_blocks().cloned().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn table_cells_keep_rich_runs_and_do_not_leak_links() {
+        let blocks = parse_blocks(
+            "| **Title** |\n| --- |\n| [link](https://example.org) *italic* `code` |\n\nNext.",
+        );
+        let MdBlock::Table { headers, rows, .. } = &blocks[0] else {
+            panic!("expected table")
+        };
+        assert_eq!(headers[0], [InlineSpan::Strong("Title".into())]);
+        assert!(
+            matches!(&rows[0][0][0], InlineSpan::Link { url, .. } if url == "https://example.org")
+        );
+        assert!(rows[0][0].contains(&InlineSpan::Emphasis("italic".into())));
+        assert!(rows[0][0].contains(&InlineSpan::Code("code".into())));
+        assert_eq!(
+            blocks[1],
+            MdBlock::Paragraph {
+                spans: vec![InlineSpan::Text("Next.".into())]
+            }
+        );
+    }
 
     #[test]
     fn incremental_streaming_matches_oneshot_parse_including_gfm_table_and_code() {
@@ -477,7 +486,7 @@ mod tests {
         // Ensure GFM table parsed into native Table block.
         assert!(streamed.iter().any(|b| matches!(
             b,
-            MdBlock::Table { headers, rows, .. } if headers == &["指标", "数值"] && rows.len() == 2
+            MdBlock::Table { headers, rows, .. } if headers == &vec![vec![InlineSpan::Text("指标".into())], vec![InlineSpan::Text("数值".into())]] && rows.len() == 2
         )));
     }
 }

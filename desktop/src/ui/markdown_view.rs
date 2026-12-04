@@ -1,19 +1,18 @@
 use crate::api::client::ApiClient;
 use crate::markdown::incremental::{CellAlign, IncrementalMarkdownDoc, InlineSpan, MdBlock};
 use crate::ui::a11y::{a11y_label_with, a11y_status, is_activation_key, named_id};
+use crate::ui::app_shell::copy_button;
 use crate::ui::image_viewer::{
     ImagePreviewItem, OnPreviewImage, resolve_markdown_image_source,
 };
 use crate::ui::selectable_text::{SelectableRichText, selectable_text};
 use gpui::{
-    AnyElement, App, ClipboardItem, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _,
-    IntoElement, MouseButton, Orientation, ParentElement as _, RenderOnce, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled, UnderlineStyle,
-    Window, div, px,
+    AnyElement, App, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
+    MouseButton, Orientation, ParentElement as _, RenderOnce, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, StrikethroughStyle, Styled, UnderlineStyle, Window, div, px,
 };
 use gpui::{StyledImage as _, img};
 use gpui_base::GlobalState;
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -424,7 +423,7 @@ fn render_block(
                 cx,
             ))
             .into_any_element(),
-        MdBlock::BlockQuote { spans } => div()
+        MdBlock::BlockQuote { blocks } => v_flex()
             .id(named_id(id.clone()))
             .role(Role::Blockquote)
             .w_full()
@@ -438,15 +437,17 @@ fn render_block(
             .text_size(body_size)
             .line_height(body_line_height)
             .text_color(theme.muted_foreground)
-            .child(render_inline_spans(
-                &id,
-                spans,
-                true,
-                workspace_root,
-                api,
-                on_preview_image,
-                cx,
-            ))
+            .children(blocks.iter().enumerate().map(|(index, block)| {
+                render_block(
+                    format!("{id}:quote:{index}").into(),
+                    block,
+                    workspace_root,
+                    api,
+                    compact,
+                    on_preview_image,
+                    cx,
+                )
+            }))
             .into_any_element(),
         MdBlock::CodeBlock { language, code } => {
             let lang_lower = language.trim().to_ascii_lowercase();
@@ -467,29 +468,33 @@ fn render_block(
             } else {
                 IconName::Code
             };
-            let code_for_copy = code.clone();
             let copy_id = SharedString::from(format!("{id}:copy"));
-            let copy_a11y_id = SharedString::from(format!("tuka.md.{id}.copy"));
             let body_id = SharedString::from(format!("{id}:body"));
 
             let code_body = if is_diff {
                 render_unified_diff_view(body_id, code, None, cx)
             } else {
                 let code_sel_id = format!("{body_id}:sel");
-                div()
-                    .id(named_id(body_id))
-                    .role(Role::Label)
-                    .aria_label(code.clone())
-                    .w_full()
-                    .overflow_x_scroll()
-                    .px_3p5()
-                    .py_3()
-                    .text_size(px(13.))
-                    .line_height(px(20.5))
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(theme.foreground)
-                    .child(selectable_text(named_id(code_sel_id), code.clone()))
-                    .into_any_element()
+                HorizontalViewport {
+                    id: body_id.clone(),
+                    content: div()
+                        .id(named_id(body_id))
+                        .role(Role::Label)
+                        .aria_label(code.clone())
+                        .px_3p5()
+                        .py_3()
+                        .text_size(px(13.))
+                        .line_height(px(20.5))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child(
+                            SelectableRichText::new(named_id(code_sel_id), code.clone())
+                                .with_highlights(code_highlights(code, &lang_lower, cx)),
+                        )
+                        .into_any_element(),
+                }
+                .into_any_element()
             };
 
             let line_count = code.lines().count();
@@ -540,38 +545,34 @@ fn render_block(
                                 ),
                         )
                         .child(
-                            Button::new(named_id(copy_id))
-                                .accessibility_id(copy_a11y_id)
-                                .accessibility_label(format!("复制 {lang_label} 代码"))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Copy).xsmall())
-                                .label("复制")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        code_for_copy.clone(),
-                                    ));
-                                }),
+                            copy_button(
+                                copy_id,
+                                code.clone(),
+                                &format!("复制 {lang_label} 代码"),
+                                Some("复制"),
+                                cx,
+                            )
+                            .accessibility_id(format!("tuka.md.{id}.copy")),
                         ),
                 )
                 .child(code_body)
                 .into_any_element()
         }
-        MdBlock::List { ordered, items } => {
+        MdBlock::List { start, items } => {
             let item_count = items.len();
             let mut list = v_flex()
                 .id(named_id(id.clone()))
                 .role(Role::List)
-                .aria_label(if *ordered {
+                .aria_label(if start.is_some() {
                     "有序列表"
                 } else {
                     "无序列表"
                 })
                 .gap_1p5()
                 .pl_1();
-            for (i, item_spans) in items.iter().enumerate() {
-                let bullet = if *ordered {
-                    format!("{}.", i + 1)
+            for (i, item) in items.iter().enumerate() {
+                let bullet = if let Some(start) = start {
+                    format!("{}.", start.saturating_add(i as u64))
                 } else {
                     "•".to_string()
                 };
@@ -592,18 +593,22 @@ fn render_block(
                             div()
                                 .flex_shrink_0()
                                 .text_color(theme.muted_foreground)
-                                .min_w(if *ordered { px(18.) } else { px(12.) })
+                                .min_w(if start.is_some() { px(18.) } else { px(12.) })
                                 .child(bullet),
                         )
-                        .child(div().flex_1().min_w_0().child(render_inline_spans(
-                            &item_id,
-                            item_spans,
-                            true,
-                            workspace_root,
-                            api,
-                            on_preview_image,
-                            cx,
-                        ))),
+                        .child(v_flex().flex_1().min_w_0().gap_1().children(
+                            item.iter().enumerate().map(|(index, block)| {
+                                render_block(
+                                    format!("{item_id}:{index}").into(),
+                                    block,
+                                    workspace_root,
+                                    api,
+                                    compact,
+                                    on_preview_image,
+                                    cx,
+                                )
+                            }),
+                        )),
                 );
             }
             list.into_any_element()
@@ -612,7 +617,17 @@ fn render_block(
             headers,
             alignments,
             rows,
-        } => render_native_table(id, headers, alignments, rows, compact, cx),
+        } => render_native_table(
+            id,
+            headers,
+            alignments,
+            rows,
+            workspace_root,
+            api,
+            compact,
+            on_preview_image,
+            cx,
+        ),
         MdBlock::ThematicBreak => div()
             .id(named_id(id))
             .role(Role::Splitter)
@@ -626,14 +641,143 @@ fn render_block(
     }
 }
 
+fn code_highlights(code: &str, language: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
+    let theme = cx.theme();
+    let mut chars = code.char_indices().peekable();
+    let mut highlights = Vec::new();
+    let hash_comment = matches!(
+        language,
+        "sh" | "bash"
+            | "zsh"
+            | "shell"
+            | "python"
+            | "py"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "powershell"
+            | "ps1"
+    );
+    while let Some((start, ch)) = chars.next() {
+        let color = if (ch == '#' && hash_comment)
+            || (ch == '/' && !hash_comment && chars.peek().is_some_and(|(_, next)| *next == '/'))
+        {
+            while chars.peek().is_some_and(|(_, next)| *next != '\n') {
+                chars.next();
+            }
+            theme.muted_foreground
+        } else if matches!(ch, '"' | '\'' | '`') {
+            let mut escape = false;
+            while let Some((_, next)) = chars.next() {
+                if !escape && next == ch {
+                    break;
+                }
+                escape = !escape && next == '\\';
+            }
+            theme.success
+        } else if ch.is_alphabetic() || ch == '_' {
+            while chars
+                .peek()
+                .is_some_and(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+            {
+                chars.next();
+            }
+            let end = chars.peek().map_or(code.len(), |(i, _)| *i);
+            if !matches!(
+                &code[start..end],
+                "as" | "async"
+                    | "await"
+                    | "break"
+                    | "case"
+                    | "class"
+                    | "const"
+                    | "continue"
+                    | "def"
+                    | "else"
+                    | "enum"
+                    | "export"
+                    | "false"
+                    | "fn"
+                    | "for"
+                    | "from"
+                    | "func"
+                    | "if"
+                    | "impl"
+                    | "import"
+                    | "in"
+                    | "interface"
+                    | "let"
+                    | "match"
+                    | "mod"
+                    | "mut"
+                    | "new"
+                    | "nil"
+                    | "None"
+                    | "null"
+                    | "package"
+                    | "pub"
+                    | "return"
+                    | "struct"
+                    | "switch"
+                    | "throw"
+                    | "trait"
+                    | "true"
+                    | "type"
+                    | "use"
+                    | "var"
+                    | "while"
+            ) {
+                continue;
+            }
+            theme.link
+        } else if ch.is_ascii_digit() {
+            while chars
+                .peek()
+                .is_some_and(|(_, ch)| ch.is_ascii_digit() || *ch == '_' || *ch == '.')
+            {
+                chars.next();
+            }
+            theme.warning
+        } else {
+            continue;
+        };
+        let end = chars.peek().map_or(code.len(), |(i, _)| *i);
+        highlights.push((
+            start..end,
+            HighlightStyle {
+                color: Some(color),
+                ..Default::default()
+            },
+        ));
+    }
+    highlights
+}
+
 /// Estimates relative column display weights so long columns receive more horizontal
 /// breathing room instead of forcing rigid equal-width splits.
-fn estimate_table_column_weights(headers: &[String], rows: &[Vec<String>], col_count: usize) -> Vec<f32> {
+fn estimate_table_column_weights(
+    headers: &[Vec<InlineSpan>],
+    rows: &[Vec<Vec<InlineSpan>>],
+    col_count: usize,
+) -> Vec<f32> {
     let mut weights = vec![1.0_f32; col_count];
-    let display_len = |s: &str| -> usize {
-        s.chars()
-            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-            .sum::<usize>()
+    let display_len = |spans: &[InlineSpan]| -> usize {
+        spans
+            .iter()
+            .map(|span| match span {
+                InlineSpan::Text(text)
+                | InlineSpan::Strong(text)
+                | InlineSpan::Emphasis(text)
+                | InlineSpan::Strikethrough(text)
+                | InlineSpan::Code(text)
+                | InlineSpan::Link { label: text, .. }
+                | InlineSpan::Image { alt: text, .. } => text
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                    .sum(),
+                InlineSpan::LineBreak => 1,
+            })
+            .sum()
     };
     for col in 0..col_count {
         let mut score = headers.get(col).map(|h| display_len(h)).unwrap_or(4);
@@ -653,10 +797,13 @@ fn estimate_table_column_weights(headers: &[String], rows: &[Vec<String>], col_c
 /// Renders a standard GFM pipe table as a native GPUI grid table component.
 fn render_native_table(
     id: SharedString,
-    headers: &[String],
+    headers: &[Vec<InlineSpan>],
     alignments: &[CellAlign],
-    rows: &[Vec<String>],
+    rows: &[Vec<Vec<InlineSpan>>],
+    workspace_root: &str,
+    api: &ApiClient,
     compact: bool,
+    on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -711,14 +858,14 @@ fn render_native_table(
             .border_b_1()
             .border_color(theme.border);
         for col in 0..col_count {
-            let label = headers.get(col).cloned().unwrap_or_default();
+            let spans = headers.get(col).map(Vec::as_slice).unwrap_or_default();
+            let cell_id = format!("{id}:th:{col}");
             let weight = col_weights[col];
             let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
                 .id(named_id(format!("{id}:th:{col}")))
                 .role(Role::ColumnHeader)
                 .aria_row_index(1)
                 .aria_column_index(col + 1)
-                .aria_label(label.clone())
                 .flex_basis(px(0.))
                 .flex_grow(weight)
                 .flex_shrink(1.0)
@@ -729,7 +876,16 @@ fn render_native_table(
                 .text_size(cell_text_size)
                 .font_semibold()
                 .text_color(theme.muted_foreground)
-                .child(selectable_text(named_id(format!("{id}:th:{col}:sel")), label));
+                .overflow_hidden()
+                .child(render_inline_spans(
+                    &cell_id,
+                    spans,
+                    true,
+                    workspace_root,
+                    api,
+                    on_preview_image,
+                    cx,
+                ));
             header_row = header_row.child(cell);
         }
         table = table.child(header_row);
@@ -753,42 +909,14 @@ fn render_native_table(
             r = r.border_b_1().border_color(theme.border.opacity(0.75));
         }
         for col in 0..col_count {
-            let val = row.get(col).cloned().unwrap_or_default();
-            let trimmed = val.trim();
+            let spans = row.get(col).map(Vec::as_slice).unwrap_or_default();
             let weight = col_weights[col];
-            let cell_sel_id = format!("{id}:td:{row_idx}:{col}:sel");
-            let (spoken_val, cell_child): (String, AnyElement) =
-                if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
-                    let inner = trimmed[1..trimmed.len() - 1].to_string();
-                    (
-                        inner.clone(),
-                        div()
-                            .px_1p5()
-                            .py_px()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .border_1()
-                            .border_color(theme.border.opacity(0.65))
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(selectable_text(named_id(cell_sel_id), inner))
-                            .into_any_element(),
-                    )
-                } else {
-                    (
-                        val.clone(),
-                        div()
-                            .child(selectable_text(named_id(cell_sel_id), val))
-                            .into_any_element(),
-                    )
-                };
+            let cell_id = format!("{id}:td:{row_idx}:{col}");
             let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
                 .id(named_id(format!("{id}:td:{row_idx}:{col}")))
                 .role(Role::Cell)
                 .aria_row_index(aria_row)
                 .aria_column_index(col + 1)
-                .aria_label(spoken_val)
                 .flex_basis(px(0.))
                 .flex_grow(weight)
                 .flex_shrink(1.0)
@@ -798,26 +926,35 @@ fn render_native_table(
                 .line_height(cell_line_h)
                 .text_size(cell_text_size)
                 .text_color(theme.foreground)
-                .child(cell_child);
+                .overflow_hidden()
+                .child(render_inline_spans(
+                    &cell_id,
+                    spans,
+                    true,
+                    workspace_root,
+                    api,
+                    on_preview_image,
+                    cx,
+                ));
             r = r.child(cell);
         }
         table = table.child(r);
     }
 
-    TableViewport {
+    HorizontalViewport {
         id,
-        table: table.into_any_element(),
+        content: table.into_any_element(),
     }
     .into_any_element()
 }
 
 #[derive(IntoElement)]
-struct TableViewport {
+struct HorizontalViewport {
     id: SharedString,
-    table: AnyElement,
+    content: AnyElement,
 }
 
-impl RenderOnce for TableViewport {
+impl RenderOnce for HorizontalViewport {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = named_id(format!("{}:viewport", self.id));
         let scroll = window
@@ -833,12 +970,12 @@ impl RenderOnce for TableViewport {
             .min_w_0()
             .child(
                 div()
-                    .id("table-scroll-area")
+                    .id("horizontal-scroll-area")
                     .w_full()
                     .track_scroll(&scroll)
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
-                    .child(self.table),
+                    .child(self.content),
             )
             .horizontal_scrollbar(&scroll)
     }
@@ -862,8 +999,26 @@ pub(crate) fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
     } else {
         base.join(reference).ok()?
     };
+    if url.scheme() != "file" || url.host_str().is_some() || url.query().is_some() {
+        return None;
+    }
     let path = url.to_file_path().ok()?;
-    path.starts_with(root).then_some(url)
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let canonical_file = std::fs::canonicalize(path).ok()?;
+    (canonical_file.is_file() && canonical_file.starts_with(canonical_root)).then_some(url)
+}
+
+pub(crate) fn safe_markdown_url(root: &str, reference: &str) -> Option<Url> {
+    if reference.trim() != reference || reference.chars().any(char::is_control) {
+        return None;
+    }
+    match Url::parse(reference) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => Some(url),
+        Ok(url) if url.scheme() == "mailto" && !url.path().is_empty() => Some(url),
+        Ok(url) if url.scheme() == "file" => workspace_file_url(root, reference),
+        Ok(_) if !Path::new(reference).is_absolute() => None,
+        _ => workspace_file_url(root, reference),
+    }
 }
 
 #[cfg(test)]
@@ -977,10 +1132,9 @@ fn build_rich_inline_run(spans: &[InlineSpan], workspace_root: &str, cx: &App) -
                             ..Default::default()
                         },
                     ));
-                    let target = workspace_file_url(workspace_root, url)
-                        .map(String::from)
-                        .unwrap_or_else(|| url.clone());
-                    links.push((range, target));
+                    if safe_markdown_url(workspace_root, url).is_some() {
+                        links.push((range, url.clone()));
+                    }
                 }
             }
             InlineSpan::LineBreak => text.push('\n'),
@@ -1009,7 +1163,7 @@ fn render_inline_text_segment(
         selectable = selectable.with_highlights(run.highlights);
     }
     if !run.links.is_empty() {
-        selectable = selectable.with_links(run.links);
+        selectable = selectable.with_links(run.links, workspace_root.to_owned());
     }
     let content = selectable.into_any_element();
 
@@ -1198,7 +1352,9 @@ mod tests {
 
     #[test]
     fn resolves_workspace_image_names_from_markdown() {
-        let root = std::env::temp_dir();
+        let root = std::env::temp_dir().join(format!("tuka-markdown-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("satellite map.png"), []).unwrap();
         let root_text = root.to_str().unwrap();
         let image = workspace_file_url(root_text, "./satellite%20map.png").unwrap();
         assert_eq!(
@@ -1207,6 +1363,32 @@ mod tests {
         );
         assert!(workspace_file_url(root_text, "../outside.png").is_none());
         assert!(workspace_file_url(root_text, "https://example.com/map.png").is_none());
+        assert!(safe_markdown_url(root_text, image.as_str()).is_some());
+        std::fs::remove_file(root.join("satellite map.png")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn only_allows_safe_link_protocols() {
+        for url in [
+            "https://example.org",
+            "http://localhost:8080",
+            "mailto:user@example.org",
+        ] {
+            assert!(safe_markdown_url("", url).is_some(), "{url}");
+        }
+        for url in [
+            "javascript:alert(1)",
+            "ms-msdt:blocked",
+            "smb://host/path",
+            "data:text/html,test",
+            "file:///outside",
+            "https://example.org\n",
+            "../outside.exe",
+            "//host/path",
+        ] {
+            assert!(safe_markdown_url("", url).is_none(), "{url:?}");
+        }
     }
 
     #[test]
