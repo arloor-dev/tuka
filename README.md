@@ -68,6 +68,15 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 open dist/Tuka.app
 ```
 
+Windows 打包与覆盖安装（在 Windows PowerShell 中运行）：
+
+```powershell
+.\scripts\bundle-windows.ps1          # 生成 dist\Tuka
+.\scripts\bundle-windows.ps1 -Install # 同时安装并创建开始菜单快捷方式
+```
+
+Windows 安装包同样内置固定版本的 `rg.exe`，与 `tukad.exe` 放在同一目录。打包时会运行无 ripgrep PATH 的文件搜索回归测试，并检查 `rg.exe` 在仅含 Windows 系统目录的 PATH 下能否执行；构建或检查失败会终止打包，不会继续覆盖安装。
+
 ## 验证
 
 ```bash
