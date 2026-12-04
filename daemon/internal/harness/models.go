@@ -202,7 +202,8 @@ func buildModelStack(
 	}
 	subagentLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
-		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow},
+		// Gemini validates thought signatures on function calls during tool replay.
+		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: providerID == ProviderGemini},
 	}
 	compactionCfg, err := nativeCompactionConfig(modelCfg)
 	if err != nil {
