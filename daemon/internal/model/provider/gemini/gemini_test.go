@@ -148,6 +148,48 @@ func TestStreamExpressModeAPIKeyAndThinking(t *testing.T) {
 	}
 }
 
+func TestStreamGoogleAIStudio(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Path; got != "/v1beta/models/gemini-4-hydrogen:streamGenerateContent" {
+			t.Errorf("unexpected request path %q", got)
+		}
+		if r.Header.Get("x-goog-api-key") != "studio-test-key" {
+			t.Error("expected the AI Studio key in x-goog-api-key")
+		}
+		writeSSEChunks(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"Studio OK"}]},"finishReason":"STOP"}]}`)
+	}))
+	defer server.Close()
+
+	backend, err := New(Config{
+		UseDeveloperAPI: true,
+		BaseURL:         server.URL,
+		HTTPClient:      server.Client(),
+		APIKey:          func(context.Context) (string, error) { return "studio-test-key", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	stream, err := backend.Stream(ctx, tukemodel.Request{
+		Messages: []tukemodel.Message{{Role: "user", Content: "Say hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply strings.Builder
+	for event, err := range stream {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.Type == tukemodel.EventTextDelta {
+			reply.WriteString(event.Delta)
+		}
+	}
+	if reply.String() != "Studio OK" {
+		t.Fatalf("reply = %q, want Studio OK", reply.String())
+	}
+}
+
 func TestStreamProjectLocationOAuthAndToolReplayWithThoughtSignature(t *testing.T) {
 	sigBytes := []byte("opaque-gemini4-thought-signature")
 	sigB64 := base64.StdEncoding.EncodeToString(sigBytes)

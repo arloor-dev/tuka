@@ -103,4 +103,38 @@ func TestSettingsPersistenceAndRedaction(t *testing.T) {
 	if pub.Gemini.Project != gmProject || pub.Gemini.Location != gmLocation || pub.Gemini.CredentialsFile != gmCreds || pub.Gemini.Model != gmModel {
 		t.Fatalf("unexpected Gemini public view: %+v", pub.Gemini)
 	}
+	if pub.UseGoogleAIStudio {
+		t.Fatal("existing Gemini config must default to Vertex AI")
+	}
+	vertexView := pub.Gemini
+	studioKey, studioModel := "studio-secret-key", "studio-model"
+	useStudio := true
+	restart, err = store.Update(ctx, UpdateRequest{
+		UseGoogleAIStudio: &useStudio,
+		GoogleAIStudio:    &ProviderUpdateRequest{APIKey: &studioKey, Model: &studioModel},
+	})
+	if err != nil || !restart {
+		t.Fatalf("enable Studio mode: restart=%t, err=%v", restart, err)
+	}
+	pub, err = store.Public(ctx, "/tmp/ws", "deepseek")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pub.UseGoogleAIStudio || pub.Gemini != vertexView ||
+		!pub.GoogleAIStudio.HasAPIKey || pub.GoogleAIStudio.APIKeyMasked == studioKey ||
+		pub.GoogleAIStudio.Model != studioModel {
+		t.Fatal("settings did not preserve and redact the two profiles separately")
+	}
+	useStudio = false
+	restart, err = store.Update(ctx, UpdateRequest{UseGoogleAIStudio: &useStudio})
+	if err != nil || !restart {
+		t.Fatalf("switch back to Vertex AI: restart=%t, err=%v", restart, err)
+	}
+	persisted, err := LoadFile(store.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.UseGoogleAIStudio || persisted.Gemini.APIKey != gmKey || persisted.GoogleAIStudio.APIKey != studioKey {
+		t.Fatal("switching back to Vertex AI changed saved Gemini keys")
+	}
 }

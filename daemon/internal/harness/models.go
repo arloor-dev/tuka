@@ -122,6 +122,7 @@ func buildModelStack(
 			apiKeyFn = func(context.Context) (string, error) { return key, nil }
 		}
 		value, err := gemini.New(gemini.Config{
+			UseDeveloperAPI:  modelCfg.GeminiAIStudio,
 			BaseURL:          modelCfg.BaseURL,
 			Model:            modelName,
 			APIKey:           apiKeyFn,
@@ -135,19 +136,22 @@ func buildModelStack(
 			MediaReader:      modelCfg.MediaReader,
 		})
 		if err != nil {
-			return configuredModelStack{}, fmt.Errorf("configure Gemini Vertex AI backend: %w", err)
+			return configuredModelStack{}, fmt.Errorf("configure Gemini backend: %w", err)
 		}
 		backend = value
 		serverAddress = modelCfg.BaseURL
 		if serverAddress == "" {
-			if modelCfg.APIKey != "" {
+			if modelCfg.GeminiAIStudio {
+				serverAddress = gemini.DeveloperBaseURL
+			} else if modelCfg.APIKey != "" {
 				serverAddress = gemini.DefaultBaseURL
 			} else {
 				serverAddress = gemini.DefaultBaseURLForLocation(modelCfg.Location)
 			}
 		}
-		logger.Info("Gemini Vertex AI backend ready",
+		logger.Info("Gemini backend ready",
 			"configured_model", modelName,
+			"use_developer_api", modelCfg.GeminiAIStudio,
 			"project", modelCfg.Project,
 			"location", modelCfg.Location,
 			"context_budget_tokens", hardInputTokens)

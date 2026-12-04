@@ -76,3 +76,49 @@ func TestLoadConfigGeminiFromEnvAndFile(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadConfigGoogleAIStudioUsesOnlyItsOwnProfile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	file := localsettings.FileConfig{
+		UseGoogleAIStudio: true,
+		Gemini:            localsettings.ProviderConfig{APIKey: "vertex-key"},
+		GoogleAIStudio:    localsettings.ProviderConfig{APIKey: "studio-key", Model: "studio-model"},
+	}
+	env := map[string]string{
+		"VERTEX_API_KEY": "env-vertex-key", "GEMINI_API_KEY": "env-gemini-key",
+		"GEMINI_MODEL": "env-model", "GOOGLE_CLOUD_PROJECT": "vertex-project",
+		"GOOGLE_CLOUD_LOCATION": "us-central1", "GOOGLE_APPLICATION_CREDENTIALS": "vertex.json",
+		"GOOGLE_VERTEX_BASE_URL": "https://vertex-proxy.example",
+	}
+	opts := launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "tok"}
+	if err := localsettings.SaveFile(path, file); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := loadConfig(opts, func(k string) string { return env[k] }, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Models) != 1 {
+		t.Fatalf("model count = %d, want 1", len(cfg.Models))
+	}
+	model := cfg.Models[0]
+	if model.ID != harness.ProviderGemini || !model.GeminiAIStudio || model.APIKey != "studio-key" || model.Model != "studio-model" {
+		t.Fatal("Gemini runtime did not use the AI Studio profile")
+	}
+	if model.BaseURL != "" || model.Project != "" || model.Location != "" || model.CredentialsFile != "" {
+		t.Fatal("Google AI Studio inherited Vertex AI settings")
+	}
+
+	file.GoogleAIStudio.APIKey = ""
+	if err := localsettings.SaveFile(path, file); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err = loadConfig(opts, func(k string) string { return env[k] }, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Models) != 0 {
+		t.Fatal("Google AI Studio without a key fell back to Vertex AI credentials")
+	}
+}

@@ -75,6 +75,9 @@ type FileConfig struct {
 	Memory       MemoryConfig    `json:"memory,omitempty"`
 	Context      ContextConfig   `json:"context,omitempty"`
 	Telemetry    TelemetryConfig `json:"telemetry,omitempty"`
+
+	GoogleAIStudio    ProviderConfig `json:"googleAiStudio,omitempty"`
+	UseGoogleAIStudio bool           `json:"useGoogleAiStudio,omitempty"`
 }
 
 // ProviderView is the redacted view of ProviderConfig returned to desktop UI.
@@ -113,6 +116,9 @@ type PublicView struct {
 	Memory       MemoryConfig    `json:"memory"`
 	Context      ContextConfig   `json:"context"`
 	Telemetry    TelemetryConfig `json:"telemetry"`
+
+	GoogleAIStudio    ProviderView `json:"googleAiStudio"`
+	UseGoogleAIStudio bool         `json:"useGoogleAiStudio"`
 }
 
 // UpdateRequest is the partial/full settings update sent by PUT /api/chat/settings.
@@ -128,6 +134,9 @@ type UpdateRequest struct {
 	Feishu       *FeishuUpdateRequest   `json:"feishu,omitempty"`
 	Memory       *MemoryConfig          `json:"memory,omitempty"`
 	Context      *ContextConfig         `json:"context,omitempty"`
+
+	GoogleAIStudio    *ProviderUpdateRequest `json:"googleAiStudio,omitempty"`
+	UseGoogleAIStudio *bool                  `json:"useGoogleAiStudio,omitempty"`
 }
 
 type ProviderUpdateRequest struct {
@@ -306,6 +315,9 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 		Memory:    cfg.Memory,
 		Context:   cfg.Context,
 		Telemetry: telemetryView,
+
+		GoogleAIStudio:    redactProvider(cfg.GoogleAIStudio),
+		UseGoogleAIStudio: cfg.UseGoogleAIStudio,
 	}, nil
 }
 
@@ -350,6 +362,13 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 		if applyProviderUpdate(&cfg.Gemini, *req.Gemini) {
 			restartRequired = true
 		}
+	}
+	if req.GoogleAIStudio != nil && applyProviderUpdate(&cfg.GoogleAIStudio, *req.GoogleAIStudio) {
+		restartRequired = true
+	}
+	if req.UseGoogleAIStudio != nil && cfg.UseGoogleAIStudio != *req.UseGoogleAIStudio {
+		cfg.UseGoogleAIStudio = *req.UseGoogleAIStudio
+		restartRequired = true
 	}
 	if req.Feishu != nil {
 		if applyFeishuUpdate(&cfg.Feishu, *req.Feishu) {

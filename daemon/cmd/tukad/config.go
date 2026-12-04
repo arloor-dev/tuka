@@ -72,6 +72,15 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 	gmCredsFile := firstNonEmpty(getenv("GOOGLE_APPLICATION_CREDENTIALS"), fileCfg.Gemini.CredentialsFile)
 	gmBaseURL := firstNonEmpty(getenv("GOOGLE_VERTEX_BASE_URL"), getenv("GEMINI_BASE_URL"), fileCfg.Gemini.BaseURL)
 	gmEnabled := gmKey != "" || gmProject != "" || gmCredsFile != "" || gmBaseURL != ""
+	gmConfig := fileCfg.Gemini
+	gmModel := firstNonEmpty(getenv("GEMINI_MODEL"), gmConfig.Model, gemini.DefaultModel)
+	if fileCfg.UseGoogleAIStudio {
+		gmConfig = fileCfg.GoogleAIStudio
+		gmModel = firstNonEmpty(gmConfig.Model, gemini.DefaultModel)
+		gmKey = strings.TrimSpace(gmConfig.APIKey)
+		gmEnabled = gmKey != ""
+		gmBaseURL, gmProject, gmLocation, gmCredsFile = "", "", "", ""
+	}
 
 	var models []harness.ModelConfig
 	if dsKey != "" {
@@ -145,20 +154,21 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		})
 	}
 	if gmEnabled {
-		maxInput := fileCfg.Gemini.MaxInputTokens
+		maxInput := gmConfig.MaxInputTokens
 		if maxInput <= 0 {
 			maxInput = gemini.DefaultMaxContextTokens
 		}
 		models = append(models, harness.ModelConfig{
 			ID:                    harness.ProviderGemini,
 			Provider:              harness.ProviderGemini,
-			Model:                 firstNonEmpty(getenv("GEMINI_MODEL"), fileCfg.Gemini.Model, gemini.DefaultModel),
+			Model:                 gmModel,
 			APIKey:                gmKey,
 			BaseURL:               gmBaseURL,
+			GeminiAIStudio:        fileCfg.UseGoogleAIStudio,
 			Project:               gmProject,
 			Location:              gmLocation,
 			CredentialsFile:       gmCredsFile,
-			MaxOutputTokens:       positiveOrDefault32(fileCfg.Gemini.MaxOutputTokens, gemini.DefaultMaxOutputTokens),
+			MaxOutputTokens:       positiveOrDefault32(gmConfig.MaxOutputTokens, gemini.DefaultMaxOutputTokens),
 			MaxInputTokens:        maxInput,
 			TriggerRatio:          triggerRatio,
 			EventRetentionSize:    &retention,

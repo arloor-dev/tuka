@@ -155,6 +155,7 @@ pub struct TukaApp {
     run_stream_gen: u64,
     session_loading: bool,
     settings_saving: bool,
+    gemini_mode_draft: Option<bool>,
     current_vm: SessionViewModel,
     expanded_thinking: HashSet<String>,
     expanded_tools: HashSet<String>,
@@ -322,6 +323,7 @@ impl TukaApp {
             run_stream_gen: 0,
             session_loading: false,
             settings_saving: false,
+            gemini_mode_draft: None,
             current_vm: SessionViewModel::default(),
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
@@ -2531,6 +2533,17 @@ impl TukaApp {
     }
 
     fn save_models_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let use_google_ai_studio = self
+            .gemini_mode_draft
+            .unwrap_or(self.settings.use_google_ai_studio);
+        let google_ai_studio_key = self.settings_inputs.google_ai_studio_key.read(cx).value();
+        if self.gemini_mode_draft == Some(true)
+            && !self.settings.google_ai_studio.has_api_key
+            && google_ai_studio_key.trim().is_empty()
+        {
+            self.set_banner("请先填写 Google AI Studio API Key", true, cx);
+            return;
+        }
         let payload = json!({
             "defaultModel": self.default_model,
             "deepseek": {
@@ -2548,14 +2561,19 @@ impl TukaApp {
                 "baseUrl": self.settings_inputs.grok_base.read(cx).value().to_string(),
                 "model": self.settings_inputs.grok_model.read(cx).value().to_string(),
             },
-            "gemini": {
+            "useGoogleAiStudio": self.gemini_mode_draft,
+            "gemini": (!use_google_ai_studio).then(|| json!({
                 "apiKey": self.settings_inputs.gemini_key.read(cx).value().to_string(),
                 "model": self.settings_inputs.gemini_model.read(cx).value().to_string(),
                 "project": self.settings_inputs.gemini_project.read(cx).value().to_string(),
                 "location": self.settings_inputs.gemini_location.read(cx).value().to_string(),
                 "credentialsFile": self.settings_inputs.gemini_credentials_file.read(cx).value().to_string(),
                 "baseUrl": self.settings_inputs.gemini_base.read(cx).value().to_string(),
-            }
+            })),
+            "googleAiStudio": use_google_ai_studio.then(|| json!({
+                "apiKey": google_ai_studio_key.to_string(),
+                "model": self.settings_inputs.google_ai_studio_model.read(cx).value().to_string(),
+            })),
         });
         self.apply_settings_update(payload, window, cx);
     }
@@ -2591,6 +2609,7 @@ impl TukaApp {
         if self.settings_saving {
             return;
         }
+        let saved_models = payload.get("defaultModel").is_some();
         self.settings_saving = true;
         self.set_banner("正在保存设置…", false, cx);
         let api = self.api.clone();
@@ -2622,6 +2641,12 @@ impl TukaApp {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.settings_saving = false;
                         this.settings = updated;
+                        if saved_models {
+                            this.gemini_mode_draft = None;
+                            this.settings_inputs
+                                .google_ai_studio_key
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                        }
                         this.settings_inputs
                             .deepseek_key
                             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -9323,10 +9348,20 @@ impl TukaApp {
                 &self.settings,
                 &self.settings_inputs,
                 &self.default_model,
+                self.gemini_mode_draft
+                    .unwrap_or(self.settings.use_google_ai_studio),
                 cx,
                 |this, dm, _, cx| {
                     this.default_model = dm;
                     cx.notify();
+                },
+                |this, use_google_ai_studio, _, cx| {
+                    if !this.settings_saving {
+                        this.gemini_mode_draft = (use_google_ai_studio
+                            != this.settings.use_google_ai_studio)
+                            .then_some(use_google_ai_studio);
+                        cx.notify();
+                    }
                 },
             ),
             SettingsTab::Feishu => render_feishu_panel(

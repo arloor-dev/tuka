@@ -787,7 +787,7 @@ func validateConfig(cfg Config) error {
 			return fmt.Errorf("duplicate model id %q", id)
 		}
 		seen[id] = struct{}{}
-		if modelCfg.Provider == ProviderGemini {
+		if modelCfg.Provider == ProviderGemini && !modelCfg.GeminiAIStudio {
 			if strings.TrimSpace(modelCfg.APIKey) == "" &&
 				strings.TrimSpace(modelCfg.Project) == "" &&
 				strings.TrimSpace(modelCfg.CredentialsFile) == "" &&

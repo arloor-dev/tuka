@@ -394,6 +394,10 @@ pub struct PublicSettings {
     #[serde(default)]
     pub gemini: ProviderView,
     #[serde(default)]
+    pub google_ai_studio: ProviderView,
+    #[serde(default)]
+    pub use_google_ai_studio: bool,
+    #[serde(default)]
     pub feishu: FeishuSettingsView,
     #[serde(default)]
     pub memory: MemorySettings,
@@ -610,6 +614,25 @@ mod tests {
         assert_eq!(settings.gemini.project, "my-gcp-project");
         assert_eq!(settings.gemini.location, "global");
         assert_eq!(settings.gemini.credentials_file, "/path/to/sa.json");
+        assert!(!settings.use_google_ai_studio);
+        assert!(!settings.google_ai_studio.has_api_key);
+    }
+
+    #[test]
+    fn public_settings_deserializes_ai_studio_separately_from_vertex_ai() {
+        let settings: PublicSettings = serde_json::from_str(
+            r#"{
+                "useGoogleAiStudio": true,
+                "googleAiStudio": {"hasApiKey": true, "model": "studio-model"},
+                "gemini": {"project": "vertex-project", "model": "vertex-model"}
+            }"#,
+        )
+        .unwrap();
+        assert!(settings.use_google_ai_studio);
+        assert!(settings.google_ai_studio.has_api_key);
+        assert_eq!(settings.google_ai_studio.model, "studio-model");
+        assert_eq!(settings.gemini.project, "vertex-project");
+        assert_eq!(settings.gemini.model, "vertex-model");
     }
 
     #[test]

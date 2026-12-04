@@ -70,6 +70,7 @@ type ModelConfig struct {
 	VisionModel           string
 	APIKey                string
 	BaseURL               string
+	GeminiAIStudio        bool
 	Project               string
 	Location              string
 	CredentialsFile       string

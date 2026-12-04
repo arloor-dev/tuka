@@ -1,10 +1,5 @@
 // Package gemini implements Tuka's provider-neutral LLMBackend contract on top
-// of Google Cloud Vertex AI Gemini via google.golang.org/genai.
-//
-// It supports both Vertex AI Express Mode (API Key) and standard GCP Vertex AI
-// authentication (Project + Location with Application Default Credentials or a
-// Service Account / ADC JSON credentials file), as well as custom Vertex AI
-// proxy base URLs.
+// of Vertex AI and the Gemini Developer API via google.golang.org/genai.
 package gemini
 
 import (
@@ -35,9 +30,11 @@ import (
 const (
 	ProviderID              = "gemini"
 	DisplayName             = "Gemini (GCP Vertex AI)"
+	DeveloperDisplayName    = "Gemini (Google AI Studio)"
 	DefaultModel            = "gemini-4-hydrogen"
 	DefaultLocation         = "global"
 	DefaultBaseURL          = "https://aiplatform.googleapis.com/"
+	DeveloperBaseURL        = "https://generativelanguage.googleapis.com/"
 	DefaultMaxContextTokens = 800_000
 	DefaultMaxOutputTokens  = 65_536
 
@@ -51,9 +48,10 @@ var multiRegionalLocations = map[string]bool{
 	"eu": true,
 }
 
-// Config configures a GCP Vertex AI Gemini backend.
+// Config configures a Gemini backend, defaulting to Vertex AI.
 type Config struct {
-	// APIKey optionally resolves a Vertex AI Express Mode API key (or proxy API key).
+	UseDeveloperAPI bool
+	// APIKey resolves a key for the selected API.
 	APIKey func(context.Context) (string, error)
 	// Project is the GCP Project ID for standard Vertex AI OAuth2 mode.
 	Project string
@@ -64,7 +62,7 @@ type Config struct {
 	CredentialsFile string
 	// Credentials optionally supplies pre-built auth credentials (primarily for testing).
 	Credentials *auth.Credentials
-	// BaseURL optionally overrides the Vertex AI API endpoint (e.g. a reverse proxy).
+	// BaseURL optionally overrides the selected API endpoint.
 	BaseURL          string
 	HTTPClient       *http.Client
 	Model            string
@@ -74,7 +72,7 @@ type Config struct {
 	MediaReader      func(ctx context.Context, uri string) ([]byte, string, error)
 }
 
-// Backend implements tukemodel.LLMBackend against GCP Vertex AI Gemini.
+// Backend implements tukemodel.LLMBackend for Gemini.
 type Backend struct {
 	cfg     Config
 	models  []tukemodel.ModelDescriptor
@@ -96,7 +94,7 @@ func DefaultBaseURLForLocation(location string) string {
 	return fmt.Sprintf("https://%s-aiplatform.googleapis.com/", loc)
 }
 
-// New validates static configuration and returns a GCP Vertex AI Gemini backend.
+// New validates static configuration and returns a Gemini backend.
 // OAuth2 credentials and the underlying genai.Client are initialized lazily on
 // first request so daemon startup does not block or abort before the user logs
 // in with ADC or updates credentials in settings.
@@ -129,10 +127,14 @@ func New(cfg Config) (*Backend, error) {
 		cfg.Logger = slog.Default()
 	}
 
+	displayName := DisplayName
+	if cfg.UseDeveloperAPI {
+		displayName = DeveloperDisplayName
+	}
 	b := &Backend{cfg: cfg}
 	b.models = []tukemodel.ModelDescriptor{{
 		ID:           cfg.Model,
-		DisplayName:  DisplayName,
+		DisplayName:  displayName,
 		Capabilities: b.capabilitiesFor(cfg.Model),
 	}}
 	return b, nil
@@ -170,8 +172,12 @@ func (b *Backend) capabilitiesFor(modelID string) tukemodel.Capabilities {
 			tukemodel.ThinkingHigh,
 		}
 	}
+	protocol := tukemodel.ProtocolGeminiVertex
+	if b.cfg.UseDeveloperAPI {
+		protocol = tukemodel.ProtocolGeminiDeveloper
+	}
 	return tukemodel.Capabilities{
-		Protocol:             tukemodel.ProtocolGeminiVertex,
+		Protocol:             protocol,
 		Streaming:            true,
 		ToolCalls:            true,
 		ParallelToolCalls:    true,
@@ -250,6 +256,19 @@ func (b *Backend) getClient(ctx context.Context) (*genai.Client, error) {
 	httpClient := cloneHTTPClient(b.cfg.HTTPClient)
 
 	switch {
+	case b.cfg.UseDeveloperAPI:
+		if apiKey == "" {
+			return nil, contracts.E(contracts.ErrAuthRequired, "Google AI Studio API key is required", nil)
+		}
+		cc.Backend = genai.BackendGeminiAPI
+		cc.APIKey = apiKey
+		cc.HTTPClient = httpClient
+		cc.HTTPOptions.APIVersion = "v1beta"
+		cc.HTTPOptions.BaseURL = DeveloperBaseURL
+		if b.cfg.BaseURL != "" {
+			cc.HTTPOptions.BaseURL = ensureTrailingSlash(b.cfg.BaseURL)
+		}
+
 	case apiKey != "" && b.cfg.Credentials == nil:
 		// Vertex AI Express Mode (API Key) or API-key authenticated proxy.
 		cc.APIKey = apiKey
@@ -314,7 +333,7 @@ func (b *Backend) getClient(ctx context.Context) (*genai.Client, error) {
 
 	client, err := genai.NewClient(ctx, cc)
 	if err != nil {
-		return nil, contracts.E(contracts.ErrAuthRequired, "initialize GCP Vertex AI Gemini client: "+err.Error(), err)
+		return nil, contracts.E(contracts.ErrAuthRequired, "initialize Gemini client: "+err.Error(), err)
 	}
 	b.client = client
 	return client, nil
@@ -1320,7 +1339,7 @@ func classifyError(err error) *contracts.Error {
 	}
 	return &contracts.Error{
 		Code:      contracts.ErrUnavailable,
-		Message:   "Gemini Vertex AI request failed: " + err.Error(),
+		Message:   "Gemini request failed: " + err.Error(),
 		Retryable: true,
 		Cause:     err,
 	}
@@ -1334,7 +1353,7 @@ func classifyAPIError(statusCode int, status, message string, cause error) *cont
 	if detail == "" {
 		detail = fmt.Sprintf("HTTP %d", statusCode)
 	}
-	prefix := fmt.Sprintf("Gemini Vertex AI error (%d): %s", statusCode, detail)
+	prefix := fmt.Sprintf("Gemini API error (%d): %s", statusCode, detail)
 
 	switch statusCode {
 	case http.StatusBadRequest:
