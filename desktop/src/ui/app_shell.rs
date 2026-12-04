@@ -126,6 +126,7 @@ pub struct TukaApp {
     pending_read: Option<String>,
     catalog_request: u64,
     view_epoch: u64,
+    run_stream_gen: u64,
     session_loading: bool,
     settings_saving: bool,
     current_vm: SessionViewModel,
@@ -258,6 +259,7 @@ impl TukaApp {
             pending_read: None,
             catalog_request: 0,
             view_epoch: 0,
+            run_stream_gen: 0,
             session_loading: false,
             settings_saving: false,
             current_vm: SessionViewModel::default(),
@@ -779,6 +781,8 @@ impl TukaApp {
         self.current_vm.running = true;
         self.current_vm.drop_partial_previews();
         let epoch = self.view_epoch;
+        self.run_stream_gen += 1;
+        let stream_gen = self.run_stream_gen;
 
         cx.spawn(async move |this, cx| {
             let mut cursor = 0u64;
@@ -791,12 +795,19 @@ impl TukaApp {
                 let Ok(Ok(page)) = res else {
                     break;
                 };
-                cursor = page.cursor;
+                let reset_preview = page.next_cursor < cursor && !page.events.is_empty();
+                cursor = page.next_cursor;
                 let still_running = page.running;
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        if this.view_epoch != epoch || this.current_vm.session_id != session_id {
+                        if this.view_epoch != epoch
+                            || this.run_stream_gen != stream_gen
+                            || this.current_vm.session_id != session_id
+                        {
                             return false;
+                        }
+                        if reset_preview {
+                            this.current_vm.drop_partial_previews();
                         }
                         for ev in &page.events {
                             this.current_vm.apply_event(ev);
@@ -814,7 +825,7 @@ impl TukaApp {
                 }
                 if !still_running {
                     let _ = this.update(cx, |this, cx| {
-                        if this.view_epoch != epoch {
+                        if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
                             return;
                         }
                         this.running_sessions.remove(&session_id);
@@ -903,6 +914,7 @@ impl TukaApp {
         self.current_vm.running = true;
         self.scroll_to_bottom_pending = true;
         let epoch = self.view_epoch;
+        self.run_stream_gen += 1;
         self.banner_message = None;
         cx.notify();
 

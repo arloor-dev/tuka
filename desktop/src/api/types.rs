@@ -86,8 +86,8 @@ pub struct SessionDetailResponse {
 pub struct RunEventsResponse {
     #[serde(default)]
     pub events: Vec<EventView>,
-    #[serde(default)]
-    pub cursor: u64,
+    #[serde(default, alias = "cursor")]
+    pub next_cursor: u64,
     #[serde(default)]
     pub running: bool,
 }
@@ -498,7 +498,7 @@ pub struct WorkspaceGitDiff {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelsResponse, PublicSettings};
+    use super::{ModelsResponse, PublicSettings, RunEventsResponse};
 
     #[test]
     fn model_catalog_matches_daemon_object_response() {
@@ -556,5 +556,15 @@ mod tests {
         let response: ModelsResponse =
             serde_json::from_str(r#"{"defaultModel":"","models":[]}"#).unwrap();
         assert!(response.models.is_empty());
+    }
+
+    #[test]
+    fn run_events_response_deserializes_next_cursor() {
+        let response: RunEventsResponse = serde_json::from_str(
+            r#"{"events":[],"nextCursor":42,"running":true}"#,
+        )
+        .unwrap();
+        assert_eq!(response.next_cursor, 42);
+        assert!(response.running);
     }
 }
