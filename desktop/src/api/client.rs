@@ -256,6 +256,48 @@ impl ApiClient {
         Self::check_json(resp).await
     }
 
+    pub async fn list_pending_questions(&self) -> Result<Vec<PendingQuestion>> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            questions: Vec<PendingQuestion>,
+        }
+        let resp = self
+            .request(Method::GET, "/api/chat/questions")
+            .send()
+            .await?;
+        Ok(Self::check_json::<Wrap>(resp).await?.questions)
+    }
+
+    pub async fn answer_question(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        req: AnswerQuestionRequest,
+    ) -> Result<()> {
+        let path = format!(
+            "/api/chat/sessions/{}/questions/{}/answer",
+            url_encode(session_id),
+            url_encode(request_id)
+        );
+        let resp = self
+            .request(Method::POST, &path)
+            .json(&req)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
+                if !err.message.is_empty() {
+                    return Err(anyhow!("{}", err.message));
+                }
+            }
+            return Err(anyhow!("answer question failed ({status}): {text}"));
+        }
+        Ok(())
+    }
+
     pub async fn update_navigation(&self, id: &str, patch: Value) -> Result<()> {
         self.request(
             Method::PATCH,

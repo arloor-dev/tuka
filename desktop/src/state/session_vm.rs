@@ -220,6 +220,9 @@ impl SessionViewModel {
                 break;
             }
             if let Some(tc) = turn.tool_calls.iter().rev().find(|c| !c.completed) {
+                if tc.name == "ask_user" {
+                    return "正在等待你的回复…".into();
+                }
                 let target = tc
                     .args
                     .as_ref()
@@ -898,5 +901,46 @@ mod tests {
         assert_eq!(touched[0].op, "Edit");
         assert_eq!(touched[1].path, "src/new.rs");
         assert_eq!(touched[1].op, "Write");
+    }
+
+    #[test]
+    fn ask_user_tool_reports_waiting_status_until_completed() {
+        let mut vm = SessionViewModel::new("s-ask");
+        vm.running = true;
+        let call_ev = make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_call".into(),
+                name: "ask_user".into(),
+                call_id: "c-ask".into(),
+                args: Some(json!({"questions": [{"id": "q1", "question": "Proceed?"}]})),
+                ..text_part("")
+            }],
+        );
+        vm.apply_event(&call_ev);
+        assert_eq!(vm.active_status_label(), "正在等待你的回复…");
+
+        let resp_ev = make_event(
+            "e2",
+            "R2",
+            "inv1",
+            "tuka_general_agent",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "tool_result".into(),
+                name: "ask_user".into(),
+                call_id: "c-ask".into(),
+                result: Some(json!({"status": "answered"})),
+                ..text_part("")
+            }],
+        );
+        vm.apply_event(&resp_ev);
+        assert_ne!(vm.active_status_label(), "正在等待你的回复…");
     }
 }

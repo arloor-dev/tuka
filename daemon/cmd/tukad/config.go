@@ -231,6 +231,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			Files:        true,
 			InspectImage: true,
 			Shell:        true,
+			AskUser:      true,
 			BrowserAgent: true,
 			Browser: harness.BrowserToolsConfig{
 				PreferredBrowser: getenv("TUKA_BROWSER"),

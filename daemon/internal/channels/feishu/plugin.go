@@ -30,6 +30,7 @@ import (
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
@@ -165,6 +166,8 @@ type Config struct {
 	OnBindRequest func(openID, code string)
 	// OnRunEvent notifies the desktop UI when a Feishu or scheduled run starts or finishes.
 	OnRunEvent func(kind, sessionID, source string)
+	// Questions coordinates in-turn Human-in-the-Loop user questions.
+	Questions *hitl.Broker
 }
 
 type outboundChannel interface {
@@ -312,6 +315,11 @@ func New(cfg Config) (*Plugin, error) {
 		allowedGroups:   allowedGroups,
 	}
 	plugin.registerHandlers()
+	if cfg.Questions != nil {
+		cfg.Questions.AddHooks(hitl.Hooks{
+			OnRequested: plugin.onQuestionRequested,
+		})
+	}
 	return plugin, nil
 }
 
@@ -516,11 +524,117 @@ func (p *Plugin) handleMessage(eventContext context.Context, message *channeltyp
 	if len(content) > maxMessageBytes {
 		return p.sendNotice(eventContext, message, "消息过长，请缩短到 64 KiB 以内后重试。")
 	}
+	if handled, err := p.tryAnswerPendingQuestion(eventContext, message, content); handled {
+		return err
+	}
 	return p.startAgentRun(eventContext, message, content, imageKeys)
 }
 
 type activeRun struct {
-	cancel context.CancelFunc
+	cancel    context.CancelFunc
+	sessionID string
+	message   *channeltypes.NormalizedMessage
+}
+
+func (p *Plugin) setRunSession(userID, sessionID string, message *channeltypes.NormalizedMessage) {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+	if run := p.runs[userID]; run != nil {
+		run.sessionID = sessionID
+		run.message = message
+	}
+}
+
+func (p *Plugin) activeRunForSession(userID, sessionID string) *channeltypes.NormalizedMessage {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+	run := p.runs[userID]
+	if run == nil || run.sessionID != sessionID {
+		return nil
+	}
+	return run.message
+}
+
+func (p *Plugin) activeSessionIDForUser(userID string) string {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
+	run := p.runs[userID]
+	if run == nil {
+		return ""
+	}
+	return run.sessionID
+}
+
+func (p *Plugin) onQuestionRequested(q hitl.PendingQuestion) {
+	msg := p.activeRunForSession(q.UserID, q.SessionID)
+	if msg == nil {
+		return
+	}
+	notice := formatFeishuQuestionNotice(q)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := p.sendNotice(ctx, msg, notice); err != nil {
+			p.cfg.Logger.Warn("notify Feishu pending question", "session_id", q.SessionID, "error", err)
+		}
+	}()
+}
+
+func formatFeishuQuestionNotice(q hitl.PendingQuestion) string {
+	var b strings.Builder
+	b.WriteString("【需要你的回复】\n")
+	for i, item := range q.Questions {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		if len(q.Questions) > 1 {
+			fmt.Fprintf(&b, "%d. ", i+1)
+		}
+		if item.Header != "" {
+			fmt.Fprintf(&b, "[%s] ", item.Header)
+		}
+		b.WriteString(item.Question)
+		if item.MultiSelect {
+			b.WriteString("（可多选，例如回复 1,2）")
+		}
+		b.WriteString("\n")
+		for j, opt := range item.Options {
+			fmt.Fprintf(&b, "  %d) %s", j+1, opt.Label)
+			if opt.Description != "" {
+				fmt.Fprintf(&b, " — %s", opt.Description)
+			}
+			b.WriteString("\n")
+		}
+	}
+	b.WriteString("\n直接回复选项编号或自定义内容即可继续；回复「跳过」让 Agent 自行决定，或发送 /stop 中止。")
+	return strings.TrimSpace(b.String())
+}
+
+func (p *Plugin) tryAnswerPendingQuestion(eventContext context.Context, message *channeltypes.NormalizedMessage, content string) (bool, error) {
+	if p.cfg.Questions == nil || strings.TrimSpace(content) == "" {
+		return false, nil
+	}
+	scope := p.resolveScope(eventContext, message)
+	sessionID := p.activeSessionIDForUser(scope.userID)
+	if sessionID == "" {
+		if current, err := p.currentSession(eventContext, scope); err == nil && current != nil {
+			sessionID = current.ID()
+		}
+	}
+	if sessionID == "" || p.cfg.Questions.PendingForSession(scope.userID, sessionID) == nil {
+		return false, nil
+	}
+	_, res, err := p.cfg.Questions.AnswerByText(scope.userID, sessionID, content)
+	if err != nil {
+		if errors.Is(err, hitl.ErrNotFound) {
+			return false, nil
+		}
+		return true, p.sendNotice(eventContext, message, "回复未能匹配当前提问，请直接回复选项编号或文本内容。")
+	}
+	if res.Status == hitl.StatusDismissed {
+		return true, p.sendNotice(eventContext, message, "已跳过该提问，Agent 将继续执行…")
+	}
+	return true, p.sendNotice(eventContext, message, "已收到你的回复，Agent 正在继续执行…")
 }
 
 func (p *Plugin) tryStartRun(userID string, run *activeRun) bool {
@@ -681,6 +795,8 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 		isNew = isEmptyFeishuSession(current)
 		modelName = sessionModel(current)
 	}
+	p.setRunSession(scope.userID, sessionID, message)
+	ctx = hitl.WithMode(ctx, hitl.ModeInteractive)
 	if err := p.selectSession(ctx, scope, sessionID); err != nil {
 		return fmt.Errorf("persist current Feishu session: %w", err)
 	}
@@ -887,7 +1003,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 		}
 	}
 	runPrompt := fmt.Sprintf("这是定时任务「%s」的自动执行。请按下面的指令完成，并把结果整理成清晰易读的 Markdown。\n\n%s", taskName, prompt)
-	err = p.streamAgent(ctx, runtime, modelName, userID, sessionID, runPrompt, nil, responses)
+	err = p.streamAgent(hitl.WithMode(ctx, hitl.ModeNonInteractive), runtime, modelName, userID, sessionID, runPrompt, nil, responses)
 	if responses != nil {
 		finishContext, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer finishCancel()

@@ -71,6 +71,66 @@ pub struct SessionListResponse {
     pub next_cursor: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionItem {
+    pub id: String,
+    #[serde(default)]
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub placeholder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuestion {
+    pub request_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub invocation_id: String,
+    #[serde(default)]
+    pub call_id: String,
+    #[serde(default)]
+    pub questions: Vec<QuestionItem>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionAnswer {
+    pub question_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub custom_text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerQuestionRequest {
+    pub status: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<QuestionAnswer>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
@@ -79,6 +139,8 @@ pub struct SessionDetailResponse {
     pub events: Vec<EventView>,
     #[serde(default)]
     pub running: bool,
+    #[serde(default)]
+    pub pending_question: Option<PendingQuestion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +152,8 @@ pub struct RunEventsResponse {
     pub next_cursor: u64,
     #[serde(default)]
     pub running: bool,
+    #[serde(default)]
+    pub pending_question: Option<PendingQuestion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

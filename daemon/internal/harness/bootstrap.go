@@ -21,6 +21,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/feishubind"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
@@ -171,6 +172,23 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	home, _ := os.UserHomeDir()
 	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
 	eventHub := api.NewEventHub()
+	questionBroker := hitl.NewBroker()
+	questionBroker.AddHooks(hitl.Hooks{
+		OnRequested: func(q hitl.PendingQuestion) {
+			eventHub.Publish("user_question_requested", map[string]any{
+				"sessionId": q.SessionID,
+				"requestId": q.RequestID,
+				"question":  q,
+			})
+		},
+		OnResolved: func(q hitl.PendingQuestion, res hitl.Resolution) {
+			eventHub.Publish("user_question_resolved", map[string]any{
+				"sessionId": q.SessionID,
+				"requestId": q.RequestID,
+				"status":    res.Status,
+			})
+		},
+	})
 
 	modelClient := cfg.HTTPClient
 	if modelClient == nil {
@@ -236,7 +254,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	agentTools, skills, skillService, err := assembleTools(
-		ctx, cfg, workspaceDir, userSkillsDir, toolDeniedDirectories, shellSandboxExecutable, logger,
+		ctx, cfg, workspaceDir, userSkillsDir, toolDeniedDirectories, shellSandboxExecutable, questionBroker, logger,
 	)
 	if err != nil {
 		return app, err
@@ -439,6 +457,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			OnRunEvent: func(kind, sessionID, source string) {
 				eventHub.Publish(kind, map[string]any{"sessionId": sessionID, "source": source})
 			},
+			Questions: questionBroker,
 		}
 		if app.memories != nil {
 			feishuCfg.Memories = app.memories
@@ -502,6 +521,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		Media:              mediaStore,
 		Settings:           settingsStore,
 		Events:             eventHub,
+		Questions:          questionBroker,
 		FeishuStatus:       feishuStatusFn,
 		AgentName:          cfg.AgentName,
 		Skills:             skillService,
@@ -545,9 +565,17 @@ func assembleTools(
 	userSkillsDir string,
 	toolDeniedDirectories []string,
 	shellSandboxExecutable string,
+	questionBroker *hitl.Broker,
 	logger *slog.Logger,
 ) ([]tool.Tool, skillSources, *userskill.Service, error) {
 	var agentTools []tool.Tool
+	if cfg.Tools.AskUser && questionBroker != nil {
+		askUserTool, err := webtools.NewAskUserTool(questionBroker)
+		if err != nil {
+			return nil, skillSources{}, nil, fmt.Errorf("configure ask_user: %w", err)
+		}
+		agentTools = append(agentTools, askUserTool)
+	}
 	if cfg.Tools.CurrentTime {
 		currentTimeTool, err := webtools.NewCurrentTimeTool()
 		if err != nil {

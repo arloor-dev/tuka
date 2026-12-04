@@ -92,6 +92,7 @@ type ToolsConfig struct {
 	Files          bool
 	InspectImage   bool
 	Shell          bool
+	AskUser        bool
 	BrowserAgent   bool
 	Browser        BrowserToolsConfig
 	ComputerAgent  bool

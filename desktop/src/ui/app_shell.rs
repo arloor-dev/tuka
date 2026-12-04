@@ -16,6 +16,7 @@ use crate::ui::image_viewer::{
     collect_conversation_images, collect_subagent_images, render_image_viewer_overlay,
 };
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
+use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
 use crate::ui::selectable_text::{begin_render_frame, selectable_text};
 use crate::ui::settings_view::*;
 use gpui::{
@@ -125,6 +126,8 @@ pub struct TukaApp {
     selected_model: String,
     sessions: Vec<SessionListItem>,
     running_sessions: HashSet<String>,
+    pending_questions: HashMap<String, PendingQuestion>,
+    question_drafts: HashMap<String, QuestionDraft>,
     task_filter: TaskFilter,
     merge_projects: bool,
     show_all_tasks: bool,
@@ -262,6 +265,8 @@ impl TukaApp {
             selected_model: String::new(),
             sessions: Vec::new(),
             running_sessions: HashSet::new(),
+            pending_questions: HashMap::new(),
+            question_drafts: HashMap::new(),
             task_filter: TaskFilter::Active,
             merge_projects: false,
             show_all_tasks: false,
@@ -404,7 +409,32 @@ impl TukaApp {
         self.refresh_workspace(cx);
         self.refresh_models(cx);
         self.refresh_sessions(cx);
+        self.refresh_pending_questions(cx);
         self.refresh_settings_and_feishu(window, cx);
+    }
+
+    fn refresh_pending_questions(&mut self, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { api.list_pending_questions().await })
+                .await;
+            if let Ok(Ok(questions)) = res {
+                let _ = this.update(cx, |this, cx| {
+                    this.pending_questions.clear();
+                    let mut live_req_ids = HashSet::new();
+                    for q in questions {
+                        live_req_ids.insert(q.request_id.clone());
+                        this.pending_questions.insert(q.session_id.clone(), q);
+                    }
+                    this.question_drafts
+                        .retain(|req_id, _| live_req_ids.contains(req_id));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
@@ -656,6 +686,11 @@ impl TukaApp {
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                             {
                                 this.running_sessions.remove(sid);
+                                if evt.event_type == "run_finished" {
+                                    if let Some(old) = this.pending_questions.remove(sid) {
+                                        this.question_drafts.remove(&old.request_id);
+                                    }
+                                }
                                 if this.current_vm.session_id == sid
                                     && !this.current_vm.running
                                     && !this.session_loading
@@ -667,6 +702,58 @@ impl TukaApp {
                             }
                             this.refresh_sessions(cx);
                             this.refresh_git_status(cx);
+                        }
+                        "user_question_requested" => {
+                            if let Some(raw_q) = evt.payload.get("question") {
+                                if let Ok(pq) =
+                                    serde_json::from_value::<PendingQuestion>(raw_q.clone())
+                                {
+                                    let sid = pq.session_id.clone();
+                                    this.pending_questions.insert(sid.clone(), pq);
+                                    if this.current_vm.session_id == sid {
+                                        this.scroll_to_bottom_pending = true;
+                                    } else {
+                                        let title = this
+                                            .sessions
+                                            .iter()
+                                            .find(|s| s.id == sid)
+                                            .map(|s| s.title.as_str())
+                                            .filter(|t| !t.trim().is_empty())
+                                            .unwrap_or("后台任务");
+                                        this.set_banner(
+                                            format!("任务「{title}」正在等待你的回复"),
+                                            false,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "user_question_resolved" => {
+                            let sid = evt
+                                .payload
+                                .get("sessionId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let req_id = evt
+                                .payload
+                                .get("requestId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !sid.is_empty() {
+                                let should_remove = this
+                                    .pending_questions
+                                    .get(sid)
+                                    .map(|q| req_id.is_empty() || q.request_id == req_id)
+                                    .unwrap_or(false);
+                                if should_remove {
+                                    if let Some(old) = this.pending_questions.remove(sid) {
+                                        this.question_drafts.remove(&old.request_id);
+                                    }
+                                }
+                            } else if !req_id.is_empty() {
+                                this.question_drafts.remove(req_id);
+                            }
                         }
                         "schedule_finished" => {
                             let name = evt
@@ -823,6 +910,11 @@ impl TukaApp {
                             &detail.events,
                         );
                         this.current_vm.workspace_roots = detail.session.workspace_roots;
+                        if let Some(pq) = detail.pending_question {
+                            this.pending_questions.insert(sid.clone(), pq);
+                        } else if let Some(old) = this.pending_questions.remove(&sid) {
+                            this.question_drafts.remove(&old.request_id);
+                        }
                         this.refresh_workspace(cx);
                         if is_running {
                             this.running_sessions.insert(sid.clone());
@@ -901,6 +993,11 @@ impl TukaApp {
                             this.scroll_to_bottom_pending = true;
                         }
                         this.current_vm.running = still_running;
+                        if let Some(pq) = page.pending_question {
+                            this.pending_questions.insert(session_id.clone(), pq);
+                        } else if let Some(old) = this.pending_questions.remove(&session_id) {
+                            this.question_drafts.remove(&old.request_id);
+                        }
                         cx.notify();
                         true
                     })
@@ -1117,6 +1214,9 @@ impl TukaApp {
                             this.current_vm.running = false;
                             let sid = this.current_vm.session_id.clone();
                             this.running_sessions.remove(&sid);
+                            if let Some(old) = this.pending_questions.remove(&sid) {
+                                this.question_drafts.remove(&old.request_id);
+                            }
                             if !sid.is_empty() && !this.session_loading {
                                 let page = this.active_page;
                                 this.load_session(sid, cx);
@@ -1129,6 +1229,9 @@ impl TukaApp {
                             this.current_vm.running = false;
                             let sid = this.current_vm.session_id.clone();
                             this.running_sessions.remove(&sid);
+                            if let Some(old) = this.pending_questions.remove(&sid) {
+                                this.question_drafts.remove(&old.request_id);
+                            }
                             this.set_banner(err.message, true, cx);
                             this.refresh_sessions(cx);
                             this.refresh_git_status(cx);
@@ -1161,6 +1264,229 @@ impl TukaApp {
             let _ = rt.spawn(async move { api.cancel_run(&sid).await }).await;
             let _ = this.update(cx, |this, cx| {
                 this.set_banner("已发送停止指令", false, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn sync_question_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self
+            .pending_questions
+            .get(&self.current_vm.session_id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.question_drafts.contains_key(&pending.request_id) {
+            return;
+        }
+        let total = pending.questions.len();
+        let mut custom_inputs = HashMap::with_capacity(total);
+        let mut subscriptions = Vec::with_capacity(total);
+        let mut first_open_input: Option<Entity<InputState>> = None;
+
+        for (idx, q) in pending.questions.iter().enumerate() {
+            let placeholder = if !q.placeholder.trim().is_empty() {
+                q.placeholder.clone()
+            } else if q.options.is_empty() {
+                "输入你的回答…".to_string()
+            } else {
+                "其他 / 补充说明（可选）…".to_string()
+            };
+            let input_entity = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            if idx == 0 && total == 1 && q.options.is_empty() {
+                first_open_input = Some(input_entity.clone());
+            }
+            let single_question = total == 1;
+            let sub = cx.subscribe_in(
+                &input_entity,
+                window,
+                move |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } if single_question => {
+                        this.submit_current_question(cx);
+                    }
+                    _ => {}
+                },
+            );
+            subscriptions.push(sub);
+            custom_inputs.insert(q.id.clone(), input_entity);
+        }
+
+        if let Some(input) = first_open_input {
+            input.focus_handle(cx).focus(window, cx);
+        }
+
+        self.question_drafts.insert(
+            pending.request_id,
+            QuestionDraft {
+                active_index: 0,
+                selections: HashMap::new(),
+                custom_inputs,
+                _subscriptions: subscriptions,
+                submitting: false,
+            },
+        );
+    }
+
+    fn select_question_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_questions.get(&self.current_vm.session_id) else {
+            return;
+        };
+        if let Some(draft) = self.question_drafts.get_mut(&pending.request_id) {
+            if idx < pending.questions.len() {
+                draft.active_index = idx;
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_question_option(&mut self, question_id: String, label: String, cx: &mut Context<Self>) {
+        let Some(pending) = self
+            .pending_questions
+            .get(&self.current_vm.session_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(question) = pending.questions.iter().find(|q| q.id == question_id) else {
+            return;
+        };
+        if let Some(draft) = self.question_drafts.get_mut(&pending.request_id) {
+            if draft.submitting {
+                return;
+            }
+            draft.toggle_option(question, &label);
+            cx.notify();
+        }
+    }
+
+    fn submit_current_question(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self
+            .pending_questions
+            .get(&self.current_vm.session_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(draft) = self.question_drafts.get(&pending.request_id) else {
+            return;
+        };
+        if !draft.can_submit(&pending, cx) {
+            return;
+        }
+        let answers = draft.build_answers(&pending, cx);
+        if answers.is_empty() {
+            return;
+        }
+        if let Some(draft_mut) = self.question_drafts.get_mut(&pending.request_id) {
+            draft_mut.submitting = true;
+        }
+        cx.notify();
+
+        let sid = pending.session_id.clone();
+        let req_id = pending.request_id.clone();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let payload = AnswerQuestionRequest {
+            status: "answered".into(),
+            answers,
+            reason: String::new(),
+        };
+        cx.spawn(async move |this, cx| {
+            let sid_call = sid.clone();
+            let req_call = req_id.clone();
+            let res = rt
+                .spawn(async move { api.answer_question(&sid_call, &req_call, payload).await })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(Ok(())) => {
+                    if this
+                        .pending_questions
+                        .get(&sid)
+                        .map(|q| q.request_id == req_id)
+                        .unwrap_or(false)
+                    {
+                        this.pending_questions.remove(&sid);
+                    }
+                    this.question_drafts.remove(&req_id);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
+                        draft.submitting = false;
+                    }
+                    this.set_banner(format!("提交回复失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
+                        draft.submitting = false;
+                    }
+                    this.set_banner(format!("提交回复失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss_current_question(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self
+            .pending_questions
+            .get(&self.current_vm.session_id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(draft_mut) = self.question_drafts.get_mut(&pending.request_id) {
+            if draft_mut.submitting {
+                return;
+            }
+            draft_mut.submitting = true;
+        }
+        cx.notify();
+
+        let sid = pending.session_id.clone();
+        let req_id = pending.request_id.clone();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let payload = AnswerQuestionRequest {
+            status: "dismissed".into(),
+            answers: Vec::new(),
+            reason: "用户选择跳过，由 Agent 自行决定并继续".into(),
+        };
+        cx.spawn(async move |this, cx| {
+            let sid_call = sid.clone();
+            let req_call = req_id.clone();
+            let res = rt
+                .spawn(async move { api.answer_question(&sid_call, &req_call, payload).await })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(Ok(())) => {
+                    if this
+                        .pending_questions
+                        .get(&sid)
+                        .map(|q| q.request_id == req_id)
+                        .unwrap_or(false)
+                    {
+                        this.pending_questions.remove(&sid);
+                    }
+                    this.question_drafts.remove(&req_id);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
+                        draft.submitting = false;
+                    }
+                    this.set_banner(format!("跳过提问失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    if let Some(draft) = this.question_drafts.get_mut(&req_id) {
+                        draft.submitting = false;
+                    }
+                    this.set_banner(format!("跳过提问失败：{err}"), true, cx);
+                }
             });
         })
         .detach();
@@ -3597,6 +3923,7 @@ impl TukaApp {
             let active =
                 self.active_page == ActivePage::Chat && self.current_vm.session_id == item.id;
             let is_running = self.running_sessions.contains(&item.id);
+            let waiting_answer = self.pending_questions.contains_key(&item.id);
             let sid_open_click = item.id.clone();
             let sid_open_key = item.id.clone();
             let sid = item.id.clone();
@@ -3616,7 +3943,9 @@ impl TukaApp {
             };
 
             let mut meta_parts = Vec::new();
-            if is_running {
+            if waiting_answer {
+                meta_parts.push("等待回复".to_string());
+            } else if is_running {
                 meta_parts.push("运行中".to_string());
             }
             if let Some(b) = badge {
@@ -3746,7 +4075,19 @@ impl TukaApp {
                     .child(title.clone()),
             );
 
-            let trailing = if is_running {
+            let trailing = if waiting_answer {
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_sm()
+                    .bg(theme.warning.opacity(0.16))
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.warning)
+                    .child("待回复")
+                    .into_any_element()
+            } else if is_running {
                 div()
                     .flex_shrink_0()
                     .pr_0p5()
@@ -5309,6 +5650,48 @@ impl TukaApp {
                             .child("按 Esc 可随时停止"),
                     ),
             );
+        }
+
+        // Human-in-the-Loop pending question panel docked above composer
+        if let Some(pending_q) = self.pending_questions.get(&self.current_vm.session_id) {
+            if let Some(draft) = self.question_drafts.get(&pending_q.request_id) {
+                let q_ent1 = entity.clone();
+                let q_ent2 = entity.clone();
+                let q_ent3 = entity.clone();
+                let q_ent4 = entity.clone();
+                let q_callbacks = QuestionPanelCallbacks {
+                    on_select_tab: Rc::new(move |idx, cx| {
+                        q_ent1.update(cx, |this, cx| this.select_question_tab(idx, cx));
+                    }),
+                    on_toggle_option: Rc::new(move |qid, label, cx| {
+                        q_ent2.update(cx, |this, cx| {
+                            this.toggle_question_option(qid, label, cx)
+                        });
+                    }),
+                    on_submit: Rc::new(move |cx| {
+                        q_ent3.update(cx, |this, cx| this.submit_current_question(cx));
+                    }),
+                    on_dismiss: Rc::new(move |cx| {
+                        q_ent4.update(cx, |this, cx| this.dismiss_current_question(cx));
+                    }),
+                };
+                root = root.child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.))
+                        .mx_auto()
+                        .px_6()
+                        .pt_2()
+                        .pb_1()
+                        .child(render_question_panel(
+                            pending_q,
+                            draft,
+                            self.is_dark,
+                            &q_callbacks,
+                            cx,
+                        )),
+                );
+            }
         }
 
         if let Some(composer) = composer {
@@ -6952,6 +7335,7 @@ impl Focusable for TukaApp {
 impl Render for TukaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         begin_render_frame();
+        self.sync_question_draft(window, cx);
         if self.image_viewer_focus_pending && self.image_viewer.is_some() {
             self.image_viewer_focus_pending = false;
             self.image_viewer_focus.focus(window, cx);

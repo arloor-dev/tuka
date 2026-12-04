@@ -1335,6 +1335,9 @@ fn render_semantic_tool_card(
     if matches!(tc.name.as_str(), "browser_agent" | "computer_agent") {
         return render_subagent_card(a11y_key, tc, callbacks, cx);
     }
+    if tc.name == "ask_user" {
+        return render_ask_user_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx);
+    }
 
     if !is_open {
         let theme = cx.theme();
@@ -2546,6 +2549,360 @@ fn render_shell_tool_card(
                 .text_color(theme.muted_foreground),
             );
         }
+    }
+
+    card.into_any_element()
+}
+
+fn render_ask_user_tool_card(
+    tool_key: &str,
+    a11y_key: &str,
+    tc: &ToolCallItem,
+    is_open: bool,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let ring = theme.ring;
+    let is_err = tool_result_has_error(tc);
+    let done = tc.completed || !callbacks.running;
+    let result_status = res_str(tc, "status");
+    let result_note = res_str(tc, "note");
+
+    let questions: Vec<&serde_json::Value> = tc
+        .args
+        .as_ref()
+        .and_then(|a| a.get("questions"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_default();
+    let answers: Vec<&serde_json::Value> = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("answers"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().collect())
+        .unwrap_or_default();
+
+    let first_question = questions
+        .first()
+        .and_then(|q| q.get("question"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let first_answer_summary = answers
+        .first()
+        .map(|a| {
+            let mut parts = Vec::new();
+            if let Some(sel) = a.get("selected").and_then(|v| v.as_array()) {
+                for s in sel {
+                    if let Some(t) = s.as_str() {
+                        if !t.trim().is_empty() {
+                            parts.push(t.trim().to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(custom) = a.get("custom_text").and_then(|v| v.as_str()) {
+                if !custom.trim().is_empty() {
+                    parts.push(custom.trim().to_string());
+                }
+            }
+            parts.join(" · ")
+        })
+        .unwrap_or_default();
+
+    let preview_raw = if questions.len() > 1 && !first_question.is_empty() {
+        format!("（共 {} 题）{first_question}", questions.len())
+    } else if !first_question.is_empty() {
+        first_question.to_string()
+    } else {
+        "向用户发起确认".to_string()
+    };
+    let preview: String = preview_raw.chars().take(80).collect();
+
+    let status_badge: AnyElement = if !tc.completed && !done {
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.warning.opacity(0.16))
+            .text_xs()
+            .font_medium()
+            .text_color(theme.warning)
+            .child(Spinner::new().xsmall().color(theme.warning))
+            .child("等待回复")
+            .into_any_element()
+    } else if !tc.completed {
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.muted)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("已中断")
+            .into_any_element()
+    } else if is_err {
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.danger.opacity(0.14))
+            .text_xs()
+            .text_color(theme.danger)
+            .child(Icon::new(IconName::CircleAlert).xsmall())
+            .child("失败")
+            .into_any_element()
+    } else if result_status == "dismissed" {
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.muted)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("已跳过")
+            .into_any_element()
+    } else if result_status == "unavailable" {
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_px()
+            .rounded_sm()
+            .bg(theme.muted)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("非交互跳过")
+            .into_any_element()
+    } else {
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(theme.success)
+            .child(Icon::new(IconName::CircleCheck).xsmall())
+            .child("已回复")
+            .into_any_element()
+    };
+
+    let key_click = tool_key.to_string();
+    let key_press = tool_key.to_string();
+    let cb_click = callbacks.on_toggle_tool.clone();
+    let cb_press = callbacks.on_toggle_tool.clone();
+
+    let mut header = h_flex()
+        .id(named_id(format!("{a11y_key}:ask-user-toggle")))
+        .role(Role::Button)
+        .aria_label(format!("向你提问：{preview}"))
+        .aria_expanded(is_open)
+        .focusable()
+        .tab_stop(true)
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .cursor_pointer()
+        .focus_visible(move |s| s.border_color(ring))
+        .hover(|s| s.bg(theme.secondary.opacity(0.75)))
+        .on_click(move |_, _, cx| cb_click(key_click.clone(), cx))
+        .on_key_down(move |ev, _, cx| {
+            if is_activation_key(ev) {
+                cx.stop_propagation();
+                cb_press(key_press.clone(), cx);
+            }
+        })
+        .child(
+            Icon::new(if is_open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .xsmall()
+            .text_color(theme.muted_foreground),
+        )
+        .child(
+            Icon::new(IconName::MessageSquare)
+                .xsmall()
+                .text_color(if !tc.completed && !done {
+                    theme.warning
+                } else {
+                    theme.primary
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .font_medium()
+                .text_color(theme.foreground)
+                .child("向你提问"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(preview),
+        );
+
+    if !is_open && !first_answer_summary.is_empty() {
+        let short_ans: String = first_answer_summary.chars().take(32).collect();
+        header = header.child(
+            div()
+                .flex_shrink_0()
+                .max_w(px(200.))
+                .truncate()
+                .px_1p5()
+                .py_px()
+                .rounded_sm()
+                .bg(theme.primary.opacity(0.10))
+                .text_xs()
+                .text_color(theme.foreground)
+                .child(short_ans),
+        );
+    }
+    header = header.child(status_badge);
+
+    let mut card = v_flex()
+        .id(named_id(format!("card:{a11y_key}")))
+        .role(Role::Region)
+        .aria_label("向你提问记录")
+        .w_full()
+        .rounded_lg()
+        .border_1()
+        .border_color(if !tc.completed && !done {
+            theme.warning.opacity(0.45)
+        } else {
+            theme.border.opacity(0.85)
+        })
+        .bg(if !tc.completed && !done {
+            theme.warning.opacity(0.05)
+        } else {
+            theme.sidebar.opacity(0.75)
+        })
+        .overflow_hidden()
+        .child(header);
+
+    if is_open {
+        let mut body = v_flex()
+            .w_full()
+            .px_3()
+            .py_2p5()
+            .gap_2p5()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.7))
+            .bg(theme.background.opacity(0.65));
+
+        for (idx, q) in questions.iter().enumerate() {
+            let qid = q
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("q{}", idx + 1));
+            let q_header = q
+                .get("header")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let q_text = q
+                .get("question")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+
+            let matched_answer = answers.iter().find(|a| {
+                a.get("question_id")
+                    .and_then(|v| v.as_str())
+                    .map(|id| id == qid)
+                    .unwrap_or(false)
+            }).or_else(|| answers.get(idx));
+
+            let mut q_block = v_flex().w_full().gap_1();
+            let mut q_title_row = h_flex().items_center().gap_1p5().flex_wrap();
+            if !q_header.is_empty() {
+                q_title_row = q_title_row.child(
+                    div()
+                        .px_1p5()
+                        .py_px()
+                        .rounded_sm()
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(q_header.to_string()),
+                );
+            }
+            q_title_row = q_title_row.child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.foreground)
+                    .child(q_text.to_string()),
+            );
+            q_block = q_block.child(q_title_row);
+
+            if let Some(ans) = matched_answer {
+                let mut ans_row = h_flex().items_center().gap_1p5().flex_wrap().pl_2();
+                if let Some(sel) = ans.get("selected").and_then(|v| v.as_array()) {
+                    for s in sel {
+                        if let Some(label) = s.as_str() {
+                            if !label.trim().is_empty() {
+                                ans_row = ans_row.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(theme.primary.opacity(0.10))
+                                        .border_1()
+                                        .border_color(theme.primary.opacity(0.28))
+                                        .text_xs()
+                                        .text_color(theme.foreground)
+                                        .child(label.trim().to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(custom) = ans.get("custom_text").and_then(|v| v.as_str()) {
+                    if !custom.trim().is_empty() {
+                        ans_row = ans_row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(custom.trim().to_string()),
+                        );
+                    }
+                }
+                q_block = q_block.child(ans_row);
+            }
+            body = body.child(q_block);
+        }
+
+        if !result_note.is_empty() && result_status != "answered" {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(result_note.to_string()),
+            );
+        }
+
+        card = card.child(body);
     }
 
     card.into_any_element()

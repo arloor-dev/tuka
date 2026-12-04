@@ -22,6 +22,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/feishubind"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
@@ -97,6 +98,8 @@ type Config struct {
 	Settings *localsettings.Store
 	// Events fans out real-time SSE notifications to connected desktop clients.
 	Events *EventHub
+	// Questions coordinates in-turn Human-in-the-Loop user questions.
+	Questions *hitl.Broker
 	// FeishuStatus reports the live Feishu WebSocket state ("disabled", "connected", ...).
 	FeishuStatus func() (state, lastError string)
 	// AgentName and ModelSystem identify the agent and model provider on
@@ -376,8 +379,10 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("PUT /api/chat/memories/files/{path...}", server.memories)
 	mux.HandleFunc("DELETE /api/chat/memories/files/{path...}", server.memories)
 	mux.HandleFunc("GET /api/chat/sessions", server.listSessions)
+	mux.HandleFunc("GET /api/chat/questions", server.listPendingQuestions)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}", server.getSession)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/run_events", server.getRunEvents)
+	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/questions/{requestID}/answer", server.answerQuestion)
 	mux.HandleFunc("GET /api/chat/sessions/{sessionID}/export", server.exportSession)
 	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}/navigation", server.patchSessionNavigation)
 	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}", server.renameSession)
@@ -714,11 +719,17 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 	}
 	summary := sessionSummary(stored)
 	summary.Model = s.sessionModel(stored)
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"session": summary,
 		"events":  events,
 		"running": s.sessionRunning(userID, stored.ID()),
-	})
+	}
+	if s.cfg.Questions != nil {
+		if pending := s.cfg.Questions.PendingForSession(userID, stored.ID()); pending != nil {
+			payload["pendingQuestion"] = pending
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // getRunEvents exposes a cursor-based snapshot of the active Runner stream.
@@ -752,9 +763,15 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"events": events, "nextCursor": nextCursor, "running": running,
-	})
+	}
+	if s.cfg.Questions != nil {
+		if pending := s.cfg.Questions.PendingForSession(userID, sessionID); pending != nil {
+			payload["pendingQuestion"] = pending
+		}
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
@@ -938,6 +955,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	defer release()
 	runContext, cancel := context.WithCancel(context.WithoutCancel(request.Context()))
 	defer cancel()
+	runContext = hitl.WithMode(runContext, hitl.ModeInteractive)
 	if guard, ok := s.cfg.Sessions.(interface {
 		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
 	}); ok {
