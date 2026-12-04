@@ -11,17 +11,23 @@ use crate::ui::chat_view::{
     ChatEmptyStateContext, ChatTimelineCallbacks, abbreviate_home, format_compact_tokens,
     format_short_url, render_chat_timeline, render_empty_workbench, split_filename_dir,
 };
+use crate::ui::image_viewer::{
+    ImagePreviewItem, ImageViewerCallbacks, ImageViewerState, OnPreviewImage,
+    collect_conversation_images, collect_subagent_images, render_image_viewer_overlay,
+};
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
+use crate::ui::selectable_text::{begin_render_frame, selectable_text};
 use crate::ui::settings_view::*;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, Orientation, ParentElement as _, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window,
-    actions, div, img, px, svg,
+    InteractiveElement as _, IntoElement, MouseButton, Orientation, ParentElement as _, Render,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Window, actions, div, img, px, svg,
 };
+use gpui_base::{GlobalState, TextSelection};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::spinner::Spinner;
 use gpui_component::{
@@ -177,8 +183,11 @@ pub struct TukaApp {
     composer_input: Entity<TextareaState>,
     settings_inputs: SettingsInputs,
 
-    // Feedback banner
+    // Feedback banner & image lightbox
     banner_message: Option<(String, bool)>,
+    image_viewer: Option<ImageViewerState>,
+    image_viewer_focus: FocusHandle,
+    image_viewer_focus_pending: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -226,6 +235,7 @@ impl TukaApp {
         ));
 
         let focus_handle = cx.focus_handle();
+        let image_viewer_focus = cx.focus_handle();
         let mut app = Self {
             rt,
             sidecar,
@@ -304,6 +314,9 @@ impl TukaApp {
             composer_input,
             settings_inputs,
             banner_message: None,
+            image_viewer: None,
+            image_viewer_focus,
+            image_viewer_focus_pending: false,
             _subscriptions: subs,
         };
 
@@ -316,6 +329,74 @@ impl TukaApp {
     fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         self.banner_message = Some((msg.into(), is_error));
         cx.notify();
+    }
+
+    fn open_image_viewer(
+        &mut self,
+        items: Vec<ImagePreviewItem>,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = ImageViewerState::open(items, index) {
+            self.image_viewer = Some(state);
+            self.image_viewer_focus_pending = true;
+            cx.notify();
+        }
+    }
+
+    fn open_conversation_image(
+        &mut self,
+        clicked_key: String,
+        fallback: ImagePreviewItem,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_root = self
+            .current_vm
+            .workspace_roots
+            .first()
+            .or_else(|| self.workspace_context.roots.first())
+            .map(String::as_str)
+            .unwrap_or("");
+        let items = collect_conversation_images(
+            &self.current_vm,
+            workspace_root,
+            &self.api,
+            &self.expanded_thinking,
+        );
+        if let Some(idx) = items.iter().position(|it| it.key == clicked_key) {
+            self.open_image_viewer(items, idx, cx);
+        } else {
+            self.open_image_viewer(vec![fallback], 0, cx);
+        }
+    }
+
+    fn open_gallery_image(
+        &mut self,
+        items: Vec<ImagePreviewItem>,
+        clicked_key: String,
+        fallback: ImagePreviewItem,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = items.iter().position(|it| it.key == clicked_key) {
+            self.open_image_viewer(items, idx, cx);
+        } else {
+            self.open_image_viewer(vec![fallback], 0, cx);
+        }
+    }
+
+    fn close_image_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.image_viewer.take().is_some() {
+            self.image_viewer_focus_pending = false;
+            cx.notify();
+        }
+    }
+
+    fn open_external_image_target(&self, target: String, cx: &mut App) {
+        if target.starts_with("http://") || target.starts_with("https://") {
+            cx.open_url(&target);
+        } else {
+            self.open_in_finder(target);
+        }
     }
 
     fn bootstrap_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -690,6 +771,8 @@ impl TukaApp {
         self.selected_diff_path.clear();
         self.selected_diff = None;
         self.diff_fullscreen = false;
+        self.image_viewer = None;
+        self.image_viewer_focus_pending = false;
         if self.composer_session.is_empty() {
             self.reset_composer = true;
         }
@@ -704,6 +787,8 @@ impl TukaApp {
     fn load_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         self.active_page = ActivePage::Chat;
         self.diff_fullscreen = false;
+        self.image_viewer = None;
+        self.image_viewer_focus_pending = false;
         self.record_nav(NavEntry::Session(session_id.clone()));
         self.view_epoch += 1;
         let epoch = self.view_epoch;
@@ -4199,6 +4284,7 @@ impl TukaApp {
         let e7 = entity.clone();
         let e8 = entity.clone();
         let e9 = entity.clone();
+        let e10 = entity.clone();
 
         let agent_entity = entity.clone();
         let selected_agent = self
@@ -4291,6 +4377,11 @@ impl TukaApp {
                 e9.update(cx, |this, cx| {
                     this.dismissed_suggestions.insert(idx);
                     cx.notify();
+                });
+            }),
+            on_preview_image: Rc::new(move |key, fallback, cx| {
+                e10.update(cx, |this, cx| {
+                    this.open_conversation_image(key, fallback, cx);
                 });
             }),
         };
@@ -4626,8 +4717,60 @@ impl TukaApp {
             .aria_label("待发送附件")
             .flex_wrap()
             .gap_1p5();
+        let pending_image_gallery: Vec<ImagePreviewItem> = self
+            .pending_attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, att)| att.is_image && !att.media.url.is_empty())
+            .map(|(i, att)| {
+                let full_url = self.api.authenticated_media_url(&att.media.url);
+                ImagePreviewItem {
+                    key: format!("pending-img:{i}"),
+                    source: full_url.clone().into(),
+                    title: if att.media.name.trim().is_empty() {
+                        format!("待发送图片 {}", i + 1)
+                    } else {
+                        att.media.name.clone()
+                    },
+                    open_target: Some(full_url),
+                }
+            })
+            .collect();
+
         for (idx, att) in self.pending_attachments.iter().enumerate() {
             let kind_word = if att.is_image { "图片" } else { "文件" };
+            let can_preview = att.is_image && !att.media.url.is_empty();
+            let preview_label = a11y_label_with(
+                named_id(format!("att-item:{idx}:label")),
+                if can_preview {
+                    format!("{kind_word}附件：{}，点击预览大图", att.media.name)
+                } else {
+                    format!("{kind_word}附件：{}", att.media.name)
+                },
+                att.media.name.clone(),
+            );
+            let label_el = if can_preview {
+                let gallery = pending_image_gallery.clone();
+                let key = format!("pending-img:{idx}");
+                let full_url = self.api.authenticated_media_url(&att.media.url);
+                let fallback = ImagePreviewItem {
+                    key: key.clone(),
+                    source: full_url.clone().into(),
+                    title: att.media.name.clone(),
+                    open_target: Some(full_url),
+                };
+                preview_label
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.primary))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_gallery_image(gallery.clone(), key.clone(), fallback.clone(), cx);
+                    }))
+            } else {
+                preview_label
+            };
             attachments_bar = attachments_bar.child(
                 h_flex()
                     .id(named_id(format!("att-item:{idx}")))
@@ -4651,11 +4794,7 @@ impl TukaApp {
                         })
                         .xsmall(),
                     )
-                    .child(a11y_label_with(
-                        named_id(format!("att-item:{idx}:label")),
-                        format!("{kind_word}附件：{}", att.media.name),
-                        att.media.name.clone(),
-                    ))
+                    .child(label_el)
                     .child(
                         Button::new(named_id(SharedString::from(format!("rm-att:{idx}"))))
                             .accessibility_id(format!("tuka.chat.attachment.{idx}.remove"))
@@ -5038,7 +5177,32 @@ impl TukaApp {
                                 &self.expanded_tools,
                                 &callbacks,
                                 cx,
-                            )),
+                            ))
+                            .context_menu(|menu, window, cx| {
+                                let selected = TextSelection::selected_text(window, cx);
+                                let copy_text = selected.trim().to_string();
+                                let has_selection = !copy_text.is_empty();
+                                menu.item(
+                                    PopupMenuItem::new("复制选中内容")
+                                        .icon(IconName::Copy)
+                                        .disabled(!has_selection)
+                                        .on_click(move |_, _, cx| {
+                                            if !copy_text.is_empty() {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_text.clone(),
+                                                ));
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("清除选区")
+                                        .icon(IconName::X)
+                                        .disabled(!has_selection)
+                                        .on_click(|_, window, cx| {
+                                            TextSelection::clear(window, cx);
+                                        }),
+                                )
+                            }),
                     )
                     .vertical_scrollbar(&self.timeline_scroll)
                     .child(
@@ -5388,7 +5552,13 @@ impl TukaApp {
                                         .text_xs()
                                         .line_height(px(19.))
                                         .text_color(theme.foreground)
-                                        .child(task.to_owned()),
+                                        .child(selectable_text(
+                                            named_id(format!(
+                                                "agent-task-text:{}:{}",
+                                                tc.invocation_id, tc.call_id
+                                            )),
+                                            task.to_owned(),
+                                        )),
                                 ),
                         ),
                 );
@@ -5487,7 +5657,13 @@ impl TukaApp {
                             .font_semibold()
                             .line_height(px(18.))
                             .text_color(theme.foreground)
-                            .child(target_title.to_owned()),
+                            .child(selectable_text(
+                                named_id(format!(
+                                    "agent-target-title:{}:{}",
+                                    tc.invocation_id, tc.call_id
+                                )),
+                                target_title.to_owned(),
+                            )),
                     );
                 }
                 body = body.child(target_card);
@@ -5572,7 +5748,13 @@ impl TukaApp {
                             .font_semibold()
                             .line_height(px(18.))
                             .text_color(theme.foreground)
-                            .child(page_title.to_owned()),
+                            .child(selectable_text(
+                                named_id(format!(
+                                    "agent-page-title:{}:{}",
+                                    tc.invocation_id, tc.call_id
+                                )),
+                                page_title.to_owned(),
+                            )),
                     );
                 }
                 if !current_url.is_empty() {
@@ -5697,15 +5879,64 @@ impl TukaApp {
                                 .text_xs()
                                 .line_height(px(18.))
                                 .text_color(theme.foreground)
-                                .child(action.clone()),
+                                .child(selectable_text(
+                                    named_id(format!(
+                                        "agent-step:{}:{}:{n}",
+                                        tc.invocation_id, tc.call_id
+                                    )),
+                                    action.clone(),
+                                )),
                         ),
                 );
             }
             body = body.child(timeline.child(rows));
         }
 
-        // 4. Rendered Markdown Summary or Error
+        // 4. Rendered Markdown Summary or Error + unified subagent image gallery
         if let Some(result) = &tc.result {
+            let agent_prefix = format!("agent:{}:{}", tc.invocation_id, tc.call_id);
+            let screenshot_paths: Vec<PathBuf> = result
+                .get("screenshots")
+                .and_then(|v| v.as_array())
+                .map(|shots| {
+                    shots
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(PathBuf::from)
+                        .filter(|p| p.exists())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let summary_pair = if result.get("error").is_none() {
+                let summary_raw = result["summary"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+                    });
+                let summary_doc = IncrementalMarkdownDoc::from_complete(&summary_raw);
+                Some((summary_raw, summary_doc))
+            } else {
+                None
+            };
+
+            let subagent_gallery = collect_subagent_images(
+                &agent_prefix,
+                summary_pair.as_ref().map(|(_, doc)| doc),
+                &screenshot_paths,
+                workspace_root,
+                &self.api,
+            );
+            let subagent_preview_entity = cx.entity().clone();
+            let subagent_gallery_for_cb = subagent_gallery.clone();
+            let on_preview_subagent_image: OnPreviewImage = Rc::new(move |key, fallback, cx| {
+                let gallery = subagent_gallery_for_cb.clone();
+                subagent_preview_entity.update(cx, |this, cx| {
+                    this.open_gallery_image(gallery, key, fallback, cx);
+                });
+            });
+
             if let Some(err_val) = result.get("error") {
                 let err_text = err_val
                     .as_str()
@@ -5733,18 +5964,14 @@ impl TukaApp {
                                 .text_xs()
                                 .line_height(px(18.))
                                 .text_color(theme.danger)
-                                .child(err_text),
+                                .child(selectable_text(
+                                    named_id(format!("{agent_prefix}:err:sel")),
+                                    err_text,
+                                )),
                         ),
                 );
-            } else {
-                let summary_raw = result["summary"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
-                    });
+            } else if let Some((summary_raw, summary_doc)) = &summary_pair {
                 let summary_for_copy = summary_raw.clone();
-                let summary_doc = IncrementalMarkdownDoc::from_complete(&summary_raw);
                 body = body.child(
                     v_flex()
                         .w_full()
@@ -5785,54 +6012,89 @@ impl TukaApp {
                         )
                         .child(div().w_full().min_w_0().px_3().py_2p5().child(
                             render_compact_markdown_doc(
-                                &format!("agent:{}:{}", tc.invocation_id, tc.call_id),
-                                &summary_doc,
+                                &agent_prefix,
+                                summary_doc,
                                 workspace_root,
                                 &self.api,
+                                Some(&on_preview_subagent_image),
                                 cx,
                             ),
                         )),
                 );
             }
 
-            // 5. Screenshots gallery if any
-            if let Some(shots) = result.get("screenshots").and_then(|v| v.as_array()) {
-                let paths: Vec<PathBuf> = shots
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(PathBuf::from)
-                    .filter(|p| p.exists())
-                    .collect();
-                if !paths.is_empty() {
-                    let mut gallery = v_flex()
-                        .w_full()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.background)
-                        .p_2p5()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("页面截图（{}）", paths.len())),
-                        );
-                    for (idx, path) in paths.into_iter().enumerate() {
-                        gallery = gallery.child(
-                            div()
-                                .id(named_id(format!("agent-shot:{idx}")))
-                                .w_full()
-                                .rounded_md()
-                                .overflow_hidden()
-                                .border_1()
-                                .border_color(theme.border)
-                                .child(img(path).w_full().max_h(px(220.))),
-                        );
-                    }
-                    body = body.child(gallery);
+            // 5. Screenshots gallery if any (click any screenshot to open lightbox with prev/next & zoom)
+            if !screenshot_paths.is_empty() {
+                let ring = theme.ring;
+                let hover_border = theme.primary.opacity(0.65);
+                let mut gallery = v_flex()
+                    .w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .p_2p5()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("页面截图（{}）", screenshot_paths.len())),
+                    );
+                for (idx, path) in screenshot_paths.into_iter().enumerate() {
+                    let shot_key = format!("{agent_prefix}:shot:{idx}");
+                    let shot_title = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("页面截图 {}", idx + 1));
+                    let open_target = Some(path.to_string_lossy().into_owned());
+                    let fallback_item = ImagePreviewItem {
+                        key: shot_key.clone(),
+                        source: path.clone().into(),
+                        title: shot_title.clone(),
+                        open_target,
+                    };
+                    let cb_click = on_preview_subagent_image.clone();
+                    let key_click = shot_key.clone();
+                    let item_click = fallback_item.clone();
+                    let cb_key = on_preview_subagent_image.clone();
+                    let key_key = shot_key.clone();
+                    let item_key = fallback_item;
+
+                    gallery = gallery.child(
+                        div()
+                            .id(named_id(shot_key))
+                            .role(Role::Image)
+                            .aria_label(format!("{shot_title}，点击查看大图"))
+                            .focusable()
+                            .tab_stop(true)
+                            .w_full()
+                            .rounded_md()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(theme.border)
+                            .cursor_pointer()
+                            .focus_visible(move |s| s.border_color(ring))
+                            .hover(move |s| s.border_color(hover_border))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                GlobalState::suppress_text_selection(cx);
+                            })
+                            .on_click(move |_, _, cx| {
+                                cb_click(key_click.clone(), item_click.clone(), cx);
+                            })
+                            .on_key_down(move |event, _, cx| {
+                                if is_activation_key(event) {
+                                    cx.stop_propagation();
+                                    cb_key(key_key.clone(), item_key.clone(), cx);
+                                }
+                            })
+                            .child(img(path).w_full().max_h(px(220.))),
+                    );
                 }
+                body = body.child(gallery);
             }
         } else if !self.current_vm.running {
             body = body.child(
@@ -5896,7 +6158,32 @@ impl TukaApp {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scrollbar()
-                    .child(body),
+                    .child(body)
+                    .context_menu(|menu, window, cx| {
+                        let selected = TextSelection::selected_text(window, cx);
+                        let copy_text = selected.trim().to_string();
+                        let has_selection = !copy_text.is_empty();
+                        menu.item(
+                            PopupMenuItem::new("复制选中内容")
+                                .icon(IconName::Copy)
+                                .disabled(!has_selection)
+                                .on_click(move |_, _, cx| {
+                                    if !copy_text.is_empty() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
+                                    }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("清除选区")
+                                .icon(IconName::X)
+                                .disabled(!has_selection)
+                                .on_click(|_, window, cx| {
+                                    TextSelection::clear(window, cx);
+                                }),
+                        )
+                    }),
             )
     }
 
@@ -6664,6 +6951,11 @@ impl Focusable for TukaApp {
 
 impl Render for TukaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        begin_render_frame();
+        if self.image_viewer_focus_pending && self.image_viewer.is_some() {
+            self.image_viewer_focus_pending = false;
+            self.image_viewer_focus.focus(window, cx);
+        }
         if self.active_page == ActivePage::Chat
             && window.is_window_active()
             && !self.session_loading
@@ -6807,12 +7099,13 @@ impl Render for TukaApp {
         }
         main_area = main_area.child(content);
 
-        v_flex()
+        let mut shell = v_flex()
             .id("tuka-app")
             .accessibility_id("tuka.app")
             .role(Role::Group)
             .aria_label("Tuka Coding Agent 工作台")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
@@ -6849,8 +7142,13 @@ impl Render for TukaApp {
             .on_action(cx.listener(|this, _: &NavigateForward, _, cx| {
                 this.navigate_forward(cx);
             }))
-            .on_action(cx.listener(|this, _: &CancelRun, _, cx| {
-                if this.current_vm.running {
+            .on_action(cx.listener(|this, _: &CancelRun, window, cx| {
+                if this.image_viewer.is_some() {
+                    this.close_image_viewer(cx);
+                    this.focus_handle.focus(window, cx);
+                } else if TextSelection::has_selection(window, cx) {
+                    TextSelection::clear(window, cx);
+                } else if this.current_vm.running {
                     this.cancel_current_run(cx);
                 } else if this.diff_fullscreen {
                     this.diff_fullscreen = false;
@@ -6867,7 +7165,137 @@ impl Render for TukaApp {
                 }
             }))
             .child(self.render_top_chrome(cx))
-            .child(main_area)
+            .child(main_area);
+
+        if let Some(viewer) = &self.image_viewer {
+            let entity = cx.entity().clone();
+            let e_close = entity.clone();
+            let e_prev = entity.clone();
+            let e_next = entity.clone();
+            let e_select = entity.clone();
+            let e_zin = entity.clone();
+            let e_zout = entity.clone();
+            let e_reset = entity.clone();
+            let e_toggle = entity.clone();
+            let e_wheel = entity.clone();
+            let e_dstart = entity.clone();
+            let e_dmove = entity.clone();
+            let e_dend = entity.clone();
+            let e_open = entity;
+
+            let viewer_callbacks = ImageViewerCallbacks {
+                on_close: Rc::new(move |cx| {
+                    e_close.update(cx, |this, cx| this.close_image_viewer(cx));
+                }),
+                on_prev: Rc::new(move |cx| {
+                    e_prev.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer
+                            && v.prev()
+                        {
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_next: Rc::new(move |cx| {
+                    e_next.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer
+                            && v.next()
+                        {
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_select: Rc::new(move |idx, cx| {
+                    e_select.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer
+                            && v.select_index(idx)
+                        {
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_zoom_in: Rc::new(move |cx| {
+                    e_zin.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer {
+                            v.zoom_in();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_zoom_out: Rc::new(move |cx| {
+                    e_zout.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer {
+                            v.zoom_out();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_reset: Rc::new(move |cx| {
+                    e_reset.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer {
+                            v.reset_transform();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_toggle_zoom: Rc::new(move |cx| {
+                    e_toggle.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer {
+                            v.toggle_zoom_fit();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_wheel_zoom: Rc::new(move |delta_y, cx| {
+                    e_wheel.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer {
+                            v.zoom_by_wheel(delta_y);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_drag_start: Rc::new(move |pos, cx| {
+                    e_dstart.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer {
+                            v.start_drag(pos);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_drag_move: Rc::new(move |pos, bw, bh, cx| {
+                    e_dmove.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer
+                            && v.update_drag(pos, bw, bh)
+                        {
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_drag_end: Rc::new(move |cx| {
+                    e_dend.update(cx, |this, cx| {
+                        if let Some(v) = &mut this.image_viewer {
+                            v.end_drag();
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_open_external: Rc::new(move |target, cx| {
+                    e_open.update(cx, |this, cx| {
+                        this.open_external_image_target(target, cx);
+                    });
+                }),
+            };
+
+            shell = shell.child(render_image_viewer_overlay(
+                viewer,
+                &self.image_viewer_focus,
+                viewer_callbacks,
+                window,
+                cx,
+            ));
+        }
+
+        shell
     }
 }
 

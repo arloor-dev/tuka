@@ -3,15 +3,19 @@ use crate::api::types::UsageView;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem};
 use crate::ui::a11y::{
-    a11y_alert, a11y_heading, a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id,
+    a11y_heading, a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id,
 };
+use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage};
 use crate::ui::markdown_view::{
     build_inline_diff_lines, render_compact_markdown_doc, render_diff_lines, render_markdown_doc,
 };
+use crate::ui::selectable_text::selectable_text;
 use gpui::{
-    AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px, svg,
+    AnyElement, App, ClipboardItem, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled,
+    StyledImage as _, div, img, px, svg,
 };
+use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
@@ -39,6 +43,7 @@ pub struct ChatTimelineCallbacks {
     pub on_inspect_file: Rc<dyn Fn(String, &mut App)>,
     pub on_pick_suggestion: Rc<dyn Fn(String, &mut App)>,
     pub on_dismiss_suggestion: Rc<dyn Fn(usize, &mut App)>,
+    pub on_preview_image: OnPreviewImage,
 }
 
 /// Formats token counts compactly for UI display (e.g. `3.95M`, `144.7k`, `820`).
@@ -459,17 +464,63 @@ fn render_turn(
                 if !img_att.url.is_empty() {
                     let full_url = api.authenticated_media_url(&img_att.url);
                     let fallback = format!("{img_label}（加载失败）");
+                    let img_key = format!("{turn_id}:img:{img_idx}");
+                    let preview_title = if img_att.name.trim().is_empty() {
+                        format!("图片附件 {}", img_idx + 1)
+                    } else {
+                        img_att.name.clone()
+                    };
+                    let preview_item = ImagePreviewItem {
+                        key: img_key.clone(),
+                        source: full_url.clone().into(),
+                        title: preview_title,
+                        open_target: Some(full_url.clone()),
+                    };
+                    let preview_cb_click = callbacks.on_preview_image.clone();
+                    let preview_key_click = img_key.clone();
+                    let preview_item_click = preview_item.clone();
+                    let preview_cb_key = callbacks.on_preview_image.clone();
+                    let preview_key_key = img_key.clone();
+                    let preview_item_key = preview_item;
+                    let ring = theme.ring;
+                    let hover_border = theme.primary.opacity(0.65);
+
                     img_row = img_row.child(
                         div()
-                            .id(named_id(format!("{turn_id}:img:{img_idx}")))
+                            .id(named_id(img_key))
                             .role(Role::Image)
-                            .aria_label(img_label)
+                            .aria_label(format!("{img_label}，点击查看大图"))
                             .aria_position_in_set(img_idx + 1)
                             .aria_size_of_set(img_count)
+                            .focusable()
+                            .tab_stop(true)
                             .rounded_md()
                             .overflow_hidden()
                             .border_1()
                             .border_color(theme.border)
+                            .cursor_pointer()
+                            .focus_visible(move |s| s.border_color(ring))
+                            .hover(move |s| s.border_color(hover_border))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                GlobalState::suppress_text_selection(cx);
+                            })
+                            .on_click(move |_, _, cx| {
+                                preview_cb_click(
+                                    preview_key_click.clone(),
+                                    preview_item_click.clone(),
+                                    cx,
+                                );
+                            })
+                            .on_key_down(move |event, _, cx| {
+                                if is_activation_key(event) {
+                                    cx.stop_propagation();
+                                    preview_cb_key(
+                                        preview_key_key.clone(),
+                                        preview_item_key.clone(),
+                                        cx,
+                                    );
+                                }
+                            })
                             .child(img(full_url).max_w(px(220.)).max_h(px(180.)).with_fallback(
                                 move || div().child(fallback.clone()).into_any_element(),
                             )),
@@ -529,6 +580,7 @@ fn render_turn(
         }
 
         if !turn.markdown.raw_text().is_empty() {
+            let user_text = turn.markdown.raw_text().to_string();
             bubble = bubble.child(
                 div()
                     .id(named_id(format!("{turn_id}:body")))
@@ -536,10 +588,18 @@ fn render_turn(
                     .text_sm()
                     .line_height(px(22.))
                     .text_color(theme.foreground)
-                    .child(a11y_label(
-                        named_id(format!("{turn_id}:body:text")),
-                        turn.markdown.raw_text().to_string(),
-                    )),
+                    .child(
+                        div()
+                            .id(named_id(format!("{turn_id}:body:text")))
+                            .role(Role::Label)
+                            .aria_label(user_text.clone())
+                            .w_full()
+                            .min_w_0()
+                            .child(selectable_text(
+                                named_id(format!("{turn_id}:body:sel")),
+                                user_text,
+                            )),
+                    ),
             );
         }
 
@@ -715,6 +775,7 @@ fn render_turn(
                                 &thinking_doc,
                                 workspace_root,
                                 api,
+                                Some(&callbacks.on_preview_image),
                                 cx,
                             )),
                     ),
@@ -744,6 +805,7 @@ fn render_turn(
             &turn.markdown,
             workspace_root,
             api,
+            Some(&callbacks.on_preview_image),
             cx,
         )));
     }
@@ -775,7 +837,10 @@ fn render_turn(
                         .flex_1()
                         .text_xs()
                         .text_color(theme.danger)
-                        .child(err_msg),
+                        .child(selectable_text(
+                            named_id(format!("{turn_id}:error:sel")),
+                            err_msg,
+                        )),
                 ),
         );
     }
@@ -1644,14 +1709,21 @@ fn render_edit_tool_card(
         if let Some(res) = &tc.result {
             let err_msg = extract_error_message(res);
             card = card.child(
-                a11y_alert(named_id(format!("err:{a11y_key}")), err_msg)
+                div()
+                    .id(named_id(format!("err:{a11y_key}")))
+                    .role(Role::Alert)
+                    .aria_label(err_msg.clone())
                     .px_3()
                     .py_1p5()
                     .border_t_1()
                     .border_color(theme.danger.opacity(0.4))
                     .bg(theme.danger.opacity(0.08))
                     .text_xs()
-                    .text_color(theme.danger),
+                    .text_color(theme.danger)
+                    .child(selectable_text(
+                        named_id(format!("err:{a11y_key}:sel")),
+                        err_msg,
+                    )),
             );
         }
     }
@@ -1807,7 +1879,10 @@ fn render_write_tool_card(
                 .text_xs()
                 .line_height(px(18.))
                 .text_color(theme.foreground)
-                .child(preview),
+                .child(selectable_text(
+                    named_id(format!("wbody:{a11y_key}:sel")),
+                    preview,
+                )),
         );
     }
 
@@ -1974,7 +2049,10 @@ fn render_read_tool_card(
                 .text_xs()
                 .line_height(px(18.))
                 .text_color(theme.foreground)
-                .child(shown),
+                .child(selectable_text(
+                    named_id(format!("rbody:{a11y_key}:sel")),
+                    shown,
+                )),
         );
     }
 
@@ -2180,7 +2258,10 @@ fn render_search_tool_card(
                 .text_xs()
                 .line_height(px(18.))
                 .text_color(theme.foreground)
-                .child(shown),
+                .child(selectable_text(
+                    named_id(format!("sbody:{a11y_key}:sel")),
+                    shown,
+                )),
         );
     }
 
@@ -2372,7 +2453,10 @@ fn render_shell_tool_card(
             .font_family(theme.mono_font_family.clone())
             .text_xs()
             .line_height(px(19.))
-            .child(cmd.to_string());
+            .child(selectable_text(
+                named_id(format!("cmd:{a11y_key}:sel")),
+                cmd.to_string(),
+            ));
         card = card.child(if is_open {
             command
         } else {
@@ -2386,7 +2470,10 @@ fn render_shell_tool_card(
                 .pb_2()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(format!("工作目录　{}", abbreviate_home(cwd))),
+                .child(selectable_text(
+                    named_id(format!("cwd:{a11y_key}:sel")),
+                    format!("工作目录　{}", abbreviate_home(cwd)),
+                )),
         );
     }
 
@@ -2411,7 +2498,10 @@ fn render_shell_tool_card(
                     .text_xs()
                     .line_height(px(18.))
                     .text_color(theme.foreground)
-                    .child(out_text),
+                    .child(selectable_text(
+                        named_id(format!("out:{a11y_key}:sel")),
+                        out_text,
+                    )),
             );
         }
         if !stderr.trim().is_empty() {
@@ -2435,7 +2525,10 @@ fn render_shell_tool_card(
                     .text_xs()
                     .line_height(px(18.))
                     .text_color(theme.danger)
-                    .child(err_text),
+                    .child(selectable_text(
+                        named_id(format!("err:{a11y_key}:sel")),
+                        err_text,
+                    )),
             );
         }
         if stdout.trim().is_empty() && stderr.trim().is_empty() && is_open {
@@ -2587,7 +2680,10 @@ fn render_generic_tool_card(
                     .font_family(theme.mono_font_family.clone())
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(args_text),
+                    .child(selectable_text(
+                        named_id(format!("gargs:{a11y_key}:sel")),
+                        args_text,
+                    )),
             );
         }
         if let Some(res) = &tc.result {
@@ -2607,7 +2703,10 @@ fn render_generic_tool_card(
                     .font_family(theme.mono_font_family.clone())
                     .text_xs()
                     .text_color(theme.foreground)
-                    .child(res_text),
+                    .child(selectable_text(
+                        named_id(format!("gres:{a11y_key}:sel")),
+                        res_text,
+                    )),
             );
         }
     }

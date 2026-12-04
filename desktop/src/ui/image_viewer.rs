@@ -1,0 +1,991 @@
+use crate::api::client::ApiClient;
+use crate::markdown::incremental::{IncrementalMarkdownDoc, InlineSpan, MdBlock};
+use crate::state::session_vm::SessionViewModel;
+use crate::ui::a11y::{a11y_label, named_id};
+use crate::ui::markdown_view::workspace_file_url;
+use gpui::{
+    AnyElement, App, CursorStyle, FocusHandle, Hsla, ImageSource, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement as _, Pixels, Point, Role, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img, point, px, rgba,
+};
+use gpui_base::GlobalState;
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex};
+use gpui_kit_assets::IconName;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+pub const MIN_ZOOM: f32 = 0.25;
+pub const MAX_ZOOM: f32 = 5.0;
+const ZOOM_STEP_FACTOR: f32 = 1.25;
+
+/// A single viewable image item inside the lightbox gallery.
+#[derive(Clone)]
+pub struct ImagePreviewItem {
+    pub key: String,
+    pub source: ImageSource,
+    pub title: String,
+    pub open_target: Option<String>,
+}
+
+/// Callback invoked when the user clicks an inline image or thumbnail to open the lightbox.
+/// Receives `(clicked_key, fallback_single_item, cx)`.
+pub type OnPreviewImage = Rc<dyn Fn(String, ImagePreviewItem, &mut App)>;
+
+/// Interactive state for the full-window image lightbox viewer.
+#[derive(Clone)]
+pub struct ImageViewerState {
+    pub items: Vec<ImagePreviewItem>,
+    pub current_index: usize,
+    pub zoom: f32,
+    pub pan: Point<Pixels>,
+    pub drag_origin: Option<(Point<Pixels>, Point<Pixels>)>,
+    pub did_drag: bool,
+}
+
+impl ImageViewerState {
+    pub fn open(items: Vec<ImagePreviewItem>, current_index: usize) -> Option<Self> {
+        if items.is_empty() {
+            return None;
+        }
+        let clamped = current_index.min(items.len() - 1);
+        Some(Self {
+            items,
+            current_index: clamped,
+            zoom: 1.0,
+            pan: Point::default(),
+            drag_origin: None,
+            did_drag: false,
+        })
+    }
+
+    pub fn current(&self) -> Option<&ImagePreviewItem> {
+        self.items.get(self.current_index)
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn has_prev(&self) -> bool {
+        self.current_index > 0
+    }
+
+    pub fn has_next(&self) -> bool {
+        self.current_index + 1 < self.items.len()
+    }
+
+    pub fn prev(&mut self) -> bool {
+        if self.has_prev() {
+            self.current_index -= 1;
+            self.reset_transform();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn next(&mut self) -> bool {
+        if self.has_next() {
+            self.current_index += 1;
+            self.reset_transform();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn select_index(&mut self, index: usize) -> bool {
+        if index < self.items.len() && index != self.current_index {
+            self.current_index = index;
+            self.reset_transform();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.set_zoom(self.zoom * ZOOM_STEP_FACTOR);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.set_zoom(self.zoom / ZOOM_STEP_FACTOR);
+    }
+
+    pub fn zoom_by_wheel(&mut self, delta_y: f32) {
+        if delta_y.abs() < f32::EPSILON {
+            return;
+        }
+        let factor = if delta_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
+        self.set_zoom(self.zoom * factor);
+    }
+
+    pub fn toggle_zoom_fit(&mut self) {
+        if (self.zoom - 1.0).abs() < 0.05 {
+            self.set_zoom(2.0);
+        } else {
+            self.reset_transform();
+        }
+    }
+
+    pub fn set_zoom(&mut self, next_zoom: f32) {
+        let clamped = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        // Snap near 100% for crisp fit experience.
+        self.zoom = if (clamped - 1.0).abs() < 0.03 {
+            1.0
+        } else {
+            clamped
+        };
+        if self.zoom <= 1.0 {
+            self.pan = Point::default();
+        }
+    }
+
+    pub fn reset_transform(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Point::default();
+        self.drag_origin = None;
+        self.did_drag = false;
+    }
+
+    pub fn zoom_percent(&self) -> u32 {
+        (self.zoom * 100.0).round().clamp(25.0, 500.0) as u32
+    }
+
+    pub fn start_drag(&mut self, mouse_pos: Point<Pixels>) {
+        self.drag_origin = Some((mouse_pos, self.pan));
+        self.did_drag = false;
+    }
+
+    pub fn update_drag(&mut self, mouse_pos: Point<Pixels>, base_w: Pixels, base_h: Pixels) -> bool {
+        let Some((start_mouse, start_pan)) = self.drag_origin else {
+            return false;
+        };
+        let dx = mouse_pos.x - start_mouse.x;
+        let dy = mouse_pos.y - start_mouse.y;
+        if !self.did_drag && (dx.abs() > px(3.) || dy.abs() > px(3.)) {
+            self.did_drag = true;
+        }
+        if !self.did_drag {
+            return false;
+        }
+        let max_x = base_w * (self.zoom * 0.65).max(0.5);
+        let max_y = base_h * (self.zoom * 0.65).max(0.5);
+        let next_x = (start_pan.x + dx).max(-max_x).min(max_x);
+        let next_y = (start_pan.y + dy).max(-max_y).min(max_y);
+        self.pan = point(next_x, next_y);
+        true
+    }
+
+    pub fn end_drag(&mut self) {
+        self.drag_origin = None;
+    }
+}
+
+/// Resolves a Markdown image URL (tuka-media, /api/chat/media, http(s), or workspace file)
+/// into a GPUI [`ImageSource`] and an optional external-open target.
+pub fn resolve_markdown_image_source(
+    url: &str,
+    workspace_root: &str,
+    api: &ApiClient,
+) -> Option<(ImageSource, Option<String>)> {
+    if url.starts_with("tuka-media://") || url.starts_with("/api/chat/media/") {
+        let auth = api.authenticated_media_url(url);
+        Some((auth.clone().into(), Some(auth)))
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        Some((
+            api.authenticated_image_proxy_url(url).into(),
+            Some(url.to_string()),
+        ))
+    } else {
+        let path = workspace_file_url(workspace_root, url)?.to_file_path().ok()?;
+        let target = path.to_string_lossy().into_owned();
+        Some((path.into(), Some(target)))
+    }
+}
+
+/// Collects all viewable images from a Markdown document in exact rendering order.
+pub fn collect_markdown_images(
+    turn_key: &str,
+    doc: &IncrementalMarkdownDoc,
+    workspace_root: &str,
+    api: &ApiClient,
+) -> Vec<ImagePreviewItem> {
+    let mut out = Vec::new();
+    for (idx, block) in doc.committed_blocks().iter().enumerate() {
+        let block_id = format!("{turn_key}:c:{idx}");
+        collect_block_images(&block_id, block, workspace_root, api, &mut out);
+    }
+    for (idx, block) in doc.tail_blocks().iter().enumerate() {
+        let block_id = format!("{turn_key}:t:{idx}");
+        collect_block_images(&block_id, block, workspace_root, api, &mut out);
+    }
+    out
+}
+
+fn collect_block_images(
+    block_id: &str,
+    block: &MdBlock,
+    workspace_root: &str,
+    api: &ApiClient,
+    out: &mut Vec<ImagePreviewItem>,
+) {
+    match block {
+        MdBlock::Heading { spans, .. }
+        | MdBlock::Paragraph { spans }
+        | MdBlock::BlockQuote { spans } => {
+            collect_inline_images(block_id, spans, workspace_root, api, out);
+        }
+        MdBlock::List { items, .. } => {
+            for (i, item_spans) in items.iter().enumerate() {
+                let item_id = format!("{block_id}:li:{i}");
+                collect_inline_images(&item_id, item_spans, workspace_root, api, out);
+            }
+        }
+        MdBlock::CodeBlock { .. } | MdBlock::Table { .. } | MdBlock::ThematicBreak => {}
+    }
+}
+
+fn collect_inline_images(
+    block_id: &str,
+    spans: &[InlineSpan],
+    workspace_root: &str,
+    api: &ApiClient,
+    out: &mut Vec<ImagePreviewItem>,
+) {
+    for (idx, span) in spans.iter().enumerate() {
+        if let InlineSpan::Image { alt, url } = span {
+            if let Some((source, open_target)) =
+                resolve_markdown_image_source(url, workspace_root, api)
+            {
+                let title = if alt.trim().is_empty() {
+                    url.rsplit('/').next().unwrap_or(url).to_string()
+                } else {
+                    alt.clone()
+                };
+                out.push(ImagePreviewItem {
+                    key: format!("{block_id}:img:{idx}"),
+                    source,
+                    title,
+                    open_target,
+                });
+            }
+        }
+    }
+}
+
+/// Collects all viewable images across the entire conversation timeline in chronological order.
+pub fn collect_conversation_images(
+    vm: &SessionViewModel,
+    workspace_root: &str,
+    api: &ApiClient,
+    expanded_thinking: &HashSet<String>,
+) -> Vec<ImagePreviewItem> {
+    let mut out = Vec::new();
+    for (turn_idx, turn) in vm.turns.iter().enumerate() {
+        let turn_id = format!("turn:{turn_idx}:{}", turn.key);
+        if turn.is_user() {
+            for (img_idx, img_att) in turn.images.iter().enumerate() {
+                if !img_att.url.is_empty() {
+                    let full_url = api.authenticated_media_url(&img_att.url);
+                    let title = if img_att.name.trim().is_empty() {
+                        format!("图片附件 {}", img_idx + 1)
+                    } else {
+                        img_att.name.clone()
+                    };
+                    out.push(ImagePreviewItem {
+                        key: format!("{turn_id}:img:{img_idx}"),
+                        source: full_url.clone().into(),
+                        title,
+                        open_target: Some(full_url),
+                    });
+                }
+            }
+            continue;
+        }
+
+        if !turn.thinking.is_empty() && expanded_thinking.contains(&format!("think:{}", turn.key)) {
+            let thinking_doc = IncrementalMarkdownDoc::from_complete(&turn.thinking);
+            out.extend(collect_markdown_images(
+                &format!("{turn_id}:thinkmd"),
+                &thinking_doc,
+                workspace_root,
+                api,
+            ));
+        }
+
+        if !turn.markdown.raw_text().is_empty() {
+            out.extend(collect_markdown_images(
+                &turn_id,
+                &turn.markdown,
+                workspace_root,
+                api,
+            ));
+        }
+    }
+    out
+}
+
+/// Builds gallery items for a subagent's summary markdown images and screenshot paths.
+pub fn collect_subagent_images(
+    prefix: &str,
+    summary_doc: Option<&IncrementalMarkdownDoc>,
+    screenshots: &[PathBuf],
+    workspace_root: &str,
+    api: &ApiClient,
+) -> Vec<ImagePreviewItem> {
+    let mut out = Vec::new();
+    if let Some(doc) = summary_doc {
+        out.extend(collect_markdown_images(prefix, doc, workspace_root, api));
+    }
+    for (idx, path) in screenshots.iter().enumerate() {
+        let title = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("页面截图 {}", idx + 1));
+        let open_target = Some(path.to_string_lossy().into_owned());
+        out.push(ImagePreviewItem {
+            key: format!("{prefix}:shot:{idx}"),
+            source: path.clone().into(),
+            title,
+            open_target,
+        });
+    }
+    out
+}
+
+/// Callbacks wired from the root app to drive lightbox interactions.
+pub struct ImageViewerCallbacks {
+    pub on_close: Rc<dyn Fn(&mut App)>,
+    pub on_prev: Rc<dyn Fn(&mut App)>,
+    pub on_next: Rc<dyn Fn(&mut App)>,
+    pub on_select: Rc<dyn Fn(usize, &mut App)>,
+    pub on_zoom_in: Rc<dyn Fn(&mut App)>,
+    pub on_zoom_out: Rc<dyn Fn(&mut App)>,
+    pub on_reset: Rc<dyn Fn(&mut App)>,
+    pub on_toggle_zoom: Rc<dyn Fn(&mut App)>,
+    pub on_wheel_zoom: Rc<dyn Fn(f32, &mut App)>,
+    pub on_drag_start: Rc<dyn Fn(Point<Pixels>, &mut App)>,
+    pub on_drag_move: Rc<dyn Fn(Point<Pixels>, Pixels, Pixels, &mut App)>,
+    pub on_drag_end: Rc<dyn Fn(&mut App)>,
+    pub on_open_external: Rc<dyn Fn(String, &mut App)>,
+}
+
+/// Renders the full-window image lightbox overlay with zoom, drag-to-pan,
+/// previous/next navigation, keyboard shortcuts, and bottom thumbnail strip.
+pub fn render_image_viewer_overlay(
+    viewer: &ImageViewerState,
+    focus_handle: &FocusHandle,
+    callbacks: ImageViewerCallbacks,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let Some(current) = viewer.current() else {
+        return div().into_any_element();
+    };
+
+    let theme = cx.theme();
+    let multi = viewer.len() > 1;
+    let vp = window.viewport_size();
+    let base_w = (vp.width - px(148.)).max(px(320.));
+    let base_h = (vp.height - px(if multi { 176. } else { 108. })).max(px(240.));
+    let display_w = base_w * viewer.zoom;
+    let display_h = base_h * viewer.zoom;
+
+    let overlay_bg = rgba(0x090b10e6);
+    let chrome_bg = rgba(0x161922dd);
+    let chrome_border = rgba(0xffffff24);
+    let fg_bright = rgba(0xf4f6faff);
+    let fg_muted = rgba(0xc2c8d6ff);
+
+    // Keyboard navigation & zoom shortcuts on the focused lightbox overlay.
+    let key_close = callbacks.on_close.clone();
+    let key_prev = callbacks.on_prev.clone();
+    let key_next = callbacks.on_next.clone();
+    let key_zoom_in = callbacks.on_zoom_in.clone();
+    let key_zoom_out = callbacks.on_zoom_out.clone();
+    let key_reset = callbacks.on_reset.clone();
+
+    // Top control bar
+    let title = if current.title.trim().is_empty() {
+        "图片预览".to_string()
+    } else {
+        current.title.clone()
+    };
+    let counter_label = format!("{} / {}", viewer.current_index + 1, viewer.len());
+    let zoom_label = format!("{}%", viewer.zoom_percent());
+
+    let zoom_out_cb = callbacks.on_zoom_out.clone();
+    let zoom_in_cb = callbacks.on_zoom_in.clone();
+    let reset_cb = callbacks.on_reset.clone();
+    let reset_btn_cb = callbacks.on_reset.clone();
+    let close_btn_cb = callbacks.on_close.clone();
+
+    let mut top_actions = h_flex()
+        .items_center()
+        .gap_1()
+        .child(
+            Button::new("img-viewer-zoom-out")
+                .accessibility_label("缩小图片")
+                .tooltip("缩小 (-)")
+                .ghost()
+                .xsmall()
+                .disabled(viewer.zoom <= MIN_ZOOM + 0.01)
+                .icon(Icon::new(IconName::Minus).xsmall().text_color(fg_bright))
+                .on_click(move |_, _, cx| zoom_out_cb(cx)),
+        )
+        .child(
+            Button::new("img-viewer-zoom-pct")
+                .accessibility_label(format!("当前缩放 {zoom_label}，点击重置"))
+                .tooltip("重置为适应窗口 (0)")
+                .ghost()
+                .xsmall()
+                .label(zoom_label)
+                .text_color(fg_bright)
+                .on_click(move |_, _, cx| reset_cb(cx)),
+        )
+        .child(
+            Button::new("img-viewer-zoom-in")
+                .accessibility_label("放大图片")
+                .tooltip("放大 (+)")
+                .ghost()
+                .xsmall()
+                .disabled(viewer.zoom >= MAX_ZOOM - 0.01)
+                .icon(Icon::new(IconName::Plus).xsmall().text_color(fg_bright))
+                .on_click(move |_, _, cx| zoom_in_cb(cx)),
+        )
+        .child(
+            Button::new("img-viewer-reset")
+                .accessibility_label("重置缩放与位置")
+                .tooltip("适应窗口 (0)")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::RotateCcw).xsmall().text_color(fg_bright))
+                .on_click(move |_, _, cx| reset_btn_cb(cx)),
+        );
+
+    if let Some(target) = current.open_target.clone() {
+        let open_cb = callbacks.on_open_external.clone();
+        top_actions = top_actions.child(
+            Button::new("img-viewer-open-ext")
+                .accessibility_label("使用外部应用打开图片")
+                .tooltip("外部打开")
+                .ghost()
+                .xsmall()
+                .icon(
+                    Icon::new(IconName::ExternalLink)
+                        .xsmall()
+                        .text_color(fg_bright),
+                )
+                .on_click(move |_, _, cx| open_cb(target.clone(), cx)),
+        );
+    }
+
+    top_actions = top_actions.child(
+        Button::new("img-viewer-close")
+            .accessibility_id("tuka.image-viewer.close")
+            .accessibility_label("关闭图片预览")
+            .tooltip("关闭 (Esc)")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::X).small().text_color(fg_bright))
+            .on_click(move |_, _, cx| close_btn_cb(cx)),
+    );
+
+    let top_bar = h_flex()
+        .id("img-viewer-topbar")
+        .w_full()
+        .h(px(52.))
+        .flex_shrink_0()
+        .px_4()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .bg(chrome_bg)
+        .border_b_1()
+        .border_color(chrome_border)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            GlobalState::suppress_text_selection(cx);
+            cx.stop_propagation();
+        })
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2p5()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    a11y_label("img-viewer-title", title)
+                        .truncate()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(fg_bright),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(rgba(0xffffff1a))
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(fg_muted)
+                        .child(counter_label),
+                ),
+        )
+        .child(top_actions);
+
+    // Center image canvas with wheel zoom, double-click zoom toggle, drag-to-pan, and side nav buttons.
+    let wheel_cb = callbacks.on_wheel_zoom.clone();
+    let drag_start_cb = callbacks.on_drag_start.clone();
+    let toggle_zoom_cb = callbacks.on_toggle_zoom.clone();
+    let drag_move_cb = callbacks.on_drag_move.clone();
+    let drag_end_cb = callbacks.on_drag_end.clone();
+    let backdrop_close_cb = callbacks.on_close.clone();
+
+    let is_zoomed = viewer.zoom > 1.01;
+    let is_dragging = viewer.drag_origin.is_some();
+    let img_cursor = if is_dragging {
+        CursorStyle::ClosedHand
+    } else if is_zoomed {
+        CursorStyle::OpenHand
+    } else {
+        CursorStyle::PointingHand
+    };
+
+    let fallback_text = format!("图片加载失败：{}", current.title);
+    let image_surface = div()
+        .id(named_id(format!(
+            "img-viewer-canvas:{}:{}",
+            viewer.current_index, current.key
+        )))
+        .relative()
+        .left(viewer.pan.x)
+        .top(viewer.pan.y)
+        .flex_shrink_0()
+        .cursor(img_cursor)
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+            GlobalState::suppress_text_selection(cx);
+            cx.stop_propagation();
+            if event.click_count >= 2 {
+                toggle_zoom_cb(cx);
+            } else if is_zoomed {
+                drag_start_cb(event.position, cx);
+            }
+        })
+        .child(
+            img(current.source.clone())
+                .w(display_w)
+                .h(display_h)
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || {
+                    div()
+                        .px_4()
+                        .py_3()
+                        .rounded_lg()
+                        .bg(chrome_bg)
+                        .border_1()
+                        .border_color(chrome_border)
+                        .text_sm()
+                        .text_color(fg_muted)
+                        .child(fallback_text.clone())
+                        .into_any_element()
+                }),
+        );
+
+    let mut stage = div()
+        .id("img-viewer-stage")
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .relative()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_scroll(move |event: &ScrollEvent, _, cx| {
+            cx.stop_propagation();
+            let delta_y = match event.delta {
+                ScrollDelta::Lines(d) => d.y,
+                ScrollDelta::Pixels(d) => d.y / px(16.),
+            };
+            wheel_cb(delta_y, cx);
+        })
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            GlobalState::suppress_text_selection(cx);
+            cx.stop_propagation();
+            backdrop_close_cb(cx);
+        })
+        .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+            if is_dragging {
+                cx.stop_propagation();
+                drag_move_cb(event.position, base_w, base_h, cx);
+            }
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            if is_dragging {
+                cx.stop_propagation();
+                drag_end_cb(cx);
+            }
+        })
+        .child(image_surface);
+
+    if multi {
+        let prev_cb = callbacks.on_prev.clone();
+        let next_cb = callbacks.on_next.clone();
+        let has_prev = viewer.has_prev();
+        let has_next = viewer.has_next();
+
+        stage = stage
+            .child(
+                div()
+                    .absolute()
+                    .left(px(16.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .rounded_full()
+                            .bg(chrome_bg)
+                            .border_1()
+                            .border_color(chrome_border)
+                            .p_1()
+                            .opacity(if has_prev { 1.0 } else { 0.35 })
+                            .child(
+                                Button::new("img-viewer-prev")
+                                    .accessibility_id("tuka.image-viewer.prev")
+                                    .accessibility_label("上一张图片")
+                                    .tooltip("上一张 (←)")
+                                    .ghost()
+                                    .small()
+                                    .disabled(!has_prev)
+                                    .icon(
+                                        Icon::new(IconName::ChevronLeft)
+                                            .small()
+                                            .text_color(fg_bright),
+                                    )
+                                    .on_click(move |_, _, cx| prev_cb(cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(16.))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .rounded_full()
+                            .bg(chrome_bg)
+                            .border_1()
+                            .border_color(chrome_border)
+                            .p_1()
+                            .opacity(if has_next { 1.0 } else { 0.35 })
+                            .child(
+                                Button::new("img-viewer-next")
+                                    .accessibility_id("tuka.image-viewer.next")
+                                    .accessibility_label("下一张图片")
+                                    .tooltip("下一张 (→)")
+                                    .ghost()
+                                    .small()
+                                    .disabled(!has_next)
+                                    .icon(
+                                        Icon::new(IconName::ChevronRight)
+                                            .small()
+                                            .text_color(fg_bright),
+                                    )
+                                    .on_click(move |_, _, cx| next_cb(cx)),
+                            ),
+                    ),
+            );
+    }
+
+    let mut overlay = v_flex()
+        .id("img-viewer-overlay")
+        .accessibility_id("tuka.image-viewer")
+        .role(Role::Dialog)
+        .aria_label(format!("图片预览：{}", current.title))
+        .track_focus(focus_handle)
+        .absolute()
+        .inset_0()
+        .size_full()
+        .bg(overlay_bg)
+        .occlude()
+        .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            let key = event.keystroke.key.as_str();
+            let key_char = event.keystroke.key_char.as_deref();
+            match key {
+                "escape" => {
+                    cx.stop_propagation();
+                    key_close(cx);
+                }
+                "left" => {
+                    cx.stop_propagation();
+                    key_prev(cx);
+                }
+                "right" => {
+                    cx.stop_propagation();
+                    key_next(cx);
+                }
+                "=" | "+" => {
+                    cx.stop_propagation();
+                    key_zoom_in(cx);
+                }
+                "-" | "_" => {
+                    cx.stop_propagation();
+                    key_zoom_out(cx);
+                }
+                "0" => {
+                    cx.stop_propagation();
+                    key_reset(cx);
+                }
+                _ => match key_char {
+                    Some("+") | Some("=") => {
+                        cx.stop_propagation();
+                        key_zoom_in(cx);
+                    }
+                    Some("-") => {
+                        cx.stop_propagation();
+                        key_zoom_out(cx);
+                    }
+                    Some("0") => {
+                        cx.stop_propagation();
+                        key_reset(cx);
+                    }
+                    _ => {}
+                },
+            }
+        })
+        .child(top_bar)
+        .child(stage);
+
+    // Bottom thumbnail strip for quick switching across multi-image galleries.
+    if multi {
+        let mut strip = h_flex()
+            .id("img-viewer-thumbs")
+            .w_full()
+            .h(px(68.))
+            .flex_shrink_0()
+            .px_4()
+            .py_2()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .overflow_x_scroll()
+            .bg(chrome_bg)
+            .border_t_1()
+            .border_color(chrome_border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                GlobalState::suppress_text_selection(cx);
+                cx.stop_propagation();
+            });
+
+        for (idx, item) in viewer.items.iter().enumerate() {
+            let active = idx == viewer.current_index;
+            let select_cb = callbacks.on_select.clone();
+            strip = strip.child(
+                div()
+                    .id(named_id(format!("img-viewer-thumb:{idx}")))
+                    .role(Role::Button)
+                    .aria_label(format!("查看第 {} 张图片：{}", idx + 1, item.title))
+                    .flex_shrink_0()
+                    .size(px(48.))
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_2()
+                    .border_color(if active {
+                        theme.primary
+                    } else {
+                        Hsla::from(rgba(0xffffff26))
+                    })
+                    .opacity(if active { 1.0 } else { 0.65 })
+                    .hover(|s| s.opacity(1.0))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_, _, cx| select_cb(idx, cx))
+                    .child(
+                        img(item.source.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    ),
+            );
+        }
+
+        overlay = overlay.child(strip);
+    }
+
+    overlay.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::client::ApiClient;
+    use crate::api::types::{EventPart, EventView};
+    use crate::sidecar::DaemonEndpoint;
+
+    fn sample_items(n: usize) -> Vec<ImagePreviewItem> {
+        (0..n)
+            .map(|i| ImagePreviewItem {
+                key: format!("img:{i}"),
+                source: format!("https://example.com/{i}.png").into(),
+                title: format!("Image {i}"),
+                open_target: Some(format!("https://example.com/{i}.png")),
+            })
+            .collect()
+    }
+
+    fn make_part(part_type: &str) -> EventPart {
+        EventPart {
+            part_type: part_type.into(),
+            text: String::new(),
+            name: String::new(),
+            call_id: String::new(),
+            status: String::new(),
+            args: None,
+            result: None,
+            data: String::new(),
+            url: String::new(),
+            mime_type: String::new(),
+        }
+    }
+
+    #[test]
+    fn viewer_navigation_and_zoom_clamp_cleanly() {
+        assert!(ImageViewerState::open(vec![], 0).is_none());
+
+        let mut viewer = ImageViewerState::open(sample_items(3), 1).unwrap();
+        assert_eq!(viewer.current_index, 1);
+        assert!(viewer.has_prev());
+        assert!(viewer.has_next());
+
+        viewer.zoom_in();
+        assert!(viewer.zoom > 1.0);
+        viewer.pan = point(px(40.), px(-20.));
+
+        assert!(viewer.next());
+        assert_eq!(viewer.current_index, 2);
+        assert!(!viewer.has_next());
+        assert_eq!(viewer.zoom, 1.0);
+        assert_eq!(viewer.pan, Point::default());
+        assert!(!viewer.next());
+
+        assert!(viewer.prev());
+        assert_eq!(viewer.current_index, 1);
+
+        for _ in 0..20 {
+            viewer.zoom_in();
+        }
+        assert!((viewer.zoom - MAX_ZOOM).abs() < 0.001);
+
+        for _ in 0..30 {
+            viewer.zoom_out();
+        }
+        assert!((viewer.zoom - MIN_ZOOM).abs() < 0.001);
+
+        viewer.toggle_zoom_fit();
+        assert_eq!(viewer.zoom, 1.0);
+        viewer.toggle_zoom_fit();
+        assert_eq!(viewer.zoom, 2.0);
+    }
+
+    #[test]
+    fn collects_images_across_user_attachments_and_assistant_markdown() {
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:18080".into(),
+            token: "tok".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let mut user_text = make_part("text");
+        user_text.text = "look at this".into();
+        let mut user_img = make_part("image");
+        user_img.name = "shot.png".into();
+        user_img.url = "/api/chat/media/abc".into();
+        user_img.mime_type = "image/png".into();
+
+        let mut assistant_text = make_part("text");
+        assistant_text.text =
+            "Here are two:\n\n![Chart](https://example.com/a.png)\n\n- ![Item](https://example.com/b.png)"
+                .into();
+
+        let events = vec![
+            EventView {
+                id: "e1".into(),
+                response_id: String::new(),
+                invocation_id: "inv1".into(),
+                author: "user".into(),
+                partial: false,
+                reset: false,
+                timestamp: String::new(),
+                parts: vec![user_text, user_img],
+                usage: None,
+                error: None,
+            },
+            EventView {
+                id: "e2".into(),
+                response_id: String::new(),
+                invocation_id: "inv1".into(),
+                author: "assistant".into(),
+                partial: false,
+                reset: false,
+                timestamp: String::new(),
+                parts: vec![assistant_text],
+                usage: None,
+                error: None,
+            },
+        ];
+        let vm = SessionViewModel::from_replay(
+            "s1".into(),
+            "demo".into(),
+            "m1".into(),
+            "desktop".into(),
+            false,
+            &events,
+        );
+        let items = collect_conversation_images(&vm, "", &api, &HashSet::new());
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].title, "shot.png");
+        assert_eq!(items[1].title, "Chart");
+        assert_eq!(items[2].title, "Item");
+    }
+
+    #[test]
+    fn collects_subagent_summary_images_and_screenshots_in_order() {
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:18080".into(),
+            token: "tok".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let doc = IncrementalMarkdownDoc::from_complete("![SummaryShot](https://example.com/s.png)");
+        let shots = vec![PathBuf::from("step1.png"), PathBuf::from("step2.png")];
+        let items = collect_subagent_images("agent:inv1:call1", Some(&doc), &shots, "", &api);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].title, "SummaryShot");
+        assert_eq!(items[1].title, "step1.png");
+        assert_eq!(items[2].title, "step2.png");
+    }
+}

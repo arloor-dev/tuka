@@ -1,13 +1,17 @@
 use crate::api::client::ApiClient;
 use crate::markdown::incremental::{CellAlign, IncrementalMarkdownDoc, InlineSpan, MdBlock};
-use crate::ui::a11y::{a11y_label, a11y_label_with, a11y_status, named_id};
+use crate::ui::a11y::{a11y_label_with, a11y_status, is_activation_key, named_id};
+use crate::ui::image_viewer::{
+    ImagePreviewItem, OnPreviewImage, resolve_markdown_image_source,
+};
+use crate::ui::selectable_text::{SelectableRichText, selectable_text};
 use gpui::{
     AnyElement, App, ClipboardItem, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _,
-    InteractiveText, IntoElement, Orientation, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, StrikethroughStyle, Styled, StyledText, UnderlineStyle, div,
-    px,
+    IntoElement, MouseButton, Orientation, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, StrikethroughStyle, Styled, UnderlineStyle, div, px,
 };
-use gpui::{ImageSource, StyledImage as _, img};
+use gpui::{StyledImage as _, img};
+use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -167,7 +171,7 @@ pub fn render_diff_lines(
         .text_xs()
         .line_height(px(18.));
 
-    for line in shown {
+    for (line_idx, line) in shown.iter().enumerate() {
         let (bg, fg) = match line.kind {
             DiffLineKind::Added => (theme.success.opacity(0.14), theme.success),
             DiffLineKind::Removed => (theme.danger.opacity(0.14), theme.danger),
@@ -188,7 +192,10 @@ pub fn render_diff_lines(
                 .bg(bg)
                 .text_color(fg)
                 .whitespace_nowrap()
-                .child(display),
+                .child(selectable_text(
+                    named_id(format!("{id}:line:{line_idx}")),
+                    display,
+                )),
         );
     }
 
@@ -230,9 +237,18 @@ pub fn render_markdown_doc(
     doc: &IncrementalMarkdownDoc,
     workspace_root: &str,
     api: &ApiClient,
+    on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
-    render_markdown_doc_styled(turn_key, doc, workspace_root, api, false, cx)
+    render_markdown_doc_styled(
+        turn_key,
+        doc,
+        workspace_root,
+        api,
+        false,
+        on_preview_image,
+        cx,
+    )
 }
 
 /// Renders a compact Markdown document (smaller typography & tighter spacing)
@@ -242,9 +258,18 @@ pub fn render_compact_markdown_doc(
     doc: &IncrementalMarkdownDoc,
     workspace_root: &str,
     api: &ApiClient,
+    on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
-    render_markdown_doc_styled(turn_key, doc, workspace_root, api, true, cx)
+    render_markdown_doc_styled(
+        turn_key,
+        doc,
+        workspace_root,
+        api,
+        true,
+        on_preview_image,
+        cx,
+    )
 }
 
 fn render_markdown_doc_styled(
@@ -253,6 +278,7 @@ fn render_markdown_doc_styled(
     workspace_root: &str,
     api: &ApiClient,
     compact: bool,
+    on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
     let mut container = v_flex()
@@ -270,6 +296,7 @@ fn render_markdown_doc_styled(
             workspace_root,
             api,
             compact,
+            on_preview_image,
             cx,
         ));
     }
@@ -281,6 +308,7 @@ fn render_markdown_doc_styled(
             workspace_root,
             api,
             compact,
+            on_preview_image,
             cx,
         ));
     }
@@ -322,6 +350,7 @@ fn render_block(
     workspace_root: &str,
     api: &ApiClient,
     compact: bool,
+    on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -362,6 +391,7 @@ fn render_block(
                     has_interactive_or_media,
                     workspace_root,
                     api,
+                    on_preview_image,
                     cx,
                 ))
                 .into_any_element()
@@ -380,6 +410,7 @@ fn render_block(
                 true,
                 workspace_root,
                 api,
+                on_preview_image,
                 cx,
             ))
             .into_any_element(),
@@ -403,6 +434,7 @@ fn render_block(
                 true,
                 workspace_root,
                 api,
+                on_preview_image,
                 cx,
             ))
             .into_any_element(),
@@ -433,7 +465,11 @@ fn render_block(
             let code_body = if is_diff {
                 render_unified_diff_view(body_id, code, None, cx)
             } else {
-                a11y_label(named_id(body_id), code.clone())
+                let code_sel_id = format!("{body_id}:sel");
+                div()
+                    .id(named_id(body_id))
+                    .role(Role::Label)
+                    .aria_label(code.clone())
                     .w_full()
                     .overflow_x_scroll()
                     .px_3()
@@ -442,6 +478,7 @@ fn render_block(
                     .line_height(px(19.))
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.foreground)
+                    .child(selectable_text(named_id(code_sel_id), code.clone()))
                     .into_any_element()
             };
 
@@ -546,6 +583,7 @@ fn render_block(
                             true,
                             workspace_root,
                             api,
+                            on_preview_image,
                             cx,
                         ))),
                 );
@@ -624,7 +662,7 @@ fn render_native_table(
                 .text_xs()
                 .font_semibold()
                 .text_color(theme.foreground)
-                .child(label);
+                .child(selectable_text(named_id(format!("{id}:th:{col}:sel")), label));
             header_row = header_row.child(cell);
         }
         table = table.child(header_row);
@@ -647,6 +685,7 @@ fn render_native_table(
         for col in 0..col_count {
             let val = row.get(col).cloned().unwrap_or_default();
             let trimmed = val.trim();
+            let cell_sel_id = format!("{id}:td:{row_idx}:{col}:sel");
             let (spoken_val, cell_child): (String, AnyElement) =
                 if trimmed.len() >= 2 && trimmed.starts_with('`') && trimmed.ends_with('`') {
                     let inner = trimmed[1..trimmed.len() - 1].to_string();
@@ -662,11 +701,16 @@ fn render_native_table(
                             .font_family(theme.mono_font_family.clone())
                             .text_xs()
                             .text_color(theme.foreground)
-                            .child(inner)
+                            .child(selectable_text(named_id(cell_sel_id), inner))
                             .into_any_element(),
                     )
                 } else {
-                    (val.clone(), div().child(val).into_any_element())
+                    (
+                        val.clone(),
+                        div()
+                            .child(selectable_text(named_id(cell_sel_id), val))
+                            .into_any_element(),
+                    )
                 };
             let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
                 .id(named_id(format!("{id}:td:{row_idx}:{col}")))
@@ -704,7 +748,7 @@ fn aligned_cell(align: CellAlign) -> gpui::Div {
     }
 }
 
-fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
+pub(crate) fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
     if root.is_empty() || reference.is_empty() || reference.starts_with(['#', '?']) {
         return None;
     }
@@ -854,25 +898,14 @@ fn render_inline_text_segment(
 ) -> AnyElement {
     let run = build_rich_inline_run(spans, workspace_root, cx);
     let spoken = run.text.replace('\u{2009}', "");
-    let styled = if run.highlights.is_empty() {
-        StyledText::new(run.text)
-    } else {
-        StyledText::new(run.text).with_highlights(run.highlights)
-    };
-
-    let content = if run.links.is_empty() {
-        styled.into_any_element()
-    } else {
-        let ranges: Vec<Range<usize>> = run.links.iter().map(|(r, _)| r.clone()).collect();
-        let targets: Vec<String> = run.links.into_iter().map(|(_, u)| u).collect();
-        InteractiveText::new(named_id(format!("{seg_id}:it")), styled)
-            .on_click(ranges, move |idx, _, cx| {
-                if let Some(target) = targets.get(idx) {
-                    cx.open_url(target);
-                }
-            })
-            .into_any_element()
-    };
+    let mut selectable = SelectableRichText::new(named_id(format!("{seg_id}:sel")), run.text);
+    if !run.highlights.is_empty() {
+        selectable = selectable.with_highlights(run.highlights);
+    }
+    if !run.links.is_empty() {
+        selectable = selectable.with_links(run.links);
+    }
+    let content = selectable.into_any_element();
 
     if expose_text_nodes {
         div()
@@ -895,36 +928,85 @@ fn render_inline_image(
     url: &str,
     workspace_root: &str,
     api: &ApiClient,
+    on_preview_image: Option<&OnPreviewImage>,
+    cx: &App,
 ) -> AnyElement {
+    let theme = cx.theme();
+    let ring = theme.ring;
     let shown = if alt.is_empty() { url } else { alt }.to_string();
-    let source: Option<ImageSource> =
-        if url.starts_with("tuka-media://") || url.starts_with("/api/chat/media/") {
-            Some(api.authenticated_media_url(url).into())
-        } else if url.starts_with("http://") || url.starts_with("https://") {
-            Some(api.authenticated_image_proxy_url(url).into())
-        } else {
-            workspace_file_url(workspace_root, url)
-                .and_then(|url| url.to_file_path().ok())
-                .map(Into::into)
-        };
+    let resolved = resolve_markdown_image_source(url, workspace_root, api);
     let fallback = format!("图片加载失败：{shown}");
-    let preview = match source {
-        Some(source) => img(source)
+    let img_key = format!("{block_id}:img:{idx}");
+
+    match resolved {
+        Some((source, open_target)) => {
+            let preview_el = img(source.clone())
+                .max_w_full()
+                .max_h(px(400.))
+                .with_fallback(move || div().child(fallback.clone()).into_any_element())
+                .into_any_element();
+
+            let mut frame = div()
+                .id(named_id(img_key.clone()))
+                .role(Role::Image)
+                .aria_label(format!("{shown}，点击查看大图"))
+                .max_w_full()
+                .rounded_md()
+                .overflow_hidden()
+                .border_1()
+                .border_color(theme.border.opacity(0.55));
+
+            if let Some(cb) = on_preview_image {
+                let item = ImagePreviewItem {
+                    key: img_key.clone(),
+                    source,
+                    title: if alt.trim().is_empty() {
+                        url.rsplit('/').next().unwrap_or(url).to_string()
+                    } else {
+                        alt.to_string()
+                    },
+                    open_target,
+                };
+                let cb_click = cb.clone();
+                let key_click = img_key.clone();
+                let item_click = item.clone();
+                let cb_key = cb.clone();
+                let key_key = img_key;
+                let item_key = item;
+                let hover_border = theme.primary.opacity(0.65);
+
+                frame = frame
+                    .focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.border_color(hover_border))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        GlobalState::suppress_text_selection(cx);
+                    })
+                    .on_click(move |_, _, cx| {
+                        cb_click(key_click.clone(), item_click.clone(), cx);
+                    })
+                    .on_key_down(move |event, _, cx| {
+                        if is_activation_key(event) {
+                            cx.stop_propagation();
+                            cb_key(key_key.clone(), item_key.clone(), cx);
+                        }
+                    });
+            }
+
+            frame.child(preview_el).into_any_element()
+        }
+        None => div()
+            .id(named_id(img_key))
+            .role(Role::Image)
+            .aria_label(shown)
             .max_w_full()
-            .max_h(px(400.))
-            .with_fallback(move || div().child(fallback.clone()).into_any_element())
+            .rounded_md()
+            .overflow_hidden()
+            .child(fallback)
             .into_any_element(),
-        None => div().child(fallback).into_any_element(),
-    };
-    div()
-        .id(named_id(format!("{block_id}:img:{idx}")))
-        .role(Role::Image)
-        .aria_label(shown)
-        .max_w_full()
-        .rounded_md()
-        .overflow_hidden()
-        .child(preview)
-        .into_any_element()
+    }
 }
 
 fn render_inline_spans(
@@ -933,9 +1015,10 @@ fn render_inline_spans(
     expose_text_nodes: bool,
     workspace_root: &str,
     api: &ApiClient,
+    on_preview_image: Option<&OnPreviewImage>,
     cx: &App,
 ) -> AnyElement {
-    // Render contiguous non-image spans as a single native GPUI StyledText/InteractiveText
+    // Render contiguous non-image spans as a single selectable GPUI rich text element
     // so bold, italic, code, and links wrap continuously without breaking Chinese punctuation.
     if !spans.iter().any(|s| matches!(s, InlineSpan::Image { .. })) {
         return render_inline_text_segment(block_id, spans, expose_text_nodes, workspace_root, cx);
@@ -964,6 +1047,8 @@ fn render_inline_spans(
                 url,
                 workspace_root,
                 api,
+                on_preview_image,
+                cx,
             ));
             seg_start = idx + 1;
         }

@@ -44,7 +44,7 @@ pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
         c.list_hover = c.secondary;
         c.list_active = c.accent;
         c.list_active_border = c.primary;
-        c.selection = c.primary.opacity(0.14);
+        c.selection = color(0x2563eb, 0x60a5fa).opacity(0.24);
     });
 }
 

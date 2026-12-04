@@ -6885,6 +6885,7 @@ dependencies = [
  "dirs 6.0.0",
  "embed-resource",
  "futures-util",
+ "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
