@@ -132,6 +132,151 @@ pub fn clean_shell_preview(cmd: &str) -> String {
     }
 }
 
+/// Activity can span model turns, but never crosses visible prose or a user message.
+#[derive(Debug, PartialEq, Eq)]
+enum TimelineItem {
+    Activity(std::ops::Range<usize>),
+    Turn(usize),
+}
+
+fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
+    let mut items = Vec::new();
+    let mut activity_start = None;
+    let mut has_usage = false;
+    for (idx, turn) in turns.iter().enumerate() {
+        if turn.is_user() {
+            if let Some(start) = activity_start.take() {
+                items.push(TimelineItem::Activity(start..idx));
+            }
+            items.push(TimelineItem::Turn(idx));
+            has_usage = false;
+            continue;
+        }
+        has_usage |= turn.usage.as_ref().is_some_and(|u| u.total_tokens > 0);
+        if !turn.thinking.is_empty() || !turn.tool_calls.is_empty() || !turn.hosted_tools.is_empty()
+        {
+            activity_start.get_or_insert(idx);
+        }
+        let group_end = turns.get(idx + 1).is_none_or(DisplayTurn::is_user);
+        let has_body = !turn.markdown.raw_text().is_empty() || turn.error.is_some();
+        if has_body || group_end {
+            if let Some(start) = activity_start.take() {
+                items.push(TimelineItem::Activity(start..idx + 1));
+            }
+        }
+        if has_body || (group_end && has_usage) {
+            items.push(TimelineItem::Turn(idx));
+        }
+    }
+    items
+}
+
+fn activity_group_key(session_id: &str, first_idx: usize, turn: &DisplayTurn) -> String {
+    // Unlike DisplayTurn.key, the index and invocation survive partial -> canonical replacement.
+    format!("activity:{session_id}:{}:{first_idx}", turn.invocation_id)
+}
+
+fn activity_tool_label(name: &str) -> &str {
+    match name {
+        "Read" => "读取文件",
+        "Write" => "写入文件",
+        "Edit" => "编辑文件",
+        "Grep" | "Glob" => "搜索文件",
+        "shell" | "bash" | "bash_session" => "执行命令",
+        "inspect_image" => "查看图片",
+        "load_skill" => "加载技能",
+        "browser_agent" => "浏览器任务",
+        "computer_agent" => "桌面任务",
+        "ask_user" => "询问用户",
+        "web_search" | "x_search" => "搜索网页",
+        "code_interpreter" => "执行代码",
+        other => other,
+    }
+}
+
+/// These calls need an actionable entry even while the activity log is collapsed.
+fn activity_tool_is_visible(tc: &ToolCallItem) -> bool {
+    tool_result_has_error(tc)
+        || matches!(
+            tc.name.as_str(),
+            "ask_user" | "browser_agent" | "computer_agent"
+        )
+}
+
+#[derive(Debug, Default)]
+struct ActivitySummary {
+    counts: Vec<(String, usize)>,
+    thinking: usize,
+    failures: usize,
+    stopped: usize,
+    active: Option<String>,
+}
+
+impl ActivitySummary {
+    fn new(turns: &[DisplayTurn], running: bool) -> Self {
+        let mut summary = Self::default();
+        for turn in turns {
+            if !turn.thinking.is_empty() {
+                summary.thinking += 1;
+                if running && turn.partial && summary.active.as_deref() != Some("等待你的回复")
+                {
+                    summary.active = Some("正在思考".into());
+                }
+            }
+            for tc in &turn.tool_calls {
+                let label = activity_tool_label(&tc.name);
+                if let Some((_, count)) = summary.counts.iter_mut().find(|(name, _)| name == label)
+                {
+                    *count += 1;
+                } else {
+                    summary.counts.push((label.into(), 1));
+                }
+                summary.failures += usize::from(tool_result_has_error(tc));
+                summary.stopped +=
+                    usize::from(tc.is_interrupted_result() || (!tc.completed && !running));
+                if !tc.completed && running {
+                    if tc.name == "ask_user" {
+                        summary.active = Some("等待你的回复".into());
+                    } else if summary.active.as_deref() != Some("等待你的回复") {
+                        summary.active = Some(format!("正在{label}"));
+                    }
+                }
+            }
+            for ht in &turn.hosted_tools {
+                let label = activity_tool_label(&ht.name);
+                if let Some((_, count)) = summary.counts.iter_mut().find(|(name, _)| name == label)
+                {
+                    *count += 1;
+                } else {
+                    summary.counts.push((label.into(), 1));
+                }
+                let pending = matches!(ht.status.as_str(), "searching" | "in_progress");
+                if pending && running && summary.active.as_deref() != Some("等待你的回复") {
+                    summary.active = Some(format!("正在{label}"));
+                }
+                summary.failures += usize::from(matches!(ht.status.as_str(), "failed" | "error"));
+                summary.stopped += usize::from(
+                    matches!(ht.status.as_str(), "cancelled" | "interrupted")
+                        || (pending && !running),
+                );
+            }
+        }
+        summary
+    }
+
+    fn description(&self) -> String {
+        let mut parts: Vec<String> = self
+            .counts
+            .iter()
+            .map(|(name, count)| format!("{name} {count} 次"))
+            .collect();
+        if self.thinking > 0 {
+            parts.push(format!("思考 {} 段", self.thinking));
+        }
+        parts.join(" · ")
+    }
+}
+
 pub fn render_chat_timeline(
     vm: &SessionViewModel,
     api: &ApiClient,
@@ -155,9 +300,14 @@ pub fn render_chat_timeline(
         .pt_5()
         .pb_8();
 
-    let mut prev_was_assistant = false;
+    let workspace_root = vm
+        .workspace_roots
+        .first()
+        .map(String::as_str)
+        .unwrap_or(&empty_ctx.primary_root);
+    let mut usage_by_turn = vec![None; total_turns];
     let mut group_usage = UsageView::default();
-    for (turn_idx, turn) in vm.turns.iter().enumerate() {
+    for (idx, turn) in vm.turns.iter().enumerate() {
         if turn.is_user() {
             group_usage = UsageView::default();
         } else if let Some(u) = &turn.usage {
@@ -168,35 +318,46 @@ pub fn render_chat_timeline(
             group_usage.cache_write_tokens += u.cache_write_tokens;
             group_usage.total_tokens += u.total_tokens;
         }
-        let show_assistant_header = !turn.is_user() && !prev_was_assistant;
-        let is_last_in_group = !turn.is_user()
-            && vm
-                .turns
-                .get(turn_idx + 1)
-                .map(|next| next.is_user())
-                .unwrap_or(true);
-        let turn_group_usage = if is_last_in_group && group_usage.total_tokens > 0 {
-            Some(group_usage.clone())
-        } else {
-            None
-        };
-        list = list.child(render_turn(
-            turn_idx,
-            total_turns,
-            turn,
-            show_assistant_header,
-            turn_group_usage.as_ref(),
-            vm.workspace_roots
-                .first()
-                .map(String::as_str)
-                .unwrap_or(&empty_ctx.primary_root),
-            api,
-            expanded_thinking,
-            expanded_tools,
-            callbacks,
-            cx,
-        ));
-        prev_was_assistant = !turn.is_user();
+        if !turn.is_user()
+            && vm.turns.get(idx + 1).is_none_or(DisplayTurn::is_user)
+            && group_usage.total_tokens > 0
+        {
+            usage_by_turn[idx] = Some(group_usage.clone());
+        }
+    }
+    for item in timeline_items(&vm.turns) {
+        match item {
+            TimelineItem::Activity(range) => {
+                // Session-scoped and anchored to the first turn, so streaming new calls
+                // does not change the disclosure state or collide with another chat.
+                list = list.child(render_activity_group(
+                    &vm.session_id,
+                    range.start,
+                    &vm.turns[range.clone()],
+                    callbacks.running && range.end == total_turns,
+                    workspace_root,
+                    api,
+                    expanded_thinking,
+                    expanded_tools,
+                    callbacks,
+                    cx,
+                ));
+            }
+            TimelineItem::Turn(idx) => {
+                let turn = &vm.turns[idx];
+                list = list.child(render_turn(
+                    idx,
+                    total_turns,
+                    turn,
+                    !turn.is_user() && (idx == 0 || vm.turns[idx - 1].is_user()),
+                    usage_by_turn[idx].as_ref(),
+                    workspace_root,
+                    api,
+                    callbacks,
+                    cx,
+                ));
+            }
+        }
     }
     list.into_any_element()
 }
@@ -429,8 +590,6 @@ fn render_turn(
     group_usage: Option<&UsageView>,
     workspace_root: &str,
     api: &ApiClient,
-    expanded_thinking: &HashSet<String>,
-    expanded_tools: &HashSet<String>,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -669,135 +828,6 @@ fn render_turn(
         );
     }
 
-    // 1. Hosted tool status pills (web_search / x_search / code_interpreter)
-    if !turn.hosted_tools.is_empty() {
-        let mut pills = h_flex()
-            .id(named_id(format!("{turn_id}:hosted-tools")))
-            .role(Role::Group)
-            .aria_label("托管工具状态")
-            .flex_wrap()
-            .gap_1p5();
-        for (ht_idx, ht) in turn.hosted_tools.iter().enumerate() {
-            let in_progress = matches!(ht.status.as_str(), "searching" | "in_progress");
-            let status_label = match ht.status.as_str() {
-                "searching" | "in_progress" => "执行中…",
-                "completed" => "已完成",
-                other => other,
-            };
-            pills = pills.child(
-                h_flex()
-                    .id(named_id(format!("{turn_id}:ht:{ht_idx}")))
-                    .role(Role::Status)
-                    .aria_label(format!("{}，{status_label}", ht.name))
-                    .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if in_progress {
-                        Spinner::new().xsmall().into_any_element()
-                    } else {
-                        Icon::new(IconName::Search).xsmall().into_any_element()
-                    })
-                    .child(format!("{} · {status_label}", ht.name)),
-            );
-        }
-        card = card.child(pills);
-    }
-
-    // 2. Collapsible Thinking panel
-    if !turn.thinking.is_empty() {
-        let think_key = format!("think:{}", turn.key);
-        let is_open = expanded_thinking.contains(&think_key);
-        let toggle_key = think_key.clone();
-        let cb = callbacks.on_toggle_thinking.clone();
-        let char_count = turn.thinking.chars().count();
-        let label = if turn.partial {
-            "思考分析中…".to_string()
-        } else {
-            format!("思考过程 · {char_count} 字")
-        };
-
-        let mut panel = v_flex()
-            .id(named_id(format!("{turn_id}:thinking")))
-            .role(Role::Region)
-            .aria_label("思考过程")
-            .w_full()
-            .rounded_xl()
-            .border_1()
-            .border_color(theme.border.opacity(if is_open { 0.9 } else { 0.65 }))
-            .bg(theme.muted.opacity(0.45))
-            .overflow_hidden()
-            .child(
-                h_flex().items_center().px_2().py_1().gap_1().child(
-                    Button::new(named_id(SharedString::from(format!("btn:{turn_id}:think"))))
-                        .accessibility_id(format!("tuka.chat.turn.{turn_idx}.thinking.toggle"))
-                        .accessibility_label(label.clone())
-                        .aria_expanded(is_open)
-                        .ghost()
-                        .xsmall()
-                        .icon(if turn.partial {
-                            Icon::new(IconName::LoaderCircle).xsmall()
-                        } else if is_open {
-                            Icon::new(IconName::ChevronDown).xsmall()
-                        } else {
-                            Icon::new(IconName::ChevronRight).xsmall()
-                        })
-                        .label(label)
-                        .on_click(move |_, _, cx| cb(toggle_key.clone(), cx)),
-                ),
-            );
-        if is_open {
-            let thinking_doc = IncrementalMarkdownDoc::from_complete(&turn.thinking);
-            panel = panel.child(
-                div()
-                    .id(named_id(format!("{turn_id}:thinking:body")))
-                    .w_full()
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.border.opacity(0.6))
-                    .bg(theme.background.opacity(0.45))
-                    .child(
-                        div()
-                            .pl_2p5()
-                            .border_l_2()
-                            .border_color(theme.primary.opacity(0.35))
-                            .child(render_compact_markdown_doc(
-                                &format!("{turn_id}:thinkmd"),
-                                &thinking_doc,
-                                workspace_root,
-                                api,
-                                Some(&callbacks.on_preview_image),
-                                cx,
-                            )),
-                    ),
-            );
-        }
-        card = card.child(panel);
-    }
-
-    // 3. Semantic Coding Agent Tool Cards
-    if !turn.tool_calls.is_empty() {
-        let mut tools_stack = v_flex().w_full().min_w_0().gap_1p5();
-        for (idx, tc) in turn.tool_calls.iter().enumerate() {
-            let tool_key = format!("tool:{}:{}:{}", turn.key, tc.call_id, idx);
-            let a11y_key = format!("{turn_id}:tool:{idx}");
-            let is_open = expanded_tools.contains(&tool_key);
-            tools_stack = tools_stack.child(render_semantic_tool_card(
-                &tool_key, &a11y_key, tc, is_open, callbacks, cx,
-            ));
-        }
-        card = card.child(tools_stack);
-    }
-
     // 4. Incremental Markdown formal output
     if !turn.markdown.raw_text().is_empty() {
         card = card.child(div().w_full().min_w_0().py_0p5().child(render_markdown_doc(
@@ -813,36 +843,30 @@ fn render_turn(
     // 5. Error banner
     if let Some(err) = &turn.error {
         let err_msg = format!("错误 [{}]: {}", err.code, err.message);
-        card = card.child(
-            h_flex()
-                .id(named_id(format!("{turn_id}:error")))
-                .role(Role::Alert)
-                .aria_label(err_msg.clone())
-                .w_full()
-                .items_start()
-                .gap_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(theme.danger.opacity(0.6))
-                .bg(theme.danger.opacity(0.1))
-                .px_3()
-                .py_2()
-                .child(
-                    Icon::new(IconName::CircleAlert)
-                        .small()
-                        .text_color(theme.danger),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(theme.danger)
-                        .child(selectable_text(
-                            named_id(format!("{turn_id}:error:sel")),
-                            err_msg,
-                        )),
-                ),
-        );
+        card =
+            card.child(
+                h_flex()
+                    .id(named_id(format!("{turn_id}:error")))
+                    .role(Role::Alert)
+                    .aria_label(err_msg.clone())
+                    .w_full()
+                    .items_start()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.danger.opacity(0.6))
+                    .bg(theme.danger.opacity(0.1))
+                    .px_3()
+                    .py_2()
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .small()
+                            .text_color(theme.danger),
+                    )
+                    .child(div().flex_1().text_xs().text_color(theme.danger).child(
+                        selectable_text(named_id(format!("{turn_id}:error:sel")), err_msg),
+                    )),
+            );
     }
 
     // 6. Footer: copy response + aggregated compact token summary (only on final turn of response group)
@@ -900,6 +924,291 @@ fn render_turn(
             );
         }
         card = card.child(footer);
+    }
+
+    card.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_activity_group(
+    session_id: &str,
+    first_idx: usize,
+    turns: &[DisplayTurn],
+    running: bool,
+    workspace_root: &str,
+    api: &ApiClient,
+    expanded_thinking: &HashSet<String>,
+    expanded_tools: &HashSet<String>,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let key = activity_group_key(session_id, first_idx, &turns[0]);
+    let expanded = expanded_tools.contains(&key);
+    let summary = ActivitySummary::new(turns, running);
+    let description = summary.description();
+    let title = summary.active.as_deref().unwrap_or(
+        if running
+            && turns
+                .last()
+                .is_some_and(|t| t.partial || t.markdown.raw_text().is_empty())
+        {
+            "正在处理"
+        } else {
+            "执行过程"
+        },
+    );
+    let toggle = callbacks.on_toggle_tool.clone();
+    let click_key = key.clone();
+    let key_toggle = toggle.clone();
+    let keyboard_key = key.clone();
+    let ring = theme.ring;
+    let mut header = h_flex()
+        .id(named_id(format!("{key}:toggle")))
+        .accessibility_id(format!("tuka.chat.activity.{first_idx}.toggle"))
+        .role(Role::Button)
+        .aria_label(format!(
+            "{title}，{description}，{} 项失败，{} 项已停止",
+            summary.failures, summary.stopped
+        ))
+        .aria_expanded(expanded)
+        .focusable()
+        .tab_stop(true)
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.transparent)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .hover(|s| s.bg(theme.secondary.opacity(0.5)))
+        .focus_visible(move |s| s.border_color(ring))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| toggle(click_key.clone(), cx))
+        .on_key_down(move |event, _, cx| {
+            if is_activation_key(event) {
+                cx.stop_propagation();
+                key_toggle(keyboard_key.clone(), cx);
+            }
+        })
+        .child(
+            Icon::new(if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .xsmall(),
+        )
+        .child(if summary.active.is_some() {
+            Spinner::new().xsmall().into_any_element()
+        } else {
+            Icon::new(IconName::ListChecks).xsmall().into_any_element()
+        })
+        .child(div().flex_shrink_0().font_medium().child(title.to_string()))
+        .child(div().flex_1().min_w_0().truncate().child(description));
+    if summary.failures > 0 {
+        header = header.child(
+            div()
+                .flex_shrink_0()
+                .text_color(theme.danger)
+                .child(format!("{} 项失败", summary.failures)),
+        );
+    }
+    if summary.stopped > 0 {
+        header = header.child(
+            div()
+                .flex_shrink_0()
+                .text_color(theme.warning)
+                .child(format!("{} 项已停止", summary.stopped)),
+        );
+    }
+    let mut group = v_flex()
+        .id(named_id(key.clone()))
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(header);
+    let mut details = v_flex()
+        .id(named_id(format!("{key}:details")))
+        .min_w_0()
+        .gap_0p5()
+        .ml_3()
+        .pl_2()
+        .border_l_1()
+        .border_color(theme.border.opacity(0.7));
+    let mut has_details = false;
+    for (offset, turn) in turns.iter().enumerate() {
+        if expanded || turn.tool_calls.iter().any(activity_tool_is_visible) {
+            has_details = true;
+            details = details.child(render_turn_activity(
+                first_idx + offset,
+                turn,
+                expanded,
+                running,
+                workspace_root,
+                api,
+                expanded_thinking,
+                expanded_tools,
+                callbacks,
+                cx,
+            ));
+        }
+    }
+    if has_details {
+        group = group.child(details);
+    }
+    group.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_turn_activity(
+    turn_idx: usize,
+    turn: &DisplayTurn,
+    expanded: bool,
+    running: bool,
+    workspace_root: &str,
+    api: &ApiClient,
+    expanded_thinking: &HashSet<String>,
+    expanded_tools: &HashSet<String>,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let turn_id = format!("turn:{turn_idx}:{}", turn.key);
+    let mut card = v_flex().w_full().min_w_0().gap_0p5();
+    // 1. Hosted tool status pills (web_search / x_search / code_interpreter)
+    if expanded && !turn.hosted_tools.is_empty() {
+        let mut pills = h_flex()
+            .id(named_id(format!("{turn_id}:hosted-tools")))
+            .role(Role::Group)
+            .aria_label("托管工具状态")
+            .flex_wrap()
+            .gap_1p5();
+        for (ht_idx, ht) in turn.hosted_tools.iter().enumerate() {
+            let in_progress = running && matches!(ht.status.as_str(), "searching" | "in_progress");
+            let status_label = match ht.status.as_str() {
+                "searching" | "in_progress" if running => "执行中…",
+                "searching" | "in_progress" | "cancelled" | "interrupted" => "已停止",
+                "failed" | "error" => "失败",
+                "completed" => "已完成",
+                other => other,
+            };
+            pills = pills.child(
+                h_flex()
+                    .id(named_id(format!("{turn_id}:ht:{ht_idx}")))
+                    .role(Role::Status)
+                    .aria_label(format!("{}，{status_label}", ht.name))
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(theme.secondary)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if in_progress {
+                        Spinner::new().xsmall().into_any_element()
+                    } else {
+                        Icon::new(IconName::Search).xsmall().into_any_element()
+                    })
+                    .child(format!("{} · {status_label}", ht.name)),
+            );
+        }
+        card = card.child(pills);
+    }
+
+    // 2. Collapsible Thinking panel
+    if expanded && !turn.thinking.is_empty() {
+        let think_key = format!("think:{}", turn.key);
+        let is_open = expanded_thinking.contains(&think_key);
+        let toggle_key = think_key.clone();
+        let cb = callbacks.on_toggle_thinking.clone();
+        let char_count = turn.thinking.chars().count();
+        let label = if turn.partial && running {
+            "思考分析中…".to_string()
+        } else {
+            format!("思考过程 · {char_count} 字")
+        };
+
+        let mut panel = v_flex()
+            .id(named_id(format!("{turn_id}:thinking")))
+            .role(Role::Region)
+            .aria_label("思考过程")
+            .w_full()
+            .rounded_md()
+            .overflow_hidden()
+            .child(
+                h_flex().items_center().px_2().py_1().gap_1().child(
+                    Button::new(named_id(SharedString::from(format!("btn:{turn_id}:think"))))
+                        .accessibility_id(format!("tuka.chat.turn.{turn_idx}.thinking.toggle"))
+                        .accessibility_label(label.clone())
+                        .aria_expanded(is_open)
+                        .ghost()
+                        .xsmall()
+                        .icon(if turn.partial && running {
+                            Icon::new(IconName::LoaderCircle).xsmall()
+                        } else if is_open {
+                            Icon::new(IconName::ChevronDown).xsmall()
+                        } else {
+                            Icon::new(IconName::ChevronRight).xsmall()
+                        })
+                        .label(label)
+                        .on_click(move |_, _, cx| cb(toggle_key.clone(), cx)),
+                ),
+            );
+        if is_open {
+            let thinking_doc = IncrementalMarkdownDoc::from_complete(&turn.thinking);
+            panel = panel.child(
+                div()
+                    .id(named_id(format!("{turn_id}:thinking:body")))
+                    .w_full()
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .bg(theme.background.opacity(0.45))
+                    .child(
+                        div()
+                            .pl_2p5()
+                            .border_l_2()
+                            .border_color(theme.primary.opacity(0.35))
+                            .child(render_compact_markdown_doc(
+                                &format!("{turn_id}:thinkmd"),
+                                &thinking_doc,
+                                workspace_root,
+                                api,
+                                Some(&callbacks.on_preview_image),
+                                cx,
+                            )),
+                    ),
+            );
+        }
+        card = card.child(panel);
+    }
+
+    // 3. Semantic Coding Agent Tool Cards
+    if !turn.tool_calls.is_empty() {
+        let mut tools_stack = v_flex().w_full().min_w_0().gap_0p5();
+        for (idx, tc) in turn.tool_calls.iter().enumerate() {
+            if !expanded && !activity_tool_is_visible(tc) {
+                continue;
+            }
+            let tool_key = format!("tool:{}:{}:{}", turn.key, tc.call_id, idx);
+            let a11y_key = format!("{turn_id}:tool:{idx}");
+            let is_open = expanded_tools.contains(&tool_key);
+            tools_stack = tools_stack.child(render_semantic_tool_card(
+                &tool_key, &a11y_key, tc, is_open, callbacks, cx,
+            ));
+        }
+        card = card.child(tools_stack);
     }
 
     card.into_any_element()
@@ -1357,6 +1666,7 @@ fn render_semantic_tool_card(
             "Grep" => ("搜索", IconName::Search, theme.info, true),
             "Glob" => ("查找", IconName::FolderOpen, theme.info, true),
             "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, theme.primary, true),
+            "inspect_image" => ("查看图片", IconName::Image, theme.info, true),
             "load_skill" => ("加载技能", IconName::Sparkles, theme.primary, true),
             other => (other, IconName::Wrench, theme.muted_foreground, true),
         };
@@ -1367,6 +1677,13 @@ fn render_semantic_tool_card(
             .unwrap_or("");
         let target = if matches!(tc.name.as_str(), "shell" | "bash" | "bash_session") {
             clean_shell_preview(raw_target)
+        } else if !arg_str(tc, "path").is_empty() && raw_target == arg_str(tc, "path") {
+            let (filename, parent) = split_filename_dir(raw_target);
+            if parent.is_empty() {
+                filename.to_string()
+            } else {
+                format!("{filename} · {}", abbreviate_home(parent))
+            }
         } else {
             raw_target.lines().next().unwrap_or("").trim().to_string()
         };
@@ -1407,23 +1724,24 @@ fn render_semantic_tool_card(
             .focusable()
             .tab_stop(true)
             .aria_label(format!("{action} {preview}，{status}，查看详情"))
+            .aria_expanded(false)
             .w_full()
             .min_w_0()
             .items_center()
             .gap_2()
-            .px_3()
-            .py_1p5()
-            .rounded_lg()
+            .px_2()
+            .py_1()
+            .rounded_md()
             .border_1()
             .border_color(if is_err {
                 theme.danger.opacity(0.4)
             } else {
-                theme.border.opacity(0.8)
+                theme.transparent
             })
             .bg(if is_err {
                 theme.danger.opacity(0.06)
             } else {
-                theme.sidebar.opacity(0.75)
+                theme.transparent
             })
             .focus_visible(move |s| s.border_color(ring))
             .hover(move |s| s.bg(hover))
@@ -2725,64 +3043,63 @@ fn render_ask_user_tool_card(
     let cb_click = callbacks.on_toggle_tool.clone();
     let cb_press = callbacks.on_toggle_tool.clone();
 
-    let mut header = h_flex()
-        .id(named_id(format!("{a11y_key}:ask-user-toggle")))
-        .role(Role::Button)
-        .aria_label(format!("向你提问：{preview}"))
-        .aria_expanded(is_open)
-        .focusable()
-        .tab_stop(true)
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py_1p5()
-        .cursor_pointer()
-        .focus_visible(move |s| s.border_color(ring))
-        .hover(|s| s.bg(theme.secondary.opacity(0.75)))
-        .on_click(move |_, _, cx| cb_click(key_click.clone(), cx))
-        .on_key_down(move |ev, _, cx| {
-            if is_activation_key(ev) {
-                cx.stop_propagation();
-                cb_press(key_press.clone(), cx);
-            }
-        })
-        .child(
-            Icon::new(if is_open {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
+    let mut header =
+        h_flex()
+            .id(named_id(format!("{a11y_key}:ask-user-toggle")))
+            .role(Role::Button)
+            .aria_label(format!("向你提问：{preview}"))
+            .aria_expanded(is_open)
+            .focusable()
+            .tab_stop(true)
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .cursor_pointer()
+            .focus_visible(move |s| s.border_color(ring))
+            .hover(|s| s.bg(theme.secondary.opacity(0.75)))
+            .on_click(move |_, _, cx| cb_click(key_click.clone(), cx))
+            .on_key_down(move |ev, _, cx| {
+                if is_activation_key(ev) {
+                    cx.stop_propagation();
+                    cb_press(key_press.clone(), cx);
+                }
             })
-            .xsmall()
-            .text_color(theme.muted_foreground),
-        )
-        .child(
-            Icon::new(IconName::MessageSquare)
+            .child(
+                Icon::new(if is_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
                 .xsmall()
-                .text_color(if !tc.completed && !done {
+                .text_color(theme.muted_foreground),
+            )
+            .child(Icon::new(IconName::MessageSquare).xsmall().text_color(
+                if !tc.completed && !done {
                     theme.warning
                 } else {
                     theme.primary
-                }),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .font_medium()
-                .text_color(theme.foreground)
-                .child("向你提问"),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(preview),
-        );
+                },
+            ))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.foreground)
+                    .child("向你提问"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(preview),
+            );
 
     if !is_open && !first_answer_summary.is_empty() {
         let short_ans: String = first_answer_summary.chars().take(32).collect();
@@ -2851,12 +3168,15 @@ fn render_ask_user_tool_card(
                 .unwrap_or("")
                 .trim();
 
-            let matched_answer = answers.iter().find(|a| {
-                a.get("question_id")
-                    .and_then(|v| v.as_str())
-                    .map(|id| id == qid)
-                    .unwrap_or(false)
-            }).or_else(|| answers.get(idx));
+            let matched_answer = answers
+                .iter()
+                .find(|a| {
+                    a.get("question_id")
+                        .and_then(|v| v.as_str())
+                        .map(|id| id == qid)
+                        .unwrap_or(false)
+                })
+                .or_else(|| answers.get(idx));
 
             let mut q_block = v_flex().w_full().gap_1();
             let mut q_title_row = h_flex().items_center().gap_1p5().flex_wrap();
@@ -3163,6 +3483,153 @@ fn truncate_text(s: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn replay(events: serde_json::Value) -> SessionViewModel {
+        let events = serde_json::from_value::<Vec<crate::api::types::EventView>>(events).unwrap();
+        SessionViewModel::from_replay(
+            "activity-test".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            &events,
+        )
+    }
+
+    #[test]
+    fn collapses_screenshot_sized_tool_chain_across_model_turns() {
+        use serde_json::json;
+        let mut events = vec![
+            json!({"id":"user", "author":"user", "parts":[{"type":"text","text":"检查配置"}]} ),
+        ];
+        for idx in 0..10 {
+            events.push(json!({"id":format!("call-{idx}"), "invocationId":"run", "author":"assistant", "parts":[
+                {"type":"thinking","text":"检查下一项"},
+                {"type":"tool_call","callId":format!("c{idx}"),"name":if idx < 6 {"inspect_image"} else {"shell"}}
+            ]}));
+            events.push(
+                json!({"id":format!("result-{idx}"),"invocationId":"run","parts":[
+                    {"type":"tool_result","callId":format!("c{idx}"),"result":{"ok":true}}
+                ]}),
+            );
+        }
+        events.push(
+            json!({"id":"answer","author":"assistant","parts":[{"type":"text","text":"检查完成"}]}),
+        );
+        let vm = replay(json!(events));
+        assert_eq!(
+            timeline_items(&vm.turns),
+            vec![
+                TimelineItem::Turn(0),
+                TimelineItem::Activity(1..12),
+                TimelineItem::Turn(11)
+            ]
+        );
+        let summary = ActivitySummary::new(&vm.turns[1..], false);
+        assert_eq!(
+            summary.description(),
+            "查看图片 6 次 · 执行命令 4 次 · 思考 10 段"
+        );
+        assert_eq!((summary.failures, summary.stopped), (0, 0));
+        assert!(summary.active.is_none());
+    }
+
+    #[test]
+    fn keeps_prose_errors_and_user_messages_in_order() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"a","author":"assistant","parts":[{"type":"thinking","text":"分析"}]},
+            {"id":"b","author":"assistant","parts":[{"type":"thinking","text":"思考"},{"type":"text","text":"进展说明"}]},
+            {"id":"c","author":"assistant","parts":[{"type":"tool_call","name":"Read","callId":"c"}],"error":{"code":"offline","message":"连接失败"}},
+            {"id":"u","author":"user","parts":[{"type":"text","text":"继续"}]},
+            {"id":"d","author":"assistant","parts":[{"type":"thinking","text":"继续检查"}]}
+        ]));
+        assert_eq!(
+            timeline_items(&vm.turns),
+            vec![
+                TimelineItem::Activity(0..2),
+                TimelineItem::Turn(1),
+                TimelineItem::Activity(2..3),
+                TimelineItem::Turn(2),
+                TimelineItem::Turn(3),
+                TimelineItem::Activity(4..5),
+            ]
+        );
+    }
+
+    #[test]
+    fn retains_usage_footer_for_activity_only_response() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"a","author":"assistant","parts":[{"type":"thinking","text":"检查"}],"usage":{"totalTokens":42}},
+            {"id":"b","author":"assistant","parts":[{"type":"tool_call","name":"Read","callId":"c"}]}
+        ]));
+        assert_eq!(
+            timeline_items(&vm.turns),
+            vec![TimelineItem::Activity(0..2), TimelineItem::Turn(1)]
+        );
+    }
+
+    #[test]
+    fn distinguishes_failure_cancellation_and_pending_work() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"a","invocationId":"run","parts":[
+                {"type":"tool_call","name":"shell","callId":"failed"},
+                {"type":"tool_call","name":"shell","callId":"cancelled"},
+                {"type":"tool_call","name":"inspect_image","callId":"pending"},
+                {"type":"tool_call","name":"ask_user","callId":"question"},
+                {"type":"tool_call","name":"browser_agent","callId":"browser"}
+            ]},
+            {"id":"r","invocationId":"run","parts":[
+                {"type":"tool_result","callId":"failed","result":{"exit_code":1}},
+                {"type":"tool_result","callId":"cancelled","result":{"error_code":"cancelled","error":"aborted: stopped"}}
+            ]}
+        ]));
+        let calls = &vm.turns[0].tool_calls;
+        assert!(activity_tool_is_visible(&calls[0]));
+        assert!(!activity_tool_is_visible(&calls[1]));
+        assert!(!activity_tool_is_visible(&calls[2]));
+        assert!(activity_tool_is_visible(&calls[3]));
+        assert!(activity_tool_is_visible(&calls[4]));
+        let active = ActivitySummary::new(&vm.turns, true);
+        assert_eq!((active.failures, active.stopped), (1, 1));
+        assert_eq!(active.active.as_deref(), Some("等待你的回复"));
+        let stopped = ActivitySummary::new(&vm.turns, false);
+        assert_eq!((stopped.failures, stopped.stopped), (1, 4));
+        assert!(stopped.active.is_none());
+    }
+
+    #[test]
+    fn streaming_completion_preserves_group_identity_and_updates_counts() {
+        use serde_json::json;
+        let mut vm = replay(json!([
+            {"id":"chunk","responseId":"response","invocationId":"run","partial":true,"parts":[{"type":"thinking","text":"分析"}]}
+        ]));
+        let key = activity_group_key(&vm.session_id, 0, &vm.turns[0]);
+        assert_eq!(
+            ActivitySummary::new(&vm.turns, true).active.as_deref(),
+            Some("正在思考")
+        );
+        let event = serde_json::from_value(json!({
+            "id":"canonical","responseId":"response","invocationId":"run","parts":[
+                {"type":"thinking","text":"完整分析"},
+                {"type":"tool_call","name":"inspect_image","callId":"image"}
+            ]
+        }))
+        .unwrap();
+        vm.apply_event(&event);
+        assert_eq!(key, activity_group_key(&vm.session_id, 0, &vm.turns[0]));
+        assert_eq!(
+            timeline_items(&vm.turns),
+            vec![TimelineItem::Activity(0..1)]
+        );
+        assert_eq!(
+            ActivitySummary::new(&vm.turns, true).active.as_deref(),
+            Some("正在查看图片")
+        );
+        assert_ne!(key, activity_group_key("other-session", 0, &vm.turns[0]));
+    }
 
     #[test]
     fn formats_compact_tokens_readably() {

@@ -166,6 +166,54 @@ func TestInspectImageRejectsOversizedFile(t *testing.T) {
 	}
 }
 
+func TestInspectImageReadsDurableSubagentScreenshotsWithoutOpeningAppData(t *testing.T) {
+	for _, kind := range []string{"browser-runs", "computer-runs"} {
+		t.Run(kind, func(t *testing.T) {
+			dataDir := t.TempDir()
+			runDir := filepath.Join(dataDir, kind)
+			shots := filepath.Join(runDir, "session", "run", "screenshots")
+			if err := os.MkdirAll(shots, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			pngBytes := testPNGBytes(t)
+			shot := filepath.Join(shots, "shot-1.png")
+			privateImage := filepath.Join(dataDir, "private.png")
+			for _, path := range []string{shot, privateImage} {
+				if err := os.WriteFile(path, pngBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			service, err := newInspectImageService(InspectImageConfig{
+				Model:   &inspectFixtureModel{text: "red pixel"},
+				Files:   FileServiceConfig{WorkingDirectory: t.TempDir(), DeniedDirectories: []string{dataDir}},
+				RunDirs: []string{filepath.Join(dataDir, "unused-runs"), runDir},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.Inspect(context.Background(), InspectImageInput{Path: shot}); err != nil {
+				t.Fatalf("durable screenshot cannot be inspected: %v", err)
+			}
+			for _, path := range []string{privateImage, filepath.Join(runDir, "session", "run", "events.jsonl"), filepath.Join(shots, "..", "private.png")} {
+				if _, err := service.Inspect(context.Background(), InspectImageInput{Path: path}); err == nil {
+					t.Fatalf("app data read was allowed: %s", path)
+				}
+			}
+			link := filepath.Join(shots, "shot-secret.png")
+			if err := os.Symlink(privateImage, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			if _, err := service.Inspect(context.Background(), InspectImageInput{Path: link}); err == nil {
+				t.Fatal("screenshot symlink escaped into private app data")
+			}
+			// The original file tools must still deny even legitimate screenshots.
+			if _, err := service.files.Read(context.Background(), ReadInput{Path: shot}); err == nil {
+				t.Fatal("browser screenshot exception leaked into general file access")
+			}
+		})
+	}
+}
+
 func TestInspectImagePassesURLToModel(t *testing.T) {
 	fake := &inspectFixtureModel{text: "a red pixel"}
 	service, _ := newInspectService(t, fake)

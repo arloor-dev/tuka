@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -45,13 +46,14 @@ public enum WindowManager {
         return false
     }
 
-    /// Lists normal desktop application windows (layer == 0), sorted with frontmost/largest first.
+    /// Lists normal desktop application windows (layer == 0) in CoreGraphics front-to-back order.
     public static func listWindows(
         appFilter: String? = nil,
         titleFilter: String? = nil,
         pidFilter: Int32? = nil,
         includeOffScreen: Bool = true,
-        includeHelperStrips: Bool = false
+        includeHelperStrips: Bool = false,
+        windowIdFilter: UInt32? = nil
     ) -> [WindowInfo] {
         let options: CGWindowListOption = includeOffScreen
             ? [.optionAll, .excludeDesktopElements]
@@ -82,6 +84,7 @@ public enum WindowManager {
         for entry in rawList {
             let layer = entry[kCGWindowLayer as String] as? Int ?? 0
             if layer != 0 { continue }
+            if !includeOffScreen, (entry[kCGWindowAlpha as String] as? Double ?? 1) <= 0.01 { continue }
 
             guard let wid = entry[kCGWindowNumber as String] as? UInt32,
                   let pid = entry[kCGWindowOwnerPID as String] as? Int32,
@@ -92,6 +95,7 @@ public enum WindowManager {
                   let h = boundsDict["Height"] as? Double
             else { continue }
 
+            if let windowIdFilter, windowIdFilter != wid { continue }
             let owner = entry[kCGWindowOwnerName as String] as? String ?? ""
             let title = entry[kCGWindowName as String] as? String ?? ""
             let onScreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
@@ -125,7 +129,7 @@ public enum WindowManager {
                 }
             }
 
-            results.append(WindowInfo(
+            var info = WindowInfo(
                 windowId: wid,
                 pid: pid,
                 appName: meta.name.isEmpty ? owner : meta.name,
@@ -133,8 +137,25 @@ public enum WindowManager {
                 title: title,
                 bounds: bounds,
                 isOnScreen: onScreen,
-                isFrontmost: pid == frontPid
-            ))
+                isFrontmost: pid == frontPid,
+                isHidden: NSRunningApplication(processIdentifier: pid)?.isHidden ?? false
+            )
+            if !onScreen && !info.isHidden {
+                let application = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(application, 0.25)
+                // Unbundled/accessory apps may not publish hidden state to LaunchServices.
+                var hidden: CFTypeRef?
+                if AXUIElementCopyAttributeValue(application, kAXHiddenAttribute as CFString, &hidden) == .success {
+                    info.isHidden = (hidden as? Bool) ?? false
+                }
+                if !info.isHidden, let ax = Accessibility.findAXWindow(appEl: application, target: info) {
+                    var value: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(ax, kAXMinimizedAttribute as CFString, &value) == .success {
+                        info.isMinimized = (value as? Bool) ?? false
+                    }
+                }
+            }
+            results.append(info)
         }
 
         return results
@@ -150,7 +171,7 @@ public enum WindowManager {
         }
 
         if let wid = selector.windowId {
-            let all = listWindows(includeOffScreen: true, includeHelperStrips: true)
+            let all = listWindows(includeOffScreen: true, includeHelperStrips: true, windowIdFilter: wid)
             if let found = all.first(where: { $0.windowId == wid }) {
                 return found
             }

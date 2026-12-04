@@ -26,6 +26,8 @@ public struct WindowInfo: Codable, Equatable, Sendable {
     public var bounds: RectDTO
     public var isOnScreen: Bool
     public var isFrontmost: Bool
+    public var isMinimized: Bool
+    public var isHidden: Bool
 
     public init(
         windowId: UInt32,
@@ -35,7 +37,9 @@ public struct WindowInfo: Codable, Equatable, Sendable {
         title: String,
         bounds: RectDTO,
         isOnScreen: Bool,
-        isFrontmost: Bool
+        isFrontmost: Bool,
+        isMinimized: Bool = false,
+        isHidden: Bool = false
     ) {
         self.windowId = windowId
         self.pid = pid
@@ -45,6 +49,26 @@ public struct WindowInfo: Codable, Equatable, Sendable {
         self.bounds = bounds
         self.isOnScreen = isOnScreen
         self.isFrontmost = isFrontmost
+        self.isMinimized = isMinimized
+        self.isHidden = isHidden
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case windowId, pid, appName, bundleId, title, bounds, isOnScreen, isFrontmost, isMinimized, isHidden
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        windowId = try c.decode(UInt32.self, forKey: .windowId)
+        pid = try c.decode(Int32.self, forKey: .pid)
+        appName = try c.decode(String.self, forKey: .appName)
+        bundleId = try c.decode(String.self, forKey: .bundleId)
+        title = try c.decode(String.self, forKey: .title)
+        bounds = try c.decode(RectDTO.self, forKey: .bounds)
+        isOnScreen = try c.decode(Bool.self, forKey: .isOnScreen)
+        isFrontmost = try c.decode(Bool.self, forKey: .isFrontmost)
+        isMinimized = try c.decodeIfPresent(Bool.self, forKey: .isMinimized) ?? false
+        isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
     }
 }
 
@@ -54,19 +78,36 @@ public struct DoctorResult: Codable, Equatable, Sendable {
     public var accessibility: Bool
     public var macOSVersion: String
     public var hints: [String]
+    public var screenLocked: Bool = false
 
     public init(
         ok: Bool,
         screenRecording: Bool,
         accessibility: Bool,
         macOSVersion: String,
-        hints: [String]
+        hints: [String],
+        screenLocked: Bool = false
     ) {
         self.ok = ok
         self.screenRecording = screenRecording
         self.accessibility = accessibility
         self.macOSVersion = macOSVersion
         self.hints = hints
+        self.screenLocked = screenLocked
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, screenRecording, accessibility, macOSVersion, hints, screenLocked
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        screenRecording = try c.decode(Bool.self, forKey: .screenRecording)
+        accessibility = try c.decode(Bool.self, forKey: .accessibility)
+        macOSVersion = try c.decode(String.self, forKey: .macOSVersion)
+        hints = try c.decode([String].self, forKey: .hints)
+        screenLocked = try c.decodeIfPresent(Bool.self, forKey: .screenLocked) ?? false
     }
 }
 

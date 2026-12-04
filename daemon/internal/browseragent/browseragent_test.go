@@ -26,7 +26,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/hitl"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -286,7 +288,7 @@ func TestNormalizeScreenshotArgs(t *testing.T) {
 	}
 
 	args, path = normalizeScreenshotArgs([]string{"screenshot", "page.png"}, dir, 4)
-	wantRel := filepath.Join(dir, "page.png")
+	wantRel := filepath.Join(dir, "shot-4-page.png")
 	if path != wantRel || !slices.Equal(args, []string{"screenshot", wantRel}) {
 		t.Fatalf("relative screenshot = (%v, %q), want %q", args, path, wantRel)
 	}
@@ -298,7 +300,7 @@ func TestNormalizeScreenshotArgs(t *testing.T) {
 	}
 
 	args, path = normalizeScreenshotArgs([]string{"screenshot", "#preview", "custom.png"}, dir, 6)
-	wantSelPath := filepath.Join(dir, "custom.png")
+	wantSelPath := filepath.Join(dir, "shot-6-custom.png")
 	if path != wantSelPath || !slices.Equal(args, []string{"screenshot", "#preview", wantSelPath}) {
 		t.Fatalf("selector+path screenshot = (%v, %q), want %q", args, path, wantSelPath)
 	}
@@ -432,9 +434,17 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 	subModel := &scriptedSubagentModel{}
 	var actions []string
 	var progressInvocation string
-	browserTool, err := NewTool(ToolConfig{
-		Manager: m,
-		Model:   subModel,
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+	parentSessions := persistent.Sessions
+	browserTool, err := NewTool(ToolConfig{SessionService: parentSessions, ControlRuns: controlrun.New(),
+		Manager:   m,
+		Model:     subModel,
+		RunLogDir: t.TempDir(),
 		OnProgress: func(sid, inv, call string, step int, action string) {
 			if sid != "conv-1" || inv == "" || call != "parent-br-call" || step != len(actions)+1 {
 				t.Errorf("unexpected progress identity or sequence: %q %q %q %d", sid, inv, call, step)
@@ -457,7 +467,6 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 		t.Fatalf("llmagent.New: %v", err)
 	}
 
-	parentSessions := session.InMemoryService()
 	parentRunner, err := runner.New(runner.Config{
 		AppName:           "tuka_test",
 		Agent:             parentAgent,
@@ -557,6 +566,71 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 		if _, err := os.Stat(capturedStagedDirs[0]); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected staged dir %q to be removed on close", capturedStagedDirs[0])
 		}
+	}
+
+	// Reopen the actual database: both complete child conversations survive,
+	// while the parent's no-content links remain separate from its LLM history.
+	if err := persistent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	children, err := reopened.Sessions.List(context.Background(), &session.ListRequest{AppName: SubagentName, UserID: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(children.Sessions) != 2 {
+		t.Fatalf("child sessions after restart: %d", len(children.Sessions))
+	}
+	parent, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: "tuka_test", UserID: "local", SessionID: "conv-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	links := map[string]bool{}
+	for ev := range parent.Session.Events().All() {
+		if link, ok := ev.CustomMetadata["subagent_run"].(map[string]any); ok {
+			links[link["run_id"].(string)] = true
+			if ev.Content != nil {
+				t.Fatal("run link polluted parent content")
+			}
+		}
+	}
+	for _, child := range children.Sessions {
+		if !links[child.ID()] {
+			t.Fatalf("missing parent link for %s", child.ID())
+		}
+		loaded, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: SubagentName, UserID: "local", SessionID: child.ID()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := loaded.Session.State().Get("subagent_run")
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta := state.(map[string]any)
+		if meta["status"] != "completed" || meta["run_id"] != child.ID() || meta["parent_session_id"] != "conv-1" || meta["parent_call_id"] != "parent-br-call" {
+			t.Fatalf("bad run metadata: %+v", meta)
+		}
+		var rawHistory strings.Builder
+		for ev := range loaded.Session.Events().All() {
+			if ev.Content != nil {
+				raw, _ := json.Marshal(ev.Content)
+				rawHistory.Write(raw)
+			}
+		}
+		if !strings.Contains(rawHistory.String(), "VERBOSE_SNAPSHOT_ONLY_IN_SUBAGENT") || !strings.Contains(rawHistory.String(), "Example Domain") {
+			t.Fatal("full child history lost after restart")
+		}
+		if _, err := os.Stat(meta["trace_path"].(string)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mainSessions, err := reopened.Sessions.List(context.Background(), &session.ListRequest{AppName: "tuka_test", UserID: "local"})
+	if err != nil || len(mainSessions.Sessions) != 1 {
+		t.Fatalf("subagents leaked into main session listing: %v", err)
 	}
 }
 
@@ -1120,108 +1194,144 @@ func (m *loopingSubagentModel) GenerateContent(_ context.Context, req *adkmodel.
 	}
 }
 
-func TestSubagentDefaultLimitIs150AndHandoffOnLimitExceeded(t *testing.T) {
-	if defaultSubagentMaxCalls != 150 {
-		t.Fatalf("defaultSubagentMaxCalls = %d, want 150", defaultSubagentMaxCalls)
-	}
-	if defaultSubagentTimeout != 10*time.Minute {
-		t.Fatalf("defaultSubagentTimeout = %v, want 10m", defaultSubagentTimeout)
-	}
-
-	home := t.TempDir()
-	edgeUserData := filepath.Join(home, "Library", "Application Support", "Microsoft Edge")
-	if err := os.MkdirAll(filepath.Join(edgeUserData, "Default"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	edgeBin := "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
-
-	m := NewManager(ManagerConfig{
-		goos:            "darwin",
-		AgentBrowserBin: "/fake/agent-browser",
-		homeDir:         func() (string, error) { return home, nil },
-		statFile: func(path string) (os.FileInfo, error) {
-			if path == edgeBin || path == "/fake/agent-browser" {
-				return fakeFileInfo{name: filepath.Base(path)}, nil
+func TestSubagentLimitsAndProgressHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason                           string
+		maxCalls, steps, modelCalls, toolCalls int
+	}{
+		{"call limit", "max_llm_calls_exceeded", 2, 2, 3, 2},
+		{"long run reaches call limit", "max_llm_calls_exceeded", 24, 24, 25, 24},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if defaultSubagentMaxCalls != 150 {
+				t.Fatalf("defaultSubagentMaxCalls = %d, want 150", defaultSubagentMaxCalls)
 			}
-			return os.Stat(path)
-		},
-		launchBrowser: func(_ context.Context, _ BrowserSpec, _ string, _ bool, _ []string) (*launchedBrowser, error) {
-			done := make(chan struct{})
-			return &launchedBrowser{
-				done:  done,
-				wsURL: "ws://127.0.0.1:41235/devtools/browser/fake",
-				stop:  func() { close(done) },
-			}, nil
-		},
-		connectSession: func(_ context.Context, _, _, _ string, _ bool, _ []string) error { return nil },
-		closeABSession: func(_ context.Context, _, _ string, _ []string) error { return nil },
-		runCLICommandFn: func(_ context.Context, _ string, args []string, _ string, _ []string) (cliExecResult, error) {
-			subArgs := args[4:]
-			if subArgs[0] == "get" && len(subArgs) >= 2 {
-				if subArgs[1] == "url" {
-					return cliExecResult{Stdout: "https://example.com/form"}, nil
-				}
-				if subArgs[1] == "title" {
-					return cliExecResult{Stdout: "Example Form"}, nil
+			if defaultSubagentTimeout != 10*time.Minute {
+				t.Fatalf("defaultSubagentTimeout = %v, want 10m", defaultSubagentTimeout)
+			}
+
+			home := t.TempDir()
+			edgeUserData := filepath.Join(home, "Library", "Application Support", "Microsoft Edge")
+			if err := os.MkdirAll(filepath.Join(edgeUserData, "Default"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			edgeBin := "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+
+			commands := 0
+			m := NewManager(ManagerConfig{
+				goos:            "darwin",
+				AgentBrowserBin: "/fake/agent-browser",
+				homeDir:         func() (string, error) { return home, nil },
+				statFile: func(path string) (os.FileInfo, error) {
+					if path == edgeBin || path == "/fake/agent-browser" {
+						return fakeFileInfo{name: filepath.Base(path)}, nil
+					}
+					return os.Stat(path)
+				},
+				launchBrowser: func(_ context.Context, _ BrowserSpec, _ string, _ bool, _ []string) (*launchedBrowser, error) {
+					done := make(chan struct{})
+					return &launchedBrowser{
+						done:  done,
+						wsURL: "ws://127.0.0.1:41235/devtools/browser/fake",
+						stop:  func() { close(done) },
+					}, nil
+				},
+				connectSession: func(_ context.Context, _, _, _ string, _ bool, _ []string) error { return nil },
+				closeABSession: func(_ context.Context, _, _ string, _ []string) error { return nil },
+				runCLICommandFn: func(_ context.Context, _ string, args []string, _ string, _ []string) (cliExecResult, error) {
+					subArgs := args[4:]
+					if subArgs[0] == "get" && len(subArgs) >= 2 {
+						if subArgs[1] == "url" {
+							return cliExecResult{Stdout: "https://example.com/form"}, nil
+						}
+						if subArgs[1] == "title" {
+							return cliExecResult{Stdout: "Example Form"}, nil
+						}
+					}
+					commands++
+					return cliExecResult{Stdout: "ok"}, nil
+				},
+			})
+			defer m.Close(context.Background())
+
+			subModel := &loopingSubagentModel{}
+			logDir := t.TempDir()
+			databasePath := filepath.Join(t.TempDir(), "sessions.db")
+			persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = persistent.Close() })
+			parentSessions := persistent.Sessions
+			browserTool, err := NewTool(ToolConfig{SessionService: parentSessions,
+				Manager:     m,
+				Model:       subModel,
+				MaxLLMCalls: tc.maxCalls,
+				RunLogDir:   logDir,
+			})
+			if err != nil {
+				t.Fatalf("NewTool: %v", err)
+			}
+
+			parentModel := &scriptedParentModel{}
+			parentAgent, err := llmagent.New(llmagent.Config{
+				Name:  "parent",
+				Model: parentModel,
+				Tools: []adktool.Tool{browserTool},
+			})
+			if err != nil {
+				t.Fatalf("parent llmagent: %v", err)
+			}
+			parentRunner, err := runner.New(runner.Config{
+				AppName:           "tuka-test",
+				Agent:             parentAgent,
+				SessionService:    parentSessions,
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatalf("parent runner: %v", err)
+			}
+
+			for _, runErr := range parentRunner.Run(
+				context.Background(),
+				"alice",
+				"conv-limit",
+				genai.NewContentFromText("fill form", genai.RoleUser),
+				agent.RunConfig{},
+			) {
+				if runErr != nil {
+					t.Fatalf("parent run failed unexpectedly: %v", runErr)
 				}
 			}
-			return cliExecResult{Stdout: "ok"}, nil
-		},
-	})
-	defer m.Close(context.Background())
 
-	subModel := &loopingSubagentModel{}
-	browserTool, err := NewTool(ToolConfig{
-		Manager:     m,
-		Model:       subModel,
-		MaxLLMCalls: 2,
-	})
-	if err != nil {
-		t.Fatalf("NewTool: %v", err)
-	}
-
-	parentModel := &scriptedParentModel{}
-	parentAgent, err := llmagent.New(llmagent.Config{
-		Name:  "parent",
-		Model: parentModel,
-		Tools: []adktool.Tool{browserTool},
-	})
-	if err != nil {
-		t.Fatalf("parent llmagent: %v", err)
-	}
-	parentRunner, err := runner.New(runner.Config{
-		AppName:           "tuka-test",
-		Agent:             parentAgent,
-		SessionService:    session.InMemoryService(),
-		AutoCreateSession: true,
-	})
-	if err != nil {
-		t.Fatalf("parent runner: %v", err)
-	}
-
-	for _, runErr := range parentRunner.Run(
-		context.Background(),
-		"alice",
-		"conv-limit",
-		genai.NewContentFromText("fill form", genai.RoleUser),
-		agent.RunConfig{},
-	) {
-		if runErr != nil {
-			t.Fatalf("parent run failed unexpectedly: %v", runErr)
-		}
-	}
-
-	if len(subModel.finalizePrompts) != 1 {
-		t.Fatalf("expected 1 finalize handoff call, got %d", len(subModel.finalizePrompts))
-	}
-	if len(parentModel.seenPromptTexts) < 2 {
-		t.Fatalf("expected parent to receive handoff result, calls=%d", len(parentModel.seenPromptTexts))
-	}
-	secondPrompt := parentModel.seenPromptTexts[1]
-	for _, want := range []string{`"partial":true`, `"stop_reason":"max_llm_calls_exceeded"`, `https://example.com/form`, `Example Form`, `已完成打开页面与快照`} {
-		if !strings.Contains(secondPrompt, want) {
-			t.Fatalf("parent prompt missing %q:\n%s", want, secondPrompt)
-		}
+			if len(subModel.finalizePrompts) != 1 {
+				t.Fatalf("expected 1 finalize handoff call, got %d", len(subModel.finalizePrompts))
+			}
+			if len(parentModel.seenPromptTexts) < 2 {
+				t.Fatalf("expected parent to receive handoff result, calls=%d", len(parentModel.seenPromptTexts))
+			}
+			secondPrompt := parentModel.seenPromptTexts[1]
+			for _, want := range []string{`"partial":true`, `"stop_reason":"` + tc.reason + `"`, `https://example.com/form`, `Example Form`, `已完成打开页面与快照`} {
+				if !strings.Contains(secondPrompt, want) {
+					t.Fatalf("parent prompt missing %q:\n%s", want, secondPrompt)
+				}
+			}
+			logs, _ := filepath.Glob(filepath.Join(logDir, "*", "*", "events.jsonl"))
+			if len(logs) != 1 {
+				t.Fatalf("expected persisted partial run: %v", logs)
+			}
+			events := readRunLog(t, logs[0])
+			end := events[len(events)-1]
+			if end.Type != "run_end" || end.Data["status"] != "partial" || end.Data["tool_calls"] != float64(tc.toolCalls) {
+				t.Fatalf("missing partial termination record: %+v", end)
+			}
+			if end.Data["model_calls"] != float64(tc.modelCalls) { // Includes the tool-free handoff summary.
+				t.Fatalf("counted a rejected call or lost summary invocation: %+v", end)
+			}
+			if commands != tc.steps {
+				t.Fatalf("blocked tool executed: commands=%d want=%d", commands, tc.steps)
+			}
+		})
 	}
 }
 
@@ -1329,7 +1439,14 @@ func TestBrowserSubagentReceivesMidRunSteering(t *testing.T) {
 	defer m.Close(context.Background())
 
 	subModel := &steeringSubagentModel{}
-	browserTool, err := NewTool(ToolConfig{
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+	parentSessions := persistent.Sessions
+	browserTool, err := NewTool(ToolConfig{SessionService: parentSessions,
 		Manager: m,
 		Model:   subModel,
 		Steer:   steer,
@@ -1350,7 +1467,7 @@ func TestBrowserSubagentReceivesMidRunSteering(t *testing.T) {
 	parentRunner, err := runner.New(runner.Config{
 		AppName:           "tuka-test",
 		Agent:             parentAgent,
-		SessionService:    session.InMemoryService(),
+		SessionService:    parentSessions,
 		AutoCreateSession: true,
 	})
 	if err != nil {
@@ -1423,7 +1540,14 @@ func TestBrowserSubagentStopsImmediatelyOnCancel(t *testing.T) {
 	defer m.Close(context.Background())
 
 	subModel := &loopingSubagentModel{}
-	browserTool, err := NewTool(ToolConfig{
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+	parentSessions := persistent.Sessions
+	browserTool, err := NewTool(ToolConfig{SessionService: parentSessions,
 		Manager:     m,
 		Model:       subModel,
 		MaxLLMCalls: 10,
@@ -1453,7 +1577,7 @@ func TestBrowserSubagentStopsImmediatelyOnCancel(t *testing.T) {
 	parentRunner, err := runner.New(runner.Config{
 		AppName:           "tuka-test",
 		Agent:             parentAgent,
-		SessionService:    session.InMemoryService(),
+		SessionService:    parentSessions,
 		AutoCreateSession: true,
 	})
 	if err != nil {
@@ -1484,13 +1608,89 @@ func TestBrowserSubagentStopsImmediatelyOnCancel(t *testing.T) {
 	if len(subModel.finalizePrompts) != 0 {
 		t.Fatalf("cancelled subagent must not run finalize summary, got %d", len(subModel.finalizePrompts))
 	}
+	logs, _ := filepath.Glob(filepath.Join(home, "data", "browser-runs", "*", "*", "events.jsonl"))
+	if len(logs) != 1 {
+		t.Fatalf("cancelled run lost its journal: %v", logs)
+	}
+	events := readRunLog(t, logs[0])
+	end := events[len(events)-1]
+	if end.Type != "run_end" || end.Data["status"] != "cancelled" || end.Data["command_attempts"] != float64(1) {
+		t.Fatalf("missing cancellation record: %+v", end)
+	}
+	if end.Data["output"].(map[string]any)["steps"] != float64(1) {
+		t.Fatal("cancelled run lost completed browser step count")
+	}
+	var sawError bool
+	for _, event := range events {
+		if event.Type == "tool_error" {
+			sawError = true
+		}
+	}
+	if !sawError {
+		t.Fatal("tool failure was lost during ADK error recovery")
+	}
+
+	if err := persistent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	child, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: SubagentName, UserID: "alice", SessionID: end.RunID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := child.Session.State().Get("subagent_run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.(map[string]any)["status"] != "cancelled" {
+		t.Fatalf("cancel state lost: %+v", state)
+	}
+	calls, results := map[string]bool{}, map[string]bool{}
+	for ev := range child.Session.Events().All() {
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil {
+				calls[p.FunctionCall.ID] = true
+			}
+			if p.FunctionResponse != nil {
+				results[p.FunctionResponse.ID] = true
+			}
+		}
+	}
+	if len(calls) == 0 {
+		t.Fatal("cancelled child history missing")
+	}
+	for id := range calls {
+		if !results[id] {
+			t.Fatalf("cancelled call %s not closed", id)
+		}
+	}
+	parent, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: "tuka-test", UserID: "alice", SessionID: "conv-cancel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked := false
+	for ev := range parent.Session.Events().All() {
+		if link, ok := ev.CustomMetadata["subagent_run"].(map[string]any); ok && link["run_id"] == end.RunID {
+			linked = true
+		}
+	}
+	if !linked {
+		t.Fatal("cancelled run has no durable parent link")
+	}
 }
 
 type visionCaptureSubagentModel struct {
-	calls           int
-	imagesPerCall   []int
-	headersPerCall  []string
-	lastShotPath    string
+	calls          int
+	imagesPerCall  []int
+	headersPerCall []string
+	lastShotPath   string
 }
 
 func (m *visionCaptureSubagentModel) Name() string { return "vision-capture-sub" }
@@ -1638,10 +1838,19 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 	defer m.Close(context.Background())
 
 	subModel := &visionCaptureSubagentModel{}
-	browserTool, err := NewTool(ToolConfig{
+	logDir := t.TempDir()
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+	parentSessions := persistent.Sessions
+	browserTool, err := NewTool(ToolConfig{SessionService: parentSessions,
 		Manager:     m,
 		Model:       subModel,
 		MaxLLMCalls: 10,
+		RunLogDir:   logDir,
 	})
 	if err != nil {
 		t.Fatalf("NewTool: %v", err)
@@ -1659,7 +1868,7 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 	parentRunner, err := runner.New(runner.Config{
 		AppName:           "tuka-test",
 		Agent:             parentAgent,
-		SessionService:    session.InMemoryService(),
+		SessionService:    parentSessions,
 		AutoCreateSession: true,
 	})
 	if err != nil {
@@ -1718,6 +1927,71 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 	if toolOutput.ScreenshotDetails[1].Kind != "crop" {
 		t.Fatalf("unexpected screenshot_details[1]: %+v", toolOutput.ScreenshotDetails[1])
 	}
+	if toolOutput.RunID == "" || toolOutput.TracePath == "" || toolOutput.TraceError != "" {
+		t.Fatalf("missing durable run identity: %+v", toolOutput)
+	}
+	events := readRunLog(t, toolOutput.TracePath)
+	var toolNames []string
+	for _, event := range events {
+		if event.Type == "tool_end" {
+			toolNames = append(toolNames, event.Data["tool"].(string))
+			if event.Data["duration_ms"] == nil {
+				t.Fatalf("missing tool duration: %+v", event)
+			}
+		}
+	}
+	if !slices.Equal(toolNames, []string{"agent_browser", "crop_screenshot", "agent_browser"}) {
+		t.Fatalf("missing auxiliary tool in journal: %v", toolNames)
+	}
+	end := events[len(events)-1]
+	if end.Type != "run_end" || end.Data["status"] != "completed" || end.Data["model_calls"] != float64(4) || end.Data["command_attempts"] != float64(5) {
+		t.Fatalf("unexpected run metrics: %+v", end)
+	}
+	firstOutput := toolOutput
+	originals := make(map[string][]byte)
+	for _, path := range firstOutput.Screenshots {
+		originals[path], err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Reuse the same browser; both screenshot and crop counters restart. Closing
+	// the browser must not delete either invocation's evidence.
+	subModel.calls = 0
+	parentModel.closeAfter = true
+	for ev, runErr := range parentRunner.Run(context.Background(), "alice", "conv-vision", genai.NewContentFromText("repeat and close", genai.RoleUser), agent.RunConfig{}) {
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+		if ev == nil || ev.Content == nil {
+			continue
+		}
+		for _, part := range ev.Content.Parts {
+			if part.FunctionResponse != nil && part.FunctionResponse.Name == ToolName {
+				raw, _ := json.Marshal(part.FunctionResponse.Response)
+				_ = json.Unmarshal(raw, &toolOutput)
+			}
+		}
+	}
+	if firstOutput.RunID == toolOutput.RunID || firstOutput.TracePath == toolOutput.TracePath || !toolOutput.Closed {
+		t.Fatalf("follow-up did not isolate artifacts and close: %+v", toolOutput)
+	}
+	for _, path := range toolOutput.Screenshots {
+		if _, exists := originals[path]; exists {
+			t.Fatalf("reused screenshot/crop path: %s", path)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("new screenshot deleted by close: %v", err)
+		}
+	}
+	for path, before := range originals {
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("historical screenshot changed: %s: %v", path, err)
+		}
+	}
+	readRunLog(t, firstOutput.TracePath)
+	readRunLog(t, toolOutput.TracePath)
 }
 
 func TestParseViewportMetaStripsContentBoundaries(t *testing.T) {

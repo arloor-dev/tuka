@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/gorilla/websocket"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
-	"google.golang.org/adk/v2/session"
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
@@ -501,7 +501,13 @@ func TestSubagentIntentTabGroupSwitchingWithRealAgentBrowser(t *testing.T) {
 	}
 
 	subModel := &intentAwareSubagentModel{}
-	browserTool, err := NewTool(ToolConfig{
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+	parentSessions := persistent.Sessions
+	browserTool, err := NewTool(ToolConfig{SessionService: parentSessions,
 		Manager: m,
 		Model:   subModel,
 	})
@@ -527,7 +533,7 @@ func TestSubagentIntentTabGroupSwitchingWithRealAgentBrowser(t *testing.T) {
 	parentRunner, err := runner.New(runner.Config{
 		AppName:           "tuka_intent_test",
 		Agent:             parentAgent,
-		SessionService:    session.InMemoryService(),
+		SessionService:    parentSessions,
 		AutoCreateSession: true,
 	})
 	if err != nil {

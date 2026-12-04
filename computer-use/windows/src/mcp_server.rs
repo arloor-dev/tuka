@@ -1,6 +1,6 @@
 use crate::engine;
 use crate::models::{
-    ActionOptions, CtlError, RequestedMode, WindowSelector, sort_json_value, to_json_string,
+    ActionOptions, CtlError, RequestedMode, ScrollInput, WindowSelector, sort_json_value, to_json_string,
 };
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
@@ -233,11 +233,18 @@ fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, Dispatc
             let ry = arg_f64(args, "ry").ok_or_else(|| {
                 CtlError::new("invalid_argument", "win_scroll 需要传入 ry 参数。")
             })?;
-            let dy = arg_i64(args, "dy").ok_or_else(|| {
-                CtlError::new("invalid_argument", "win_scroll 需要传入 dy 参数。")
-            })? as i32;
-            let dx = arg_i64(args, "dx").unwrap_or(0) as i32;
-            let res = engine::scroll(&sel, rx, ry, dx, dy, &opts)?;
+            if args.contains_key("dx") || args.contains_key("dy") {
+                return Err(CtlError::new("invalid_argument", "dx/dy 已移除，请使用 direction 和 amount。").into());
+            }
+            let amount = match args.get("amount") {
+                Some(value) => Some(value.as_i64().ok_or_else(|| {
+                    CtlError::new("invalid_argument", "amount 必须是正整数。")
+                })?.to_string()),
+                None => None,
+            };
+            let direction = arg_str(args, "direction");
+            let input = ScrollInput::parse(direction.as_deref(), amount.as_deref())?;
+            let res = engine::scroll(&sel, rx, ry, &input, &opts)?;
             text_tool_result(&res)
         }
         _ => Err(DispatchError::UnknownTool(name.to_string())),
@@ -288,13 +295,6 @@ fn arg_u64(args: &Map<String, Value>, key: &str) -> Option<u64> {
         v.as_u64()
             .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
             .or_else(|| v.as_f64().filter(|&n| n >= 0.0).map(|n| n as u64))
-    })
-}
-
-fn arg_i64(args: &Map<String, Value>, key: &str) -> Option<i64> {
-    args.get(key).and_then(|v| {
-        v.as_i64()
-            .or_else(|| v.as_f64().map(|n| n as i64))
     })
 }
 
@@ -449,15 +449,16 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "win_scroll",
-            "description": "Scroll smoothly at relative window coordinates (rx, ry) in the background (defaults to L2 WM_MOUSEWHEEL without stealing focus); negative dy scrolls down, positive dy scrolls up. Omit mode unless background scroll was verified ineffective.",
+            "description": "Scroll smoothly at relative window coordinates (rx, ry) in the background (defaults to L2 WM_MOUSEWHEEL without stealing focus); use direction up/down/left/right and positive amount (default 120 wheel units). Omit mode unless background scroll was verified ineffective.",
             "inputSchema": {
                 "type": "object",
-                "required": ["rx", "ry", "dy"],
+                "required": ["rx", "ry", "direction"],
+                "additionalProperties": false,
                 "properties": merge_props(json!({
                     "rx": { "type": "number" },
                     "ry": { "type": "number" },
-                    "dx": { "type": "integer", "description": "Horizontal scroll delta (default 0)." },
-                    "dy": { "type": "integer", "description": "Vertical scroll delta (negative scrolls down)." },
+                    "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Which content to reveal; the controller maps platform-specific signs." },
+                    "amount": { "type": "integer", "minimum": 1, "maximum": 32767, "default": 120, "description": "Positive wheel units (120 is one notch), not pixels; actual distance depends on the app and system settings." },
                     "mode": mode_schema,
                     "restoreFocus": restore_schema
                 }))

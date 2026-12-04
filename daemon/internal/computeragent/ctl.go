@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/tools"
 )
@@ -68,7 +69,7 @@ type cliExecResult struct {
 // SubagentCLIInput is the internal tool schema exposed only to the isolated
 // computer subagent for invoking win-ctl / mac-ctl.
 type SubagentCLIInput struct {
-	Args           []string `json:"args" jsonschema:"Arguments passed to win-ctl/mac-ctl (for example ['windows', '--app', 'tuka'], ['snapshot', '--window', '12345'], ['click', '--window', '12345', '@e5'], ['screenshot', '--window', '12345', '--grid'], ['scroll', '--window', '12345', '500', '300', '--dy', '-400'])."`
+	Args           []string `json:"args" jsonschema:"Arguments passed to win-ctl/mac-ctl (for example ['windows', '--app', 'tuka'], ['snapshot', '--window', '12345'], ['click', '--window', '12345', '@e5'], ['screenshot', '--window', '12345', '--grid'], ['scroll', '--window', '12345', '500', '300', '--direction', 'down', '--amount', '120'])."`
 	TimeoutSeconds *int     `json:"timeout_seconds,omitempty" jsonschema:"Optional command timeout in seconds (1-180, default 45)."`
 }
 
@@ -302,7 +303,24 @@ func (m *Manager) executeCLI(
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	journal, _ := ctx.Value(subagentrun.ContextKey{}).(*subagentrun.Run)
+	started := time.Now()
+	commandID := 0
+	if journal != nil {
+		commandID = journal.NextCommand()
+		journal.Record("command_start", map[string]any{"command_id": commandID, "computer_step": seq, "source": "subagent", "attempt": 1, "args": subagentrun.CLIArgs(args), "timeout_ms": timeout.Milliseconds()})
+	}
 	res, runErr := m.cfg.runCLICommandFn(cmdCtx, bin, args)
+	if journal != nil {
+		stdout, stderr, errText := res.Stdout, res.Stderr, ""
+		if runErr != nil {
+			errText = runErr.Error()
+		}
+		if subagentrun.PrivateCLIOutput(args) {
+			stdout, stderr, errText = "<redacted>", "<redacted>", "<redacted>"
+		}
+		journal.Record("command_end", map[string]any{"command_id": commandID, "computer_step": seq, "attempt": 1, "duration_ms": time.Since(started).Milliseconds(), "exit_code": res.ExitCode, "timed_out": res.TimedOut, "truncated": res.Truncated, "stdout": subagentrun.BoundedData(stdout), "stderr": subagentrun.BoundedData(stderr), "error": errText, "screenshot_path": shotPath})
+	}
 	if runErr != nil {
 		return SubagentCLIOutput{}, &tools.ToolError{
 			Code:      tools.ErrorUnavailable,
@@ -377,6 +395,7 @@ func validateSubagentCLIArgs(args []string) ([]string, error) {
 		"key":          true,
 		"type":         true,
 		"scroll":       true,
+		"show":         true,
 	}
 
 	subcmd := strings.ToLower(strings.TrimSpace(cleaned[0]))
@@ -417,20 +436,20 @@ func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]st
 			a := out[i]
 			if a == "-o" || a == "--out" {
 				if i+1 < len(out) {
-					p := normalizePathInDir(out[i+1], screenshotDir)
+					p := normalizePathInDir(out[i+1], screenshotDir, seq)
 					out[i+1] = p
 					return out, p
 				}
 			}
 			if strings.HasPrefix(a, "--out=") {
 				raw := strings.TrimPrefix(a, "--out=")
-				p := normalizePathInDir(raw, screenshotDir)
+				p := normalizePathInDir(raw, screenshotDir, seq)
 				out[i] = "--out=" + p
 				return out, p
 			}
 			if strings.HasPrefix(a, "-o=") {
 				raw := strings.TrimPrefix(a, "-o=")
-				p := normalizePathInDir(raw, screenshotDir)
+				p := normalizePathInDir(raw, screenshotDir, seq)
 				out[i] = "-o=" + p
 				return out, p
 			}
@@ -451,7 +470,7 @@ func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]st
 				}
 				continue
 			}
-			p := normalizePathInDir(a, screenshotDir)
+			p := normalizePathInDir(a, screenshotDir, seq)
 			out[i] = p
 			return out, p
 		}
@@ -468,13 +487,13 @@ func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]st
 	for i := 1; i < len(out); i++ {
 		a := out[i]
 		if a == "--screenshot" && i+1 < len(out) {
-			p := normalizePathInDir(out[i+1], screenshotDir)
+			p := normalizePathInDir(out[i+1], screenshotDir, seq)
 			out[i+1] = p
 			return out, p
 		}
 		if strings.HasPrefix(a, "--screenshot=") {
 			raw := strings.TrimPrefix(a, "--screenshot=")
-			p := normalizePathInDir(raw, screenshotDir)
+			p := normalizePathInDir(raw, screenshotDir, seq)
 			out[i] = "--screenshot=" + p
 			return out, p
 		}
@@ -482,12 +501,12 @@ func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]st
 	return out, ""
 }
 
-func normalizePathInDir(targetPath, screenshotDir string) string {
+func normalizePathInDir(targetPath, screenshotDir string, seq int) string {
 	trimmed := strings.TrimSpace(targetPath)
-	if trimmed == "" || filepath.IsAbs(trimmed) || screenshotDir == "" {
+	if trimmed == "" || screenshotDir == "" {
 		return trimmed
 	}
-	return filepath.Join(screenshotDir, filepath.Base(trimmed))
+	return filepath.Join(screenshotDir, fmt.Sprintf("shot-%d-%s", seq, filepath.Base(strings.ReplaceAll(trimmed, "\\", "/"))))
 }
 
 func defaultRunCLICommand(ctx context.Context, bin string, args []string) (cliExecResult, error) {

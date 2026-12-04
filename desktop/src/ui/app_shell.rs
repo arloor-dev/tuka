@@ -2,6 +2,7 @@ use crate::api::client::ApiClient;
 use crate::api::types::*;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::sidecar::SidecarManager;
+use crate::state::message_queue::MessageQueue;
 use crate::state::session_vm::{SessionViewModel, ToolCallItem};
 use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_heading_with, a11y_label, a11y_label_with, a11y_status,
@@ -133,7 +134,11 @@ pub struct TukaApp {
     sessions: Vec<SessionListItem>,
     running_sessions: HashSet<String>,
     cancelling_sessions: HashSet<String>,
+    control_snapshot: serde_json::Value,
+    control_connection_error: bool,
+    control_action_pending: bool,
     pending_steers: HashMap<String, Vec<SteerMessage>>,
+    message_queue: MessageQueue,
     delivered_steers: HashMap<String, (String, Vec<String>)>,
     pending_questions: HashMap<String, PendingQuestion>,
     question_drafts: HashMap<String, QuestionDraft>,
@@ -257,9 +262,9 @@ impl TukaApp {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 cx.notify();
-                if let InputEvent::PressEnter { shift, .. } = event {
+                if let InputEvent::PressEnter { shift, secondary } = event {
                     if !shift {
-                        this.send_current_message(window, cx);
+                        this.submit_current_message(*secondary, window, cx);
                     }
                 }
             },
@@ -294,7 +299,11 @@ impl TukaApp {
             sessions: Vec::new(),
             running_sessions: HashSet::new(),
             cancelling_sessions: HashSet::new(),
+            control_snapshot: serde_json::json!({"runs":[]}),
+            control_connection_error: false,
+            control_action_pending: false,
             pending_steers: HashMap::new(),
+            message_queue: MessageQueue::default(),
             delivered_steers: HashMap::new(),
             pending_questions: HashMap::new(),
             question_drafts: HashMap::new(),
@@ -642,6 +651,25 @@ impl TukaApp {
         let rt = self.rt.clone();
         let (tx, rx) = async_channel::bounded::<GlobalEvent>(64);
 
+        let control_api = api.clone();
+        let control_tx = tx.clone();
+        rt.spawn(async move {
+            loop {
+                let (kind, payload) = match control_api.control_runs().await {
+                    Ok(v) => ("control_snapshot", v),
+                    Err(_) => ("control_disconnected", serde_json::json!({})),
+                };
+                let event = GlobalEvent {
+                    event_type: kind.to_string(),
+                    payload,
+                    timestamp: String::new(),
+                };
+                if control_tx.send(event).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        });
         rt.spawn(async move {
             loop {
                 let _ = api.subscribe_global_events(tx.clone()).await;
@@ -665,6 +693,9 @@ impl TukaApp {
             while let Ok(evt) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     match evt.event_type.as_str() {
+                        "control_snapshot" => { this.control_snapshot=evt.payload.clone(); this.control_connection_error=false; }
+                        "control_disconnected" => { this.control_connection_error=true; }
+
                         "browser_agent_progress" | "computer_agent_progress" => {
                             let field = |key: &str| evt.payload.get(key).and_then(serde_json::Value::as_str);
                             if let (Some(sid), Some(inv), Some(call), Some(step), Some(action)) =
@@ -733,6 +764,7 @@ impl TukaApp {
                                     this.cancelling_sessions.remove(sid);
                                     this.pending_steers.remove(sid);
                                     this.delivered_steers.remove(sid);
+                                    this.send_next_queued_message(sid.to_string(), cx);
                                     if let Some(old) = this.pending_questions.remove(sid) {
                                         this.question_drafts.remove(&old.request_id);
                                     }
@@ -1042,6 +1074,7 @@ impl TukaApp {
                             this.running_sessions.remove(&sid);
                             this.cancelling_sessions.remove(&sid);
                             this.delivered_steers.remove(&sid);
+                            this.send_next_queued_message(sid.clone(), cx);
                         }
                         this.refresh_workspace(cx);
                         if is_running {
@@ -1193,6 +1226,10 @@ impl TukaApp {
     }
 
     fn send_current_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_current_message(false, window, cx);
+    }
+
+    fn submit_current_message(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.session_loading
             || self.uploading_attachments > 0
             || self.models_loading
@@ -1202,17 +1239,53 @@ impl TukaApp {
             return;
         }
         let message = self.composer_input.read(cx).value().trim().to_string();
-        if self.current_vm.running {
-            if message.is_empty() {
+        let sid = self.current_vm.session_id.clone();
+        if self.current_vm.running || !self.message_queue.messages(&sid).is_empty() {
+            if message.is_empty() && self.pending_attachments.is_empty() {
                 return;
             }
-            if self.current_vm.session_id.is_empty() {
-                self.set_banner("会话初始化中，请稍候再发送引导", false, cx);
+            if sid.is_empty() {
+                self.set_banner("会话初始化中，请稍候再加入队列", false, cx);
                 return;
             }
+            if steer && self.current_vm.running && !self.pending_attachments.is_empty() {
+                self.set_banner(
+                    "实时引导暂不支持附件，请按 Enter 将消息和附件一起排队",
+                    false,
+                    cx,
+                );
+                return;
+            }
+            let mut request = RunSSERequest {
+                session_id: Some(sid.clone()),
+                project_id: None,
+                model: None,
+                message,
+                images: Vec::new(),
+                files: Vec::new(),
+            };
+            for att in self.pending_attachments.drain(..) {
+                let item = AttachmentRef {
+                    name: att.media.name,
+                    mime_type: att.media.mime_type,
+                    url: att.media.uri,
+                };
+                if att.is_image {
+                    request.images.push(item);
+                } else {
+                    request.files.push(item);
+                }
+            }
+            let id = self.message_queue.push(request);
             self.composer_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.steer_current_run(message, cx);
+            if steer && self.current_vm.running {
+                self.steer_queued_message(sid, id, cx);
+            } else if !self.current_vm.running {
+                self.message_queue.resume(&sid);
+                self.send_next_queued_message(sid, cx);
+            }
+            cx.notify();
             return;
         }
         if message.is_empty() && self.pending_attachments.is_empty() {
@@ -1223,45 +1296,160 @@ impl TukaApp {
         self.dispatch_message(message, cx);
     }
 
-    fn steer_current_run(&mut self, message: String, cx: &mut Context<Self>) {
-        let sid = self.current_vm.session_id.clone();
-        if sid.is_empty() {
+    fn steer_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
+        let Some(request) = self.message_queue.begin(&sid, id) else {
+            return;
+        };
+        if !request.images.is_empty() || !request.files.is_empty() {
+            self.message_queue.retry(&sid, id);
+            self.set_banner(
+                "实时引导暂不支持附件；此消息会在当前任务结束后发送",
+                false,
+                cx,
+            );
             return;
         }
         let api = self.api.clone();
         let rt = self.rt.clone();
         let sid_req = sid.clone();
-        let msg_req = message.clone();
+        let msg_req = request.message;
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { api.steer_run(&sid_req, &msg_req).await })
                 .await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(Ok(SteerRunOutcome::Queued(steer))) => {
+                    this.message_queue.remove(&sid, id);
                     let entry = this.pending_steers.entry(sid.clone()).or_default();
                     if !entry.iter().any(|m| m.id == steer.id) {
                         entry.push(steer);
                     }
                     this.set_banner("已发送实时引导，将在下一步自动注入", false, cx);
+                    if !this.running_sessions.contains(&sid) {
+                        this.send_next_queued_message(sid, cx);
+                    }
                 }
                 Ok(Ok(SteerRunOutcome::NotRunning)) => {
-                    // The run finished right as the user sent steering; seamlessly send as a normal turn.
-                    this.current_vm.running = false;
-                    this.running_sessions.remove(&sid);
-                    this.cancelling_sessions.remove(&sid);
-                    this.dispatch_message(message, cx);
+                    // Preserve the original session and FIFO order if the run just ended.
+                    this.message_queue.retry(&sid, id);
+                    this.send_next_queued_message(sid, cx);
                 }
                 Ok(Err(err)) => {
-                    this.pending_composer_insert = Some(message);
-                    this.set_banner(format!("发送实时引导失败：{err}"), true, cx);
+                    this.message_queue.retry(&sid, id);
+                    this.message_queue.pause(&sid);
+                    this.set_banner(
+                        format!("发送实时引导失败，消息保留在队列中：{err}"),
+                        true,
+                        cx,
+                    );
                 }
                 Err(err) => {
-                    this.pending_composer_insert = Some(message);
-                    this.set_banner(format!("发送实时引导失败：{err}"), true, cx);
+                    this.message_queue.retry(&sid, id);
+                    this.message_queue.pause(&sid);
+                    this.set_banner(
+                        format!("发送实时引导失败，消息保留在队列中：{err}"),
+                        true,
+                        cx,
+                    );
                 }
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn send_next_queued_message(&mut self, sid: String, cx: &mut Context<Self>) {
+        let Some(id) = self.message_queue.next(&sid) else {
+            return;
+        };
+        let Some(request) = self.message_queue.begin(&sid, id) else {
+            return;
+        };
+        self.message_queue.start_run(&sid);
+        let rt = self.rt.clone();
+        let api = self.api.clone();
+        let sid_req = sid.clone();
+        let (tx, rx) = async_channel::bounded::<RunStreamMessage>(256);
+        self.rt.spawn(async move {
+            let result = async {
+                // A finish notification or session snapshot can race with a new run.
+                if api.get_run_events(&sid_req, 0).await?.running {
+                    let _ = tx
+                        .send(RunStreamMessage::Error(ErrorView {
+                            code: "queue_wait".into(),
+                            message: String::new(),
+                            retryable: true,
+                        }))
+                        .await;
+                    return Ok(());
+                }
+                api.run_sse(request, tx.clone()).await
+            }
+            .await;
+            if let Err(err) = result {
+                let _ = tx
+                    .send(RunStreamMessage::Error(ErrorView {
+                        code: "queue_send_failed".into(),
+                        message: format!("发送排队消息失败：{err}"),
+                        retryable: true,
+                    }))
+                    .await;
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let mut accepted = false;
+            let mut done = false;
+            let mut failed = false;
+            let mut waiting = false;
+            while let Ok(msg) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    match msg {
+                        RunStreamMessage::Session(_) if !accepted => {
+                            accepted = true;
+                            this.message_queue.remove(&sid, id);
+                            this.running_sessions.insert(sid.clone());
+                            if this.current_vm.session_id == sid {
+                                let page = this.active_page;
+                                this.load_session(sid.clone(), cx);
+                                this.active_page = page;
+                            }
+                        }
+                        RunStreamMessage::Done => done = true,
+                        RunStreamMessage::Error(err) => {
+                            failed = true;
+                            waiting |= err.code == "queue_wait" || err.code == "session_busy";
+                            if !waiting {
+                                this.message_queue.pause(&sid);
+                                this.set_banner(err.message, true, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }
+            if waiting {
+                let _ = rt
+                    .spawn(async { tokio::time::sleep(Duration::from_millis(400)).await })
+                    .await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if !done && !failed {
+                    this.message_queue.pause(&sid);
+                    this.set_banner("排队消息的连接提前结束，请检查会话后继续队列", true, cx);
+                }
+                this.message_queue.finish_run(&sid);
+                if !accepted {
+                    this.message_queue.retry(&sid, id);
+                }
+                if (done && !failed) || waiting {
+                    this.send_next_queued_message(sid, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn dispatch_message(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1493,11 +1681,116 @@ impl TukaApp {
         .detach();
     }
 
+    fn control_action(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.control_action_pending {
+            return;
+        }
+        self.control_action_pending = true;
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rt
+                .spawn(async move { api.control_action(id.as_deref()).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.control_action_pending = false;
+                match result {
+                    Ok(Ok(snapshot)) => {
+                        this.control_snapshot = snapshot;
+                    }
+                    Ok(Err(err)) => this.set_banner(err.to_string(), true, cx),
+                    Err(err) => this.set_banner(err.to_string(), true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_control_banner(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let runs = self.control_snapshot.get("runs").and_then(|v| v.as_array());
+        let active = runs.and_then(|runs| {
+            runs.iter()
+                .filter(|r| {
+                    matches!(
+                        r["status"].as_str(),
+                        Some("preparing" | "running" | "stopping" | "stop_failed" | "queued")
+                    )
+                })
+                .min_by_key(|r| if r["status"] == "queued" { 1 } else { 0 })
+        });
+        let human = self.control_snapshot["humanControl"]
+            .as_bool()
+            .unwrap_or(false);
+        if active.is_none() && !human {
+            return div().into_any_element();
+        }
+        let mut row = div()
+            .w_full()
+            .px_4()
+            .py_2()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(cx.theme().muted)
+            .text_sm();
+        if self.control_connection_error {
+            return row
+                .child("操控状态连接中断，尚未确认 Agent 已停止，请暂勿操作目标窗口。")
+                .into_any_element();
+        }
+        if let Some(run) = active {
+            let status = run["status"].as_str().unwrap_or("");
+            let target = run["target"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("本机应用");
+            let label = match status {
+                "queued" => format!("Agent 等待操作 {target}"),
+                "stopping" => format!("正在停止对 {target} 的操作，请稍候…"),
+                "stop_failed" => format!("未能确认 {target} 已停止，请检查浏览器连接后重启 Tuka"),
+                "preparing" => format!("Agent 准备操作 {target}，请暂勿操作该窗口或标签页"),
+                _ => format!(
+                    "Agent 正在操作 {target} · 第 {} 步，请暂勿操作该窗口或标签页",
+                    run["step"].as_u64().unwrap_or(0)
+                ),
+            };
+            row = row.child(div().flex_1().child(label));
+            if matches!(status, "queued" | "preparing" | "running") {
+                let id = run["id"].as_str().unwrap_or("").to_string();
+                row = row.child(
+                    Button::new("takeover-automation")
+                        .label("我要接管")
+                        .disabled(self.control_action_pending)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.control_action(Some(id.clone()), cx)
+                        })),
+                );
+            }
+        } else {
+            row = row
+                .child(
+                    div()
+                        .flex_1()
+                        .child("已交给你，Agent 已停止操控。交回后可发送消息继续任务。"),
+                )
+                .child(
+                    Button::new("resume-automation")
+                        .label("交回 Agent")
+                        .disabled(self.control_action_pending)
+                        .on_click(cx.listener(|this, _, _, cx| this.control_action(None, cx))),
+                );
+        }
+        row.into_any_element()
+    }
+
     fn cancel_current_run(&mut self, cx: &mut Context<Self>) {
         let sid = self.current_vm.session_id.clone();
         if sid.is_empty() {
             return;
         }
+        self.message_queue.pause(&sid);
         self.cancelling_sessions.insert(sid.clone());
         self.set_banner("正在停止当前任务…", false, cx);
         let api = self.api.clone();
@@ -6296,28 +6589,23 @@ impl TukaApp {
             );
         }
 
-        // Antigravity signature circular dark Send / Steer + Stop buttons
+        // Enter queues a follow-up; the secondary Enter shortcut explicitly steers.
         if self.current_vm.running {
-            let steer_disabled = self.models.is_empty()
-                || self.models_loading
-                || self.models_error.is_some()
-                || self.session_loading
-                || self.current_vm.session_id.is_empty()
-                || self.composer_input.read(cx).value().trim().is_empty();
+            let queue_disabled = send_disabled || self.current_vm.session_id.is_empty();
             let is_cancelling = self
                 .cancelling_sessions
                 .contains(&self.current_vm.session_id);
             bottom_right = bottom_right
                 .child(
-                    Button::new("steer-run-btn")
-                        .accessibility_id("tuka.chat.composer.steer")
-                        .accessibility_label("发送实时引导指令到运行中的任务")
+                    Button::new("queue-message-btn")
+                        .accessibility_id("tuka.chat.composer.queue")
+                        .accessibility_label("加入消息队列，当前任务结束后发送")
                         .secondary()
                         .small()
                         .icon(Icon::new(IconName::ArrowUp).small())
                         .rounded_full()
-                        .tooltip("实时引导当前任务（Enter）")
-                        .disabled(steer_disabled)
+                        .tooltip("加入队列（Enter），当前任务结束后发送")
+                        .disabled(queue_disabled)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.send_current_message(window, cx);
                         })),
@@ -6714,19 +7002,20 @@ impl TukaApp {
                             .child(activity),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                if self
-                                    .cancelling_sessions
-                                    .contains(&self.current_vm.session_id)
-                                {
-                                    "正在停止当前任务…"
+                        div().text_xs().text_color(theme.muted_foreground).child(
+                            if self
+                                .cancelling_sessions
+                                .contains(&self.current_vm.session_id)
+                            {
+                                "正在停止当前任务…"
+                            } else {
+                                if cfg!(target_os = "macos") {
+                                    "Enter 排队 · ⌘Enter 实时引导 · Esc 停止"
                                 } else {
-                                    "Enter 实时引导 · Esc 随时停止"
-                                },
-                            ),
+                                    "Enter 排队 · Ctrl+Enter 实时引导 · Esc 停止"
+                                }
+                            },
+                        ),
                     ),
             );
             let queued_steers = self
@@ -6761,7 +7050,7 @@ impl TukaApp {
                             .border_color(theme.border)
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("排队引导（下一步生效）：")
+                            .child("实时引导（等待注入）：")
                             .child(
                                 div()
                                     .text_color(theme.foreground)
@@ -6796,6 +7085,122 @@ impl TukaApp {
             }
         }
 
+        let queued_messages = self.message_queue.messages(&self.current_vm.session_id);
+        if !queued_messages.is_empty() {
+            let mut queue_strip = v_flex()
+                .id("queued-messages")
+                .accessibility_id("tuka.chat.queue")
+                .role(Role::List)
+                .aria_label("待发送消息队列，当前任务结束后按顺序发送")
+                .w_full()
+                .max_w(px(780.))
+                .mx_auto()
+                .px_6()
+                .pb_1()
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .gap_1();
+            queue_strip =
+                queue_strip.child(div().text_xs().text_color(theme.muted_foreground).child(
+                    format!(
+                        "待发送（{}）· {}",
+                        queued_messages.len(),
+                        if self.message_queue.is_paused(&self.current_vm.session_id) {
+                            "已暂停，点击发送继续"
+                        } else {
+                            "当前任务结束后依次执行"
+                        }
+                    ),
+                ));
+            for message in queued_messages {
+                let id = message.id;
+                let sid = self.current_vm.session_id.clone();
+                let remove_sid = sid.clone();
+                let request = &message.request;
+                let attachment_count = request.images.len() + request.files.len();
+                let preview: String = request.message.chars().take(96).collect();
+                let suffix = if request.message.chars().count() > 96 {
+                    "…"
+                } else {
+                    ""
+                };
+                let attachments = if attachment_count > 0 {
+                    format!(" · {attachment_count} 个附件")
+                } else {
+                    String::new()
+                };
+                let running = self.current_vm.running;
+                queue_strip = queue_strip.child(
+                    h_flex()
+                        .id(("queued-message", id))
+                        .role(Role::ListItem)
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("{preview}{suffix}{attachments}")),
+                        )
+                        .child(
+                            Button::new(("send-queued", id))
+                                .ghost()
+                                .xsmall()
+                                .accessibility_label(if running {
+                                    "立即发送此消息以引导当前任务"
+                                } else {
+                                    "继续发送消息队列"
+                                })
+                                .icon(Icon::new(IconName::ArrowUp).xsmall())
+                                .tooltip(if message.sending {
+                                    "正在发送…"
+                                } else if running && attachment_count > 0 {
+                                    "实时引导暂不支持附件，将在任务结束后发送"
+                                } else if running {
+                                    "立即发送，实时引导当前任务"
+                                } else {
+                                    "继续发送队列"
+                                })
+                                .disabled(
+                                    message.sending
+                                        || self.session_loading
+                                        || (running && attachment_count > 0),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.current_vm.running {
+                                        this.steer_queued_message(sid.clone(), id, cx);
+                                    } else {
+                                        this.message_queue.resume(&sid);
+                                        this.send_next_queued_message(sid.clone(), cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(("remove-queued", id))
+                                .ghost()
+                                .xsmall()
+                                .accessibility_label("移除排队消息")
+                                .tooltip("移除排队消息")
+                                .icon(Icon::new(IconName::X).xsmall())
+                                .disabled(message.sending)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.message_queue.remove(&remove_sid, id);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            root = root.child(queue_strip);
+        }
+
         // Human-in-the-Loop pending question panel docked above composer
         if let Some(pending_q) = self.pending_questions.get(&self.current_vm.session_id) {
             if let Some(draft) = self.question_drafts.get(&pending_q.request_id) {
@@ -6808,9 +7213,7 @@ impl TukaApp {
                         q_ent1.update(cx, |this, cx| this.select_question_tab(idx, cx));
                     }),
                     on_toggle_option: Rc::new(move |qid, label, cx| {
-                        q_ent2.update(cx, |this, cx| {
-                            this.toggle_question_option(qid, label, cx)
-                        });
+                        q_ent2.update(cx, |this, cx| this.toggle_question_option(qid, label, cx));
                     }),
                     on_submit: Rc::new(move |cx| {
                         q_ent3.update(cx, |this, cx| this.submit_current_question(cx));
@@ -8733,6 +9136,7 @@ impl Render for TukaApp {
                 }
             }))
             .child(self.render_top_chrome(cx))
+            .child(self.render_control_banner(cx))
             .child(main_area);
 
         if let Some(viewer) = &self.image_viewer {

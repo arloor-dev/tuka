@@ -33,7 +33,7 @@ func TestNewSkillToolsetLoadsBundledSkills(t *testing.T) {
 	if !slices.Equal(names, wantNames) {
 		t.Fatalf("built-in skill names = %v, want %v", names, wantNames)
 	}
-	toolset, err := newSkillToolset(context.Background(), builtin, nil, []tool.Tool{namedTool{name: "inspect_image"}})
+	toolset, err := newSkillToolset(context.Background(), builtin, []tool.Tool{namedTool{name: "inspect_image"}})
 	if err != nil {
 		t.Fatalf("newSkillToolset: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestSkillToolsetExposesDeclaredAdditionalTools(t *testing.T) {
 			Metadata:    map[string]string{additionalToolsMetadataKey: "inspect_image, missing_tool, inspect_image"},
 		},
 	}}
-	toolset, err := newSkillToolset(context.Background(), source, nil, []tool.Tool{
+	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{
 		namedTool{name: "zeta_tool"},
 		namedTool{name: "inspect_image"},
 		namedTool{name: "load_skill"},
@@ -110,7 +110,7 @@ func TestSkillToolsetMergesAdditionalToolsInNameOrder(t *testing.T) {
 		{Name: "alpha", Description: "A.", Metadata: map[string]string{additionalToolsMetadataKey: "zeta_tool"}},
 		{Name: "beta", Description: "B.", Metadata: map[string]string{additionalToolsMetadataKey: "inspect_image"}},
 	}}
-	toolset, err := newSkillToolset(context.Background(), source, nil, []tool.Tool{
+	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{
 		namedTool{name: "zeta_tool"},
 		namedTool{name: "inspect_image"},
 	})
@@ -132,7 +132,7 @@ func TestSkillToolsetFallsBackToAllowedTools(t *testing.T) {
 	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
 		{Name: "wechat-messages", Description: "WeChat history.", AllowedTools: []string{"shell", "inspect_image"}},
 	}}
-	toolset, err := newSkillToolset(context.Background(), source, nil, []tool.Tool{namedTool{name: "inspect_image"}})
+	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{namedTool{name: "inspect_image"}})
 	if err != nil {
 		t.Fatalf("newSkillToolset: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestAdditionalToolHiddenUntilDeclaringSkillIsLoaded(t *testing.T) {
 		{Name: "other-skill", Description: "Other.", Metadata: map[string]string{additionalToolsMetadataKey: "zeta_tool"}},
 		{Name: "wechat-messages", Description: "WeChat history.", Metadata: map[string]string{additionalToolsMetadataKey: "inspect_image"}},
 	}}
-	toolset, err := newSkillToolset(context.Background(), source, nil, []tool.Tool{
+	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{
 		namedTool{name: "zeta_tool"},
 		namedTool{name: "inspect_image"},
 	})
@@ -217,7 +217,7 @@ func TestFailedLoadSkillDoesNotExposeAdditionalTool(t *testing.T) {
 	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
 		{Name: "wechat-messages", Description: "WeChat history.", Metadata: map[string]string{additionalToolsMetadataKey: "inspect_image"}},
 	}}
-	toolset, err := newSkillToolset(context.Background(), source, nil, []tool.Tool{namedTool{name: "inspect_image"}})
+	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{namedTool{name: "inspect_image"}})
 	if err != nil {
 		t.Fatalf("newSkillToolset: %v", err)
 	}
@@ -263,7 +263,7 @@ func TestAdditionalToolAppearsAndRunsAfterLoadSkillInADKLoop(t *testing.T) {
 	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
 		{Name: "wechat-messages", Description: "WeChat history.", Metadata: map[string]string{additionalToolsMetadataKey: "inspect_image"}},
 	}}
-	toolset, err := newSkillToolset(context.Background(), source, nil, []tool.Tool{namedTool{name: "inspect_image"}})
+	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{namedTool{name: "inspect_image"}})
 	if err != nil {
 		t.Fatalf("newSkillToolset: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestAdditionalToolAppearsAndRunsAfterLoadSkillInADKLoop(t *testing.T) {
 			t.Fatal(runErr)
 		}
 	}
-	restoredToolset, err := newSkillToolset(context.Background(), source, nil, []tool.Tool{namedTool{name: "inspect_image"}})
+	restoredToolset, err := newSkillToolset(context.Background(), source, []tool.Tool{namedTool{name: "inspect_image"}})
 	if err != nil {
 		t.Fatalf("restore newSkillToolset: %v", err)
 	}

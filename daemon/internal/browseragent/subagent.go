@@ -6,13 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/hitl"
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"go.opentelemetry.io/otel"
@@ -43,6 +47,12 @@ const (
 
 const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，专门通过 agent_browser 工具操作用户的本地浏览器，并将精炼结果回报给主代理。你的全部中间操作和网页快照都隔离在子代理上下文中，主代理只看到你的最终总结。
 
+任务范围与结束条件：
+- 只完成委派的核心目标。查询一个条目，不扩展为遍历整站、检查无关标签页或测试操控工具。当前页面已包含目标标识和所需字段时优先读取，证据足够就返回；执行修改后核验结果再结束，不追加无关操作。
+- 原值、历史或 diff 不可见时明确说明，不能把未要求的调查变成必做任务。区分已确认事实、局部状态和未核实部分。
+- 同一目标连续两次操作未产生预期变化，应停止重复，换一种有依据的方法；若不影响回答，直接交付已有结果。仍阻塞核心目标时，直接汇报阻塞和已确认结果。
+- 只读查看时，不要填表、提交、刷新或切换开关来测试工具是否有效；先核对元素标签、用途和操作副作用。
+
 操作规范：
 1. 宿主已自动启动或附着到目标浏览器（默认用户档案下的 Microsoft Edge，未安装时回退 Google Chrome）并绑定持久化 WebSocket CDP 会话。调用 agent_browser 时只需传子命令与参数，不要传 --session、--cdp、--pin-tab、--no-pin-tab、--profile、--executable-path，也不要执行 close/connect/install。
 2. 标准交互循环：
@@ -54,6 +64,10 @@ const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，�
    - 页面变化后重新执行 ["snapshot", "-i"] 获取最新 @eN 引用
    - 提取内容：["get", "text", "<sel>"]、["get", "url"]、["get", "title"]、["read"] 或 ["eval", "<js>"]
    - CDP 可在后台正常读写 DOM 和交互，无需浏览器窗口一直保持在前台（仅人工登录/2FA 时需要用户可见）。
+   - 滚动前先区分整页与弹窗、侧栏、嵌套列表。整页使用 ["scroll", "down", "300"]；局部区域先从当前 DOM/截图确定真实可滚动容器，再使用 ["scroll", "down", "300", "--selector", "<已验证的容器 CSS 选择器>"]，不要反复滚动 window 来寻找嵌套列表内容。可检查容器的 overflow、scrollHeight/clientHeight、scrollTop；不能仅凭子条目可见就把它当作滚动容器。
+   - 浏览器 scroll 使用 up/down/left/right 和正数 CSS 像素距离；DOM scrollBy/CDP mouse wheel 的 dy>0 向下查看、dy<0 向上查看，与 macOS 原生 Quartz 符号相反。CDP/DOM 滚动不经过系统滚轮事件链，不按 macOS“自然滚动”或 Mos 设置取反。目标元素已存在时可使用 ["scrollintoview", "<选择器或最新 @eN>"]。
+   - 对只响应 wheel 的自绘区域，先用 ["mouse", "move", "<x>", "<y>"] 将 CDP 指针移入目标区域（CSS 视口坐标），再用 ["mouse", "wheel", "300"]；不要假定上次鼠标位置仍在该容器。iframe 内先切换到对应 frame。
+   - 先小幅试滚并等待动画/懒加载稳定，再比较目标容器 scrollTop、可见条目或截图；命令成功不等于目标容器移动，嵌套容器滚动也不一定改变 window.scrollY。没有变化时检查容器选择、边界、遮挡或自定义滚动实现并调整方式，不重复相同无效命令；刷新快照后使用最新引用。
 3. 视觉检查（原生直看 + 局部放大）：
    - 调用 ["screenshot"]、["screenshot", "--annotate"] 或针对局部容器的 ["screenshot", "<css选择器>"] 后，最新截图会自动附在下一轮模型上下文中供你直接查看（仅当轮可见，以保持前缀缓存；无需对刚拍的截图重复调用 inspect_image）。看图后请立即把关键视觉状态与坐标记录到本轮回复或工具参数中。
    - 标准视口截图会附带 CSS viewport 宽高与 DPR；浏览器鼠标/拖拽坐标统一使用 CSS 视口坐标，不要直接拿高清截图物理像素坐标去点。
@@ -70,6 +84,9 @@ const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，�
 
 // ToolConfig wires dependencies for the main-agent browser_agent tool.
 type ToolConfig struct {
+	WorkerExecutable string
+	ControlRuns      *controlrun.Registry
+	SessionService   session.Service
 	OnProgress       func(sessionID, invocationID, callID string, step int, action string)
 	Manager          *Manager
 	Model            adkmodel.LLM
@@ -79,12 +96,15 @@ type ToolConfig struct {
 	MaxOutputTokens  int32
 	MaxLLMCalls      int
 	Timeout          time.Duration
-	Logger           *slog.Logger
+	// RunLogDir stores durable run journals and screenshots, outside browser
+	// session cleanup. Defaults to <Manager.DataDir>/browser-runs when configured.
+	RunLogDir string
+	Logger    *slog.Logger
 }
 
 // BrowserAgentInput is the tool contract exposed to the main agent.
 type BrowserAgentInput struct {
-	Task       string `json:"task" jsonschema:"Clear browser task to delegate to the isolated browser subagent, including target goals, expected outputs, and completion criteria."`
+	Task       string `json:"task" jsonschema:"Narrow browser task: preserve the user's scope, required result and explicit stopping condition. Do not add site-wide inventories, unrelated tabs, unavailable history, or optional investigations as requirements. Return once the requested outcome is verified."`
 	URL        string `json:"url,omitempty" jsonschema:"Optional starting URL to open before performing the task."`
 	TabGroup   string `json:"tab_group,omitempty" jsonschema:"Concise intent-based browser tab group name (2-12 characters, e.g. 'PR 审查', '机票比价', '线上排查', '文档检索'). Reuse the exact same tab_group for follow-up steps of the same intent so tabs stay grouped together, and use a distinct tab_group for a different intent so unrelated tasks stay in separate tab groups."`
 	Headed     *bool  `json:"headed,omitempty" jsonschema:"Show a visible browser window when launching a fallback browser (defaults to true). Set false only when headless execution is explicitly needed. Ignored when attaching to an already-running browser window."`
@@ -95,22 +115,31 @@ type BrowserAgentInput struct {
 
 // BrowserAgentOutput is the compact result returned to the main agent.
 type BrowserAgentOutput struct {
-	Summary     string   `json:"summary"`
-	Browser     string   `json:"browser"`
-	Profile     string   `json:"profile"`
-	Mode        string   `json:"mode"`
-	TabGroup    string   `json:"tab_group,omitempty"`
+	Summary           string                            `json:"summary"`
+	Browser           string                            `json:"browser"`
+	Profile           string                            `json:"profile"`
+	Mode              string                            `json:"mode"`
+	TabGroup          string                            `json:"tab_group,omitempty"`
 	CurrentURL        string                            `json:"current_url,omitempty"`
 	PageTitle         string                            `json:"page_title,omitempty"`
 	Steps             int                               `json:"steps"`
 	Screenshots       []string                          `json:"screenshots,omitempty"`
 	ScreenshotDetails []subagentvision.ScreenshotRecord `json:"screenshot_details,omitempty"`
 	Closed            bool                              `json:"closed,omitempty"`
-	Partial     bool     `json:"partial,omitempty"`
-	StopReason  string   `json:"stop_reason,omitempty"`
+	Partial           bool                              `json:"partial,omitempty"`
+	StopReason        string                            `json:"stop_reason,omitempty"`
+	RunID             string                            `json:"run_id,omitempty"`
+	TracePath         string                            `json:"trace_path,omitempty"`
+	SessionError      string                            `json:"session_error,omitempty"`
+	SubagentAppName   string                            `json:"subagent_app_name,omitempty"`
+	SubagentSessionID string                            `json:"subagent_session_id,omitempty"`
+	TraceError        string                            `json:"trace_error,omitempty"`
 }
 
 type subagentService struct {
+	workerExecutable string
+	controlRuns      *controlrun.Registry
+	sessions         session.Service
 	onProgress       func(sessionID, invocationID, callID string, step int, action string)
 	manager          *Manager
 	model            adkmodel.LLM
@@ -120,6 +149,7 @@ type subagentService struct {
 	maxOutputTokens  int32
 	maxLLMCalls      int
 	timeout          time.Duration
+	runLogDir        string
 	logger           *slog.Logger
 }
 
@@ -140,6 +170,9 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 			Detail:    "subagent model is required",
 		}
 	}
+	if cfg.SessionService == nil {
+		return nil, fmt.Errorf("%s: session service is required", ToolName)
+	}
 	if cfg.MaxOutputTokens <= 0 {
 		cfg.MaxOutputTokens = defaultSubagentMaxTokens
 	}
@@ -152,8 +185,20 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	if strings.TrimSpace(cfg.ModelName) == "" {
+		cfg.ModelName = cfg.Model.Name()
+	}
+	if cfg.RunLogDir == "" && cfg.Manager.cfg.DataDir != "" {
+		cfg.RunLogDir = filepath.Join(cfg.Manager.cfg.DataDir, "browser-runs")
+	}
+	if cfg.RunLogDir == "" {
+		return nil, fmt.Errorf("%s: persistent run log directory is required", ToolName)
+	}
 
 	svc := &subagentService{
+		workerExecutable: cfg.WorkerExecutable,
+		controlRuns:      cfg.ControlRuns,
+		sessions:         cfg.SessionService,
 		onProgress:       cfg.OnProgress,
 		manager:          cfg.Manager,
 		model:            cfg.Model,
@@ -163,12 +208,14 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 		maxOutputTokens:  cfg.MaxOutputTokens,
 		maxLLMCalls:      cfg.MaxLLMCalls,
 		timeout:          cfg.Timeout,
+		runLogDir:        cfg.RunLogDir,
 		logger:           cfg.Logger,
 	}
 
 	return functiontool.New(functiontool.Config{
 		Name: ToolName,
 		Description: "Delegate browser automation tasks (opening live web pages, interacting with UI elements, reading JS-rendered content, form filling, authenticated browsing, frontend debugging, or capturing screenshots) to an isolated browser subagent powered by agent-browser. " +
+			"Preserve the user's scope and define when to stop. Use verified findings first; continue only for an unmet user requirement with new information or a materially different approach. " +
 			"By default it controls Microsoft Edge using the user's profile, automatically falling back to Google Chrome if Edge is not installed. " +
 			"Always pass a concise intent-based tab_group name (reusing the same tab_group for follow-ups of the same intent, and choosing a distinct tab_group for a different intent) so managed tabs are organized into separate named tab groups rather than mixed into one group. " +
 			"All accessibility snapshots, DOM outputs, and multi-step navigation stay isolated inside the subagent context; only a concise summary and current page metadata are returned.",
@@ -178,6 +225,7 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 }
 
 func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (output BrowserAgentOutput, err error) {
+	started := time.Now()
 	if toolCtx == nil {
 		return output, &tools.ToolError{
 			Code:      tools.ErrorInvalidArgument,
@@ -214,6 +262,29 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	}
 	groupSpec := resolveTabGroup(input.TabGroup, task, startURL)
 
+	var lease *controlrun.Lease
+	if s.controlRuns != nil {
+		lease, err = s.controlRuns.Begin(toolCtx, toolCtx.UserID(), toolCtx.SessionID(), ToolName, "浏览器 · "+groupSpec.Title)
+		if err != nil {
+			return output, err
+		}
+		defer func() {
+			finishErr := err
+			if finishErr == nil && output.Partial {
+				finishErr = controlrun.ErrPartial
+				if output.StopReason == "timeout" {
+					finishErr = context.DeadlineExceeded
+				}
+			}
+			lease.Finish(finishErr)
+		}()
+		// Tool contexts do not support WithAgentContext (ADK returns nil).
+		// WithDelta preserves tool identity/actions while binding lease cancellation.
+		leaseCtx := lease.Context()
+		toolCtx = toolCtx.WithDelta(&agent.CommonContextDelta{
+			InvocationContextDelta: &agent.InvocationContextDelta{Context: &leaseCtx},
+		})
+	}
 	runCtx, cancel := context.WithTimeout(toolCtx, s.timeout)
 	defer cancel()
 
@@ -234,6 +305,39 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		parentSessionID = "default"
 	}
 
+	extensionControlled := false
+	// Lease control before session setup so a previously revoked relay cannot
+	// reconnect silently, and all exit paths confirm cleanup before Finish.
+	if lease != nil && s.manager.relay != nil && s.manager.relay.Connected() {
+		var revokeOnce sync.Once
+		revokeDone := make(chan struct{})
+		var revokeErr error
+		revoke := func() {
+			revokeOnce.Do(func() {
+				defer close(revokeDone)
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cleanupCancel()
+				revokeErr = s.manager.relay.SetControl(cleanupCtx, false)
+			})
+		}
+		stopRevoke := context.AfterFunc(runCtx, revoke)
+		defer func() {
+			stopRevoke()
+			revoke()
+			<-revokeDone
+			if revokeErr != nil {
+				lease.CleanupFailed(revokeErr)
+				err = errors.Join(err, revokeErr)
+			}
+		}()
+		grantCtx, grantCancel := context.WithTimeout(runCtx, 8*time.Second)
+		grantErr := s.manager.relay.SetControl(grantCtx, true)
+		grantCancel()
+		if grantErr != nil {
+			return output, grantErr
+		}
+		extensionControlled = true
+	}
 	headless := input.Headed != nil && !*input.Headed
 	sess, abBin, err := s.manager.EnsureSession(runCtx, userID, parentSessionID, SessionRequest{
 		Browser:  input.Browser,
@@ -244,11 +348,105 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		return output, err
 	}
 
+	if lease != nil && sess.Mode == ModeExtension && !extensionControlled {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		cleanupErr := s.manager.relay.SetControl(cleanupCtx, false)
+		cleanupCancel()
+		if cleanupErr != nil {
+			lease.CleanupFailed(cleanupErr)
+			return output, cleanupErr
+		}
+		return output, fmt.Errorf("浏览器扩展刚恢复连接，尚未开始操作；请重新调用以获取新的控制权")
+	}
+	if lease != nil {
+		lease.Progress(0, "", sess.Spec.Kind+" · "+groupSpec.Title)
+		if sess.Mode != ModeExtension {
+			defer func() {
+				// Successful sequential commands have already drained. Preserve an idle
+				// direct-CDP connection; interruption requires stopping its daemon too.
+				if runCtx.Err() == nil && err == nil && !output.Partial {
+					return
+				}
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cleanupCancel()
+				if closeErr := s.manager.cfg.closeABSession(cleanupCtx, abBin, sess.ABSession, cleanBrowserEnv(s.manager.cfg.getenv)); closeErr != nil {
+					lease.CleanupFailed(closeErr)
+					err = errors.Join(err, closeErr)
+				}
+			}()
+		}
+	}
 	releaseRunSlot, lockErr := s.manager.acquireRunSlot(runCtx, sess.ABSession)
 	if lockErr != nil {
 		return output, contextErr(ToolName, lockErr)
 	}
 	defer releaseRunSlot()
+	var (
+		stepMu            sync.Mutex
+		steps             int
+		screenshots       []string
+		screenshotDetails []subagentvision.ScreenshotRecord
+		recentSteps       []string
+	)
+
+	journal, logErr := subagentrun.New(s.runLogDir, userID, parentSessionID)
+	if logErr != nil {
+		return output, &tools.ToolError{Code: tools.ErrorUnavailable, Operation: ToolName, Detail: fmt.Sprintf("create browser run journal: %v", logErr)}
+	}
+	runCtx = context.WithValue(runCtx, subagentrun.ContextKey{}, journal)
+	journal.Record("run_start", map[string]any{
+		"started_at": started.UTC(), "setup_duration_ms": time.Since(started).Milliseconds(),
+		"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID,
+		"invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(),
+		"task": task, "url": startURL, "tab_group": groupSpec.Title,
+		"model": s.modelName, "browser": sess.Spec.Kind, "profile": sess.Spec.ProfileDir,
+		"mode": sess.Mode, "max_llm_calls": s.maxLLMCalls, "timeout_ms": s.timeout.Milliseconds(),
+	})
+	s.logger.Info("browser run journal started", "session_id", parentSessionID, "run_id", journal.ID, "trace_path", journal.Path)
+	defer func() {
+		output.RunID, output.TracePath = journal.ID, journal.Path
+		output.SubagentAppName, output.SubagentSessionID = SubagentName, journal.ID
+		// Early cancellation/error returns must retain the evidence accumulated
+		// before interruption, even when ADK discards the parent tool response.
+		stepMu.Lock()
+		output.Steps = steps
+		output.Screenshots = append([]string(nil), screenshots...)
+		output.ScreenshotDetails = append([]subagentvision.ScreenshotRecord(nil), screenshotDetails...)
+		stepMu.Unlock()
+		status := "completed"
+		if output.Partial {
+			status = "partial"
+		}
+		if err != nil {
+			status = "error"
+		}
+		if toolCtx.Err() != nil {
+			status = "cancelled"
+			if errors.Is(toolCtx.Err(), context.DeadlineExceeded) {
+				status = "timeout"
+			}
+		}
+		data := journal.Counts()
+		data["status"], data["duration_ms"], data["output"] = status, time.Since(started).Milliseconds(), output
+		if err != nil {
+			data["error"] = truncateUTF8(err.Error(), 4096)
+		}
+		if persistErr := journal.Finish(toolCtx, data); persistErr != nil {
+			output.SessionError = persistErr.Error()
+			err = errors.Join(err, fmt.Errorf("persist subagent run %s: %w", journal.ID, persistErr))
+			data["session_error"] = output.SessionError
+			s.logger.Error("subagent session incomplete", "run_id", journal.ID, "error", persistErr)
+		}
+		journal.Record("run_end", data)
+		if logErr := journal.Close(); logErr != nil {
+			output.TraceError = "browser run journal is incomplete: " + logErr.Error()
+			s.logger.Error("browser run journal incomplete", "run_id", journal.ID, "trace_path", journal.Path, "error", logErr)
+		}
+	}()
+
+	if bindErr := journal.Bind(toolCtx, s.sessions, SubagentName, map[string]any{"task": task, "model": s.modelName, "instruction": browserSubagentInstruction}); bindErr != nil {
+		return output, bindErr
+	}
 
 	if sess.Mode == ModeExtension && s.manager.relay != nil {
 		endTakeover := s.manager.relay.BeginTakeover()
@@ -264,20 +462,13 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		attribute.Bool("browser.headed", sess.Headed),
 	)
 
-	var (
-		stepMu            sync.Mutex
-		steps             int
-		screenshots       []string
-		screenshotDetails []subagentvision.ScreenshotRecord
-		recentSteps       []string
-	)
-
 	visionQueue := subagentvision.NewPendingQueue()
 
 	cliTool, err := functiontool.New(functiontool.Config{
 		Name: "agent_browser",
 		Description: "Run one agent-browser CLI command inside this subagent's bound browser session. " +
 			"Pass command and arguments as args array (for example ['open', 'https://example.com'], ['snapshot', '-i'], ['click', '@e3'], ['fill', '@e2', 'text'], ['get', 'text', 'body'], ['screenshot', '--annotate'], ['screenshot', '.preview']). " +
+			"Scroll a nested pane with ['scroll', 'down', '300', '--selector', '<verified scrollable container>']; use a positive CSS-pixel amount with up/down/left/right and verify that pane's scroll position or visible rows changed. Browser/CDP scrolling does not use macOS Quartz delta signs or Natural scrolling preferences. " +
 			"Screenshots are attached directly to your next turn (ephemerally) along with viewport coordinate metadata.",
 	}, func(ctx agent.Context, cliInput SubagentCLIInput) (SubagentCLIOutput, error) {
 		if toolCtx.Err() != nil {
@@ -291,6 +482,10 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		shotSeq := steps
 		stepMu.Unlock()
 
+		if lease != nil && len(cliInput.Args) > 0 {
+			target := ""
+			lease.Progress(shotSeq, truncateUTF8(cliInput.Args[0], 40), target)
+		}
 		if s.onProgress != nil && len(cliInput.Args) > 0 {
 			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, truncateUTF8(cliInput.Args[0], 40))
 		}
@@ -329,8 +524,8 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	}
 
 	subTools := []adktool.Tool{cliTool}
-	if sess.ScreenshotDir != "" {
-		cropTool, cropErr := subagentvision.NewCropTool(sess.ScreenshotDir, visionQueue, func(cropPath string) {
+	if journal.ScreenshotDir != "" {
+		cropTool, cropErr := subagentvision.NewCropTool(journal.ScreenshotDir, visionQueue, func(cropPath string) {
 			w, h, _ := subagentvision.ImageDimensions(cropPath)
 			stepMu.Lock()
 			screenshots = append(screenshots, cropPath)
@@ -368,6 +563,10 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		if s.steer != nil {
 			allSteers, freshSteers := s.steer.ConsumeForInvocation(userID, parentSessionID, subSteerKey, ToolName)
 			if len(freshSteers) > 0 {
+				if err := journal.Input(ctx, "user_steer", freshSteers); err != nil {
+					return nil, err
+				}
+				journal.Record("user_steer", map[string]any{"messages": freshSteers})
 				stepMu.Lock()
 				for _, m := range freshSteers {
 					recentSteps = appendBounded(recentSteps, fmt.Sprintf("[user_steer] %s", truncateUTF8(m.Text, 240)), maxRecentStepRecords)
@@ -379,13 +578,16 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			}
 		}
 		if pendingImages := visionQueue.Drain(); len(pendingImages) > 0 {
+			if err := journal.Images(ctx, pendingImages); err != nil {
+				return nil, err
+			}
 			subagentvision.InjectIntoRequest(req, pendingImages)
 		}
 		return nil, nil
 	}
 
-	subModel := &subagentvision.FallbackModel{Inner: s.model, Queue: visionQueue}
-	subAgent, err := llmagent.New(llmagent.Config{
+	subModel := &subagentvision.FallbackModel{Inner: &subagentrun.Model{LLM: s.model, Run: journal, Phase: "automation"}, Queue: visionQueue}
+	subConfig := llmagent.Config{
 		Name:        SubagentName,
 		Description: "Isolated browser automation subagent using agent-browser.",
 		Instruction: browserSubagentInstruction,
@@ -396,37 +598,26 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			MaxOutputTokens: s.maxOutputTokens,
 		},
 		BeforeModelCallbacks:     []llmagent.BeforeModelCallback{beforeSubModel},
-		OnToolErrorCallbacks:     []llmagent.OnToolErrorCallback{tools.RecoverToolError},
+		BeforeToolCallbacks:      []llmagent.BeforeToolCallback{journal.BeforeTool},
+		AfterToolCallbacks:       []llmagent.AfterToolCallback{journal.AfterTool},
+		OnToolErrorCallbacks:     []llmagent.OnToolErrorCallback{journal.OnToolError, tools.RecoverToolError},
 		DisallowTransferToParent: true,
 		DisallowTransferToPeers:  true,
-	})
-	if err != nil {
-		return output, &tools.ToolError{
-			Code:      tools.ErrorUnavailable,
-			Operation: ToolName,
-			Detail:    fmt.Sprintf("failed to initialize browser subagent: %v", err),
+	}
+	subSessions := s.sessions
+	onPID := func(pid int) {
+		journal.Record("worker_start", map[string]any{"pid": pid, "executable": s.workerExecutable})
+		if lease != nil {
+			lease.PID(pid)
 		}
 	}
-
-	// Strictly isolated in-memory session service so subagent history never
-	// enters the main conversation's SQLite session or LLM prompt context.
-	subSessions := session.InMemoryService()
-	subRunner, err := runner.New(runner.Config{
-		AppName:           SubagentName,
-		Agent:             subAgent,
-		SessionService:    subSessions,
-		AutoCreateSession: true,
-	})
+	subRunner, err := agentworker.New(subConfig, s.workerExecutable, toolCtx, subSessions, onPID)
 	if err != nil {
-		return output, &tools.ToolError{
-			Code:      tools.ErrorUnavailable,
-			Operation: ToolName,
-			Detail:    fmt.Sprintf("failed to initialize browser subagent runner: %v", err),
-		}
+		return output, err
 	}
 
 	prompt := buildSubagentPrompt(task, startURL, groupSpec.Title, sess)
-	subSessionID := sess.ABSession + "-" + fmt.Sprintf("%d", time.Now().UnixNano())
+	subSessionID := journal.ID
 
 	var (
 		lastContent       *genai.Content
@@ -501,7 +692,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 
 	probeBaseCtx := runCtx
 	if probeBaseCtx.Err() != nil && toolCtx.Err() == nil {
-		probeBaseCtx = toolCtx
+		probeBaseCtx = context.WithValue(toolCtx, subagentrun.ContextKey{}, journal)
 	}
 	currentURL, pageTitle := s.probePageMeta(probeBaseCtx, sess, abBin)
 
@@ -518,7 +709,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		s.logger.Warn("browser subagent interrupted; handing off partial progress",
 			"reason", stopReason, "detail", stopDetail, "steps", totalSteps, "url", currentURL)
 		if (stopReason == "max_llm_calls_exceeded" || stopReason == "timeout") && toolCtx.Err() == nil {
-			summary = s.finalizeInterruptedSummary(toolCtx, subSessions, userID, subSessionID, stopReason, stopDetail, totalSteps, currentURL, pageTitle)
+			journal.Record("summary_start", map[string]any{"reason": stopReason})
+			summary = s.finalizeInterruptedSummary(context.WithValue(toolCtx, subagentrun.ContextKey{}, journal), subSessions, userID, subSessionID, stopReason, stopDetail, totalSteps, currentURL, pageTitle)
+			journal.Record("summary_end", map[string]any{"returned_summary": summary != ""})
 		}
 		if summary == "" {
 			summary = buildInterruptedProgressSummary(stopReason, stopDetail, totalSteps, currentURL, pageTitle, traceSnapshot, lastAssistantText)
@@ -913,15 +1106,19 @@ func (s *subagentService) finalizeInterruptedSummary(
 	defer cancel()
 
 	closeOpenSubagentCalls(finalizeCtx, subSessions, SubagentName, userID, subSessionID)
+	finalizeModel := s.model
+	if journal, ok := parentCtx.Value(subagentrun.ContextKey{}).(*subagentrun.Run); ok {
+		finalizeModel = &subagentrun.Model{LLM: s.model, Run: journal, Phase: "summary"}
+	}
 
 	finalizeAgent, err := llmagent.New(llmagent.Config{
 		Name:        SubagentName,
 		Description: "Finalize browser subagent progress summary without invoking tools.",
-		Instruction: "你是 Tuka 浏览器子代理。你的操作循环已因步数上限或超时被提前终止，现在禁止调用任何工具。请直接基于当前会话中的全部操作历史，向主代理输出精炼、结构化的阶段性进展交接报告：\n" +
+		Instruction: "你是 Tuka 浏览器子代理。你的操作循环已被运行时提前终止，现在禁止调用任何工具。请直接基于当前会话中的全部操作历史，向主代理输出精炼、结构化的阶段性进展交接报告：\n" +
 			"1. 已完成的关键操作与已确认创建的资源/数据；\n" +
 			"2. 当前停留的页面状态与进度位置；\n" +
-			"3. 尚未完成的步骤与建议主代理下一步如何继续。",
-		Model: s.model,
+			"3. 用户要求中尚未完成的事项、阻塞原因；已有结果足以回答时直接说明。不得扩展为排查无关条目，不得建议重复同样的无效操作。",
+		Model: finalizeModel,
 		Mode:  llmagent.ModeChat,
 		GenerateContentConfig: &genai.GenerateContentConfig{
 			MaxOutputTokens: s.maxOutputTokens,
@@ -1060,7 +1257,7 @@ func buildInterruptedProgressSummary(
 			b.WriteByte('\n')
 		}
 	}
-	b.WriteString("\n浏览器会话保持打开，主代理可直接基于上述状态继续调用 browser_agent 完成剩余步骤。")
+	b.WriteString("\n主代理应先核对已有结果是否满足用户要求，仅在仍有必要步骤时继续委派。")
 	return strings.TrimSpace(b.String())
 }
 

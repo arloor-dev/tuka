@@ -7,6 +7,7 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 TOOLS_DIR="$ROOT_DIR/desktop/target/bundle-tools"
 DEFAULT_CERT_NAME="Tuka Local Code Signing"
+IDENTITY_PIN="$HOME/Library/Application Support/Tuka/codesign-identity"
 INSTALL_APP=0
 INSTALL_DIR="/Applications"
 
@@ -114,7 +115,22 @@ EOF
 
 resolve_codesign_identity() {
   if [ -n "${TUKA_CODESIGN_IDENTITY:-}" ]; then
+    if [ "$TUKA_CODESIGN_IDENTITY" = "-" ]; then
+      echo "Error: ad-hoc signing is not supported; set a persistent TUKA_CODESIGN_IDENTITY." >&2
+      return 1
+    fi
     printf '%s\n' "$TUKA_CODESIGN_IDENTITY"
+    return 0
+  fi
+
+  if [ -f "$IDENTITY_PIN" ]; then
+    local pinned_sha1
+    pinned_sha1="$(cat "$IDENTITY_PIN")"
+    if ! security find-identity -p codesigning 2>/dev/null | grep -Fq "$pinned_sha1"; then
+      echo "Error: pinned signing identity is missing. Restore its certificate and private key; refusing to create a replacement." >&2
+      return 1
+    fi
+    printf '%s\n' "$pinned_sha1"
     return 0
   fi
 
@@ -124,9 +140,25 @@ resolve_codesign_identity() {
     return 0
   fi
 
-  echo "Warning: falling back to ad-hoc codesign (-); macOS Accessibility/Screen Recording TCC grants will reset on every rebuild." >&2
-  printf '%s\n' "-"
+  echo "Error: persistent signing identity unavailable. Restore the existing keychain certificate/private key or set TUKA_CODESIGN_IDENTITY; refusing ad-hoc signing." >&2
+  return 1
 }
+
+SIGN_IDENTITY="$(resolve_codesign_identity)"
+# Pin the resolved certificate hash, not a name which may match a replacement.
+RESOLVED_IDENTITY="$(security find-identity -p codesigning 2>/dev/null | awk -v identity="$SIGN_IDENTITY" '$2 == identity || index($0, "\"" identity "\"") {print $2; exit}')"
+if [ -z "$RESOLVED_IDENTITY" ]; then
+  echo "Error: code signing identity could not be resolved to a certificate hash." >&2
+  exit 1
+fi
+if [ -f "$IDENTITY_PIN" ] && [ "$(cat "$IDENTITY_PIN")" != "$RESOLVED_IDENTITY" ]; then
+  echo "Error: signing identity differs from $IDENTITY_PIN; restore the original identity to preserve TCC grants." >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$IDENTITY_PIN")"
+printf '%s\n' "$RESOLVED_IDENTITY" > "$IDENTITY_PIN"
+chmod 600 "$IDENTITY_PIN"
+SIGN_IDENTITY="$RESOLVED_IDENTITY"
 
 echo "[1/5] Building bundled ripgrep (without Homebrew library dependencies)..."
 cargo install ripgrep --version 15.1.0 --locked --no-default-features --root "$TOOLS_DIR"
@@ -185,7 +217,6 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-SIGN_IDENTITY="$(resolve_codesign_identity)"
 echo "Signing $APP_DIR with identity: $SIGN_IDENTITY"
 for binary in tukad mac-ctl rg; do
   codesign --force --sign "$SIGN_IDENTITY" --identifier "com.arloor.tuka.$binary" "$APP_DIR/Contents/MacOS/$binary"
@@ -193,14 +224,15 @@ done
 codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
-if [ "$SIGN_IDENTITY" != "-" ]; then
-  DESIGNATED_REQ="$(codesign -d -r- "$APP_DIR" 2>&1 || true)"
+# Validate every TCC-relevant executable, including the worker (tukad).
+for signed_path in "$APP_DIR" "$APP_DIR/Contents/MacOS/tukad" "$APP_DIR/Contents/MacOS/mac-ctl"; do
+  DESIGNATED_REQ="$(codesign -d -r- "$signed_path" 2>&1)"
   if printf '%s\n' "$DESIGNATED_REQ" | grep -q 'cdhash H"'; then
-    echo "Error: expected stable certificate-based designated requirement, got cdhash requirement:" >&2
+    echo "Error: unstable designated requirement for $signed_path:" >&2
     printf '%s\n' "$DESIGNATED_REQ" >&2
     exit 1
   fi
-fi
+done
 
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/rg" --version
 touch "$APP_DIR"

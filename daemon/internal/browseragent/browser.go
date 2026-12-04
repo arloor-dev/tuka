@@ -57,6 +57,7 @@ type BrowserSpec struct {
 
 // ManagerConfig configures browser discovery and session lifecycle.
 type ManagerConfig struct {
+	OnTakeover func()
 	// PreferredBrowser is "auto" (default: Edge then Chrome), "edge", or "chrome".
 	PreferredBrowser string
 	// ExecutablePath overrides browser binary auto-discovery when non-empty.
@@ -220,6 +221,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 	}
 	if cfg.EnableRelay {
 		relay, err := startCDPRelay(relayConfig{
+			OnTakeover:          cfg.OnTakeover,
 			Addr:                cfg.RelayAddr,
 			DataDir:             cfg.DataDir,
 			Logger:              cfg.Logger,
@@ -1354,8 +1356,14 @@ func defaultConnectSession(ctx context.Context, abBin, abSession, wsURL string, 
 }
 
 func defaultCloseABSession(ctx context.Context, abBin, abSession string, env []string) error {
-	_, err := defaultRunCLICommand(ctx, abBin, []string{"--session", abSession, "close"}, "", env)
-	return err
+	result, err := defaultRunCLICommand(ctx, abBin, []string{"--session", abSession, "close"}, "", env)
+	if err != nil {
+		return err
+	}
+	if result.TimedOut || result.ExitCode != 0 {
+		return fmt.Errorf("agent-browser close did not confirm shutdown (exit=%d, timed_out=%v)", result.ExitCode, result.TimedOut)
+	}
+	return nil
 }
 
 // stageUserProfile copies essential authentication and preference state from a

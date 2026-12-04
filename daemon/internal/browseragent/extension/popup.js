@@ -69,3 +69,12 @@ document.getElementById("reconnect").addEventListener("click", async () => {
 });
 
 refresh();
+
+document.getElementById("takeover").addEventListener("click", async () => {
+  const btn=document.getElementById("takeover"); btn.disabled=true;
+  try {
+    await chrome.runtime.sendMessage({type:"humanTakeover"});
+    document.getElementById("hint").textContent="已请求停止。请等待 Tuka 显示‘已交给你’后再操作；交回 Agent 也在 Tuka 中进行。";
+  } catch(err) {document.getElementById("err").textContent=String(err);}
+  finally {btn.disabled=false;}
+});

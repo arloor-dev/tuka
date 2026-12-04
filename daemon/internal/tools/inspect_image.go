@@ -58,6 +58,9 @@ type InspectImageConfig struct {
 	Timeout         time.Duration
 	MaxOutputTokens int32
 	MediaReader     func(ctx context.Context, uri string) ([]byte, string, error)
+	// RunDirs permits only run screenshot images inside otherwise private
+	// app data. Other tools and non-image files retain their normal deny rules.
+	RunDirs []string
 }
 
 type inspectImageService struct {
@@ -68,6 +71,7 @@ type inspectImageService struct {
 	timeout         time.Duration
 	maxOutputTokens int32
 	mediaReader     func(ctx context.Context, uri string) ([]byte, string, error)
+	runDirs         []string
 }
 
 type loadedImage struct {
@@ -126,6 +130,7 @@ func newInspectImageService(cfg InspectImageConfig) (*inspectImageService, error
 		timeout:         timeout,
 		maxOutputTokens: maxTokens,
 		mediaReader:     cfg.MediaReader,
+		runDirs:         cfg.RunDirs,
 	}, nil
 }
 
@@ -202,15 +207,50 @@ func (s *inspectImageService) loadPath(ctx context.Context, path string) (loaded
 		return loadedImage{}, contextToolError(inspectImageName, err)
 	}
 	resolved, err := s.files.resolveExistingPath(path, inspectImageName)
+	var file *os.File
 	if err != nil {
-		return loadedImage{}, rewriteToolOperation(err, inspectImageName)
+		originalErr := err
+		// Durable subagent artifacts live under the denied app-data directory.
+		// Grant only <session>/<run>/screenshots/{shot-,crop-}* images, and use
+		// OpenInRoot so symlinks cannot escape into config, tokens, or the DB.
+		matched := false
+		for _, root := range s.runDirs {
+			rel, relErr := filepath.Rel(root, path)
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			ext := strings.ToLower(filepath.Ext(path))
+			imageExt := ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".gif"
+			if root == "" || !filepath.IsAbs(path) || relErr != nil || !filepath.IsLocal(rel) || len(parts) != 4 || parts[2] != "screenshots" ||
+				(!strings.HasPrefix(parts[3], "shot-") && !strings.HasPrefix(parts[3], "crop-")) || !imageExt {
+				continue
+			}
+			matched = true
+			file, err = os.OpenInRoot(root, rel)
+			break
+		}
+		if !matched {
+			return loadedImage{}, rewriteToolOperation(originalErr, inspectImageName)
+		}
+		resolved = path
+	} else {
+		if isSensitiveFile(resolved) {
+			return loadedImage{}, toolError(ErrorPermissionDenied, inspectImageName, "sensitive files cannot be read", nil)
+		}
+		info, statErr := os.Stat(resolved)
+		if statErr != nil {
+			return loadedImage{}, filesystemToolError(inspectImageName, "file is unavailable", statErr)
+		}
+		if !info.Mode().IsRegular() {
+			return loadedImage{}, toolError(ErrorInvalidArgument, inspectImageName, "image must be a regular file", nil)
+		}
+		file, err = os.Open(resolved)
 	}
-	if isSensitiveFile(resolved) {
-		return loadedImage{}, toolError(ErrorPermissionDenied, inspectImageName, "sensitive files cannot be read", nil)
-	}
-	info, err := os.Stat(resolved)
 	if err != nil {
-		return loadedImage{}, rewriteToolOperation(filesystemToolError(inspectImageName, "file is unavailable", err), inspectImageName)
+		return loadedImage{}, filesystemToolError(inspectImageName, "file could not be opened", err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return loadedImage{}, filesystemToolError(inspectImageName, "file is unavailable", err)
 	}
 	if !info.Mode().IsRegular() {
 		return loadedImage{}, toolError(ErrorInvalidArgument, inspectImageName, fmt.Sprintf("%q is not a regular file", path), nil)
@@ -219,11 +259,6 @@ func (s *inspectImageService) loadPath(ctx context.Context, path string) (loaded
 		return loadedImage{}, toolError(ErrorOutputLimit, inspectImageName, "image exceeds 10 MiB", nil)
 	}
 
-	file, err := os.Open(resolved)
-	if err != nil {
-		return loadedImage{}, rewriteToolOperation(filesystemToolError(inspectImageName, "file could not be opened", err), inspectImageName)
-	}
-	defer file.Close()
 	data, overflow, err := readBounded(file, s.maxBytes)
 	if err != nil {
 		if ctx.Err() != nil {

@@ -256,3 +256,34 @@ pub fn sort_json_value(val: serde_json::Value) -> serde_json::Value {
         other => other,
     }
 }
+
+/// Directional input shared by the CLI and MCP; signs belong to the controller.
+#[derive(Debug, PartialEq)]
+pub struct ScrollInput {
+    pub direction: &'static str,
+    pub amount: i32,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+impl ScrollInput {
+    pub fn parse(direction: Option<&str>, amount: Option<&str>) -> CtlResult<Self> {
+        let amount = amount.unwrap_or("120").parse::<i32>().map_err(|_| {
+            CtlError::new("invalid_argument", "amount 必须是正整数。")
+        })?;
+        // WM_MOUSE(W)HEEL carries a signed 16-bit delta per message.
+        if !(1..=32767).contains(&amount) {
+            return Err(CtlError::new("invalid_argument", "amount 必须介于 1 和 32767 之间。"));
+        }
+        // WM_MOUSEHWHEEL: positive means right (unlike Quartz horizontal input).
+        // https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousehwheel
+        let (direction, dx, dy) = match direction {
+            Some("up") => ("up", 0, amount),
+            Some("down") => ("down", 0, -amount),
+            Some("left") => ("left", -amount, 0),
+            Some("right") => ("right", amount, 0),
+            _ => return Err(CtlError::new("invalid_argument", "需要 direction：up、down、left 或 right。")),
+        };
+        Ok(Self { direction, amount, dx, dy })
+    }
+}

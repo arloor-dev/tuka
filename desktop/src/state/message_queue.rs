@@ -1,0 +1,167 @@
+use crate::api::types::RunSSERequest;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone)]
+pub struct QueuedMessage {
+    pub id: usize,
+    pub request: RunSSERequest,
+    pub sending: bool,
+}
+
+/// Desktop outbox, independent of the currently displayed session and draft.
+#[derive(Default)]
+pub struct MessageQueue {
+    messages: HashMap<String, Vec<QueuedMessage>>,
+    active: HashSet<String>,
+    paused: HashSet<String>,
+    next_id: usize,
+}
+
+impl MessageQueue {
+    pub fn push(&mut self, request: RunSSERequest) -> usize {
+        let sid = request.session_id.clone().expect("queued session");
+        self.next_id += 1;
+        let id = self.next_id;
+        self.messages.entry(sid).or_default().push(QueuedMessage {
+            id,
+            request,
+            sending: false,
+        });
+        id
+    }
+
+    pub fn messages(&self, sid: &str) -> &[QueuedMessage] {
+        self.messages.get(sid).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn next(&self, sid: &str) -> Option<usize> {
+        if self.active.contains(sid)
+            || self.is_paused(sid)
+            || self.messages(sid).iter().any(|m| m.sending)
+        {
+            return None;
+        }
+        self.messages(sid).first().map(|m| m.id)
+    }
+
+    pub fn begin(&mut self, sid: &str, id: usize) -> Option<RunSSERequest> {
+        let msg = self
+            .messages
+            .get_mut(sid)?
+            .iter_mut()
+            .find(|m| m.id == id)?;
+        if msg.sending {
+            return None;
+        }
+        msg.sending = true;
+        Some(msg.request.clone())
+    }
+
+    pub fn start_run(&mut self, sid: &str) {
+        self.active.insert(sid.to_string());
+    }
+
+    pub fn is_paused(&self, sid: &str) -> bool {
+        self.paused.contains(sid)
+    }
+
+    pub fn pause(&mut self, sid: &str) {
+        self.paused.insert(sid.to_string());
+    }
+
+    pub fn resume(&mut self, sid: &str) {
+        self.paused.remove(sid);
+    }
+
+    pub fn finish_run(&mut self, sid: &str) {
+        self.active.remove(sid);
+    }
+
+    pub fn retry(&mut self, sid: &str, id: usize) {
+        if let Some(msg) = self
+            .messages
+            .get_mut(sid)
+            .and_then(|q| q.iter_mut().find(|m| m.id == id))
+        {
+            msg.sending = false;
+        }
+    }
+
+    pub fn remove(&mut self, sid: &str, id: usize) {
+        if let Some(queue) = self.messages.get_mut(sid) {
+            queue.retain(|m| m.id != id);
+            if queue.is_empty() {
+                self.messages.remove(sid);
+                self.paused.remove(sid);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::types::AttachmentRef;
+
+    fn request(sid: &str, message: &str) -> RunSSERequest {
+        RunSSERequest {
+            session_id: Some(sid.into()),
+            project_id: None,
+            model: None,
+            message: message.into(),
+            images: vec![],
+            files: vec![],
+        }
+    }
+
+    #[test]
+    fn fifo_is_session_scoped_and_waits_for_the_entire_run() {
+        let mut q = MessageQueue::default();
+        let first = q.push(request("a", "first"));
+        let second = q.push(request("a", "second"));
+        let other = q.push(request("b", "other"));
+        assert_eq!(q.next("a"), Some(first));
+        q.begin("a", first).unwrap();
+        assert!(q.begin("a", first).is_none());
+        assert_eq!(q.next("a"), None);
+        q.start_run("a");
+        q.remove("a", first);
+        assert_eq!(q.next("a"), None); // run_finished can precede stream completion
+        assert_eq!(q.next("b"), Some(other));
+        q.finish_run("a");
+        assert_eq!(q.next("a"), Some(second));
+    }
+
+    #[test]
+    fn steering_a_later_message_preserves_order_and_failed_payloads() {
+        let mut q = MessageQueue::default();
+        let mut with_file = request("a", "analyze");
+        with_file.files.push(AttachmentRef {
+            name: "report.txt".into(),
+            mime_type: "text/plain".into(),
+            url: "tuka-media://file".into(),
+        });
+        let first = q.push(with_file);
+        let steer = q.push(request("a", "change direction"));
+        assert_eq!(q.begin("a", steer).unwrap().message, "change direction");
+        q.remove("a", steer);
+        assert_eq!(q.next("a"), Some(first));
+        let payload = q.begin("a", first).unwrap();
+        q.retry("a", first);
+        let retry = q.begin("a", first).unwrap();
+        assert_eq!(retry.message, payload.message);
+        assert_eq!(retry.files[0].url, payload.files[0].url);
+        assert_eq!(retry.session_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn stop_or_failure_pauses_automatic_sending_until_resumed() {
+        let mut q = MessageQueue::default();
+        let id = q.push(request("a", "pending"));
+        q.pause("a");
+        q.finish_run("a");
+        assert_eq!(q.next("a"), None);
+        q.resume("a");
+        assert_eq!(q.next("a"), Some(id));
+    }
+}

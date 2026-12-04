@@ -56,18 +56,7 @@ func loadBuiltinSkills(ctx context.Context, skillsDir string, required []string)
 	return preloaded, names, nil
 }
 
-func newSkillToolset(ctx context.Context, builtin skill.Source, user skill.Source, additional []tool.Tool) (tool.Toolset, error) {
-	var source skill.Source
-	switch {
-	case builtin != nil && user != nil:
-		source = skill.NewMergedSource(builtin, user)
-	case builtin != nil:
-		source = builtin
-	case user != nil:
-		source = user
-	default:
-		return nil, fmt.Errorf("at least one skill source is required")
-	}
+func newSkillToolset(ctx context.Context, source skill.Source, additional []tool.Tool) (tool.Toolset, error) {
 	result, err := skilltoolset.New(ctx, skilltoolset.Config{Source: source})
 	if err != nil {
 		return nil, fmt.Errorf("create skill toolset: %w", err)

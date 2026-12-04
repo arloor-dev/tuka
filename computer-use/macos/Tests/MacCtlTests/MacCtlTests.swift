@@ -92,7 +92,10 @@ import Testing
 
     let listResp = await McpServer.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
     let tools = (listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
-    #expect(tools?.count == 9)
+    #expect(tools?.count == 10)
+    let show = tools?.first { $0["name"] as? String == "mac_show" }
+    let showProperties = (show?["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
+    for key in ["windowId", "app", "pid", "title", "restoreFocus"] { #expect(showProperties?[key] != nil) }
 
     let docResp = await McpServer.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mac_doctor","arguments":{}}}"#)
     let docResult = docResp?["result"] as? [String: Any]
@@ -305,16 +308,16 @@ import Testing
 }
 
 @Test func doctorReportsStaleSignatureGuidanceWhenPermissionsMissing() {
-    let ok = Permissions.doctor(screenRecording: true, accessibility: true, macOSVersion: "15.7")
+    let ok = Permissions.doctor(screenRecording: true, accessibility: true, screenLocked: false, macOSVersion: "15.7")
     #expect(ok.ok)
     #expect(ok.hints.isEmpty)
 
-    let missingAx = Permissions.doctor(screenRecording: true, accessibility: false, macOSVersion: "15.7")
+    let missingAx = Permissions.doctor(screenRecording: true, accessibility: false, screenLocked: false, macOSVersion: "15.7")
     #expect(!missingAx.ok)
     #expect(missingAx.hints.contains { $0.contains("辅助功能") })
     #expect(missingAx.hints.contains { $0.contains("TCC") && $0.contains("「-」") })
 
-    let missingBoth = Permissions.doctor(screenRecording: false, accessibility: false, macOSVersion: "15.7")
+    let missingBoth = Permissions.doctor(screenRecording: false, accessibility: false, screenLocked: false, macOSVersion: "15.7")
     #expect(!missingBoth.ok)
     #expect(missingBoth.hints.count == 3)
     let formatted = OutputFormatter.formatDoctor(missingBoth)

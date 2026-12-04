@@ -118,8 +118,10 @@ public enum Engine {
         doubleClick: Bool = false,
         options: ActionOptions = ActionOptions()
     ) async throws -> ActionResult {
+        try Permissions.requireUnlockedSession()
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
+        try requireVisible(win)
 
         var usedMode: ExecutionMode = .ax
         var restored = false
@@ -135,7 +137,10 @@ public enum Engine {
                 rightButton: rightButton,
                 doubleClick: doubleClick
             )
-            if !rightButton && !doubleClick && options.mode != .activate {
+            if !rightButton && !doubleClick && options.mode == .background,
+               Accessibility.selectRow(containing: element) {
+                detail = "AXSelect \(node.ref)"
+            } else if !rightButton && !doubleClick && options.mode == .auto {
                 if Accessibility.performPress(element: element) {
                     usedMode = .ax
                     detail = "AXPress \(node.ref) (\(node.role) \(node.title ?? node.description ?? ""))"
@@ -180,8 +185,9 @@ public enum Engine {
                 rightButton: rightButton,
                 doubleClick: doubleClick
             )
+            // Background bypasses AXPress, but verified AX row selection is safe in both modes.
             if !rightButton && !doubleClick && options.mode != .activate,
-               let hitDesc = Accessibility.performPressAt(window: win, rx: rx, ry: ry)
+               let hitDesc = Accessibility.performPressAt(window: win, rx: rx, ry: ry, rowsOnly: options.mode == .background)
             {
                 usedMode = .ax
                 restored = false
@@ -223,8 +229,10 @@ public enum Engine {
         text: String,
         options: ActionOptions = ActionOptions()
     ) async throws -> ActionResult {
+        try Permissions.requireUnlockedSession()
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
+        try requireVisible(win)
         let (node, element) = try Accessibility.resolveRef(ref, window: win)
         CursorOverlayClient.notifyFill(
             window: win,
@@ -274,8 +282,10 @@ public enum Engine {
         combo: String,
         options: ActionOptions = ActionOptions()
     ) async throws -> ActionResult {
+        try Permissions.requireUnlockedSession()
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
+        try requireVisible(win)
         CursorOverlayClient.notifyKey(window: win, combo: combo)
         let (m, r) = try EventInjector.sendKey(
             window: win,
@@ -300,8 +310,10 @@ public enum Engine {
         text: String,
         options: ActionOptions = ActionOptions()
     ) async throws -> ActionResult {
+        try Permissions.requireUnlockedSession()
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
+        try requireVisible(win)
         CursorOverlayClient.notifyType(window: win)
         let (m, r) = try EventInjector.sendType(
             window: win,
@@ -325,19 +337,20 @@ public enum Engine {
         selector: WindowSelector,
         rx: Double,
         ry: Double,
-        dx: Int32,
-        dy: Int32,
+        input: ScrollInput,
         options: ActionOptions = ActionOptions()
     ) async throws -> ActionResult {
+        try Permissions.requireUnlockedSession()
+        let dx = input.dx, dy = input.dy
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
+        try requireVisible(win)
         CursorOverlayClient.notifyScroll(window: win, rx: rx, ry: ry, dx: dx, dy: dy)
         let (m, r) = try EventInjector.sendScroll(
             window: win,
             rx: rx,
             ry: ry,
-            dx: dx,
-            dy: dy,
+            input: input,
             mode: options.mode,
             restoreFocus: options.restoreFocus
         )
@@ -347,10 +360,22 @@ public enum Engine {
             action: "scroll",
             mode: m,
             window: win,
-            detail: "scroll rel(\(Int(rx)), \(Int(ry))) dx=\(dx) dy=\(dy)",
+            detail: "scroll rel(\(Int(rx)), \(Int(ry))) direction=\(input.direction.rawValue) amount=\(input.amount) gesture=phased",
             restoredFocus: r,
             screenshotPath: shotPath
         )
+    }
+
+    static func requireVisible(_ window: WindowInfo) throws {
+        if window.isHidden {
+            throw MacCtlError("app_hidden", "应用已隐藏；请先运行 show --app \"\(window.appName)\"。")
+        }
+        if window.isMinimized {
+            throw MacCtlError("window_minimized", "窗口已最小化；请先运行 show --window \(window.windowId)。")
+        }
+        if !window.isOnScreen {
+            throw MacCtlError("window_offscreen", "窗口离屏（托盘或其他 Space）；请先运行 show --window \(window.windowId) 或 show --app \"\(window.appName)\"。")
+        }
     }
 
     private static func postActionWaitAndCapture(

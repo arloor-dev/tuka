@@ -140,20 +140,25 @@ public enum ScreenCapture {
             throw MacCtlError("capture_failed", "screencapture 退出码 \(proc.terminationStatus): \(errMsg)")
         }
 
-        guard let source = CGImageSourceCreateWithURL(tmp as CFURL, nil),
+        return try decodeCapture(at: tmp, targetSize: targetSize)
+    }
+
+    static func decodeCapture(at url: URL, targetSize: RectDTO?) throws -> CGImage {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let raw = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else {
             throw MacCtlError("capture_decode_failed", "无法解码截屏 PNG。")
         }
 
-        if let targetSize {
-            let tw = max(1, Int(targetSize.w.rounded()))
-            let th = max(1, Int(targetSize.h.rounded()))
-            if raw.width != tw || raw.height != th {
-                return resizeImage(raw, width: tw, height: th) ?? raw
-            }
+        // CGImageSource is lazy: deleting tmp before the returned CGImage is
+        // decoded leaves Retina encoding with a missing backing file. Logical
+        // resizing happened to materialize it; Retina must own its pixels too.
+        let width = targetSize.map { max(1, Int($0.w.rounded())) } ?? raw.width
+        let height = targetSize.map { max(1, Int($0.h.rounded())) } ?? raw.height
+        guard let owned = resizeImage(raw, width: width, height: height) else {
+            throw MacCtlError("capture_decode_failed", "无法将截屏解码到独立的位图。")
         }
-        return raw
+        return owned
     }
 
     private static func resizeImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
@@ -303,7 +308,7 @@ public enum ScreenCapture {
         ctx.restoreGState()
     }
 
-    private static func writePNG(image: CGImage, to url: URL) throws {
+    static func writePNG(image: CGImage, to url: URL) throws {
         guard let dest = CGImageDestinationCreateWithURL(
             url as CFURL,
             UTType.png.identifier as CFString,

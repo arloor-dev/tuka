@@ -90,6 +90,8 @@ func (c *relayConn) close() {
 // chrome.debugger without any remote debugging approval dialog) to a standard
 // loopback CDP WebSocket endpoint consumed by agent-browser.
 type CDPRelay struct {
+	controlMu           sync.Mutex
+	onTakeover          func()
 	addr                string
 	token               string
 	extDir              string
@@ -110,6 +112,9 @@ type CDPRelay struct {
 	extNamedTabGroups bool
 	activeTabGroup    TabGroupSpec
 	takeoverCount     int
+	controlRevoked    bool
+	extControlLeases  bool
+	pendingControl    map[string]chan string
 	extLastSeen       time.Time
 	everConnected     bool
 	cdpConn           *relayConn
@@ -126,6 +131,7 @@ type CDPRelay struct {
 }
 
 type relayConfig struct {
+	OnTakeover          func()
 	Addr                string
 	DataDir             string
 	Logger              *slog.Logger
@@ -181,6 +187,7 @@ func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
 	}
 
 	r := &CDPRelay{
+		onTakeover:          cfg.OnTakeover,
 		addr:                boundAddr,
 		token:               token,
 		extDir:              extDir,
@@ -330,7 +337,7 @@ func (r *CDPRelay) PingExtension(ctx context.Context) error {
 	}
 
 	r.mu.RLock()
-	if r.closed || r.extConn == nil {
+	if r.closed || r.extConn == nil || r.controlRevoked {
 		r.mu.RUnlock()
 		return errors.New("browser extension not connected")
 	}
@@ -868,6 +875,19 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 				if ctrl.ID != "" {
 					r.resolvePendingPing(ctrl.ID)
 				}
+			case "human_takeover":
+				if r.onTakeover != nil {
+					r.onTakeover()
+				}
+			case "control_result":
+				r.mu.Lock()
+				if ch := r.pendingControl[ctrl.ID]; ch != nil {
+					select {
+					case ch <- ctrl.Error:
+					default:
+					}
+				}
+				r.mu.Unlock()
 			case "tab_group_result":
 				if ctrl.ID != "" {
 					r.resolvePendingTabGroup(ctrl.ID, TabGroupPrepareResult{
@@ -890,12 +910,15 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 				supportsServerPing := false
 				supportsTakeoverState := false
 				supportsNamedTabGroups := false
+				supportsControlLeases := false
 				for _, capName := range ctrl.Capabilities {
 					switch strings.ToLower(strings.TrimSpace(capName)) {
 					case "server_ping":
 						supportsServerPing = true
 					case "takeover_state":
 						supportsTakeoverState = true
+					case "control_leases":
+						supportsControlLeases = true
 					case "named_tab_groups":
 						supportsNamedTabGroups = true
 					}
@@ -909,6 +932,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 					r.extServerPing = supportsServerPing
 					r.extTakeoverState = supportsTakeoverState
 					r.extNamedTabGroups = supportsNamedTabGroups
+					r.extControlLeases = supportsControlLeases
 					if supportsTakeoverState {
 						active := r.takeoverCount > 0
 						syncTakeoverActive = &active
@@ -980,7 +1004,7 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 	}
 
 	r.mu.RLock()
-	hasExt := !r.closed && r.extConn != nil
+	hasExt := !r.closed && r.extConn != nil && !r.controlRevoked
 	r.mu.RUnlock()
 	if !hasExt {
 		http.Error(w, "browser extension not connected", http.StatusServiceUnavailable)
@@ -1041,8 +1065,9 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 		}
 		r.mu.RLock()
 		ext := r.extConn
+		revoked := r.controlRevoked
 		r.mu.RUnlock()
-		if ext == nil {
+		if ext == nil || revoked {
 			return
 		}
 		if writeErr := ext.writeText(data); writeErr != nil {

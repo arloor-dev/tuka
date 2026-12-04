@@ -1,6 +1,13 @@
 # Desktop Computer-Use (`win-ctl` / `mac-ctl`)
 
-Background-first native desktop computer-use controller (**CLI + MCP Server + Agent Skill**):
+Desktop task delegation (**standalone Skill + MCP → local daemon → isolated worker**).
+
+External agents now use `tukad computer-use run` or `tukad computer-use mcp`.
+The daemon owns model configuration, persistent sessions, run logs, device control,
+and cancellation. Each task launches `tukad --automation-worker`; the external
+agent receives a summary and evidence paths. The native controllers remain available
+for diagnostics:
+
 - **Windows (`windows/` → `bin/win-ctl.exe`)**: Native Rust binary using Win32, COM UI Automation, `PrintWindow(PW_RENDERFULLCONTENT)`, `PostMessageW`, and `SendInput` (Per-Monitor DPI v2 aware).
 - **macOS (`macos/` → `bin/mac-ctl`)**: Native Swift binary using `AXUIElement`, `ScreenCaptureKit`, and `CGEvent.postToPid`.
 
@@ -10,7 +17,7 @@ Background-first native desktop computer-use controller (**CLI + MCP Server + Ag
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-This runs unit tests, builds `bin\win-ctl.exe`, installs the Agent Skill to `%USERPROFILE%\.tuka\skills\win-computer-use\`, and runs `win-ctl doctor --pretty`.
+This runs unit tests, builds `bin\win-ctl.exe` and `bin\tukad.exe`, installs the Agent Skill to `%USERPROFILE%\.tuka\skills\win-computer-use\`, and runs `win-ctl doctor --pretty`.
 
 ### Windows MCP Server Configuration (`%USERPROFILE%\.gemini\config\mcp_config.json`)
 
@@ -18,8 +25,8 @@ This runs unit tests, builds `bin\win-ctl.exe`, installs the Agent Skill to `%US
 {
   "mcpServers": {
     "win-computer-use": {
-      "command": "C:\\Users\\<your-user>\\.tuka\\skills\\win-computer-use\\bin\\win-ctl.exe",
-      "args": ["mcp"]
+      "command": "C:\\Users\\<your-user>\\.tuka\\skills\\win-computer-use\\bin\\tukad.exe",
+      "args": ["computer-use", "mcp"]
     }
   }
 }
@@ -89,29 +96,105 @@ MAC_CTL="/Applications/Tuka.app/Contents/MacOS/mac-ctl"
 
 # Coordinate click / scroll (relative to window top-left in logical points)
 "$MAC_CTL" click --window <WID> 220 180 --wait-ms 300 --screenshot /tmp/after.png
-"$MAC_CTL" scroll --window <WID> 500 300 --dy -400
+"$MAC_CTL" scroll --window <WID> 500 300 --direction down --amount 120
 ```
 
 For `--diff`, first take a full snapshot and keep the same filtering options on subsequent calls. Changes are marked `+` (added), `~` (modified), and `-` (removed). Always use the latest `@eN` references; when the baseline is incomplete or too many references have shifted, the controller returns a full snapshot instead.
 
-## Using in Antigravity
+### Scroll direction and verification
 
-External agents may load this repository's `computer-use/SKILL.md` explicitly. Tuka uses its bundled `computer-use` skill and isolated `computer_agent` automatically.
+Use `mac-ctl scroll --window <WID> <rx> <ry> --direction down --amount 120`
+or MCP `mac_scroll` with `direction` and `amount`. Directions `up/down/left/right`
+mean which content to reveal. Amount is a positive integer pixel delta, default 120.
+The controller maps direction to Quartz signs and emits continuous pixel events
+with a complete `began → changed → ended` sequence (no synthetic momentum).
+Splitting preserves every pixel, including amounts below six.
 
-### Optional MCP configuration
+This phased path avoids [Mos's mouse-wheel reversal/smoothing path](https://github.com/Caldis/Mos/blob/master/Mos/ScrollCore/ScrollCore.swift),
+which ignores trackpad-style phased events. Do not compensate for Natural scrolling or Mos in
+the caller. Other event remappers and apps can still alter or ignore injected
+input, so a successful dispatch is not a movement guarantee.
 
-Add to `~/.gemini/config/mcp_config.json` to expose all 9 tools natively (`mac_doctor`, `mac_list_windows`, `mac_snapshot`, `mac_screenshot`, `mac_click`, `mac_fill`, `mac_key`, `mac_type`, `mac_scroll`), with `mac_screenshot` returning inline PNG images directly to the model:
+The old CLI `--dx/--dy` and MCP `dx/dy` arguments have been removed; callers must
+supply `direction`. Removed arguments are rejected even alongside valid direction
+input, preventing silent execution of an outdated command. Windows `win-ctl` /
+`win_scroll` use the same direction/amount interface, with amount in wheel units
+(120 per notch, range 1–32767), while macOS uses pixel deltas. The controller owns
+the platform-specific sign mapping.
+
+Coordinates are logical points from the window's top-left and must lie inside
+the intended pane. Start with a small scroll and compare visible rows or scrollbar
+position after updates settle. If unchanged, check pane hit-testing and boundaries
+before retrying or explicitly activating the window. Keep user preferences and
+utilities unchanged. Browser automation uses its own semantic interface, e.g.
+`scroll down 300 --selector <verified-container>` for nested panes.
+
+## Standalone Skill and Antigravity MCP
+
+Build both the daemon/client and native controller:
+
+```bash
+./install.sh
+# Optionally install the self-contained Skill (including binaries/references):
+./install.sh --install-skill --skill-dir "$HOME/.agents/skills/win-computer-use"
+```
+
+On Windows use `install.ps1` (builds both executables and installs the Skill by
+default). Builds require the Go toolchain specified in `../daemon/go.mod` plus
+Swift on macOS or Rust on Windows. Network proxy environment variables are inherited.
+
+Start the updated Tuka app, or run `./bin/tukad --addr 127.0.0.1:0` for a standalone
+daemon. Configure a model in Tuka's data-directory `config.json` or through the
+existing provider environment variables. Do not run a second daemon against the
+same data directory while Tuka is active. The standalone CLI and MCP reuse the
+running daemon, so they share device serialization and human takeover state with
+Tuka. They never auto-start a second instance.
+
+```bash
+./bin/tukad computer-use status
+./bin/tukad computer-use run --app Calculator --task 'Read the current display; do not click or type'
+```
+
+Load this folder's `SKILL.md` in the external agent, or configure
+`~/.gemini/config/mcp_config.json`:
 
 ```json
 {
   "mcpServers": {
-    "mac-computer-use": {
-      "command": "/Applications/Tuka.app/Contents/MacOS/mac-ctl",
-      "args": ["mcp"]
+    "computer-use": {
+      "command": "/Applications/Tuka.app/Contents/MacOS/tukad",
+      "args": ["computer-use", "mcp"]
     }
   }
 }
 ```
+
+A standalone installation can use its absolute `bin/tukad` path instead. Windows
+uses `bin/tukad.exe`. Refresh the MCP connection after changing configuration.
+The tools are `computer_agent`, `computer_status`, `computer_takeover`, and
+`computer_resume`. MCP startup and tool discovery work without a running daemon;
+actual calls report a clear connection error until the daemon is ready.
+
+The daemon atomically publishes a private `computer-endpoint.json` (0600 on Unix)
+containing its loopback address and token, and removes its own file on shutdown.
+Clients re-read this file for each request so a daemon restart does not require an
+MCP restart. Custom data directories use `TUKA_DATA_DIR` or a subcommand
+`--data-dir` flag; explicit connections use `TUKA_DAEMON_URL` plus
+`TUKA_DAEMON_TOKEN`. Tokens must not be placed in command arguments. Loopback
+connections bypass outbound proxies; model traffic retains the normal proxy setup.
+
+`run` supports `--task`, `--app`, `--title`, `--window`, and `--model`. Each call
+creates a fresh persisted session; include prior findings when continuing a task.
+JSON results include summary, evidence paths, journal ID and partial/stop status.
+Partial results have a nonzero CLI exit status and MCP `isError=true`.
+Ctrl-C, request cancellation, and MCP disconnect cancel the task and worker.
+`status` lists control IDs; `takeover --run-id <control-id>` stops a run and
+reserves the device for the user. Only invoke `resume` after the user explicitly
+returns control. Control IDs differ from journal IDs in task results.
+
+For native-controller debugging only, `mac-ctl mcp` / `win-ctl mcp` still expose
+the original low-level tools. They do not invoke the daemon worker and are not
+the recommended external-agent configuration.
 
 ## Safety Guardrails
 

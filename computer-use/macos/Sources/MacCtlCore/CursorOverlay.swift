@@ -268,7 +268,9 @@ public enum CursorOverlayHost {
     @MainActor
     public static func run(idleTimeoutSeconds: Double = 180.0) {
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        // Accessory CLI processes can activate implicitly on app.run(). This
+        // display-only overlay must never become the user's foreground app.
+        app.setActivationPolicy(.prohibited)
 
         let controller = OverlayWindowController(idleTimeoutSeconds: max(5.0, idleTimeoutSeconds))
         guard let boundPort = controller.startUDPServer() else {

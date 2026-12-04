@@ -21,6 +21,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
+	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
@@ -39,11 +40,13 @@ import (
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 )
 
 // App is a running local Tuka daemon: loopback HTTP/SSE handler, Feishu
 // long-connection worker, scheduled task worker, and memory worker.
 type App struct {
+	controlRuns  *controlrun.Registry
 	Handler      http.Handler
 	Addr         string
 	AppName      string
@@ -175,6 +178,12 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	home, _ := os.UserHomeDir()
 	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
 	eventHub := api.NewEventHub()
+	controlRuns := controlrun.New()
+	app.controlRuns = controlRuns
+	workerExecutable, err := os.Executable()
+	if err != nil {
+		return app, err
+	}
 	questionBroker := hitl.NewBroker()
 	questionBroker.AddHooks(hitl.Hooks{
 		OnRequested: func(q hitl.PendingQuestion) {
@@ -294,6 +303,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	if cfg.Tools.BrowserAgent {
 		app.browserSessions = browseragent.NewManager(browseragent.ManagerConfig{
+			OnTakeover:       controlRuns.TakeoverActive,
 			PreferredBrowser: cfg.Tools.Browser.PreferredBrowser,
 			ExecutablePath:   cfg.Tools.Browser.ExecutablePath,
 			UserDataDir:      cfg.Tools.Browser.UserDataDir,
@@ -326,6 +336,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
+	computerTasks := make(map[string]*computeragent.TaskRunner)
 	modelRuntimes := make(map[string]api.ModelRuntime, len(modelStacks))
 	for _, provider := range providers {
 		stack := modelStacks[provider]
@@ -352,6 +363,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 					DeniedDirectories: toolDeniedDirectories,
 				},
 				MediaReader: mediaStore.ReadByURI,
+				RunDirs:     []string{filepath.Join(dataDir, "browser-runs"), filepath.Join(dataDir, "computer-runs")},
 			})
 			if inspectErr != nil {
 				return app, fmt.Errorf("configure inspect_image: %w", inspectErr)
@@ -364,7 +376,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				subLLM = stack.LLM
 			}
 			browserTool, browserErr := browseragent.NewTool(browseragent.ToolConfig{
-				Manager: app.browserSessions,
+				WorkerExecutable: workerExecutable,
+				ControlRuns:      controlRuns,
+				SessionService:   services.Sessions,
+				Manager:          app.browserSessions,
 				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
 					eventHub.Publish("browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},
@@ -372,6 +387,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
 				Steer:            steerBroker,
+				RunLogDir:        filepath.Join(dataDir, "browser-runs"),
 				Logger:           logger,
 			})
 			if browserErr != nil {
@@ -384,8 +400,12 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			if subLLM == nil {
 				subLLM = stack.LLM
 			}
-			computerTool, computerErr := computeragent.NewTool(computeragent.ToolConfig{
-				Manager: app.computerCtl,
+			computerConfig := computeragent.ToolConfig{
+				WorkerExecutable: workerExecutable,
+				ControlRuns:      controlRuns,
+				SessionService:   services.Sessions,
+				RunLogDir:        filepath.Join(dataDir, "computer-runs"),
+				Manager:          app.computerCtl,
 				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
 					eventHub.Publish("computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},
@@ -394,20 +414,27 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				InspectImageTool: inspectTool,
 				Steer:            steerBroker,
 				Logger:           logger,
-			})
+			}
+			computerTool, computerErr := computeragent.NewTool(computerConfig)
 			if computerErr != nil {
 				return app, fmt.Errorf("configure computer_agent: %w", computerErr)
 			}
 			providerTools = append(providerTools, computerTool)
-		}
-		var skillToolsets []tool.Toolset
-		if skills.builtin != nil || skills.user != nil {
-			agentSkillToolset, skillErr := newSkillToolset(ctx, skills.builtin, skills.user, additional)
-			if skillErr != nil {
-				return app, skillErr
+			taskRunner, err := computeragent.NewTaskRunner(computerConfig)
+			if err != nil {
+				return app, err
 			}
-			skillToolsets = append(skillToolsets, agentSkillToolset)
+			computerTasks[provider] = taskRunner
 		}
+		baseSkillSource := skills.user
+		if skills.builtin != nil {
+			baseSkillSource = skill.NewMergedSource(skills.builtin, skills.user)
+		}
+		agentSkillToolset, skillErr := newSkillToolset(ctx, workspaceLoader.SkillSource(baseSkillSource), additional)
+		if skillErr != nil {
+			return app, skillErr
+		}
+		skillToolsets := []tool.Toolset{agentSkillToolset}
 		beforeMainModelSteer := func(ctx agent.Context, req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
 			if ctx != nil && ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -568,6 +595,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	scheduleService.BindScheduler(app.scheduler)
 
 	apiConfig := api.Config{
+		ComputerTasks:      computerTasks,
+		ControlRuns:        controlRuns,
 		AppName:            cfg.AppName,
 		Sessions:           services.Sessions,
 		Runtimes:           modelRuntimes,
@@ -768,6 +797,9 @@ func (a *App) addCloser(fn func(context.Context)) {
 func (a *App) Close(ctx context.Context) {
 	if a == nil || !a.closed.CompareAndSwap(false, true) {
 		return
+	}
+	if a.controlRuns != nil {
+		a.controlRuns.Close()
 	}
 	a.closeMu.Lock()
 	closers := append([]func(context.Context){}, a.closers...)

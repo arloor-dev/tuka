@@ -7,6 +7,7 @@ public enum OutputFormatter {
         var lines: [String] = [
             "\(res.ok ? "ok" : "fail") doctor | \(res.macOSVersion) | screenRecording=\(res.screenRecording) accessibility=\(res.accessibility)"
         ]
+        if res.screenLocked { lines[0] += " | screenLocked=true" }
         for hint in res.hints {
             lines.append("- \(hint)")
         }
@@ -15,12 +16,13 @@ public enum OutputFormatter {
 
     // MARK: - Windows
 
-    public static func formatWindows(_ windows: [WindowInfo]) -> String {
-        if windows.isEmpty {
+    public static func formatWindows(_ windows: [WindowInfo], windowlessApps: [RunningAppInfo] = []) -> String {
+        if windows.isEmpty && windowlessApps.isEmpty {
             return "# 0 windows"
         }
         var lines: [String] = ["# \(windows.count) window\(windows.count == 1 ? "" : "s")"]
-        lines.reserveCapacity(windows.count + 1)
+        if !windowlessApps.isEmpty { lines[0] += " | \(windowlessApps.count) running app(s) without visible windows" }
+        lines.reserveCapacity(windows.count + windowlessApps.count + 1)
         for w in windows {
             var parts: [String] = [
                 "wid=\(w.windowId)",
@@ -41,10 +43,16 @@ public enum OutputFormatter {
             if w.isFrontmost {
                 parts.append("[front]")
             }
-            if !w.isOnScreen {
+            if w.isMinimized { parts.append("[minimized]") }
+            if w.isHidden { parts.append("[hidden]") }
+            if !w.isOnScreen && !w.isMinimized && !w.isHidden {
                 parts.append("[offscreen]")
             }
             lines.append(parts.joined(separator: " "))
+        }
+        for app in windowlessApps {
+            lines.append("pid=\(app.pid) \(quote(app.name)) (\(app.bundleId)) "
+                + (app.isTray ? "[tray] " : "") + (app.isHidden ? "[hidden] " : "") + "[no-window]")
         }
         return lines.joined(separator: "\n")
     }

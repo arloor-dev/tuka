@@ -18,6 +18,13 @@ Call the `computer_agent` tool with a clear task description and completion crit
 - `title` (optional): Optional window title substring filter.
 - `window_id` (optional): Optional explicit target window ID (HWND on Windows / CGWindowID on macOS) when known.
 
+## Scope and completion
+
+- Preserve the user's scope. For a single-item lookup, request the item's identity, relevant field/value, and a stopping condition. Do not add a full inventory, unavailable history/diffs, or tool diagnostics as requirements.
+- Example: “Read the target rule's account override field and value. Return once identified; report original value or enablement only if visible, otherwise say it is not shown. Read only.”
+- If the current detail pane already answers the question, return the evidence. Additional screenshots or navigation are needed only to resolve a real ambiguity.
+- A `partial` result may already answer the user’s question. Use verified findings first and explain uncertainty. Continue only for an unmet core requirement with new information or a materially different method; do not automatically repeat the same task.
+
 ## Background-first execution tiers
 
 1. **L1 Semantic Background (`snapshot` + `@eN`)**: Uses Windows UI Automation (`Invoke` / `Toggle` / `Select` / `ExpandCollapse` / `SetValue`) or macOS `AXUIElement` without stealing foreground focus or moving the cursor—even when the window is occluded.
@@ -31,6 +38,7 @@ The macOS controller returns compact text for agents, with window IDs shown as `
 ## Important rules
 
 - For web pages and browser workflows, prefer `browser_agent` instead of `computer_agent`.
+- For scrolling tasks, identify the specific pane and require the subagent to verify visible rows or scrollbar movement after a small trial. On macOS and Windows, use `--direction up|down|left|right --amount 120`; the controller maps platform-specific direction and sends a complete continuous gesture on macOS. Amount uses pixels on macOS and wheel units on Windows (120 per notch, maximum 32767). Do not calculate signs or invert for Natural scrolling/Mos. An `ok` dispatch is not proof that the pane moved. Keep the user's scrolling preferences and utilities unchanged.
 - Do **not** invoke `win-ctl` or `mac-ctl` directly in the main agent's `shell` for routine desktop automation—delegate to `computer_agent` so snapshots and visual loops stay isolated.
 - Sensitive system/security/password apps (Windows Settings, Windows Security, UAC, Keychain, 1Password, Bitwarden, etc.) are blocked by default. Never attempt to bypass authentication, UAC, or CAPTCHAs.
 - When `computer_agent` returns `screenshot_details` (or `screenshots`) and you genuinely need to visually verify a window state yourself, pick the exact screenshot `path` using `screenshot_details` (`step`, `kind`, `label`, `app`, `title`, `window_id`) rather than guessing by filename, and call `inspect_image` with that path. Avoid redundant `inspect_image` calls when the subagent already verified the outcome cleanly.

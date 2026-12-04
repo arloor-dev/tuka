@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/tools"
 )
@@ -109,6 +110,7 @@ func validateSubagentCLIArgs(args []string) ([]string, error) {
 		"--restore",
 		"--state",
 		"--all",
+		"--screenshot-dir",
 	}
 	blockedSubcommands := map[string]bool{
 		"connect":   true,
@@ -147,8 +149,9 @@ func validateSubagentCLIArgs(args []string) ([]string, error) {
 	return cleaned, nil
 }
 
-// normalizeScreenshotArgs ensures screenshot commands write into a predictable
-// path inside screenshotDir when no explicit path is provided, supports
+// normalizeScreenshotArgs confines screenshots to the current run and gives
+// explicit filenames a step prefix too, so repeated names cannot overwrite
+// earlier evidence. Supports
 // `agent-browser screenshot [selector] [path]`, and returns the target path so
 // the subagent can attach it directly or inspect it with inspect_image.
 func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]string, string) {
@@ -199,8 +202,10 @@ func normalizeScreenshotArgs(args []string, screenshotDir string, seq int) ([]st
 		out = append(out, targetPath)
 		return out, targetPath
 	}
-	if !filepath.IsAbs(targetPath) && screenshotDir != "" {
-		targetPath = filepath.Join(screenshotDir, filepath.Base(targetPath))
+	if screenshotDir != "" {
+		// Normalize Windows separators too, including when parsing on Unix.
+		base := filepath.Base(strings.ReplaceAll(targetPath, `\`, "/"))
+		targetPath = filepath.Join(screenshotDir, fmt.Sprintf("shot-%d-%s", seq, base))
 		out[pathIndex] = targetPath
 	}
 	return out, targetPath
@@ -366,7 +371,12 @@ func (m *Manager) executeCLI(ctx context.Context, sess *ManagedSession, abBin st
 		timeout = time.Duration(*input.TimeoutSeconds) * time.Second
 	}
 
-	cleaned, shotPath := normalizeScreenshotArgs(cleaned, sess.ScreenshotDir, shotSeq)
+	journal, _ := ctx.Value(subagentrun.ContextKey{}).(*subagentrun.Run)
+	screenshotDir := sess.ScreenshotDir
+	if journal != nil {
+		screenshotDir = journal.ScreenshotDir
+	}
+	cleaned, shotPath := normalizeScreenshotArgs(cleaned, screenshotDir, shotSeq)
 	// Always carry --cdp (and --pin-tab for live attached sessions) on every
 	// CLI invocation. agent-browser computes a launchHash from connection flags
 	// on every call; omitting --cdp causes a launchHash mismatch that silently
@@ -382,14 +392,51 @@ func (m *Manager) executeCLI(ctx context.Context, sess *ManagedSession, abBin st
 	fullArgs = append(fullArgs, cleaned...)
 
 	env := cleanBrowserEnv(m.cfg.getenv)
-	if sess.ScreenshotDir != "" {
-		env = append(env, "AGENT_BROWSER_SCREENSHOT_DIR="+sess.ScreenshotDir)
+	if screenshotDir != "" {
+		env = append(env, "AGENT_BROWSER_SCREENSHOT_DIR="+screenshotDir)
 	}
 
+	attempt := 0
 	runOnce := func() (cliExecResult, error) {
 		cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		return m.cfg.runCLICommandFn(cmdCtx, abBin, fullArgs, input.Stdin, env)
+		attempt++
+		started := time.Now()
+		commandID := 0
+		if journal != nil {
+			commandID = journal.NextCommand()
+			source := "subagent"
+			if shotSeq == 0 {
+				source = "host"
+			}
+			journal.Record("command_start", map[string]any{
+				"command_id": commandID, "browser_step": shotSeq, "source": source,
+				"attempt": attempt, "args": subagentrun.CLIArgs(cleaned), "timeout_ms": timeout.Milliseconds(),
+			})
+		}
+		res, err := m.cfg.runCLICommandFn(cmdCtx, abBin, fullArgs, input.Stdin, env)
+		if journal != nil {
+			stdout, stderr := res.Stdout, res.Stderr
+			errText := ""
+			if err != nil {
+				errText = err.Error()
+			}
+			if subagentrun.PrivateCLIOutput(cleaned) {
+				stdout, stderr = "<redacted>", "<redacted>"
+				if errText != "" {
+					errText = "<redacted>"
+				}
+			}
+			journal.Record("command_end", map[string]any{
+				"command_id": commandID, "browser_step": shotSeq, "attempt": attempt,
+				"duration_ms": time.Since(started).Milliseconds(), "exit_code": res.ExitCode,
+				"timed_out": res.TimedOut, "truncated": res.Truncated,
+				"stdout": subagentrun.BoundedData(stdout), "stderr": subagentrun.BoundedData(stderr),
+				"stdout_bytes": len(res.Stdout), "stderr_bytes": len(res.Stderr), "error": truncateUTF8(errText, 4096),
+				"screenshot_path": shotPath,
+			})
+		}
+		return res, err
 	}
 
 	res, runErr := runOnce()

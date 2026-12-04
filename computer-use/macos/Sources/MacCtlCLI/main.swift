@@ -21,7 +21,7 @@ struct CLIParser {
             "--max-nodes",
             "--max-depth",
             "--query", "-q",
-            "--dx", "--dy",
+            "--direction", "--amount",
             "--idle-timeout",
         ]
         var i = 0
@@ -105,18 +105,31 @@ func printUsage() {
 
     USAGE:
       mac-ctl doctor
+      mac-ctl show (--window <id> | --app <name> | --pid <pid>) [--title <substr>] [--no-restore-focus]
       mac-ctl windows [--app <name>] [--title <substr>] [--pid <pid>] [--on-screen]
       mac-ctl snapshot --window <id> | --app <name> [--max-nodes N] [--max-depth N] [--interactive|--no-text] [--bounds] [--query <substr>] [--diff]
       mac-ctl screenshot --window <id> | --app <name> -o <path.png> [--annotate] [--grid] [--retina]
       mac-ctl click --window <id> | --app <name> (<@eN> | <rx> <ry>) [--right] [--double] [--mode auto|background|activate] [--no-restore-focus] [--wait-ms N] [--screenshot <path>]
+        click mode: auto tries AX first; background uses verified AX row selection or window-targeted mouse events without activation.
       mac-ctl fill --window <id> | --app <name> <@eN> <text> [--mode auto|background|activate] [--wait-ms N] [--screenshot <path>]
       mac-ctl key --window <id> | --app <name> <combo> [--mode auto|background|activate] [--wait-ms N] [--screenshot <path>]
       mac-ctl type --window <id> | --app <name> <text> [--mode auto|background|activate] [--wait-ms N] [--screenshot <path>]
-      mac-ctl scroll --window <id> | --app <name> <rx> <ry> --dy <px> [--dx <px>] [--mode auto|background|activate]
+      mac-ctl scroll --window <id> | --app <name> <rx> <ry> --direction up|down|left|right [--amount <px>] [--mode auto|background|activate]
       mac-ctl mcp                                  # Start stdio JSON-RPC 2.0 MCP server
       mac-ctl overlay [--idle-timeout <sec>]       # Run click-through floating virtual cursor overlay
 
     OUTPUT: compact text for agents (including errors).
+
+    VISIBILITY: hidden/minimized/offscreen/tray targets must use show first; do not escalate to activate.
+      show restores the user's focus by default. A successful PID dispatch does not prove the control acted.
+      Some AppKit views reject first mouse; pointer delivery may reorder background windows.
+
+    SCROLL: rx/ry are logical points from the window's top-left, inside the target pane.
+      Prefer --direction: down reveals lower content, right reveals content to the right.
+      --amount is a positive integer pixel delta (default 120). Directional input sends
+      began/changed/ended pixel events, avoiding Mos's mouse-wheel reversal/smoothing.
+      Direction is required. Try amount 120, then verify the pane moved; ok confirms dispatch only.
+      Integer splitting preserves the full delta, including amounts below 6.
 
     GLOBAL FLAGS:
       --allow-sensitive    Allow interacting with blocked security/settings apps
@@ -176,7 +189,12 @@ struct MacCtlMain {
                     pid: parsed.int("--pid").map { Int32($0) },
                     includeOffScreen: !parsed.has("--on-screen")
                 )
-                print(OutputFormatter.formatWindows(list))
+                print(OutputFormatter.formatWindows(list, windowlessApps: parsed.has("--on-screen") || parsed.string("--title", "-t") != nil ? [] :
+                    WindowManager.windowlessApps(app: parsed.string("--app", "-a"), pid: parsed.int("--pid").map { Int32($0) })))
+
+            case "show":
+                let result = try await Engine.show(selector: parsed.selector(), restoreFocus: !parsed.has("--no-restore-focus"), allowSensitive: parsed.has("--allow-sensitive"))
+                print(OutputFormatter.formatAction(result))
 
             case "snapshot":
                 let useDiff = parsed.has("--diff")
@@ -273,16 +291,24 @@ struct MacCtlMain {
                       let rx = Double(parsed.positionals[0]),
                       let ry = Double(parsed.positionals[1])
                 else {
-                    throw MacCtlError("invalid_argument", "用法：mac-ctl scroll --window <id> <rx> <ry> --dy <px>")
+                    throw MacCtlError("invalid_argument", "用法：mac-ctl scroll --window <id> <rx> <ry> --direction up|down|left|right [--amount <px>]")
                 }
-                let dx = Int32(parsed.int("--dx") ?? 0)
-                let dy = Int32(parsed.int("--dy") ?? -300)
+                if parsed.has("--dx") || parsed.has("--dy") {
+                    throw MacCtlError("invalid_argument", "--dx/--dy 已移除，请使用 --direction 和 --amount。")
+                }
+                for flag in ["--direction", "--amount"] {
+                    if parsed.has(flag) && parsed.string(flag) == nil {
+                        throw MacCtlError("invalid_argument", "\(flag) 缺少参数值。")
+                    }
+                }
+                let input = try ScrollInput.parse(
+                    direction: parsed.string("--direction"), amount: parsed.string("--amount")
+                )
                 let res = try await Engine.scroll(
                     selector: parsed.selector(),
                     rx: rx,
                     ry: ry,
-                    dx: dx,
-                    dy: dy,
+                    input: input,
                     options: parsed.actionOptions()
                 )
                 print(OutputFormatter.formatAction(res))

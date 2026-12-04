@@ -2,7 +2,7 @@ use crate::accessibility;
 use crate::event_injector;
 use crate::models::{
     ActionOptions, ActionResult, CtlResult, DoctorResult, ExecutionMode, RequestedMode,
-    ScreenshotResult, SnapshotResult, WindowInfo, WindowSelector,
+    ScreenshotResult, SnapshotResult, ScrollInput, WindowInfo, WindowSelector,
 };
 use crate::overlay;
 use crate::safety;
@@ -358,10 +358,10 @@ pub fn scroll(
     selector: &WindowSelector,
     rx: f64,
     ry: f64,
-    dx: i32,
-    dy: i32,
+    input: &ScrollInput,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
+    let (dx, dy) = (input.dx, input.dy);
     let win = window_manager::resolve_window(selector)?;
     safety::check_allowed(&win, opts.allow_sensitive)?;
     overlay::notify_scroll(&win, rx, ry, dx, dy);
@@ -382,7 +382,7 @@ pub fn scroll(
         action: "scroll".to_string(),
         mode,
         window: win,
-        detail: format!("scroll rel({}, {}) dx={dx} dy={dy}", rx as i32, ry as i32),
+        detail: format!("scroll rel({}, {}) direction={} amount={}", rx as i32, ry as i32, input.direction, input.amount),
         restored_focus: restored,
         screenshot_path: shot_path,
     })

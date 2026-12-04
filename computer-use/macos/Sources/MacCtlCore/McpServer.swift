@@ -1,8 +1,15 @@
 import Foundation
+import CoreFoundation
 
 /// Minimal zero-dependency stdio JSON-RPC 2.0 MCP Server exposing all `mac-ctl` capabilities.
 /// Supports Antigravity and any MCP-compatible coding agent directly via `mac-ctl mcp`.
 public enum McpServer {
+    public static let instructions = """
+    PID mouse dispatch may reorder AppKit windows; some views reject first mouse. Verify the observed result.
+    Invisible, minimized, hidden and windowless/tray targets must first use mac_show. Never escalate these to activate. mac_show restores user focus by default.
+    Use the latest snapshot/screenshot to locate the intended scrollable pane, not just the window. Coordinates are logical points from the window's top-left, not normalized fractions or Retina pixels. Use mac_scroll with direction=up/down/left/right and positive amount (default 120). Direction means which content to reveal; the controller maps signs and emits a complete continuous began/changed/ended gesture. Do not calculate signs or compensate for Natural scrolling or Mos in the caller. If unchanged, check pane hit-testing, scroll boundaries and direction before retrying; use mode=activate only after background delivery is demonstrably ineffective. Wait for scrolling/UI updates to settle, then verify visible rows or scrollbar position. An ok result confirms event dispatch, not that the intended pane moved. After clicking a row, verify the selected row and detail title before reading its values. Never change the user's scrolling preferences or quit their utilities as an automation workaround.
+    """
+
     public static func runStdioLoop() async {
         while let line = readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -38,6 +45,7 @@ public enum McpServer {
         case "initialize":
             return okResponse(id: respId, result: [
                 "protocolVersion": "2024-11-05",
+                "instructions": instructions,
                 "capabilities": [
                     "tools": [:]
                 ],
@@ -82,15 +90,21 @@ public enum McpServer {
             ],
             [
                 "name": "mac_list_windows",
-                "description": "List available desktop windows with windowId, pid, appName, bundleId, title, and bounds.",
+                "description": "List desktop windows and running tray/windowless UI apps, including hidden/minimized state.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
                         "app": ["type": "string", "description": "Optional app name or bundle ID substring filter."],
                         "title": ["type": "string", "description": "Optional window title substring filter."],
+                        "pid": ["type": "integer", "description": "Optional process PID filter."],
                         "onScreenOnly": ["type": "boolean", "description": "Only return on-screen windows (default false)."],
                     ],
                 ],
+            ],
+            [
+                "name": "mac_show",
+                "description": "Reveal a minimized, hidden, offscreen or tray app window. Restores user focus by default.",
+                "inputSchema": ["type": "object", "properties": merge(["restoreFocus": ["type": "boolean"]])],
             ],
             [
                 "name": "mac_snapshot",
@@ -128,7 +142,7 @@ public enum McpServer {
                         "ref": ["type": "string", "description": "Element reference like @e3 from mac_snapshot."],
                         "rx": ["type": "number", "description": "Relative X coordinate inside window (logical points)."],
                         "ry": ["type": "number", "description": "Relative Y coordinate inside window (logical points)."],
-                        "mode": ["type": "string", "enum": ["auto", "background", "activate"], "description": "Execution mode (default auto: background-first without activating; use activate only as fallback)."],
+                        "mode": ["type": "string", "enum": ["auto", "background", "activate"], "description": "auto tries AX first without activation. background uses verified AX row selection or window-targeted mouse events; use it after AXPress accepts but does not act. activate is the foreground fallback. Verify the selected item/detail after clicking."],
                         "restoreFocus": ["type": "boolean", "description": "Restore previous frontmost app after explicit activate mode (default true)."],
                         "doubleClick": ["type": "boolean", "description": "Double-click instead of single click."],
                         "rightButton": ["type": "boolean", "description": "Right-click instead of left-click."],
@@ -177,17 +191,18 @@ public enum McpServer {
             ],
             [
                 "name": "mac_scroll",
-                "description": "Scroll at relative window coordinates (rx, ry) by pixel deltas dx, dy.",
+                "description": "Scroll inside the intended pane using direction (up/down/left/right) and positive amount (default 120 pixels). The controller maps direction and sends a complete continuous gesture. Verify pane movement; ok only confirms dispatch.",
                 "inputSchema": [
                     "type": "object",
-                    "required": ["rx", "ry", "dy"],
+                    "required": ["rx", "ry", "direction"],
+                    "additionalProperties": false,
                     "properties": merge([
-                        "rx": ["type": "number"],
-                        "ry": ["type": "number"],
-                        "dx": ["type": "integer"],
-                        "dy": ["type": "integer"],
-                        "mode": ["type": "string", "enum": ["auto", "background", "activate"]],
-                        "restoreFocus": ["type": "boolean"],
+                        "rx": ["type": "number", "description": "X in logical points from window left; choose a point inside the target scrollable pane, not a normalized fraction or screenshot physical pixel."],
+                        "ry": ["type": "number", "description": "Y in logical points from window top; choose a point inside the target scrollable pane."],
+                        "direction": ["type": "string", "enum": ["up", "down", "left", "right"], "description": "Which content to reveal: down reveals lower content, right reveals content to the right."],
+                        "amount": ["type": "integer", "minimum": 1, "maximum": 2147483647, "default": 120, "description": "Positive pixel delta for direction. Requires direction; actual movement depends on app handling and boundaries."],
+                        "mode": ["type": "string", "enum": ["auto", "background", "activate"], "description": "Default auto posts to the process without activation. Use activate only after checking pane, boundaries and direction and verifying background delivery failed."],
+                        "restoreFocus": ["type": "boolean", "description": "Restore the previous frontmost app after explicit activate mode (default true)."],
                     ]),
                 ],
             ],
@@ -220,7 +235,11 @@ public enum McpServer {
                     pid: selector.pid,
                     includeOffScreen: !onScreenOnly
                 )
-                return toolTextResult(id: id, text: OutputFormatter.formatWindows(res))
+                return toolTextResult(id: id, text: OutputFormatter.formatWindows(res, windowlessApps: onScreenOnly || selector.title != nil ? [] : WindowManager.windowlessApps(app: selector.app, pid: selector.pid)))
+
+            case "mac_show":
+                let res = try await Engine.show(selector: selector, restoreFocus: restoreFocus, allowSensitive: allowSensitive)
+                return toolTextResult(id: id, text: OutputFormatter.formatAction(res))
 
             case "mac_snapshot":
                 let maxNodes = (args["maxNodes"] as? NSNumber)?.intValue ?? 250
@@ -304,13 +323,24 @@ public enum McpServer {
 
             case "mac_scroll":
                 guard let rx = (args["rx"] as? NSNumber)?.doubleValue,
-                      let ry = (args["ry"] as? NSNumber)?.doubleValue,
-                      let dy = (args["dy"] as? NSNumber)?.int32Value
-                else {
-                    throw MacCtlError("invalid_argument", "mac_scroll 需要 rx, ry, dy 参数。")
+                      let ry = (args["ry"] as? NSNumber)?.doubleValue else {
+                    throw MacCtlError("invalid_argument", "mac_scroll 需要 rx, ry 参数。")
                 }
-                let dx = (args["dx"] as? NSNumber)?.int32Value ?? 0
-                let res = try await Engine.scroll(selector: selector, rx: rx, ry: ry, dx: dx, dy: dy, options: opts)
+                if args["direction"] != nil && !(args["direction"] is String) {
+                    throw MacCtlError("invalid_argument", "direction 必须是字符串。")
+                }
+                guard args["dx"] == nil && args["dy"] == nil else {
+                    throw MacCtlError("invalid_argument", "dx/dy 已移除，请使用 direction 和 amount。")
+                }
+                var amount: String?
+                if let value = args["amount"] {
+                    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+                        throw MacCtlError("invalid_argument", "amount 必须是正整数。")
+                    }
+                    amount = number.stringValue
+                }
+                let input = try ScrollInput.parse(direction: args["direction"] as? String, amount: amount)
+                let res = try await Engine.scroll(selector: selector, rx: rx, ry: ry, input: input, options: opts)
                 return toolTextResult(id: id, text: OutputFormatter.formatAction(res))
 
             default:

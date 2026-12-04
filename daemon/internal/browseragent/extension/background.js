@@ -69,6 +69,24 @@ let cachedOverlayScript = null;
 // Before a relay ever sends takeover_state, fall back to active-while-attached.
 let relayControlsTakeover = false;
 let takeoverActive = false;
+let controlAllowed = true;
+const controlOperations = new Set();
+const debuggerOperations = new Set();
+async function changeControlLease(allow) {
+  if (allow) { controlAllowed = true; return; }
+  controlAllowed = false;
+  clientGeneration++;
+  // Raw debugger promises remain tracked when their timeout wrappers expire.
+  await withTimeout(Promise.allSettled([...controlOperations, ...debuggerOperations, ...tabInputQueues.values(), ...pendingAttaches.values()]), 8000, "停止浏览器操作");
+  await enqueueLifecycle(async () => {
+    const tabs = [...attachedTabs];
+    await detachAllTabsLocked();
+    const targets = await chrome.debugger.getTargets();
+    if (targets.some(t => tabs.includes(t.tabId) && t.attached)) {
+      throw new Error("浏览器调试连接尚未释放");
+    }
+  });
+}
 
 // Serializes client reset / attach / detach transitions so a transient probe
 // disconnect cannot race with and wipe out a freshly established session.
@@ -128,9 +146,13 @@ function enqueueLifecycle(fn) {
   return next;
 }
 
-function sendDebuggerCommand(tabId, method, params = {}, timeoutMs = DEBUGGER_COMMAND_TIMEOUT_MS) {
+function sendDebuggerCommand(tabId, method, params = {}, timeoutMs = DEBUGGER_COMMAND_TIMEOUT_MS, cleanup = false) {
+  if (!controlAllowed && !cleanup) return Promise.reject(new Error("用户已接管，浏览器控制权限已撤销"));
+  const pending = chrome.debugger.sendCommand({ tabId }, method, params || {});
+  debuggerOperations.add(pending);
+  pending.then(() => debuggerOperations.delete(pending), () => debuggerOperations.delete(pending));
   return withTimeout(
-    chrome.debugger.sendCommand({ tabId }, method, params || {}),
+    pending,
     timeoutMs,
     `CDP ${method} (tab ${tabId})`
   );
@@ -660,7 +682,11 @@ function clearTabOverlayTracking(tabId) {
 
 function enqueueTabInput(tabId, fn) {
   const prev = tabInputQueues.get(tabId) || Promise.resolve();
-  const run = prev.then(fn);
+  const generation = clientGeneration;
+  const run = prev.then(() => {
+    if (!controlAllowed || generation !== clientGeneration) throw new Error("浏览器操作已取消");
+    return fn();
+  });
   const tail = run.catch(() => {});
   tabInputQueues.set(tabId, tail);
   tail.finally(() => {
@@ -909,7 +935,7 @@ async function destroyOverlayOnTab(tabId, immediate = false) {
         silent: true,
         returnByValue: true,
       },
-      OVERLAY_COMMAND_TIMEOUT_MS
+      OVERLAY_COMMAND_TIMEOUT_MS, true
     );
   } catch (_) {}
   invalidateTabOverlayContext(tabId);
@@ -1048,6 +1074,7 @@ function scheduleReconnect() {
 }
 
 function dropStaleSocket(socket, reason) {
+  controlAllowed = false;
   if (ws !== socket) {
     return;
   }
@@ -1100,6 +1127,7 @@ async function detachAllTabsLocked() {
 }
 
 async function ensureDebuggerAttached(tabId) {
+  if (!controlAllowed) throw new Error("浏览器控制权限已撤销");
   // If this tab was only attached for demo preview, promote it to a real Tuka session.
   if (demoAttachedTabs.has(tabId)) {
     const timer = demoCleanupTimers.get(tabId);
@@ -1586,7 +1614,7 @@ async function handleSessionCommand(sessionId, method, params) {
   return res || {};
 }
 
-async function handleRelayMessage(raw) {
+async function dispatchRelayMessage(raw) {
   let msg;
   try {
     msg = JSON.parse(raw);
@@ -1603,6 +1631,11 @@ async function handleRelayMessage(raw) {
       pong.id = msg.id;
     }
     sendJSON(pong);
+    return;
+  }
+  if (msg.type === "control_lease") {
+    try { await changeControlLease(Boolean(msg.allow)); sendJSON({type:"control_result",id:msg.id}); }
+    catch (err) { sendJSON({type:"control_result",id:msg.id,error:String(err.message || err)}); }
     return;
   }
   if (msg.type === "client_disconnected") {
@@ -1647,7 +1680,14 @@ async function handleRelayMessage(raw) {
     return;
   }
 
+  if (!controlAllowed) {
+    sendJSON({id:msg.id,sessionId:msg.sessionId,error:{code:-32000,message:"浏览器控制权限已撤销"}});
+    return;
+  }
   const id = msg.id;
+  let completeControl;
+  const controlTask = new Promise(resolve => { completeControl = resolve; });
+  controlOperations.add(controlTask);
   try {
     let result;
     if (msg.sessionId) {
@@ -1676,7 +1716,24 @@ async function handleRelayMessage(raw) {
       }
       sendJSON(resp);
     }
+  } finally {
+    controlOperations.delete(controlTask); completeControl();
   }
+}
+
+// Include setup operations in the drain barrier, not only CDP input commands.
+async function handleRelayMessage(raw) {
+  let msg; try { msg=JSON.parse(raw); } catch (_) {return;}
+  const tracked = typeof msg.method === "string" || msg.type === "prepare_tab_group" || (msg.type === "takeover_state" && msg.active);
+  if (!tracked) return dispatchRelayMessage(raw);
+  if (!controlAllowed) {
+    if (msg.type === "prepare_tab_group") sendJSON({type:"tab_group_result",id:msg.id,error:"控制权限已撤销"});
+    else sendJSON({id:msg.id,sessionId:msg.sessionId,error:{code:-32000,message:"控制权限已撤销"}});
+    return;
+  }
+  const pending=dispatchRelayMessage(raw);
+  controlOperations.add(pending);
+  try { await pending; } finally { controlOperations.delete(pending); }
 }
 
 async function connectRelay() {
@@ -1748,7 +1805,7 @@ async function connectRelay() {
         browser: detectBrowserKind(),
         userAgent: navigator.userAgent || "",
         version: EXTENSION_VERSION,
-        capabilities: ["server_ping", "takeover_state", "tab_groups", "named_tab_groups", "reload_extension"],
+        capabilities: ["server_ping", "takeover_state", "tab_groups", "named_tab_groups", "reload_extension", "control_leases"],
       });
     });
 
@@ -1764,6 +1821,7 @@ async function connectRelay() {
 
     socket.addEventListener("close", (event) => {
       if (ws === socket) {
+        controlAllowed = false;
         ws = null;
         wsConnectingSince = 0;
         connected = false;
@@ -2004,10 +2062,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") {
     return false;
   }
+  if (msg.type === "humanTakeover") {
+    controlAllowed=false; // Reject new input immediately, before the relay round trip.
+    sendJSON({type:"human_takeover"});
+    sendResponse({ok:true});
+    return false;
+  }
   if (msg.type === "getStatus") {
     Promise.all([loadRelayConfig(), loadVirtualCursorPreference()]).then(([cfg, cursorEnabled]) => {
       sendResponse({
         connected,
+        takeoverActive,
+        controlAllowed,
         lastError,
         relayUrl: cfg.relayUrl,
         hasToken: Boolean(cfg.token),

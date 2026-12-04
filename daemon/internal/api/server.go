@@ -20,7 +20,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
@@ -43,18 +45,18 @@ import (
 )
 
 const (
-	defaultUserHeader     = "X-Tuke-User-ID"
-	sessionTitleKey       = "title"
-	sessionModelKey       = "modelProvider"
-	sessionSourceKey      = "source"
-	sessionSourceSchedule = "schedule"
-	sessionSourceFeishu   = "feishu"
-	defaultModel          = "deepseek"
-	maxMessageBytes       = 64 << 10
-	maxRunRequestBytes    = 30 << 20
-	maxImageBytes         = 10 << 20
-	maxImageTotalBytes    = 20 << 20
-	maxImagesPerTurn      = 4
+	defaultUserHeader          = "X-Tuke-User-ID"
+	sessionTitleKey            = "title"
+	sessionModelKey            = "modelProvider"
+	sessionSourceKey           = "source"
+	sessionSourceSchedule      = "schedule"
+	sessionSourceFeishu        = "feishu"
+	defaultModel               = "deepseek"
+	maxMessageBytes            = 64 << 10
+	maxRunRequestBytes         = 30 << 20
+	maxImageBytes              = 10 << 20
+	maxImageTotalBytes         = 20 << 20
+	maxImagesPerTurn           = 4
 	maxFilesPerTurn            = 4
 	maxAttachmentsTurn         = 4
 	defaultMainTurnMaxLLMCalls = 300
@@ -67,7 +69,9 @@ var errInvalidSessionID = errors.New("invalid session id")
 const MinimumInternalAPIKeyBytes = 32
 
 type Config struct {
-	AppName string
+	ComputerTasks map[string]*computeragent.TaskRunner
+	ControlRuns   *controlrun.Registry
+	AppName       string
 	// Runner is retained for simple embedders and tests. Production supplies
 	// Runtimes so each conversation can be permanently bound to one provider.
 	Runner   *runner.Runner
@@ -393,6 +397,10 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /api/chat/run_sse", server.runSSE)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/steer", server.steerRun)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/cancel", server.cancelRun)
+	mux.HandleFunc("POST /api/computer/tasks", server.computerTask)
+	mux.HandleFunc("GET /api/chat/control-runs", server.controlRuns)
+	mux.HandleFunc("POST /api/chat/control-runs/{runID}/takeover", server.controlRuns)
+	mux.HandleFunc("POST /api/chat/control-runs/resume", server.controlRuns)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/rollback", server.rollbackSession)
 	mux.HandleFunc("GET /api/chat/image_proxy", server.proxyImage)
 	mux.HandleFunc("GET /api/chat/skills", server.listSkills)

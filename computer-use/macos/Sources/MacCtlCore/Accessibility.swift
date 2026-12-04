@@ -104,6 +104,7 @@ public enum Accessibility {
         maxDepth: Int = 16,
         includeStaticText: Bool = true
     ) throws -> SnapshotResult {
+        try Permissions.requireUnlockedSession()
         try Permissions.requireAccessibility()
         let appEl = AXUIElementCreateApplication(window.pid)
         let enabledManual = enableManualAccessibility(appEl: appEl)
@@ -286,22 +287,51 @@ public enum Accessibility {
 
     /// Performs true background semantic press (`AXPress`, fallback `AXConfirm` / `AXPick`).
     public static func performPress(element: AXUIElement) -> Bool {
+        if selectRow(containing: element) { return true }
+        let role = stringAttr(element, kAXRoleAttribute) ?? ""
+        let stateful = ["AXCheckBox", "AXSwitch", "AXRadioButton", "AXToggleButton"].contains(role)
+        let before = cleanValue(element)
         let actions = actionNames(element)
-        let preferred = ["AXPress", "AXConfirm", "AXPick", "AXOpen"]
-        for act in preferred where actions.contains(act) {
-            if AXUIElementPerformAction(element, act as CFString) == .success {
-                return true
-            }
+        let action = ["AXPress", "AXConfirm", "AXPick", "AXOpen"].first(where: actions.contains) ?? "AXPress"
+        guard AXUIElementPerformAction(element, action as CFString) == .success else { return false }
+        // Only observable stateful controls may be retried. A stateless button can
+        // launch asynchronous work; retrying it merely because no value changed is unsafe.
+        if stateful, let before {
+            usleep(40_000)
+            return cleanValue(element) != before
         }
-        // Try kAXPressAction directly even if actions list omitted it.
-        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+        return true
+    }
+
+    static func selectRow(containing element: AXUIElement) -> Bool {
+        var current: AXUIElement? = element
+        for _ in 0..<8 {
+            guard let row = current else { break }
+            let role = stringAttr(row, kAXRoleAttribute) ?? ""
+            if role == "AXRow" {
+                var ancestor = parentElement(row)
+                for _ in 0..<5 {
+                    guard let container = ancestor else { break }
+                    if ["AXTable", "AXOutline"].contains(stringAttr(container, kAXRoleAttribute) ?? "") {
+                        if boolAttr(row, kAXSelectedAttribute) == true { return true }
+                        guard AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success else { return false }
+                        return boolAttr(row, kAXSelectedAttribute) == true
+                    }
+                    ancestor = parentElement(container)
+                }
+                return false
+            }
+            if role == "AXWindow" { break }
+            current = parentElement(row)
+        }
+        return false
     }
 
     /// L1.5 background upgrade for raw coordinate clicks: resolves the AX element at `(rx, ry)` inside
     /// `window` (scoped to `window.pid` and verified against the target `AXWindow`) and performs an
     /// explicit `AXPress`/`AXConfirm`/`AXPick` without activating the app or moving the cursor.
     /// Returns a compact description of the pressed control when handled, or `nil` to fall back to L2.
-    public static func performPressAt(window: WindowInfo, rx: Double, ry: Double) -> String? {
+    public static func performPressAt(window: WindowInfo, rx: Double, ry: Double, rowsOnly: Bool = false) -> String? {
         guard Permissions.hasAccessibility() else { return nil }
         let appEl = AXUIElementCreateApplication(window.pid)
         _ = enableManualAccessibility(appEl: appEl)
@@ -333,6 +363,8 @@ public enum Accessibility {
             }
         }
 
+        if selectRow(containing: startEl) { return "row selected" }
+        if rowsOnly { return nil }
         let pt = CGPoint(x: absX, y: absY)
         let explicitActions = ["AXPress", "AXConfirm", "AXPick"]
         var current: AXUIElement? = startEl
@@ -354,8 +386,8 @@ public enum Accessibility {
                 frameOk = false
             }
 
-            if enabled && frameOk, let act = explicitActions.first(where: { actions.contains($0) }) {
-                if AXUIElementPerformAction(el, act as CFString) == .success {
+            if enabled && frameOk, explicitActions.contains(where: actions.contains) {
+                if performPress(element: el) {
                     let subrole = stringAttr(el, kAXSubroleAttribute)
                     let short = OutputFormatter.shortRole(role: role, subrole: subrole)
                     let label = cleanText(stringAttr(el, kAXTitleAttribute))
@@ -395,21 +427,50 @@ public enum Accessibility {
         }
     }
 
+    /// Only known reveal actions are safe. Never guess the first arbitrary menu item.
+    static func pressShowStatusItem(pid: Int32) {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), "AXExtrasMenuBar" as CFString, &value) == .success,
+              let value else { return }
+        let bar = value as! AXUIElement
+        for item in childElements(bar) {
+            guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { continue }
+            usleep(40_000)
+            func reveal(_ node: AXUIElement, depth: Int) -> Bool {
+                guard depth < 5 else { return false }
+                let title = (stringAttr(node, kAXTitleAttribute) ?? "").lowercased()
+                if !["quit", "exit", "退出", "关闭"].contains(where: title.contains),
+                   ["show", "open", "显示", "打开"].contains(where: title.contains),
+                   boolAttr(node, kAXEnabledAttribute) != false,
+                   AXUIElementPerformAction(node, kAXPressAction as CFString) == .success { return true }
+                return childElements(node).contains { reveal($0, depth: depth + 1) }
+            }
+            if reveal(item, depth: 0) { return }
+            // Dismiss an unrecognized menu without sending Escape to the user's foreground app.
+            for child in childElements(item) { _ = AXUIElementPerformAction(child, "AXCancel" as CFString) }
+        }
+    }
+
     // MARK: - Private AX Helpers
 
     public static func findAXWindow(appEl: AXUIElement, target: WindowInfo) -> AXUIElement? {
         var value: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value)
-        guard err == .success, let list = value as? [AXUIElement], !list.isEmpty else {
+        guard err == .success, let rawList = value as? [AXUIElement], !rawList.isEmpty else {
             // Fallback to focused window.
             var focused: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focused) == .success,
                let f = focused
             {
-                return (f as! AXUIElement)
+                let element = f as! AXUIElement
+                return stringAttr(element, kAXRoleAttribute) == "AXWindow" ? element : nil
             }
             return nil
         }
+        // Some AX providers return application-root aliases in AXWindows. They
+        // are not windows; traversing them can cycle through the whole app.
+        let list = rawList.filter { stringAttr($0, kAXRoleAttribute) == "AXWindow" }
+        guard !list.isEmpty else { return nil }
 
         // 1. Best match by frame proximity + title.
         var best: (el: AXUIElement, score: Double)?

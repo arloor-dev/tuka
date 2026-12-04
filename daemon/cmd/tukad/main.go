@@ -20,12 +20,29 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/arloor/tuka/daemon/internal/agentworker"
+	"github.com/arloor/tuka/daemon/internal/computerclient"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 )
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "computer-use" {
+		if err := computerCommand(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if len(os.Args) == 2 && os.Args[1] == agentworker.Argument {
+		if err := agentworker.Serve(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if handled, err := processsandbox.HandleInvocation(os.Args); handled {
 		if err != nil {
 			_, _ = fmt.Fprintln(os.Stderr, err)
@@ -128,7 +145,21 @@ func main() {
 		}
 	}
 
+	var removeEndpoint func()
+	defer func() {
+		if removeEndpoint != nil {
+			removeEndpoint()
+		}
+	}()
 	cfg.OnReady = func(boundAddr string) {
+		var err error
+		removeEndpoint, err = computerclient.Publish(cfg.DataDir, boundAddr, token)
+		if err != nil {
+			logger.Error("publish computer endpoint failed", "error", err)
+			stop()
+			return
+		}
+
 		handshake := map[string]any{
 			"ready":   true,
 			"addr":    boundAddr,

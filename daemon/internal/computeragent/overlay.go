@@ -3,9 +3,11 @@ package computeragent
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -115,7 +117,7 @@ func startNativeOverlayProcess(ctx context.Context, bin string, logger *slog.Log
 	if strings.TrimSpace(bin) == "" {
 		return nil, fmt.Errorf("empty computer control binary")
 	}
-	cmd := exec.Command(bin, "overlay", "--idle-timeout", "180")
+	cmd := exec.CommandContext(ctx, bin, "overlay", "--idle-timeout", "180")
 	configureCLICommand(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -203,13 +205,13 @@ func startNativeOverlayProcess(ctx context.Context, bin string, logger *slog.Log
 // duration of a computer_agent run, ensuring smooth cross-step cursor glides
 // and deterministic cleanup when the subagent finishes or cancels.
 type overlaySession struct {
-	mu       sync.Mutex
-	manager  *Manager
-	bin      string
-	logger   *slog.Logger
-	handle   overlayHandle
-	failed   bool
-	closed   bool
+	mu      sync.Mutex
+	manager *Manager
+	bin     string
+	logger  *slog.Logger
+	handle  overlayHandle
+	failed  bool
+	closed  bool
 }
 
 func newOverlaySession(manager *Manager, bin string, logger *slog.Logger) *overlaySession {
@@ -262,4 +264,31 @@ func (s *overlaySession) Close() {
 	if h != nil {
 		h.Close()
 	}
+}
+
+// KeepStatus keeps the native on-screen notice alive across model calls.
+func (s *overlaySession) KeepStatus(ctx context.Context, app string) {
+	addr := s.AddrForArgs(ctx, []string{"click"})
+	if addr == "" {
+		return
+	}
+	conn, err := net.Dial("udp", addr)
+	if err != nil {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{"action": "status", "app": app, "label": "Agent 操作中 · 请勿操作此窗口 · 接管请打开 Tuka", "background": true})
+	_, _ = conn.Write(payload)
+	go func() {
+		defer conn.Close()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_, _ = conn.Write(payload)
+			}
+		}
+	}()
 }

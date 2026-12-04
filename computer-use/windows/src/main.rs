@@ -9,7 +9,7 @@ mod screen_capture;
 mod window_manager;
 
 use crate::models::{
-    ActionOptions, CtlError, CtlResult, RequestedMode, WindowSelector, to_json_string,
+    ActionOptions, CtlError, CtlResult, RequestedMode, ScrollInput, WindowSelector, to_json_string,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,8 +30,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--screenshot",
     "--max-nodes",
     "--max-depth",
-    "--dx",
-    "--dy",
+    "--direction",
+    "--amount",
     "--idle-timeout",
 ];
 
@@ -170,7 +170,7 @@ SUBCOMMANDS:
   fill <target> <@eN> <text> [options]     Fill text into semantic ref
   key <target> <combo> [options]           Send key/shortcut (e.g. ctrl+b, enter, esc)
   type <target> <text> [options]           Type Unicode text
-  scroll <target> <rx> <ry> [options]      Scroll at relative coords (--dx, --dy, default dy=-300)
+  scroll <target> <rx> <ry> [options]      Scroll at relative coords (--direction up|down|left|right, --amount default 120)
   mcp                                      Run stdio JSON-RPC 2.0 MCP Server
   overlay [--idle-timeout <sec>]           Run click-through floating virtual cursor overlay
   help                                     Show this help message
@@ -397,15 +397,17 @@ fn dispatch_cli(subcmd: &str, parsed: &ParsedArgs, pretty: bool) -> CtlResult<i3
                     format!("无效的 Y 坐标：{}", parsed.positionals[1]),
                 )
             })?;
-            let dx = parsed
-                .str_flag(&["--dx"])
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(0);
-            let dy = parsed
-                .str_flag(&["--dy"])
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(-300);
-            let res = engine::scroll(&sel, rx, ry, dx, dy, &opts)?;
+            if ["--dx", "--dy"].iter().any(|key| parsed.values.contains_key(*key) || parsed.bools.contains(*key)) {
+                return Err(CtlError::new("invalid_argument", "--dx/--dy 已移除，请使用 --direction 和 --amount。"));
+            }
+            if parsed.has_flag(&["--direction", "--amount"]) {
+                return Err(CtlError::new("invalid_argument", "--direction 或 --amount 缺少参数值。"));
+            }
+            let input = ScrollInput::parse(
+                parsed.str_flag(&["--direction"]).as_deref(),
+                parsed.str_flag(&["--amount"]).as_deref(),
+            )?;
+            let res = engine::scroll(&sel, rx, ry, &input, &opts)?;
             Ok(emit_json(&res, pretty))
         }
         other => Err(CtlError::new(
@@ -550,16 +552,63 @@ mod tests {
     #[test]
     fn cli_parser_handles_negative_numbers_as_values_not_flags() {
         let raw: Vec<String> = vec![
-            "--window", "123", "500", "300", "--dy", "-400", "--pretty",
+            "--window", "123", "500", "300", "--amount", "-400", "--pretty",
         ]
         .into_iter()
         .map(String::from)
         .collect();
         let parsed = ParsedArgs::parse(&raw);
         assert_eq!(parsed.str_flag(&["--window"]).as_deref(), Some("123"));
-        assert_eq!(parsed.str_flag(&["--dy"]).as_deref(), Some("-400"));
+        assert_eq!(parsed.str_flag(&["--amount"]).as_deref(), Some("-400"));
         assert_eq!(parsed.positionals, vec!["500", "300"]);
         assert!(parsed.has_flag(&["--pretty"]));
+    }
+
+    #[test]
+    fn scroll_requires_semantic_input_and_rejects_removed_flags() {
+        for (direction, dx, dy) in [("up", 0, 125), ("down", 0, -125), ("left", -125, 0), ("right", 125, 0)] {
+            let input = ScrollInput::parse(Some(direction), Some("125")).unwrap();
+            assert_eq!((input.dx, input.dy), (dx, dy));
+        }
+        assert_eq!(ScrollInput::parse(Some("down"), None).unwrap().amount, 120);
+        for (direction, amount) in [(None, None), (Some("diagonal"), None), (Some("down"), Some("0")), (Some("down"), Some("-1")), (Some("down"), Some("1.5")), (Some("down"), Some("32768"))] {
+            assert!(ScrollInput::parse(direction, amount).is_err());
+        }
+        for flags in [
+            vec!["--dx", "0"], vec!["--dy=-120"],
+            vec!["--direction", "down", "--dx=0"],
+            vec!["--direction", "down", "--dy", "0"],
+            vec!["--direction"], vec!["--direction", "down", "--amount"], vec![],
+        ] {
+            let mut args = vec!["--window", "0", "1", "1"];
+            args.extend(flags);
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            let error = dispatch_cli("scroll", &ParsedArgs::parse(&args), false).unwrap_err();
+            assert_eq!(error.code, "invalid_argument");
+        }
+        let listing: serde_json::Value = serde_json::from_str(&mcp_server::handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+        ).unwrap()).unwrap();
+        let schema = &listing["result"]["tools"].as_array().unwrap().iter()
+            .find(|tool| tool["name"] == "win_scroll").unwrap()["inputSchema"];
+        assert_eq!(schema["required"], serde_json::json!(["rx", "ry", "direction"]));
+        assert!(schema["properties"].get("dx").is_none());
+        assert!(schema["properties"].get("dy").is_none());
+        for fields in [
+            serde_json::json!({"dy":120}), serde_json::json!({"dx":0}), serde_json::json!({"direction":"down","dy":0}),
+            serde_json::json!({"direction":"down","dx":0}), serde_json::json!({"direction":"down","amount":false}),
+            serde_json::json!({"direction":"down","amount":1.5}), serde_json::json!({"direction":"down","amount":null}),
+            serde_json::json!({"direction":"down","amount":32768}), serde_json::json!({"amount":120}), serde_json::json!({}),
+        ] {
+            let mut args = fields.as_object().unwrap().clone();
+            args.insert("rx".into(), serde_json::json!(1));
+            args.insert("ry".into(), serde_json::json!(1));
+            args.insert("windowId".into(), serde_json::json!(0));
+            let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"win_scroll","arguments":args}});
+            let response: serde_json::Value = serde_json::from_str(&mcp_server::handle_line(&request.to_string()).unwrap()).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            assert!(response["result"]["content"][0]["text"].as_str().unwrap().contains("invalid_argument"));
+        }
     }
 
     #[test]

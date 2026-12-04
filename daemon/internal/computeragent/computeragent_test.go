@@ -17,6 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/agentworker"
+	"github.com/arloor/tuka/daemon/internal/controlrun"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
@@ -25,6 +28,18 @@ import (
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
+
+// Exercise the same worker entry point used by the packaged daemon.
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == agentworker.Argument {
+		if err := agentworker.Serve(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 func TestValidateSubagentCLIArgs(t *testing.T) {
 	t.Parallel()
@@ -62,7 +77,7 @@ func TestNormalizeScreenshotArgs(t *testing.T) {
 	}
 
 	args2, shot2 := normalizeScreenshotArgs([]string{"click", "--window", "42", "@e1", "--screenshot", "after.png"}, dir, 4)
-	want2 := filepath.Join(dir, "after.png")
+	want2 := filepath.Join(dir, "shot-4-after.png")
 	if shot2 != want2 || args2[len(args2)-1] != want2 {
 		t.Fatalf("unexpected click screenshot normalization: args=%#v shot=%q", args2, shot2)
 	}
@@ -180,9 +195,22 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 	}
 
 	var progressActions []string
-	compTool, err := NewTool(ToolConfig{
-		Manager: mgr,
-		Model:   subModel,
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+	parentSessions := persistent.Sessions
+	workerExecutable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	controls := controlrun.New()
+	compTool, err := NewTool(ToolConfig{SessionService: parentSessions, ControlRuns: controls, RunLogDir: t.TempDir(),
+		WorkerExecutable: workerExecutable,
+		Manager:          mgr,
+		Model:            subModel,
 		OnProgress: func(_, _, _ string, _ int, action string) {
 			progressActions = append(progressActions, action)
 		},
@@ -222,7 +250,7 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 	r, err := runner.New(runner.Config{
 		AppName:           "tuka_test",
 		Agent:             parentAgent,
-		SessionService:    session.InMemoryService(),
+		SessionService:    parentSessions,
 		AutoCreateSession: true,
 	})
 	if err != nil {
@@ -245,6 +273,10 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 		}
 	}
 
+	runs := controls.Snapshot("u1").Runs
+	if len(runs) != 1 || runs[0].Status != "completed" || runs[0].PID == 0 || runs[0].PID == os.Getpid() {
+		t.Fatalf("desktop worker did not complete in a child process: %+v", runs)
+	}
 	if len(invoked) != 2 {
 		t.Fatalf("expected 2 CLI invocations, got %d (%#v)", len(invoked), invoked)
 	}
@@ -256,6 +288,90 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 	}
 	if len(progressActions) != 2 || progressActions[0] != "windows" || progressActions[1] != "screenshot" {
 		t.Fatalf("unexpected progress actions: %#v", progressActions)
+	}
+
+	if toolOutput.RunID == "" || toolOutput.SubagentSessionID != toolOutput.RunID || toolOutput.SubagentAppName != SubagentName || toolOutput.SessionError != "" || toolOutput.TraceError != "" {
+		t.Fatalf("missing run identity: %+v", toolOutput)
+	}
+	if err := persistent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	child, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: SubagentName, UserID: "u1", SessionID: toolOutput.RunID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := child.Session.State().Get("subagent_run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := state.(map[string]any)
+	if meta["status"] != "completed" || meta["parent_session_id"] != "s1" || meta["trace_path"] != toolOutput.TracePath {
+		t.Fatalf("bad state: %+v", meta)
+	}
+	calls, results, texts := 0, 0, 0
+	for ev := range child.Session.Events().All() {
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil {
+				calls++
+			}
+			if p.FunctionResponse != nil {
+				results++
+			}
+			if p.Text != "" {
+				texts++
+			}
+		}
+	}
+	if calls != 2 || results != 2 || texts < 2 {
+		t.Fatalf("lost full child history: calls=%d results=%d texts=%d", calls, results, texts)
+	}
+	parent, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: "tuka_test", UserID: "u1", SessionID: "s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	linked := false
+	for ev := range parent.Session.Events().All() {
+		if link, ok := ev.CustomMetadata["subagent_run"].(map[string]any); ok && link["run_id"] == toolOutput.RunID {
+			linked = true
+		}
+	}
+	if !linked {
+		t.Fatal("parent run link missing")
+	}
+	data, err := os.ReadFile(toolOutput.TracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	kinds := map[string]int{}
+	for _, line := range lines {
+		var ev struct {
+			RunID string `json:"run_id"`
+			Type  string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.RunID != toolOutput.RunID {
+			t.Fatal("journal identity mismatch")
+		}
+		kinds[ev.Type]++
+	}
+	if kinds["worker_start"] != 1 || kinds["command_end"] != 2 || kinds["model_end"] != 3 || kinds["run_end"] != 1 {
+		t.Fatalf("missing computer execution log: %v", kinds)
+	}
+	for _, path := range toolOutput.Screenshots {
+		if filepath.Dir(path) != meta["screenshot_dir"] {
+			t.Fatalf("screenshot not linked to run: %s", path)
+		}
 	}
 }
 
@@ -362,7 +478,15 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 		},
 	}
 
-	compTool, err := NewTool(ToolConfig{
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+	parentSessions := persistent.Sessions
+
+	compTool, err := NewTool(ToolConfig{SessionService: parentSessions, RunLogDir: t.TempDir(),
 		Manager: mgr,
 		Model:   subModel,
 	})
@@ -401,7 +525,7 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 	r, err := runner.New(runner.Config{
 		AppName:           "tuka_test",
 		Agent:             parentAgent,
-		SessionService:    session.InMemoryService(),
+		SessionService:    parentSessions,
 		AutoCreateSession: true,
 	})
 	if err != nil {
@@ -463,7 +587,7 @@ func TestOverlaySessionStartsLazilyOnActionAndClosesCleanly(t *testing.T) {
 	if addr := sess.AddrForArgs(context.Background(), []string{"click", "--window", "42", "@e1"}); addr != "127.0.0.1:51234" {
 		t.Fatalf("click overlay addr = %q, want 127.0.0.1:51234", addr)
 	}
-	if addr := sess.AddrForArgs(context.Background(), []string{"scroll", "--window", "42", "200", "200", "--dy", "-300"}); addr != "127.0.0.1:51234" {
+	if addr := sess.AddrForArgs(context.Background(), []string{"scroll", "--window", "42", "200", "200", "--direction", "down", "--amount", "120"}); addr != "127.0.0.1:51234" {
 		t.Fatalf("scroll overlay addr = %q, want 127.0.0.1:51234", addr)
 	}
 	if startCount != 1 {
@@ -609,7 +733,15 @@ func TestComputerSubagentRetinaCropMapsLogicalCoordsWindowsAndMacOS(t *testing.T
 				},
 			}
 
-			compTool, err := NewTool(ToolConfig{Manager: mgr, Model: subModel})
+			databasePath := filepath.Join(t.TempDir(), "sessions.db")
+			persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = persistent.Close() })
+			parentSessions := persistent.Sessions
+
+			compTool, err := NewTool(ToolConfig{SessionService: parentSessions, RunLogDir: t.TempDir(), Manager: mgr, Model: subModel})
 			if err != nil {
 				t.Fatalf("NewTool: %v", err)
 			}
@@ -638,7 +770,7 @@ func TestComputerSubagentRetinaCropMapsLogicalCoordsWindowsAndMacOS(t *testing.T
 			r, err := runner.New(runner.Config{
 				AppName:           "tuka_test",
 				Agent:             parentAgent,
-				SessionService:    session.InMemoryService(),
+				SessionService:    parentSessions,
 				AutoCreateSession: true,
 			})
 			if err != nil {
