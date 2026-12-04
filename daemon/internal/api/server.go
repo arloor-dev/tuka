@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
@@ -33,7 +34,6 @@ import (
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
-	"github.com/arloor/tuka/daemon/internal/userskill"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -69,6 +69,7 @@ var errInvalidSessionID = errors.New("invalid session id")
 const MinimumInternalAPIKeyBytes = 32
 
 type Config struct {
+	BrowserTasks  map[string]*browseragent.TaskRunner
 	ComputerTasks map[string]*computeragent.TaskRunner
 	ControlRuns   *controlrun.Registry
 	AppName       string
@@ -114,7 +115,6 @@ type Config struct {
 	AgentName       string
 	ModelSystem     string
 	TitleGenerator  *TitleGenerator
-	Skills          *userskill.Service
 	Memories        *usermemory.Service
 	BrowserSessions interface {
 		CloseSession(userID, sessionID string)
@@ -398,17 +398,12 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/steer", server.steerRun)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/cancel", server.cancelRun)
 	mux.HandleFunc("POST /api/computer/tasks", server.computerTask)
+	mux.HandleFunc("POST /api/browser/tasks", server.browserTask)
 	mux.HandleFunc("GET /api/chat/control-runs", server.controlRuns)
 	mux.HandleFunc("POST /api/chat/control-runs/{runID}/takeover", server.controlRuns)
 	mux.HandleFunc("POST /api/chat/control-runs/resume", server.controlRuns)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/rollback", server.rollbackSession)
 	mux.HandleFunc("GET /api/chat/image_proxy", server.proxyImage)
-	mux.HandleFunc("GET /api/chat/skills", server.listSkills)
-	mux.HandleFunc("POST /api/chat/skills", server.createSkill)
-	mux.HandleFunc("POST /api/chat/skills/import-dir", server.importSkillDir)
-	mux.HandleFunc("GET /api/chat/skills/{name}", server.getSkill)
-	mux.HandleFunc("PUT /api/chat/skills/{name}", server.updateSkill)
-	mux.HandleFunc("DELETE /api/chat/skills/{name}", server.deleteSkill)
 	mux.HandleFunc("GET /api/chat/feishu/status", server.getFeishuStatus)
 	mux.HandleFunc("GET /api/chat/feishu/bind", server.getFeishuBind)
 	mux.HandleFunc("POST /api/chat/feishu/bind", server.confirmFeishuBind)

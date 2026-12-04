@@ -59,7 +59,6 @@ type IsolationConfig struct {
 	DatabasePath   string
 	WorkspaceDir   string
 	MediaDir       string
-	UserSkillsDir  string
 	EnableLandlock bool
 }
 

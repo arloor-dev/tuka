@@ -634,6 +634,36 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 	}
 }
 
+func TestRequireLiveDoesNotLaunchStagedProfile(t *testing.T) {
+	home := t.TempDir()
+	userData := filepath.Join(home, "Edge")
+	if err := os.MkdirAll(filepath.Join(userData, "Default"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	edgeBin := "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+	m := NewManager(ManagerConfig{
+		goos:            "darwin",
+		AgentBrowserBin: "/fake/agent-browser",
+		UserDataDir:     userData,
+		homeDir:         func() (string, error) { return home, nil },
+		statFile: func(path string) (os.FileInfo, error) {
+			if path == edgeBin || path == "/fake/agent-browser" {
+				return fakeFileInfo{name: filepath.Base(path)}, nil
+			}
+			return os.Stat(path)
+		},
+		launchBrowser: func(context.Context, BrowserSpec, string, bool, []string) (*launchedBrowser, error) {
+			t.Fatal("live-only task attempted to launch a staged profile")
+			return nil, nil
+		},
+	})
+	t.Cleanup(func() { m.Close(context.Background()) })
+	sess, _, err := m.EnsureSession(context.Background(), "local", "external", SessionRequest{Browser: BrowserEdge, RequireLive: true})
+	if sess != nil || err == nil || !strings.Contains(err.Error(), "could not attach to running edge") {
+		t.Fatalf("EnsureSession = (%v, %v), want live attachment failure", sess, err)
+	}
+}
+
 func TestAttachedLiveCDPSessionReusesRunningBrowser(t *testing.T) {
 	home := t.TempDir()
 	edgeUserData := filepath.Join(home, "Library", "Application Support", "Microsoft Edge")
@@ -682,7 +712,7 @@ func TestAttachedLiveCDPSessionReusesRunningBrowser(t *testing.T) {
 		},
 	})
 
-	sess1, abBin, err := m.EnsureSession(context.Background(), "local", "conv-live-1", SessionRequest{})
+	sess1, abBin, err := m.EnsureSession(context.Background(), "local", "conv-live-1", SessionRequest{RequireLive: true})
 	if err != nil {
 		t.Fatalf("EnsureSession conv-live-1: %v", err)
 	}

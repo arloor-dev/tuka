@@ -216,7 +216,6 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			DatabasePath:   filepath.Join(absDataDir, "sessions", "tuka.db"),
 			WorkspaceDir:   absWorkspaceDir,
 			MediaDir:       filepath.Join(absDataDir, "media"),
-			UserSkillsDir:  filepath.Join(absDataDir, "skills", "user"),
 			EnableLandlock: true,
 		},
 		Models: models,

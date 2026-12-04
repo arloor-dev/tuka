@@ -28,6 +28,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "browser" {
+		if err := browserCommand(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "computer-use" {
 		if err := computerCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)

@@ -429,32 +429,6 @@ pub struct FeishuRuntimeStatus {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SkillMetadataView {
-    pub name: String,
-    pub description: String,
-    #[serde(default)]
-    pub directory: String,
-    #[serde(default)]
-    pub resource_count: usize,
-    #[serde(default)]
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SkillDetailView {
-    pub name: String,
-    pub description: String,
-    #[serde(default)]
-    pub directory: String,
-    #[serde(default)]
-    pub instructions: String,
-    #[serde(default)]
-    pub raw_skill_md: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleView {

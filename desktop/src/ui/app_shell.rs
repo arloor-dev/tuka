@@ -101,7 +101,6 @@ struct PendingAttachment {
 enum DeleteTarget {
     Session(String),
     Project(String),
-    Skill(String),
     Schedule(i64),
     Memory(String),
 }
@@ -190,7 +189,6 @@ pub struct TukaApp {
     settings: PublicSettings,
     feishu_status: FeishuRuntimeStatus,
     feishu_bind: FeishuBindStatus,
-    skills: Vec<SkillMetadataView>,
     schedules: Vec<ScheduleView>,
     schedule_draft_kind: String,
     memories: Vec<MemoryEntryView>,
@@ -351,7 +349,6 @@ impl TukaApp {
             settings: PublicSettings::default(),
             feishu_status: FeishuRuntimeStatus::default(),
             feishu_bind: FeishuBindStatus::default(),
-            skills: Vec::new(),
             schedules: Vec::new(),
             schedule_draft_kind: "daily".into(),
             memories: Vec::new(),
@@ -623,17 +620,15 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let skills = api.list_skills().await.unwrap_or_default();
                     let schedules = api.list_schedules().await.unwrap_or_default();
                     let memories = api.list_memories().await.unwrap_or_default();
                     let f_bind = api.get_feishu_bind().await.unwrap_or_default();
                     let f_stat = api.get_feishu_status().await.unwrap_or_default();
-                    (skills, schedules, memories, f_bind, f_stat)
+                    (schedules, memories, f_bind, f_stat)
                 })
                 .await;
-            if let Ok((skills, schedules, memories, f_bind, f_stat)) = res {
+            if let Ok((schedules, memories, f_bind, f_stat)) = res {
                 let _ = this.update(cx, |this, cx| {
-                    this.skills = skills;
                     this.schedules = schedules;
                     this.memories = memories;
                     this.feishu_bind = f_bind;
@@ -2634,7 +2629,6 @@ impl TukaApp {
             DeleteTarget::Project(_) => {
                 "此项目将从项目列表中移除，本地代码文件不受影响；已有历史对话会保留目录快照。"
             }
-            DeleteTarget::Skill(_) => "此自定义技能将从本机移除，内置技能不受影响。",
             DeleteTarget::Schedule(_) => "任务将停止调度，已有对话结果会保留。",
             DeleteTarget::Memory(_) => "此记忆文件将被删除，无法恢复。",
         };
@@ -2663,7 +2657,6 @@ impl TukaApp {
                                     match request {
                                         DeleteTarget::Session(id) => api.delete_session(&id).await,
                                         DeleteTarget::Project(id) => api.delete_project(&id).await,
-                                        DeleteTarget::Skill(name) => api.delete_skill(&name).await,
                                         DeleteTarget::Schedule(id) => api.delete_schedule(id).await,
                                         DeleteTarget::Memory(path) => {
                                             api.delete_memory_file(&path).await
@@ -5530,10 +5523,9 @@ impl TukaApp {
 
         let on_automations =
             self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Schedules;
-        let on_customizations = self.active_page == ActivePage::Settings
-            && matches!(self.settings_tab, SettingsTab::Skills | SettingsTab::Memory);
-        let on_settings =
-            self.active_page == ActivePage::Settings && !on_automations && !on_customizations;
+        let on_memory =
+            self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Memory;
+        let on_settings = self.active_page == ActivePage::Settings && !on_automations && !on_memory;
 
         let (feishu_tip, feishu_color) = match self.feishu_status.state.as_str() {
             "connected" => ("飞书长连接在线", theme.success),
@@ -5651,7 +5643,7 @@ impl TukaApp {
             );
         }
 
-        // 3. Primary nav links: Automations (定时任务) & Customizations (技能与定制)
+        // 3. Primary nav links: Automations (定时任务) & Memory (长期记忆)
         let mut nav_automations = h_flex()
             .id("nav-automations")
             .accessibility_id("tuka.sidebar.automations")
@@ -5720,12 +5712,12 @@ impl TukaApp {
             nav_automations = nav_automations.shadow_xs();
         }
 
-        let mut nav_customizations = h_flex()
-            .id("nav-customizations")
-            .accessibility_id("tuka.sidebar.customizations")
+        let mut nav_memory = h_flex()
+            .id("nav-memory")
+            .accessibility_id("tuka.sidebar.memory")
             .role(Role::Button)
-            .aria_label("技能与定制")
-            .aria_selected(on_customizations)
+            .aria_label("长期记忆")
+            .aria_selected(on_memory)
             .focusable()
             .tab_stop(true)
             .w_full()
@@ -5735,19 +5727,19 @@ impl TukaApp {
             .py_2()
             .rounded(px(9.))
             .border_1()
-            .border_color(if on_customizations {
+            .border_color(if on_memory {
                 card_border
             } else {
                 theme.transparent
             })
             .focus_visible(move |s| s.border_color(ring))
-            .bg(if on_customizations {
+            .bg(if on_memory {
                 theme.popover
             } else {
                 theme.transparent
             })
             .hover(|s| {
-                if on_customizations {
+                if on_memory {
                     s.bg(theme.popover)
                 } else {
                     s.bg(theme.popover.opacity(0.55))
@@ -5755,37 +5747,33 @@ impl TukaApp {
             })
             .cursor_pointer()
             .text_sm()
-            .font_weight(if on_customizations {
+            .font_weight(if on_memory {
                 gpui::FontWeight::SEMIBOLD
             } else {
                 gpui::FontWeight::NORMAL
             })
-            .text_color(if on_customizations {
+            .text_color(if on_memory {
                 theme.foreground
             } else {
                 theme.foreground.opacity(0.86)
             })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.open_settings_tab(SettingsTab::Skills, cx);
+                this.open_settings_tab(SettingsTab::Memory, cx);
             }))
             .on_key_down(cx.listener(|this, event, _, cx| {
                 if is_activation_key(event) {
                     cx.stop_propagation();
-                    this.open_settings_tab(SettingsTab::Skills, cx);
+                    this.open_settings_tab(SettingsTab::Memory, cx);
                 }
             }))
-            .child(
-                Icon::new(IconName::SlidersHorizontal)
-                    .small()
-                    .text_color(if on_customizations {
-                        theme.foreground
-                    } else {
-                        theme.muted_foreground
-                    }),
-            )
-            .child("技能与定制");
-        if on_customizations {
-            nav_customizations = nav_customizations.shadow_xs();
+            .child(Icon::new(IconName::Brain).small().text_color(if on_memory {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            }))
+            .child("长期记忆");
+        if on_memory {
+            nav_memory = nav_memory.shadow_xs();
         }
 
         let mut settings_nav = h_flex()
@@ -5869,7 +5857,7 @@ impl TukaApp {
                     .border_b_1()
                     .border_color(theme.border.opacity(0.65))
                     .child(nav_automations)
-                    .child(nav_customizations),
+                    .child(nav_memory),
             )
             // 4. Projects & Conversations
             .child(self.render_project_navigation(list.into_any_element(), cx))
@@ -8977,53 +8965,6 @@ impl TukaApp {
                     })
                     .detach();
                 },
-            ),
-            SettingsTab::Skills => render_skills_panel(
-                &self.skills,
-                &self.settings.data_dir,
-                cx,
-                |this, _, cx| {
-                    let api = this.api.clone();
-                    let rt = this.rt.clone();
-                    cx.spawn(async move |this, cx| {
-                        let folder = rt
-                            .spawn_blocking(|| {
-                                rfd::FileDialog::new()
-                                    .set_title("选择包含 SKILL.md 的技能目录")
-                                    .pick_folder()
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                        let Some(path) = folder else {
-                            return;
-                        };
-                        let res = rt
-                            .spawn(async move { api.import_skill_dir(&path).await })
-                            .await;
-                        match res {
-                            Ok(Ok(sk)) => {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.refresh_management_tabs(cx);
-                                    this.set_banner(
-                                        format!("已导入本地技能「{}」", sk.name),
-                                        false,
-                                        cx,
-                                    );
-                                });
-                            }
-                            Ok(Err(err)) => {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.set_banner(format!("导入技能失败：{err}"), true, cx)
-                                });
-                            }
-                            Err(_) => {}
-                        }
-                    })
-                    .detach();
-                },
-                |this, dir, _, _| this.open_in_finder(dir),
-                |this, name, window, cx| this.confirm_delete(DeleteTarget::Skill(name), window, cx),
             ),
             SettingsTab::Schedules => render_schedules_panel(
                 &self.schedules,

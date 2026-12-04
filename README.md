@@ -20,7 +20,9 @@
 1. 用户规则：`~/.agents/AGENTS.md`、`~/.tuka/TUKA.md`（后者为 Tuka 私有规则，位于前者之后优先级更高；符号链接指向同一文件时自动去重）。
 2. 项目规则：每个工作区从文件系统根到工作区目录的祖先 `AGENTS.md`、`TUKA.md` 与 `.tuka/TUKA.md`（同级目录内后者覆盖前者），自动去重并标注适用范围。更深层子目录的规则由 Agent 在修改该目录前检查、读取；不会递归加载全仓库规则。
 3. 本地 skills：用户及工作区下的 `.codex/skills/*/SKILL.md`、`.agents/skills/*/SKILL.md`、`.tuka/skills/*/SKILL.md`，以及用户 skills 下的 `.system/*/SKILL.md`。统一接入 ADK `skill.Source`，仅注入名称和描述，Agent 按需通过 `load_skill` 加载正文、通过 `load_skill_resource` 加载辅助资源；加载正文时提供技能目录绝对路径。支持技能目录符号链接。
-4. 同名 skill 按「项目 > 用户、`.tuka` > `.agents` > `.codex`」覆盖；多个工作区同名时，列表靠后的目录优先。本地 skill 优先于内置或手动导入的同名 skill；列表、正文和资源加载遵循同一覆盖规则，按当前任务的工作区解析。
+4. 同名 skill 按「项目 > 用户、`.tuka` > `.agents` > `.codex`」覆盖；多个工作区同名时，列表靠后的目录优先。本地 skill 优先于同名内置 skill；列表、正文和资源加载遵循同一覆盖规则，按当前任务的工作区解析。
+
+用户级技能可放在 `~/.agents/skills/<name>/` 等上述目录，项目专用技能放在对应工作区的技能目录。旧版通过设置导入的技能，可将整个 `<data_dir>/skills/user/<name>/` 目录复制到上述任一位置，保留 `SKILL.md` 和同目录的资源。
 
 指导文件单文件上限 64 KiB、总规则上限 256 KiB；skill 只解析前 64 KiB 内的 YAML 头部（不限制正文大小），元数据上限 256 项；格式错误、不可读或超限会显示警告，不会悄悄截断正文。受保护的应用数据目录不能作为项目目录或规则文件来源。
 
@@ -29,7 +31,6 @@
 - **零 MySQL 依赖**：所有会话（ADK SessionService）、会话索引、飞书配对绑定、定时任务、本地媒体索引与偏好配置统一存储在本地 SQLite（WAL 模式 `tuka.db`）。
 - **零对象存储 / media-gateway 依赖**：
   - 图片与文档附件采用本地 SHA-256 内容寻址存储（`<data_dir>/media/blobs/`），会话中只保存 `tuka-media://<sha256>`，请求大模型时按需编码为 Base64 Data URI。
-  - 自定义 Skill 直接以本地目录存储于 `<data_dir>/skills/user/<name>/`（含 `SKILL.md`、`scripts/`、`references/`、`assets/`），支持从桌面端一键导入文件夹或在 Finder 中直接编辑。
 - **Rust + GPUI (`gpui-component`) 原生桌面端**：
   - 自动拉起并托管 `tukad` Sidecar 进程（随机空闲 loopback 端口 + stdin 随机 32 字节 Bearer Token 握手）。
   - 块级增量 GFM Markdown 渲染（原生表格、代码块复制）、独立折叠的 Thinking / Tool Call / Hosted Tool 组件。
@@ -38,6 +39,7 @@
   - 浏览器交互运行在独立 worker 进程（持久化会话、上下文隔离）中，网页快照、DOM 细节与多步点击不污染主代理上下文，仅向主代理返回精炼摘要与当前页面元数据。
   - 浏览器与 computer use 子代理复用主代理的 SQLite `SessionService`，分别使用 `tuka_browser_subagent` / `tuka_computer_subagent` 作为 `app_name`，每次调用的 `session_id = run_id`。保存原生 ADK 会话事件（任务、模型回复、工具参数与结果、用量、提前结束时的交接总结）；中途引导和临时注入图片的路径、尺寸、坐标映射另存为无正文元数据。图片仍仅注入下一轮模型请求，持久化不会让历史图片反复进入上下文。
   - 主会话在执行前保存无正文的 `subagent_run` 关联事件；子会话的 `state.subagent_run` 保存父会话、invocation、tool call、运行状态和产物路径。工具返回 `run_id`、`subagent_app_name`、`subagent_session_id` 和 `trace_path`。正常结束、步数上限、超时与用户取消均落盘；取消不触发额外模型操作，未返回的工具调用补记中断结果。进程硬退出时保留 `running` 状态及已有事件，不能视为已完成。
+  - 外部 Agent 可通过 `tukad browser run --task <任务> --url <起始 URL> --tab-group <标签组>` 调用同一个浏览器 worker，默认要求连接正在运行的 Edge。先启动 Tuka，再把 [Tuka Browser Skill](browser-use/SKILL.md) 放到 Antigravity 的 `~/.gemini/config/skills/tuka-browser/SKILL.md`。命令输出 JSON，任务部分完成时保留结果并以非零状态退出。
   - 每次调用独立保存截图与操作日志：`<data_dir>/browser-runs/<用户与会话哈希>/<run_id>/events.jsonl`，截图及局部放大图位于同目录的 `screenshots/`。返回结果包含 `run_id`、`trace_path`；重复调用、重复指定截图文件名以及关闭浏览器均不会覆盖或清理已保存的证据。默认保留，可按运行目录手动删除。
   - 日志逐条写入并同步磁盘，包含任务/模型/父会话关联、`tool_start/tool_end/tool_error`（含裁图与看图）、`command_start/command_end`（含宿主自动探测和每次 CLI 重试）、模型调用与用量、用户中途引导、最终状态与耗时。`run_end.status=completed` 仅表示执行正常结束，是否达成任务仍以结果与截图核验为准；只有开始而无结束的记录表示异常中断。`steps` 是浏览器工具次数，`tool_calls` 包括辅助工具，`command_attempts` 还包括宿主探测与自动重试，比较时不要混用。
   - JSONL 是补充执行日志，完整会话以 SQLite 中的 SessionService 为准，后者保留模型/工具原始内容，不做日志式截断或脱敏。日志不保存模型思考、图片 Base64、进程环境或 CDP 连接信息；输入文字、脚本/stdin、Cookie/Storage 等敏感命令内容做脱敏，脚本保留指纹用于识别重复尝试，普通页面文本每字段最多保留 16 KiB。截图和页面文本仍可能包含当前登录用户可见的业务信息，运行目录权限为 `0700`、日志为 `0600`。日志写入失败会在返回值 `trace_error` 及 daemon 日志中明确提示记录不完整；会话写入失败会终止对应流程并报告错误，不回退为内存会话。

@@ -132,9 +132,10 @@ func (b *launchedBrowser) close() {
 
 // SessionRequest controls how a managed browser session is opened or reused.
 type SessionRequest struct {
-	Browser  string
-	Profile  string
-	Headless bool
+	Browser     string
+	Profile     string
+	Headless    bool
+	RequireLive bool
 }
 
 // ManagedSession represents one active browser + agent-browser session bound
@@ -762,6 +763,12 @@ func listAvailableProfiles(userDataDir string, state localStateFile) []string {
 // EnsureSession returns an active ManagedSession for (userID, parentSessionID),
 // launching or attaching to Edge (or fallback Chrome) when needed.
 func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID string, req SessionRequest) (*ManagedSession, string, error) {
+	if req.RequireLive && strings.TrimSpace(req.Profile) != "" {
+		return nil, "", &tools.ToolError{
+			Code: tools.ErrorInvalidArgument, Operation: ToolName,
+			Detail: "live attachment uses the active browser profile; omit the profile override",
+		}
+	}
 	abBin, err := m.ResolveAgentBrowserBin()
 	if err != nil {
 		return nil, "", err
@@ -790,7 +797,7 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 	m.mu.Unlock()
 
 	wantHeaded := !req.Headless
-	if existing != nil && existing.matches(spec, wantHeaded) && m.isSessionHealthy(ctx, existing) {
+	if existing != nil && (!req.RequireLive || existing.Mode != ModeStagedProfile) && existing.matches(spec, wantHeaded) && m.isSessionHealthy(ctx, existing) {
 		m.mu.Lock()
 		existing.lastUsed = m.cfg.now()
 		m.mu.Unlock()
@@ -917,6 +924,17 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 			}
 			m.cfg.Logger.Warn("CDP attach to running browser failed; falling back to staged profile",
 				"browser", spec.Kind, "error", connErr)
+		}
+	}
+
+	if req.RequireLive {
+		_ = os.RemoveAll(screenshotDir)
+		if ctx.Err() != nil {
+			return nil, "", contextErr(ToolName, ctx.Err())
+		}
+		return nil, "", &tools.ToolError{
+			Code: tools.ErrorUnavailable, Operation: ToolName,
+			Detail: fmt.Sprintf("could not attach to running %s; open the browser and connect Tuka Browser Bridge or enable live remote debugging", spec.Kind),
 		}
 	}
 

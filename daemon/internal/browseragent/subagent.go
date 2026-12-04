@@ -104,13 +104,14 @@ type ToolConfig struct {
 
 // BrowserAgentInput is the tool contract exposed to the main agent.
 type BrowserAgentInput struct {
-	Task       string `json:"task" jsonschema:"Narrow browser task: preserve the user's scope, required result and explicit stopping condition. Do not add site-wide inventories, unrelated tabs, unavailable history, or optional investigations as requirements. Return once the requested outcome is verified."`
-	URL        string `json:"url,omitempty" jsonschema:"Optional starting URL to open before performing the task."`
-	TabGroup   string `json:"tab_group,omitempty" jsonschema:"Concise intent-based browser tab group name (2-12 characters, e.g. 'PR 审查', '机票比价', '线上排查', '文档检索'). Reuse the exact same tab_group for follow-up steps of the same intent so tabs stay grouped together, and use a distinct tab_group for a different intent so unrelated tasks stay in separate tab groups."`
-	Headed     *bool  `json:"headed,omitempty" jsonschema:"Show a visible browser window when launching a fallback browser (defaults to true). Set false only when headless execution is explicitly needed. Ignored when attaching to an already-running browser window."`
-	Browser    string `json:"browser,omitempty" jsonschema:"Optional browser override: 'auto' (default: user profile Microsoft Edge, falling back to Chrome), 'edge', or 'chrome'."`
-	Profile    string `json:"profile,omitempty" jsonschema:"Optional browser profile directory or display name (e.g. 'Default', 'Profile 1'). Defaults to the browser's active user profile."`
-	CloseAfter bool   `json:"close_after,omitempty" jsonschema:"Set true to close the managed browser session immediately after finishing. Defaults to false so follow-up browser tasks in this conversation can reuse the open tabs."`
+	Task        string `json:"task" jsonschema:"Narrow browser task: preserve the user's scope, required result and explicit stopping condition. Do not add site-wide inventories, unrelated tabs, unavailable history, or optional investigations as requirements. Return once the requested outcome is verified."`
+	URL         string `json:"url,omitempty" jsonschema:"Optional starting URL to open before performing the task."`
+	TabGroup    string `json:"tab_group,omitempty" jsonschema:"Concise intent-based browser tab group name (2-12 characters, e.g. 'PR 审查', '机票比价', '线上排查', '文档检索'). Reuse the exact same tab_group for follow-up steps of the same intent so tabs stay grouped together, and use a distinct tab_group for a different intent so unrelated tasks stay in separate tab groups."`
+	Headed      *bool  `json:"headed,omitempty" jsonschema:"Show a visible browser window when launching a fallback browser (defaults to true). Set false only when headless execution is explicitly needed. Ignored when attaching to an already-running browser window."`
+	Browser     string `json:"browser,omitempty" jsonschema:"Optional browser override: 'auto' (default: user profile Microsoft Edge, falling back to Chrome), 'edge', or 'chrome'."`
+	Profile     string `json:"profile,omitempty" jsonschema:"Optional browser profile directory or display name (e.g. 'Default', 'Profile 1'). Defaults to the browser's active user profile."`
+	RequireLive bool   `json:"require_live,omitempty" jsonschema:"Require the already-running browser and its active profile. Omit the profile override when requiring a live connection."`
+	CloseAfter  bool   `json:"close_after,omitempty" jsonschema:"Set true to close the managed browser session immediately after finishing. Defaults to false so follow-up browser tasks in this conversation can reuse the open tabs."`
 }
 
 // BrowserAgentOutput is the compact result returned to the main agent.
@@ -156,6 +157,21 @@ type subagentService struct {
 // NewTool constructs the main-agent browser_agent tool backed by an isolated
 // ADK subagent that executes agent-browser against the user's Edge/Chrome profile.
 func NewTool(cfg ToolConfig) (adktool.Tool, error) {
+	svc, err := newService(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return functiontool.New(functiontool.Config{
+		Name: ToolName,
+		Description: "Delegate browser automation tasks (opening live web pages, interacting with UI elements, reading JS-rendered content, form filling, authenticated browsing, frontend debugging, or capturing screenshots) to an isolated browser subagent powered by agent-browser. " +
+			"Preserve the user's scope and define when to stop. Use verified findings first; continue only for an unmet user requirement with new information or a materially different approach. " +
+			"By default it controls Microsoft Edge using the user's profile, automatically falling back to Google Chrome if Edge is not installed. " +
+			"Always pass a concise intent-based tab_group name (reusing the same tab_group for follow-ups of the same intent, and choosing a distinct tab_group for a different intent) so managed tabs are organized into separate named tab groups rather than mixed into one group. " +
+			"All accessibility snapshots, DOM outputs, and multi-step navigation stay isolated inside the subagent context; only a concise summary and current page metadata are returned.",
+	}, svc.Run)
+}
+
+func newService(cfg ToolConfig) (*subagentService, error) {
 	if cfg.Manager == nil {
 		return nil, &tools.ToolError{
 			Code:      tools.ErrorInvalidArgument,
@@ -195,7 +211,7 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 		return nil, fmt.Errorf("%s: persistent run log directory is required", ToolName)
 	}
 
-	svc := &subagentService{
+	return &subagentService{
 		workerExecutable: cfg.WorkerExecutable,
 		controlRuns:      cfg.ControlRuns,
 		sessions:         cfg.SessionService,
@@ -210,18 +226,7 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 		timeout:          cfg.Timeout,
 		runLogDir:        cfg.RunLogDir,
 		logger:           cfg.Logger,
-	}
-
-	return functiontool.New(functiontool.Config{
-		Name: ToolName,
-		Description: "Delegate browser automation tasks (opening live web pages, interacting with UI elements, reading JS-rendered content, form filling, authenticated browsing, frontend debugging, or capturing screenshots) to an isolated browser subagent powered by agent-browser. " +
-			"Preserve the user's scope and define when to stop. Use verified findings first; continue only for an unmet user requirement with new information or a materially different approach. " +
-			"By default it controls Microsoft Edge using the user's profile, automatically falling back to Google Chrome if Edge is not installed. " +
-			"Always pass a concise intent-based tab_group name (reusing the same tab_group for follow-ups of the same intent, and choosing a distinct tab_group for a different intent) so managed tabs are organized into separate named tab groups rather than mixed into one group. " +
-			"All accessibility snapshots, DOM outputs, and multi-step navigation stay isolated inside the subagent context; only a concise summary and current page metadata are returned.",
-	}, func(ctx agent.Context, input BrowserAgentInput) (BrowserAgentOutput, error) {
-		return svc.Run(ctx, input)
-	})
+	}, nil
 }
 
 func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (output BrowserAgentOutput, err error) {
@@ -340,9 +345,10 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	}
 	headless := input.Headed != nil && !*input.Headed
 	sess, abBin, err := s.manager.EnsureSession(runCtx, userID, parentSessionID, SessionRequest{
-		Browser:  input.Browser,
-		Profile:  input.Profile,
-		Headless: headless,
+		Browser:     input.Browser,
+		Profile:     input.Profile,
+		Headless:    headless,
+		RequireLive: input.RequireLive,
 	})
 	if err != nil {
 		return output, err

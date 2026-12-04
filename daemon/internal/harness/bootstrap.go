@@ -32,7 +32,6 @@ import (
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
-	"github.com/arloor/tuka/daemon/internal/userskill"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -104,12 +103,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if mediaDir == "" {
 		mediaDir = filepath.Join(dataDir, "media")
 	}
-	userSkillsDir := strings.TrimSpace(cfg.Isolation.UserSkillsDir)
-	if userSkillsDir == "" {
-		userSkillsDir = filepath.Join(dataDir, "skills", "user")
-	}
-
-	for _, dir := range []string{filepath.Dir(databasePath), workspaceDir, mediaDir, userSkillsDir} {
+	for _, dir := range []string{filepath.Dir(databasePath), workspaceDir, mediaDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return app, fmt.Errorf("create directory %q: %w", dir, err)
 		}
@@ -286,12 +280,13 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		cfg.Instruction += usermemory.Instruction
 	}
 
-	agentTools, skills, skillService, err := assembleTools(
-		ctx, cfg, workspaceDir, userSkillsDir, toolDeniedDirectories, shellSandboxExecutable, questionBroker, logger,
+	agentTools, builtinSkills, err := assembleTools(
+		ctx, cfg, workspaceDir, toolDeniedDirectories, shellSandboxExecutable, questionBroker, logger,
 	)
 	if err != nil {
 		return app, err
 	}
+	skillSource := workspaceLoader.SkillSource(builtinSkills)
 
 	if app.memories != nil {
 		memoryTools, memToolErr := app.memories.Tools()
@@ -336,6 +331,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
+	browserTasks := make(map[string]*browseragent.TaskRunner)
 	computerTasks := make(map[string]*computeragent.TaskRunner)
 	modelRuntimes := make(map[string]api.ModelRuntime, len(modelStacks))
 	for _, provider := range providers {
@@ -375,7 +371,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			if subLLM == nil {
 				subLLM = stack.LLM
 			}
-			browserTool, browserErr := browseragent.NewTool(browseragent.ToolConfig{
+			browserConfig := browseragent.ToolConfig{
 				WorkerExecutable: workerExecutable,
 				ControlRuns:      controlRuns,
 				SessionService:   services.Sessions,
@@ -389,11 +385,17 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				Steer:            steerBroker,
 				RunLogDir:        filepath.Join(dataDir, "browser-runs"),
 				Logger:           logger,
-			})
+			}
+			browserTool, browserErr := browseragent.NewTool(browserConfig)
 			if browserErr != nil {
 				return app, fmt.Errorf("configure browser_agent: %w", browserErr)
 			}
 			providerTools = append(providerTools, browserTool)
+			taskRunner, err := browseragent.NewTaskRunner(browserConfig)
+			if err != nil {
+				return app, fmt.Errorf("configure external browser tasks: %w", err)
+			}
+			browserTasks[provider] = taskRunner
 		}
 		if app.computerCtl != nil {
 			subLLM := stack.SubagentLLM
@@ -426,11 +428,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			}
 			computerTasks[provider] = taskRunner
 		}
-		baseSkillSource := skills.user
-		if skills.builtin != nil {
-			baseSkillSource = skill.NewMergedSource(skills.builtin, skills.user)
-		}
-		agentSkillToolset, skillErr := newSkillToolset(ctx, workspaceLoader.SkillSource(baseSkillSource), additional)
+		agentSkillToolset, skillErr := newSkillToolset(ctx, skillSource, additional)
 		if skillErr != nil {
 			return app, skillErr
 		}
@@ -595,6 +593,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	scheduleService.BindScheduler(app.scheduler)
 
 	apiConfig := api.Config{
+		BrowserTasks:       browserTasks,
 		ComputerTasks:      computerTasks,
 		ControlRuns:        controlRuns,
 		AppName:            cfg.AppName,
@@ -620,7 +619,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		Steer:              steerBroker,
 		FeishuStatus:       feishuStatusFn,
 		AgentName:          cfg.AgentName,
-		Skills:             skillService,
 		Memories:           app.memories,
 		FeishuBind:         feishuBinder,
 		Schedules:          scheduleService,
@@ -658,31 +656,30 @@ func assembleTools(
 	ctx context.Context,
 	cfg Config,
 	workspaceDir string,
-	userSkillsDir string,
 	toolDeniedDirectories []string,
 	shellSandboxExecutable string,
 	questionBroker *hitl.Broker,
 	logger *slog.Logger,
-) ([]tool.Tool, skillSources, *userskill.Service, error) {
+) ([]tool.Tool, skill.Source, error) {
 	var agentTools []tool.Tool
 	if cfg.Tools.AskUser && questionBroker != nil {
 		askUserTool, err := webtools.NewAskUserTool(questionBroker)
 		if err != nil {
-			return nil, skillSources{}, nil, fmt.Errorf("configure ask_user: %w", err)
+			return nil, nil, fmt.Errorf("configure ask_user: %w", err)
 		}
 		agentTools = append(agentTools, askUserTool)
 	}
 	if cfg.Tools.CurrentTime {
 		currentTimeTool, err := webtools.NewCurrentTimeTool()
 		if err != nil {
-			return nil, skillSources{}, nil, fmt.Errorf("configure current_time: %w", err)
+			return nil, nil, fmt.Errorf("configure current_time: %w", err)
 		}
 		agentTools = append(agentTools, currentTimeTool)
 	}
 	if cfg.Tools.WebFetch {
 		fetchTool, err := webtools.NewFetchTool()
 		if err != nil {
-			return nil, skillSources{}, nil, fmt.Errorf("configure web_fetch: %w", err)
+			return nil, nil, fmt.Errorf("configure web_fetch: %w", err)
 		}
 		agentTools = append(agentTools, fetchTool)
 	}
@@ -692,42 +689,30 @@ func assembleTools(
 			DeniedDirectories: toolDeniedDirectories,
 		})
 		if err != nil {
-			return nil, skillSources{}, nil, fmt.Errorf("configure file tools: %w", err)
+			return nil, nil, fmt.Errorf("configure file tools: %w", err)
 		}
 		agentTools = append(agentTools, fileTools...)
 	}
 
-	var skills skillSources
-	var builtinSkillNames []string
+	var builtinSkills skill.Source
 	if strings.TrimSpace(cfg.Tools.SkillsDir) != "" {
 		if info, statErr := os.Stat(cfg.Tools.SkillsDir); statErr == nil && info.IsDir() {
 			builtinSkillSource, names, err := loadBuiltinSkills(ctx, cfg.Tools.SkillsDir, cfg.Tools.RequiredSkills)
 			if err != nil {
-				return nil, skillSources{}, nil, fmt.Errorf("configure builtin skills: %w", err)
+				return nil, nil, fmt.Errorf("configure builtin skills: %w", err)
 			}
-			skills.builtin = builtinSkillSource
-			builtinSkillNames = names
+			builtinSkills = builtinSkillSource
+			logger.Info("builtin skills ready", "names", names)
 		} else {
-			logger.Warn("builtin skills directory not found; running with local user skills only", "dir", cfg.Tools.SkillsDir)
+			logger.Warn("builtin skills directory not found; using workspace and user skill directories", "dir", cfg.Tools.SkillsDir)
 		}
 	}
-
-	userSkillStore, err := userskill.NewStore(userSkillsDir)
-	if err != nil {
-		return nil, skillSources{}, nil, fmt.Errorf("configure local user skills: %w", err)
-	}
-	skillService := userskill.NewService(userSkillStore, builtinSkillNames, logger)
-	skills.user = userskill.NewSource(userSkillStore, builtinSkillNames, logger)
-	logger.Info("local skills ready", "builtin", builtinSkillNames, "user_dir", userSkillsDir)
 
 	if cfg.Tools.Shell {
 		shellConfig := webtools.ShellServiceConfig{WorkingDirectory: workspaceDir, LocalEnvironment: true}
 		if shellSandboxExecutable != "" {
 			shellConfig.SandboxExecutable = shellSandboxExecutable
 			shellConfig.DeniedDirectories = toolDeniedDirectories
-			shellConfig.AllowedDirectoriesForUser = func(string) []string {
-				return []string{userSkillStore.Root()}
-			}
 		}
 		shellTool, err := webtools.NewShellTool(shellConfig)
 		if err != nil {
@@ -736,7 +721,7 @@ func assembleTools(
 			agentTools = append(agentTools, shellTool)
 		}
 	}
-	return agentTools, skills, skillService, nil
+	return agentTools, builtinSkills, nil
 }
 
 func validateConfig(cfg Config) error {

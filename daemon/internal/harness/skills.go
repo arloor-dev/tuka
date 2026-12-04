@@ -25,14 +25,6 @@ import (
 // whitespace-separated list rather than a YAML sequence.
 const additionalToolsMetadataKey = "adk_additional_tools"
 
-// skillSources are the catalog inputs for per-provider skill toolsets.
-// inspect_image and other additional tools are model-specific, so Bootstrap
-// builds one toolset per provider from this shared source pair.
-type skillSources struct {
-	builtin skill.Source
-	user    skill.Source
-}
-
 func loadBuiltinSkills(ctx context.Context, skillsDir string, required []string) (skill.Source, []string, error) {
 	source := skill.NewFileSystemSource(os.DirFS(skillsDir))
 	preloaded, _, err := skill.WithCompletePreloadSource(ctx, source)

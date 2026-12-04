@@ -646,43 +646,6 @@ impl ApiClient {
         Ok(())
     }
 
-    pub async fn list_skills(&self) -> Result<Vec<SkillMetadataView>> {
-        #[derive(Deserialize)]
-        struct Wrap {
-            #[serde(default)]
-            skills: Vec<SkillMetadataView>,
-        }
-        let resp = self.request(Method::GET, "/api/chat/skills").send().await?;
-        Ok(Self::check_json::<Wrap>(resp).await?.skills)
-    }
-
-    pub async fn import_skill_dir(&self, path: &Path) -> Result<SkillDetailView> {
-        #[derive(Deserialize)]
-        struct Wrap {
-            skill: SkillDetailView,
-        }
-        let resp = self
-            .request(Method::POST, "/api/chat/skills/import-dir")
-            .json(&json!({ "path": path.to_string_lossy() }))
-            .send()
-            .await?;
-        Ok(Self::check_json::<Wrap>(resp).await?.skill)
-    }
-
-    pub async fn delete_skill(&self, name: &str) -> Result<()> {
-        let resp = self
-            .request(Method::DELETE, &format!("/api/chat/skills/{name}"))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "delete skill failed: {}",
-                resp.text().await.unwrap_or_default()
-            ));
-        }
-        Ok(())
-    }
-
     pub async fn list_schedules(&self) -> Result<Vec<ScheduleView>> {
         #[derive(Deserialize)]
         struct Wrap {

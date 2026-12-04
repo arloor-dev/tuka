@@ -73,28 +73,6 @@ func (s *Server) getFeishuStatus(w http.ResponseWriter, request *http.Request) {
 	})
 }
 
-type importSkillDirRequest struct {
-	Path string `json:"path"`
-}
-
-func (s *Server) importSkillDir(w http.ResponseWriter, request *http.Request) {
-	userID, ok := s.userID(w, request)
-	if !ok || !s.skillsEnabled(w) {
-		return
-	}
-	var body importSkillDirRequest
-	if err := decodeJSON(request.Body, 16<<10, &body); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "请求必须是包含 path 的 JSON")
-		return
-	}
-	record, err := s.cfg.Skills.ImportDirectory(request.Context(), userID, body.Path)
-	if err != nil {
-		s.writeSkillError(w, "import local skill directory", err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"skill": skillDetailView(record)})
-}
-
 func (s *Server) exportSession(w http.ResponseWriter, request *http.Request) {
 	userID, ok := s.userID(w, request)
 	if !ok {

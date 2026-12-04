@@ -15,7 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// SkillSource overlays the current session's local skills on bundled/imported
+// SkillSource overlays the current session's local skills on bundled
 // skills. No session-specific catalog is stored on this shared source.
 func (l Loader) SkillSource(fallback skill.Source) skill.Source {
 	return &localSkillSource{loader: l, fallback: fallback}

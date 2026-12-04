@@ -15,7 +15,6 @@ use gpui_kit_assets::IconName;
 pub enum SettingsTab {
     Models,
     Feishu,
-    Skills,
     Schedules,
     Memory,
     Workspace,
@@ -26,7 +25,6 @@ impl SettingsTab {
         &[
             SettingsTab::Models,
             SettingsTab::Feishu,
-            SettingsTab::Skills,
             SettingsTab::Schedules,
             SettingsTab::Memory,
             SettingsTab::Workspace,
@@ -37,7 +35,6 @@ impl SettingsTab {
         match self {
             SettingsTab::Models => "模型与密钥",
             SettingsTab::Feishu => "飞书长连接",
-            SettingsTab::Skills => "自定义技能",
             SettingsTab::Schedules => "定时任务",
             SettingsTab::Memory => "长期记忆",
             SettingsTab::Workspace => "工作区与存储",
@@ -48,7 +45,6 @@ impl SettingsTab {
         match self {
             SettingsTab::Models => "models",
             SettingsTab::Feishu => "feishu",
-            SettingsTab::Skills => "skills",
             SettingsTab::Schedules => "schedules",
             SettingsTab::Memory => "memory",
             SettingsTab::Workspace => "workspace",
@@ -59,7 +55,6 @@ impl SettingsTab {
         match self {
             SettingsTab::Models => IconName::Cpu,
             SettingsTab::Feishu => IconName::MessageSquare,
-            SettingsTab::Skills => IconName::SlidersHorizontal,
             SettingsTab::Schedules => IconName::Clock,
             SettingsTab::Memory => IconName::Brain,
             SettingsTab::Workspace => IconName::Folder,
@@ -847,147 +842,6 @@ pub fn render_feishu_panel<T: 'static>(
         .into_any_element()
 }
 
-pub fn render_skills_panel<T: 'static>(
-    skills: &[SkillMetadataView],
-    data_dir: &str,
-    cx: &mut Context<T>,
-    on_import_dir: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_open_dir: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
-    on_delete_skill: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
-) -> AnyElement {
-    let theme = cx.theme();
-    let user_skills_root = std::path::PathBuf::from(data_dir)
-        .join("skills")
-        .join("user")
-        .to_string_lossy()
-        .to_string();
-    let root_for_open = user_skills_root.clone();
-    let fm_name = if cfg!(target_os = "windows") {
-        "资源管理器"
-    } else if cfg!(target_os = "macos") {
-        "Finder"
-    } else {
-        "文件管理器"
-    };
-
-    let mut card = render_section_card(
-        "skills.local",
-        "本地自定义技能（目录直存）",
-        &format!("无需 MySQL 与对象存储，所有技能直接存储在 {user_skills_root}，按名称排序保证 Prompt 缓存稳定。"),
-        cx,
-    )
-    .child(
-        h_flex()
-            .gap_2()
-            .child(
-                Button::new("skill-import-dir")
-                    .accessibility_id("tuka.settings.skills.import")
-                    .accessibility_label("从本地文件夹导入技能")
-                    .primary()
-                    .small()
-                    .label("从本地文件夹导入 Skill")
-                    .on_click(cx.listener(move |this, _, window, cx| on_import_dir(this, window, cx))),
-            )
-            .child(
-                Button::new("skill-open-root")
-                    .accessibility_id("tuka.settings.skills.open-root")
-                    .accessibility_label(format!("在 {fm_name} 中打开技能目录"))
-                    .secondary()
-                    .small()
-                    .label(format!("在 {fm_name} 中打开技能目录"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_open_dir(this, root_for_open.clone(), window, cx);
-                    })),
-            ),
-    );
-
-    if skills.is_empty() {
-        let empty_msg = "尚未安装自定义技能（内置技能 agent-browser 已自动加载）。";
-        card = card.child(
-            a11y_status("skills-empty", empty_msg, empty_msg)
-                .py_4()
-                .text_xs()
-                .text_color(theme.muted_foreground),
-        );
-    } else {
-        let skill_count = skills.len();
-        let mut skills_list = v_flex()
-            .id("skills-list")
-            .accessibility_id("tuka.settings.skills.list")
-            .role(Role::List)
-            .aria_label("已安装的自定义技能列表")
-            .gap_2();
-        for (idx, skill) in skills.iter().enumerate() {
-            let dir = skill.directory.clone();
-            let name_del = skill.name.clone();
-            let skill_title = format!("{}（{} 个资源文件）", skill.name, skill.resource_count);
-            skills_list = skills_list.child(
-                h_flex()
-                    .id(named_id(format!("skill-item:{idx}")))
-                    .role(Role::ListItem)
-                    .aria_position_in_set(idx + 1)
-                    .aria_size_of_set(skill_count)
-                    .justify_between()
-                    .items_center()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .child(
-                        v_flex()
-                            .gap_0p5()
-                            .flex_1()
-                            .child(
-                                a11y_label(
-                                    named_id(format!("skill-item:{idx}:title")),
-                                    skill_title,
-                                )
-                                .text_sm()
-                                .font_semibold(),
-                            )
-                            .child(
-                                a11y_label(
-                                    named_id(format!("skill-item:{idx}:desc")),
-                                    skill.description.clone(),
-                                )
-                                .text_xs()
-                                .text_color(theme.muted_foreground),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Button::new(named_id(SharedString::from(format!("sk-open:{idx}"))))
-                                    .accessibility_id(format!("tuka.settings.skills.{idx}.open"))
-                                    .accessibility_label(format!("打开技能 {} 的目录", skill.name))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("打开目录")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_open_dir(this, dir.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(named_id(SharedString::from(format!("sk-del:{idx}"))))
-                                    .accessibility_id(format!("tuka.settings.skills.{idx}.delete"))
-                                    .accessibility_label(format!("删除技能 {}", skill.name))
-                                    .danger()
-                                    .xsmall()
-                                    .label("删除")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        on_delete_skill(this, name_del.clone(), window, cx);
-                                    })),
-                            ),
-                    ),
-            );
-        }
-        card = card.child(skills_list);
-    }
-
-    v_flex().w_full().gap_4().child(card).into_any_element()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_schedules_panel<T: 'static>(
     schedules: &[ScheduleView],
@@ -1402,7 +1256,7 @@ pub fn render_workspace_panel<T: 'static>(
             render_section_card(
                 "workspace.data-dir",
                 "本地数据存储目录（零 MySQL / 零对象存储）",
-                "包含 tuka.db（SQLite WAL）、media/blobs/、skills/user/、memory/、browser-extension/ 与 config.json。",
+                "包含 tuka.db（SQLite WAL）、media/blobs/、memory/、browser-extension/ 与 config.json。",
                 cx,
             )
             .child(
