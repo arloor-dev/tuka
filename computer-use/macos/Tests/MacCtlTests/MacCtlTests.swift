@@ -97,4 +97,205 @@ import Testing
     let docResp = await McpServer.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mac_doctor","arguments":{}}}"#)
     let docResult = docResp?["result"] as? [String: Any]
     #expect(docResult?["isError"] as? Bool == false)
+    let docText = ((docResult?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    #expect(docText.contains("doctor |"))
+    #expect(!docText.hasPrefix("{"))
+
+    for tool in tools ?? [] {
+        let schema = tool["inputSchema"] as? [String: Any]
+        let properties = schema?["properties"] as? [String: Any]
+        #expect(properties?["format"] == nil)
+    }
+    let snapshotTool = tools?.first { $0["name"] as? String == "mac_snapshot" }
+    let snapshotSchema = snapshotTool?["inputSchema"] as? [String: Any]
+    let snapshotProperties = snapshotSchema?["properties"] as? [String: Any]
+    for key in ["maxDepth", "interactiveOnly", "withBounds", "query", "diff"] {
+        #expect(snapshotProperties?[key] != nil)
+    }
+    let invalid = await McpServer.handleLine(#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mac_key","arguments":{}}}"#)
+    let invalidResult = invalid?["result"] as? [String: Any]
+    let errorText = ((invalidResult?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    #expect(invalidResult?["isError"] as? Bool == true)
+    #expect(errorText.hasPrefix("error [invalid_argument]:"))
+}
+
+@Test func compactSnapshotFormattingReducesSizeAndDeduplicatesFields() {
+    let win = WindowInfo(
+        windowId: 42,
+        pid: 100,
+        appName: "Calculator",
+        bundleId: "com.apple.calculator",
+        title: "Calculator",
+        bounds: RectDTO(x: 10, y: 20, w: 300, h: 420),
+        isOnScreen: true,
+        isFrontmost: true
+    )
+    let nodes = [
+        AxNode(
+            ref: "@e1",
+            role: "AXButton",
+            subrole: "AXCloseButton",
+            title: "Close",
+            description: "Close",
+            value: nil,
+            enabled: true,
+            focused: false,
+            actions: ["AXPress", "AXShowMenu"],
+            frame: RectDTO(x: 10, y: 10, w: 14, h: 14),
+            axPath: [0, 1, 2, 0],
+            depth: 0
+        ),
+        AxNode(
+            ref: "@e2",
+            role: "AXTextField",
+            title: "Search",
+            description: "Filter items",
+            value: "hello",
+            enabled: true,
+            focused: true,
+            actions: ["AXConfirm"],
+            frame: RectDTO(x: 20, y: 40, w: 200, h: 28),
+            axPath: [0, 1, 3],
+            depth: 1
+        ),
+        AxNode(
+            ref: "@e3",
+            role: "AXStaticText",
+            title: nil,
+            description: nil,
+            value: "Result: 42",
+            enabled: false,
+            focused: false,
+            actions: [],
+            frame: RectDTO(x: 20, y: 80, w: 120, h: 20),
+            axPath: [0, 1, 4],
+            depth: 1
+        ),
+    ]
+    let snap = SnapshotResult(window: win, nodeCount: nodes.count, truncated: false, nodes: nodes)
+    let compact = OutputFormatter.formatSnapshot(snap)
+    let json = JSONUtil.encode(snap)
+
+    #expect(compact.contains("# wid=42 Calculator 300x420 | nodes=3"))
+    #expect(compact.contains(#"@e1 button/close "Close""#))
+    #expect(!compact.contains("desc=\"Close\""))
+    #expect(!compact.contains("axPath"))
+    #expect(!compact.contains("AXPress"))
+    #expect(compact.contains(#"  @e2 textfield "Search" desc="Filter items" val="hello" [focused]"#))
+    #expect(compact.contains(#"  @e3 text "Result: 42" [disabled]"#))
+    #expect(compact.count * 2 < json.count)
+
+    let withBounds = OutputFormatter.formatSnapshot(snap, options: SnapshotFormatOptions(withBounds: true))
+    #expect(withBounds.contains("[20,40 200x28]"))
+
+    let queried = OutputFormatter.formatSnapshot(snap, options: SnapshotFormatOptions(query: "result"))
+    #expect(queried.contains("matched=1/3"))
+    #expect(queried.contains("@e3 text"))
+    #expect(!queried.contains("@e1"))
+}
+
+@Test func compactSnapshotDiffDetectsNoChangesAndModifications() {
+    let win = WindowInfo(
+        windowId: 77,
+        pid: 200,
+        appName: "Demo",
+        bundleId: "com.example.demo",
+        title: "Main",
+        bounds: RectDTO(x: 0, y: 0, w: 400, h: 300),
+        isOnScreen: true,
+        isFrontmost: false
+    )
+    let n1 = AxNode(ref: "@e1", role: "AXButton", title: "Run", frame: RectDTO(x: 10, y: 10, w: 60, h: 24), axPath: [0, 0])
+    let n2 = AxNode(ref: "@e2", role: "AXStaticText", value: "0", frame: RectDTO(x: 10, y: 50, w: 60, h: 20), axPath: [0, 1])
+    let prev = SnapshotResult(window: win, nodeCount: 2, truncated: false, nodes: [n1, n2])
+
+    let sameDiff = OutputFormatter.formatSnapshot(prev, options: SnapshotFormatOptions(previous: prev))
+    #expect(sameDiff.contains("diff: no changes"))
+    #expect(!sameDiff.contains("@e1"))
+
+    var n2Updated = n2
+    n2Updated.value = "1"
+    let n3Added = AxNode(ref: "@e3", role: "AXButton", title: "Reset", frame: RectDTO(x: 80, y: 10, w: 60, h: 24), axPath: [0, 2])
+    let curr = SnapshotResult(window: win, nodeCount: 3, truncated: false, nodes: [n1, n2Updated, n3Added])
+    let changedDiff = OutputFormatter.formatSnapshot(curr, options: SnapshotFormatOptions(previous: prev))
+    #expect(changedDiff.contains("diff: +1 ~1 -0"))
+    #expect(changedDiff.contains(#"~ @e2 text "1""#))
+    #expect(changedDiff.contains(#"+ @e3 button "Reset""#))
+    #expect(!changedDiff.contains("@e1"))
+}
+
+@Test func compactActionWindowsAndLegacyAxNodeDecoding() throws {
+    let win = WindowInfo(
+        windowId: 88,
+        pid: 300,
+        appName: "Finder",
+        bundleId: "com.apple.finder",
+        title: "Desktop",
+        bounds: RectDTO(x: 100, y: 50, w: 800, h: 600),
+        isOnScreen: true,
+        isFrontmost: true
+    )
+    let winText = OutputFormatter.formatWindows([win])
+    #expect(winText.contains(#"wid=88 pid=300 "Finder" (com.apple.finder) title="Desktop" 800x600@100,50 [front]"#))
+
+    let action = ActionResult(ok: true, action: "click", mode: .ax, window: win, detail: "AXPress @e1", restoredFocus: false, screenshotPath: "/tmp/a.png")
+    let actionText = OutputFormatter.formatAction(action)
+    #expect(actionText == "ok click [ax] wid=88: AXPress @e1 | screenshot=/tmp/a.png")
+
+    // Legacy cached AxNode JSON without `depth` field must decode cleanly.
+    let legacyJSON = #"{"actions":["AXPress"],"axPath":[0,1],"enabled":true,"focused":false,"frame":{"h":20,"w":40,"x":5,"y":6},"ref":"@e1","role":"AXButton","title":"OK"}"#
+    let decoded = try JSONDecoder().decode(AxNode.self, from: Data(legacyJSON.utf8))
+    #expect(decoded.depth == 0)
+    #expect(decoded.ref == "@e1")
+}
+
+@Test func snapshotDiffIncludesBoundsAndQueryMembershipChanges() {
+    let win = WindowInfo(windowId: 91, pid: 300, appName: "Demo", bundleId: "demo", title: "Demo",
+                         bounds: RectDTO(x: 0, y: 0, w: 400, h: 300), isOnScreen: true, isFrontmost: false)
+    let node = AxNode(ref: "@e1", role: "AXTextField", title: "Status", value: "pending",
+                      frame: RectDTO(x: 10, y: 10, w: 100, h: 24), axPath: [0])
+    let before = SnapshotResult(window: win, nodeCount: 1, truncated: false, nodes: [node])
+    var after = before
+    after.nodes[0].frame.x = 30
+    let moved = OutputFormatter.formatSnapshot(after, options: SnapshotFormatOptions(withBounds: true, previous: before))
+    #expect(moved.contains("diff: +0 ~1 -0"))
+    #expect(moved.contains("[30,10 100x24]"))
+
+    after.nodes[0].value = "done"
+    let left = OutputFormatter.formatSnapshot(after, options: SnapshotFormatOptions(query: "PENDING", previous: before))
+    #expect(left.contains("diff: +0 ~0 -1"))
+    #expect(left.contains("- @e1 textfield"))
+    let entered = OutputFormatter.formatSnapshot(after, options: SnapshotFormatOptions(query: "done", previous: before))
+    #expect(entered.contains("diff: +1 ~0 -0"))
+    #expect(entered.contains("+ @e1 textfield"))
+}
+
+@Test func snapshotDiffFallsBackForShiftedReferencesAndIncompleteBaselines() {
+    let win = WindowInfo(windowId: 92, pid: 300, appName: "Demo", bundleId: "demo", title: "Demo",
+                         bounds: RectDTO(x: 0, y: 0, w: 400, h: 300), isOnScreen: true, isFrontmost: false)
+    let nodes = (0..<7).map { i in
+        AxNode(ref: "@e\(i + 1)", role: "AXButton", title: "Item \(i)",
+               frame: RectDTO(x: 10, y: Double(i * 30), w: 80, h: 24), axPath: [i])
+    }
+    let before = SnapshotResult(window: win, nodeCount: 7, truncated: false, nodes: nodes)
+    var shifted = before
+    for i in shifted.nodes.indices { shifted.nodes[i].ref = "@e\(i + 11)" }
+    let fallback = OutputFormatter.formatSnapshot(shifted, options: SnapshotFormatOptions(previous: before))
+    #expect(fallback.contains("diff fallback (full snapshot)"))
+    #expect(fallback.contains("@e11 button"))
+    #expect(fallback.contains("@e17 button"))
+    #expect(!fallback.contains("~ @e"))
+
+    var incomplete = before
+    incomplete.truncated = true
+    #expect(OutputFormatter.formatSnapshot(before, options: SnapshotFormatOptions(previous: incomplete)).contains("diff fallback"))
+    var reusedWindow = before
+    reusedWindow.window.pid = 301
+    #expect(OutputFormatter.formatSnapshot(reusedWindow, options: SnapshotFormatOptions(previous: before)).contains("diff fallback"))
+
+    var removed = before
+    removed.nodes = []
+    removed.nodeCount = 0
+    let removal = OutputFormatter.formatSnapshot(removed, options: SnapshotFormatOptions(previous: before))
+    #expect(removal.contains("diff: +0 ~0 -7"))
 }

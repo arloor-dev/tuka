@@ -20,6 +20,7 @@ struct CLIParser {
             "--screenshot",
             "--max-nodes",
             "--max-depth",
+            "--query", "-q",
             "--dx", "--dy",
         ]
         var i = 0
@@ -104,7 +105,7 @@ func printUsage() {
     USAGE:
       mac-ctl doctor
       mac-ctl windows [--app <name>] [--title <substr>] [--pid <pid>] [--on-screen]
-      mac-ctl snapshot --window <id> | --app <name> [--max-nodes N] [--no-text]
+      mac-ctl snapshot --window <id> | --app <name> [--max-nodes N] [--max-depth N] [--interactive|--no-text] [--bounds] [--query <substr>] [--diff]
       mac-ctl screenshot --window <id> | --app <name> -o <path.png> [--annotate] [--grid] [--retina]
       mac-ctl click --window <id> | --app <name> (<@eN> | <rx> <ry>) [--right] [--double] [--mode auto|background|activate] [--no-restore-focus] [--wait-ms N] [--screenshot <path>]
       mac-ctl fill --window <id> | --app <name> <@eN> <text> [--mode auto|background|activate] [--wait-ms N] [--screenshot <path>]
@@ -113,8 +114,9 @@ func printUsage() {
       mac-ctl scroll --window <id> | --app <name> <rx> <ry> --dy <px> [--dx <px>] [--mode auto|background|activate]
       mac-ctl mcp                                  # Start stdio JSON-RPC 2.0 MCP server
 
+    OUTPUT: compact text for agents (including errors).
+
     GLOBAL FLAGS:
-      --pretty             Pretty-print JSON output
       --allow-sensitive    Allow interacting with blocked security/settings apps
     """
     print(usage)
@@ -140,13 +142,12 @@ struct MacCtlMain {
         }
 
         let parsed = CLIParser(Array(raw.dropFirst()))
-        let pretty = parsed.has("--pretty")
 
         do {
             switch subcommand {
             case "doctor":
                 let res = Engine.doctor()
-                print(JSONUtil.encode(res, pretty: pretty))
+                print(OutputFormatter.formatDoctor(res))
                 if !res.ok { exit(2) }
 
             case "windows", "list-windows":
@@ -156,17 +157,23 @@ struct MacCtlMain {
                     pid: parsed.int("--pid").map { Int32($0) },
                     includeOffScreen: !parsed.has("--on-screen")
                 )
-                print(JSONUtil.encode(list, pretty: pretty))
+                print(OutputFormatter.formatWindows(list))
 
             case "snapshot":
-                let res = try Engine.snapshot(
+                let useDiff = parsed.has("--diff")
+                let (res, prev) = try Engine.snapshotWithPrevious(
                     selector: parsed.selector(),
                     maxNodes: parsed.int("--max-nodes") ?? 250,
                     maxDepth: parsed.int("--max-depth") ?? 16,
-                    includeStaticText: !parsed.has("--no-text"),
+                    includeStaticText: !parsed.has("--no-text", "--interactive"),
                     allowSensitive: parsed.has("--allow-sensitive")
                 )
-                print(JSONUtil.encode(res, pretty: pretty))
+                let fmtOpts = SnapshotFormatOptions(
+                    withBounds: parsed.has("--bounds", "--with-bounds"),
+                    query: parsed.string("--query", "-q"),
+                    previous: useDiff ? prev : nil
+                )
+                print(OutputFormatter.formatSnapshot(res, options: fmtOpts))
 
             case "screenshot", "capture":
                 let out = parsed.string("--out", "-o")
@@ -181,7 +188,7 @@ struct MacCtlMain {
                     grid: parsed.has("--grid"),
                     allowSensitive: parsed.has("--allow-sensitive")
                 )
-                print(JSONUtil.encode(res, pretty: pretty))
+                print(OutputFormatter.formatScreenshot(res))
 
             case "click":
                 let pos = parsed.positionals
@@ -206,7 +213,7 @@ struct MacCtlMain {
                 } else {
                     throw MacCtlError("invalid_argument", "用法：mac-ctl click --window <id> (<@eN> | <rx> <ry>)")
                 }
-                print(JSONUtil.encode(res, pretty: pretty))
+                print(OutputFormatter.formatAction(res))
 
             case "fill":
                 guard parsed.positionals.count >= 2 else {
@@ -218,7 +225,7 @@ struct MacCtlMain {
                     text: parsed.positionals[1],
                     options: parsed.actionOptions()
                 )
-                print(JSONUtil.encode(res, pretty: pretty))
+                print(OutputFormatter.formatAction(res))
 
             case "key":
                 guard let combo = parsed.positionals.first else {
@@ -229,7 +236,7 @@ struct MacCtlMain {
                     combo: combo,
                     options: parsed.actionOptions()
                 )
-                print(JSONUtil.encode(res, pretty: pretty))
+                print(OutputFormatter.formatAction(res))
 
             case "type":
                 guard let text = parsed.positionals.first else {
@@ -240,7 +247,7 @@ struct MacCtlMain {
                     text: text,
                     options: parsed.actionOptions()
                 )
-                print(JSONUtil.encode(res, pretty: pretty))
+                print(OutputFormatter.formatAction(res))
 
             case "scroll":
                 guard parsed.positionals.count >= 2,
@@ -259,16 +266,16 @@ struct MacCtlMain {
                     dy: dy,
                     options: parsed.actionOptions()
                 )
-                print(JSONUtil.encode(res, pretty: pretty))
+                print(OutputFormatter.formatAction(res))
 
             default:
                 throw MacCtlError("unknown_command", "未知子命令：\(subcommand)。运行 `mac-ctl --help` 查看帮助。")
             }
         } catch let err as MacCtlError {
-            print(JSONUtil.encode(ErrorResponse(code: err.code, error: err.message), pretty: pretty))
+            print(OutputFormatter.formatError(ErrorResponse(code: err.code, error: err.message)))
             exit(1)
         } catch {
-            print(JSONUtil.encode(ErrorResponse(code: "internal_error", error: error.localizedDescription), pretty: pretty))
+            print(OutputFormatter.formatError(ErrorResponse(code: "internal_error", error: error.localizedDescription)))
             exit(1)
         }
     }

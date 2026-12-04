@@ -54,14 +54,32 @@ public enum Engine {
         includeStaticText: Bool = true,
         allowSensitive: Bool = false
     ) throws -> SnapshotResult {
+        try snapshotWithPrevious(
+            selector: selector,
+            maxNodes: maxNodes,
+            maxDepth: maxDepth,
+            includeStaticText: includeStaticText,
+            allowSensitive: allowSensitive
+        ).current
+    }
+
+    public static func snapshotWithPrevious(
+        selector: WindowSelector,
+        maxNodes: Int = 250,
+        maxDepth: Int = 16,
+        includeStaticText: Bool = true,
+        allowSensitive: Bool = false
+    ) throws -> (current: SnapshotResult, previous: SnapshotResult?) {
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: allowSensitive)
-        return try Accessibility.snapshot(
+        let previous = Accessibility.loadSnapshot(windowId: win.windowId)
+        let current = try Accessibility.snapshot(
             window: win,
             maxNodes: maxNodes,
             maxDepth: maxDepth,
             includeStaticText: includeStaticText
         )
+        return (current, previous)
     }
 
     public static func screenshot(

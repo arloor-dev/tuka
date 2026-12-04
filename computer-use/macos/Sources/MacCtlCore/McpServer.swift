@@ -88,16 +88,22 @@ public enum McpServer {
                     "properties": [
                         "app": ["type": "string", "description": "Optional app name or bundle ID substring filter."],
                         "title": ["type": "string", "description": "Optional window title substring filter."],
+                        "onScreenOnly": ["type": "boolean", "description": "Only return on-screen windows (default false)."],
                     ],
                 ],
             ],
             [
                 "name": "mac_snapshot",
-                "description": "Capture a pruned macOS Accessibility tree for a target window without activating it, assigning @e1/@e2 refs.",
+                "description": "Capture a pruned macOS Accessibility tree for a target window without activating it, assigning @e1/@e2 refs in a token-efficient compact format.",
                 "inputSchema": [
                     "type": "object",
                     "properties": merge([
                         "maxNodes": ["type": "integer", "description": "Max interactive/text nodes to return (default 250)."],
+                        "maxDepth": ["type": "integer", "description": "Max AX tree traversal depth (default 16)."],
+                        "interactiveOnly": ["type": "boolean", "description": "Omit static text nodes and return interactive controls only (default false)."],
+                        "withBounds": ["type": "boolean", "description": "Include compact [x,y wxh] logical bounds per node (default false)."],
+                        "query": ["type": "string", "description": "Optional case-insensitive substring filter on role, title, description, or value."],
+                        "diff": ["type": "boolean", "description": "Return only changes relative to the previous cached snapshot for this window (default false)."],
                     ]),
                 ],
             ],
@@ -204,16 +210,38 @@ public enum McpServer {
             switch name {
             case "mac_doctor":
                 let res = Engine.doctor()
-                return toolTextResult(id: id, text: JSONUtil.encode(res))
+                return toolTextResult(id: id, text: OutputFormatter.formatDoctor(res))
 
             case "mac_list_windows":
-                let res = Engine.listWindows(app: selector.app, title: selector.title, pid: selector.pid)
-                return toolTextResult(id: id, text: JSONUtil.encode(res))
+                let onScreenOnly = (args["onScreenOnly"] as? Bool) ?? false
+                let res = Engine.listWindows(
+                    app: selector.app,
+                    title: selector.title,
+                    pid: selector.pid,
+                    includeOffScreen: !onScreenOnly
+                )
+                return toolTextResult(id: id, text: OutputFormatter.formatWindows(res))
 
             case "mac_snapshot":
                 let maxNodes = (args["maxNodes"] as? NSNumber)?.intValue ?? 250
-                let res = try Engine.snapshot(selector: selector, maxNodes: maxNodes, allowSensitive: allowSensitive)
-                return toolTextResult(id: id, text: JSONUtil.encode(res))
+                let maxDepth = (args["maxDepth"] as? NSNumber)?.intValue ?? 16
+                let interactiveOnly = (args["interactiveOnly"] as? Bool) ?? false
+                let withBounds = (args["withBounds"] as? Bool) ?? false
+                let query = args["query"] as? String
+                let diff = (args["diff"] as? Bool) ?? false
+                let (res, prev) = try Engine.snapshotWithPrevious(
+                    selector: selector,
+                    maxNodes: maxNodes,
+                    maxDepth: maxDepth,
+                    includeStaticText: !interactiveOnly,
+                    allowSensitive: allowSensitive
+                )
+                let fmtOpts = SnapshotFormatOptions(
+                    withBounds: withBounds,
+                    query: query,
+                    previous: diff ? prev : nil
+                )
+                return toolTextResult(id: id, text: OutputFormatter.formatSnapshot(res, options: fmtOpts))
 
             case "mac_screenshot":
                 let annotate = (args["annotate"] as? Bool) ?? false
@@ -230,7 +258,7 @@ public enum McpServer {
                     allowSensitive: allowSensitive
                 )
                 var content: [[String: Any]] = [
-                    ["type": "text", "text": JSONUtil.encode(res)]
+                    ["type": "text", "text": OutputFormatter.formatScreenshot(res)]
                 ]
                 if let imgData = try? Data(contentsOf: URL(fileURLWithPath: res.path)) {
                     content.append([
@@ -251,28 +279,28 @@ public enum McpServer {
                     doubleClick: (args["doubleClick"] as? Bool) ?? false,
                     options: opts
                 )
-                return toolTextResult(id: id, text: JSONUtil.encode(res))
+                return toolTextResult(id: id, text: OutputFormatter.formatAction(res))
 
             case "mac_fill":
                 guard let ref = args["ref"] as? String, let text = args["text"] as? String else {
                     throw MacCtlError("invalid_argument", "mac_fill 需要 ref 和 text 参数。")
                 }
                 let res = try await Engine.fill(selector: selector, ref: ref, text: text, options: opts)
-                return toolTextResult(id: id, text: JSONUtil.encode(res))
+                return toolTextResult(id: id, text: OutputFormatter.formatAction(res))
 
             case "mac_key":
                 guard let combo = args["combo"] as? String else {
                     throw MacCtlError("invalid_argument", "mac_key 需要 combo 参数。")
                 }
                 let res = try await Engine.key(selector: selector, combo: combo, options: opts)
-                return toolTextResult(id: id, text: JSONUtil.encode(res))
+                return toolTextResult(id: id, text: OutputFormatter.formatAction(res))
 
             case "mac_type":
                 guard let text = args["text"] as? String else {
                     throw MacCtlError("invalid_argument", "mac_type 需要 text 参数。")
                 }
                 let res = try await Engine.typeText(selector: selector, text: text, options: opts)
-                return toolTextResult(id: id, text: JSONUtil.encode(res))
+                return toolTextResult(id: id, text: OutputFormatter.formatAction(res))
 
             case "mac_scroll":
                 guard let rx = (args["rx"] as? NSNumber)?.doubleValue,
@@ -283,19 +311,19 @@ public enum McpServer {
                 }
                 let dx = (args["dx"] as? NSNumber)?.int32Value ?? 0
                 let res = try await Engine.scroll(selector: selector, rx: rx, ry: ry, dx: dx, dy: dy, options: opts)
-                return toolTextResult(id: id, text: JSONUtil.encode(res))
+                return toolTextResult(id: id, text: OutputFormatter.formatAction(res))
 
             default:
                 return errorResponse(id: id, code: -32602, message: "Unknown tool: \(name)")
             }
         } catch let err as MacCtlError {
             return okResponse(id: id, result: [
-                "content": [["type": "text", "text": JSONUtil.encode(ErrorResponse(code: err.code, error: err.message))]],
+                "content": [["type": "text", "text": OutputFormatter.formatError(ErrorResponse(code: err.code, error: err.message))]],
                 "isError": true,
             ])
         } catch {
             return okResponse(id: id, result: [
-                "content": [["type": "text", "text": JSONUtil.encode(ErrorResponse(code: "internal_error", error: error.localizedDescription))]],
+                "content": [["type": "text", "text": OutputFormatter.formatError(ErrorResponse(code: "internal_error", error: error.localizedDescription))]],
                 "isError": true,
             ])
         }

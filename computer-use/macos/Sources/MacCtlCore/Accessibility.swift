@@ -32,6 +32,28 @@ public enum Accessibility {
         "AXHeading",
     ]
 
+    /// Container roles whose children are indented one level in compact tree output.
+    public static let semanticContainerRoles: Set<String> = [
+        "AXToolbar",
+        "AXSheet",
+        "AXDialog",
+        "AXDrawer",
+        "AXPopover",
+        "AXMenu",
+        "AXTabGroup",
+        "AXList",
+        "AXTable",
+        "AXOutline",
+        "AXRow",
+        "AXSplitGroup",
+    ]
+
+    /// Container-like interactive roles that are skipped when empty and not directly pressable.
+    private static let prunableContainerRoles: Set<String> = [
+        "AXRow",
+        "AXCell",
+    ]
+
     private static var sessionDir: URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mac-ctl", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -44,7 +66,7 @@ public enum Accessibility {
 
     public static func saveSnapshot(_ snapshot: SnapshotResult) {
         let url = sessionFileURL(windowId: snapshot.window.windowId)
-        let data = JSONUtil.encode(snapshot, pretty: false).data(using: .utf8) ?? Data()
+        let data = JSONUtil.encode(snapshot).data(using: .utf8) ?? Data()
         try? data.write(to: url, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
@@ -82,7 +104,7 @@ public enum Accessibility {
         var visited = 0
         let maxVisited = 4000
 
-        func walk(_ el: AXUIElement, depth: Int, path: [Int]) {
+        func walk(_ el: AXUIElement, depth: Int, semanticDepth: Int, path: [Int]) {
             if nodes.count >= maxNodes || visited >= maxVisited {
                 truncated = true
                 return
@@ -112,13 +134,20 @@ public enum Accessibility {
                 )
             }
 
-            let isInteractive = interactiveRoles.contains(role)
+            let hasLabel = (title?.isEmpty == false) || (label?.isEmpty == false) || (rawValue?.isEmpty == false)
+            let hasDirectAction = actions.contains("AXPress") || actions.contains("AXConfirm") || actions.contains("AXPick")
+            let isPrunableEmptyContainer = prunableContainerRoles.contains(role) && !hasLabel && !hasDirectAction
+
+            let isInteractive = !isPrunableEmptyContainer && (
+                interactiveRoles.contains(role)
                 || actions.contains("AXPress")
                 || actions.contains("AXConfirm")
+            )
             let isUsefulText = includeStaticText
                 && textRoles.contains(role)
                 && ((title?.isEmpty == false) || (rawValue?.isEmpty == false))
 
+            var emitted = false
             if depth > 0, (isInteractive || isUsefulText), let rf = relFrame, rf.w >= 2, rf.h >= 2 {
                 // Skip elements completely outside window bounds (virtualized offscreen rows).
                 let insideWindow = (rf.x + rf.w) > -4 && rf.x < (window.bounds.w + 4)
@@ -136,10 +165,16 @@ public enum Accessibility {
                         focused: focused,
                         actions: actions.filter { $0 != "AXShowMenu" || isInteractive },
                         frame: rf,
-                        axPath: path
+                        axPath: path,
+                        depth: min(semanticDepth, 4)
                     ))
+                    emitted = true
                 }
             }
+
+            let nextSemanticDepth = (depth > 0 && (emitted || semanticContainerRoles.contains(role)))
+                ? min(semanticDepth + 1, 4)
+                : semanticDepth
 
             let children = childElements(el)
             for (idx, child) in children.enumerated() {
@@ -147,11 +182,11 @@ public enum Accessibility {
                     truncated = true
                     break
                 }
-                walk(child, depth: depth + 1, path: path + [idx])
+                walk(child, depth: depth + 1, semanticDepth: nextSemanticDepth, path: path + [idx])
             }
         }
 
-        walk(winEl, depth: 0, path: [])
+        walk(winEl, depth: 0, semanticDepth: 0, path: [])
 
         let note: String? = nodes.isEmpty
             ? "该窗口未暴露交互式 AX 控件节点（常见于 Metal/Canvas/GPUI 自绘界面），建议搭配 `screenshot --grid` 使用坐标点击或 `key` 快捷键。"

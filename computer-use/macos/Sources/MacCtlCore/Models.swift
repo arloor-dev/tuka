@@ -84,6 +84,8 @@ public struct AxNode: Codable, Equatable, Sendable {
     public var frame: RectDTO
     /// Internal child-index path from the target AXWindow root for fast re-resolution.
     public var axPath: [Int]
+    /// Semantic indentation depth for compact tree rendering (0 = top-level).
+    public var depth: Int
 
     public init(
         ref: String,
@@ -96,7 +98,8 @@ public struct AxNode: Codable, Equatable, Sendable {
         focused: Bool = false,
         actions: [String] = [],
         frame: RectDTO,
-        axPath: [Int]
+        axPath: [Int],
+        depth: Int = 0
     ) {
         self.ref = ref
         self.role = role
@@ -109,6 +112,39 @@ public struct AxNode: Codable, Equatable, Sendable {
         self.actions = actions
         self.frame = frame
         self.axPath = axPath
+        self.depth = depth
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ref, role, subrole, title, description, value, enabled, focused, actions, frame, axPath, depth
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ref = try c.decode(String.self, forKey: .ref)
+        self.role = try c.decode(String.self, forKey: .role)
+        self.subrole = try c.decodeIfPresent(String.self, forKey: .subrole)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.description = try c.decodeIfPresent(String.self, forKey: .description)
+        self.value = try c.decodeIfPresent(String.self, forKey: .value)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.focused = try c.decodeIfPresent(Bool.self, forKey: .focused) ?? false
+        self.actions = try c.decodeIfPresent([String].self, forKey: .actions) ?? []
+        self.frame = try c.decode(RectDTO.self, forKey: .frame)
+        self.axPath = try c.decodeIfPresent([Int].self, forKey: .axPath) ?? []
+        self.depth = try c.decodeIfPresent(Int.self, forKey: .depth) ?? 0
+    }
+}
+
+public struct SnapshotFormatOptions: Sendable {
+    public var withBounds: Bool
+    public var query: String?
+    public var previous: SnapshotResult?
+
+    public init(withBounds: Bool = false, query: String? = nil, previous: SnapshotResult? = nil) {
+        self.withBounds = withBounds
+        self.query = query
+        self.previous = previous
     }
 }
 
@@ -229,13 +265,9 @@ public struct MacCtlError: Error, LocalizedError, Equatable {
 }
 
 public enum JSONUtil {
-    public static func encode<T: Encodable>(_ value: T, pretty: Bool = false) -> String {
+    public static func encode<T: Encodable>(_ value: T) -> String {
         let encoder = JSONEncoder()
-        if pretty {
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        } else {
-            encoder.outputFormatting = [.sortedKeys]
-        }
+        encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(value),
               let str = String(data: data, encoding: .utf8)
         else {

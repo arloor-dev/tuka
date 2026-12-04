@@ -2,7 +2,7 @@
 
 Background-first native desktop computer-use controller (**CLI + MCP Server + Agent Skill**):
 - **Windows (`windows/` → `bin/win-ctl.exe`)**: Native Rust binary using Win32, COM UI Automation, `PrintWindow(PW_RENDERFULLCONTENT)`, `PostMessageW`, and `SendInput` (Per-Monitor DPI v2 aware).
-- **macOS (`src/` → `bin/mac-ctl`)**: Native Swift binary using `AXUIElement`, `ScreenCaptureKit`, and `CGEvent.postToPid`.
+- **macOS (`macos/` → `bin/mac-ctl`)**: Native Swift binary using `AXUIElement`, `ScreenCaptureKit`, and `CGEvent.postToPid`.
 
 ## Quick Install on Windows
 
@@ -27,7 +27,7 @@ This runs unit tests, builds `bin\win-ctl.exe`, installs the Agent Skill to `%US
 
 ---
 
-## macOS (`mac-ctl`) Original Documentation
+## macOS (`mac-ctl`)
 
 Designed for **Antigravity**, **Tuka**, **Codex**, **Claude Code**, and any local coding agent that needs to inspect, screenshot, and interact with macOS desktop applications **without stealing foreground focus whenever possible**.
 
@@ -46,31 +46,34 @@ Designed for **Antigravity**, **Tuka**, **Codex**, **Claude Code**, and any loca
   - **Screen Recording** (`System Settings → Privacy & Security → Screen & System Audio Recording`)
   - **Accessibility** (`System Settings → Privacy & Security → Accessibility`)
 
-## Quick Install as an Agent Skill
+## Build and use on macOS
+
+The source is maintained in this Tuka repository under `computer-use/macos/`. A bundled Tuka installation includes the controller at `/Applications/Tuka.app/Contents/MacOS/mac-ctl`; no separate global skill installation is needed for Tuka.
+
+To build a standalone binary from this repository:
 
 ```bash
-git clone https://github.com/arloor/mac-computer-use.git ~/.agents/skills/mac-computer-use
-cd ~/.agents/skills/mac-computer-use
-chmod +x install.sh
+cd /path/to/tuka/computer-use
 ./install.sh
-```
-
-Verify permissions:
-
-```bash
-~/.agents/skills/mac-computer-use/bin/mac-ctl doctor --pretty
+./bin/mac-ctl doctor
 ```
 
 ## CLI Quick Reference
 
+All commands return compact text for agents, including errors. Repeated labels and internal AX paths/actions are omitted; coordinates are included only when requested for snapshots. There are no JSON output switches. MCP still uses JSON-RPC framing, with compact text in tool content and inline PNGs for screenshots. Snapshot caches remain JSON internally.
+
 ```bash
-MAC_CTL="$HOME/.agents/skills/mac-computer-use/bin/mac-ctl"
+MAC_CTL="/Applications/Tuka.app/Contents/MacOS/mac-ctl"
 
 # Discover windows
-"$MAC_CTL" windows --app Calculator --pretty
+"$MAC_CTL" windows --app Calculator
 
 # Capture Accessibility tree (@e1, @e2...) in background
-"$MAC_CTL" snapshot --window <WID> --pretty
+"$MAC_CTL" snapshot --window <WID>
+"$MAC_CTL" snapshot --window <WID> --interactive
+"$MAC_CTL" snapshot --window <WID> --query "Submit"
+"$MAC_CTL" snapshot --window <WID> --bounds
+"$MAC_CTL" snapshot --window <WID> --diff
 
 # Capture background window screenshot (with @eN boxes or 100px grid)
 "$MAC_CTL" screenshot --window <WID> -o /tmp/win.png --annotate
@@ -89,19 +92,21 @@ MAC_CTL="$HOME/.agents/skills/mac-computer-use/bin/mac-ctl"
 "$MAC_CTL" scroll --window <WID> 500 300 --dy -400
 ```
 
+For `--diff`, first take a full snapshot and keep the same filtering options on subsequent calls. Changes are marked `+` (added), `~` (modified), and `-` (removed). Always use the latest `@eN` references; when the baseline is incomplete or too many references have shifted, the controller returns a full snapshot instead.
+
 ## Using in Antigravity
 
-### Option A: Skill Mode (Zero Config)
-Once cloned & built under `~/.agents/skills/mac-computer-use/`, Antigravity automatically discovers `SKILL.md` on the next conversation. Simply ask Antigravity to inspect or operate a macOS desktop app (or mention `mac-computer-use`).
+External agents may load this repository's `computer-use/SKILL.md` explicitly. Tuka uses its bundled `computer-use` skill and isolated `computer_agent` automatically.
 
-### Option B: MCP Server Mode (Native Tools + Inline Images)
+### Optional MCP configuration
+
 Add to `~/.gemini/config/mcp_config.json` to expose all 9 tools natively (`mac_doctor`, `mac_list_windows`, `mac_snapshot`, `mac_screenshot`, `mac_click`, `mac_fill`, `mac_key`, `mac_type`, `mac_scroll`), with `mac_screenshot` returning inline PNG images directly to the model:
 
 ```json
 {
   "mcpServers": {
     "mac-computer-use": {
-      "command": "/Users/<your-user>/.agents/skills/mac-computer-use/bin/mac-ctl",
+      "command": "/Applications/Tuka.app/Contents/MacOS/mac-ctl",
       "args": ["mcp"]
     }
   }

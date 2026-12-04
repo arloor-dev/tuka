@@ -22,6 +22,10 @@ Call the `computer_agent` tool with a clear task description and completion crit
 2. **L2 Window/Process Event (`PostMessageW` / `CGEvent.postToPid`)**: Default for coordinate clicks, scrolling, plain keys, and text typing in `auto` mode—operates in the background without bringing the app to the front.
 3. **L3 Temporary Activation (`--mode activate`)**: Last resort only (global modifier shortcuts like `ctrl+b`, or apps verified via screenshot to ignore background messages), automatically restoring the user's previous foreground window and cursor afterward.
 
+## macOS output
+
+The macOS controller returns compact text for agents, with window IDs shown as `wid` and controls as `@eN`. The subagent can use `snapshot --interactive`, `--query <text>`, `--bounds`, or `--diff` to reduce output. Take a full snapshot first, keep the same filtering options for incremental reads, and use the latest references after each snapshot. A diff uses `+` / `~` / `-` for added / modified / removed nodes and falls back to a full snapshot when necessary.
+
 ## Important rules
 
 - For web pages and browser workflows, prefer `browser_agent` instead of `computer_agent`.

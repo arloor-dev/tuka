@@ -13,7 +13,7 @@ description: Background-first Windows & macOS native desktop computer-use contro
   ```
 - **macOS（原生 Swift + AXUIElement / ScreenCaptureKit）**：
   ```bash
-  MAC_CTL="$HOME/.agents/skills/mac-computer-use/bin/mac-ctl"
+  MAC_CTL="/Applications/Tuka.app/Contents/MacOS/mac-ctl"
   ```
 
 ## 三层后台优先执行策略
@@ -72,6 +72,24 @@ description: Background-first Windows & macOS native desktop computer-use contro
 # 滚动（负 dy 向下滚，正 dy 向上滚；默认 L2 后台 WM_MOUSEWHEEL，不切前台）
 & $WIN_CTL scroll --window <WID> 500 300 --dy -400
 ```
+
+## macOS 紧凑输出
+
+macOS 的 `mac-ctl` 来自本项目 `computer-use/macos/`，Tuka 安装包内已附带二进制。独立构建可在 `computer-use/` 执行 `./install.sh`，然后使用 `./bin/mac-ctl`。
+
+CLI 及 MCP 工具内容统一返回面向 Agent 的紧凑文本，无需输出格式参数。MCP 的 JSON-RPC 协议封装和截图图片块保持不变。
+
+```bash
+"$MAC_CTL" doctor
+"$MAC_CTL" windows --app Tuka
+"$MAC_CTL" snapshot --window <WID>
+"$MAC_CTL" snapshot --window <WID> --interactive     # 仅交互控件
+"$MAC_CTL" snapshot --window <WID> --query "Submit"  # 关键词过滤
+"$MAC_CTL" snapshot --window <WID> --bounds          # 附带坐标
+"$MAC_CTL" snapshot --window <WID> --diff            # 相对上次快照的变化
+```
+
+先获取完整快照，再保持筛选条件一致进行增量读取。`+` / `~` / `-` 分别表示新增 / 修改 / 移除节点；遇到完整快照回退时以完整快照为准，后续点击或输入必须使用最新的 `@eN` 引用。以上输出与筛选行为仅适用于 macOS。
 
 ## 安全边界
 - 默认禁止操作敏感系统与密码管理应用（Windows 设置 `SystemSettings.exe`、Windows 安全中心 `SecHealthUI.exe`、UAC/凭据弹窗 `CredentialUIBroker` / `consent`、1Password、Bitwarden、KeePassXC 等），且密码输入框值恒脱敏为 `<redacted>`。
