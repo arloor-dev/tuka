@@ -206,13 +206,12 @@ fn activity_tool_label(name: &str) -> &str {
     }
 }
 
-/// These calls need an actionable entry even while the activity log is collapsed.
-fn activity_tool_is_visible(tc: &ToolCallItem) -> bool {
-    tool_result_has_error(tc)
-        || matches!(
-            tc.name.as_str(),
-            "ask_user" | "browser_agent" | "computer_agent"
-        )
+/// Keep interactive tools accessible while the activity log is collapsed.
+fn activity_tool_visible_when_collapsed(tc: &ToolCallItem) -> bool {
+    matches!(
+        tc.name.as_str(),
+        "ask_user" | "browser_agent" | "computer_agent"
+    ) && !tool_result_has_error(tc)
 }
 
 #[derive(Debug, Default)]
@@ -1267,7 +1266,12 @@ fn render_activity_group(
         .border_color(theme.border.opacity(0.7));
     let mut has_details = false;
     for (offset, turn) in turns.iter().enumerate() {
-        if expanded || turn.tool_calls.iter().any(activity_tool_is_visible) {
+        if expanded
+            || turn
+                .tool_calls
+                .iter()
+                .any(activity_tool_visible_when_collapsed)
+        {
             has_details = true;
             details = details.child(render_turn_activity(
                 first_idx + offset,
@@ -1423,7 +1427,7 @@ fn render_turn_activity(
     if !turn.tool_calls.is_empty() {
         let mut tools_stack = v_flex().w_full().min_w_0().gap_0p5();
         for (idx, tc) in turn.tool_calls.iter().enumerate() {
-            if !expanded && !activity_tool_is_visible(tc) {
+            if !expanded && !activity_tool_visible_when_collapsed(tc) {
                 continue;
             }
             let tool_key = format!(
@@ -1717,8 +1721,6 @@ fn render_subagent_card(
         .border_1()
         .border_color(if is_selected {
             theme.primary.opacity(0.55)
-        } else if is_err {
-            theme.danger.opacity(0.45)
         } else {
             card_border
         })
@@ -1988,11 +1990,7 @@ fn render_semantic_tool_card(
             .py_1()
             .rounded_md()
             .border_1()
-            .border_color(if is_err {
-                theme.danger.opacity(0.4)
-            } else {
-                theme.transparent
-            })
+            .border_color(theme.transparent)
             .bg(if is_err {
                 theme.danger.opacity(0.06)
             } else {
@@ -2255,11 +2253,7 @@ fn render_edit_tool_card(
         .w_full()
         .rounded_lg()
         .border_1()
-        .border_color(if is_err {
-            theme.danger.opacity(0.55)
-        } else {
-            theme.border
-        })
+        .border_color(theme.border)
         .bg(theme.sidebar)
         .overflow_hidden()
         .child(
@@ -2322,7 +2316,7 @@ fn render_edit_tool_card(
                     .px_3()
                     .py_1p5()
                     .border_t_1()
-                    .border_color(theme.danger.opacity(0.4))
+                    .border_color(theme.border.opacity(0.7))
                     .bg(theme.danger.opacity(0.08))
                     .text_xs()
                     .text_color(theme.danger)
@@ -2400,11 +2394,7 @@ fn render_write_tool_card(
         .w_full()
         .rounded_lg()
         .border_1()
-        .border_color(if is_err {
-            theme.danger.opacity(0.55)
-        } else {
-            theme.border
-        })
+        .border_color(theme.border)
         .bg(theme.sidebar)
         .overflow_hidden()
         .child(
@@ -2970,11 +2960,7 @@ fn render_shell_tool_card(
         .w_full()
         .rounded_lg()
         .border_1()
-        .border_color(if is_err {
-            theme.danger.opacity(0.55)
-        } else {
-            theme.border
-        })
+        .border_color(theme.border)
         .bg(theme.sidebar)
         .overflow_hidden()
         .child(
@@ -3869,24 +3855,30 @@ mod tests {
                 {"type":"tool_call","name":"shell","callId":"cancelled"},
                 {"type":"tool_call","name":"inspect_image","callId":"pending"},
                 {"type":"tool_call","name":"ask_user","callId":"question"},
-                {"type":"tool_call","name":"browser_agent","callId":"browser"}
+                {"type":"tool_call","name":"browser_agent","callId":"browser"},
+                {"type":"tool_call","name":"computer_agent","callId":"computer"},
+                {"type":"tool_call","name":"shell","callId":"timeout"}
             ]},
             {"id":"r","invocationId":"run","parts":[
                 {"type":"tool_result","callId":"failed","result":{"exit_code":1}},
-                {"type":"tool_result","callId":"cancelled","result":{"error_code":"cancelled","error":"aborted: stopped"}}
+                {"type":"tool_result","callId":"cancelled","result":{"error_code":"cancelled","error":"aborted: stopped"}},
+                {"type":"tool_result","callId":"computer","result":{"error":"operation failed"}},
+                {"type":"tool_result","callId":"timeout","result":{"timed_out":true}}
             ]}
         ]));
         let calls = &vm.turns[0].tool_calls;
-        assert!(activity_tool_is_visible(&calls[0]));
-        assert!(!activity_tool_is_visible(&calls[1]));
-        assert!(!activity_tool_is_visible(&calls[2]));
-        assert!(activity_tool_is_visible(&calls[3]));
-        assert!(activity_tool_is_visible(&calls[4]));
+        assert!(!activity_tool_visible_when_collapsed(&calls[0]));
+        assert!(!activity_tool_visible_when_collapsed(&calls[1]));
+        assert!(!activity_tool_visible_when_collapsed(&calls[2]));
+        assert!(activity_tool_visible_when_collapsed(&calls[3]));
+        assert!(activity_tool_visible_when_collapsed(&calls[4]));
+        assert!(!activity_tool_visible_when_collapsed(&calls[5]));
+        assert!(!activity_tool_visible_when_collapsed(&calls[6]));
         let active = ActivitySummary::new(&vm.turns, true);
-        assert_eq!((active.failures, active.stopped), (1, 1));
+        assert_eq!((active.failures, active.stopped), (3, 1));
         assert_eq!(active.active.as_deref(), Some("等待你的回复"));
         let stopped = ActivitySummary::new(&vm.turns, false);
-        assert_eq!((stopped.failures, stopped.stopped), (1, 4));
+        assert_eq!((stopped.failures, stopped.stopped), (3, 4));
         assert!(stopped.active.is_none());
     }
 
