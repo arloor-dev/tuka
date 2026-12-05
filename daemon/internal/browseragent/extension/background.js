@@ -1437,6 +1437,27 @@ async function runVisualPreviewOnActiveTab() {
   return ok ? { ok: true } : { ok: false, error: "无法在当前页面注入虚拟鼠标覆盖层" };
 }
 
+async function createTargetTab(url) {
+  try {
+    return await chrome.tabs.create({ url, active: false });
+  } catch (err) {
+    if (!chrome.windows || typeof chrome.windows.create !== "function" ||
+        !/no current window/i.test(err?.message || String(err))) {
+      throw err;
+    }
+    const win = await chrome.windows.create({ url, focused: false });
+    let tab = win?.tabs?.[0];
+    if (!tab && typeof win?.id === "number") {
+      const tabs = await chrome.tabs.query({ windowId: win.id });
+      tab = tabs?.[0];
+    }
+    if (!tab) {
+      throw err;
+    }
+    return tab;
+  }
+}
+
 async function handleBrowserLevelCommand(method, params) {
   switch (method) {
     case "Browser.getVersion":
@@ -1483,7 +1504,7 @@ async function handleBrowserLevelCommand(method, params) {
     case "Target.createTarget": {
       const rawUrl = params && typeof params.url === "string" ? params.url.trim() : "";
       const url = rawUrl && !isRestrictedUrl(rawUrl) ? rawUrl : "about:blank";
-      const tab = await chrome.tabs.create({ url, active: false });
+      const tab = await createTargetTab(url);
       if (typeof tab.id === "number") {
         recentlyCreatedTabs.add(tab.id);
         bridgeCreatedTabs.add(tab.id);

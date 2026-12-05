@@ -16,6 +16,7 @@ import (
 	"io"
 	"iter"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,6 +31,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/tools"
+	"github.com/gorilla/websocket"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
@@ -38,6 +40,20 @@ import (
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
+
+func TestDarwinAppBundlePath(t *testing.T) {
+	for _, tc := range []struct {
+		executable, want string
+	}{
+		{"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Microsoft Edge.app"},
+		{"/Users/foo/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Users/foo/Applications/Google Chrome.app"},
+		{"/usr/bin/microsoft-edge", ""},
+	} {
+		if got := darwinAppBundlePath(tc.executable); got != tc.want {
+			t.Errorf("darwinAppBundlePath(%q) = %q, want %q", tc.executable, got, tc.want)
+		}
+	}
+}
 
 func TestDetectBrowserPrefersEdgeOverChrome(t *testing.T) {
 	home := t.TempDir()
@@ -631,6 +647,435 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 	mainSessions, err := reopened.Sessions.List(context.Background(), &session.ListRequest{AppName: "tuka_test", UserID: "local"})
 	if err != nil || len(mainSessions.Sessions) != 1 {
 		t.Fatalf("subagents leaked into main session listing: %v", err)
+	}
+}
+
+func TestHasInstalledBridgeExtension(t *testing.T) {
+	root := t.TempDir()
+	extDir := filepath.Join(root, "Browser Bridge")
+	for _, tc := range []struct {
+		name, secure, preferences string
+		path, extDir              string
+		want                      bool
+	}{
+		{name: "secure preferences", path: extDir + string(filepath.Separator) + ".", extDir: extDir, secure: `,"state":1`, want: true},
+		{name: "regular preferences", path: extDir, extDir: extDir, secure: "invalid", preferences: `,"state":"active","disable_reasons":[]`, want: true},
+		{name: "enabled string", path: extDir, extDir: extDir, secure: `,"state":"ENABLED","disable_reasons":0`, want: true},
+		{name: "implicit state", path: extDir, extDir: extDir, secure: `,"disable_reasons":[]`, want: true},
+		{name: "disabled", path: extDir, extDir: extDir, secure: `,"state":0`},
+		{name: "uninstalled", path: extDir, extDir: extDir, secure: `,"state":"uninstalled"`},
+		{name: "disable reasons", path: extDir, extDir: extDir, secure: `,"state":1,"disable_reasons":[1]`},
+		{name: "legacy disable reasons", path: extDir, extDir: extDir, secure: `,"state":1,"disable_reasons":1`},
+		{name: "other extension", path: extDir + " Other", extDir: extDir, secure: `,"state":1`},
+		{name: "empty extension directory", path: extDir, secure: `,"state":1`},
+		{name: "path case", path: filepath.Join(root, "BROWSER BRIDGE"), extDir: extDir, secure: `,"state":1`, want: runtime.GOOS == "windows" || runtime.GOOS == "darwin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			userData := t.TempDir()
+			profile := filepath.Join(userData, "Profile 1")
+			if err := os.Mkdir(profile, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for name, fields := range map[string]string{"Secure Preferences": tc.secure, "Preferences": tc.preferences} {
+				if fields == "" {
+					continue
+				}
+				contents := fields
+				if strings.HasPrefix(fields, ",") {
+					contents = fmt.Sprintf(`{"extensions":{"settings":{"bridge":{"path":%q%s}}}}`, tc.path, fields)
+				}
+				if err := os.WriteFile(filepath.Join(profile, name), []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := hasInstalledBridgeExtension(userData, "Profile 1", tc.extDir); got != tc.want {
+				t.Fatalf("hasInstalledBridgeExtension = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("resolved symlinks", func(t *testing.T) {
+		userData := t.TempDir()
+		profile := filepath.Join(userData, "Default")
+		for _, dir := range []string{profile, extDir} {
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := filepath.Join(root, "Bridge Link")
+		if err := os.Symlink(extDir, link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("creating symlinks requires Windows privileges: %v", err)
+			}
+			t.Fatal(err)
+		}
+		prefs := fmt.Sprintf(`{"extensions":{"settings":{"bridge":{"path":%q}}}}`, link)
+		if err := os.WriteFile(filepath.Join(profile, "Preferences"), []byte(prefs), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !hasInstalledBridgeExtension(userData, "Default", extDir) {
+			t.Fatal("expected the symlink to match the bridge directory")
+		}
+	})
+}
+
+func TestStagedBrowserArgsDisableExtensions(t *testing.T) {
+	for _, headed := range []bool{true, false} {
+		args := buildStagedBrowserArgs(BrowserSpec{ProfileDir: "Profile 1"}, "staged", headed)
+		for _, want := range []string{"--disable-extensions", "--profile-directory=Profile 1", "--user-data-dir=staged", "--remote-debugging-port=0"} {
+			if !slices.Contains(args, want) {
+				t.Errorf("headed=%v: missing %s in %v", headed, want, args)
+			}
+		}
+		if slices.Contains(args, "--headless=new") == headed {
+			t.Errorf("headed=%v: unexpected headless flag in %v", headed, args)
+		}
+	}
+}
+
+func bridgeSessionTestConfig(t *testing.T) ManagerConfig {
+	t.Helper()
+	home := t.TempDir()
+	userData := filepath.Join(home, "Edge")
+	if err := os.MkdirAll(filepath.Join(userData, "Default"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return ManagerConfig{
+		ExecutablePath:  "/fake/msedge",
+		AgentBrowserBin: "/fake/agent-browser",
+		UserDataDir:     userData,
+		DataDir:         filepath.Join(home, "tuka"),
+		EnableRelay:     true,
+		RelayAddr:       "127.0.0.1:0",
+		homeDir:         func() (string, error) { return home, nil },
+		statFile: func(path string) (os.FileInfo, error) {
+			if path == "/fake/msedge" || path == "/fake/agent-browser" {
+				return fakeFileInfo{name: filepath.Base(path)}, nil
+			}
+			return os.Stat(path)
+		},
+		launchLiveBrowser: func(context.Context, BrowserSpec, []string) error {
+			return errors.New("unexpected live launch")
+		},
+		launchBrowser: func(context.Context, BrowserSpec, string, bool, []string) (*launchedBrowser, error) {
+			return &launchedBrowser{wsURL: "ws://staged"}, nil
+		},
+		connectSession: func(context.Context, string, string, string, bool, []string) error { return nil },
+		closeABSession: func(context.Context, string, string, []string) error { return nil },
+	}
+}
+
+func connectTestBridge(t *testing.T, ctx context.Context, relay *CDPRelay, browser string) (*websocket.Conn, <-chan struct{}) {
+	t.Helper()
+	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
+	ws, _, err := dialer.DialContext(ctx, "ws://"+relay.Addr()+"/extension?token="+relay.Token(), http.Header{
+		"Origin": {"chrome-extension://test-browser-bridge"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+	probed := make(chan struct{}, 1)
+	pong := ws.PingHandler()
+	ws.SetPingHandler(func(message string) error {
+		if message == "tuka-probe" {
+			select {
+			case probed <- struct{}{}:
+			default:
+			}
+		}
+		return pong(message)
+	})
+	if browser != "" {
+		if err := ws.WriteJSON(map[string]string{"type": "hello", "browser": browser}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	go func() {
+		for {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+	for !relay.Connected() || relay.BrowserKind() != browser {
+		select {
+		case <-ctx.Done():
+			t.Fatal("bridge did not report its browser kind")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return ws, probed
+}
+
+func TestEnsureSessionLaunchesLiveBridgeOnDemand(t *testing.T) {
+	for _, previousConnection := range []bool{false, true} {
+		t.Run(fmt.Sprintf("previous connection %v", previousConnection), func(t *testing.T) {
+			cfg := bridgeSessionTestConfig(t)
+			launches := make(chan BrowserSpec, 1)
+			cfg.launchLiveBrowser = func(_ context.Context, spec BrowserSpec, _ []string) error {
+				launches <- spec
+				return nil
+			}
+			cfg.connectSession = func(_ context.Context, _, _ string, wsURL string, pinTab bool, _ []string) error {
+				if !pinTab || wsURL == "ws://staged" {
+					return fmt.Errorf("unexpected connect args: %s, pinTab=%v", wsURL, pinTab)
+				}
+				return nil
+			}
+			if !previousConnection {
+				extDir := filepath.Join(cfg.DataDir, relayExtDirName)
+				prefs := fmt.Sprintf(`{"extensions":{"settings":{"bridge":{"path":%q,"state":1}}}}`, extDir)
+				if err := os.WriteFile(filepath.Join(cfg.UserDataDir, "Default", "Secure Preferences"), []byte(prefs), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m := NewManager(cfg)
+			t.Cleanup(func() { m.Close(context.Background()) })
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if previousConnection {
+				ws, _ := connectTestBridge(t, ctx, m.Relay(), BrowserEdge)
+				_ = ws.Close()
+				for m.Relay().Connected() {
+					select {
+					case <-ctx.Done():
+						t.Fatal("bridge did not disconnect")
+					case <-time.After(5 * time.Millisecond):
+					}
+				}
+			}
+
+			select {
+			case <-launches:
+				t.Fatal("browser launched before EnsureSession")
+			default:
+			}
+			result := make(chan error, 1)
+			go func() {
+				sess, _, err := m.EnsureSession(ctx, "local", "on-demand", SessionRequest{RequireLive: true})
+				if err == nil && (sess.Mode != ModeExtension || sess.owned != nil || sess.cdpURL != m.Relay().CDPWebSocketURL()) {
+					err = fmt.Errorf("unexpected session: %+v", sess)
+				}
+				result <- err
+			}()
+			select {
+			case spec := <-launches:
+				if spec.Kind != BrowserEdge || spec.ExecutablePath != cfg.ExecutablePath || spec.UserDataDir != cfg.UserDataDir || spec.ProfileDir != "Default" {
+					t.Fatalf("unexpected launch target: %+v", spec)
+				}
+			case err := <-result:
+				t.Fatalf("EnsureSession finished before live launch: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			_, probed := connectTestBridge(t, ctx, m.Relay(), BrowserEdge)
+			select {
+			case err := <-result:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			select {
+			case <-probed:
+			case <-ctx.Done():
+				t.Fatal("EnsureSession did not probe the live extension")
+			}
+			m.CloseSession("local", "on-demand")
+			if !m.Relay().Connected() {
+				t.Fatal("closing the session disconnected the live bridge")
+			}
+		})
+	}
+}
+
+func TestEnsureSessionFallsBackWhenLiveBridgeUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		req                       SessionRequest
+		installed, fails, liveCDP bool
+		cancelOnLaunch            bool
+		wantLaunch                bool
+		wantMode                  string
+		wantError                 tools.ErrorCode
+	}{
+		{name: "launch failure", installed: true, fails: true, liveCDP: true, wantLaunch: true, wantMode: ModeAttached},
+		{name: "connection timeout", installed: true, wantLaunch: true, wantMode: ModeStagedProfile},
+		{name: "live-only timeout", req: SessionRequest{RequireLive: true}, installed: true, wantLaunch: true, wantError: tools.ErrorUnavailable},
+		{name: "missing bridge", wantMode: ModeStagedProfile},
+		{name: "headless", req: SessionRequest{Headless: true}, installed: true, wantMode: ModeStagedProfile},
+		{name: "profile override", req: SessionRequest{Profile: "Default"}, installed: true, wantMode: ModeStagedProfile},
+		{name: "cancelled", installed: true, cancelOnLaunch: true, wantLaunch: true, wantError: tools.ErrorCancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := bridgeSessionTestConfig(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			launched := false
+			cfg.hasBridgeExtension = func(_, _, _ string) bool { return tc.installed }
+			cfg.launchLiveBrowser = func(context.Context, BrowserSpec, []string) error {
+				launched = true
+				if tc.cancelOnLaunch {
+					cancel()
+				}
+				if tc.fails {
+					return errors.New("mock launch failure")
+				}
+				return nil
+			}
+			cfg.liveLaunchWaitTimeout = 20 * time.Millisecond
+			if tc.wantMode != ModeStagedProfile {
+				cfg.launchBrowser = func(context.Context, BrowserSpec, string, bool, []string) (*launchedBrowser, error) {
+					t.Fatal("unexpected staged launch")
+					return nil, nil
+				}
+			}
+			if tc.liveCDP {
+				if err := os.WriteFile(filepath.Join(cfg.UserDataDir, "DevToolsActivePort"), []byte("9222\n/devtools/browser/edge\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg.probeCDP = func(_ context.Context, port string) bool { return port == "9222" }
+			}
+			m := NewManager(cfg)
+			t.Cleanup(func() { m.Close(context.Background()) })
+			sess, _, err := m.EnsureSession(ctx, "local", "fallback", tc.req)
+			if launched != tc.wantLaunch {
+				t.Errorf("live browser launched = %v, want %v", launched, tc.wantLaunch)
+			}
+			if tc.wantError != "" {
+				if code, _ := tools.ErrorCodeOf(err); sess != nil || code != tc.wantError {
+					t.Fatalf("EnsureSession = (%v, %v), want error %v", sess, err, tc.wantError)
+				}
+			} else if err != nil || sess.Mode != tc.wantMode {
+				t.Fatalf("EnsureSession = (%+v, %v), want mode %s", sess, err, tc.wantMode)
+			}
+		})
+	}
+}
+
+func TestEnsureSessionThrottlesConcurrentLiveLaunchesByProfile(t *testing.T) {
+	cfg := bridgeSessionTestConfig(t)
+	var launches atomic.Int32
+	cfg.hasBridgeExtension = func(_, _, _ string) bool { return true }
+	cfg.launchLiveBrowser = func(context.Context, BrowserSpec, []string) error {
+		launches.Add(1)
+		return nil
+	}
+	cfg.liveLaunchWaitTimeout = 20 * time.Millisecond
+	var elapsed atomic.Int64
+	startTime := time.Now()
+	cfg.now = func() time.Time { return startTime.Add(time.Duration(elapsed.Load())) }
+	m := NewManager(cfg)
+	t.Cleanup(func() { m.Close(context.Background()) })
+
+	const count = 8
+	start := make(chan struct{})
+	results := make(chan error, count)
+	for i := range count {
+		go func() {
+			<-start
+			_, _, err := m.EnsureSession(context.Background(), "local", fmt.Sprintf("concurrent-%d", i), SessionRequest{})
+			results <- err
+		}()
+	}
+	close(start)
+	for range count {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if got := launches.Load(); got != 1 {
+		t.Fatalf("concurrent requests launched %d browsers, want 1", got)
+	}
+	if _, _, err := m.EnsureSession(context.Background(), "local", "rapid", SessionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := launches.Load(); got != 1 {
+		t.Fatalf("rapid requests launched %d browsers, want 1", got)
+	}
+	if err := os.Mkdir(filepath.Join(cfg.UserDataDir, "Profile 1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.UserDataDir, "Local State"), []byte(`{"profile":{"last_used":"Profile 1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.EnsureSession(context.Background(), "local", "other-profile", SessionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := launches.Load(); got != 2 {
+		t.Fatalf("new profile did not launch independently: got %d launches", got)
+	}
+	elapsed.Store(int64(liveLaunchCooldown))
+	if _, _, err := m.EnsureSession(context.Background(), "local", "after-cooldown", SessionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := launches.Load(); got != 3 {
+		t.Fatalf("cooldown did not expire: got %d launches", got)
+	}
+}
+
+func TestEnsureSessionUpgradesMatchingStagedSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, extBrowser string
+		req              SessionRequest
+		wantUpgrade      bool
+	}{
+		{name: "default request", extBrowser: BrowserEdge, wantUpgrade: true},
+		{name: "auto request with Chrome bridge", extBrowser: BrowserChrome, req: SessionRequest{Browser: BrowserAuto}, wantUpgrade: true},
+		{name: "explicit match", extBrowser: BrowserEdge, req: SessionRequest{Browser: " EDGE "}, wantUpgrade: true},
+		{name: "explicit match before hello", req: SessionRequest{Browser: BrowserEdge}, wantUpgrade: true},
+		{name: "other browser", extBrowser: BrowserChrome, req: SessionRequest{Browser: BrowserEdge}},
+		{name: "explicit profile", extBrowser: BrowserEdge, req: SessionRequest{Profile: "Default"}},
+		{name: "headless", extBrowser: BrowserEdge, req: SessionRequest{Headless: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := bridgeSessionTestConfig(t)
+			stops, closes, connections := 0, 0, 0
+			cfg.launchBrowser = func(context.Context, BrowserSpec, string, bool, []string) (*launchedBrowser, error) {
+				return &launchedBrowser{wsURL: "ws://staged", stop: func() { stops++ }}, nil
+			}
+			cfg.closeABSession = func(context.Context, string, string, []string) error { closes++; return nil }
+			cfg.connectSession = func(_ context.Context, _, _ string, _ string, pinTab bool, _ []string) error {
+				connections++
+				if pinTab && (stops != 1 || closes != 1) {
+					return errors.New("staged session still open during extension connection")
+				}
+				return nil
+			}
+			m := NewManager(cfg)
+			t.Cleanup(func() { m.Close(context.Background()) })
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			staged, _, err := m.EnsureSession(ctx, "local", "upgrade", tc.req)
+			if err != nil || staged.Mode != ModeStagedProfile || staged.Headed == tc.req.Headless {
+				t.Fatalf("initial EnsureSession = (%+v, %v), want staged session", staged, err)
+			}
+			connectTestBridge(t, ctx, m.Relay(), tc.extBrowser)
+			got, _, err := m.EnsureSession(ctx, "local", "upgrade", tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.wantUpgrade {
+				if got != staged || stops != 0 || closes != 0 || connections != 1 {
+					t.Fatalf("staged session was replaced: session=%+v, stops=%d, closes=%d, connections=%d", got, stops, closes, connections)
+				}
+				return
+			}
+			wantBrowser := tc.extBrowser
+			if wantBrowser == "" {
+				wantBrowser = staged.Spec.Kind
+			}
+			if got.Mode != ModeExtension || got.Spec.Kind != wantBrowser || got.owned != nil || connections != 2 {
+				t.Fatalf("staged session was not upgraded: session=%+v, connections=%d", got, connections)
+			}
+			for _, dir := range []string{staged.stagedDir, staged.ScreenshotDir} {
+				if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("old session directory %s was not removed: %v", dir, err)
+				}
+			}
+		})
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -42,6 +43,8 @@ const (
 	defaultCDPProbeTimeout     = 1500 * time.Millisecond
 	defaultRelayProbeTimeout   = 2500 * time.Millisecond
 	defaultRelayReconnectGrace = 3 * time.Second
+	defaultLiveLaunchWait      = 10 * time.Second
+	liveLaunchCooldown         = 15 * time.Second
 	maxStagedProfileBytes      = 512 << 20 // 512 MiB cap for copied profile state
 	maxStagedSingleFileBytes   = 128 << 20 // 128 MiB per-file cap
 )
@@ -82,20 +85,23 @@ type ManagerConfig struct {
 	Logger      *slog.Logger
 
 	// Test hooks (nil in production).
-	goos                 string
-	allowEmptyExtOrigin  bool
-	relayExtPingInterval time.Duration
-	relayExtReadTimeout  time.Duration
-	homeDir              func() (string, error)
-	getenv               func(string) string
-	statFile             func(string) (os.FileInfo, error)
-	lookPath             func(string) (string, error)
-	now                  func() time.Time
-	probeCDP             func(ctx context.Context, port string) bool
-	launchBrowser        func(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error)
-	connectSession       func(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error
-	closeABSession       func(ctx context.Context, abBin, abSession string, env []string) error
-	runCLICommandFn      func(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error)
+	goos                  string
+	allowEmptyExtOrigin   bool
+	relayExtPingInterval  time.Duration
+	relayExtReadTimeout   time.Duration
+	homeDir               func() (string, error)
+	getenv                func(string) string
+	statFile              func(string) (os.FileInfo, error)
+	lookPath              func(string) (string, error)
+	now                   func() time.Time
+	probeCDP              func(ctx context.Context, port string) bool
+	launchBrowser         func(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error)
+	hasBridgeExtension    func(userDataDir, profileDir, extDir string) bool
+	launchLiveBrowser     func(ctx context.Context, spec BrowserSpec, env []string) error
+	liveLaunchWaitTimeout time.Duration
+	connectSession        func(ctx context.Context, abBin, abSession, wsURL string, pinTab bool, env []string) error
+	closeABSession        func(ctx context.Context, abBin, abSession string, env []string) error
+	runCLICommandFn       func(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error)
 }
 
 type launchedBrowser struct {
@@ -145,7 +151,7 @@ type ManagedSession struct {
 	Key           string
 	ABSession     string
 	Spec          BrowserSpec
-	Mode          string // ModeAttached or ModeStagedProfile
+	Mode          string // ModeAttached, ModeExtension, or ModeStagedProfile
 	Headed        bool
 	ScreenshotDir string
 
@@ -170,6 +176,9 @@ type Manager struct {
 	closed   bool
 	stopCh   chan struct{}
 	stopOnce sync.Once
+
+	liveLaunchMu sync.Mutex
+	liveLaunches map[[3]string]time.Time // browser kind, user data directory, profile directory
 }
 
 // NewManager creates a browser session manager and starts its idle reaper.
@@ -204,6 +213,15 @@ func NewManager(cfg ManagerConfig) *Manager {
 	if cfg.launchBrowser == nil {
 		cfg.launchBrowser = defaultLaunchBrowser
 	}
+	if cfg.hasBridgeExtension == nil {
+		cfg.hasBridgeExtension = hasInstalledBridgeExtension
+	}
+	if cfg.launchLiveBrowser == nil {
+		cfg.launchLiveBrowser = launchLiveBrowser
+	}
+	if cfg.liveLaunchWaitTimeout <= 0 {
+		cfg.liveLaunchWaitTimeout = defaultLiveLaunchWait
+	}
 	if cfg.connectSession == nil {
 		cfg.connectSession = defaultConnectSession
 	}
@@ -214,12 +232,13 @@ func NewManager(cfg ManagerConfig) *Manager {
 		cfg.runCLICommandFn = defaultRunCLICommand
 	}
 	m := &Manager{
-		cfg:      cfg,
-		sessions: make(map[string]*ManagedSession),
-		locks:    make(map[string]*sync.Mutex),
-		abLocks:  make(map[string]*sync.Mutex),
-		runSems:  make(map[string]chan struct{}),
-		stopCh:   make(chan struct{}),
+		cfg:          cfg,
+		sessions:     make(map[string]*ManagedSession),
+		locks:        make(map[string]*sync.Mutex),
+		abLocks:      make(map[string]*sync.Mutex),
+		runSems:      make(map[string]chan struct{}),
+		stopCh:       make(chan struct{}),
+		liveLaunches: make(map[[3]string]time.Time),
 	}
 	if cfg.EnableRelay {
 		relay, err := startCDPRelay(relayConfig{
@@ -520,6 +539,16 @@ func (m *Manager) DetectBrowser(req SessionRequest) (BrowserSpec, error) {
 	}
 }
 
+func darwinAppBundlePath(executablePath string) string {
+	// Use macOS path semantics regardless of the host OS.
+	for dir := path.Dir(executablePath); dir != path.Dir(dir); dir = path.Dir(dir) {
+		if strings.EqualFold(path.Ext(dir), ".app") {
+			return dir
+		}
+	}
+	return ""
+}
+
 func (m *Manager) findBrowserExecutable(kind, home string) string {
 	var paths []string
 	var commands []string
@@ -761,6 +790,82 @@ func listAvailableProfiles(userDataDir string, state localStateFile) []string {
 	return out
 }
 
+func hasInstalledBridgeExtension(userDataDir, profileDir, extDir string) bool {
+	if extDir == "" {
+		return false
+	}
+	extDir = filepath.Clean(extDir)
+	extInfo, extStatErr := os.Stat(extDir)
+	realExtDir := extDir
+	if resolved, err := filepath.EvalSymlinks(extDir); err == nil {
+		realExtDir = resolved
+	}
+	samePath := func(left, right string) bool {
+		if runtime.GOOS == "windows" || (runtime.GOOS == "darwin" && errors.Is(extStatErr, os.ErrNotExist)) {
+			return strings.EqualFold(left, right)
+		}
+		return left == right
+	}
+
+	for _, file := range []string{"Secure Preferences", "Preferences"} {
+		data, err := os.ReadFile(filepath.Join(userDataDir, profileDir, file))
+		if err != nil {
+			continue
+		}
+		var prefs struct {
+			Extensions struct {
+				Settings map[string]json.RawMessage `json:"settings"`
+			} `json:"extensions"`
+		}
+		if json.Unmarshal(data, &prefs) != nil {
+			continue
+		}
+		for _, raw := range prefs.Extensions.Settings {
+			var entry struct {
+				Path           string          `json:"path"`
+				State          json.RawMessage `json:"state"`
+				DisableReasons any             `json:"disable_reasons"`
+			}
+			if json.Unmarshal(raw, &entry) != nil || entry.Path == "" {
+				continue
+			}
+			if len(entry.State) != 0 && string(entry.State) != "1" {
+				var state string
+				if json.Unmarshal(entry.State, &state) != nil ||
+					(state != "1" && !strings.EqualFold(state, "active") && !strings.EqualFold(state, "enabled")) {
+					continue
+				}
+			}
+			switch reasons := entry.DisableReasons.(type) {
+			case nil:
+			case float64: // Older Chromium profiles store a bitmask.
+				if reasons != 0 {
+					continue
+				}
+			case []any:
+				if len(reasons) != 0 {
+					continue
+				}
+			default:
+				continue
+			}
+			path := filepath.Clean(entry.Path)
+			if samePath(path, extDir) || samePath(path, realExtDir) {
+				return true
+			}
+			if extStatErr == nil {
+				if pathInfo, err := os.Stat(path); err == nil && os.SameFile(extInfo, pathInfo) {
+					return true
+				}
+			}
+			if resolved, err := filepath.EvalSymlinks(path); err == nil && samePath(resolved, realExtDir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // EnsureSession returns an active ManagedSession for (userID, parentSessionID),
 // launching or attaching to Edge (or fallback Chrome) when needed.
 func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID string, req SessionRequest) (*ManagedSession, string, error) {
@@ -798,14 +903,25 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 	m.mu.Unlock()
 
 	wantHeaded := !req.Headless
-	if existing != nil && (!req.RequireLive || existing.Mode != ModeStagedProfile) && existing.matches(spec, wantHeaded) && m.isSessionHealthy(ctx, existing) {
+	useActiveProfile := strings.TrimSpace(req.Profile) == ""
+	reqBrowser := strings.ToLower(strings.TrimSpace(req.Browser))
+	upgradeStaged := false
+	if existing != nil && existing.Mode == ModeStagedProfile && wantHeaded && useActiveProfile && m.relay.Connected() {
+		extBrowser := m.relay.BrowserKind()
+		if extBrowser == "" {
+			extBrowser = spec.Kind
+		}
+		upgradeStaged = browserRequestMatches(reqBrowser, extBrowser)
+	}
+	if existing != nil && !upgradeStaged && (!req.RequireLive || existing.Mode != ModeStagedProfile) &&
+		existing.matches(spec, wantHeaded) && m.isSessionHealthy(ctx, existing) {
 		m.mu.Lock()
 		existing.lastUsed = m.cfg.now()
 		m.mu.Unlock()
 		return existing, abBin, nil
 	}
 
-	// Replace stale or mismatched session.
+	// Replace stale, mismatched, or superseded sessions.
 	if existing != nil {
 		m.destroySessionLocked(key, existing, abBin)
 	}
@@ -825,13 +941,17 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 	// Case 0: Prefer the Tuka Browser Bridge MV3 extension relay when connected.
 	// It controls the user's live Edge/Chrome directly via chrome.debugger with
 	// zero "Allow remote debugging?" confirmation popups.
-	if strings.TrimSpace(req.Profile) == "" && m.relay != nil {
+	if useActiveProfile && m.relay != nil {
 		if !m.relay.Connected() && m.relay.EverConnected() {
 			waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
 			_ = m.relay.WaitConnected(waitCtx)
 			waitCancel()
 		}
-		if m.relay.Connected() {
+		if !m.relay.Connected() && wantHeaded && ctx.Err() == nil && browserRequestMatches(reqBrowser, spec.Kind) &&
+			(m.relay.EverConnected() || m.cfg.hasBridgeExtension(spec.UserDataDir, spec.ProfileDir, m.relay.ExtensionDir())) {
+			m.wakeLiveBrowser(ctx, spec, env)
+		}
+		if ctx.Err() == nil && m.relay.Connected() {
 			probeCtx, probeCancel := context.WithTimeout(ctx, defaultRelayProbeTimeout)
 			probeErr := m.relay.PingExtension(probeCtx)
 			probeCancel()
@@ -842,13 +962,12 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 				waitCancel()
 			}
 		}
-		if m.relay.Connected() {
+		if ctx.Err() == nil && m.relay.Connected() {
 			extBrowser := m.relay.BrowserKind()
 			if extBrowser == "" {
 				extBrowser = spec.Kind
 			}
-			reqBrowser := strings.ToLower(strings.TrimSpace(req.Browser))
-			if reqBrowser == "" || reqBrowser == BrowserAuto || reqBrowser == extBrowser {
+			if browserRequestMatches(reqBrowser, extBrowser) {
 				wsURL := m.relay.CDPWebSocketURL()
 				extSession := makeExtensionABSessionName(extBrowser, m.relay.Addr())
 				abLk := m.abSessionLock(extSession)
@@ -896,7 +1015,7 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 	// Use a deterministic shared agent-browser session name per live browser so
 	// multiple conversations and daemon restarts reuse the single approved
 	// WebSocket connection instead of triggering repeated approval prompts.
-	if strings.TrimSpace(req.Profile) == "" {
+	if useActiveProfile && ctx.Err() == nil {
 		if port, wsURL, ok := m.discoverLiveCDP(ctx, spec.UserDataDir); ok {
 			liveSession := makeLiveABSessionName(spec.Kind, spec.UserDataDir)
 			abLk := m.abSessionLock(liveSession)
@@ -928,11 +1047,12 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(screenshotDir)
+		return nil, "", contextErr(ToolName, err)
+	}
 	if req.RequireLive {
 		_ = os.RemoveAll(screenshotDir)
-		if ctx.Err() != nil {
-			return nil, "", contextErr(ToolName, ctx.Err())
-		}
 		return nil, "", &tools.ToolError{
 			Code: tools.ErrorUnavailable, Operation: ToolName,
 			Detail: fmt.Sprintf("could not attach to running %s; open the browser and connect Tuka Browser Bridge or enable live remote debugging", spec.Kind),
@@ -993,6 +1113,40 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 	m.cfg.Logger.Info("browser subagent launched browser with staged user profile",
 		"browser", spec.Kind, "profile", spec.ProfileDir, "headed", wantHeaded, "session", abSession)
 	return sess, abBin, nil
+}
+
+func browserRequestMatches(requested, actual string) bool {
+	return requested == "" || requested == BrowserAuto || requested == actual
+}
+
+func (m *Manager) wakeLiveBrowser(ctx context.Context, spec BrowserSpec, env []string) {
+	userDataDir, profileDir := filepath.Clean(spec.UserDataDir), spec.ProfileDir
+	if runtime.GOOS == "windows" {
+		userDataDir = strings.ToLower(userDataDir)
+		profileDir = strings.ToLower(profileDir)
+	}
+	key := [3]string{spec.Kind, userDataDir, profileDir}
+	m.liveLaunchMu.Lock()
+	now := m.cfg.now()
+	last, attempted := m.liveLaunches[key]
+	shouldLaunch := (!attempted || now.Sub(last) >= liveLaunchCooldown) && !m.relay.Connected() && ctx.Err() == nil
+	if shouldLaunch {
+		m.liveLaunches[key] = now
+	}
+	m.liveLaunchMu.Unlock()
+
+	waitCtx, cancel := context.WithTimeout(ctx, m.cfg.liveLaunchWaitTimeout)
+	defer cancel()
+	if shouldLaunch {
+		if err := m.cfg.launchLiveBrowser(waitCtx, spec, env); err != nil {
+			m.cfg.Logger.Warn("failed to open live browser for Tuka Browser Bridge", "browser", spec.Kind, "profile", spec.ProfileDir, "error", err)
+			return
+		}
+	}
+
+	if !m.relay.WaitConnected(waitCtx) && ctx.Err() == nil {
+		m.cfg.Logger.Warn("Tuka Browser Bridge did not connect after requesting live browser", "browser", spec.Kind, "profile", spec.ProfileDir)
+	}
 }
 
 func (s *ManagedSession) matches(spec BrowserSpec, headed bool) bool {
@@ -1260,7 +1414,7 @@ func defaultProbeCDP(ctx context.Context, port string) bool {
 	return true
 }
 
-func defaultLaunchBrowser(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error) {
+func buildStagedBrowserArgs(spec BrowserSpec, stagedDir string, headed bool) []string {
 	args := []string{
 		"--remote-debugging-port=0",
 		"--user-data-dir=" + stagedDir,
@@ -1271,6 +1425,7 @@ func defaultLaunchBrowser(ctx context.Context, spec BrowserSpec, stagedDir strin
 		"--disable-backgrounding-occluded-windows",
 		"--disable-component-update",
 		"--disable-default-apps",
+		"--disable-extensions",
 		"--disable-hang-monitor",
 		"--disable-popup-blocking",
 		"--disable-prompt-on-repost",
@@ -1282,15 +1437,17 @@ func defaultLaunchBrowser(ctx context.Context, spec BrowserSpec, stagedDir strin
 	if !headed {
 		args = append(args, "--headless=new")
 	}
-	args = append(args, "about:blank")
+	return append(args, "about:blank")
+}
 
-	cmd := exec.Command(spec.ExecutablePath, args...)
+func defaultLaunchBrowser(ctx context.Context, spec BrowserSpec, stagedDir string, headed bool, env []string) (*launchedBrowser, error) {
+	cmd := exec.Command(spec.ExecutablePath, buildStagedBrowserArgs(spec, stagedDir, headed)...)
 	cmd.Env = env
 	var stderrBuf boundedBuffer
 	stderrBuf.limit = 8 << 10
 	cmd.Stderr = &stderrBuf
 	cmd.Stdout = io.Discard
-	configureProcessGroup(cmd)
+	configureBrowserProcess(cmd, headed)
 
 	if err := cmd.Start(); err != nil {
 		return nil, err

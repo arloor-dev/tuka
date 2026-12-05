@@ -63,6 +63,39 @@ test('retrying handover checks tabs left attached by the previous cleanup', asyn
   assert.equal(run('unconfirmedDetachTabs.size'), 0);
 });
 
+for (const returnTabs of [true, false]) {
+  test(`Target.createTarget opens an unfocused window when there is no current window (returns tabs: ${returnTabs})`, async () => {
+    const run = bridge();
+    const chrome = run('chrome');
+    const url = 'https://example.com/';
+    const tab = { id: 37, windowId: 12, url };
+    const calls = [];
+    chrome.tabs.create = async options => {
+      calls.push(['tabs.create', { ...options }]);
+      throw new Error('No current window');
+    };
+    chrome.windows = {
+      async create(options) {
+        calls.push(['windows.create', { ...options }]);
+        return returnTabs ? { id: 12, tabs: [tab] } : { id: 12 };
+      },
+    };
+    chrome.tabs.query = async options => {
+      calls.push(['tabs.query', { ...options }]);
+      return [tab];
+    };
+
+    const result = await run(`handleBrowserLevelCommand('Target.createTarget', { url: ${JSON.stringify(url)} })`);
+    assert.equal(result.targetId, 'tab-37');
+    const expectedCalls = [
+      ['tabs.create', { url, active: false }],
+      ['windows.create', { url, focused: false }],
+    ];
+    if (!returnTabs) expectedCalls.push(['tabs.query', { windowId: 12 }]);
+    assert.deepEqual(calls, expectedCalls);
+  });
+}
+
 const overlaySource = fs.readFileSync(path.join(__dirname, '../extension/cursor-overlay.js'), 'utf8');
 
 function overlayPage() {

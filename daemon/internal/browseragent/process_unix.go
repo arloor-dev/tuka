@@ -3,13 +3,48 @@
 package browseragent
 
 import (
+	"context"
 	"os/exec"
+	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
 
-func configureProcessGroup(cmd *exec.Cmd) {
+func configureBrowserProcess(cmd *exec.Cmd, _ bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+func launchLiveBrowser(ctx context.Context, spec BrowserSpec, env []string) error {
+	var profileArgs []string
+	if strings.TrimSpace(spec.ProfileDir) != "" {
+		profileArgs = []string{"--profile-directory=" + spec.ProfileDir}
+	}
+	if runtime.GOOS == "darwin" {
+		if app := darwinAppBundlePath(spec.ExecutablePath); app != "" {
+			args := []string{"-g", "-a", app}
+			if len(profileArgs) > 0 {
+				args = append(args, "--args")
+				args = append(args, profileArgs...)
+			}
+			cmd := exec.CommandContext(ctx, "/usr/bin/open", args...)
+			cmd.Env = env
+			if err := cmd.Run(); err == nil {
+				return nil
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cmd := exec.Command(spec.ExecutablePath, profileArgs...)
+	cmd.Env = env
+	configureBrowserProcess(cmd, true)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func configureCLICommand(cmd *exec.Cmd) {
