@@ -44,24 +44,18 @@ pub fn setup_tray(
     let _ = menu.append(&sep);
     let _ = menu.append(&quit_item);
 
-    #[cfg(target_os = "macos")]
-    let (pixels, size) = (
-        include_bytes!("../assets/tray-template.rgba").as_slice(),
-        22,
-    );
-    #[cfg(not(target_os = "macos"))]
-    let (pixels, size) = (include_bytes!("../assets/tray.rgba").as_slice(), 32);
-    let icon = Icon::from_rgba(pixels.to_vec(), size, size).ok()?;
+    let pixels = include_bytes!("../assets/tray.rgba");
+    // 32x32 RGBA at 2x scale draws as a crisp 16x16pt full-color Retina icon in
+    // the macOS menu bar; Windows/Linux ignore scale_factor and use 32x32 pixels.
+    let icon = Icon::from_rgba_with_scale(pixels.to_vec(), 32, 32, 2.0).ok()?;
     let builder = TrayIconBuilder::new()
         .with_id("com.arloor.tuka.tray")
         .with_tooltip("Tuka Desktop · 本地 Agent & 飞书通道运行中")
-        .with_menu(Box::new(menu));
-
-    #[cfg(target_os = "macos")]
-    let builder = builder.with_icon_templated(icon);
+        .with_menu(Box::new(menu))
+        .with_icon(icon);
 
     #[cfg(not(target_os = "macos"))]
-    let builder = builder.with_icon(icon).with_menu_on_left_click(false);
+    let builder = builder.with_menu_on_left_click(false);
 
     let tray = builder.build().ok()?;
 
