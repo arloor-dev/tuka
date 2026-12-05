@@ -261,7 +261,13 @@ impl ApiClient {
         archived: bool,
         expanded: bool,
     ) -> Result<SessionListResponse> {
-        let limit = if expanded { 100 } else { TASK_PREVIEW_LIMIT };
+        let limit = if expanded {
+            100
+        } else if project.is_some() {
+            PROJECT_TASK_PREVIEW_LIMIT
+        } else {
+            TASK_PREVIEW_LIMIT
+        };
         let mut path =
             format!("/api/chat/sessions?limit={limit}&unread={unread}&archived={archived}");
         if let Some(id) = project {

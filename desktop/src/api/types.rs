@@ -21,6 +21,7 @@ pub struct ModelInfo {
 }
 
 pub const TASK_PREVIEW_LIMIT: usize = 8;
+pub const PROJECT_TASK_PREVIEW_LIMIT: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,7 +63,7 @@ pub struct SessionSummary {
     pub preview: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionListResponse {
     #[serde(default)]

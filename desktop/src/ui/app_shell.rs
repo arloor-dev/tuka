@@ -119,6 +119,13 @@ enum DeleteTarget {
     Memory(String),
 }
 
+#[derive(Default)]
+struct TaskList {
+    page: SessionListResponse,
+    show_all: bool,
+    loading: Option<gpui::Task<()>>,
+}
+
 pub struct TukaApp {
     rt: tokio::runtime::Handle,
     sidecar: SidecarManager,
@@ -151,7 +158,7 @@ pub struct TukaApp {
     default_model: String,
     default_model_draft: Option<String>,
     selected_model: String,
-    sessions: Vec<SessionListItem>,
+    task_lists: HashMap<Option<String>, TaskList>,
     running_sessions: HashSet<String>,
     cancelling_sessions: HashSet<String>,
     browser_bridge_connected: Option<bool>,
@@ -165,11 +172,7 @@ pub struct TukaApp {
     active_question_focus: Option<String>,
     task_filter: TaskFilter,
     merge_projects: bool,
-    show_all_tasks: bool,
-    has_more_tasks: bool,
     pending_read: Option<String>,
-    sessions_loading: bool,
-    catalog_request: u64,
     view_epoch: u64,
     run_stream_gen: u64,
     session_loading: bool,
@@ -195,7 +198,7 @@ pub struct TukaApp {
     // Projects, Workspace & Git inspector state
     projects: Vec<Project>,
     selected_project: String,
-    expanded_project: Option<String>,
+    collapsed_projects: HashSet<String>,
     agent_steps: HashMap<(String, String, String), BTreeMap<u64, String>>,
     selected_agent: Option<(String, String, String)>,
     workspace_context: WorkspaceContext,
@@ -295,7 +298,8 @@ impl TukaApp {
             window,
             |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    this.reset_task_list(cx);
+                    this.task_lists.remove(&None);
+                    this.refresh_sessions(cx);
                 }
             },
         ));
@@ -377,7 +381,7 @@ impl TukaApp {
             default_model: String::new(),
             default_model_draft: None,
             selected_model: String::new(),
-            sessions: Vec::new(),
+            task_lists: HashMap::new(),
             running_sessions: HashSet::new(),
             cancelling_sessions: HashSet::new(),
             browser_bridge_connected: None,
@@ -391,11 +395,7 @@ impl TukaApp {
             active_question_focus: None,
             task_filter: TaskFilter::Active,
             merge_projects: false,
-            show_all_tasks: false,
-            has_more_tasks: false,
             pending_read: None,
-            sessions_loading: false,
-            catalog_request: 0,
             view_epoch: 0,
             run_stream_gen: 0,
             session_loading: false,
@@ -419,7 +419,7 @@ impl TukaApp {
             timeline_scrollbar_used: Rc::new(std::cell::Cell::new(false)),
             projects: Vec::new(),
             selected_project: String::new(),
-            expanded_project: Some(String::new()),
+            collapsed_projects: HashSet::new(),
             agent_steps: HashMap::new(),
             selected_agent: None,
             workspace_context: WorkspaceContext::default(),
@@ -864,42 +864,42 @@ impl TukaApp {
     }
 
     fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().trim().to_owned();
+        if self.merge_projects || !query.is_empty() {
+            self.refresh_task_list(None, query, cx);
+        } else {
+            let projects: Vec<_> = std::iter::once(String::new())
+                .chain(self.projects.iter().map(|project| project.id.clone()))
+                .collect();
+            for id in projects {
+                self.refresh_task_list(Some(id), String::new(), cx);
+            }
+        }
+    }
+
+    fn refresh_task_list(
+        &mut self,
+        project: Option<String>,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
         let api = self.api.clone();
         let rt = self.rt.clone();
-        self.catalog_request += 1;
-        let request = self.catalog_request;
-        let query = self.search_input.read(cx).value().trim().to_owned();
         let filter = self.task_filter;
-        let project = if self.merge_projects || !query.is_empty() {
-            None
-        } else if let Some(id) = &self.expanded_project {
-            Some(id.clone())
-        } else {
-            self.sessions_loading = false;
-            self.sessions.clear();
-            cx.notify();
-            return;
-        };
-        self.sessions_loading = true;
-        cx.notify();
-        let expanded = self.show_all_tasks;
-        cx.spawn(async move |this, cx| {
+        let list = self.task_lists.entry(project.clone()).or_default();
+        let expanded = list.show_all;
+        list.loading = Some(cx.spawn(async move |this, cx| {
             if !query.is_empty() {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
-                if !this
-                    .update(cx, |this, _| this.catalog_request == request)
-                    .unwrap_or(false)
-                {
-                    return;
-                }
             }
+            let request_project = project.clone();
             let res = rt
                 .spawn(async move {
                     api.list_sessions(
                         &query,
-                        project.as_deref(),
+                        request_project.as_deref(),
                         filter == TaskFilter::Unread,
                         filter == TaskFilter::Archived,
                         expanded,
@@ -908,31 +908,49 @@ impl TukaApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if request != this.catalog_request {
+                let Some(list) = this.task_lists.get_mut(&project) else {
                     return;
-                }
-                this.sessions_loading = false;
+                };
+                list.loading = None;
                 match res {
-                    Ok(Ok(page)) => {
-                        this.has_more_tasks = !page.next_cursor.is_empty();
-                        if page.sessions.len() <= TASK_PREVIEW_LIMIT && !this.has_more_tasks {
-                            this.show_all_tasks = false;
-                        }
-                        this.sessions = page.sessions;
-                        cx.notify();
-                    }
+                    Ok(Ok(page)) => list.page = page,
                     Ok(Err(err)) => this.set_banner(format!("加载任务列表失败：{err}"), true, cx),
                     Err(err) => this.set_banner(format!("加载任务列表失败：{err}"), true, cx),
                 }
+                cx.notify();
             });
-        })
-        .detach();
+        }));
+        cx.notify();
     }
 
-    fn reset_task_list(&mut self, cx: &mut Context<Self>) {
-        self.show_all_tasks = false;
-        self.has_more_tasks = false;
+    fn set_task_filter(&mut self, filter: TaskFilter, cx: &mut Context<Self>) {
+        if self.task_filter != filter {
+            self.task_filter = filter;
+            self.task_lists.clear();
+        }
         self.refresh_sessions(cx);
+    }
+
+    fn toggle_task_list(&mut self, project: Option<String>, cx: &mut Context<Self>) {
+        let Some(list) = self.task_lists.get_mut(&project) else {
+            return;
+        };
+        list.show_all = !list.show_all;
+        if list.show_all && (list.loading.is_some() || !list.page.next_cursor.is_empty()) {
+            let query = if project.is_none() {
+                self.search_input.read(cx).value().trim().to_owned()
+            } else {
+                String::new()
+            };
+            self.refresh_task_list(project, query, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_project(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_projects.remove(id) {
+            self.collapsed_projects.insert(id.to_owned());
+        }
         cx.notify();
     }
 
@@ -1252,8 +1270,9 @@ impl TukaApp {
                                         || this.active_page != ActivePage::Chat
                                     {
                                         let title = this
-                                            .sessions
-                                            .iter()
+                                            .task_lists
+                                            .values()
+                                            .flat_map(|tasks| &tasks.page.sessions)
                                             .find(|s| s.id == sid)
                                             .map(|s| s.title.as_str())
                                             .filter(|t| !t.trim().is_empty())
@@ -1564,11 +1583,6 @@ impl TukaApp {
             cx,
         ) {
             return;
-        }
-        if !self.merge_projects
-            && let Some(project) = &self.expanded_project
-        {
-            self.selected_project = project.clone();
         }
         self.start_new_chat(cx);
         self.composer_input.focus_handle(cx).focus(window, cx);
@@ -2536,7 +2550,8 @@ impl TukaApp {
                 self.search_visible = false;
                 self.search_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.reset_task_list(cx);
+                self.task_lists.remove(&None);
+                self.refresh_sessions(cx);
                 self.focus_handle.focus(window, cx);
             }
             EscapeAction::Page => self.return_to_chat(window, cx),
@@ -3042,13 +3057,13 @@ impl TukaApp {
         .detach();
     }
 
-    fn rename_session(&mut self, sid: String, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self
-            .sessions
-            .iter()
-            .find(|session| session.id == sid)
-            .map(|session| session.title.clone())
-            .unwrap_or_default();
+    fn rename_session(
+        &mut self,
+        sid: String,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let entity = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -3458,14 +3473,8 @@ impl TukaApp {
                                             if was_selected {
                                                 this.selected_project.clear();
                                             }
-                                            if this.expanded_project.as_deref() == Some(id.as_str())
-                                            {
-                                                this.expanded_project = Some(if was_selected {
-                                                    String::new()
-                                                } else {
-                                                    this.selected_project.clone()
-                                                });
-                                            }
+                                            this.collapsed_projects.remove(&id);
+                                            this.task_lists.remove(&Some(id.clone()));
                                             if this.active_page == ActivePage::Projects
                                                 && this.project_edit_id == id
                                             {
@@ -3522,8 +3531,20 @@ impl TukaApp {
             let result = rt.spawn(async move { api.list_projects().await }).await;
             let _ = this.update(cx, |this, cx| match result {
                 Ok(Ok(projects)) => {
+                    let removed = this.projects.iter().filter(|previous| {
+                        !projects.iter().any(|project| project.id == previous.id)
+                    });
+                    for project in removed {
+                        this.collapsed_projects.remove(&project.id);
+                        this.task_lists.remove(&Some(project.id.clone()));
+                    }
                     this.projects = projects;
-                    cx.notify();
+                    if !this.merge_projects && this.search_input.read(cx).value().trim().is_empty()
+                    {
+                        this.refresh_sessions(cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
                 Ok(Err(err)) => this.set_banner(format!("加载项目失败：{err}"), true, cx),
                 Err(err) => this.set_banner(format!("加载项目失败：{err}"), true, cx),
@@ -3770,7 +3791,7 @@ impl TukaApp {
                     if let Some(existing) =
                         find_existing_project_by_roots(&this.projects, &roots).cloned()
                     {
-                        this.expanded_project = Some(existing.id.clone());
+                        this.collapsed_projects.remove(&existing.id);
                         this.selected_project = existing.id.clone();
                         if !this.current_vm.running {
                             this.start_new_chat(cx);
@@ -3778,7 +3799,6 @@ impl TukaApp {
                             this.return_to_chat(window, cx);
                             this.refresh_workspace(cx);
                         }
-                        this.reset_task_list(cx);
                         this.composer_input.focus_handle(cx).focus(window, cx);
                         this.set_banner(
                             format!("已切换到现有项目「{}」", existing.name),
@@ -3808,7 +3828,7 @@ impl TukaApp {
                 match result {
                     Ok(Ok(project)) => {
                         let project_name = project.name.clone();
-                        this.expanded_project = Some(project.id.clone());
+                        this.collapsed_projects.remove(&project.id);
                         this.selected_project = project.id.clone();
                         if !this.projects.iter().any(|p| p.id == project.id) {
                             this.projects.push(project);
@@ -3821,7 +3841,6 @@ impl TukaApp {
                             this.return_to_chat(window, cx);
                             this.refresh_workspace(cx);
                         }
-                        this.reset_task_list(cx);
                         this.composer_input.focus_handle(cx).focus(window, cx);
                         this.set_banner(format!("已打开项目「{project_name}」"), false, cx);
                     }
@@ -3945,11 +3964,10 @@ impl TukaApp {
                 match result {
                     Ok(Ok(project)) => {
                         let project_name = project.name.clone();
-                        this.expanded_project = Some(project.id.clone());
+                        this.collapsed_projects.remove(&project.id);
                         this.selected_project = project.id;
                         this.refresh_projects(cx);
                         this.start_new_chat(cx);
-                        this.reset_task_list(cx);
                         this.set_banner(
                             format!("项目「{project_name}」已保存。已有任务继续使用原工作区。"),
                             false,
@@ -3972,11 +3990,7 @@ impl TukaApp {
             .unwrap_or_else(|| "默认工作区".into())
     }
 
-    fn render_project_navigation(
-        &self,
-        sessions: gpui::AnyElement,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
+    fn render_project_navigation(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ring = theme.ring;
         let app_filter = cx.weak_entity();
@@ -3997,16 +4011,16 @@ impl TukaApp {
             .gap_0p5();
 
         let tree = if self.merge_projects {
-            tree.child(sessions)
+            tree.child(self.render_task_list(None, false, cx))
         } else {
-            let mut sessions = Some(sessions);
             let projects = std::iter::once(("", "默认工作区", None)).chain(
                 self.projects
                     .iter()
                     .map(|p| (p.id.as_str(), p.name.as_str(), Some(p))),
             );
             for (id, name, project) in projects {
-                let expanded = self.expanded_project.as_deref() == Some(id);
+                let expanded = !self.collapsed_projects.contains(id);
+                let selected = self.selected_project == id;
                 let folder_click = id.to_owned();
                 let folder_key = id.to_owned();
                 let target = id.to_owned();
@@ -4041,16 +4055,12 @@ impl TukaApp {
                             .focus_visible(move |s| s.border_color(ring))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.expanded_project = (!expanded).then(|| folder_click.clone());
-                                this.reset_task_list(cx);
-                                cx.notify();
+                                this.toggle_project(&folder_click, cx);
                             }))
                             .on_key_down(cx.listener(move |this, event, _, cx| {
                                 if is_activation_key(event) {
                                     cx.stop_propagation();
-                                    this.expanded_project = (!expanded).then(|| folder_key.clone());
-                                    this.reset_task_list(cx);
-                                    cx.notify();
+                                    this.toggle_project(&folder_key, cx);
                                 }
                             }))
                             .child(
@@ -4098,7 +4108,7 @@ impl TukaApp {
                         div()
                             .id(named_id(format!("project-new-actions:{id}")))
                             .focusable()
-                            .opacity(if expanded { 0.45 } else { 0.0 })
+                            .opacity(if selected { 0.45 } else { 0.0 })
                             .group_hover(proj_group.clone(), |s| s.opacity(0.95))
                             .in_focus(|s| s.opacity(1.0))
                             .child(
@@ -4110,9 +4120,8 @@ impl TukaApp {
                                     .accessibility_label(format!("在 {name} 中新建对话"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.selected_project = target.clone();
-                                        this.expanded_project = Some(target.clone());
+                                        this.collapsed_projects.remove(&target);
                                         this.start_new_chat(cx);
-                                        this.reset_task_list(cx);
                                         this.composer_input.focus_handle(cx).focus(window, cx);
                                     })),
                             ),
@@ -4126,7 +4135,7 @@ impl TukaApp {
                         div()
                             .id(named_id(format!("project-menu-actions:{id}")))
                             .focusable()
-                            .opacity(if expanded { 0.45 } else { 0.0 })
+                            .opacity(if selected { 0.45 } else { 0.0 })
                             .group_hover(proj_group, |s| s.opacity(0.95))
                             .in_focus(|s| s.opacity(1.0))
                             .child(
@@ -4160,9 +4169,8 @@ impl TukaApp {
                                 .on_click(move |_, window, cx| {
                                     let _ = app_new.update(cx, |this, cx| {
                                         this.selected_project.clear();
-                                        this.expanded_project = Some(String::new());
+                                        this.collapsed_projects.remove("");
                                         this.start_new_chat(cx);
-                                        this.reset_task_list(cx);
                                         this.composer_input.focus_handle(cx).focus(window, cx);
                                     });
                                 }),
@@ -4192,8 +4200,12 @@ impl TukaApp {
                         )
                     }));
                 }
-                if expanded && let Some(list) = sessions.take() {
-                    tree = tree.child(div().pl_2().py_0p5().child(list));
+                if expanded {
+                    tree = tree.child(div().pl_2().child(self.render_task_list(
+                        Some(id),
+                        false,
+                        cx,
+                    )));
                 }
             }
             tree
@@ -4258,8 +4270,10 @@ impl TukaApp {
                                                     .checked(current_filter == TaskFilter::Active)
                                                     .on_click(move |_, _, cx| {
                                                         let _ = a1.update(cx, |this, cx| {
-                                                            this.task_filter = TaskFilter::Active;
-                                                            this.reset_task_list(cx);
+                                                            this.set_task_filter(
+                                                                TaskFilter::Active,
+                                                                cx,
+                                                            );
                                                         });
                                                     }),
                                             )
@@ -4268,8 +4282,10 @@ impl TukaApp {
                                                     .checked(current_filter == TaskFilter::Unread)
                                                     .on_click(move |_, _, cx| {
                                                         let _ = a2.update(cx, |this, cx| {
-                                                            this.task_filter = TaskFilter::Unread;
-                                                            this.reset_task_list(cx);
+                                                            this.set_task_filter(
+                                                                TaskFilter::Unread,
+                                                                cx,
+                                                            );
                                                         });
                                                     }),
                                             )
@@ -4278,8 +4294,10 @@ impl TukaApp {
                                                     .checked(current_filter == TaskFilter::Archived)
                                                     .on_click(move |_, _, cx| {
                                                         let _ = a3.update(cx, |this, cx| {
-                                                            this.task_filter = TaskFilter::Archived;
-                                                            this.reset_task_list(cx);
+                                                            this.set_task_filter(
+                                                                TaskFilter::Archived,
+                                                                cx,
+                                                            );
                                                         });
                                                     }),
                                             )
@@ -4292,14 +4310,8 @@ impl TukaApp {
                                                         let _ = a4.update(cx, |this, cx| {
                                                             this.merge_projects =
                                                                 !this.merge_projects;
-                                                            if !this.merge_projects
-                                                                && this.expanded_project.is_none()
-                                                            {
-                                                                this.expanded_project = Some(
-                                                                    this.selected_project.clone(),
-                                                                );
-                                                            }
-                                                            this.reset_task_list(cx);
+                                                            this.task_lists.remove(&None);
+                                                            this.refresh_sessions(cx);
                                                         });
                                                     }),
                                             )
@@ -6116,24 +6128,42 @@ impl TukaApp {
         col
     }
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_task_list(
+        &self,
+        project: Option<&str>,
+        search_query_active: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let ring = theme.ring;
         let is_dark = self.is_dark;
         let quiet = crate::ui::theme::quiet_text(is_dark);
         let card_border = crate::ui::theme::subtle_card_border(is_dark);
-        let total_sessions = self.sessions.len();
-        let search_query_active = !self.search_input.read(cx).value().trim().is_empty();
+        let scope = project.map(str::to_owned);
+        let tasks = self.task_lists.get(&scope);
+        let sessions = tasks.map_or(&[][..], |tasks| tasks.page.sessions.as_slice());
+        let show_all = tasks.is_some_and(|tasks| tasks.show_all);
+        let preview_limit = if project.is_some() {
+            PROJECT_TASK_PREVIEW_LIMIT
+        } else {
+            TASK_PREVIEW_LIMIT
+        };
+        let total_sessions = if show_all {
+            sessions.len()
+        } else {
+            sessions.len().min(preview_limit)
+        };
+        let suffix = project.map_or_else(String::new, |id| format!(".project.{id}"));
 
         let mut list = v_flex()
-            .id("sidebar-sessions-scroll")
-            .accessibility_id("tuka.sidebar.sessions")
+            .id(named_id(format!("sidebar-sessions{suffix}")))
+            .accessibility_id(format!("tuka.sidebar.sessions{suffix}"))
             .role(Role::List)
             .aria_label("开发任务列表")
             .flex_1()
             .gap_0p5();
 
-        for (idx, item) in self.sessions.iter().enumerate() {
+        for (idx, item) in sessions.iter().take(total_sessions).enumerate() {
             let active =
                 self.active_page == ActivePage::Chat && self.current_vm.session_id == item.id;
             let is_running = self.running_sessions.contains(&item.id);
@@ -6168,7 +6198,7 @@ impl TukaApp {
             if !item.model.is_empty() {
                 meta_parts.push(format!("模型：{}", item.model));
             }
-            let project_name = (self.merge_projects || search_query_active).then(|| {
+            let project_name = project.is_none().then(|| {
                 self.projects
                     .iter()
                     .find(|p| p.id == item.project_id)
@@ -6468,6 +6498,7 @@ impl TukaApp {
             let app = cx.weak_entity();
             let edit_app = app.clone();
             let export_app = app.clone();
+            let session_title = item.title.clone();
             let context_menu = move |menu: PopupMenu,
                                      _: &mut Window,
                                      _: &mut Context<PopupMenu>| {
@@ -6475,6 +6506,7 @@ impl TukaApp {
                 let export = export_app.clone();
                 let delete = app.clone();
                 let rename_sid = edit_sid.clone();
+                let rename_title = session_title.clone();
                 let export_sid = export_sid.clone();
                 let delete_sid = delete_sid.clone();
                 menu.item(
@@ -6482,7 +6514,12 @@ impl TukaApp {
                         .icon(IconName::Pencil)
                         .on_click(move |_, window, cx| {
                             let _ = rename.update(cx, |this, cx| {
-                                this.rename_session(rename_sid.clone(), window, cx)
+                                this.rename_session(
+                                    rename_sid.clone(),
+                                    rename_title.clone(),
+                                    window,
+                                    cx,
+                                )
                             });
                         }),
                 )
@@ -6512,20 +6549,24 @@ impl TukaApp {
             list = list.child(row_el.context_menu(context_menu));
         }
 
-        if self.has_more_tasks || (self.show_all_tasks && self.sessions.len() > TASK_PREVIEW_LIMIT)
+        if sessions.len() > preview_limit
+            || tasks.is_some_and(|tasks| !tasks.page.next_cursor.is_empty())
         {
-            let label = if self.show_all_tasks {
+            let label = if show_all {
                 "收起".to_string()
+            } else if project.is_some() {
+                "查看更多".to_string()
             } else {
-                format!("查看全部 ({}+)", self.sessions.len())
+                format!("查看全部 ({total_sessions}+)")
             };
+            let click_scope = scope.clone();
             list = list.child(
                 h_flex()
-                    .id("task-list-size")
-                    .accessibility_id("tuka.sidebar.show-more-less")
+                    .id(named_id(format!("task-list-size{suffix}")))
+                    .accessibility_id(format!("tuka.sidebar.show-more-less{suffix}"))
                     .role(Role::Button)
                     .aria_label(label.clone())
-                    .aria_expanded(self.show_all_tasks)
+                    .aria_expanded(show_all)
                     .focusable()
                     .tab_stop(true)
                     .items_center()
@@ -6541,24 +6582,17 @@ impl TukaApp {
                             .bg(theme.popover.opacity(0.65))
                     })
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_all_tasks = !this.show_all_tasks;
-                        if !this.show_all_tasks {
-                            this.sessions.truncate(TASK_PREVIEW_LIMIT);
-                            this.has_more_tasks = true;
-                        }
-                        this.refresh_sessions(cx);
-                        cx.notify();
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_task_list(click_scope.clone(), cx);
                     }))
-                    .on_key_down(cx.listener(|this, event, _, cx| {
+                    .on_key_down(cx.listener(move |this, event, _, cx| {
                         if is_activation_key(event) {
                             cx.stop_propagation();
-                            this.show_all_tasks = !this.show_all_tasks;
-                            this.refresh_sessions(cx);
+                            this.toggle_task_list(scope.clone(), cx);
                         }
                     }))
                     .child(
-                        Icon::new(if self.show_all_tasks {
+                        Icon::new(if show_all {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
@@ -6569,8 +6603,8 @@ impl TukaApp {
             );
         }
 
-        if self.sessions.is_empty() {
-            let empty_title = if self.sessions_loading {
+        if sessions.is_empty() && project.is_none_or(|id| id == self.selected_project) {
+            let empty_title = if tasks.is_some_and(|tasks| tasks.loading.is_some()) {
                 "正在加载对话…"
             } else if search_query_active {
                 "没有找到对话"
@@ -6583,8 +6617,8 @@ impl TukaApp {
             };
             list = list.child(
                 div()
-                    .id("sidebar-sessions-empty")
-                    .accessibility_id("tuka.sidebar.sessions.empty")
+                    .id(named_id(format!("sidebar-sessions-empty{suffix}")))
+                    .accessibility_id(format!("tuka.sidebar.sessions.empty{suffix}"))
                     .role(Role::Status)
                     .aria_label(empty_title)
                     .px_2()
@@ -6594,6 +6628,17 @@ impl TukaApp {
                     .child(empty_title),
             );
         }
+
+        list
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let ring = theme.ring;
+        let is_dark = self.is_dark;
+        let quiet = crate::ui::theme::quiet_text(is_dark);
+        let card_border = crate::ui::theme::subtle_card_border(is_dark);
+        let search_query_active = !self.search_input.read(cx).value().trim().is_empty();
 
         let on_automations =
             self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Schedules;
@@ -6683,10 +6728,16 @@ impl TukaApp {
 
         // 2. Collapsible Search box (opened via top bar Search icon or Ctrl+K / ⌘K)
         if self.search_visible || search_query_active {
-            let result_hint = if self.sessions_loading {
-                "正在搜索所有项目…".to_string()
-            } else if search_query_active {
-                format!("所有项目中找到 {} 条匹配 · Esc 关闭", self.sessions.len())
+            let result_hint = if search_query_active {
+                match self.task_lists.get(&None) {
+                    Some(tasks) if tasks.loading.is_none() => {
+                        format!(
+                            "所有项目中找到 {} 条匹配 · Esc 关闭",
+                            tasks.page.sessions.len()
+                        )
+                    }
+                    _ => "正在搜索所有项目…".to_string(),
+                }
             } else {
                 "按名称筛选任务 · Esc 关闭".to_string()
             };
@@ -6952,12 +7003,9 @@ impl TukaApp {
                             .xsmall()
                             .label("清除筛选")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.task_filter = TaskFilter::Active;
                                 this.merge_projects = false;
-                                if this.expanded_project.is_none() {
-                                    this.expanded_project = Some(this.selected_project.clone());
-                                }
-                                this.reset_task_list(cx);
+                                this.task_lists.remove(&None);
+                                this.set_task_filter(TaskFilter::Active, cx);
                             })),
                     )
                 },
@@ -6969,11 +7017,10 @@ impl TukaApp {
                     .min_h_0()
                     .px_2()
                     .overflow_y_scrollbar()
-                    .child(list)
+                    .child(self.render_task_list(None, true, cx))
                     .into_any_element()
             } else {
-                self.render_project_navigation(list.into_any_element(), cx)
-                    .into_any_element()
+                self.render_project_navigation(cx).into_any_element()
             })
             // 5. Pinned bottom Settings footer + subtle Feishu indicator & theme switch
             .child(
@@ -7519,9 +7566,8 @@ impl TukaApp {
                             .on_click(move |_, _, cx| {
                                 let _ = app_default.update(cx, |this, cx| {
                                     this.selected_project.clear();
-                                    this.expanded_project = Some(String::new());
+                                    this.collapsed_projects.remove("");
                                     this.refresh_workspace(cx);
-                                    this.reset_task_list(cx);
                                 });
                             }),
                     );
@@ -7536,9 +7582,8 @@ impl TukaApp {
                                 .on_click(move |_, _, cx| {
                                     let _ = app_item.update(cx, |this, cx| {
                                         this.selected_project = pid.clone();
-                                        this.expanded_project = Some(pid.clone());
+                                        this.collapsed_projects.remove(&pid);
                                         this.refresh_workspace(cx);
-                                        this.reset_task_list(cx);
                                     });
                                 }),
                         );
@@ -11537,9 +11582,8 @@ fn populate_project_popup_menu(
             .on_click(move |_, window, cx| {
                 let _ = new_chat_app.update(cx, |this, cx| {
                     this.selected_project = new_chat_id.clone();
-                    this.expanded_project = Some(new_chat_id.clone());
+                    this.collapsed_projects.remove(&new_chat_id);
                     this.start_new_chat(cx);
-                    this.reset_task_list(cx);
                     this.composer_input.focus_handle(cx).focus(window, cx);
                 });
             }),
