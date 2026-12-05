@@ -24,6 +24,14 @@ import (
 // mutating the reusable ManagedSession or changing the browser connection.
 type ContextKey struct{}
 
+// StepRecord captures one executed subagent CLI step so desktop/web clients can
+// render both live and historical step timelines, including step screenshots.
+type StepRecord struct {
+	Step           int    `json:"step"`
+	Action         string `json:"action"`
+	ScreenshotPath string `json:"screenshot_path,omitempty"`
+}
+
 type Event struct {
 	Version   int            `json:"version"`
 	Sequence  int            `json:"sequence"`

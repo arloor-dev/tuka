@@ -20,7 +20,8 @@ use crate::ui::clipboard_image::{
 };
 use crate::ui::image_viewer::{
     ImagePreviewItem, ImageViewerCallbacks, ImageViewerState, OnPreviewImage,
-    collect_conversation_images, collect_subagent_images, render_image_viewer_overlay,
+    collect_conversation_images, collect_subagent_images_with_steps, render_image_viewer_overlay,
+    subagent_step_shot_key,
 };
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
 use crate::ui::preferences::DesktopPreferences;
@@ -199,7 +200,7 @@ pub struct TukaApp {
     projects: Vec<Project>,
     selected_project: String,
     collapsed_projects: HashSet<String>,
-    agent_steps: HashMap<(String, String, String), BTreeMap<u64, String>>,
+    agent_steps: HashMap<(String, String, String), BTreeMap<u64, AgentStepEntry>>,
     selected_agent: Option<(String, String, String)>,
     workspace_context: WorkspaceContext,
     workspace_loading: bool,
@@ -1132,10 +1133,16 @@ impl TukaApp {
                                 evt.payload["step"].as_u64(),
                                 field("action"),
                             ) {
-                                this.agent_steps
+                                let screenshot_path = field("screenshotPath")
+                                    .or_else(|| field("screenshot_path"))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(PathBuf::from);
+                                let entry_map = this
+                                    .agent_steps
                                     .entry((sid.into(), inv.into(), call.into()))
-                                    .or_default()
-                                    .insert(step, action.into());
+                                    .or_default();
+                                record_agent_progress_step(entry_map, step, action, screenshot_path);
                             }
                         }
                         "tool_completed" => {
@@ -7164,8 +7171,11 @@ impl TukaApp {
                 .iter()
                 .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
                 .filter_map(|((_, inv, call), steps)| {
-                    steps.last_key_value().map(|(n, action)| {
-                        ((inv.clone(), call.clone()), format!("第 {n} 步 · {action}"))
+                    steps.last_key_value().map(|(n, entry)| {
+                        (
+                            (inv.clone(), call.clone()),
+                            format!("第 {n} 步 · {}", entry.action),
+                        )
                     })
                 })
                 .collect(),
@@ -8983,12 +8993,15 @@ impl TukaApp {
         let steps_live =
             self.agent_steps
                 .get(&(sid.to_owned(), tc.invocation_id.clone(), tc.call_id.clone()));
+        let resolved_steps = resolve_subagent_steps(steps_live, tc.result.as_ref());
         let steps_count = tc
             .result
             .as_ref()
             .and_then(|r| r.get("steps"))
             .and_then(|v| v.as_u64())
-            .or_else(|| steps_live.map(|s| s.len() as u64));
+            .or_else(|| {
+                (!resolved_steps.is_empty()).then_some(resolved_steps.len() as u64)
+            });
 
         let is_partial = tc
             .result
@@ -9418,10 +9431,77 @@ impl TukaApp {
             }
         }
 
+        let agent_prefix = format!("agent:{}:{}", tc.invocation_id, tc.call_id);
+        let screenshot_paths: Vec<PathBuf> = tc
+            .result
+            .as_ref()
+            .and_then(|r| r.get("screenshots"))
+            .and_then(|v| v.as_array())
+            .map(|shots| {
+                shots
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let summary_pair = tc.result.as_ref().and_then(|result| {
+            if result.get("error").is_none() {
+                let summary_raw = result["summary"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
+                    });
+                let summary_doc = IncrementalMarkdownDoc::from_complete(&summary_raw);
+                Some((summary_raw, summary_doc))
+            } else {
+                None
+            }
+        });
+
+        let step_screenshots: Vec<(u64, String, PathBuf)> = resolved_steps
+            .iter()
+            .filter_map(|(n, step)| {
+                if !is_screenshot_step(&step.action) {
+                    return None;
+                }
+                let path = step.screenshot_path.as_ref()?;
+                path.exists()
+                    .then(|| (*n, step.action.clone(), path.clone()))
+            })
+            .collect();
+        let inline_shot_paths: HashSet<&PathBuf> =
+            step_screenshots.iter().map(|(_, _, p)| p).collect();
+        let remaining_screenshot_paths: Vec<PathBuf> = screenshot_paths
+            .iter()
+            .filter(|p| !inline_shot_paths.contains(p))
+            .cloned()
+            .collect();
+
+        let subagent_gallery = collect_subagent_images_with_steps(
+            &agent_prefix,
+            &step_screenshots,
+            summary_pair.as_ref().map(|(_, doc)| doc),
+            &remaining_screenshot_paths,
+            workspace_root,
+            &self.api,
+        );
+        let subagent_preview_entity = cx.entity().clone();
+        let subagent_gallery_for_cb = subagent_gallery.clone();
+        let on_preview_subagent_image: OnPreviewImage = Rc::new(move |key, fallback, cx| {
+            let gallery = subagent_gallery_for_cb.clone();
+            subagent_preview_entity.update(cx, |this, cx| {
+                this.open_gallery_image(gallery, key, fallback, cx);
+            });
+        });
+
         // 3. Live / Recorded Step Timeline
-        if let Some(steps) = steps_live
-            && !steps.is_empty()
-        {
+        if !resolved_steps.is_empty() {
+            let ring = theme.ring;
+            let hover_border = theme.primary.opacity(0.65);
             let timeline = v_flex()
                 .w_full()
                 .rounded_lg()
@@ -9449,11 +9529,76 @@ impl TukaApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("{} 步", steps.len())),
+                                .child(format!("{} 步", resolved_steps.len())),
                         ),
                 );
-            let mut rows = v_flex().p_2p5().gap_1p5();
-            for (n, action) in steps {
+            let mut rows = v_flex().p_2p5().gap_2();
+            for (n, step) in &resolved_steps {
+                let mut step_content = v_flex().flex_1().min_w_0().gap_1p5().child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .line_height(px(18.))
+                        .text_color(theme.foreground)
+                        .child(selectable_text(
+                            named_id(format!(
+                                "agent-step:{}:{}:{n}",
+                                tc.invocation_id, tc.call_id
+                            )),
+                            step.action.clone(),
+                        )),
+                );
+                if is_screenshot_step(&step.action)
+                    && let Some(path) = step.screenshot_path.as_ref().filter(|p| p.exists())
+                {
+                    let shot_key = subagent_step_shot_key(&agent_prefix, *n);
+                    let shot_title = format!("第 {n:02} 步 · {}", step.action);
+                    let open_target = Some(path.to_string_lossy().into_owned());
+                    let fallback_item = ImagePreviewItem {
+                        key: shot_key.clone(),
+                        source: path.clone().into(),
+                        title: shot_title.clone(),
+                        open_target,
+                    };
+                    let cb_click = on_preview_subagent_image.clone();
+                    let key_click = shot_key.clone();
+                    let item_click = fallback_item.clone();
+                    let cb_key = on_preview_subagent_image.clone();
+                    let key_key = shot_key.clone();
+                    let item_key = fallback_item;
+
+                    step_content = step_content.child(
+                        div()
+                            .id(named_id(shot_key))
+                            .role(Role::Image)
+                            .aria_label(format!("{shot_title}，点击查看大图"))
+                            .focusable()
+                            .tab_stop(true)
+                            .w_full()
+                            .rounded_md()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.muted.opacity(0.35))
+                            .cursor_pointer()
+                            .focus_visible(move |s| s.border_color(ring))
+                            .hover(move |s| s.border_color(hover_border))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                GlobalState::suppress_text_selection(cx);
+                            })
+                            .on_click(move |_, _, cx| {
+                                cb_click(key_click.clone(), item_click.clone(), cx);
+                            })
+                            .on_key_down(move |event, _, cx| {
+                                if is_activation_key(event) {
+                                    cx.stop_propagation();
+                                    cb_key(key_key.clone(), item_key.clone(), cx);
+                                }
+                            })
+                            .child(img(path.clone()).w_full().max_h(px(180.))),
+                    );
+                }
                 rows = rows.child(
                     h_flex()
                         .w_full()
@@ -9472,21 +9617,7 @@ impl TukaApp {
                                 .text_color(theme.muted_foreground)
                                 .child(format!("{n:02}")),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .line_height(px(18.))
-                                .text_color(theme.foreground)
-                                .child(selectable_text(
-                                    named_id(format!(
-                                        "agent-step:{}:{}:{n}",
-                                        tc.invocation_id, tc.call_id
-                                    )),
-                                    action.clone(),
-                                )),
-                        ),
+                        .child(step_content),
                 );
             }
             body = body.child(timeline.child(rows));
@@ -9494,48 +9625,6 @@ impl TukaApp {
 
         // 4. Rendered Markdown Summary or Error + unified subagent image gallery
         if let Some(result) = &tc.result {
-            let agent_prefix = format!("agent:{}:{}", tc.invocation_id, tc.call_id);
-            let screenshot_paths: Vec<PathBuf> = result
-                .get("screenshots")
-                .and_then(|v| v.as_array())
-                .map(|shots| {
-                    shots
-                        .iter()
-                        .filter_map(|v| v.as_str())
-                        .map(PathBuf::from)
-                        .filter(|p| p.exists())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let summary_pair = if result.get("error").is_none() {
-                let summary_raw = result["summary"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
-                    });
-                let summary_doc = IncrementalMarkdownDoc::from_complete(&summary_raw);
-                Some((summary_raw, summary_doc))
-            } else {
-                None
-            };
-
-            let subagent_gallery = collect_subagent_images(
-                &agent_prefix,
-                summary_pair.as_ref().map(|(_, doc)| doc),
-                &screenshot_paths,
-                workspace_root,
-                &self.api,
-            );
-            let subagent_preview_entity = cx.entity().clone();
-            let subagent_gallery_for_cb = subagent_gallery.clone();
-            let on_preview_subagent_image: OnPreviewImage = Rc::new(move |key, fallback, cx| {
-                let gallery = subagent_gallery_for_cb.clone();
-                subagent_preview_entity.update(cx, |this, cx| {
-                    this.open_gallery_image(gallery, key, fallback, cx);
-                });
-            });
 
             if let Some(err_val) = result.get("error") {
                 let err_text = err_val
@@ -9652,8 +9741,8 @@ impl TukaApp {
                 );
             }
 
-            // 5. Screenshots gallery if any (click any screenshot to open lightbox with prev/next & zoom)
-            if !screenshot_paths.is_empty() {
+            // 5. Remaining screenshots gallery if any (e.g. zoomed crops or legacy runs without step metadata)
+            if !remaining_screenshot_paths.is_empty() {
                 let ring = theme.ring;
                 let hover_border = theme.primary.opacity(0.65);
                 let mut gallery = v_flex()
@@ -9669,9 +9758,9 @@ impl TukaApp {
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.muted_foreground)
-                            .child(format!("页面截图（{}）", screenshot_paths.len())),
+                            .child(format!("页面截图（{}）", remaining_screenshot_paths.len())),
                     );
-                for (idx, path) in screenshot_paths.into_iter().enumerate() {
+                for (idx, path) in remaining_screenshot_paths.into_iter().enumerate() {
                     let shot_key = format!("{agent_prefix}:shot:{idx}");
                     let shot_title = path
                         .file_name()
@@ -11910,6 +11999,219 @@ mod tests {
         assert!(state.toggle());
         assert!(!state.inspector_visible);
     }
+
+    #[test]
+    fn screenshot_step_detection_matches_screenshot_and_capture() {
+        assert!(is_screenshot_step("screenshot"));
+        assert!(is_screenshot_step(" Screenshot "));
+        assert!(is_screenshot_step("capture"));
+        assert!(!is_screenshot_step("snapshot"));
+        assert!(!is_screenshot_step("click"));
+    }
+
+    #[test]
+    fn agent_progress_attaches_step_screenshot_and_preserves_on_crop() {
+        let mut steps = BTreeMap::new();
+        record_agent_progress_step(&mut steps, 1, "open", None);
+        record_agent_progress_step(&mut steps, 2, "screenshot", None);
+        record_agent_progress_step(
+            &mut steps,
+            2,
+            "screenshot",
+            Some(PathBuf::from("/tmp/shot-2.png")),
+        );
+        // A follow-up crop_screenshot sharing step 2 must not overwrite screenshot metadata.
+        record_agent_progress_step(
+            &mut steps,
+            2,
+            "crop_screenshot",
+            Some(PathBuf::from("/tmp/crop-2.png")),
+        );
+
+        assert_eq!(steps[&1].action, "open");
+        assert_eq!(steps[&1].screenshot_path, None);
+        assert_eq!(steps[&2].action, "screenshot");
+        assert_eq!(
+            steps[&2].screenshot_path,
+            Some(PathBuf::from("/tmp/shot-2.png"))
+        );
+    }
+
+    #[test]
+    fn resolve_subagent_steps_reconstructs_persisted_screenshot_steps_and_merges_live() {
+        let result = serde_json::json!({
+            "step_records": [
+                { "step": 1, "action": "snapshot" },
+                { "step": 2, "action": "screenshot", "screenshot_path": "/runs/shot-2.png" },
+                { "step": 3, "action": "screenshot" }
+            ],
+            "screenshot_details": [
+                { "step": 3, "kind": "viewport", "path": "/runs/shot-3.png" },
+                { "step": 3, "kind": "crop", "path": "/runs/crop-3.png" },
+                { "step": 4, "kind": "window", "path": "/runs/shot-4.png" }
+            ]
+        });
+
+        let mut live = BTreeMap::new();
+        record_agent_progress_step(&mut live, 5, "click", None);
+
+        let resolved = resolve_subagent_steps(Some(&live), Some(&result));
+        assert_eq!(resolved.len(), 5);
+        assert_eq!(resolved[&1].action, "snapshot");
+        assert_eq!(resolved[&1].screenshot_path, None);
+        assert_eq!(resolved[&2].action, "screenshot");
+        assert_eq!(
+            resolved[&2].screenshot_path,
+            Some(PathBuf::from("/runs/shot-2.png"))
+        );
+        assert_eq!(resolved[&3].action, "screenshot");
+        assert_eq!(
+            resolved[&3].screenshot_path,
+            Some(PathBuf::from("/runs/shot-3.png"))
+        );
+        assert_eq!(resolved[&4].action, "screenshot");
+        assert_eq!(
+            resolved[&4].screenshot_path,
+            Some(PathBuf::from("/runs/shot-4.png"))
+        );
+        assert_eq!(resolved[&5].action, "click");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentStepEntry {
+    action: String,
+    screenshot_path: Option<PathBuf>,
+}
+
+fn is_screenshot_step(action: &str) -> bool {
+    let trimmed = action.trim();
+    trimmed.eq_ignore_ascii_case("screenshot") || trimmed.eq_ignore_ascii_case("capture")
+}
+
+fn record_agent_progress_step(
+    steps: &mut BTreeMap<u64, AgentStepEntry>,
+    step: u64,
+    action: &str,
+    screenshot_path: Option<PathBuf>,
+) {
+    let action = action.trim();
+    if let Some(existing) = steps.get_mut(&step) {
+        // crop_screenshot reuses the current step number; never overwrite a
+        // snapshot/screenshot step's label or image with a follow-up crop event.
+        if action.eq_ignore_ascii_case("crop_screenshot")
+            && !existing.action.is_empty()
+            && !existing.action.eq_ignore_ascii_case("crop_screenshot")
+        {
+            return;
+        }
+        if !action.is_empty() {
+            existing.action = action.to_owned();
+        }
+        if let Some(path) = screenshot_path {
+            existing.screenshot_path = Some(path);
+        }
+    } else {
+        steps.insert(
+            step,
+            AgentStepEntry {
+                action: action.to_owned(),
+                screenshot_path,
+            },
+        );
+    }
+}
+
+fn resolve_subagent_steps(
+    live: Option<&BTreeMap<u64, AgentStepEntry>>,
+    result: Option<&serde_json::Value>,
+) -> BTreeMap<u64, AgentStepEntry> {
+    let mut merged: BTreeMap<u64, AgentStepEntry> = BTreeMap::new();
+
+    if let Some(res) = result {
+        if let Some(records) = res.get("step_records").and_then(|v| v.as_array()) {
+            for rec in records {
+                let Some(step) = rec.get("step").and_then(|v| v.as_u64()).filter(|n| *n > 0) else {
+                    continue;
+                };
+                let action = rec
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if action.is_empty() {
+                    continue;
+                }
+                let screenshot_path = rec
+                    .get("screenshot_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                merged.insert(
+                    step,
+                    AgentStepEntry {
+                        action: action.to_owned(),
+                        screenshot_path,
+                    },
+                );
+            }
+        }
+
+        if let Some(details) = res.get("screenshot_details").and_then(|v| v.as_array()) {
+            for item in details {
+                let kind = item
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if kind.eq_ignore_ascii_case("crop") {
+                    continue;
+                }
+                let Some(step) = item.get("step").and_then(|v| v.as_u64()).filter(|n| *n > 0) else {
+                    continue;
+                };
+                let Some(path) = item
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                else {
+                    continue;
+                };
+                merged
+                    .entry(step)
+                    .and_modify(|entry| {
+                        if entry.screenshot_path.is_none() {
+                            entry.screenshot_path = Some(path.clone());
+                        }
+                    })
+                    .or_insert_with(|| AgentStepEntry {
+                        action: "screenshot".to_owned(),
+                        screenshot_path: Some(path),
+                    });
+            }
+        }
+    }
+
+    if let Some(live_steps) = live {
+        for (step, entry) in live_steps {
+            merged
+                .entry(*step)
+                .and_modify(|existing| {
+                    if existing.action.is_empty() && !entry.action.is_empty() {
+                        existing.action = entry.action.clone();
+                    }
+                    if existing.screenshot_path.is_none() {
+                        existing.screenshot_path = entry.screenshot_path.clone();
+                    }
+                })
+                .or_insert_with(|| entry.clone());
+        }
+    }
+
+    merged
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

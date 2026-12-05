@@ -2531,3 +2531,179 @@ func TestLooksLikeScreenshotFilePathDistinguishesSelectorsAndPaths(t *testing.T)
 		}
 	}
 }
+
+func TestBrowserSubagentStepRecordsAttachScreenshotPaths(t *testing.T) {
+	home := t.TempDir()
+	edgeUserData := filepath.Join(home, "Library", "Application Support", "Microsoft Edge")
+	if err := os.MkdirAll(filepath.Join(edgeUserData, "Default"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	edgeBin := "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+
+	m := NewManager(ManagerConfig{
+		goos:            "darwin",
+		AgentBrowserBin: "/fake/agent-browser",
+		homeDir:         func() (string, error) { return home, nil },
+		statFile: func(path string) (os.FileInfo, error) {
+			if path == edgeBin || path == "/fake/agent-browser" {
+				return fakeFileInfo{name: filepath.Base(path)}, nil
+			}
+			return os.Stat(path)
+		},
+		launchBrowser: func(_ context.Context, _ BrowserSpec, _ string, _ bool, _ []string) (*launchedBrowser, error) {
+			done := make(chan struct{})
+			return &launchedBrowser{done: done, wsURL: "ws://127.0.0.1:41239/devtools/browser/fake", stop: func() { close(done) }}, nil
+		},
+		connectSession: func(_ context.Context, _, _, _ string, _ bool, _ []string) error { return nil },
+		closeABSession: func(_ context.Context, _, _ string, _ []string) error { return nil },
+		runCLICommandFn: func(_ context.Context, _ string, args []string, _ string, _ []string) (cliExecResult, error) {
+			subArgs := args[4:]
+			switch subArgs[0] {
+			case "open":
+				return cliExecResult{Stdout: "✓ Example"}, nil
+			case "snapshot":
+				return cliExecResult{Stdout: "@e1 [button] Submit"}, nil
+			case "screenshot":
+				target := subArgs[len(subArgs)-1]
+				if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+					return cliExecResult{ExitCode: 1}, err
+				}
+				img := image.NewRGBA(image.Rect(0, 0, 16, 12))
+				img.Set(0, 0, color.RGBA{R: 20, G: 120, B: 220, A: 255})
+				var buf bytes.Buffer
+				if err := png.Encode(&buf, img); err != nil {
+					return cliExecResult{ExitCode: 1}, err
+				}
+				if err := os.WriteFile(target, buf.Bytes(), 0o600); err != nil {
+					return cliExecResult{ExitCode: 1}, err
+				}
+				return cliExecResult{Stdout: "ok"}, nil
+			case "get":
+				if len(subArgs) >= 2 && subArgs[1] == "url" {
+					return cliExecResult{Stdout: "https://example.com/"}, nil
+				}
+				if len(subArgs) >= 2 && subArgs[1] == "title" {
+					return cliExecResult{Stdout: "Example"}, nil
+				}
+			}
+			return cliExecResult{Stdout: "ok"}, nil
+		},
+	})
+	defer m.Close(context.Background())
+
+	var subCalls int
+	subModel := &dynamicBrowserTestModel{
+		onCall: func(_ *adkmodel.LLMRequest) *adkmodel.LLMResponse {
+			subCalls++
+			switch subCalls {
+			case 1:
+				return &adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("agent_browser", map[string]any{"args": []any{"snapshot", "-i"}}),
+				}}}
+			case 2:
+				return &adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("agent_browser", map[string]any{"args": []any{"screenshot"}}),
+				}}}
+			default:
+				return &adkmodel.LLMResponse{Content: genai.NewContentFromText("已完成截屏检查。", genai.RoleModel)}
+			}
+		},
+	}
+
+	type shotEvt struct {
+		step   int
+		action string
+		path   string
+	}
+	var shotEvts []shotEvt
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+
+	browserTool, err := NewTool(ToolConfig{
+		SessionService: persistent.Sessions,
+		ControlRuns:    controlrun.New(),
+		Manager:        m,
+		Model:          subModel,
+		RunLogDir:      t.TempDir(),
+		OnScreenshot: func(_, _, _ string, step int, action, screenshotPath string) {
+			shotEvts = append(shotEvts, shotEvt{step: step, action: action, path: screenshotPath})
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTool: %v", err)
+	}
+
+	parentModel := &scriptedParentModel{}
+	parentAgent, err := llmagent.New(llmagent.Config{
+		Name:  "tuka_main_screenshot_step_test",
+		Model: parentModel,
+		Tools: []adktool.Tool{browserTool},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+	parentRunner, err := runner.New(runner.Config{
+		AppName:           "tuka_test",
+		Agent:             parentAgent,
+		SessionService:    persistent.Sessions,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	var out BrowserAgentOutput
+	for ev, runErr := range parentRunner.Run(
+		context.Background(),
+		"local",
+		"conv-screenshot-step",
+		genai.NewContentFromText("检查页面截屏", genai.RoleUser),
+		agent.RunConfig{},
+	) {
+		if runErr != nil {
+			t.Fatalf("parent run: %v", runErr)
+		}
+		if ev == nil || ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
+				raw, _ := json.Marshal(p.FunctionResponse.Response)
+				if err := json.Unmarshal(raw, &out); err != nil {
+					t.Fatalf("unmarshal browser_agent output: %v", err)
+				}
+			}
+		}
+	}
+
+	if len(shotEvts) != 1 || shotEvts[0].step != 2 || shotEvts[0].action != "screenshot" || !strings.HasSuffix(shotEvts[0].path, "shot-2.png") {
+		t.Fatalf("unexpected OnScreenshot events: %+v", shotEvts)
+	}
+	if len(out.StepRecords) != 2 {
+		t.Fatalf("expected 2 step_records, got %+v", out.StepRecords)
+	}
+	if out.StepRecords[0].Action != "snapshot" || out.StepRecords[0].ScreenshotPath != "" {
+		t.Fatalf("snapshot step must not capture or attach screenshot: %+v", out.StepRecords[0])
+	}
+	if out.StepRecords[1].Action != "screenshot" || out.StepRecords[1].ScreenshotPath != shotEvts[0].path {
+		t.Fatalf("unexpected screenshot step record: %+v", out.StepRecords[1])
+	}
+}
+
+type dynamicBrowserTestModel struct {
+	onCall func(req *adkmodel.LLMRequest) *adkmodel.LLMResponse
+}
+
+func (m *dynamicBrowserTestModel) Name() string { return "dynamic-browser-test" }
+
+func (m *dynamicBrowserTestModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		resp := m.onCall(req)
+		resp.TurnComplete = true
+		yield(resp, nil)
+	}
+}

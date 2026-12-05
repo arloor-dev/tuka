@@ -383,6 +383,16 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
 					eventHub.Publish("browser_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
 				},
+				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
+					eventHub.Publish("browser_agent_progress", map[string]any{
+						"sessionId":      sessionID,
+						"invocationId":   invocationID,
+						"callId":         callID,
+						"step":           step,
+						"action":         action,
+						"screenshotPath": screenshotPath,
+					})
+				},
 				Model:            subLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
@@ -414,6 +424,16 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				Manager:          app.computerCtl,
 				OnProgress: func(sessionID, invocationID, callID string, step int, action string) {
 					eventHub.Publish("computer_agent_progress", map[string]any{"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "step": step, "action": action})
+				},
+				OnScreenshot: func(sessionID, invocationID, callID string, step int, action, screenshotPath string) {
+					eventHub.Publish("computer_agent_progress", map[string]any{
+						"sessionId":      sessionID,
+						"invocationId":   invocationID,
+						"callId":         callID,
+						"step":           step,
+						"action":         action,
+						"screenshotPath": screenshotPath,
+					})
 				},
 				Model:            subLLM,
 				ModelName:        stack.ModelName,

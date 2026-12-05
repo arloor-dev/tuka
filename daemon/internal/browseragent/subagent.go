@@ -88,6 +88,7 @@ type ToolConfig struct {
 	ControlRuns      *controlrun.Registry
 	SessionService   session.Service
 	OnProgress       func(sessionID, invocationID, callID string, step int, action string)
+	OnScreenshot     func(sessionID, invocationID, callID string, step int, action, screenshotPath string)
 	Manager          *Manager
 	Model            adkmodel.LLM
 	ModelName        string
@@ -124,6 +125,7 @@ type BrowserAgentOutput struct {
 	CurrentURL        string                            `json:"current_url,omitempty"`
 	PageTitle         string                            `json:"page_title,omitempty"`
 	Steps             int                               `json:"steps"`
+	StepRecords       []subagentrun.StepRecord          `json:"step_records,omitempty"`
 	Screenshots       []string                          `json:"screenshots,omitempty"`
 	ScreenshotDetails []subagentvision.ScreenshotRecord `json:"screenshot_details,omitempty"`
 	Closed            bool                              `json:"closed,omitempty"`
@@ -142,6 +144,7 @@ type subagentService struct {
 	controlRuns      *controlrun.Registry
 	sessions         session.Service
 	onProgress       func(sessionID, invocationID, callID string, step int, action string)
+	onScreenshot     func(sessionID, invocationID, callID string, step int, action, screenshotPath string)
 	manager          *Manager
 	model            adkmodel.LLM
 	modelName        string
@@ -216,6 +219,7 @@ func newService(cfg ToolConfig) (*subagentService, error) {
 		controlRuns:      cfg.ControlRuns,
 		sessions:         cfg.SessionService,
 		onProgress:       cfg.OnProgress,
+		onScreenshot:     cfg.OnScreenshot,
 		manager:          cfg.Manager,
 		model:            cfg.Model,
 		modelName:        strings.TrimSpace(cfg.ModelName),
@@ -403,6 +407,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	var (
 		stepMu            sync.Mutex
 		steps             int
+		stepRecords       []subagentrun.StepRecord
 		screenshots       []string
 		screenshotDetails []subagentvision.ScreenshotRecord
 		recentSteps       []string
@@ -429,6 +434,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		// before interruption, even when ADK discards the parent tool response.
 		stepMu.Lock()
 		output.Steps = steps
+		output.StepRecords = append([]subagentrun.StepRecord(nil), stepRecords...)
 		output.Screenshots = append([]string(nil), screenshots...)
 		output.ScreenshotDetails = append([]subagentvision.ScreenshotRecord(nil), screenshotDetails...)
 		stepMu.Unlock()
@@ -507,12 +513,16 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		shotSeq := steps
 		stepMu.Unlock()
 
-		if lease != nil && len(cliInput.Args) > 0 {
-			target := ""
-			lease.Progress(shotSeq, truncateUTF8(cliInput.Args[0], 40), target)
+		actLabel := truncateUTF8(actionLabel(cliInput.Args), 40)
+		if actLabel == "" && len(cliInput.Args) > 0 {
+			actLabel = truncateUTF8(cliInput.Args[0], 40)
 		}
-		if s.onProgress != nil && len(cliInput.Args) > 0 {
-			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, truncateUTF8(cliInput.Args[0], 40))
+		if lease != nil && actLabel != "" {
+			target := ""
+			lease.Progress(shotSeq, actLabel, target)
+		}
+		if s.onProgress != nil && actLabel != "" {
+			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, actLabel)
 		}
 		res, cliErr := s.manager.executeCLI(ctx, sess, abBin, cliInput, shotSeq)
 		var shotMeta *subagentvision.ScreenshotRecord
@@ -520,8 +530,19 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			shotMeta = s.attachScreenshotVision(ctx, sess, abBin, cliInput.Args, shotSeq, &res, visionQueue)
 		}
 		record := formatStepRecord(shotSeq, cliInput.Args, res, cliErr)
+		stepShotPath := ""
+		if cliErr == nil && res.ScreenshotPath != "" {
+			stepShotPath = res.ScreenshotPath
+		}
 		stepMu.Lock()
 		recentSteps = appendBounded(recentSteps, record, maxRecentStepRecords)
+		if actLabel != "" {
+			stepRecords = append(stepRecords, subagentrun.StepRecord{
+				Step:           shotSeq,
+				Action:         actLabel,
+				ScreenshotPath: stepShotPath,
+			})
+		}
 		if cliErr == nil && res.ScreenshotPath != "" {
 			screenshots = append(screenshots, res.ScreenshotPath)
 			if shotMeta != nil {
@@ -535,6 +556,13 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			}
 		}
 		stepMu.Unlock()
+		if cliErr == nil && res.ScreenshotPath != "" && s.onScreenshot != nil {
+			act := "screenshot"
+			if actLabel != "" {
+				act = actLabel
+			}
+			s.onScreenshot(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), shotSeq, act, res.ScreenshotPath)
+		}
 		if cliErr != nil {
 			return SubagentCLIOutput{}, cliErr
 		}
@@ -554,15 +582,19 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			w, h, _ := subagentvision.ImageDimensions(cropPath)
 			stepMu.Lock()
 			screenshots = append(screenshots, cropPath)
+			curStep := steps
 			screenshotDetails = append(screenshotDetails, subagentvision.ScreenshotRecord{
 				Path:   cropPath,
-				Step:   steps,
+				Step:   curStep,
 				Kind:   "crop",
 				Label:  "zoomed crop",
 				Width:  w,
 				Height: h,
 			})
 			stepMu.Unlock()
+			if s.onScreenshot != nil {
+				s.onScreenshot(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), curStep, "crop_screenshot", cropPath)
+			}
 		})
 		if cropErr != nil {
 			return output, &tools.ToolError{
@@ -723,6 +755,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 
 	stepMu.Lock()
 	totalSteps := steps
+	recordedSteps := append([]subagentrun.StepRecord(nil), stepRecords...)
 	shots := append([]string(nil), screenshots...)
 	shotDetails := append([]subagentvision.ScreenshotRecord(nil), screenshotDetails...)
 	traceSnapshot := append([]string(nil), recentSteps...)
@@ -784,6 +817,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		CurrentURL:        currentURL,
 		PageTitle:         pageTitle,
 		Steps:             totalSteps,
+		StepRecords:       recordedSteps,
 		Screenshots:       shots,
 		ScreenshotDetails: shotDetails,
 		Closed:            closed,

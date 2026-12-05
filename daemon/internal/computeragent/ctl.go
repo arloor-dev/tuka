@@ -343,6 +343,21 @@ func (m *Manager) executeCLI(
 	return out, nil
 }
 
+func actionLabel(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	first := strings.TrimSpace(args[0])
+	lower := strings.ToLower(first)
+	if lower == "win-ctl" || lower == "win-ctl.exe" || lower == "mac-ctl" {
+		if len(args) < 2 {
+			return ""
+		}
+		first = strings.TrimSpace(args[1])
+	}
+	return first
+}
+
 func validateSubagentCLIArgs(args []string) ([]string, error) {
 	if len(args) == 0 {
 		return nil, &tools.ToolError{

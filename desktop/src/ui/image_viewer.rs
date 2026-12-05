@@ -372,15 +372,36 @@ pub fn collect_conversation_images(
     out
 }
 
-/// Builds gallery items for a subagent's summary markdown images and screenshot paths.
-pub fn collect_subagent_images(
+/// Stable gallery key for a subagent step's inline screenshot.
+pub fn subagent_step_shot_key(prefix: &str, step: u64) -> String {
+    format!("{prefix}:step-shot:{step}")
+}
+
+/// Builds gallery items for a subagent's inline step screenshots, summary markdown
+/// images, and remaining bottom screenshot paths in visual order.
+pub fn collect_subagent_images_with_steps(
     prefix: &str,
+    step_screenshots: &[(u64, String, PathBuf)],
     summary_doc: Option<&IncrementalMarkdownDoc>,
     screenshots: &[PathBuf],
     workspace_root: &str,
     api: &ApiClient,
 ) -> Vec<ImagePreviewItem> {
     let mut out = Vec::new();
+    for (step, action, path) in step_screenshots {
+        let open_target = Some(path.to_string_lossy().into_owned());
+        let label = if action.trim().is_empty() {
+            "screenshot"
+        } else {
+            action.trim()
+        };
+        out.push(ImagePreviewItem {
+            key: subagent_step_shot_key(prefix, *step),
+            source: path.clone().into(),
+            title: format!("第 {step:02} 步 · {label}"),
+            open_target,
+        });
+    }
     if let Some(doc) = summary_doc {
         out.extend(collect_markdown_images(prefix, doc, workspace_root, api));
     }
@@ -400,6 +421,17 @@ pub fn collect_subagent_images(
         });
     }
     out
+}
+
+/// Builds gallery items for a subagent's summary markdown images and screenshot paths.
+pub fn collect_subagent_images(
+    prefix: &str,
+    summary_doc: Option<&IncrementalMarkdownDoc>,
+    screenshots: &[PathBuf],
+    workspace_root: &str,
+    api: &ApiClient,
+) -> Vec<ImagePreviewItem> {
+    collect_subagent_images_with_steps(prefix, &[], summary_doc, screenshots, workspace_root, api)
 }
 
 /// Callbacks wired from the root app to drive lightbox interactions.
@@ -1081,5 +1113,31 @@ mod tests {
         assert_eq!(items[0].title, "SummaryShot");
         assert_eq!(items[1].title, "step1.png");
         assert_eq!(items[2].title, "step2.png");
+    }
+
+    #[test]
+    fn collects_step_screenshots_before_summary_and_bottom_gallery() {
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:18080".into(),
+            token: "tok".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let doc = IncrementalMarkdownDoc::from_complete("![SummaryShot](https://example.com/s.png)");
+        let step_shots = vec![(2, "screenshot".to_owned(), PathBuf::from("shot-2.png"))];
+        let shots = vec![PathBuf::from("crop-2.png")];
+        let items = collect_subagent_images_with_steps(
+            "agent:inv1:call1",
+            &step_shots,
+            Some(&doc),
+            &shots,
+            "",
+            &api,
+        );
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].key, subagent_step_shot_key("agent:inv1:call1", 2));
+        assert_eq!(items[0].title, "第 02 步 · screenshot");
+        assert_eq!(items[1].title, "SummaryShot");
+        assert_eq!(items[2].title, "crop-2.png");
     }
 }

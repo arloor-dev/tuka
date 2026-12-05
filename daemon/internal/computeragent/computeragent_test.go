@@ -826,3 +826,103 @@ func (m *dynamicComputerTestModel) GenerateContent(_ context.Context, req *adkmo
 		yield(resp, nil)
 	}
 }
+
+func TestComputerSubagentStepRecordsAttachScreenshotPaths(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "win-ctl.exe")
+	if err := os.WriteFile(bin, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(ManagerConfig{
+		goos:       "windows",
+		ControlBin: bin,
+		runCLICommandFn: func(_ context.Context, _ string, args []string) (cliExecResult, error) {
+			switch args[0] {
+			case "snapshot":
+				return cliExecResult{Stdout: "# wid=777 tuka \"Tuka\" 800x600 | nodes=1\n@e1 button \"设置\""}, nil
+			case "screenshot":
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "-o" {
+						outPath := args[i+1]
+						if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+							return cliExecResult{ExitCode: 1}, err
+						}
+						img := image.NewRGBA(image.Rect(0, 0, 16, 12))
+						img.Set(0, 0, color.RGBA{R: 50, G: 180, B: 90, A: 255})
+						var buf bytes.Buffer
+						if err := png.Encode(&buf, img); err != nil {
+							return cliExecResult{ExitCode: 1}, err
+						}
+						if err := os.WriteFile(outPath, buf.Bytes(), 0o600); err != nil {
+							return cliExecResult{ExitCode: 1}, err
+						}
+					}
+				}
+				return cliExecResult{Stdout: "ok screenshot wid=777 16x12 logical=800x600"}, nil
+			default:
+				return cliExecResult{Stdout: "ok"}, nil
+			}
+		},
+	})
+
+	var subCalls int
+	subModel := &dynamicComputerTestModel{
+		onCall: func(_ *adkmodel.LLMRequest) *adkmodel.LLMResponse {
+			subCalls++
+			switch subCalls {
+			case 1:
+				return &adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("computer_ctl", map[string]any{"args": []any{"snapshot", "--window", "777"}}),
+				}}}
+			case 2:
+				return &adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("computer_ctl", map[string]any{"args": []any{"screenshot", "--window", "777", "--grid"}}),
+				}}}
+			default:
+				return &adkmodel.LLMResponse{Content: genai.NewContentFromText("已截取窗口截图。", genai.RoleModel)}
+			}
+		},
+	}
+
+	type shotEvt struct {
+		step   int
+		action string
+		path   string
+	}
+	var shotEvts []shotEvt
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerTask, err := NewTaskRunner(ToolConfig{
+		WorkerExecutable: exe,
+		ControlRuns:      controlrun.New(),
+		SessionService:   session.InMemoryService(),
+		Manager:          mgr,
+		Model:            subModel,
+		RunLogDir:        t.TempDir(),
+		OnScreenshot: func(_, _, _ string, step int, action, screenshotPath string) {
+			shotEvts = append(shotEvts, shotEvt{step: step, action: action, path: screenshotPath})
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTaskRunner: %v", err)
+	}
+
+	out, err := runnerTask.Run(context.Background(), "local", ComputerAgentInput{Task: "检查并截取 Tuka 窗口", App: "tuka"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(shotEvts) != 1 || shotEvts[0].step != 2 || shotEvts[0].action != "screenshot" || !strings.HasSuffix(shotEvts[0].path, "shot-2.png") {
+		t.Fatalf("unexpected OnScreenshot events: %+v", shotEvts)
+	}
+	if len(out.StepRecords) != 2 {
+		t.Fatalf("expected 2 step_records, got %+v", out.StepRecords)
+	}
+	if out.StepRecords[0].Action != "snapshot" || out.StepRecords[0].ScreenshotPath != "" {
+		t.Fatalf("snapshot step must not capture or attach screenshot: %+v", out.StepRecords[0])
+	}
+	if out.StepRecords[1].Action != "screenshot" || out.StepRecords[1].ScreenshotPath != shotEvts[0].path {
+		t.Fatalf("unexpected screenshot step record: %+v", out.StepRecords[1])
+	}
+}

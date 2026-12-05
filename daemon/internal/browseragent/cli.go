@@ -501,6 +501,20 @@ func (m *Manager) executeCLI(ctx context.Context, sess *ManagedSession, abBin st
 	return out, nil
 }
 
+func actionLabel(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	first := strings.TrimSpace(args[0])
+	if strings.EqualFold(first, "agent-browser") {
+		if len(args) < 2 {
+			return ""
+		}
+		first = strings.TrimSpace(args[1])
+	}
+	return first
+}
+
 func (m *Manager) recoverExtensionConnection(ctx context.Context, sess *ManagedSession, reason string) bool {
 	if m == nil || m.relay == nil || sess == nil || sess.Mode != ModeExtension {
 		return false
