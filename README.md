@@ -1,84 +1,158 @@
-<img src="desktop/assets/tuka.svg" width="88" alt="Tuka Logo">
+<p align="center">
+  <img src="desktop/assets/tuka.svg" width="96" alt="Tuka Logo">
+</p>
 
-# Tuka
+<h1 align="center">Tuka</h1>
 
-**Tuka** 是从 `tuke` 演进而来的本地 Coding Agent（**Rust + GPUI 桌面端 + Go ADK v2 Sidecar 守护进程 + 飞书长连接**）。
+<p align="center">
+  <strong>面向本地代码仓库与个人电脑自动化的原生 Coding Agent 工作台</strong><br>
+  Rust + GPUI 原生桌面端 · Go Google ADK v2 守护进程 · 隔离式浏览器与桌面子代理 · 飞书长连接
+</p>
 
-## 开发工作台
+<p align="center">
+  <img src="https://img.shields.io/badge/Desktop-Rust%20%2B%20GPUI-orange?style=flat-square" alt="Rust + GPUI">
+  <img src="https://img.shields.io/badge/Engine-Go%20ADK%20v2-00ADD8?style=flat-square" alt="Go ADK v2">
+  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-555555?style=flat-square" alt="Windows | macOS">
+  <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20(Zero%20Deps)-2E7D32?style=flat-square" alt="SQLite WAL">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License"></a>
+</p>
 
-- 左侧按 **Project → 开发任务** 导航；点击「+ 项目」填写名称，并通过原生文件选择器多选工作区文件夹。可追加、移除目录或更改默认目录。
-- 中间展示任务指令、执行记录、文件路径与 shell 命令；右侧展示任务工作区、已加载的 AGENTS.md / TUKA.md 与本地 skill 目录。无需导入代码文件即可直接在本地仓库开发。
-- 侧边栏同时显示各项目的前 6 条任务，每个项目可独立展开更多或收起。合并项目和全局搜索默认显示前 8 条。可筛选未读、合并项目；任务的 `···` 菜单支持置顶、归档及恢复。输入框内可切换新任务使用的模型；已有任务保留原模型。`Ctrl+K`（macOS：`⌘K`）展开侧栏并定位到任务搜索；`Ctrl+B`（macOS：`⌘B`）切换左侧边栏，`Ctrl+Alt+B` / `Ctrl+I`（macOS：`⌘⌥B` / `⌘I`）展开或收起右侧边栏，`Ctrl+Shift+B`（macOS：`⌘⇧B`，或空闲时按 `Esc`）关闭右侧边栏。浏览执行记录时，向上翻阅会暂停跟随输出，点「回到最新」即可恢复。
-- Project 保存在 SQLite。第一个目录是默认 cwd；其他目录使用绝对路径。任务创建时保存目录快照，编辑 Project 只影响新任务，运行中的任务和历史任务不会切换目录。旧会话仍位于「本地任务 / 默认工作区」。工作区是任务上下文，并非文件系统沙箱。
-- 系统提示词以检查仓库、修改代码、运行验证和报告结果为主；工具继承本机 HOME、PATH、常用开发环境和系统代理，不将模型 API Key 注入 shell。
-- 任务运行期间，`Enter` 或输入框发送按钮默认把消息及附件加入当前会话的队列，任务结束后依次发送；`⌘Enter`（Windows/Linux：`Ctrl+Enter`）立即发送文本作为实时引导，也可点击队列消息旁的向上箭头。实时引导在代理下一步生效，暂不支持附件。`Shift+Enter` 换行；停止任务或发送失败会暂停队列，点击发送可继续。队列保留在桌面进程内，切换会话不影响续发，退出应用后不保留。
+<p align="center">
+  <a href="#核心功能">核心功能</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#系统架构">系统架构</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#外部-agent-复用">外部 Agent 复用</a> ·
+  <a href="#专题文档">专题文档</a>
+</p>
 
-### AGENTS.md / TUKA.md 与 skills
+---
 
-每次模型调用都会重新读取磁盘上下文，无需重启：
+**Tuka**（演进自 `tuke`）是一款本地优先、零外部数据库依赖的 Coding Agent。它直接在你的本机代码仓库中读写代码、运行命令与回归验证，并内置**上下文隔离的浏览器操控子代理**与**后台优先的原生桌面操控子代理**，同时通过**飞书 WebSocket 长连接**与**本地定时任务**让你随时随地与本机 Agent 协作。
 
-1. 用户规则：`~/.agents/AGENTS.md`、`~/.tuka/TUKA.md`（后者为 Tuka 私有规则，位于前者之后优先级更高；符号链接指向同一文件时自动去重）。
-2. 项目规则：每个工作区从文件系统根到工作区目录的祖先 `AGENTS.md`、`TUKA.md` 与 `.tuka/TUKA.md`（同级目录内后者覆盖前者），自动去重并标注适用范围。更深层子目录的规则由 Agent 在修改该目录前检查、读取；不会递归加载全仓库规则。
-3. 本地 skills：用户及工作区下的 `.codex/skills/*/SKILL.md`、`.agents/skills/*/SKILL.md`、`.tuka/skills/*/SKILL.md`，以及用户 skills 下的 `.system/*/SKILL.md`。统一接入 ADK `skill.Source`，仅注入名称和描述，Agent 按需通过 `load_skill` 加载正文、通过 `load_skill_resource` 加载辅助资源；加载正文时提供技能目录绝对路径。支持技能目录符号链接。
-4. 同名 skill 按「项目 > 用户、`.tuka` > `.agents` > `.codex`」覆盖；多个工作区同名时，列表靠后的目录优先。本地 skill 优先于同名内置 skill；列表、正文和资源加载遵循同一覆盖规则，按当前任务的工作区解析。
+![Tuka 开发工作台（浅色主题）](docs/images/workbench-light.png)
 
-用户级技能可放在 `~/.agents/skills/<name>/` 等上述目录，项目专用技能放在对应工作区的技能目录。旧版通过设置导入的技能，可将整个 `<data_dir>/skills/user/<name>/` 目录复制到上述任一位置，保留 `SKILL.md` 和同目录的资源。
+---
 
-指导文件单文件上限 64 KiB、总规则上限 256 KiB；skill 只解析前 64 KiB 内的 YAML 头部（不限制正文大小），元数据上限 256 项；格式错误、不可读或超限会显示警告，不会悄悄截断正文。受保护的应用数据目录不能作为项目目录或规则文件来源。
+## 核心功能
 
-## 核心特性
+### 1. Rust + GPUI 原生开发工作台
+- **多项目、多目录工作区**：左侧按 **Project → 开发任务** 导航，单个项目支持多选 1～32 个本地文件夹（首目录为默认 `cwd`），任务创建时固化目录快照，编辑项目不影响历史或运行中任务；支持未读筛选、合并项目、全局搜索（`Ctrl+K` / `⌘K`）、置顶与归档。
+- **富文本与执行过程可视化**：块级增量 GFM Markdown 渲染（原生表格、一键复制的代码高亮块），折叠式「执行过程」完整记录模型 Thinking 思考链、文件搜索/读写、Shell 命令与托管搜索，实时展示 Token 与缓存命中统计。
+- **右侧上下文与 Git 检视器**：随时查看当前仓库的 **Git 变更与 Diff**、已加载的 **AGENTS.md / TUKA.md 与本地 Skills**，以及 **本轮改动文件**。
+- **排队、实时引导与人机协同**：任务运行期间，`Enter` 默认加入队列依次续发，`Ctrl+Enter`（macOS：`⌘Enter`）立即注入实时引导；遇到关键方案权衡、敏感操作或需要手动登录/过验证码时，通过 `ask_user` 弹出结构化交互面板；支持对话**回滚到此轮**、会话导出与剪贴板图片粘贴。
+- **系统托盘与开机自启**：关闭窗口默认最小化到 Windows / macOS 系统托盘，保持飞书长连接与定时任务持续运行，支持一键开启开机静默自启（`--autostart`）。
 
-- **零 MySQL 依赖**：所有会话（ADK SessionService）、会话索引、飞书配对绑定、定时任务、本地媒体索引与偏好配置统一存储在本地 SQLite（WAL 模式 `tuka.db`）。
-- **零对象存储 / media-gateway 依赖**：
-  - 图片与文档附件采用本地 SHA-256 内容寻址存储（`<data_dir>/media/blobs/`），会话中只保存 `tuka-media://<sha256>`，请求大模型时按需编码为 Base64 Data URI。
-- **Rust + GPUI (`gpui-component`) 原生桌面端**：
-  - 自动拉起并托管 `tukad` Sidecar 进程（随机空闲 loopback 端口 + stdin 随机 32 字节 Bearer Token 握手）。
-  - 块级增量 GFM Markdown 渲染（原生表格、代码块复制）、独立折叠的 Thinking / Tool Call / Hosted Tool 组件。
-  - 关闭主窗口默认最小化到 **Windows / macOS 系统托盘**，保持飞书长连接与定时任务持续后台运行；支持在「设置 → 工作区与存储」或系统托盘菜单中一键开关**开机自启动**（Windows 使用当前用户注册表 `HKCU\...\Run`，macOS 使用用户 LaunchAgent `~/Library/LaunchAgents/com.arloor.tuka.plist`，开机以 `--autostart` 静默启动到托盘）。
-- **基于子代理的浏览器控制（`browser_agent` + `agent-browser`）**：
-  - 浏览器交互运行在独立 worker 进程（持久化会话、上下文隔离）中，网页快照、DOM 细节与多步点击不污染主代理上下文，仅向主代理返回精炼摘要与当前页面元数据。
-  - 浏览器与 computer use 子代理复用主代理的 SQLite `SessionService`，分别使用 `tuka_browser_subagent` / `tuka_computer_subagent` 作为 `app_name`，每次调用的 `session_id = run_id`。保存原生 ADK 会话事件（任务、模型回复、工具参数与结果、用量、提前结束时的交接总结）；中途引导和临时注入图片的路径、尺寸、坐标映射另存为无正文元数据。图片仍仅注入下一轮模型请求，持久化不会让历史图片反复进入上下文。
-  - 主会话在执行前保存无正文的 `subagent_run` 关联事件；子会话的 `state.subagent_run` 保存父会话、invocation、tool call、运行状态和产物路径。工具返回 `run_id`、`subagent_app_name`、`subagent_session_id` 和 `trace_path`。正常结束、步数上限、超时与用户取消均落盘；取消不触发额外模型操作，未返回的工具调用补记中断结果。进程硬退出时保留 `running` 状态及已有事件，不能视为已完成。
-  - 外部 Agent 可通过 `tukad browser run --task <任务> --url <起始 URL> --tab-group <标签组>` 调用同一个浏览器 worker，默认要求连接正在运行的 Edge。先启动 Tuka，再把 [Tuka Browser Skill](browser-use/SKILL.md) 放到 Antigravity 的 `~/.gemini/config/skills/tuka-browser/SKILL.md`。命令输出 JSON，任务部分完成时保留结果并以非零状态退出。
-  - 每次调用独立保存截图与操作日志：`<data_dir>/browser-runs/<用户与会话哈希>/<run_id>/events.jsonl`，截图及局部放大图位于同目录的 `screenshots/`。返回结果包含 `run_id`、`trace_path`；重复调用、重复指定截图文件名以及关闭浏览器均不会覆盖或清理已保存的证据。默认保留，可按运行目录手动删除。
-  - 日志逐条写入并同步磁盘，包含任务/模型/父会话关联、`tool_start/tool_end/tool_error`（含裁图与看图）、`command_start/command_end`（含宿主自动探测和每次 CLI 重试）、模型调用与用量、用户中途引导、最终状态与耗时。`run_end.status=completed` 仅表示执行正常结束，是否达成任务仍以结果与截图核验为准；只有开始而无结束的记录表示异常中断。`steps` 是浏览器工具次数，`tool_calls` 包括辅助工具，`command_attempts` 还包括宿主探测与自动重试，比较时不要混用。
-  - JSONL 是补充执行日志，完整会话以 SQLite 中的 SessionService 为准，后者保留模型/工具原始内容，不做日志式截断或脱敏。日志不保存模型思考、图片 Base64、进程环境或 CDP 连接信息；输入文字、脚本/stdin、Cookie/Storage 等敏感命令内容做脱敏，脚本保留指纹用于识别重复尝试，普通页面文本每字段最多保留 16 KiB。截图和页面文本仍可能包含当前登录用户可见的业务信息，运行目录权限为 `0700`、日志为 `0600`。日志写入失败会在返回值 `trace_error` 及 daemon 日志中明确提示记录不完整；会话写入失败会终止对应流程并报告错误，不回退为内存会话。
-  - 默认自动识别并复用用户档案下的 **Microsoft Edge**，未安装 Edge 时自动回退到用户档案下的 **Google Chrome**（优先通过内置的 **Tuka Browser Bridge** MV3 扩展 + 本地 loopback CDP Relay 零弹窗直连当前浏览器；若未安装扩展但开启了 `edge://inspect/#remote-debugging` / `chrome://inspect/#remote-debugging`，则以持久共享的 WebSocket CDP `--pin-tab` 复用已有窗口；均未开启时回退为可见新窗口并以轻量只读档案快照启动）。首次启动 `tukad` 后会自动在 `<data_dir>/browser-extension/` 生成含本地令牌的扩展目录，在 `edge://extensions` 开启开发者模式并“加载解压缩的扩展”即可零弹窗免确认使用。
-- **基于子代理的桌面电脑操控（`computer_agent` + `win-ctl` / `mac-ctl`）**：
-  - 桌面应用交互运行在独立 worker 进程（持久化会话、上下文隔离）中，底层调用仓库内置的原生控制器 `computer-use/`（Windows 为 Rust + Win32 / UI Automation / PrintWindow `win-ctl.exe`，macOS 为 Swift + AXUIElement / ScreenCaptureKit / CGEvent `mac-ctl`）。
-  - 使用同样的持久化会话与 `run_id` 关联；执行日志及截图位于 `<data_dir>/computer-runs/<用户与会话哈希>/<run_id>/`。显式指定的截图文件名也会重定向到当次运行目录并添加步骤序号，避免跨次或同次覆盖。
-  - 电脑和浏览器子代理按用户目标收尾，保留超时、总调用上限与取消机制；主代理收到部分结果时先核对已确认的信息，仅为尚未完成的必要步骤继续委派。
-  - 采用**后台优先三层策略**：优先 L1 UIA / AX 语义动作与 L2 窗口后台事件（`PostMessageW` / `CGEvent.postToPid`），不抢前台、不移鼠标；仅在必要时使用 L3 短时激活并自动恢复焦点。
-  - **兼容外部 Coding Agent 独立复用**：`computer-use/` 提供独立 Skill 和 `tukad computer-use run` / `tukad computer-use mcp`，外部 Antigravity、Claude Code、Codex 通过本机 daemon 调用同一独立 worker，复用模型配置、会话持久化和取消。`install.ps1` / `install.sh` 同时构建 daemon/client 与原生控制器；底层 `win-ctl mcp` / `mac-ctl mcp` 保留用于调试。
-- **操控任务生命周期与浏览器页内接管**：
-  - 每次操作启动 `tukad --automation-worker`，子进程执行 ADK 子代理循环、维护独立上下文；主进程通过私有 stdio 通道提供模型访问、已登记的工具、设备连接和 SQLite 会话持久化。模型密钥与 daemon token 不传入 worker。worker 退出、超时、用户取消都会清理本次控制权；`events.jsonl` 的 `worker_start` 记录 PID。
-  - 原生控制器在模型思考期间持续显示「Agent 操作中」。浏览器与桌面共用本机执行队列，避免原生输入与浏览器操作互相干扰。
-  - Browser Bridge 操控标签页时会显示边框和页面底部的「我要接管」。点击后立即恢复该页面的手动输入，扩展会停止派发新命令、清理在途操作并确认调试连接释放。已提交的操作不会回滚。
-  - 接管只结束当前浏览器任务，父对话继续运行。用户发消息要求继续后，新任务会重新获取页面状态。电脑任务可通过取消当前对话运行来停止。
-  - `GET /api/chat/control-runs` 返回本用户的操控任务快照和 `browserBridgeConnected`。桌面轮询此接口显示浏览器桥接状态。历史证据保存在 SQLite 和 JSONL。
-  - 更新应用后，在 Edge/Chrome 的扩展管理页重新加载 Tuka Browser Bridge，即可使用新的页内接管按钮。
-- **飞书长连接（WebSocket）+ 桌面安全边界**：
-  - 无需公网域名与 Webhook，内网/家庭网络直连。
-  - 未配对飞书私聊默认拦截（仅响应 `/bind` 返回 6 位配对码），在桌面端「设置 → 飞书长连接」确认配对后共享本地会话、技能与长期记忆。
+### 2. 多模型引擎与规则/技能体系
+- **四大模型 Provider 原生适配**：支持 **DeepSeek**（含独立视觉模型）、**OpenAI（Responses API）**、**Grok（xAI）** 与 **Google Gemini（Vertex AI / Google AI Studio）**；内置瞬态故障与限流自动指数退避重试、上下文自动压缩、联网搜索及新建任务级模型切换。
+- **热加载规则层级**：每次模型调用自动重读磁盘上的用户级（`~/.agents/AGENTS.md`、`~/.tuka/TUKA.md`）与项目级祖先 `AGENTS.md` / `TUKA.md` / `.tuka/TUKA.md`，无需重启。
+- **渐进式本地与内置 Skills**：自动发现用户与工作区下的 `.tuka/skills`、`.agents/skills`、`.codex/skills`（支持符号链接，遵循「项目 > 用户、`.tuka` > `.agents` > `.codex`」覆盖），仅注入名称与描述，按需加载正文与辅助资源。
 
-## 目录结构
+### 3. 上下文隔离的浏览器操控子代理（`browser_agent`）
+- **零弹窗复用现有已登录浏览器**：默认自动识别并连接正在运行的 **Microsoft Edge**（未安装时回退 **Google Chrome**）。首次启动自动生成 **Tuka Browser Bridge** MV3 扩展，加载后通过本地 Loopback CDP Relay 零弹窗直连现有登录态；亦支持远程调试端口 `--pin-tab` 与只读档案快照兜底。
+- **页内「我要接管」与标签页分组**：按任务意图划分语义化标签页组；扩展操控标签页时展示高亮边框与底部 **「我要接管」** 按钮，点击后立刻恢复手动输入并释放调试连接，父对话无缝保留上下文。
+- **完整可审计证据**：每次调用在独立隔离的 `tukad --automation-worker` 进程中运行，原生 ADK 子会话落盘 SQLite，运行日志与截图保存在 `<data_dir>/browser-runs/.../events.jsonl` 与 `screenshots/`，密钥绝不传入 worker。
 
-- `daemon/`：Go Google ADK Go v2 本地引擎（`tukad`，含 `browseragent`、`computeragent`、飞书长连接、定时任务等）
-- `desktop/`：Rust GPUI + `gpui-component` 桌面应用（`tuka`）
-- `computer-use/`：跨平台原生桌面操控引擎（`windows/` Rust `win-ctl`、`macos/` Swift `mac-ctl`，支持独立 CLI / Skill / MCP Server）
-- `builtin-skills/`：内置技能（`agent-browser`、`computer-use`）
-- `scripts/`：开发启动脚本与 Windows / macOS 打包脚本
+### 4. 后台优先的原生桌面电脑操控（`computer_agent`）
+- **跨平台原生控制器**：内置 Windows Rust 控制器 `win-ctl.exe`（Win32 / UI Automation / `PrintWindow` / Per-Monitor DPI v2）与 macOS Swift 控制器 `mac-ctl`（`AXUIElement` / `ScreenCaptureKit` / `CGEvent.postToPid`）。
+- **三层后台优先策略**：优先 **L1 UIA/AX 语义动作**与 **L2 窗口/进程后台事件**，不抢前台、不移鼠标；仅在自绘 GPU/Canvas 等必要场景下触发 **L3 短时激活并自动恢复原有焦点**。
+- **安全护栏**：强制显式指定目标窗口/应用，默认拦截 `1Password`、`Keychain Access`、`System Settings` 等敏感凭证应用，密码字段自动脱敏为 `<redacted>`。
+
+### 5. 飞书长连接、定时任务与本地长期记忆
+- **飞书 WebSocket 长连接**：无需公网域名与 Webhook，内网/家庭网络直连；未配对私聊默认拦截，在桌面端通过 **6 位配对码** 确认绑定后，即可通过飞书流式交互卡片与 `/new`、`/sessions`、`/model`、`/memory`、`/stop`、`/menu` 指令远程协作。
+- **本地定时任务**：支持每天、工作日与每周定时触发 Agent 任务，执行记录留存本地会话并同步推送至已绑定飞书私聊。
+- **可读可编辑的长期记忆**：以纯本地 Markdown 文件（`notes/*.md` + YAML Frontmatter）存储并受崩溃恢复 Redo 日志保护，后台自动提炼用户偏好与项目约定，桌面端与飞书私聊共享。
+
+### 6. 零外部依赖本地优先架构
+- **零 MySQL / 零对象存储依赖**：会话历史、项目配置、导航状态、飞书绑定与定时任务全部存储在单文件 SQLite（WAL 模式 `tuka.db`）；图片与附件采用 SHA-256 本地内容寻址存储（`tuka-media://<sha256>`），请求大模型时按需编码。
+- **Sidecar 安全托管**：桌面端自动拉起 `tukad`，通过随机空闲 Loopback 端口 + stdin 传入 32 字节随机 Bearer Token 握手，并监听父进程退出优雅回收。
+
+---
+
+## 界面预览
+
+### 深色主题工作台（含对话回滚与暗黑代码高亮）
+
+![Tuka 深色主题工作台](docs/images/workbench-dark.png)
+
+### 新建任务首页（快捷入口、工作区与分支上下文条）
+
+![Tuka 新建任务首页](docs/images/welcome-home.png)
+
+### 多模型与密钥管理（本机加密脱敏、一键切换默认模型）
+
+![Tuka 模型与密钥配置](docs/images/settings-models.png)
+
+### 飞书长连接安全配对 & 本地定时任务
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/images/settings-feishu.png" alt="飞书长连接与 6 位配对码">
+      <p align="center"><sub>飞书长连接：无需公网域名，6 位配对码保护本机安全边界</sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/settings-schedules.png" alt="定时任务管理">
+      <p align="center"><sub>本地定时任务：每天 / 工作日 / 每周调度，支持立即执行与飞书推送</sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Desktop["Tuka Desktop\n(Rust + GPUI)"] <-->|Loopback HTTP/SSE\n32B Bearer Token| Daemon["tukad Sidecar\n(Go ADK v2)"]
+    Feishu["飞书客户端"] <-->|WebSocket 长连接\n6 位配对码| Daemon
+    ExtAgent["外部 Coding Agent\n(Antigravity / Claude Code / Codex)"] -->|CLI / MCP| Daemon
+
+    Daemon <--> Storage[("SQLite WAL\nSHA-256 Media\nMarkdown Memory")]
+    Daemon -->|私有 stdio 隔离| BWorker["browser_agent Worker\n→ Browser Bridge / CDP → Edge/Chrome"]
+    Daemon -->|私有 stdio 隔离| CWorker["computer_agent Worker\n→ win-ctl / mac-ctl → 原生桌面应用"]
+```
+
+更完整的进程模型、多模型桥接栈、本地目录结构与签名机制请参阅 [docs/architecture.md](docs/architecture.md)。
+
+---
+
+## 快捷键一览
+
+| 功能 | Windows / Linux | macOS |
+| :--- | :--- | :--- |
+| 新建任务 | `Ctrl+N` | `⌘N` |
+| 搜索任务（展开侧栏） | `Ctrl+K` | `⌘K` |
+| 切换左侧项目栏 | `Ctrl+B` | `⌘B` |
+| 展开 / 收起右侧检视器 | `Ctrl+Alt+B` / `Ctrl+I` | `⌘⌥B` / `⌘I` |
+| 关闭右侧检视器 | `Ctrl+Shift+B` / 空闲 `Esc` | `⌘⇧B` / 空闲 `Esc` |
+| 后退 / 前进 | `Alt+Left` / `Alt+Right` | `⌘[` / `⌘]` |
+| 打开偏好设置 | `Ctrl+,` | `⌘,` |
+| 运行中排队 / 实时引导 / 换行 | `Enter` / `Ctrl+Enter` / `Shift+Enter` | `Enter` / `⌘Enter` / `Shift+Enter` |
+| 停止当前运行 | `Esc` | `Esc` |
+
+---
 
 ## 快速开始
 
+### 开发模式运行
+
 ```bash
+# macOS / Linux
 chmod +x scripts/dev.sh scripts/bundle-macos.sh
 ./scripts/dev.sh
 ```
 
-打包自包含 macOS 应用：
+```powershell
+# Windows (PowerShell)
+.\scripts\dev.ps1
+```
 
-打包脚本会构建并内置 ripgrep，文件搜索优先使用 `tukad` 同目录下的 `rg`，因此从 Finder 启动时无需 Homebrew PATH。脚本默认在用户登录钥匙串中自动创建并复用本地持久化签名证书（`Tuka Local Code Signing`，也可通过 `TUKA_CODESIGN_IDENTITY` 指定），避免 ad-hoc 重编译导致 macOS 辅助功能/屏幕录制等 TCC 权限每次失效。
+### 打包自包含应用
+
+#### macOS
+
+打包脚本会自动构建并内置 `rg`（从 Finder 启动无需 Homebrew PATH），并在登录钥匙串创建/复用持久化签名证书 `Tuka Local Code Signing`（指纹固定在 `~/Library/Application Support/Tuka/codesign-identity`，也可通过 `TUKA_CODESIGN_IDENTITY` 指定），避免重编译后 macOS 辅助功能/屏幕录制等 TCC 权限失效：
 
 ```bash
 ./scripts/bundle-macos.sh            # 生成 dist/Tuka.app
@@ -86,39 +160,101 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 open /Applications/Tuka.app
 ```
 
-Windows 打包与覆盖安装（在 Windows PowerShell 中运行）：
+#### Windows
+
+打包脚本内置固定版本 `rg.exe`、`tukad.exe` 与 `win-ctl.exe`，并在打包前自动执行无外部 ripgrep PATH 的文件搜索回归检查：
 
 ```powershell
 .\scripts\bundle-windows.ps1          # 生成 dist\Tuka
-.\scripts\bundle-windows.ps1 -Install # 同时安装并创建开始菜单快捷方式
+.\scripts\bundle-windows.ps1 -Install # 安装到本机并创建开始菜单快捷方式
 ```
 
-Windows 安装包同样内置固定版本的 `rg.exe`，与 `tukad.exe` 放在同一目录。打包时会运行无 ripgrep PATH 的文件搜索回归测试，并检查 `rg.exe` 在仅含 Windows 系统目录的 PATH 下能否执行；构建或检查失败会终止打包，不会继续覆盖安装。
+---
 
-## 验证
+## 外部 Agent 复用
+
+启动 Tuka 后，外部 Coding Agent（Antigravity、Claude Code、Codex 等）可直接复用本机 `tukad` 的浏览器与桌面操控子代理（共享模型配置、持久化会话、串行执行队列与中断机制）：
+
+### 1. 复用已登录浏览器（CLI & Skill）
+
+```powershell
+# Windows（macOS 请使用 /Applications/Tuka.app/Contents/MacOS/tukad）
+$tukad = Join-Path $env:LOCALAPPDATA 'Programs/Tuka/tukad.exe'
+& $tukad browser run --url 'https://example.com' --tab-group '页面核验' --task '读取页面标题并确认后停止'
+```
+
+将 [browser-use/SKILL.md](browser-use/SKILL.md) 放入 `~/.gemini/config/skills/tuka-browser/SKILL.md` 即可在 Antigravity 中直接调用。
+
+### 2. 复用原生桌面操控（CLI & MCP Server）
 
 ```bash
+tukad computer-use status
+tukad computer-use run --app Calculator --task '读取当前显示结果，不要点击或输入'
+```
+
+MCP 配置示例（`~/.gemini/config/mcp_config.json`，暴露 `computer_agent` 与 `computer_status`）：
+
+```json
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "/Applications/Tuka.app/Contents/MacOS/tukad",
+      "args": ["computer-use", "mcp"]
+    }
+  }
+}
+```
+
+Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行 `computer-use/install.ps1` 一键安装独立 Skill。详见 [docs/automation.md](docs/automation.md) 与 [computer-use/README.md](computer-use/README.md)。
+
+---
+
+## 专题文档
+
+| 文档 | 内容概览 |
+| :--- | :--- |
+| [工作台、规则体系与技能指南](docs/workbench-and-context.md) | 三栏工作台操作、Project 快照、排队与实时引导、`ask_user`、`AGENTS.md`/`TUKA.md` 与 Skills 覆盖规则、托盘与自启 |
+| [浏览器与桌面操控自动化指南](docs/automation.md) | `browser_agent`（Browser Bridge 安装、页内接管、证据日志）与 `computer_agent`（三层后台策略、安全护栏、外部 CLI/MCP） |
+| [飞书长连接、定时任务与长期记忆](docs/feishu-and-schedules.md) | 飞书机器人配对与斜杠命令、定时任务调度策略、Markdown 长期记忆格式与崩溃恢复机制 |
+| [系统架构、存储模型与打包签名](docs/architecture.md) | 进程架构、Sidecar 安全握手、多模型弹性重试栈、`<data_dir>` 目录结构、macOS/Windows 打包签名细节 |
+| [原生桌面控制器参考](computer-use/README.md) | `win-ctl`（Windows Rust）与 `mac-ctl`（macOS Swift）独立安装、CLI 命令与安全护栏 |
+| [Tuka Browser Skill](browser-use/SKILL.md) | 供外部 Agent 复用本机已登录 Edge 的 Skill 定义 |
+
+---
+
+## 目录结构
+
+- `daemon/`：Go Google ADK v2 本地引擎（`tukad`，含多模型适配、工具集、`browseragent`、`computeragent`、`usermemory`、`scheduletask`、飞书长连接等）
+- `desktop/`：Rust GPUI + `gpui-component` 跨平台原生桌面应用（`tuka`）
+- `computer-use/`：跨平台原生桌面操控引擎（`windows/` Rust `win-ctl`、`macos/` Swift `mac-ctl`，支持独立 CLI / Skill / MCP Server）
+- `browser-use/`：面向外部 Agent 的 Tuka 浏览器操控 Skill（`SKILL.md`）
+- `builtin-skills/`：内置技能（`agent-browser`、`computer-use`）
+- `docs/`：专题文档与实机界面截图（`docs/images/`）
+- `scripts/`：开发启动脚本、图标生成脚本与 Windows / macOS 自包含打包脚本
+
+---
+
+## 验证与测试
+
+```bash
+# Go 守护进程单元测试（macOS 如遇 /var 符号链接差异可加 TMPDIR=/private/tmp）
 cd daemon
 go test -gcflags="all=-N -l" ./...
+
+# Rust 桌面端单元测试
 cd ../desktop
 cargo test --offline
 ```
 
-macOS 如果临时目录经由 `/var` 符号链接导致已有路径断言失败，可使用 `TMPDIR=/private/tmp` 运行 Go 测试。
-
-### macOS 签名与辅助功能权限
-
-`./scripts/bundle-macos.sh` 使用持久的 `Tuka Local Code Signing` 证书，或显式指定的 `TUKA_CODESIGN_IDENTITY`。首次解析后将证书指纹固定在 `~/Library/Application Support/Tuka/codesign-identity`；证书/私钥缺失或身份变化时直接失败，不自动生成替代证书，也不降级为 ad-hoc 签名。
-
-App、`tukad`（含 worker）和 `mac-ctl` 保持固定标识符，打包时逐一检查 designated requirement 不依赖构建产物的 cdhash。重装应沿用同一证书和私钥、安装位置；更换机器需保留并恢复原签名身份。系统权限仍由 macOS 管理，签名检查不能代替实机授权验证。
-
-操控回归测试：
+操控与隔离回归测试：
 
 ```bash
 cd daemon
 go test -race -gcflags="all=-N -l" ./internal/agentworker ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
 node --test internal/browseragent/tests/control.test.cjs
 ```
+
+---
 
 ## 许可证
 

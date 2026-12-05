@@ -1,0 +1,170 @@
+# 系统架构、存储模型与打包签名指南
+
+本文档面向希望深入了解 Tuka 内部架构、多模型栈、零外部依赖本地存储、打包签名策略以及完整测试验证流程的开发者。
+
+---
+
+## 1. 整体架构
+
+Tuka 采用 **原生前端（Rust + GPUI） + 本地引擎 Sidecar（Go ADK v2） + 独立子代理 Worker** 的三层进程架构：
+
+```mermaid
+flowchart TB
+    subgraph Desktop["Tuka 桌面端 (Rust + GPUI / gpui-component)"]
+        UI["三栏工作台 / 检视器 / 偏好设置 / 系统托盘"]
+        SidecarMgr["SidecarManager (单实例锁 + 生命周期托管)"]
+    end
+
+    subgraph Daemon["tukad 本地引擎 (Go Google ADK v2)"]
+        HTTP["Loopback HTTP + SSE API\n(随机空闲端口 + 32B Bearer Token)"]
+        Models["多模型路由与弹性重试栈\nOpenAI / DeepSeek / Grok / Gemini"]
+        Tools["核心工具集\nFiles / rg / Shell / WebFetch / Search / ask_user"]
+        Feishu["飞书 WebSocket 长连接"]
+        Sched["定时任务调度器"]
+        Control["ControlRun 队列 & Relay"]
+    end
+
+    subgraph Storage["零外部依赖本地存储 (<data_dir>)"]
+        DB["SQLite WAL (sessions/tuka.db)\n会话 / 项目 / 导航 / 绑定 / 定时任务"]
+        Media["media/blobs/ (SHA-256 内容寻址)"]
+        Mem["memory/ (Markdown 笔记 + Redo Journal)"]
+        Evidence["browser-runs/ & computer-runs/\n(events.jsonl + screenshots/)"]
+    end
+
+    subgraph Workers["独立隔离 Worker (tukad --automation-worker)"]
+        BA["browser_agent + agent-browser\n→ Browser Bridge MV3 / CDP → Edge/Chrome"]
+        CA["computer_agent\n→ win-ctl (Rust) / mac-ctl (Swift)"]
+    end
+
+    Ext["外部 Coding Agent\n(Antigravity / Claude Code / Codex)"]
+
+    UI <--> HTTP
+    SidecarMgr -- "stdin 传 32B Token & 监控父进程退出" --> Daemon
+    HTTP --> Models & Tools & Control
+    Daemon <--> DB & Media & Mem & Evidence
+    Feishu <--> HTTP
+    Sched --> HTTP
+    Control -- "私有 stdio 通道 (无 API Key)" --> BA & CA
+    Ext -- "tukad browser run / tukad computer-use run|mcp" --> HTTP
+```
+
+### Sidecar 安全握手与单实例保护
+
+- **单实例文件锁**：桌面端通过 `<data_dir>/desktop.lock` 持有 OS 级独占锁（并写入 `desktop.pid`），重复启动会自动激活已有窗口；开发调试时可通过指定独立 `TUKA_DATA_DIR` 或 `TUKA_ALLOW_MULTI_INSTANCE=1` 并行运行。
+- **随机端口与 stdin Token 握手**：桌面端拉起 `tukad` 时传入 `--addr 127.0.0.1:0 --token-stdin --watch-stdin`，通过 stdin 写入 32 字节随机十六进制 Bearer Token，由 `tukad` 在 stdout 返回实际监听地址；当桌面端退出导致 stdin 关闭时，`tukad` 自动优雅退出。
+- **子进程凭据隔离**：本地 Shell 工具与 `--automation-worker` 均不会接收模型 API Key 或 Daemon Bearer Token。
+
+---
+
+## 2. 多模型引擎与弹性上下文
+
+Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/models.go` 中构建统一模型栈：
+
+| Provider | 协议 / 接入方式 | 特色能力 |
+| :--- | :--- | :--- |
+| **OpenAI** | Responses API | 支持自定义 `BaseURL`、高思考级别、上下文自动压缩 |
+| **DeepSeek** | Responses 兼容接口 | 支持独立配置 `VisionModel` 处理多模态图片理解，自动桥接联网搜索模型 |
+| **Grok (xAI)** | Responses API | 内置原生 Hosted Web Search，支持高上下文预算 |
+| **Google Gemini** | Vertex AI（API Key / GCP ADC / 服务账号 JSON）或 Google AI Studio | 支持 Thought Signatures 保留、原生 Web Search、超大上下文窗口 |
+
+- **专用桥接通道**：同一 Provider 自动派生 5 条专用 LLM 通道——主对话（`ThinkingHigh`）、辅助标题/压缩（`ThinkingOff`）、长期记忆提炼（`ThinkingMedium`）、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。
+- **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
+- **上下文压缩（Compaction）**：基于 ADK 尾留压缩策略（默认 `triggerRatio = 0.80`、`eventRetentionSize = 10`），在长开发任务中自动压缩早期上下文并保留最近关键事件。
+- **可选可观测性（Telemetry）**：支持通过环境变量或 `config.json` 的 `telemetry` 字段开启 OpenTelemetry / APMPlus OTLP 上报，记录 LLM Span 与 Token 指标。
+
+---
+
+## 3. 本地数据目录结构（`<data_dir>`）
+
+Tuka **零 MySQL 依赖、零对象存储 / media-gateway 依赖**，全部状态存储在用户本地应用数据目录（优先级：`TUKA_DATA_DIR` > 系统配置目录 `tuka` > `~/.tuka`）：
+
+```text
+<data_dir>/
+├── config.json                  # 本地配置与密钥（Unix 0600，界面返回脱敏视图）
+├── desktop-ui.json              # 桌面端主题、侧栏/检视器开关与窗口位置记忆
+├── desktop.lock / desktop.pid   # 单实例进程锁
+├── computer-endpoint.json       # Loopback 地址与令牌（供外部 CLI/MCP 动态发现，0600）
+├── browser-extension/           # 自动生成的 Tuka Browser Bridge MV3 扩展（含本地令牌）
+├── sessions/
+│   └── tuka.db                  # SQLite WAL 主数据库（会话、项目、导航、配对、定时任务、媒体索引）
+├── media/
+│   └── blobs/                   # SHA-256 内容寻址附件存储（会话中仅存 tuka-media://<sha256>）
+├── memory/                      # 本地长期记忆 Markdown 文件与崩溃恢复 Redo 日志
+├── browser-runs/                # 浏览器子代理独立运行证据（events.jsonl + screenshots/）
+├── computer-runs/               # 桌面操控子代理独立运行证据（events.jsonl + screenshots/）
+└── logs/                        # tukad.log 与崩溃日志
+```
+
+> 图片与文档附件落盘为 `media/blobs/<sha256>`，SQLite 会话中仅引用 `tuka-media://<sha256>`，仅在发送给大模型时按需实时编码为 Base64 Data URI，避免数据库体积膨胀。
+
+---
+
+## 4. 打包、内置工具与平台签名
+
+### macOS 自包含应用与持久签名
+
+```bash
+./scripts/bundle-macos.sh            # 生成 dist/Tuka.app
+./scripts/bundle-macos.sh --install  # 生成并安装到 /Applications/Tuka.app
+open /Applications/Tuka.app
+```
+
+- **内置 ripgrep（`rg`）**：打包脚本会构建并内置 `rg` 至与 `tukad` 同目录，文件搜索优先使用同目录 `rg`，因此从 Finder 直接启动时无需依赖 Homebrew `PATH`。
+- **持久化本地签名证书**：
+  - 默认在用户登录钥匙串中创建并复用名为 `Tuka Local Code Signing` 的证书（也可通过环境变量 `TUKA_CODESIGN_IDENTITY` 指定）。
+  - 首次解析后，脚本会将证书指纹固定记录在 `~/Library/Application Support/Tuka/codesign-identity`。若后续证书或私钥缺失、或签名身份发生变化，打包会**直接失败**，不会静默生成替代证书，也不会降级为 ad-hoc 签名——从而避免重装应用后 macOS「辅助功能」「屏幕录制」等 TCC 权限反复失效。
+  - App、`tukad`（含 worker）与 `mac-ctl` 均保持固定标识符，打包时逐一检查 designated requirement 不依赖构建产物 `cdhash`。重装请沿用同一证书与安装位置，迁移机器时需导出并恢复原签名身份（系统权限仍由 macOS TCC 管理，签名校验不能代替实机授权验证）。
+
+### Windows 自包含打包与最小 PATH 校验
+
+```powershell
+.\scripts\bundle-windows.ps1          # 生成 dist\Tuka
+.\scripts\bundle-windows.ps1 -Install # 覆盖安装到 %LOCALAPPDATA%\Programs\Tuka 并创建开始菜单快捷方式
+```
+
+- 安装包自包含 `tuka.exe`、`tukad.exe`、`win-ctl.exe`、固定版本 `rg.exe` 及 `builtin-skills/`。
+- 打包阶段会自动运行**无外部 ripgrep PATH** 的文件搜索回归测试，并校验 `rg.exe` 在仅包含 Windows 系统目录的最小 `PATH` 下可正常执行；任意构建或校验失败都会立即终止打包，不会继续覆盖现有安装。
+
+---
+
+## 5. 开发调试与回归验证
+
+### 本地开发启动
+
+```bash
+# macOS / Linux
+chmod +x scripts/dev.sh scripts/bundle-macos.sh
+./scripts/dev.sh
+```
+
+```powershell
+# Windows
+.\scripts\dev.ps1
+```
+
+### 单元测试与操控回归测试
+
+```bash
+# 1. Go 守护进程全量单元测试
+cd daemon
+go test -gcflags="all=-N -l" ./...
+
+# 2. Rust 桌面端单元测试
+cd ../desktop
+cargo test --offline
+```
+
+> macOS 下若临时目录经过 `/var` 符号链接导致部分路径断言失败，可附带 `TMPDIR=/private/tmp` 运行 Go 测试。
+
+```bash
+# 3. 浏览器 / 桌面操控、worker 隔离与控制权回归测试（含竞态检测 + 扩展单测）
+cd daemon
+go test -race -gcflags="all=-N -l" \
+  ./internal/agentworker \
+  ./internal/controlrun \
+  ./internal/browseragent \
+  ./internal/computeragent \
+  ./internal/api \
+  ./internal/harness
+node --test internal/browseragent/tests/control.test.cjs
+```
