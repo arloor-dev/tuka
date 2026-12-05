@@ -28,11 +28,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Minimal monochrome Tuka silhouette SVG for Antigravity-style chrome & empty emblem.
-const TUKA_MARK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <path fill-rule="evenodd" d="M10 51c5-7 7-14 8-23 1-9 6-15 15-15h10c9 0 15 7 15 17v5c-4-4-8-6-14-6h-5v3c0 11-8 19-20 19h-9zm19-32.2a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4z" fill="currentColor"/>
-</svg>"#;
-
 #[cfg(target_os = "macos")]
 gpui::actions!(tuka, [QuitTuka]);
 
@@ -41,7 +36,6 @@ struct TukaAssets;
 impl AssetSource for TukaAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match path {
-            "tuka/mark.svg" => Ok(Some(Cow::Borrowed(TUKA_MARK_SVG))),
             "tuka/logo.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/tuka.svg")))),
             _ => gpui_kit_assets::AllAssets.load(path),
         }
@@ -49,7 +43,7 @@ impl AssetSource for TukaAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         if path == "tuka" {
-            return Ok(vec!["tuka/mark.svg".into(), "tuka/logo.svg".into()]);
+            return Ok(vec!["tuka/logo.svg".into()]);
         }
         gpui_kit_assets::AllAssets.list(path)
     }

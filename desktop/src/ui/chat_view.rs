@@ -13,7 +13,7 @@ use crate::ui::selectable_text::selectable_text;
 use gpui::Window;
 use gpui::{
     AnyElement, App, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Role,
-    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px, svg,
+    SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px,
 };
 use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -543,29 +543,13 @@ pub fn render_empty_workbench(
         .mx_auto()
         .items_center()
         .gap_6()
-        // Centered luminous Tuka emblem badge + calm studio greeting
+        // Centered Tuka emblem + calm studio greeting
         .child(
             v_flex()
                 .items_center()
                 .gap_3()
                 .pb_1()
-                .child(
-                    h_flex()
-                        .size(px(54.))
-                        .justify_center()
-                        .items_center()
-                        .rounded(px(16.))
-                        .bg(theme.popover)
-                        .border_1()
-                        .border_color(card_border)
-                        .shadow_sm()
-                        .child(
-                            svg()
-                                .path("tuka/mark.svg")
-                                .size(px(28.))
-                                .text_color(theme.foreground.opacity(0.88)),
-                        ),
-                )
+                .child(img("tuka/logo.svg").size(px(54.)).flex_shrink_0())
                 .child(
                     a11y_heading("empty-workbench-title", 1, "你好，今天想构建什么？")
                         .text_size(px(28.))
