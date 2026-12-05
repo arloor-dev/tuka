@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -19,7 +18,7 @@ import (
 
 func computerCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: tukad computer-use <run|mcp|status|takeover|resume> [flags]")
+		return errors.New("usage: tukad computer-use <run|mcp|status> [flags]")
 	}
 	command := args[0]
 	flags := flag.NewFlagSet("computer-use "+command, flag.ContinueOnError)
@@ -28,13 +27,11 @@ func computerCommand(args []string) error {
 	flags.StringVar(&c.URL, "url", os.Getenv("TUKA_DAEMON_URL"), "Explicit loopback daemon URL (requires TUKA_DAEMON_TOKEN)")
 	var input computerclient.TaskInput
 	var window uint64
-	var runID string
 	flags.StringVar(&input.Task, "task", "", "Desktop task including completion criteria")
 	flags.StringVar(&input.App, "app", "", "Target application")
 	flags.StringVar(&input.Title, "title", "", "Target window title")
 	flags.StringVar(&input.Model, "model", "", "Configured daemon model ID")
 	flags.Uint64Var(&window, "window", 0, "Target window ID")
-	flags.StringVar(&runID, "run-id", "", "Control run ID from status")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -58,13 +55,6 @@ func computerCommand(args []string) error {
 		output, err = c.Run(ctx, input)
 	case "status":
 		err = c.Do(ctx, http.MethodGet, "/api/chat/control-runs", nil, &output)
-	case "takeover":
-		if runID == "" {
-			return errors.New("--run-id is required")
-		}
-		err = c.Do(ctx, http.MethodPost, "/api/chat/control-runs/"+url.PathEscape(runID)+"/takeover", struct{}{}, &output)
-	case "resume":
-		err = c.Do(ctx, http.MethodPost, "/api/chat/control-runs/resume", struct{}{}, &output)
 	default:
 		return fmt.Errorf("unknown computer-use command: %s", command)
 	}

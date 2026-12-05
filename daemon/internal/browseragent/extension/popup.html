@@ -15,9 +15,6 @@
       --accent: #795633;
       --success-bg: #e2eee3;
       --success: #276041;
-      --warning-bg: #f8e9d2;
-      --warning-hover: #f2d9b7;
-      --warning: #733d14;
       --danger: #9e2d27;
     }
     @media (prefers-color-scheme: dark) {
@@ -31,9 +28,6 @@
         --accent: #aa8158;
         --success-bg: #203e2f;
         --success: #a2d6b2;
-        --warning-bg: #472e1d;
-        --warning-hover: #5b3b23;
-        --warning: #ffd3a5;
         --danger: #ffa7a2;
       }
     }
@@ -158,14 +152,6 @@
     button:hover {
       background: var(--hover);
     }
-    button.takeover {
-      background: var(--warning-bg);
-      border-color: var(--warning);
-      color: var(--warning);
-    }
-    button.takeover:hover {
-      background: var(--warning-hover);
-    }
     button:focus-visible, .switch input:focus-visible + .slider {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
@@ -208,7 +194,6 @@
   <div id="hint" class="hint" role="status"></div>
   <div id="err" class="err" role="alert"></div>
   <div class="actions">
-    <button id="takeover" class="takeover" disabled>我要接管，停止 Agent 操作</button>
     <button id="preview">在当前页预览虚拟鼠标</button>
     <button id="reconnect">重新连接 Tuka</button>
   </div>

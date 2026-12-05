@@ -20,7 +20,7 @@ import (
 )
 
 func TestComputerInterruptedSessionSurvivesRestart(t *testing.T) {
-	for _, name := range []string{"call_limit", "cancelled", "takeover"} {
+	for _, name := range []string{"call_limit", "cancelled"} {
 		cancelRun := name != "call_limit"
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -40,11 +40,7 @@ func TestComputerInterruptedSessionSurvivesRestart(t *testing.T) {
 			manager := NewManager(ManagerConfig{goos: "windows", ControlBin: bin, runCLICommandFn: func(ctx context.Context, _ string, _ []string) (cliExecResult, error) {
 				commands++
 				if cancelRun {
-					if name == "takeover" {
-						controls.TakeoverActive()
-					} else {
-						cancel()
-					}
+					cancel()
 					if ctx.Err() == nil {
 						t.Error("desktop command did not receive cancellation")
 					}
@@ -75,11 +71,8 @@ func TestComputerInterruptedSessionSurvivesRestart(t *testing.T) {
 				}
 			}
 			runs := controls.Snapshot("user").Runs
-			if len(runs) != 1 || runs[0].Status != map[string]string{"call_limit": "partial", "cancelled": "cancelled", "takeover": "handed_over"}[name] {
+			if len(runs) != 1 || runs[0].Status != map[string]string{"call_limit": "partial", "cancelled": "cancelled"}[name] {
 				t.Fatalf("unexpected control run state: %+v", runs)
-			}
-			if name == "takeover" && ctx.Err() != nil {
-				t.Fatal("takeover cancelled the parent conversation")
 			}
 			wantModels := 2
 			wantStatus := "partial"

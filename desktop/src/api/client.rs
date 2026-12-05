@@ -431,28 +431,15 @@ impl ApiClient {
         Ok(SteerRunOutcome::Queued(wrapped.steer))
     }
 
-    pub async fn control_runs(&self) -> Result<Value> {
-        Self::check_json(
+    pub async fn browser_bridge_connected(&self) -> Result<Option<bool>> {
+        let snapshot: Value = Self::check_json(
             self.request(Method::GET, "/api/chat/control-runs")
                 .timeout(std::time::Duration::from_secs(3))
                 .send()
                 .await?,
         )
-        .await
-    }
-
-    pub async fn control_action(&self, run_id: Option<&str>) -> Result<Value> {
-        let path = match run_id {
-            Some(id) => format!("/api/chat/control-runs/{}/takeover", url_encode(id)),
-            None => "/api/chat/control-runs/resume".to_string(),
-        };
-        Self::check_json(
-            self.request(Method::POST, &path)
-                .timeout(std::time::Duration::from_secs(12))
-                .send()
-                .await?,
-        )
-        .await
+        .await?;
+        Ok(snapshot["browserBridgeConnected"].as_bool())
     }
 
     pub async fn cancel_run(&self, session_id: &str) -> Result<()> {

@@ -37,7 +37,7 @@ Both `mac-ctl` and `win-ctl` return compact text for agents, with window IDs sho
 
 ## Important rules
 
-- For web pages and browser workflows, prefer `browser_agent` instead of `computer_agent`.
+- For web pages and browser workflows, use `browser_agent`. To stop a desktop task, cancel the current request in Tuka.
 - For scrolling tasks, identify the specific pane and require the subagent to verify visible rows or scrollbar movement after a small trial. On macOS and Windows, use `--direction up|down|left|right --amount 120`; the controller maps platform-specific direction and sends a complete continuous gesture on macOS. Amount uses pixels on macOS and wheel units on Windows (120 per notch, maximum 32767). Do not calculate signs or invert for Natural scrolling/Mos. An `ok` dispatch is not proof that the pane moved. Keep the user's scrolling preferences and utilities unchanged.
 - Do **not** invoke `win-ctl` or `mac-ctl` directly in the main agent's `shell` for routine desktop automation—delegate to `computer_agent` so snapshots and visual loops stay isolated.
 - Sensitive system/security/password apps (Windows Settings, Windows Security, UAC, Keychain, 1Password, Bitwarden, etc.) are blocked by default. Never attempt to bypass authentication, UAC, or CAPTCHAs.

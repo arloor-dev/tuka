@@ -1,8 +1,6 @@
 // Tuka Browser Bridge - Virtual Cursor & Agent Control Visual Overlay
 // Injected into attached tabs (isolated world) via chrome.debugger.
-// Uses a closed Shadow DOM mounted on document.documentElement with
-// pointer-events: none + aria-hidden="true" + inert so it never interferes
-// with page DOM, CSS, React/Vue hydration, accessibility snapshots, or clicks.
+// The visuals are pointer-transparent. Only the handover button is hit-testable.
 (() => {
   const HOST_ATTR = "data-tuka-cursor-overlay";
   const FAVICON_ATTR = "data-tuka-takeover-favicon";
@@ -15,6 +13,13 @@
   const IDLE_AFTER_MS = 4500;
   const LABEL_RESET_MS = 1400;
   const HIGHLIGHT_FADE_MS = 460;
+  const INPUT_BYPASS_TTL_MS = 1500;
+  const INPUT_EVENTS = [
+    "pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "auxclick", "contextmenu",
+    "wheel", "touchstart", "touchmove", "touchend",
+    "keydown", "keypress", "keyup", "beforeinput", "input",
+  ];
+  const INPUT_LISTENER_OPTIONS = { capture: true, passive: false };
 
   // Crisp 32x32 SVG favicon signifying active Tuka browser agent takeover:
   // Indigo-violet badge + white agent pointer cursor + emerald live status dot.
@@ -36,6 +41,7 @@
     existing.ping();
     return true;
   }
+  if (existing) existing.destroy(true);
 
   // Clean up any stale host node from an earlier context.
   try {
@@ -49,13 +55,6 @@
 
   const host = document.createElement("div");
   host.setAttribute(HOST_ATTR, "1");
-  host.setAttribute("aria-hidden", "true");
-  host.setAttribute("role", "presentation");
-  try {
-    host.inert = true;
-  } catch (_) {
-    host.setAttribute("inert", "");
-  }
   host.style.cssText = [
     "all: initial",
     "position: fixed",
@@ -318,6 +317,52 @@
       color: #f8fafc;
     }
 
+    .tuka-root.is-cursor-hidden :is(.tuka-cursor, .tuka-ripples, .tuka-highlight) {
+      display: none;
+    }
+
+    .tuka-handover {
+      position: fixed;
+      bottom: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 4px 4px 10px;
+      border: 1px solid rgba(165, 180, 252, 0.45);
+      border-radius: 999px;
+      background: #17213a;
+      box-shadow: 0 3px 14px rgba(15, 23, 42, 0.32);
+      color: #f8fafc;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .tuka-handover[hidden] {
+      display: none;
+    }
+
+    .tuka-handover-button {
+      pointer-events: auto;
+      cursor: pointer;
+      font: inherit;
+      font-weight: 600;
+      color: #eef2ff;
+      padding: 5px 10px;
+      border: 0;
+      border-radius: 999px;
+      background: #4338ca;
+    }
+
+    .tuka-handover-button:is(:hover, :focus-visible) {
+      background: #4f46e5;
+    }
+
+    .tuka-handover-button:disabled {
+      cursor: default;
+    }
+
     @media (prefers-reduced-motion: reduce) {
       .tuka-frame, .tuka-dot {
         animation: none !important;
@@ -384,6 +429,26 @@
   root.appendChild(highlight);
   root.appendChild(ripples);
   root.appendChild(cursor);
+  for (const visual of [frame, highlight, ripples, cursor]) {
+    visual.setAttribute("aria-hidden", "true");
+  }
+
+  const handover = document.createElement("div");
+  handover.className = "tuka-handover";
+  handover.hidden = true;
+  const handoverDot = document.createElement("span");
+  handoverDot.className = "tuka-dot";
+  handoverDot.setAttribute("aria-hidden", "true");
+  const handoverStatus = document.createElement("span");
+  handoverStatus.textContent = "Agent 操作中";
+  const handoverButton = document.createElement("button");
+  handoverButton.className = "tuka-handover-button";
+  handoverButton.type = "button";
+  handoverButton.textContent = "我要接管";
+  handover.appendChild(handoverDot);
+  handover.appendChild(handoverStatus);
+  handover.appendChild(handoverButton);
+  root.appendChild(handover);
 
   shadow.appendChild(style);
   shadow.appendChild(root);
@@ -398,15 +463,61 @@
   let highlightTimer = null;
   let demoTimers = [];
   let destroyed = false;
-  let cursorVisible = true;
-  let screenshotHidden = false;
+  let inputShield = false;
+  let inputBypass = false;
+  let inputBypassTimer = null;
+  let handoverPending = false;
+  let handoverNudge = null;
   let faviconActive = false;
   let faviconObserver = null;
   let faviconRestoreTimer = null;
 
-  function syncHostVisibility() {
-    host.style.visibility = !cursorVisible || screenshotHidden ? "hidden" : "";
+  function filterUserInput(event) {
+    if (event.isTrusted !== true || inputBypass || event.composedPath().includes(host)) {
+      // Closed shadow roots retarget the button to the host outside the shadow.
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    if (!handoverNudge || handoverNudge.playState === "finished") {
+      handoverNudge = handoverButton.animate(
+        [{ backgroundColor: "#4338ca" }, { backgroundColor: "#6366f1", offset: 0.4 }, { backgroundColor: "#4338ca" }],
+        { duration: 320, easing: "ease-out" }
+      );
+    }
   }
+
+  function setInputShield(active) {
+    active = Boolean(active) && !destroyed && !handoverPending;
+    if (active !== inputShield) {
+      for (const type of INPUT_EVENTS) {
+        if (active) window.addEventListener(type, filterUserInput, INPUT_LISTENER_OPTIONS);
+        else window.removeEventListener(type, filterUserInput, INPUT_LISTENER_OPTIONS);
+      }
+      inputShield = active;
+    }
+    handover.hidden = !active && !handoverPending;
+    return true;
+  }
+
+  function setInputBypass(active) {
+    clearTimeout(inputBypassTimer);
+    inputBypass = Boolean(active);
+    inputBypassTimer = inputBypass ? setTimeout(() => setInputBypass(false), INPUT_BYPASS_TTL_MS) : null;
+    return true;
+  }
+
+  handoverButton.addEventListener("click", (event) => {
+    if (!event.isTrusted || !inputShield || handoverPending) return;
+    event.stopPropagation();
+    handoverPending = true;
+    setInputShield(false);
+    setInputBypass(false);
+    handoverButton.textContent = "正在接管…";
+    handoverButton.disabled = true;
+    globalThis.__tukaRequestHandover("takeover");
+  });
 
   function isIconLinkElement(node) {
     if (!node || node.nodeType !== 1 || node.tagName !== "LINK") {
@@ -882,15 +993,14 @@
 
   function setScreenshotHidden(hidden) {
     if (destroyed) return false;
-    screenshotHidden = Boolean(hidden);
-    syncHostVisibility();
+    if (hidden) host.style.setProperty("display", "none", "important");
+    else host.style.removeProperty("display");
     return true;
   }
 
   function setCursorVisible(visible) {
     if (destroyed) return false;
-    cursorVisible = Boolean(visible);
-    syncHostVisibility();
+    root.classList.toggle("is-cursor-hidden", !visible);
     return true;
   }
 
@@ -901,7 +1011,7 @@
   }
 
   function runDemo() {
-    if (destroyed) return false;
+    if (destroyed || inputShield || handoverPending) return false;
     demoTimers.forEach((t) => clearTimeout(t));
     demoTimers = [];
     markActive();
@@ -950,6 +1060,11 @@
   function destroy(immediate) {
     if (destroyed) return true;
     destroyed = true;
+    handoverPending = false;
+    setInputShield(false);
+    setInputBypass(false);
+    handoverNudge?.cancel();
+    window.removeEventListener("pagehide", handlePageHide);
     restoreFavicon();
     if (idleTimer !== null) clearTimeout(idleTimer);
     if (labelTimer !== null) clearTimeout(labelTimer);
@@ -977,7 +1092,11 @@
     }
   }, WATCHDOG_CHECK_MS);
 
-  window.addEventListener("pagehide", () => destroy(true), { once: true });
+  function handlePageHide() {
+    destroy(true);
+  }
+
+  window.addEventListener("pagehide", handlePageHide, { once: true });
 
   const api = {
     isConnected: () => !destroyed && host.isConnected,
@@ -990,6 +1109,8 @@
     navigate,
     setScreenshotHidden,
     setCursorVisible,
+    setInputShield,
+    setInputBypass,
     applyTakeoverFavicon,
     restoreFavicon,
     runDemo,

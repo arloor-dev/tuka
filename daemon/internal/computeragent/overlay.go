@@ -276,7 +276,7 @@ func (s *overlaySession) KeepStatus(ctx context.Context, app string) {
 	if err != nil {
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{"action": "status", "app": app, "label": "Agent 操作中 · 请勿操作此窗口 · 接管请打开 Tuka", "background": true})
+	payload, _ := json.Marshal(map[string]any{"action": "status", "app": app, "label": "Agent 操作中", "background": true})
 	_, _ = conn.Write(payload)
 	go func() {
 		defer conn.Close()

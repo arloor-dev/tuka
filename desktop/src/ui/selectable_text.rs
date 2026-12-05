@@ -296,8 +296,8 @@ impl Element for SelectableRichText {
 
     fn paint(
         &mut self,
-        global_id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
+        _global_id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
         hitbox: &mut Self::PrepaintState,
@@ -324,19 +324,16 @@ impl Element for SelectableRichText {
         let color = self
             .selection_color
             .unwrap_or_else(|| cx.theme().selection);
+        // Keep inline code backgrounds beneath the selection and glyphs above it.
+        layout
+            .paint_background(window, cx)
+            .expect("text layout has been prepainted");
         for range in projection.ranges().iter().flatten().cloned() {
             Self::paint_selection(&layout, range, color, window);
         }
-
-        self.styled_text.paint(
-            global_id,
-            inspector_id,
-            bounds,
-            &mut (),
-            &mut (),
-            window,
-            cx,
-        );
+        layout
+            .paint_foreground(window, cx)
+            .expect("text layout has been prepainted");
 
         let hovered_url = hitbox
             .is_hovered(window)

@@ -33,6 +33,8 @@ const RECONNECT_MIN_MS = 500;
 const RECONNECT_MAX_MS = 5000;
 const VIRTUAL_CURSOR_STORAGE_KEY = "virtualCursorEnabled";
 const DEMO_DURATION_MS = 2600;
+const OVERLAY_WORLD = "tuka-virtual-cursor";
+const HANDOVER_BINDING = "__tukaRequestHandover";
 
 const SAFE_KEY_LABELS = Object.freeze({
   Enter: "↵ Enter",
@@ -65,36 +67,60 @@ let sessionSeq = 0;
 let clientGeneration = 0;
 let virtualCursorEnabled = true;
 let cachedOverlayScript = null;
-// Authoritative takeover state controlled by Tuka relay ("takeover_state").
-// Before a relay ever sends takeover_state, fall back to active-while-attached.
-let relayControlsTakeover = false;
 let takeoverActive = false;
 let controlAllowed = true;
-let controlRevocationConfirmed = false;
+let activeControlLease = "";
+let controlRevocation = null;
 const controlOperations = new Set();
 const debuggerOperations = new Set();
 const unconfirmedDetachTabs = new Set();
-async function changeControlLease(allow) {
-  controlRevocationConfirmed = false;
-  if (allow) { controlAllowed = true; return; }
+async function changeControlLease(allow, leaseId = "") {
+  if (allow) {
+    if (controlRevocation) await controlRevocation;
+    if (!controlAllowed && (attachedTabs.size || unconfirmedDetachTabs.size
+        || controlOperations.size || debuggerOperations.size || pendingAttaches.size)) {
+      await changeControlLease(false);
+    }
+    activeControlLease = leaseId;
+    controlAllowed = true;
+    return;
+  }
+  if (controlRevocation) return controlRevocation;
   controlAllowed = false;
+  activeControlLease = "";
+  takeoverActive = false;
   clientGeneration++;
-  // Raw debugger promises remain tracked when their timeout wrappers expire.
-  await withTimeout(Promise.allSettled([...controlOperations, ...debuggerOperations, ...tabInputQueues.values(), ...pendingAttaches.values()]), 8000, "停止浏览器操作");
-  await enqueueLifecycle(async () => {
-    const tabs = new Set([...attachedTabs, ...unconfirmedDetachTabs]);
-    await detachAllTabsLocked(tabs);
-    const targets = await chrome.debugger.getTargets();
-    const stillAttached = new Set(targets.filter(target => target.attached).map(target => target.tabId));
-    for (const tabId of tabs) {
-      if (stillAttached.has(tabId)) unconfirmedDetachTabs.add(tabId);
-      else unconfirmedDetachTabs.delete(tabId);
-    }
-    if (unconfirmedDetachTabs.size > 0) {
-      throw new Error("浏览器调试连接尚未释放");
-    }
-  });
-  controlRevocationConfirmed = true;
+  controlRevocation = (async () => {
+    // Raw debugger promises remain tracked when their timeout wrappers expire.
+    await withTimeout(Promise.allSettled([...controlOperations, ...debuggerOperations, ...tabInputQueues.values(), ...pendingAttaches.values()]), 8000, "停止浏览器操作");
+    await enqueueLifecycle(async () => {
+      await detachAllTabsLocked(unconfirmedDetachTabs);
+      if (unconfirmedDetachTabs.size === 0) return;
+      const targets = await chrome.debugger.getTargets();
+      const stillAttached = new Set(targets.filter(target => target.attached).map(target => target.tabId));
+      for (const tabId of unconfirmedDetachTabs) {
+        if (!stillAttached.has(tabId)) unconfirmedDetachTabs.delete(tabId);
+      }
+      if (unconfirmedDetachTabs.size > 0) throw new Error("浏览器调试连接尚未释放");
+    });
+  })();
+  try {
+    await controlRevocation;
+  } finally {
+    controlRevocation = null;
+  }
+}
+
+async function handoverFromPage() {
+  const socket = ws;
+  const leaseId = activeControlLease;
+  let error;
+  try {
+    await changeControlLease(false);
+  } catch (err) {
+    error = String(err.message || err);
+  }
+  if (ws === socket) sendJSON({ type: "human_takeover", id: leaseId, error });
 }
 
 // Serializes client reset / attach / detach transitions so a transient probe
@@ -155,8 +181,10 @@ function enqueueLifecycle(fn) {
   return next;
 }
 
-function sendDebuggerCommand(tabId, method, params = {}, timeoutMs = DEBUGGER_COMMAND_TIMEOUT_MS, cleanup = false) {
-  if (!controlAllowed && !cleanup) return Promise.reject(new Error("用户已接管，浏览器控制权限已撤销"));
+function sendDebuggerCommand(tabId, method, params = {}, timeoutMs = DEBUGGER_COMMAND_TIMEOUT_MS, allowWithoutControl = false) {
+  if (!controlAllowed && !allowWithoutControl) {
+    return Promise.reject(new Error("用户已接管，浏览器控制权限已撤销"));
+  }
   const pending = chrome.debugger.sendCommand({ tabId }, method, params || {});
   debuggerOperations.add(pending);
   pending.then(() => debuggerOperations.delete(pending), () => debuggerOperations.delete(pending));
@@ -660,6 +688,7 @@ function getTabOverlayState(tabId) {
     st = {
       contextId: null,
       injected: false,
+      handoverContextId: null,
       lastX: null,
       lastY: null,
       glideArriveAt: 0,
@@ -725,13 +754,11 @@ function isTabDebuggerActive(tabId) {
 }
 
 function isTakeoverVisualActive(tabId) {
-  if (demoAttachedTabs.has(tabId)) {
-    return true;
-  }
-  if (!attachedTabs.has(tabId)) {
-    return false;
-  }
-  return relayControlsTakeover ? takeoverActive : true;
+  return demoAttachedTabs.has(tabId) || isPageHandoverActive(tabId);
+}
+
+function isPageHandoverActive(tabId) {
+  return controlAllowed && takeoverActive && attachedTabs.has(tabId) && !demoAttachedTabs.has(tabId);
 }
 
 async function getTabFallbackFaviconUrl(tabId) {
@@ -773,9 +800,10 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
       if (!isTabDebuggerActive(tabId) || (!allowWhenDisabled && !isTakeoverVisualActive(tabId))) {
         return null;
       }
+      const isPreview = allowWhenDisabled && demoAttachedTabs.has(tabId);
       let contextId = forceReinject ? null : st.contextId;
       if (contextId === null) {
-        const tree = await sendDebuggerCommand(tabId, "Page.getFrameTree", {}, OVERLAY_COMMAND_TIMEOUT_MS);
+        const tree = await sendDebuggerCommand(tabId, "Page.getFrameTree", {}, OVERLAY_COMMAND_TIMEOUT_MS, isPreview);
         const frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
         if (!frameId) {
           return null;
@@ -785,10 +813,10 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
           "Page.createIsolatedWorld",
           {
             frameId,
-            worldName: "tuka-virtual-cursor",
+            worldName: OVERLAY_WORLD,
             grantUniveralAccess: false,
           },
-          OVERLAY_COMMAND_TIMEOUT_MS
+          OVERLAY_COMMAND_TIMEOUT_MS, isPreview
         );
         if (!world || typeof world.executionContextId !== "number") {
           return null;
@@ -796,6 +824,17 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
         contextId = world.executionContextId;
       }
 
+      st.contextId = contextId;
+      const shieldsInput = isPageHandoverActive(tabId);
+      if (shieldsInput) {
+        // Binding an existing context by ID delivers bindingCalled even when
+        // Runtime is disabled. Leave Runtime.enable/disable to the CDP client.
+        await sendDebuggerCommand(tabId, "Runtime.addBinding", {
+          name: HANDOVER_BINDING,
+          executionContextId: contextId,
+        }, OVERLAY_COMMAND_TIMEOUT_MS);
+        st.handoverContextId = contextId;
+      }
       const evalRes = await sendDebuggerCommand(
         tabId,
         "Runtime.evaluate",
@@ -805,7 +844,7 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
           silent: true,
           returnByValue: true,
         },
-        OVERLAY_COMMAND_TIMEOUT_MS
+        OVERLAY_COMMAND_TIMEOUT_MS, isPreview
       );
 
       if (evalRes && evalRes.exceptionDetails) {
@@ -826,11 +865,11 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
         "Runtime.evaluate",
         {
           contextId,
-          expression: `if (globalThis.__tukaCursor) { globalThis.__tukaCursor.setCursorVisible(${JSON.stringify(showCursor)}); globalThis.__tukaCursor.applyTakeoverFavicon(${JSON.stringify(fallbackFaviconUrl)}); }`,
+          expression: `if (globalThis.__tukaCursor) { globalThis.__tukaCursor.setCursorVisible(${JSON.stringify(showCursor)}); globalThis.__tukaCursor.applyTakeoverFavicon(${JSON.stringify(fallbackFaviconUrl)}); globalThis.__tukaCursor.setInputShield(${shieldsInput}); }`,
           silent: true,
           returnByValue: true,
         },
-        OVERLAY_COMMAND_TIMEOUT_MS
+        OVERLAY_COMMAND_TIMEOUT_MS, isPreview
       );
 
       if (!isTabDebuggerActive(tabId) || (!allowWhenDisabled && !isTakeoverVisualActive(tabId))) {
@@ -844,7 +883,7 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
               silent: true,
               returnByValue: true,
             },
-            OVERLAY_COMMAND_TIMEOUT_MS
+            OVERLAY_COMMAND_TIMEOUT_MS, true
           );
         } catch (_) {}
         st.contextId = null;
@@ -856,7 +895,6 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
       st.injected = true;
       return contextId;
     } catch (_) {
-      st.contextId = null;
       st.injected = false;
       return null;
     } finally {
@@ -887,7 +925,7 @@ async function callOverlay(tabId, methodName, args = [], opts = {}) {
         silent: true,
         returnByValue: true,
       },
-      OVERLAY_COMMAND_TIMEOUT_MS
+      OVERLAY_COMMAND_TIMEOUT_MS, allowWhenDisabled && demoAttachedTabs.has(tabId)
     );
     if (res && res.exceptionDetails) {
       return { ok: false, retryable: true };
@@ -930,7 +968,8 @@ async function callOverlay(tabId, methodName, args = [], opts = {}) {
 
 async function destroyOverlayOnTab(tabId, immediate = false) {
   const st = tabOverlayState.get(tabId);
-  if (!st || st.contextId === null || !isTabDebuggerActive(tabId)) {
+  const contextId = st?.contextId ?? st?.handoverContextId;
+  if (contextId == null || !isTabDebuggerActive(tabId)) {
     invalidateTabOverlayContext(tabId);
     return;
   }
@@ -939,7 +978,7 @@ async function destroyOverlayOnTab(tabId, immediate = false) {
       tabId,
       "Runtime.evaluate",
       {
-        contextId: st.contextId,
+        contextId,
         expression: `globalThis.__tukaCursor && globalThis.__tukaCursor.destroy(${Boolean(immediate)})`,
         silent: true,
         returnByValue: true,
@@ -947,6 +986,7 @@ async function destroyOverlayOnTab(tabId, immediate = false) {
       OVERLAY_COMMAND_TIMEOUT_MS, true
     );
   } catch (_) {}
+  st.handoverContextId = null;
   invalidateTabOverlayContext(tabId);
 }
 
@@ -1083,10 +1123,12 @@ function scheduleReconnect() {
 }
 
 function dropStaleSocket(socket, reason) {
-  controlAllowed = false;
   if (ws !== socket) {
     return;
   }
+  controlAllowed = false;
+  activeControlLease = "";
+  takeoverActive = false;
   ws = null;
   wsConnectingSince = 0;
   connected = false;
@@ -1102,7 +1144,6 @@ function dropStaleSocket(socket, reason) {
 }
 
 async function setTakeoverActiveLocked(active) {
-  relayControlsTakeover = true;
   takeoverActive = Boolean(active);
   const tabs = Array.from(attachedTabs);
   if (takeoverActive) {
@@ -1115,12 +1156,11 @@ async function setTakeoverActiveLocked(active) {
 async function detachAllTabsLocked(retryTabs = []) {
   clientGeneration++;
   discoverTargets = false;
-  takeoverActive = false;
   const tabs = new Set([...attachedTabs, ...retryTabs]);
   sessionToTab.clear();
   tabToSessions.clear();
-  for (const tabId of tabs) {
-    await destroyOverlayOnTab(tabId, false);
+  await Promise.all(Array.from(tabs, async (tabId) => {
+    await destroyOverlayOnTab(tabId, true);
     attachedTabs.delete(tabId);
     clearTabOverlayTracking(tabId);
     unconfirmedDetachTabs.add(tabId);
@@ -1138,7 +1178,7 @@ async function detachAllTabsLocked(retryTabs = []) {
     } catch (_) {
       // Keep the tab until a revocation attempt can verify whether it detached.
     }
-  }
+  }));
 }
 
 async function ensureDebuggerAttached(tabId) {
@@ -1150,8 +1190,11 @@ async function ensureDebuggerAttached(tabId) {
       clearTimeout(timer);
       demoCleanupTimers.delete(tabId);
     }
+    await tabOverlayInjectPending.get(tabId);
+    await destroyOverlayOnTab(tabId, true);
     demoAttachedTabs.delete(tabId);
     attachedTabs.add(tabId);
+    if (isPageHandoverActive(tabId)) ensureOverlayInjected(tabId);
     return;
   }
   if (attachedTabs.has(tabId)) {
@@ -1247,7 +1290,7 @@ async function handleMouseEventWithOverlay(tabId, params) {
       await sleep(32);
     } else if (type === "mouseReleased") {
       await sleep(36);
-      const res = await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", p);
+      const res = await dispatchInputWithBypass(tabId, "Input.dispatchMouseEvent", p);
       if (x !== null && y !== null) {
         st.lastX = x;
         st.lastY = y;
@@ -1263,7 +1306,7 @@ async function handleMouseEventWithOverlay(tabId, params) {
     }
   }
 
-  const res = await sendDebuggerCommand(tabId, "Input.dispatchMouseEvent", p);
+  const res = await dispatchInputWithBypass(tabId, "Input.dispatchMouseEvent", p);
   return res || {};
 }
 
@@ -1287,7 +1330,7 @@ async function handleTouchEventWithOverlay(tabId, params) {
     }
   }
 
-  const res = await sendDebuggerCommand(tabId, "Input.dispatchTouchEvent", p);
+  const res = await dispatchInputWithBypass(tabId, "Input.dispatchTouchEvent", p);
   return res || {};
 }
 
@@ -1313,24 +1356,31 @@ async function handleTypingWithOverlay(tabId, method, params) {
       }
     }
   }
-  const res = await sendDebuggerCommand(tabId, method, p);
+  const res = await dispatchInputWithBypass(tabId, method, p);
   return res || {};
 }
 
+async function dispatchInputWithBypass(tabId, method, params) {
+  try {
+    await callOverlay(tabId, "setInputBypass", [true], { noRetry: true });
+    return await sendDebuggerCommand(tabId, method, params);
+  } finally {
+    await callOverlay(tabId, "setInputBypass", [false], { noRetry: true });
+  }
+}
+
 async function handleScreenshotWithOverlay(tabId, params) {
-  if (!virtualCursorEnabled || !isTakeoverVisualActive(tabId)) {
+  if (!isTakeoverVisualActive(tabId)) {
     const res = await sendDebuggerCommand(tabId, "Page.captureScreenshot", params || {});
     return res || {};
   }
   // Temporarily hide overlay so vision screenshots stay 100% clean and unobstructed.
-  const hidden = await callOverlay(tabId, "setScreenshotHidden", [true], { noRetry: true });
   try {
+    await callOverlay(tabId, "setScreenshotHidden", [true]);
     const res = await sendDebuggerCommand(tabId, "Page.captureScreenshot", params || {});
     return res || {};
   } finally {
-    if (hidden) {
-      await callOverlay(tabId, "setScreenshotHidden", [false], { noRetry: true });
-    }
+    await callOverlay(tabId, "setScreenshotHidden", [false], { noRetry: true });
   }
 }
 
@@ -1347,6 +1397,9 @@ async function runVisualPreviewOnActiveTab() {
 
   const tabId = tab.id;
   const alreadyManagedByTuka = attachedTabs.has(tabId);
+  if (isPageHandoverActive(tabId) || unconfirmedDetachTabs.has(tabId)) {
+    return { ok: false, error: "当前标签页正在由 Agent 使用，请切换到其他标签页预览" };
+  }
 
   if (!alreadyManagedByTuka && !demoAttachedTabs.has(tabId)) {
     try {
@@ -1649,8 +1702,14 @@ async function dispatchRelayMessage(raw) {
     return;
   }
   if (msg.type === "control_lease") {
-    try { await changeControlLease(Boolean(msg.allow)); sendJSON({type:"control_result",id:msg.id}); }
-    catch (err) { sendJSON({type:"control_result",id:msg.id,error:String(err.message || err)}); }
+    const socket = ws;
+    let error;
+    try {
+      await changeControlLease(Boolean(msg.allow), msg.id);
+    } catch (err) {
+      error = String(err.message || err);
+    }
+    if (ws === socket) sendJSON({ type: "control_result", id: msg.id, error });
     return;
   }
   if (msg.type === "client_disconnected") {
@@ -1837,7 +1896,8 @@ async function connectRelay() {
     socket.addEventListener("close", (event) => {
       if (ws === socket) {
         controlAllowed = false;
-        controlRevocationConfirmed = false;
+        activeControlLease = "";
+        takeoverActive = false;
         ws = null;
         wsConnectingSince = 0;
         connected = false;
@@ -1873,6 +1933,9 @@ async function forceReconnect() {
   clearConnectTimer();
   stopHeartbeat();
   const prev = ws;
+  controlAllowed = false;
+  activeControlLease = "";
+  takeoverActive = false;
   ws = null;
   wsConnectingSince = 0;
   connected = false;
@@ -1897,6 +1960,13 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     return;
   }
   const tabId = source.tabId;
+  if (method === "Runtime.bindingCalled" && params?.name === HANDOVER_BINDING) {
+    if (!source.sessionId && params.payload === "takeover" && activeControlLease && isPageHandoverActive(tabId)
+        && params.executionContextId === tabOverlayState.get(tabId)?.handoverContextId) {
+      void handoverFromPage();
+    }
+    return;
+  }
 
   // Keep takeover favicon & virtual cursor overlay in sync across top-level document navigations.
   if (attachedTabs.has(tabId)) {
@@ -2074,32 +2144,14 @@ chrome.runtime.onStartup.addListener(() => {
   connectRelay();
 });
 
-function hasControllableBrowserTask() {
-  return connected && controlAllowed && (relayControlsTakeover ? takeoverActive : attachedTabs.size > 0);
-}
-
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== "object") {
-    return false;
-  }
-  if (msg.type === "humanTakeover") {
-    if (!hasControllableBrowserTask()) {
-      sendResponse({ ok: false, error: "当前没有可接管的浏览器操作。" });
-      return false;
-    }
-    controlRevocationConfirmed = false;
-    controlAllowed = false; // Reject new input before the relay round trip.
-    sendResponse({ ok: sendJSON({ type: "human_takeover" }) });
     return false;
   }
   if (msg.type === "getStatus") {
     Promise.all([loadRelayConfig(), loadVirtualCursorPreference()]).then(([cfg, cursorEnabled]) => {
       sendResponse({
         connected,
-        takeoverActive,
-        controlAllowed,
-        controlRevocationConfirmed,
-        hasActiveControl: hasControllableBrowserTask(),
         lastError,
         relayUrl: cfg.relayUrl,
         hasToken: Boolean(cfg.token),

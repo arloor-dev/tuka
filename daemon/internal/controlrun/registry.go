@@ -4,15 +4,18 @@ package controlrun
 import (
 	"context"
 	"errors"
-	"github.com/google/uuid"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 var ErrPartial = errors.New("任务仅完成部分操作")
 
-var ErrHumanControl = errors.New("用户已接管本机；停止操作，不要重试，等待用户点击交回 Agent 并明确要求继续")
+var ErrBrowserHandedOver = errors.New("用户在浏览器页面点击了「我要接管」")
+
+var errClosed = errors.New("操控任务管理已关闭")
 
 type View struct {
 	ID        string    `json:"id"`
@@ -29,25 +32,21 @@ type View struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 type Snapshot struct {
-	CapturedAt   string `json:"capturedAt"`
-	HumanControl bool   `json:"humanControl"`
-	Runs         []View `json:"runs"`
+	CapturedAt string `json:"capturedAt"`
+	Runs       []View `json:"runs"`
 }
 type Registry struct {
 	mu     sync.Mutex
 	runs   map[string]*Lease
 	slot   chan struct{}
-	human  bool
 	closed bool
 }
 type Lease struct {
 	registry           *Registry
 	view               View
 	ctx                context.Context
-	cancel             context.CancelFunc
+	cancel             context.CancelCauseFunc
 	acquired, finished bool
-	retrying           bool
-	retryCleanup       func(context.Context) error
 }
 
 func New() *Registry { return &Registry{runs: map[string]*Lease{}, slot: make(chan struct{}, 1)} }
@@ -56,11 +55,11 @@ func New() *Registry { return &Registry{runs: map[string]*Lease{}, slot: make(ch
 // window input can touch browser tabs, so independent locks would be unsafe.
 func (r *Registry) Begin(ctx context.Context, user, sessionID, kind, target string) (*Lease, error) {
 	r.mu.Lock()
-	if r.human || r.closed {
+	if r.closed {
 		r.mu.Unlock()
-		return nil, ErrHumanControl
+		return nil, errClosed
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	now := time.Now().UTC()
 	l := &Lease{registry: r, ctx: ctx, cancel: cancel, view: View{ID: uuid.NewString(), UserID: user, SessionID: sessionID, Kind: kind, Target: target, Status: "queued", StartedAt: now, UpdatedAt: now}}
 	r.runs[l.view.ID] = l
@@ -68,7 +67,7 @@ func (r *Registry) Begin(ctx context.Context, user, sessionID, kind, target stri
 	if len(r.runs) > 100 {
 		var oldest *Lease
 		for _, v := range r.runs {
-			if v.finished && v.view.Status != "stop_failed" && (oldest == nil || v.view.UpdatedAt.Before(oldest.view.UpdatedAt)) {
+			if v.finished && (oldest == nil || v.view.UpdatedAt.Before(oldest.view.UpdatedAt)) {
 				oldest = v
 			}
 		}
@@ -85,10 +84,10 @@ func (r *Registry) Begin(ctx context.Context, user, sessionID, kind, target stri
 	}
 	r.mu.Lock()
 	l.acquired = true
-	if ctx.Err() != nil || r.human || r.closed {
+	if err := ctx.Err(); err != nil {
 		r.mu.Unlock()
-		l.Finish(ErrHumanControl)
-		return nil, ErrHumanControl
+		l.Finish(err)
+		return nil, err
 	}
 	l.view.Status = "preparing"
 	l.view.UpdatedAt = time.Now().UTC()
@@ -128,10 +127,12 @@ func (l *Lease) Finish(err error) {
 	}
 	l.finished = true
 	switch {
-	case l.view.Status == "stop_failed":
-	case l.view.Status == "stopping":
+	case errors.Is(context.Cause(l.ctx), ErrBrowserHandedOver):
 		l.view.Status = "handed_over"
-	case errors.Is(l.ctx.Err(), context.Canceled):
+		if err != nil {
+			l.view.Status = "failed"
+		}
+	case errors.Is(l.ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):
 		l.view.Status = "cancelled"
 	case errors.Is(err, context.DeadlineExceeded):
 		l.view.Status = "timeout"
@@ -146,26 +147,16 @@ func (l *Lease) Finish(err error) {
 		l.view.Error = err.Error()
 	}
 	l.view.UpdatedAt = time.Now().UTC()
-	l.cancel()
+	l.cancel(nil)
 	if l.acquired {
 		<-r.slot
 	}
 }
 
-// CleanupFailed keeps the device blocked when revocation cannot be confirmed.
-func (l *Lease) CleanupFailed(err error, retry func(context.Context) error) {
-	r := l.registry
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.human = true
-	l.view.Status = "stop_failed"
-	l.retryCleanup = retry
-	l.view.Error = err.Error()
-}
 func (r *Registry) Snapshot(user string) Snapshot {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := Snapshot{CapturedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"), HumanControl: r.human, Runs: []View{}}
+	s := Snapshot{CapturedAt: time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"), Runs: []View{}}
 	for _, l := range r.runs {
 		if l.view.UserID == user {
 			s.Runs = append(s.Runs, l.view)
@@ -174,92 +165,24 @@ func (r *Registry) Snapshot(user string) Snapshot {
 	sort.Slice(s.Runs, func(i, j int) bool { return s.Runs[i].StartedAt.Before(s.Runs[j].StartedAt) })
 	return s
 }
-func (r *Registry) Takeover(user, id string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	l, ok := r.runs[id]
-	if !ok || l.view.UserID != user {
-		return false
-	}
-	if l.finished {
-		return true
-	}
-	r.human = true
-	for _, v := range r.runs {
-		if !v.finished {
-			v.view.Status = "stopping"
-			v.view.UpdatedAt = time.Now().UTC()
-			v.cancel()
-		}
-	}
-	return true
-}
-
-// RetryStop repeats the failed cleanup while leaving the device locked for human control.
-func (r *Registry) RetryStop(ctx context.Context, user, id string) (bool, error) {
-	r.mu.Lock()
-	l := r.runs[id]
-	if l == nil || l.view.UserID != user || l.view.Status != "stop_failed" {
-		r.mu.Unlock()
-		return false, nil
-	}
-	if !l.finished || l.retrying {
-		r.mu.Unlock()
-		return true, errors.New("正在停止，请稍候")
-	}
-	retry := l.retryCleanup
-	if retry == nil {
-		r.mu.Unlock()
-		return true, errors.New("当前操控方式无法重试停止")
-	}
-	l.retrying = true
-	r.mu.Unlock()
-
-	err := retry(ctx)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	l.retrying = false
-	l.view.UpdatedAt = time.Now().UTC()
-	if err != nil {
-		l.view.Error = err.Error()
-		return true, err
-	}
-	l.view.Status = "handed_over"
-	l.view.Error = ""
-	l.retryCleanup = nil
-	return true, nil
-}
-
-func (r *Registry) Resume() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, l := range r.runs {
-		if !l.finished || l.view.Status == "stop_failed" {
-			return errors.New("操作尚未确认停止，暂时不能交回 Agent")
-		}
-	}
-	r.human = false
-	return nil
-}
 func (r *Registry) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closed = true
 	for _, l := range r.runs {
-		l.cancel()
+		l.cancel(nil)
 	}
 }
 
-// TakeoverActive is called only by the authenticated local browser extension.
-func (r *Registry) TakeoverActive() {
+// HandoverBrowser cancels only the browser run that owns the shared slot.
+func (r *Registry) HandoverBrowser() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.human = true
 	for _, l := range r.runs {
-		if !l.finished {
-			l.view.Status = "stopping"
+		if l.acquired && !l.finished && l.view.Kind == "browser_agent" && l.ctx.Err() == nil {
+			l.view.Status = "handed_over"
 			l.view.UpdatedAt = time.Now().UTC()
-			l.cancel()
+			l.cancel(ErrBrowserHandedOver)
 		}
 	}
 }

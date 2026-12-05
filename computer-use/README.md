@@ -149,8 +149,7 @@ Start the updated Tuka app, or run `./bin/tukad --addr 127.0.0.1:0` for a standa
 daemon. Configure a model in Tuka's data-directory `config.json` or through the
 existing provider environment variables. Do not run a second daemon against the
 same data directory while Tuka is active. The standalone CLI and MCP reuse the
-running daemon, so they share device serialization and human takeover state with
-Tuka. They never auto-start a second instance.
+running daemon, so they share the device control queue with Tuka. They never auto-start a second instance.
 
 ```bash
 ./bin/tukad computer-use status
@@ -173,8 +172,7 @@ Load this folder's `SKILL.md` in the external agent, or configure
 
 A standalone installation can use its absolute `bin/tukad` path instead. Windows
 uses `bin/tukad.exe`. Refresh the MCP connection after changing configuration.
-The tools are `computer_agent`, `computer_status`, `computer_takeover`, and
-`computer_resume`. MCP startup and tool discovery work without a running daemon;
+The tools are `computer_agent` and `computer_status`. MCP startup and tool discovery work without a running daemon;
 actual calls report a clear connection error until the daemon is ready.
 
 The daemon atomically publishes a private `computer-endpoint.json` (0600 on Unix)
@@ -190,9 +188,8 @@ creates a fresh persisted session; include prior findings when continuing a task
 JSON results include summary, evidence paths, journal ID and partial/stop status.
 Partial results have a nonzero CLI exit status and MCP `isError=true`.
 Ctrl-C, request cancellation, and MCP disconnect cancel the task and worker.
-`status` lists control IDs; `takeover --run-id <control-id>` stops a run and
-reserves the device for the user. Only invoke `resume` after the user explicitly
-returns control. Control IDs differ from journal IDs in task results.
+`status` lists control runs and their current state. Control IDs differ from
+journal IDs in task results.
 
 For native-controller debugging only, `mac-ctl mcp` / `win-ctl mcp` still expose
 the original low-level tools. They do not invoke the daemon worker and are not

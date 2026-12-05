@@ -19,11 +19,25 @@ func (r *CDPRelay) SetControl(ctx context.Context, allow bool) error {
 	r.mu.Lock()
 	if !allow {
 		r.controlRevoked = true
+		if r.controlReleased {
+			r.mu.Unlock()
+			return nil
+		}
+		// Retire this generation even when the acknowledgement times out.
+		// A later notice cannot cancel the next task using the shared slot.
+		defer func() {
+			r.mu.Lock()
+			r.controlLeaseID = ""
+			r.mu.Unlock()
+		}()
+	} else {
+		r.controlReleased = false
+		r.controlLeaseID = ""
 	}
 	ext := r.extConn
 	if ext == nil || !r.extControlLeases {
 		r.mu.Unlock()
-		return errors.New("浏览器扩展尚不支持安全接管，请在扩展管理页重新加载 Tuka Browser Bridge")
+		return errors.New("浏览器扩展尚不支持控制权确认，请在扩展管理页重新加载 Tuka Browser Bridge")
 	}
 	id := fmt.Sprintf("control-%d", r.pingSeq.Add(1))
 	if r.pendingControl == nil {
@@ -59,6 +73,10 @@ func (r *CDPRelay) SetControl(ctx context.Context, allow bool) error {
 			return errors.New("browser extension changed during control handshake")
 		}
 		r.controlRevoked = !allow
+		r.controlReleased = !allow
+		if allow {
+			r.controlLeaseID = id
+		}
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("browser control acknowledgement: %w", ctx.Err())

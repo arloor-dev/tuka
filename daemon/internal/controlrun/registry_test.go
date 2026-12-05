@@ -7,44 +7,64 @@ import (
 	"time"
 )
 
-func TestTakeoverWaitsForCleanupAndBlocksNewRuns(t *testing.T) {
+func TestBrowserHandoverCancelsOnlyTheActiveBrowserRun(t *testing.T) {
 	r := New()
-	l, err := r.Begin(context.Background(), "u", "s", "browser_agent", "Edge")
+	parent, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	browser, err := r.Begin(parent, "u", "s", "browser_agent", "Edge")
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.PID(123)
-	if r.Takeover("other", l.view.ID) {
-		t.Fatal("cross-user takeover")
+	browser.PID(123)
+
+	next := make(chan *Lease, 1)
+	go func() {
+		lease, _ := r.Begin(parent, "u", "s2", "browser_agent", "Edge")
+		next <- lease
+	}()
+	for len(r.Snapshot("u").Runs) < 2 {
+		select {
+		case <-parent.Done():
+			t.Fatal("browser run failed to queue")
+		case <-time.After(time.Millisecond):
+		}
 	}
-	if !r.Takeover("u", l.view.ID) {
-		t.Fatal("takeover failed")
+
+	r.HandoverBrowser()
+	if !errors.Is(context.Cause(browser.Context()), ErrBrowserHandedOver) || parent.Err() != nil {
+		t.Fatal("handover must cancel only the browser run context")
 	}
-	if l.Context().Err() == nil {
-		t.Fatal("run was not cancelled")
+	runs := r.Snapshot("u").Runs
+	if runs[0].Status != "handed_over" || runs[1].Status != "queued" {
+		t.Fatalf("unexpected runs after handover: %+v", runs)
 	}
-	if r.Snapshot("u").Runs[0].Status != "stopping" {
-		t.Fatal("premature handover")
+	select {
+	case <-next:
+		t.Fatal("queued run acquired the slot before cleanup")
+	default:
 	}
-	if r.Resume() == nil {
-		t.Fatal("resumed before cleanup")
+	browser.Finish(nil)
+
+	select {
+	case lease := <-next:
+		if lease == nil || lease.Context().Err() != nil {
+			t.Fatal("queued browser task could not proceed")
+		}
+		lease.Finish(nil)
+	case <-parent.Done():
+		t.Fatal("queued run did not start")
 	}
-	if _, err = r.Begin(context.Background(), "u", "s", "computer_agent", "Finder"); !errors.Is(err, ErrHumanControl) {
-		t.Fatal(err)
-	}
-	l.Finish(context.Canceled)
-	if r.Snapshot("u").Runs[0].Status != "handed_over" {
-		t.Fatal("handover missing")
-	}
-	if err = r.Resume(); err != nil {
-		t.Fatal(err)
-	}
-	next, err := r.Begin(context.Background(), "u", "s", "computer_agent", "Finder")
+	computer, err := r.Begin(parent, "u", "s", "computer_agent", "Finder")
 	if err != nil {
 		t.Fatal(err)
 	}
-	next.Finish(nil)
+	r.HandoverBrowser()
+	if computer.Context().Err() != nil {
+		t.Fatal("page handover cancelled a computer run")
+	}
+	computer.Finish(nil)
 }
+
 func TestSharedLaneAndQueuedCancellation(t *testing.T) {
 	r := New()
 	first, _ := r.Begin(context.Background(), "u", "s", "browser_agent", "Edge")
@@ -72,45 +92,4 @@ func TestSharedLaneAndQueuedCancellation(t *testing.T) {
 		t.Fatal("queued cancel stuck")
 	}
 	first.Finish(nil)
-}
-func TestFailedRevocationNeverReportsHandedOver(t *testing.T) {
-	r := New()
-	l, _ := r.Begin(context.Background(), "u", "s", "browser_agent", "Edge")
-	r.Takeover("u", l.view.ID)
-	l.CleanupFailed(errors.New("no ack"), nil)
-	l.Finish(context.Canceled)
-	if r.Snapshot("u").Runs[0].Status != "stop_failed" {
-		t.Fatal(r.Snapshot("u"))
-	}
-	if r.Resume() == nil {
-		t.Fatal("resumed with unknown browser state")
-	}
-}
-
-func TestRetryStopRequiresOwnershipAndConfirmedCleanup(t *testing.T) {
-	r := New()
-	l, _ := r.Begin(context.Background(), "u", "s", "browser_agent", "Edge")
-	r.Takeover("u", l.view.ID)
-	attempts := 0
-	l.CleanupFailed(errors.New("no ack"), func(context.Context) error {
-		attempts++
-		if attempts == 1 {
-			return errors.New("still no ack")
-		}
-		return nil
-	})
-	l.Finish(context.Canceled)
-	if attempted, _ := r.RetryStop(context.Background(), "other", l.view.ID); attempted {
-		t.Fatal("another user retried cleanup")
-	}
-	if attempted, err := r.RetryStop(context.Background(), "u", l.view.ID); !attempted || err == nil || r.Resume() == nil {
-		t.Fatal("failed cleanup must remain blocked")
-	}
-	if attempted, err := r.RetryStop(context.Background(), "u", l.view.ID); !attempted || err != nil {
-		t.Fatalf("retry failed: %v", err)
-	}
-	snapshot := r.Snapshot("u")
-	if !snapshot.HumanControl || snapshot.Runs[0].Status != "handed_over" || r.Resume() != nil {
-		t.Fatal(snapshot)
-	}
 }

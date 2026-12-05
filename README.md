@@ -47,16 +47,16 @@
 - **基于子代理的桌面电脑操控（`computer_agent` + `win-ctl` / `mac-ctl`）**：
   - 桌面应用交互运行在独立 worker 进程（持久化会话、上下文隔离）中，底层调用仓库内置的原生控制器 `computer-use/`（Windows 为 Rust + Win32 / UI Automation / PrintWindow `win-ctl.exe`，macOS 为 Swift + AXUIElement / ScreenCaptureKit / CGEvent `mac-ctl`）。
   - 使用同样的持久化会话与 `run_id` 关联；执行日志及截图位于 `<data_dir>/computer-runs/<用户与会话哈希>/<run_id>/`。显式指定的截图文件名也会重定向到当次运行目录并添加步骤序号，避免跨次或同次覆盖。
-  - 电脑和浏览器子代理按用户目标收尾，保留超时、总调用上限与用户接管机制；主代理收到部分结果时先核对已确认的信息，仅为尚未完成的必要步骤继续委派。
+  - 电脑和浏览器子代理按用户目标收尾，保留超时、总调用上限与取消机制；主代理收到部分结果时先核对已确认的信息，仅为尚未完成的必要步骤继续委派。
   - 采用**后台优先三层策略**：优先 L1 UIA / AX 语义动作与 L2 窗口后台事件（`PostMessageW` / `CGEvent.postToPid`），不抢前台、不移鼠标；仅在必要时使用 L3 短时激活并自动恢复焦点。
-  - **兼容外部 Coding Agent 独立复用**：`computer-use/` 提供独立 Skill 和 `tukad computer-use run` / `tukad computer-use mcp`，外部 Antigravity、Claude Code、Codex 通过本机 daemon 调用同一独立 worker，复用模型配置、会话持久化、取消和人工接管。`install.ps1` / `install.sh` 同时构建 daemon/client 与原生控制器；底层 `win-ctl mcp` / `mac-ctl mcp` 保留用于调试。
-- **操控任务生命周期与手动接管**：
+  - **兼容外部 Coding Agent 独立复用**：`computer-use/` 提供独立 Skill 和 `tukad computer-use run` / `tukad computer-use mcp`，外部 Antigravity、Claude Code、Codex 通过本机 daemon 调用同一独立 worker，复用模型配置、会话持久化和取消。`install.ps1` / `install.sh` 同时构建 daemon/client 与原生控制器；底层 `win-ctl mcp` / `mac-ctl mcp` 保留用于调试。
+- **操控任务生命周期与浏览器页内接管**：
   - 每次操作启动 `tukad --automation-worker`，子进程执行 ADK 子代理循环、维护独立上下文；主进程通过私有 stdio 通道提供模型访问、已登记的工具、设备连接和 SQLite 会话持久化。模型密钥与 daemon token 不传入 worker。worker 退出、超时、用户取消都会清理本次控制权；`events.jsonl` 的 `worker_start` 记录 PID。
-  - 桌面全局状态条显示目标应用/窗口或浏览器分组、准备/运行/停止状态及操作步数，切换聊天仍可看到；原生控制器在模型思考期间也持续显示后台操作提示。当前浏览器与桌面共用本机执行队列，避免原生输入与浏览器操作互相干扰。
-  - 在 Tuka 顶部或浏览器扩展弹窗点击「我要接管」，先撤销新指令、取消 worker 和原生命令，再等待扩展清空在途操作并确认调试连接释放。只有确认后才显示「已交给你」；超时或失败显示未确认停止，并阻止自动恢复。已提交的操作不会回滚。
-  - 点击「交回 Agent」仅恢复操作许可；随后发送继续任务的消息，会启动新 worker 并重新获取页面/窗口状态，不复用接管前的控件引用。主代理仍可等待工具结果，后台执行不代表自动并行推进依赖该结果的任务。
-  - 桌面通过 `GET /api/chat/control-runs` 获取权威快照（包含 worker PID、最近 100 条结束记录及活动任务），接管/交回接口为 `POST /api/chat/control-runs/{id}/takeover` 和 `POST /api/chat/control-runs/resume`。连接中断时不会显示交接成功。运行快照为进程内状态，历史证据仍以 SQLite 与 JSONL 为准。
-  - 更新应用后，需要在 Edge/Chrome 的扩展管理页重新加载 Tuka Browser Bridge，使 `control_leases` 协议生效；旧扩展不会被当成已完成安全交接。
+  - 原生控制器在模型思考期间持续显示「Agent 操作中」。浏览器与桌面共用本机执行队列，避免原生输入与浏览器操作互相干扰。
+  - Browser Bridge 操控标签页时会显示边框和页面底部的「我要接管」。点击后立即恢复该页面的手动输入，扩展会停止派发新命令、清理在途操作并确认调试连接释放。已提交的操作不会回滚。
+  - 接管只结束当前浏览器任务，父对话继续运行。用户发消息要求继续后，新任务会重新获取页面状态。电脑任务可通过取消当前对话运行来停止。
+  - `GET /api/chat/control-runs` 返回本用户的操控任务快照和 `browserBridgeConnected`。桌面轮询此接口显示浏览器桥接状态。历史证据保存在 SQLite 和 JSONL。
+  - 更新应用后，在 Edge/Chrome 的扩展管理页重新加载 Tuka Browser Bridge，即可使用新的页内接管按钮。
 - **飞书长连接（WebSocket）+ 桌面安全边界**：
   - 无需公网域名与 Webhook，内网/家庭网络直连。
   - 未配对飞书私聊默认拦截（仅响应 `/bind` 返回 6 位配对码），在桌面端「设置 → 飞书长连接」确认配对后共享本地会话、技能与长期记忆。

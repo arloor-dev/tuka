@@ -1040,15 +1040,15 @@ fn render_turn(
             );
     }
 
-    // 6. Footer: copy response + aggregated compact token summary (wraps cleanly on narrow panes)
+    // 6. Footer: copy response, group token summary, and retry
     let has_text = !turn.markdown.raw_text().is_empty() && !turn.partial;
     let show_usage = group_usage.filter(|u| u.total_tokens > 0 && !turn.partial);
+    let show_retry = has_text && !callbacks.running;
     if has_text || show_usage.is_some() {
         let mut footer = h_flex()
             .w_full()
             .min_w_0()
             .flex_wrap()
-            .justify_between()
             .items_center()
             .gap_x_3()
             .gap_y_1()
@@ -1085,27 +1085,18 @@ fn render_turn(
                                     theme.muted_foreground
                                 }),
                             )
-                            .label(if is_copied { "已复制" } else { "复制回答" })
+                            .label(if is_copied {
+                                "已复制"
+                            } else {
+                                "复制回答"
+                            })
                             .on_click(move |_, _, cx| {
                                 on_copy(copy_key.clone(), copy_text.clone(), cx);
                             }),
                     ),
             );
-        } else {
-            footer = footer.child(div());
         }
-
-        if has_text && !callbacks.running {
-            let retry = callbacks.on_retry.clone();
-            footer = footer.child(
-                Button::new(named_id(format!("{turn_id}:retry")))
-                    .ghost()
-                    .xsmall()
-                    .tooltip("重新发送此轮用户消息")
-                    .label("重试")
-                    .on_click(move |_, _, cx| retry(turn_idx, cx)),
-            );
-        }
+        let mut trailing = h_flex().min_w_0().ml_auto().gap_2();
         if let Some(usage) = show_usage {
             let cache_pct = if usage.input_tokens > 0 && usage.cached_tokens > 0 {
                 let pct = ((usage.cached_tokens as f64 / usage.input_tokens as f64) * 100.0)
@@ -1126,7 +1117,7 @@ fn render_turn(
                 "Token 用量：总计 {}，输入 {}，输出 {}，缓存 {}",
                 usage.total_tokens, usage.input_tokens, usage.output_tokens, usage.cached_tokens
             );
-            footer = footer.child(
+            trailing = trailing.child(
                 a11y_status(
                     named_id(format!("{turn_id}:usage")),
                     usage_spoken,
@@ -1139,6 +1130,29 @@ fn render_turn(
                 .text_color(crate::ui::theme::quiet_text(theme.mode.is_dark())),
             );
         }
+        if show_retry {
+            let retry = callbacks.on_retry.clone();
+            trailing = trailing.child(
+                div()
+                    .flex_shrink_0()
+                    .opacity(0.68)
+                    .hover(|s| s.opacity(1.0))
+                    .child(
+                        Button::new(named_id(format!("{turn_id}:retry")))
+                            .ghost()
+                            .xsmall()
+                            .icon(
+                                Icon::new(IconName::RefreshCw)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .tooltip("重新发送此轮用户消息")
+                            .label("重试")
+                            .on_click(move |_, _, cx| retry(turn_idx, cx)),
+                    ),
+            );
+        }
+        footer = footer.children((show_usage.is_some() || show_retry).then_some(trailing));
         card = card.child(footer);
     }
 
@@ -1910,11 +1924,8 @@ fn render_semantic_tool_card(
         return render_ask_user_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx);
     }
 
-    if !is_open
-        && tc.name != "Edit"
-        && !(matches!(tc.name.as_str(), "shell" | "bash" | "bash_session")
-            && tool_result_has_error(tc))
-    {
+    let is_err = tool_result_has_error(tc);
+    if !is_open && (tc.name != "Edit" || is_err) {
         let theme = cx.theme();
         let (action, icon_name, icon_color, is_mono) = match tc.name.as_str() {
             "Read" => ("读取", IconName::FileText, theme.info, true),
@@ -1946,7 +1957,6 @@ fn render_semantic_tool_card(
         };
         let preview: String = target.chars().take(96).collect();
         let done = tc.completed || !callbacks.running;
-        let is_err = tool_result_has_error(tc);
         let status = if !tc.completed && done {
             "已停止"
         } else {
@@ -2061,7 +2071,7 @@ fn render_semantic_tool_card(
         "Read" => render_read_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
         "Grep" | "Glob" => render_search_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
         "shell" | "bash" | "bash_session" => {
-            render_shell_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx)
+            render_shell_tool_card(tool_key, a11y_key, tc, callbacks, cx)
         }
         _ => render_generic_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
     }
@@ -2868,7 +2878,6 @@ fn render_shell_tool_card(
     tool_key: &str,
     a11y_key: &str,
     tc: &ToolCallItem,
-    is_open: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -2969,7 +2978,7 @@ fn render_shell_tool_card(
                 .accessibility_id(format!("tuka.tool.{a11y_key}.toggle"))
                 .role(Role::Button)
                 .aria_label(card_summary)
-                .aria_expanded(is_open)
+                .aria_expanded(true)
                 .focusable()
                 .tab_stop(true)
                 .border_b_1()
@@ -2998,13 +3007,9 @@ fn render_shell_tool_card(
                         .flex_1()
                         .min_w_0()
                         .child(
-                            Icon::new(if is_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .xsmall()
-                            .text_color(theme.muted_foreground),
+                            Icon::new(IconName::ChevronDown)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
                         )
                         .child(
                             Icon::new(IconName::Terminal)
@@ -3045,13 +3050,9 @@ fn render_shell_tool_card(
                 named_id(format!("cmd:{a11y_key}:sel")),
                 cmd.to_string(),
             ));
-        card = card.child(if is_open {
-            command
-        } else {
-            command.line_clamp(3)
-        });
+        card = card.child(command);
     }
-    if is_open && !cwd.is_empty() {
+    if !cwd.is_empty() {
         card = card.child(
             div()
                 .px_3()
@@ -3065,16 +3066,12 @@ fn render_shell_tool_card(
         );
     }
 
-    if (is_open || is_err) && tc.completed {
+    if tc.completed {
         let output_key = format!("{tool_key}:full-output");
         let full = callbacks.expanded_tools.contains(&output_key);
         let toggle_output = callbacks.on_toggle_tool.clone();
-        let limit = if is_open { 4500 } else { 1200 };
-        let outputs = if is_open {
-            [("标准输出", stdout), ("标准错误", stderr)]
-        } else {
-            [("标准输出", ""), ("标准错误", stderr)]
-        };
+        let limit = 4500;
+        let outputs = [("标准输出", stdout), ("标准错误", stderr)];
         let truncated = outputs.iter().any(|(_, text)| text.chars().count() > limit);
         let all_output = [stdout, stderr]
             .into_iter()
@@ -3141,10 +3138,7 @@ fn render_shell_tool_card(
                     ),
             );
         }
-        if !stdout.trim().is_empty() && is_open || !stderr.trim().is_empty() {
-            card = card.child(output.overflow_y_scrollbar());
-        }
-        if stdout.trim().is_empty() && stderr.trim().is_empty() && is_open {
+        if stdout.trim().is_empty() && stderr.trim().is_empty() {
             card = card.child(
                 a11y_label_with(
                     named_id(format!("empty-out:{a11y_key}")),
@@ -3158,6 +3152,8 @@ fn render_shell_tool_card(
                 .text_xs()
                 .text_color(theme.muted_foreground),
             );
+        } else {
+            card = card.child(output.overflow_y_scrollbar());
         }
     }
 

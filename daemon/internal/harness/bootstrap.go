@@ -302,7 +302,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	if cfg.Tools.BrowserAgent {
 		app.browserSessions = browseragent.NewManager(browseragent.ManagerConfig{
-			OnTakeover:       controlRuns.TakeoverActive,
+			OnTakeover:       controlRuns.HandoverBrowser,
 			PreferredBrowser: cfg.Tools.Browser.PreferredBrowser,
 			ExecutablePath:   cfg.Tools.Browser.ExecutablePath,
 			UserDataDir:      cfg.Tools.Browser.UserDataDir,

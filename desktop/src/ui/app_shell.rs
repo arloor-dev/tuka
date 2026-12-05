@@ -154,10 +154,9 @@ pub struct TukaApp {
     sessions: Vec<SessionListItem>,
     running_sessions: HashSet<String>,
     cancelling_sessions: HashSet<String>,
-    control_snapshot: serde_json::Value,
-    control_connection_error: bool,
+    browser_bridge_connected: Option<bool>,
+    browser_bridge_status_unavailable: bool,
     global_reconnecting: bool,
-    control_action_pending: bool,
     pending_steers: HashMap<String, Vec<SteerMessage>>,
     message_queue: MessageQueue,
     pending_questions: HashMap<String, PendingQuestion>,
@@ -381,10 +380,9 @@ impl TukaApp {
             sessions: Vec::new(),
             running_sessions: HashSet::new(),
             cancelling_sessions: HashSet::new(),
-            control_snapshot: serde_json::json!({"runs":[]}),
-            control_connection_error: false,
+            browser_bridge_connected: None,
+            browser_bridge_status_unavailable: false,
             global_reconnecting: false,
-            control_action_pending: false,
             pending_steers: HashMap::new(),
             message_queue: MessageQueue::default(),
             pending_questions: HashMap::new(),
@@ -1024,9 +1022,9 @@ impl TukaApp {
         rt.spawn(async move {
             let mut previous = None;
             loop {
-                let (kind, payload) = match control_api.control_runs().await {
-                    Ok(v) => ("control_snapshot", stable_control_snapshot(v)),
-                    Err(_) => ("control_disconnected", serde_json::json!({})),
+                let (kind, payload) = match control_api.browser_bridge_connected().await {
+                    Ok(v) => ("browser_bridge_status", json!(v)),
+                    Err(_) => ("browser_bridge_status_unavailable", serde_json::json!({})),
                 };
                 if previous.as_ref() != Some(&(kind, payload.clone())) {
                     previous = Some((kind, payload.clone()));
@@ -1077,7 +1075,7 @@ impl TukaApp {
                 let _ = this.update(cx, |this, cx| {
                     if !matches!(
                         evt.event_type.as_str(),
-                        "control_snapshot" | "control_disconnected" | "global_disconnected"
+                        "browser_bridge_status" | "browser_bridge_status_unavailable" | "global_disconnected"
                     ) {
                         this.global_reconnecting = false;
                     }
@@ -1088,20 +1086,21 @@ impl TukaApp {
                             }
                             this.global_reconnecting = true;
                         }
-                        "control_snapshot" => {
-                            if this.control_snapshot == evt.payload
-                                && !this.control_connection_error
+                        "browser_bridge_status" => {
+                            let connected = evt.payload.as_bool();
+                            if this.browser_bridge_connected == connected
+                                && !this.browser_bridge_status_unavailable
                             {
                                 return;
                             }
-                            this.control_snapshot = evt.payload;
-                            this.control_connection_error = false;
+                            this.browser_bridge_connected = connected;
+                            this.browser_bridge_status_unavailable = false;
                         }
-                        "control_disconnected" => {
-                            if this.control_connection_error {
+                        "browser_bridge_status_unavailable" => {
+                            if this.browser_bridge_status_unavailable {
                                 return;
                             }
-                            this.control_connection_error = true;
+                            this.browser_bridge_status_unavailable = true;
                         }
 
                         "browser_agent_progress" | "computer_agent_progress" => {
@@ -2368,34 +2367,6 @@ impl TukaApp {
         .detach();
     }
 
-    fn control_action(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        if self.control_action_pending {
-            return;
-        }
-        self.control_action_pending = true;
-        let api = self.api.clone();
-        let rt = self.rt.clone();
-        cx.spawn(async move |this, cx| {
-            let result = rt
-                .spawn(async move { api.control_action(id.as_deref()).await })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.control_action_pending = false;
-                match result {
-                    Ok(Ok(snapshot)) => {
-                        this.control_snapshot = stable_control_snapshot(snapshot);
-                        this.control_connection_error = false;
-                    }
-                    Ok(Err(err)) => this.set_banner(err.to_string(), true, cx),
-                    Err(err) => this.set_banner(err.to_string(), true, cx),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     /// Computes responsive `(sidebar_width, inspector_width, agent_detail_width)` from the
     /// current viewport width so the central conversation pane always retains generous width.
     fn pane_widths(&self) -> (f32, f32, f32) {
@@ -2476,220 +2447,6 @@ impl TukaApp {
                 self.inspector_visible = false;
             }
         }
-    }
-
-    fn render_control_banner(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let runs = self.control_snapshot.get("runs").and_then(|v| v.as_array());
-        let active = runs.and_then(|runs| {
-            runs.iter()
-                .filter(|r| {
-                    matches!(
-                        r["status"].as_str(),
-                        Some("preparing" | "running" | "stopping" | "stop_failed" | "queued")
-                    )
-                })
-                .min_by_key(|r| match r["status"].as_str() {
-                    Some("stop_failed") => 0,
-                    Some("queued") => 2,
-                    _ => 1,
-                })
-        });
-        let queued = runs.map_or(0, |runs| {
-            runs.iter().filter(|r| r["status"] == "queued").count()
-        });
-        let human = self.control_snapshot["humanControl"]
-            .as_bool()
-            .unwrap_or(false);
-        if active.is_none() && !human && !self.control_connection_error {
-            return div().into_any_element();
-        }
-        let theme = cx.theme();
-        let is_dark = self.is_dark;
-        let (accent_bg, accent_border, dot_color) = if self.control_connection_error {
-            (
-                theme.danger.opacity(if is_dark { 0.16 } else { 0.09 }),
-                theme.danger.opacity(0.35),
-                theme.danger,
-            )
-        } else if let Some(run) = active {
-            if run["status"].as_str() == Some("stop_failed") {
-                (
-                    theme.danger.opacity(if is_dark { 0.16 } else { 0.09 }),
-                    theme.danger.opacity(0.35),
-                    theme.danger,
-                )
-            } else {
-                (
-                    theme.warning.opacity(if is_dark { 0.16 } else { 0.11 }),
-                    theme.warning.opacity(0.34),
-                    theme.warning,
-                )
-            }
-        } else {
-            (
-                theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
-                theme.success.opacity(0.32),
-                theme.success,
-            )
-        };
-
-        let mut bar = h_flex()
-            .w_full()
-            .px_3p5()
-            .py_2()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(accent_border)
-            .bg(accent_bg)
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .text_size(px(13.5));
-
-        if self.control_connection_error {
-            bar = bar.child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(7.))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(dot_color),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_medium()
-                            .text_color(theme.foreground)
-                            .child("操控状态连接中断，尚未确认 Agent 已停止，请暂勿操作目标窗口。"),
-                    ),
-            );
-            return div()
-                .w_full()
-                .px_2p5()
-                .pb_1p5()
-                .child(bar)
-                .into_any_element();
-        }
-
-        if let Some(run) = active {
-            let status = run["status"].as_str().unwrap_or("");
-            let target = run["target"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("本机应用");
-            let step_num = run["step"].as_u64().unwrap_or(0);
-            let label = match status {
-                "queued" => format!("Agent 等待操作 {target}"),
-                "stopping" => format!("正在停止对 {target} 的操作，请稍候…"),
-                "stop_failed" => format!("未能确认 {target} 已停止，请检查浏览器连接并重试停止"),
-                "preparing" => format!("Agent 准备操作 {target}，请暂勿操作该窗口或标签页"),
-                _ => format!("Agent 正在操作 {target}，请暂勿操作该窗口或标签页"),
-            };
-            let mut left = h_flex()
-                .flex_1()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .size(px(7.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(dot_color),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .font_medium()
-                        .text_color(theme.foreground)
-                        .child(label),
-                );
-            if status == "running" && step_num > 0 {
-                left = left.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_px()
-                        .rounded_full()
-                        .bg(theme.popover.opacity(0.85))
-                        .border_1()
-                        .border_color(accent_border)
-                        .font_medium()
-                        .text_color(theme.foreground)
-                        .child(format!("第 {step_num} 步")),
-                );
-            }
-            bar = bar.child(left);
-            if queued > 0 {
-                bar = bar.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .child(format!("排队 {queued} 项")),
-                );
-            }
-            if matches!(status, "queued" | "preparing" | "running" | "stop_failed") {
-                let id = run["id"].as_str().unwrap_or("").to_string();
-                bar = bar.child(
-                    Button::new("takeover-automation")
-                        .secondary()
-                        .xsmall()
-                        .label(if status == "stop_failed" {
-                            "重试停止"
-                        } else {
-                            "我要接管"
-                        })
-                        .disabled(self.control_action_pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.control_action(Some(id.clone()), cx)
-                        })),
-                );
-            }
-        } else {
-            bar = bar
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size(px(7.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(dot_color),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_medium()
-                                .text_color(theme.foreground)
-                                .child("已交给你，Agent 已停止操控。交回后可发送消息继续任务。"),
-                        ),
-                )
-                .child(
-                    Button::new("resume-automation")
-                        .secondary()
-                        .xsmall()
-                        .label("交回 Agent")
-                        .disabled(self.control_action_pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.control_action(None, cx))),
-                );
-        }
-        div()
-            .w_full()
-            .px_2p5()
-            .pb_1p5()
-            .child(bar)
-            .into_any_element()
     }
 
     fn cancel_current_run(&mut self, cx: &mut Context<Self>) {
@@ -10886,10 +10643,10 @@ impl TukaApp {
         let body = if self.settings_tab == SettingsTab::Workspace {
             let ext_path = Path::new(&self.api.endpoint().data_dir).join("browser-extension");
             let ext_path_copy = ext_path.to_string_lossy().into_owned();
-            let bridge_status = if self.control_connection_error {
+            let bridge_status = if self.browser_bridge_status_unavailable {
                 "无法确认连接状态"
             } else {
-                match self.control_snapshot["browserBridgeConnected"].as_bool() {
+                match self.browser_bridge_connected {
                     Some(true) => "扩展已连接",
                     Some(false) => "扩展尚未连接",
                     None => "正在检查或当前引擎未启用桥接",
@@ -11189,13 +10946,6 @@ enum EscapeAction {
     Question,
     Stop,
     None,
-}
-
-fn stable_control_snapshot(mut snapshot: serde_json::Value) -> serde_json::Value {
-    if let Some(fields) = snapshot.as_object_mut() {
-        fields.remove("capturedAt");
-    }
-    snapshot
 }
 
 fn escape_action(
@@ -11542,7 +11292,6 @@ impl Render for TukaApp {
                 }
             }))
             .child(self.render_top_chrome(cx))
-            .child(self.render_control_banner(cx))
             .when(self.global_reconnecting, |shell| {
                 shell.child(
                     h_flex()
@@ -11965,21 +11714,6 @@ fn push_nav_entry(history: &mut Vec<NavEntry>, index: &mut usize, entry: NavEntr
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn control_snapshot_ignores_capture_time_and_keeps_safety_transitions() {
-        let before = stable_control_snapshot(
-            json!({"runs": [], "capturedAt": "before", "humanControl": false}),
-        );
-        let after = stable_control_snapshot(
-            json!({"runs": [], "capturedAt": "after", "humanControl": false}),
-        );
-        let handed_over = stable_control_snapshot(
-            json!({"runs": [], "capturedAt": "after", "humanControl": true}),
-        );
-        assert_eq!(before, after);
-        assert_ne!(after, handed_over);
-    }
 
     #[test]
     fn escape_dismisses_one_layer_before_considering_stop() {

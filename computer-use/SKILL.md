@@ -48,8 +48,6 @@ CLI 输出 JSON。检查 `summary`、`partial`、`stop_reason`、`run_id`、`tra
 
 - CLI Ctrl-C / 终止客户端、MCP 请求取消或连接断开会取消对应任务并清理 worker。
 - `computer_status` / `computer-use status` 查看当前操控任务。
-- 用户要求接管时，使用 status 返回的控制任务 `id` 调用 `computer_takeover`（`run_id` 参数），或 `computer-use takeover --run-id <id>`。这里的 ID 与任务结果中的日志 `run_id` 不同。
-- 接管后会暂停新的操控。仅在用户明确交回控制后调用 `computer_resume` 或 `computer-use resume`；它不会自动重启旧任务。
 
 ## MCP 配置
 
@@ -64,7 +62,7 @@ CLI 输出 JSON。检查 `summary`、`partial`、`stop_reason`、`run_id`、`tra
 }
 ```
 
-Windows 的 command 使用 `tukad.exe`。更改配置后刷新 MCP 连接。暴露工具为 `computer_agent`、`computer_status`、`computer_takeover`、`computer_resume`。
+Windows 的 command 使用 `tukad.exe`。更改配置后刷新 MCP 连接。暴露工具为 `computer_agent`、`computer_status`。
 
 普通桌面任务使用上述任务级入口。只有在明确排查原生控制器时，才读取 [底层控制器参考](references/native-controller.md)，其中保留 `mac-ctl` / `win-ctl` 的 CLI 和旧 MCP 用法。
 

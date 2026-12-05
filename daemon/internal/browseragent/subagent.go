@@ -275,7 +275,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		}
 		defer func() {
 			finishErr := err
-			if finishErr == nil && output.Partial {
+			if finishErr == nil && output.Partial && output.StopReason != "human_takeover" {
 				finishErr = controlrun.ErrPartial
 				if output.StopReason == "timeout" {
 					finishErr = context.DeadlineExceeded
@@ -311,31 +311,43 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	}
 
 	extensionControlled := false
-	revokeExtension := func(ctx context.Context) error {
-		return s.manager.relay.SetControl(ctx, false)
+	var releaseExtension func() error
+	finishHandover := func() bool {
+		if lease == nil || !errors.Is(context.Cause(lease.Context()), controlrun.ErrBrowserHandedOver) {
+			return false
+		}
+		if output.StopReason != "human_takeover" {
+			output.Partial = true
+			output.StopReason = "human_takeover"
+			output.Summary = "用户在浏览器页面点击了「我要接管」，已停止当前浏览器操作。不要重试，等待用户后续指示。"
+			err = releaseExtension()
+			if err != nil {
+				output.Summary = "用户在浏览器页面点击了「我要接管」，当前浏览器任务已取消，尚未确认调试连接释放。不要重试，等待用户后续指示。"
+				err = fmt.Errorf("%s %w", output.Summary, err)
+			}
+		}
+		return true
 	}
 	// Lease control before session setup so a previously revoked relay cannot
 	// reconnect silently, and all exit paths confirm cleanup before Finish.
 	if lease != nil && s.manager.relay != nil && s.manager.relay.Connected() {
 		var revokeOnce sync.Once
-		revokeDone := make(chan struct{})
 		var revokeErr error
-		revoke := func() {
+		releaseExtension = func() error {
 			revokeOnce.Do(func() {
-				defer close(revokeDone)
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cleanupCancel()
 				revokeErr = s.manager.relay.SetControl(cleanupCtx, false)
 			})
+			return revokeErr
 		}
-		stopRevoke := context.AfterFunc(runCtx, revoke)
+		stopRevoke := context.AfterFunc(runCtx, func() { _ = releaseExtension() })
 		defer func() {
 			stopRevoke()
-			revoke()
-			<-revokeDone
-			if revokeErr != nil {
-				lease.CleanupFailed(revokeErr, revokeExtension)
-				err = errors.Join(err, revokeErr)
+			if !finishHandover() {
+				if revokeErr := releaseExtension(); revokeErr != nil {
+					err = errors.Join(err, revokeErr)
+				}
 			}
 		}()
 		grantCtx, grantCancel := context.WithTimeout(runCtx, 8*time.Second)
@@ -362,7 +374,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		cleanupErr := s.manager.relay.SetControl(cleanupCtx, false)
 		cleanupCancel()
 		if cleanupErr != nil {
-			lease.CleanupFailed(cleanupErr, revokeExtension)
 			return output, cleanupErr
 		}
 		return output, fmt.Errorf("浏览器扩展刚恢复连接，尚未开始操作；请重新调用以获取新的控制权")
@@ -378,11 +389,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 				}
 				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 8*time.Second)
 				defer cleanupCancel()
-				closeSession := func(ctx context.Context) error {
-					return s.manager.cfg.closeABSession(ctx, abBin, sess.ABSession, cleanBrowserEnv(s.manager.cfg.getenv))
-				}
-				if closeErr := closeSession(cleanupCtx); closeErr != nil {
-					lease.CleanupFailed(closeErr, closeSession)
+				if closeErr := s.manager.cfg.closeABSession(cleanupCtx, abBin, sess.ABSession, cleanBrowserEnv(s.manager.cfg.getenv)); closeErr != nil {
 					err = errors.Join(err, closeErr)
 				}
 			}()
@@ -436,6 +443,12 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			status = "cancelled"
 			if errors.Is(toolCtx.Err(), context.DeadlineExceeded) {
 				status = "timeout"
+			}
+		}
+		if releaseExtension != nil && finishHandover() {
+			status = "handed_over"
+			if err != nil {
+				status = "failed"
 			}
 		}
 		data := journal.Counts()

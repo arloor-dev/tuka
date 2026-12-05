@@ -406,8 +406,6 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /api/computer/tasks", server.computerTask)
 	mux.HandleFunc("POST /api/browser/tasks", server.browserTask)
 	mux.HandleFunc("GET /api/chat/control-runs", server.controlRuns)
-	mux.HandleFunc("POST /api/chat/control-runs/{runID}/takeover", server.controlRuns)
-	mux.HandleFunc("POST /api/chat/control-runs/resume", server.controlRuns)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/rollback", server.rollbackSession)
 	mux.HandleFunc("GET /api/chat/image_proxy", server.proxyImage)
 	mux.HandleFunc("GET /api/chat/feishu/status", server.getFeishuStatus)

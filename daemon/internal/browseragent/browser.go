@@ -57,6 +57,7 @@ type BrowserSpec struct {
 
 // ManagerConfig configures browser discovery and session lifecycle.
 type ManagerConfig struct {
+	// OnTakeover cancels the active browser task. It must not call back into the relay.
 	OnTakeover func()
 	// PreferredBrowser is "auto" (default: Edge then Chrome), "edge", or "chrome".
 	PreferredBrowser string

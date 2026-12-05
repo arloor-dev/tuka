@@ -1,10 +1,3 @@
-const takeover = document.getElementById("takeover");
-const hint = document.getElementById("hint");
-const error = document.getElementById("err");
-let confirmingTakeover = false;
-let hasActiveControl = false;
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
-
 async function refresh() {
   try {
     const res = await chrome.runtime.sendMessage({ type: "getStatus" });
@@ -27,23 +20,14 @@ async function refresh() {
       tabGroupEl.textContent = (res && res.activeTabGroup) ? res.activeTabGroup : "-";
     }
     relayEl.textContent = `Relay: ${(res && res.relayUrl) || "-"}`;
-    if (res && !res.connected && res.lastError && !confirmingTakeover) {
+    if (res && !res.connected && res.lastError) {
       errEl.textContent = res.lastError;
     }
-    hasActiveControl = res?.hasActiveControl ?? Boolean(res?.connected && res.controlAllowed
-      && (res.takeoverActive || res.attachedTabs > 0));
-    if (hasActiveControl && !confirmingTakeover && hint.textContent.startsWith("已交给你")) {
-      hint.textContent = "";
-    }
-    takeover.disabled = confirmingTakeover || !hasActiveControl;
     if (toggleEl && res && typeof res.virtualCursorEnabled === "boolean") {
       toggleEl.checked = res.virtualCursorEnabled;
     }
-    return res;
   } catch (e) {
-    hasActiveControl = false;
-    takeover.disabled = true;
-    error.textContent = String(e);
+    document.getElementById("err").textContent = String(e);
   }
 }
 
@@ -86,35 +70,5 @@ document.getElementById("reconnect").addEventListener("click", async () => {
   setTimeout(refresh, 400);
 });
 
-takeover.addEventListener("click", async () => {
-  confirmingTakeover = true;
-  takeover.disabled = true;
-  error.textContent = "";
-  hint.textContent = "正在停止浏览器操作…";
-  try {
-    const response = await chrome.runtime.sendMessage({ type: "humanTakeover" });
-    if (!response?.ok) {
-      throw new Error(response?.error || "无法向 Tuka 发送接管请求。");
-    }
-    const deadline = Date.now() + 12000;
-    while (Date.now() < deadline) {
-      await delay(350);
-      const status = await refresh();
-      if (status?.connected && status.controlRevocationConfirmed
-          && !status.controlAllowed && !status.takeoverActive && status.attachedTabs === 0) {
-        hint.textContent = "已交给你。可在 Tuka 中交回 Agent。";
-        return;
-      }
-    }
-    throw new Error("尚未确认浏览器操作停止，请在 Tuka 中检查接管状态。");
-  } catch (err) {
-    hint.textContent = "";
-    error.textContent = err.message;
-  } finally {
-    confirmingTakeover = false;
-    takeover.disabled = !hasActiveControl;
-  }
-});
-
 refresh();
-setInterval(() => { if (!confirmingTakeover) refresh(); }, 1000);
+setInterval(refresh, 1000);

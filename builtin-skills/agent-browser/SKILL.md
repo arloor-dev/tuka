@@ -24,6 +24,8 @@ Call the `browser_agent` tool with a clear task description and completion crite
 
 ## Important rules
 
+- A tab controlled through the Browser Bridge shows 「我要接管」 at the bottom of the page. If the user clicks it and the tool reports `human_takeover`, wait for the user to ask to continue. Read a fresh snapshot on the next invocation.
+
 - Keep delegation scoped to the user's requested outcome, with a clear stopping condition. Do not add site-wide inventories, unrelated tabs, unavailable history/diffs, or tool diagnostics to a single-item lookup. Return once the answer is supported, or a requested change has been verified.
 - A `partial` result may already answer the user’s question. Use verified findings first and explain uncertainty. Continue only for an unmet core requirement with new information or a materially different method; do not automatically repeat the same task.
 - Do **not** run `agent-browser` directly through `shell` in the main agent for normal web browsing/automation tasks — always delegate to `browser_agent` so browser context stays isolated.

@@ -113,6 +113,8 @@ type CDPRelay struct {
 	activeTabGroup    TabGroupSpec
 	takeoverCount     int
 	controlRevoked    bool
+	controlReleased   bool
+	controlLeaseID    string
 	extControlLeases  bool
 	pendingControl    map[string]chan string
 	extLastSeen       time.Time
@@ -876,12 +878,28 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 					r.resolvePendingPing(ctrl.ID)
 				}
 			case "human_takeover":
+				r.mu.Lock()
+				if r.extConn != conn || ctrl.ID == "" || ctrl.ID != r.controlLeaseID {
+					r.mu.Unlock()
+					continue
+				}
+				r.controlLeaseID = ""
+				r.controlRevoked = true
+				cdp := r.cdpConn
+				r.cdpConn = nil
+				// Publish release only after cancelling the task. Otherwise its
+				// cleanup could release the shared slot before the callback runs.
 				if r.onTakeover != nil {
 					r.onTakeover()
 				}
+				r.controlReleased = ctrl.Error == ""
+				r.mu.Unlock()
+				if cdp != nil {
+					cdp.close()
+				}
 			case "control_result":
 				r.mu.Lock()
-				if ch := r.pendingControl[ctrl.ID]; ch != nil {
+				if ch := r.pendingControl[ctrl.ID]; r.extConn == conn && ch != nil {
 					select {
 					case ch <- ctrl.Error:
 					default:
@@ -1022,7 +1040,7 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 
 	client := &relayConn{ws: ws}
 	r.mu.Lock()
-	if r.closed || r.extConn == nil {
+	if r.closed || r.extConn == nil || r.controlRevoked {
 		r.mu.Unlock()
 		client.close()
 		return

@@ -164,7 +164,7 @@ func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
 	}
 	defer mcpClient.Close()
 	tools, err := mcpClient.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 4 {
+	if err != nil || len(tools.Tools) != 2 || tools.Tools[0].Name != "computer_agent" || tools.Tools[1].Name != "computer_status" {
 		t.Fatalf("tools/list: %+v %v", tools, err)
 	}
 	result, err := mcpClient.CallTool(ctx, &mcp.CallToolParams{Name: "computer_agent", Arguments: map[string]any{"task": "Inspect fixture window", "model": "fixture"}})
