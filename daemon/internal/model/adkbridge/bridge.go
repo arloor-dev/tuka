@@ -421,7 +421,7 @@ func encodeContinuationSignature(provider string, items []json.RawMessage) ([]by
 	return append([]byte(continuationSignaturePrefix), payload...), nil
 }
 
-func decodeContinuationSignature(signature []byte) (json.RawMessage, error) {
+func parseContinuationSignature(signature []byte) (*continuationSignature, error) {
 	if !bytes.HasPrefix(signature, []byte(continuationSignaturePrefix)) {
 		return nil, nil
 	}
@@ -432,6 +432,14 @@ func decodeContinuationSignature(signature []byte) (json.RawMessage, error) {
 	if envelope.Version != 1 || envelope.Provider == "" || len(envelope.Items) == 0 {
 		return nil, fmt.Errorf("invalid provider continuation signature")
 	}
+	return &envelope, nil
+}
+
+func decodeContinuationSignature(signature []byte) (json.RawMessage, error) {
+	envelope, err := parseContinuationSignature(signature)
+	if err != nil || envelope == nil {
+		return nil, err
+	}
 	return json.Marshal(envelope.Items)
 }
 
@@ -439,17 +447,46 @@ func decodeContinuationSignature(signature []byte) (json.RawMessage, error) {
 // persistence envelope. Product code uses it to keep pre-model-lock sessions
 // on their original backend without inspecting or exposing provider payloads.
 func ContinuationProvider(signature []byte) (string, bool) {
-	if !bytes.HasPrefix(signature, []byte(continuationSignaturePrefix)) {
-		return "", false
-	}
-	var envelope continuationSignature
-	if err := json.Unmarshal(signature[len(continuationSignaturePrefix):], &envelope); err != nil {
-		return "", false
-	}
-	if envelope.Version != 1 || envelope.Provider == "" || len(envelope.Items) == 0 {
+	envelope, err := parseContinuationSignature(signature)
+	if err != nil || envelope == nil {
 		return "", false
 	}
 	return envelope.Provider, true
+}
+
+// StoredWebSearchStatuses recovers display statuses from persisted model
+// content without exposing the provider's search payload or reasoning.
+func StoredWebSearchStatuses(content *genai.Content) []tukemodel.HostedToolStatus {
+	if content == nil || content.Role != genai.RoleModel {
+		return nil
+	}
+	var statuses []tukemodel.HostedToolStatus
+	seen := make(map[string]bool)
+	for _, part := range content.Parts {
+		if part == nil {
+			continue
+		}
+		envelope, err := parseContinuationSignature(part.ThoughtSignature)
+		if err != nil || envelope == nil {
+			continue
+		}
+		for _, raw := range envelope.Items {
+			var item struct {
+				Type   string `json:"type"`
+				ID     string `json:"id"`
+				Status string `json:"status"`
+			}
+			if err := json.Unmarshal(raw, &item); err != nil || item.Type != "web_search_call" ||
+				item.ID == "" || item.Status == "" || seen[item.ID] {
+				continue
+			}
+			seen[item.ID] = true
+			statuses = append(statuses, tukemodel.HostedToolStatus{
+				Name: string(tukemodel.HostedToolWebSearch), CallID: item.ID, Status: item.Status,
+			})
+		}
+	}
+	return statuses
 }
 
 func tokenCount(value int64) int32 {

@@ -718,6 +718,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	projection := s.projector()
+	projection.restoreHostedSearches = true
 	events := make([]EventView, 0, stored.Events().Len())
 	for event := range stored.Events().All() {
 		if isInternalEvent(event) {

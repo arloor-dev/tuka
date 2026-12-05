@@ -1102,6 +1102,67 @@ func TestProjectorExposesHostedToolStatusWithResponseIdentity(t *testing.T) {
 	}
 }
 
+func TestSessionHistoryRestoresStoredWebSearches(t *testing.T) {
+	server, sessions := testServer(t)
+	ctx := context.Background()
+	created, err := sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuke", UserID: "test-user", SessionID: "stored-searches",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := session.NewEvent(ctx, "invocation-search")
+	event.Author = "test_agent"
+	event.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+		{Text: "Checking the sources."},
+		{
+			FunctionCall: &genai.FunctionCall{ID: "fetch-1", Name: "web_fetch"},
+			ThoughtSignature: []byte(`tuke-provider-continuation-v1:{"version":1,"provider":"grok","items":[
+				{"type":"reasoning","encrypted_content":"private-reasoning-canary"},
+				{"type":"web_search_call","id":"ws-1","status":"completed","action":{"query":"private-search-payload-canary"}},
+				{"type":"web_search_call","id":"ws-2","status":"completed"},
+				{"type":"web_search_call","id":"ws-2","status":"completed"},
+				{"type":"web_search_call","id":"ws-3","status":"completed"},
+				{"type":"web_search_call","id":"ws-4","status":"completed"},
+				{"type":"web_search_call","id":"ws-5","status":"completed"},
+				{"type":"web_search_call","id":"ws-6","status":"completed"},
+				{"type":"web_search_call","status":"completed"},
+				{"type":"x_search_call","id":"x-1","status":"completed"}
+			]}`),
+		},
+		{FunctionCall: &genai.FunctionCall{ID: "fetch-2", Name: "web_fetch"}, ThoughtSignature: []byte(`tuke-provider-continuation-v1:invalid`)},
+	}}
+	if err := sessions.AppendEvent(ctx, created.Session, event); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/stored-searches", nil)
+	setTestIdentity(request, "test-user")
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("history status = %d, body = %s", response.Code, response.Body)
+	}
+	if strings.Contains(response.Body.String(), "canary") {
+		t.Fatal("history leaked a provider continuation payload")
+	}
+	var history struct{ Events []EventView }
+	if err := json.Unmarshal(response.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history.Events) != 1 || history.Events[0].ResponseID == "" || len(history.Events[0].Parts) != 9 {
+		t.Fatalf("history events = %#v", history.Events)
+	}
+	parts := history.Events[0].Parts
+	for index, part := range parts[:6] {
+		if part.Type != "hosted_tool_status" || part.Name != "web_search" || part.Status != "completed" || part.CallID != fmt.Sprintf("ws-%d", index+1) {
+			t.Fatalf("search part %d = %#v", index, part)
+		}
+	}
+	if parts[6].Type != "text" || parts[7].Name != "web_fetch" || parts[8].Name != "web_fetch" {
+		t.Fatalf("original parts = %#v", parts[6:])
+	}
+}
+
 func TestSessionRenameDeleteAndUserIsolation(t *testing.T) {
 	server, sessions := testServer(t)
 	created, err := sessions.Create(context.Background(), &session.CreateRequest{

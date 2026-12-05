@@ -146,6 +146,7 @@ pub fn clean_shell_preview(cmd: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum TimelineItem {
     Activity(std::ops::Range<usize>),
+    Thinking(std::ops::Range<usize>),
     Turn(usize),
 }
 
@@ -155,9 +156,6 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
     let mut has_usage = false;
     for (idx, turn) in turns.iter().enumerate() {
         if turn.is_user() {
-            if let Some(start) = activity_start.take() {
-                items.push(TimelineItem::Activity(start..idx));
-            }
             items.push(TimelineItem::Turn(idx));
             has_usage = false;
             continue;
@@ -173,7 +171,15 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
         let has_body = !turn.markdown.raw_text().is_empty() || turn.error.is_some();
         if has_body || group_end {
             if let Some(start) = activity_start.take() {
-                items.push(TimelineItem::Activity(start..idx + 1));
+                let range = start..idx + 1;
+                if turns[range.clone()]
+                    .iter()
+                    .any(|turn| !turn.tool_calls.is_empty() || !turn.hosted_tools.is_empty())
+                {
+                    items.push(TimelineItem::Activity(range));
+                } else {
+                    items.push(TimelineItem::Thinking(range));
+                }
             }
         }
         if has_body || (group_end && has_usage) {
@@ -370,6 +376,26 @@ pub fn render_chat_timeline(
                     callbacks,
                     cx,
                 ));
+            }
+            TimelineItem::Thinking(range) => {
+                let running = callbacks.running && range.end == total_turns;
+                for idx in range {
+                    let turn = &vm.turns[idx];
+                    if !turn.thinking.raw_text().is_empty() {
+                        list = list.child(render_turn_activity(
+                            idx,
+                            turn,
+                            true,
+                            running,
+                            workspace_root,
+                            api,
+                            expanded_thinking,
+                            expanded_tools,
+                            callbacks,
+                            cx,
+                        ));
+                    }
+                }
             }
             TimelineItem::Turn(idx) => {
                 let turn = &vm.turns[idx];
@@ -3812,19 +3838,19 @@ mod tests {
         let vm = replay(json!([
             {"id":"a","author":"assistant","parts":[{"type":"thinking","text":"分析"}]},
             {"id":"b","author":"assistant","parts":[{"type":"thinking","text":"思考"},{"type":"text","text":"进展说明"}]},
-            {"id":"c","author":"assistant","parts":[{"type":"tool_call","name":"Read","callId":"c"}],"error":{"code":"offline","message":"连接失败"}},
+            {"id":"c","author":"assistant","parts":[{"type":"hosted_tool_status","name":"web_search","callId":"c","status":"failed"}],"error":{"code":"offline","message":"连接失败"}},
             {"id":"u","author":"user","parts":[{"type":"text","text":"继续"}]},
             {"id":"d","author":"assistant","parts":[{"type":"thinking","text":"继续检查"}]}
         ]));
         assert_eq!(
             timeline_items(&vm.turns),
             vec![
-                TimelineItem::Activity(0..2),
+                TimelineItem::Thinking(0..2),
                 TimelineItem::Turn(1),
                 TimelineItem::Activity(2..3),
                 TimelineItem::Turn(2),
                 TimelineItem::Turn(3),
-                TimelineItem::Activity(4..5),
+                TimelineItem::Thinking(4..5),
             ]
         );
     }
@@ -3885,6 +3911,10 @@ mod tests {
             {"id":"chunk","responseId":"response","invocationId":"run","partial":true,"parts":[{"type":"thinking","text":"分析"}]}
         ]));
         let key = activity_group_key(&vm.session_id, 0, &vm.turns[0]);
+        assert_eq!(
+            timeline_items(&vm.turns),
+            vec![TimelineItem::Thinking(0..1)]
+        );
         assert_eq!(
             ActivitySummary::new(&vm.turns, true).active.as_deref(),
             Some("正在思考")

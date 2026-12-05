@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/workspace"
@@ -86,7 +88,8 @@ type EventView struct {
 }
 
 type projector struct {
-	sequences map[string]int
+	sequences             map[string]int
+	restoreHostedSearches bool
 }
 
 func newProjector() *projector {
@@ -138,6 +141,19 @@ func (p *projector) project(event *session.Event) EventView {
 					Type: "hosted_tool_status", Name: name, CallID: callID, Status: status,
 				})
 			}
+		}
+	}
+	if p.restoreHostedSearches && !event.Partial {
+		explicitParts := view.Parts
+		for _, search := range adkbridge.StoredWebSearchStatuses(event.Content) {
+			if slices.ContainsFunc(explicitParts, func(part EventPart) bool {
+				return part.Type == "hosted_tool_status" && part.Name == search.Name && part.CallID == search.CallID
+			}) {
+				continue
+			}
+			view.Parts = append(view.Parts, EventPart{
+				Type: "hosted_tool_status", Name: search.Name, CallID: search.CallID, Status: search.Status,
+			})
 		}
 	}
 	hasResponsePart := len(view.Parts) > 0
