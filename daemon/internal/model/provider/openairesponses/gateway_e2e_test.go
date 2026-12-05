@@ -15,8 +15,7 @@ import (
 )
 
 const (
-	liveCodexGatewayBaseURL = "https://us.arloor.dev:8444/v1"
-	liveCodexGatewayModel   = "gpt-5.6-sol"
+	liveCodexGatewayModel = "gpt-5.6-sol"
 	// Small enough to fire on a cheap padded prompt, large enough that the
 	// Codex backend is unlikely to reject it as an invalid threshold.
 	liveCompactThreshold = 20480
@@ -221,7 +220,7 @@ func liveCodexGateway(t *testing.T) (baseURL, key, model string) {
 	}
 	baseURL = strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
 	if baseURL == "" {
-		baseURL = liveCodexGatewayBaseURL
+		t.Fatal("OPENAI_BASE_URL is required")
 	}
 	key = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	if key == "" {

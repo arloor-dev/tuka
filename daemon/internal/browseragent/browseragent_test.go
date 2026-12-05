@@ -1415,7 +1415,7 @@ func handleMockCDPConn(conn net.Conn, wsOpens *atomic.Int32) {
 					"targetId": "T1",
 					"type":     "page",
 					"title":    "Real Edge Tab",
-					"url":      "https://babi.bytedance.net/",
+					"url":      "https://example.com/",
 				}},
 			}
 		case "Target.createTarget":

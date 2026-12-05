@@ -682,7 +682,7 @@ func TestResponsesToleratesMissingItemIDsInCompletedResponse(t *testing.T) {
 		emitSSE(t, writer, "response.completed", map[string]any{
 			"response": map[string]any{
 				"id": "resp_compat", "model": "gpt-5.6-test", "status": "completed",
-				// ai.arloor.dev preserves IDs in incremental events but strips
+				// Some gateways preserve IDs in incremental events but strip
 				// them from these terminal copies.
 				"output": []any{
 					map[string]any{"type": "reasoning", "summary": []any{}, "encrypted_content": "ciphertext", "status": "completed"},

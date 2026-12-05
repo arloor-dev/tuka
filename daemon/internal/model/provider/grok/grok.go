@@ -1,4 +1,4 @@
-// Package grok supplies grok-gateway defaults while reusing Tuke's shared
+// Package grok supplies xAI Grok defaults while reusing Tuke's shared
 // Responses HTTP/SSE adapter with Grok-specific stateless replay rules.
 package grok
 
@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	DefaultBaseURL          = "https://us.arloor.dev:8443/v1"
+	DefaultBaseURL          = "https://api.x.ai/v1"
 	DefaultModel            = "grok-4.6"
 	DefaultMaxContextTokens = 500_000
 	DefaultMaxOutputTokens  = 128_000

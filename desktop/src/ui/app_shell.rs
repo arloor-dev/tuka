@@ -32,7 +32,7 @@ use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseButton, ObjectFit, Orientation, ParentElement as _,
     Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, Subscription, Window, actions, div, img, px, svg,
+    StyledImage as _, Subscription, Window, actions, div, img, px,
 };
 use gpui_base::Selectable as _;
 use gpui_base::{GlobalState, TextSelection};
@@ -9848,41 +9848,6 @@ impl TukaApp {
             .items_center()
             .gap_1()
             .flex_shrink_0()
-            .child(
-                h_flex()
-                    .id("top-brand-home")
-                    .accessibility_id("tuka.top.home")
-                    .role(Role::Button)
-                    .aria_label("Tuka 首页 / 新建对话")
-                    .focusable()
-                    .tab_stop(true)
-                    .size(px(28.))
-                    .justify_center()
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme.transparent)
-                    .focus_visible(move |s| s.border_color(ring))
-                    .hover(|s| s.bg(theme.popover.opacity(0.85)).border_color(card_border))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.start_new_chat(cx);
-                        this.composer_input.focus_handle(cx).focus(window, cx);
-                    }))
-                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                        if is_activation_key(event) {
-                            cx.stop_propagation();
-                            this.start_new_chat(cx);
-                            this.composer_input.focus_handle(cx).focus(window, cx);
-                        }
-                    }))
-                    .child(
-                        svg()
-                            .path("tuka/mark.svg")
-                            .size(px(18.))
-                            .text_color(theme.foreground),
-                    ),
-            )
             .child(
                 Button::new("top-toggle-sidebar")
                     .accessibility_id("tuka.chat.toggle-sidebar")

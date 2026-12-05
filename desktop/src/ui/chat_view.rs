@@ -974,8 +974,6 @@ fn render_turn(
     }
 
     // Assistant turn: grouped cleanly without repeating headers on multi-step tool chains.
-    let is_dark = theme.mode.is_dark();
-    let card_border = crate::ui::theme::subtle_card_border(is_dark);
     let mut card = v_flex()
         .id(named_id(turn_id.clone()))
         .accessibility_id(format!("tuka.chat.turn.{turn_idx}"))
@@ -992,22 +990,7 @@ fn render_turn(
                 .items_center()
                 .gap_2()
                 .pt_1()
-                .child(
-                    h_flex()
-                        .size(px(22.))
-                        .justify_center()
-                        .items_center()
-                        .rounded(px(7.))
-                        .bg(theme.popover)
-                        .border_1()
-                        .border_color(card_border)
-                        .child(
-                            svg()
-                                .path("tuka/mark.svg")
-                                .size(px(13.))
-                                .text_color(theme.foreground.opacity(0.84)),
-                        ),
-                )
+                .child(img("tuka/logo.svg").size(px(22.)).flex_shrink_0())
                 .child(
                     a11y_heading(named_id(format!("{turn_id}:heading")), 3, "Tuka")
                         .text_size(px(13.5))

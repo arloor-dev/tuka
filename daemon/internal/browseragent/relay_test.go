@@ -209,7 +209,7 @@ func TestCDPRelayEndToEndWithRealAgentBrowser(t *testing.T) {
 						"targetId": "tab-101",
 						"type":     "page",
 						"title":    "Extension Edge Tab",
-						"url":      "https://babi.bytedance.net/",
+						"url":      "https://example.com/",
 					}},
 				}
 			case "Target.createTarget":
@@ -223,7 +223,7 @@ func TestCDPRelayEndToEndWithRealAgentBrowser(t *testing.T) {
 			case "Runtime.evaluate":
 				expr, _ := msg.Params["expression"].(string)
 				if strings.Contains(expr, "href") {
-					result = map[string]any{"result": map[string]any{"type": "string", "value": "https://babi.bytedance.net/"}}
+					result = map[string]any{"result": map[string]any{"type": "string", "value": "https://example.com/"}}
 				} else {
 					result = map[string]any{"result": map[string]any{"type": "number", "value": 1}}
 				}

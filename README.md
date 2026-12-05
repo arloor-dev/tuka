@@ -119,3 +119,7 @@ cd daemon
 go test -race -gcflags="all=-N -l" ./internal/agentworker ./internal/controlrun ./internal/browseragent ./internal/computeragent ./internal/api ./internal/harness
 node --test internal/browseragent/tests/control.test.cjs
 ```
+
+## 许可证
+
+[MIT](LICENSE)
