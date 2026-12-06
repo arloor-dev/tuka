@@ -193,6 +193,18 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
     items
 }
 
+fn activity_range_running(
+    range: &std::ops::Range<usize>,
+    total_turns: usize,
+    last_user_idx: Option<usize>,
+    session_running: bool,
+) -> (bool, bool) {
+    let in_tail_assistant_turn =
+        session_running && last_user_idx.is_none_or(|user_idx| range.start > user_idx);
+    let is_tail_range = session_running && range.end == total_turns;
+    (in_tail_assistant_turn, is_tail_range)
+}
+
 fn activity_group_key(session_id: &str, first_idx: usize, turn: &DisplayTurn) -> String {
     // Unlike DisplayTurn.key, the index and invocation survive partial -> canonical replacement.
     format!("activity:{session_id}:{}:{first_idx}", turn.invocation_id)
@@ -362,17 +374,21 @@ pub fn render_chat_timeline(
             usage_by_turn[idx] = Some(group_usage.clone());
         }
     }
+    let last_user_idx = vm.turns.iter().rposition(DisplayTurn::is_user);
     let mut show_header = true;
     for item in timeline_items(&vm.turns) {
         match item {
             TimelineItem::Activity(range) => {
                 // Session-scoped and anchored to the first turn, so streaming new calls
                 // does not change the disclosure state or collide with another chat.
+                let (in_tail_assistant_turn, is_tail_range) =
+                    activity_range_running(&range, total_turns, last_user_idx, callbacks.running);
                 list = list.child(render_activity_group(
                     &vm.session_id,
                     range.start,
                     &vm.turns[range.clone()],
-                    callbacks.running && range.end == total_turns,
+                    in_tail_assistant_turn,
+                    is_tail_range,
                     workspace_root,
                     api,
                     expanded_thinking,
@@ -1240,6 +1256,7 @@ fn render_activity_group(
     first_idx: usize,
     turns: &[DisplayTurn],
     running: bool,
+    is_tail_range: bool,
     workspace_root: &str,
     api: &ApiClient,
     expanded_thinking: &HashSet<String>,
@@ -1253,7 +1270,7 @@ fn render_activity_group(
     let summary = ActivitySummary::new(turns, running);
     let description = summary.description();
     let title = summary.active.as_deref().unwrap_or(
-        if running
+        if is_tail_range
             && turns
                 .last()
                 .is_some_and(|t| t.partial || t.markdown.raw_text().is_empty())
@@ -1531,7 +1548,7 @@ fn render_turn_activity(
             let a11y_key = format!("{turn_id}:tool:{idx}");
             let is_open = expanded_tools.contains(&tool_key);
             tools_stack = tools_stack.child(render_semantic_tool_card(
-                &tool_key, &a11y_key, tc, is_open, callbacks, cx,
+                &tool_key, &a11y_key, tc, is_open, running, callbacks, cx,
             ));
         }
         card = card.child(tools_stack);
@@ -1555,6 +1572,7 @@ fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
 fn render_subagent_card(
     a11y_key: &str,
     tc: &ToolCallItem,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -1570,7 +1588,7 @@ fn render_subagent_card(
         .selected_agent
         .as_ref()
         .is_some_and(|(inv, call)| inv == &tc.invocation_id && call == &tc.call_id);
-    let done = tc.completed || !callbacks.running;
+    let done = tc.completed || !running;
     let interrupted = (done && !tc.completed) || tc.is_interrupted_result();
     let is_err = !interrupted && tool_result_has_error(tc);
     let status_text = if interrupted {
@@ -1989,14 +2007,15 @@ fn render_semantic_tool_card(
     a11y_key: &str,
     tc: &ToolCallItem,
     is_open: bool,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
     if matches!(tc.name.as_str(), "browser_agent" | "computer_agent") {
-        return render_subagent_card(a11y_key, tc, callbacks, cx);
+        return render_subagent_card(a11y_key, tc, running, callbacks, cx);
     }
     if tc.name == "ask_user" {
-        return render_ask_user_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx);
+        return render_ask_user_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx);
     }
 
     let is_err = tool_result_has_error(tc);
@@ -2031,7 +2050,7 @@ fn render_semantic_tool_card(
             raw_target.lines().next().unwrap_or("").trim().to_string()
         };
         let preview: String = target.chars().take(96).collect();
-        let done = tc.completed || !callbacks.running;
+        let done = tc.completed || !running;
         let status = if !tc.completed && done {
             "已停止"
         } else {
@@ -2136,19 +2155,21 @@ fn render_semantic_tool_card(
                     .child("失败")
                     .into_any_element()
             } else {
-                render_tool_status_badge(tc, false, callbacks.running, cx)
+                render_tool_status_badge(tc, false, running, cx)
             })
             .into_any_element();
     }
     match tc.name.as_str() {
-        "Edit" => render_edit_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
-        "Write" => render_write_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
-        "Read" => render_read_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
-        "Grep" | "Glob" => render_search_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
-        "shell" | "bash" | "bash_session" => {
-            render_shell_tool_card(tool_key, a11y_key, tc, callbacks, cx)
+        "Edit" => render_edit_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
+        "Write" => render_write_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
+        "Read" => render_read_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
+        "Grep" | "Glob" => {
+            render_search_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx)
         }
-        _ => render_generic_tool_card(tool_key, a11y_key, tc, is_open, callbacks, cx),
+        "shell" | "bash" | "bash_session" => {
+            render_shell_tool_card(tool_key, a11y_key, tc, running, callbacks, cx)
+        }
+        _ => render_generic_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
     }
 }
 
@@ -2236,6 +2257,7 @@ fn render_edit_tool_card(
     a11y_key: &str,
     tc: &ToolCallItem,
     is_open: bool,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -2314,7 +2336,7 @@ fn render_edit_tool_card(
     let mut header_right = h_flex()
         .items_center()
         .gap_1p5()
-        .child(render_tool_status_badge(tc, is_err, callbacks.running, cx));
+        .child(render_tool_status_badge(tc, is_err, running, cx));
 
     if !path.is_empty() {
         let inspect_path = path.to_string();
@@ -2421,6 +2443,7 @@ fn render_write_tool_card(
     a11y_key: &str,
     tc: &ToolCallItem,
     is_open: bool,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -2455,7 +2478,7 @@ fn render_write_tool_card(
                 .text_color(theme.success)
                 .child(format!("+{line_count} 行 · {bytes} B")),
         )
-        .child(render_tool_status_badge(tc, is_err, callbacks.running, cx));
+        .child(render_tool_status_badge(tc, is_err, running, cx));
 
     if !path.is_empty() {
         let inspect_path = path.to_string();
@@ -2575,6 +2598,7 @@ fn render_read_tool_card(
     a11y_key: &str,
     tc: &ToolCallItem,
     is_open: bool,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -2700,7 +2724,7 @@ fn render_read_tool_card(
                                 .text_color(theme.muted_foreground)
                                 .child(range_meta),
                         )
-                        .child(render_tool_status_badge(tc, is_err, callbacks.running, cx)),
+                        .child(render_tool_status_badge(tc, is_err, running, cx)),
                 ),
         );
 
@@ -2745,6 +2769,7 @@ fn render_search_tool_card(
     a11y_key: &str,
     tc: &ToolCallItem,
     is_open: bool,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -2897,7 +2922,7 @@ fn render_search_tool_card(
                                 .text_color(theme.muted_foreground)
                                 .child(count_meta),
                         )
-                        .child(render_tool_status_badge(tc, is_err, callbacks.running, cx)),
+                        .child(render_tool_status_badge(tc, is_err, running, cx)),
                 ),
         );
 
@@ -2953,6 +2978,7 @@ fn render_shell_tool_card(
     tool_key: &str,
     a11y_key: &str,
     tc: &ToolCallItem,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -2981,8 +3007,10 @@ fn render_shell_tool_card(
     let cb_key = callbacks.on_toggle_tool.clone();
     let cmd_for_copy = cmd.to_string();
 
-    let exit_spoken = if !tc.completed {
+    let exit_spoken = if !tc.completed && running {
         "运行中".to_string()
+    } else if !tc.completed {
+        "已停止".to_string()
     } else if timed_out {
         "执行超时".to_string()
     } else if let Some(code) = exit_code {
@@ -2991,7 +3019,7 @@ fn render_shell_tool_card(
         tool_status_spoken(tc, is_err).to_string()
     };
 
-    let exit_pill = if !tc.completed {
+    let exit_pill = if !tc.completed && running {
         h_flex()
             .items_center()
             .gap_1()
@@ -3032,7 +3060,7 @@ fn render_shell_tool_card(
             .child(format!("exit {code}"))
             .into_any_element()
     } else {
-        render_tool_status_badge(tc, is_err, callbacks.running, cx)
+        render_tool_status_badge(tc, is_err, running, cx)
     };
 
     let card_summary = format!("终端命令 {cmd}，{exit_spoken}");
@@ -3240,13 +3268,14 @@ fn render_ask_user_tool_card(
     a11y_key: &str,
     tc: &ToolCallItem,
     is_open: bool,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let ring = theme.ring;
     let is_err = tool_result_has_error(tc);
-    let done = tc.completed || !callbacks.running;
+    let done = tc.completed || !running;
     let result_status = res_str(tc, "status");
     let result_note = res_str(tc, "note");
 
@@ -3609,6 +3638,7 @@ fn render_generic_tool_card(
     a11y_key: &str,
     tc: &ToolCallItem,
     is_open: bool,
+    running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
@@ -3712,7 +3742,7 @@ fn render_generic_tool_card(
                                 .child(summary.chars().take(100).collect::<String>())
                         }),
                 )
-                .child(render_tool_status_badge(tc, is_err, callbacks.running, cx)),
+                .child(render_tool_status_badge(tc, is_err, running, cx)),
         );
 
     if is_open {
@@ -4000,6 +4030,16 @@ mod tests {
     fn cleans_windows_utf8_shell_boilerplate_in_preview() {
         let raw = "$ErrorActionPreference='Stop';$env:PYTHONUTF8=1;[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); git status";
         assert_eq!(clean_shell_preview(raw), "git status");
+    }
+
+    #[test]
+    fn activity_range_running_distinguishes_tail_turn_and_historical_turns() {
+        // Turns: [0: user1, 1: old assistant tool, 2: user2, 3: tail tool+prose, 4: tail partial]
+        assert_eq!(activity_range_running(&(1..2), 5, Some(2), true), (false, false));
+        assert_eq!(activity_range_running(&(3..4), 5, Some(2), true), (true, false));
+        assert_eq!(activity_range_running(&(4..5), 5, Some(2), true), (true, true));
+        assert_eq!(activity_range_running(&(3..4), 5, Some(2), false), (false, false));
+        assert_eq!(activity_range_running(&(0..1), 2, None, true), (true, false));
     }
 
     #[test]

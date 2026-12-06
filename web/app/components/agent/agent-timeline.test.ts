@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  buildAgentTimeline,
+  resolveActivitySegmentRunningState,
+  summarizeActivity,
+} from "~/components/agent/agent-timeline";
+import {
+  buildToolExecutionIndex,
+  type AgentEvent,
+} from "~/components/agent/agent-view";
+
+describe("agent-timeline activity running state", () => {
+  it("keeps pending tool_call running when the same tail event also emits prose", () => {
+    const events: AgentEvent[] = [
+      {
+        id: "u1",
+        author: "user",
+        partial: false,
+        parts: [{ type: "text", text: "Speedtest测速截图" }],
+      },
+      {
+        id: "a1",
+        invocationId: "inv1",
+        author: "assistant",
+        partial: false,
+        parts: [
+          { type: "thinking", text: "先核对截图上的数字" },
+          {
+            type: "tool_call",
+            name: "inspect_image",
+            callId: "img1",
+            args: { path: "shot-14.png" },
+          },
+          {
+            type: "text",
+            text: "测速已经跑完。我先核对截图上的数字，再把结果页给你。",
+          },
+        ],
+      },
+    ];
+
+    const blocks = buildAgentTimeline(
+      events,
+      buildToolExecutionIndex(events),
+      true
+    );
+    assert.equal(blocks.length, 2);
+    const assistant = blocks[1];
+    assert.equal(assistant?.kind, "assistant");
+    assert.equal(assistant.isTailBlock, true);
+    assert.equal(assistant.segments.length, 2);
+
+    const activity = assistant.segments[0];
+    assert.equal(activity?.kind, "activity");
+    assert.equal(activity.isTailSegment, false);
+
+    const runningState = resolveActivitySegmentRunningState(
+      activity,
+      assistant.isTailBlock,
+      true
+    );
+    assert.deepEqual(runningState, {
+      canHavePendingWork: true,
+      isTailActive: false,
+    });
+
+    const liveSummary = summarizeActivity(
+      activity.steps,
+      runningState.canHavePendingWork
+    );
+    assert.equal(liveSummary.stopped, 0);
+    assert.equal(liveSummary.activeTitle, "正在查看图片 · shot-14.png");
+
+    const stoppedState = resolveActivitySegmentRunningState(
+      activity,
+      assistant.isTailBlock,
+      false
+    );
+    const stoppedSummary = summarizeActivity(
+      activity.steps,
+      stoppedState.canHavePendingWork
+    );
+    assert.equal(stoppedSummary.stopped, 1);
+    assert.equal(stoppedSummary.activeTitle, null);
+  });
+
+  it("marks earlier completed activity segment as done rather than active while tail turn continues", () => {
+    const events: AgentEvent[] = [
+      {
+        id: "u1",
+        author: "user",
+        partial: false,
+        parts: [{ type: "text", text: "Speedtest测速截图" }],
+      },
+      {
+        id: "a1",
+        invocationId: "inv1",
+        author: "assistant",
+        partial: false,
+        parts: [
+          { type: "thinking", text: "先核对截图" },
+          {
+            type: "tool_call",
+            name: "inspect_image",
+            callId: "img1",
+            args: { path: "shot-14.png" },
+          },
+          { type: "text", text: "测速已经跑完。" },
+        ],
+      },
+      {
+        id: "r1",
+        invocationId: "inv1",
+        author: "assistant",
+        partial: false,
+        parts: [
+          {
+            type: "tool_result",
+            name: "inspect_image",
+            callId: "img1",
+            result: { ok: true },
+          },
+        ],
+      },
+    ];
+
+    const blocks = buildAgentTimeline(
+      events,
+      buildToolExecutionIndex(events),
+      true
+    );
+    const assistant = blocks[1];
+    assert.equal(assistant?.kind, "assistant");
+    const activity = assistant.segments[0];
+    assert.equal(activity?.kind, "activity");
+
+    const state = resolveActivitySegmentRunningState(
+      activity,
+      assistant.isTailBlock,
+      true
+    );
+    const summary = summarizeActivity(activity.steps, state.canHavePendingWork);
+    assert.equal(summary.stopped, 0);
+    assert.equal(summary.activeTitle, null);
+    assert.equal(state.isTailActive, false);
+  });
+
+  it("keeps unfinished tool from a previous assistant block stopped while a newer turn runs", () => {
+    const events: AgentEvent[] = [
+      {
+        id: "u1",
+        author: "user",
+        partial: false,
+        parts: [{ type: "text", text: "第一轮" }],
+      },
+      {
+        id: "a1",
+        invocationId: "inv1",
+        author: "assistant",
+        partial: false,
+        parts: [
+          {
+            type: "tool_call",
+            name: "inspect_image",
+            callId: "old1",
+            args: { path: "old.png" },
+          },
+        ],
+      },
+      {
+        id: "u2",
+        author: "user",
+        partial: false,
+        parts: [{ type: "text", text: "第二轮" }],
+      },
+      {
+        id: "a2",
+        invocationId: "inv2",
+        author: "assistant",
+        partial: false,
+        parts: [
+          {
+            type: "tool_call",
+            name: "shell",
+            callId: "new1",
+            args: { command: "echo hi" },
+          },
+        ],
+      },
+    ];
+
+    const blocks = buildAgentTimeline(
+      events,
+      buildToolExecutionIndex(events),
+      true
+    );
+    const oldAssistant = blocks[1];
+    assert.equal(oldAssistant?.kind, "assistant");
+    assert.equal(oldAssistant.isTailBlock, false);
+    const oldActivity = oldAssistant.segments[0];
+    assert.equal(oldActivity?.kind, "activity");
+
+    const oldState = resolveActivitySegmentRunningState(
+      oldActivity,
+      oldAssistant.isTailBlock,
+      true
+    );
+    assert.deepEqual(oldState, {
+      canHavePendingWork: false,
+      isTailActive: false,
+    });
+    assert.equal(
+      summarizeActivity(oldActivity.steps, oldState.canHavePendingWork).stopped,
+      1
+    );
+
+    const newAssistant = blocks[3];
+    assert.equal(newAssistant?.kind, "assistant");
+    assert.equal(newAssistant.isTailBlock, true);
+    const newActivity = newAssistant.segments[0];
+    assert.equal(newActivity?.kind, "activity");
+
+    const newState = resolveActivitySegmentRunningState(
+      newActivity,
+      newAssistant.isTailBlock,
+      true
+    );
+    assert.deepEqual(newState, {
+      canHavePendingWork: true,
+      isTailActive: true,
+    });
+    assert.equal(
+      summarizeActivity(newActivity.steps, newState.canHavePendingWork).stopped,
+      0
+    );
+  });
+});

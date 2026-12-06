@@ -86,6 +86,29 @@ export interface ActivitySummary {
   description: string;
 }
 
+export interface ActivitySegmentRunningState {
+  canHavePendingWork: boolean;
+  isTailActive: boolean;
+}
+
+/**
+ * 区分活动段内的两种“运行态”语义：
+ * - canHavePendingWork：只要会话仍在运行且该活动段属于当前最后一轮助手回复，
+ *   其中的未返回工具就可能仍在执行（例如模型在同一事件里边输出正文边调用工具）。
+ * - isTailActive：只有位于整个对话最末尾的活动段，才在所有步骤都已返回时
+ *   继续显示“正在处理…”兜底状态，避免已完成的前置活动段一直转圈。
+ */
+export function resolveActivitySegmentRunningState(
+  segment: Extract<AssistantSegment, { kind: "activity" }>,
+  inTailAssistantBlock: boolean,
+  sessionRunning: boolean
+): ActivitySegmentRunningState {
+  return {
+    canHavePendingWork: sessionRunning && inTailAssistantBlock,
+    isTailActive: sessionRunning && segment.isTailSegment,
+  };
+}
+
 export function activityToolLabel(name?: string): string {
   switch (name?.trim()) {
     case "Read":

@@ -2803,7 +2803,8 @@ private fun ActivityGroupItem(
     expandedSections: MutableMap<String, Boolean>,
     onOpenSubagent: (ToolExecution) -> Unit,
 ) {
-    val groupRunning = sessionRunning && item.isTailGroup
+    val canHavePendingWork = sessionRunning && item.isInTailAssistantTurn
+    val isTailActive = sessionRunning && item.isTailGroup
     val allSubagents = item.steps.isNotEmpty() && item.steps.all { step ->
         step is ActivityStep.ToolCall && isSubagentToolName(step.execution.call?.name ?: step.execution.result?.name)
     }
@@ -2823,7 +2824,7 @@ private fun ActivityGroupItem(
         SubagentCallCard(
             execution = execution,
             liveSteps = liveSteps,
-            sessionRunning = sessionRunning,
+            sessionRunning = canHavePendingWork,
             selected = isSelected,
             onClick = { onOpenSubagent(execution) },
         )
@@ -2845,13 +2846,13 @@ private fun ActivityGroupItem(
     }
 
     val expanded = expandedSections[item.key] == true
-    val summary = remember(item.steps, groupRunning) {
-        summarizeActivity(item.steps, running = groupRunning)
+    val summary = remember(item.steps, canHavePendingWork) {
+        summarizeActivity(item.steps, running = canHavePendingWork)
     }
-    val isActive = summary.activeTitle != null || groupRunning
+    val isActive = summary.activeTitle != null || isTailActive
     val primaryText = when {
         summary.activeTitle != null -> summary.activeTitle
-        groupRunning -> "正在处理…"
+        isTailActive -> "正在处理…"
         summary.description.isNotEmpty() -> summary.description
         else -> "执行过程"
     }
@@ -2984,7 +2985,7 @@ private fun ActivityGroupItem(
                             } else {
                                 CompactToolCallStepRow(
                                     execution = step.execution,
-                                    running = groupRunning,
+                                    running = canHavePendingWork,
                                     expanded = expandedSections[step.key] == true,
                                     onToggle = {
                                         expandedSections[step.key] = !(expandedSections[step.key] == true)

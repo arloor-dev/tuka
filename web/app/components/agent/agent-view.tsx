@@ -52,6 +52,7 @@ import {
 import {
   activityToolLabel,
   buildAgentTimeline,
+  resolveActivitySegmentRunningState,
   summarizeActivity,
   toolCallPreview,
   toolExecutionHasError,
@@ -1560,7 +1561,7 @@ export function assertResponseResetFixture(): void {
   }
 }
 
-if (import.meta.env.DEV) {
+if (import.meta.env?.DEV) {
   assertReplayAggregationFixture();
   assertResponseMergeFixture();
   assertResponseResetFixture();
@@ -2348,7 +2349,7 @@ export function assertMarkdownBlockFixtures(): void {
   }
 }
 
-if (import.meta.env.DEV) {
+if (import.meta.env?.DEV) {
   assertMarkdownBlockFixtures();
   assertToolExecutionFixtures();
   assertHostedToolStatusFixtures();
@@ -3515,19 +3516,26 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
 const ActivitySegmentView = memo(function ActivitySegmentView({
   segment,
   sessionRunning,
+  inTailAssistantBlock,
   subagentSteps,
   selectedSubagent,
   onOpenSubagent,
 }: {
   segment: Extract<AssistantSegment, { kind: "activity" }>;
   sessionRunning: boolean;
+  inTailAssistantBlock: boolean;
   subagentSteps?: Map<string, Map<number, SubagentStep>>;
   selectedSubagent?: SelectedSubagentRef | null;
   onOpenSubagent?: (execution: ToolExecution) => void;
 }) {
   const { sessionId: activeAssetSessionId } = useContext(TukaAssetContext);
   const [expanded, setExpanded] = useState(false);
-  const segmentRunning = sessionRunning && segment.isTailSegment;
+  const { canHavePendingWork, isTailActive } =
+    resolveActivitySegmentRunningState(
+      segment,
+      inTailAssistantBlock,
+      sessionRunning
+    );
 
   const renderSubagent = (execution: ToolExecution, key: string) => {
     const invId = execution.invocationId || "";
@@ -3555,7 +3563,7 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
         key={key}
         execution={execution}
         liveSteps={liveSteps}
-        sessionRunning={sessionRunning}
+        sessionRunning={canHavePendingWork}
         selected={isSelected}
         onOpen={onOpenSubagent}
       />
@@ -3585,13 +3593,13 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
   }
 
   const summary = useMemo(
-    () => summarizeActivity(segment.steps, segmentRunning),
-    [segment.steps, segmentRunning]
+    () => summarizeActivity(segment.steps, canHavePendingWork),
+    [segment.steps, canHavePendingWork]
   );
-  const isActive = summary.activeTitle !== null || segmentRunning;
+  const isActive = summary.activeTitle !== null || isTailActive;
   const primaryTitle =
     summary.activeTitle ??
-    (segmentRunning ? "正在处理…" : summary.description || "执行过程");
+    (isTailActive ? "正在处理…" : summary.description || "执行过程");
   const collapsedSubagents = useMemo(
     () =>
       segment.steps.filter(
@@ -3665,7 +3673,7 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
                 <CompactToolCallStep
                   key={step.key}
                   execution={step.execution}
-                  running={segmentRunning}
+                  running={canHavePendingWork}
                 />
               );
             })}
@@ -3920,6 +3928,7 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
                 key={segment.key}
                 segment={segment}
                 sessionRunning={sessionRunning}
+                inTailAssistantBlock={block.isTailBlock}
                 subagentSteps={subagentSteps}
                 selectedSubagent={selectedSubagent}
                 onOpenSubagent={onOpenSubagent}

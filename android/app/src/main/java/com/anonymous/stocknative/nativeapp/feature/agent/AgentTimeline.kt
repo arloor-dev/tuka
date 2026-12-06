@@ -32,6 +32,7 @@ internal sealed interface AgentTimelineItem {
         val firstEventIndex: Int,
         val steps: List<ActivityStep>,
         val isTailGroup: Boolean,
+        val isInTailAssistantTurn: Boolean = isTailGroup,
         val trailingUsage: AgentUsage? = null,
         val isFirstInAssistantTurn: Boolean,
     ) : AgentTimelineItem
@@ -313,6 +314,7 @@ internal fun buildAgentTimeline(
     var pendingAnchorKey: String? = null
     var seenAssistantItemInTurn = false
     var groupUsage: AgentUsage? = null
+    val lastUserIndex = events.indexOfLast { it.isUser }
 
     fun flushPending(isTailGroup: Boolean, trailingUsage: AgentUsage? = null) {
         if (pendingSteps.isEmpty()) return
@@ -321,6 +323,7 @@ internal fun buildAgentTimeline(
         val stepsSnapshot = pendingSteps.toList()
         val hasTools = stepsSnapshot.any { it is ActivityStep.ToolCall || it is ActivityStep.HostedTool }
         val isFirst = !seenAssistantItemInTurn
+        val inTailAssistantTurn = firstIndex > lastUserIndex
         seenAssistantItemInTurn = true
         if (hasTools) {
             items += AgentTimelineItem.ActivityGroup(
@@ -328,6 +331,7 @@ internal fun buildAgentTimeline(
                 firstEventIndex = firstIndex,
                 steps = stepsSnapshot,
                 isTailGroup = isTailGroup,
+                isInTailAssistantTurn = inTailAssistantTurn,
                 trailingUsage = trailingUsage,
                 isFirstInAssistantTurn = isFirst,
             )

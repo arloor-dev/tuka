@@ -217,6 +217,90 @@ class AgentTimelineTest {
     }
 
     @Test
+    fun pendingToolWithProseInSameTailEventStaysRunningUntilSessionStops() {
+        val events = listOf(
+            AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "测速截图"))),
+            AgentEvent(
+                id = "a1",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(type = "thinking", text = "先检查截图结果"),
+                    AgentPart(
+                        type = "tool_call",
+                        name = "inspect_image",
+                        callId = "img1",
+                        args = buildJsonObject {
+                            put("path", JsonPrimitive("shot-14.png"))
+                        },
+                    ),
+                    AgentPart(type = "text", text = "测速已经跑完。我先核对截图上的数字，再把结果页给你。"),
+                ),
+            ),
+        )
+        val index = buildToolExecutionIndex(events)
+        val timeline = buildAgentTimeline(events, index, running = true)
+
+        assertEquals(3, timeline.size)
+        val activity = timeline[1] as AgentTimelineItem.ActivityGroup
+        assertEquals(false, activity.isTailGroup)
+        assertTrue(activity.isInTailAssistantTurn)
+
+        val liveSummary = summarizeActivity(activity.steps, running = activity.isInTailAssistantTurn)
+        assertEquals(0, liveSummary.stopped)
+        assertEquals("正在查看图片 · shot-14.png", liveSummary.activeTitle)
+
+        val stoppedSummary = summarizeActivity(activity.steps, running = false)
+        assertEquals(1, stoppedSummary.stopped)
+        assertNull(stoppedSummary.activeTitle)
+    }
+
+    @Test
+    fun historicalUnfinishedToolBeforeNextUserTurnRemainsStoppedWhileNewTurnRuns() {
+        val events = listOf(
+            AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "第一轮"))),
+            AgentEvent(
+                id = "a1",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(
+                        type = "tool_call",
+                        name = "inspect_image",
+                        callId = "old1",
+                        args = buildJsonObject { put("path", JsonPrimitive("old.png")) },
+                    ),
+                ),
+            ),
+            AgentEvent(id = "u2", author = "user", parts = listOf(AgentPart(type = "text", text = "第二轮"))),
+            AgentEvent(
+                id = "a2",
+                invocationId = "inv2",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(
+                        type = "tool_call",
+                        name = "shell",
+                        callId = "new1",
+                        args = buildJsonObject { put("command", JsonPrimitive("echo hi")) },
+                    ),
+                ),
+            ),
+        )
+        val timeline = buildAgentTimeline(events, buildToolExecutionIndex(events), running = true)
+
+        val oldActivity = timeline[1] as AgentTimelineItem.ActivityGroup
+        assertEquals(false, oldActivity.isTailGroup)
+        assertEquals(false, oldActivity.isInTailAssistantTurn)
+        assertEquals(1, summarizeActivity(oldActivity.steps, running = oldActivity.isInTailAssistantTurn).stopped)
+
+        val newActivity = timeline[3] as AgentTimelineItem.ActivityGroup
+        assertTrue(newActivity.isTailGroup)
+        assertTrue(newActivity.isInTailAssistantTurn)
+        assertEquals(0, summarizeActivity(newActivity.steps, running = newActivity.isInTailAssistantTurn).stopped)
+    }
+
+    @Test
     fun formatUsageTokensSupportsMillionsWithoutOverflow() {
         val formatted = formatUsageTokens(
             AgentUsage(
