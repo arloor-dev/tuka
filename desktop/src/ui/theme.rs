@@ -1,4 +1,5 @@
-use gpui::{App, Hsla, SharedString, Window, rgb};
+use crate::ui::preferences::{UiFontPreset, UiTextSmoothing};
+use gpui::{App, FontFallbacks, Hsla, SharedString, TextRenderingMode, Window, rgb};
 use gpui_component::{Theme, ThemeMode};
 use std::sync::OnceLock;
 
@@ -10,66 +11,115 @@ use std::sync::OnceLock;
 /// prose, `14.5px` sidebar/header chrome, `14px` code/compact text, and `12.5px`
 /// metadata.
 pub mod typography {
-    use gpui::{Pixels, px};
+    use gpui::{Pixels, Rems, px, rems};
 
-    pub const REM_BASE: Pixels = px(16.);
-    pub const MONO_BASE: Pixels = px(14.);
+    pub const REM_BASE_PX: f32 = 16.;
+    pub const MONO_BASE_PX: f32 = 14.;
 
-    pub const WELCOME_TITLE: Pixels = px(26.);
-    pub const PAGE_TITLE: Pixels = px(20.);
-    pub const SECTION_TITLE: Pixels = px(16.);
-    pub const CHAT_HEADER_TITLE: Pixels = px(14.5);
+    pub fn scaled_rem_base(ui_scale_pct: u16) -> Pixels {
+        let pct = crate::ui::preferences::normalize_ui_scale_pct(ui_scale_pct);
+        px((REM_BASE_PX * (pct as f32 / 100.) * 2.).round() / 2.)
+    }
 
-    pub const BODY: Pixels = px(16.);
-    pub const BODY_LINE_HEIGHT: Pixels = px(26.);
-    pub const USER_BUBBLE: Pixels = px(16.);
-    pub const USER_BUBBLE_LINE_HEIGHT: Pixels = px(25.);
-    pub const COMPOSER: Pixels = px(15.5);
+    pub fn scaled_mono_base(ui_scale_pct: u16) -> Pixels {
+        let pct = crate::ui::preferences::normalize_ui_scale_pct(ui_scale_pct);
+        px((MONO_BASE_PX * (pct as f32 / 100.) * 2.).round() / 2.)
+    }
 
-    pub const HEADING_1: Pixels = px(22.);
-    pub const HEADING_2: Pixels = px(19.);
-    pub const HEADING_3: Pixels = px(17.);
-    pub const HEADING_4: Pixels = px(16.);
+    pub const WELCOME_TITLE: Rems = rems(26. / REM_BASE_PX);
+    pub const PAGE_TITLE: Rems = rems(20. / REM_BASE_PX);
+    pub const SECTION_TITLE: Rems = rems(16. / REM_BASE_PX);
+    pub const CHAT_HEADER_TITLE: Rems = rems(14.5 / REM_BASE_PX);
 
-    pub const COMPACT_BODY: Pixels = px(14.);
-    pub const COMPACT_LINE_HEIGHT: Pixels = px(22.);
-    pub const COMPACT_H1: Pixels = px(16.5);
-    pub const COMPACT_H2: Pixels = px(15.);
-    pub const COMPACT_H3: Pixels = px(14.);
+    pub const BODY: Rems = rems(16. / REM_BASE_PX);
+    pub const BODY_LINE_HEIGHT: Rems = rems(26. / REM_BASE_PX);
+    pub const USER_BUBBLE: Rems = rems(16. / REM_BASE_PX);
+    pub const USER_BUBBLE_LINE_HEIGHT: Rems = rems(25. / REM_BASE_PX);
+    pub const COMPOSER: Rems = rems(15.5 / REM_BASE_PX);
 
-    pub const CODE: Pixels = px(14.);
-    pub const CODE_LINE_HEIGHT: Pixels = px(21.5);
-    pub const TABLE_CELL: Pixels = px(14.5);
-    pub const TABLE_LINE_HEIGHT: Pixels = px(22.);
-    pub const COMPACT_TABLE_CELL: Pixels = px(13.);
-    pub const COMPACT_TABLE_LINE_HEIGHT: Pixels = px(19.5);
+    pub const HEADING_1: Rems = rems(22. / REM_BASE_PX);
+    pub const HEADING_2: Rems = rems(19. / REM_BASE_PX);
+    pub const HEADING_3: Rems = rems(17. / REM_BASE_PX);
+    pub const HEADING_4: Rems = rems(16. / REM_BASE_PX);
 
-    pub const SIDEBAR_ITEM: Pixels = px(14.5);
-    pub const SIDEBAR_SECTION: Pixels = px(13.);
-    pub const CHROME_LABEL: Pixels = px(13.5);
-    pub const ACTIVITY_LABEL: Pixels = px(14.);
-    pub const CARD_TITLE: Pixels = px(14.5);
-    pub const CARD_BODY: Pixels = px(13.5);
-    pub const CARD_BODY_LINE_HEIGHT: Pixels = px(21.);
-    pub const ASSISTANT_NAME: Pixels = px(14.);
-    pub const SETTINGS_TAB: Pixels = px(14.);
-    pub const SETTINGS_LABEL: Pixels = px(13.5);
-    pub const META: Pixels = px(12.5);
+    pub const COMPACT_BODY: Rems = rems(14. / REM_BASE_PX);
+    pub const COMPACT_LINE_HEIGHT: Rems = rems(22. / REM_BASE_PX);
+    pub const COMPACT_H1: Rems = rems(16.5 / REM_BASE_PX);
+    pub const COMPACT_H2: Rems = rems(15. / REM_BASE_PX);
+    pub const COMPACT_H3: Rems = rems(14. / REM_BASE_PX);
+
+    pub const CODE: Rems = rems(14. / REM_BASE_PX);
+    pub const CODE_LINE_HEIGHT: Rems = rems(21.5 / REM_BASE_PX);
+    pub const TABLE_CELL: Rems = rems(14.5 / REM_BASE_PX);
+    pub const TABLE_LINE_HEIGHT: Rems = rems(22. / REM_BASE_PX);
+    pub const COMPACT_TABLE_CELL: Rems = rems(13. / REM_BASE_PX);
+    pub const COMPACT_TABLE_LINE_HEIGHT: Rems = rems(19.5 / REM_BASE_PX);
+
+    pub const SIDEBAR_ITEM: Rems = rems(14.5 / REM_BASE_PX);
+    pub const SIDEBAR_SECTION: Rems = rems(13. / REM_BASE_PX);
+    pub const CHROME_LABEL: Rems = rems(13.5 / REM_BASE_PX);
+    pub const ACTIVITY_LABEL: Rems = rems(14. / REM_BASE_PX);
+    pub const CARD_TITLE: Rems = rems(14.5 / REM_BASE_PX);
+    pub const CARD_BODY: Rems = rems(13.5 / REM_BASE_PX);
+    pub const CARD_BODY_LINE_HEIGHT: Rems = rems(21. / REM_BASE_PX);
+    pub const ASSISTANT_NAME: Rems = rems(14. / REM_BASE_PX);
+    pub const SETTINGS_TAB: Rems = rems(14. / REM_BASE_PX);
+    pub const SETTINGS_LABEL: Rems = rems(13.5 / REM_BASE_PX);
+    pub const META: Rems = rems(12.5 / REM_BASE_PX);
 }
 
 const UI_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
-    &["Google Sans", "Inter", "Segoe UI"]
+    &["Google Sans", "Inter", "Segoe UI Variable Text", "Segoe UI"]
 } else if cfg!(target_os = "macos") {
     &["Google Sans"]
 } else {
     &["Google Sans", "Inter", "Noto Sans"]
 };
 
+const SYSTEM_UI_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
+    &["Segoe UI Variable Text", "Segoe UI"]
+} else if cfg!(target_os = "macos") {
+    &[]
+} else {
+    &["Noto Sans", "DejaVu Sans"]
+};
+
+const CJK_FONT_FALLBACK_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
+    &[
+        "PingFang SC",
+        "MiSans",
+        "HarmonyOS Sans SC",
+        "HarmonyOS SansSC",
+        "鸿蒙黑体",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Microsoft YaHei UI",
+    ]
+} else if cfg!(target_os = "macos") {
+    &[]
+} else {
+    &[
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "WenQuanYi Micro Hei",
+    ]
+};
+
+const MISANS_CANDIDATES: &[&str] = &["MiSans"];
+const HARMONY_CANDIDATES: &[&str] = &["HarmonyOS Sans SC", "HarmonyOS SansSC", "鸿蒙黑体"];
+const NOTO_SC_CANDIDATES: &[&str] = &["Noto Sans SC", "Noto Sans CJK SC", "Source Han Sans SC"];
+const SYSTEM_CJK_FALLBACK_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
+    &["Microsoft YaHei UI"]
+} else {
+    &[]
+};
+
 const MONO_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
     &[
         "Google Sans Code",
-        "Cascadia Mono",
         "JetBrains Mono",
+        "Cascadia Mono",
         "Cascadia Code",
         "Consolas",
     ]
@@ -91,22 +141,127 @@ fn pick_installed_font(candidates: &[&str], installed: &[String]) -> Option<Shar
         .map(|name| SharedString::from(*name))
 }
 
-fn resolved_font_families(cx: &App) -> (Option<SharedString>, Option<SharedString>) {
-    static RESOLVED: OnceLock<(Option<SharedString>, Option<SharedString>)> = OnceLock::new();
-    RESOLVED
-        .get_or_init(|| {
-            let installed = cx.text_system().all_font_names();
-            (
-                pick_installed_font(UI_FONT_CANDIDATES, &installed),
-                pick_installed_font(MONO_FONT_CANDIDATES, &installed),
-            )
-        })
-        .clone()
+fn pick_installed_fallbacks(candidates: &[&str], installed: &[String]) -> Option<FontFallbacks> {
+    let matched: Vec<String> = candidates
+        .iter()
+        .filter(|candidate| installed.iter().any(|name| name == **candidate))
+        .map(|name| (*name).to_string())
+        .collect();
+    if matched.is_empty() {
+        None
+    } else {
+        Some(FontFallbacks::from_fonts(matched))
+    }
 }
 
-pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
-    let (ui_font, mono_font) = resolved_font_families(cx);
+fn installed_font_names(cx: &App) -> &'static [String] {
+    static INSTALLED: OnceLock<Vec<String>> = OnceLock::new();
+    INSTALLED
+        .get_or_init(|| cx.text_system().all_font_names())
+        .as_slice()
+}
+
+fn resolve_preset_fonts(
+    preset: UiFontPreset,
+    installed: &[String],
+) -> (Option<SharedString>, Option<SharedString>, Option<FontFallbacks>) {
+    let mono = pick_installed_font(MONO_FONT_CANDIDATES, installed);
+    match preset {
+        UiFontPreset::Auto => (
+            pick_installed_font(UI_FONT_CANDIDATES, installed),
+            mono,
+            pick_installed_fallbacks(CJK_FONT_FALLBACK_CANDIDATES, installed),
+        ),
+        UiFontPreset::MiSans => (
+            pick_installed_font(UI_FONT_CANDIDATES, installed),
+            mono,
+            pick_installed_fallbacks(
+                &[
+                    "MiSans",
+                    "PingFang SC",
+                    "HarmonyOS Sans SC",
+                    "HarmonyOS SansSC",
+                    "鸿蒙黑体",
+                    "Noto Sans SC",
+                    "Microsoft YaHei UI",
+                ],
+                installed,
+            ),
+        ),
+        UiFontPreset::Harmony => (
+            pick_installed_font(UI_FONT_CANDIDATES, installed),
+            mono,
+            pick_installed_fallbacks(
+                &[
+                    "HarmonyOS Sans SC",
+                    "HarmonyOS SansSC",
+                    "鸿蒙黑体",
+                    "MiSans",
+                    "PingFang SC",
+                    "Noto Sans SC",
+                    "Microsoft YaHei UI",
+                ],
+                installed,
+            ),
+        ),
+        UiFontPreset::Noto => (
+            pick_installed_font(UI_FONT_CANDIDATES, installed),
+            mono,
+            pick_installed_fallbacks(
+                &[
+                    "Noto Sans SC",
+                    "Noto Sans CJK SC",
+                    "Source Han Sans SC",
+                    "Microsoft YaHei UI",
+                ],
+                installed,
+            ),
+        ),
+        UiFontPreset::System => (
+            pick_installed_font(SYSTEM_UI_FONT_CANDIDATES, installed),
+            mono,
+            pick_installed_fallbacks(SYSTEM_CJK_FALLBACK_CANDIDATES, installed),
+        ),
+    }
+}
+
+pub fn ui_font_preset_available(preset: UiFontPreset, cx: &App) -> bool {
+    let installed = installed_font_names(cx);
+    match preset {
+        UiFontPreset::Auto | UiFontPreset::System => true,
+        UiFontPreset::MiSans => pick_installed_font(MISANS_CANDIDATES, installed).is_some(),
+        UiFontPreset::Harmony => pick_installed_font(HARMONY_CANDIDATES, installed).is_some(),
+        UiFontPreset::Noto => pick_installed_font(NOTO_SC_CANDIDATES, installed).is_some(),
+    }
+}
+
+pub fn ui_font_fallbacks(preset: UiFontPreset, cx: &App) -> Option<FontFallbacks> {
+    resolve_preset_fonts(preset, installed_font_names(cx)).2
+}
+
+pub fn to_gpui_text_rendering_mode(smoothing: UiTextSmoothing) -> TextRenderingMode {
+    match smoothing {
+        UiTextSmoothing::Auto => TextRenderingMode::PlatformDefault,
+        UiTextSmoothing::Grayscale => TextRenderingMode::Grayscale,
+        UiTextSmoothing::Subpixel => TextRenderingMode::Subpixel,
+    }
+}
+
+pub fn apply(
+    mode: ThemeMode,
+    ui_scale_pct: u16,
+    ui_font_preset: UiFontPreset,
+    ui_text_smoothing: UiTextSmoothing,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (ui_font, mono_font, _) = resolve_preset_fonts(ui_font_preset, installed_font_names(cx));
+    let rem_size = typography::scaled_rem_base(ui_scale_pct);
+    let mono_size = typography::scaled_mono_base(ui_scale_pct);
+    cx.set_text_rendering_mode(to_gpui_text_rendering_mode(ui_text_smoothing));
     Theme::change(mode, Some(window), cx);
+    window.set_rem_size(rem_size);
+    window.refresh();
     Theme::update(cx, |theme| {
         if let Some(family) = ui_font {
             theme.font_family = family;
@@ -114,8 +269,8 @@ pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
         if let Some(family) = mono_font {
             theme.mono_font_family = family;
         }
-        theme.font_size = typography::REM_BASE;
-        theme.mono_font_size = typography::MONO_BASE;
+        theme.font_size = rem_size;
+        theme.mono_font_size = mono_size;
         let color = |light, dark| -> Hsla { rgb(if mode.is_dark() { dark } else { light }).into() };
         let c = &mut theme.colors;
         // Warm light-first layered studio surface system:
@@ -129,7 +284,7 @@ pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
         c.foreground = color(0x1b1a17, 0xeeeff3);
         c.popover_foreground = c.foreground;
         c.sidebar_foreground = c.foreground;
-        c.muted_foreground = color(0x6b6860, 0x9095a3);
+        c.muted_foreground = color(0x5c5952, 0x9095a3);
         c.border = color(0xe6e4dd, 0x282a33);
         c.sidebar_border = c.border;
         c.input = color(0xdcd9d0, 0x343742);
@@ -193,7 +348,7 @@ pub fn user_bubble_bg(is_dark: bool) -> Hsla {
 
 /// Quiet tertiary text color (e.g., compact timestamps like `1m`, `9h`).
 pub fn quiet_text(is_dark: bool) -> Hsla {
-    rgb(if is_dark { 0x989eae } else { 0x666259 }).into()
+    rgb(if is_dark { 0x989eae } else { 0x59554d }).into()
 }
 
 /// Soft warm inline-code pill fill that stays legible inside prose without feeling harsh.
@@ -209,7 +364,7 @@ pub fn subtle_pill_bg(is_dark: bool) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::px;
+    use gpui::{px, rems};
 
     #[test]
     fn pick_installed_font_respects_priority_and_falls_back_cleanly() {
@@ -219,29 +374,75 @@ mod tests {
             "Cascadia Mono".to_string(),
         ];
         assert_eq!(
-            pick_installed_font(&["Google Sans", "Inter", "Segoe UI"], &installed),
+            pick_installed_font(
+                &["Google Sans", "Inter", "Segoe UI Variable Text", "Segoe UI"],
+                &installed
+            ),
             Some(SharedString::from("Segoe UI"))
         );
+        let with_win11 = vec![
+            "Segoe UI".to_string(),
+            "Segoe UI Variable Text".to_string(),
+            "Noto Sans SC".to_string(),
+        ];
         assert_eq!(
-            pick_installed_font(&["Google Sans Code", "Cascadia Mono", "Consolas"], &installed),
+            pick_installed_font(
+                &["Google Sans", "Inter", "Segoe UI Variable Text", "Segoe UI"],
+                &with_win11
+            ),
+            Some(SharedString::from("Segoe UI Variable Text"))
+        );
+        assert_eq!(
+            pick_installed_fallbacks(
+                &["PingFang SC", "MiSans", "Noto Sans SC", "Microsoft YaHei UI"],
+                &with_win11
+            ),
+            Some(FontFallbacks::from_fonts(vec!["Noto Sans SC".to_string()]))
+        );
+        assert_eq!(
+            pick_installed_fallbacks(&["PingFang SC", "MiSans"], &installed),
+            None
+        );
+        assert_eq!(
+            pick_installed_font(&["Google Sans Code", "JetBrains Mono", "Cascadia Mono", "Consolas"], &installed),
             Some(SharedString::from("Cascadia Mono"))
+        );
+        let with_harmony = vec![
+            "Inter".to_string(),
+            "JetBrains Mono".to_string(),
+            "MiSans".to_string(),
+            "鸿蒙黑体".to_string(),
+            "Noto Sans SC".to_string(),
+        ];
+        let (ui, mono, fallbacks) = resolve_preset_fonts(UiFontPreset::Harmony, &with_harmony);
+        assert_eq!(ui, Some(SharedString::from("Inter")));
+        assert_eq!(mono, Some(SharedString::from("JetBrains Mono")));
+        assert_eq!(
+            fallbacks,
+            Some(FontFallbacks::from_fonts(vec![
+                "鸿蒙黑体".to_string(),
+                "MiSans".to_string(),
+                "Noto Sans SC".to_string(),
+            ]))
         );
         assert_eq!(pick_installed_font(&["Missing Font"], &installed), None);
     }
 
     #[test]
     fn typography_scale_matches_antigravity_hierarchy() {
-        assert_eq!(typography::REM_BASE, px(16.));
-        assert_eq!(typography::BODY, px(16.));
+        assert_eq!(typography::scaled_rem_base(100), px(16.));
+        assert_eq!(typography::scaled_rem_base(110), px(17.5));
+        assert_eq!(typography::scaled_mono_base(100), px(14.));
+        assert_eq!(typography::BODY, rems(1.));
         assert_eq!(typography::USER_BUBBLE, typography::BODY);
-        assert!(typography::COMPOSER >= px(15.));
-        assert!(typography::META >= px(12.));
-        assert!(typography::HEADING_1 > typography::HEADING_2);
-        assert!(typography::HEADING_2 > typography::HEADING_3);
-        assert!(typography::HEADING_3 > typography::BODY);
-        assert!(typography::BODY > typography::SIDEBAR_ITEM);
-        assert!(typography::SIDEBAR_ITEM >= typography::COMPACT_BODY);
-        assert!(typography::COMPACT_BODY > typography::META);
-        assert!(typography::CODE > typography::META);
+        assert!(typography::COMPOSER.0 >= 15. / 16.);
+        assert!(typography::META.0 >= 12. / 16.);
+        assert!(typography::HEADING_1.0 > typography::HEADING_2.0);
+        assert!(typography::HEADING_2.0 > typography::HEADING_3.0);
+        assert!(typography::HEADING_3.0 > typography::BODY.0);
+        assert!(typography::BODY.0 > typography::SIDEBAR_ITEM.0);
+        assert!(typography::SIDEBAR_ITEM.0 >= typography::COMPACT_BODY.0);
+        assert!(typography::COMPACT_BODY.0 > typography::META.0);
+        assert!(typography::CODE.0 > typography::META.0);
     }
 }

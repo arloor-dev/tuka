@@ -304,7 +304,7 @@ fn main() {
             focus: !start_hidden,
             titlebar: Some(TitlebarOptions {
                 title: Some("Tuka".into()),
-                appears_transparent: false,
+                appears_transparent: cfg!(target_os = "windows"),
                 traffic_light_position: None,
             }),
             ..Default::default()
@@ -316,7 +316,14 @@ fn main() {
                 #[cfg(target_os = "windows")]
                 win_window::record_hwnd(window);
 
-                ui::theme::apply(if preferences.dark { ThemeMode::Dark } else { ThemeMode::Light }, window, cx);
+                ui::theme::apply(
+                    if preferences.dark { ThemeMode::Dark } else { ThemeMode::Light },
+                    preferences.ui_scale_pct,
+                    preferences.ui_font_preset,
+                    preferences.ui_text_smoothing,
+                    window,
+                    cx,
+                );
 
                 let view = cx.new(|cx| {
                     TukaApp::new(

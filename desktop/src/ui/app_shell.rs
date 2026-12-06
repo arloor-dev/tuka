@@ -25,7 +25,9 @@ use crate::ui::image_viewer::{
 };
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
 use crate::ui::model_icons::{model_display_name, model_logo_icon};
-use crate::ui::preferences::DesktopPreferences;
+use crate::ui::preferences::{
+    DesktopPreferences, UI_SCALE_PRESETS, UiFontPreset, UiTextSmoothing, normalize_ui_scale_pct,
+};
 use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
 use crate::ui::selectable_text::{begin_render_frame, selectable_text};
@@ -144,6 +146,9 @@ pub struct TukaApp {
     settings_tab: SettingsTab,
     settings_tab_focus: Vec<FocusHandle>,
     is_dark: bool,
+    ui_scale_pct: u16,
+    ui_font_preset: UiFontPreset,
+    ui_text_smoothing: UiTextSmoothing,
     sidebar_visible: bool,
     search_visible: bool,
     inspector_visible: bool,
@@ -371,6 +376,9 @@ impl TukaApp {
                 .map(|_| cx.focus_handle())
                 .collect(),
             is_dark: cx.theme().mode.is_dark(),
+            ui_scale_pct: normalize_ui_scale_pct(preferences.ui_scale_pct),
+            ui_font_preset: preferences.ui_font_preset,
+            ui_text_smoothing: preferences.ui_text_smoothing,
             sidebar_visible: preferences.sidebar_visible,
             search_visible: false,
             inspector_visible: preferences.inspector_visible,
@@ -508,6 +516,9 @@ impl TukaApp {
     fn current_preferences(&self, window: &Window) -> DesktopPreferences {
         let mut next = self.preferences.clone();
         next.dark = self.is_dark;
+        next.ui_scale_pct = self.ui_scale_pct;
+        next.ui_font_preset = self.ui_font_preset;
+        next.ui_text_smoothing = self.ui_text_smoothing;
         next.sidebar_visible = self.sidebar_visible;
         next.inspector_visible = self.inspector_visible;
         next.capture_bounds(window.window_bounds());
@@ -3534,17 +3545,52 @@ impl TukaApp {
         .detach();
     }
 
-    fn set_theme(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.is_dark = dark;
+    fn apply_appearance(&self, window: &mut Window, cx: &mut Context<Self>) {
         crate::ui::theme::apply(
-            if dark {
+            if self.is_dark {
                 ThemeMode::Dark
             } else {
                 ThemeMode::Light
             },
+            self.ui_scale_pct,
+            self.ui_font_preset,
+            self.ui_text_smoothing,
             window,
             cx,
         );
+    }
+
+    fn set_theme(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_dark = dark;
+        self.apply_appearance(window, cx);
+        cx.notify();
+    }
+
+    fn set_ui_scale(&mut self, ui_scale_pct: u16, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui_scale_pct = normalize_ui_scale_pct(ui_scale_pct);
+        self.apply_appearance(window, cx);
+        cx.notify();
+    }
+
+    fn set_ui_font_preset(
+        &mut self,
+        preset: UiFontPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_font_preset = preset;
+        self.apply_appearance(window, cx);
+        cx.notify();
+    }
+
+    fn set_ui_text_smoothing(
+        &mut self,
+        smoothing: UiTextSmoothing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui_text_smoothing = smoothing;
+        self.apply_appearance(window, cx);
         cx.notify();
     }
 
@@ -10163,7 +10209,7 @@ impl TukaApp {
             )
     }
 
-    fn render_top_chrome(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_top_chrome(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ring = theme.ring;
         let is_dark = self.is_dark;
@@ -10333,13 +10379,18 @@ impl TukaApp {
             );
 
         // Keep top chrome serene and avoid duplicating titles already shown inside the sheet header
+        let is_windows = cfg!(target_os = "windows");
         let center_cluster = match self.active_page {
             ActivePage::Settings => h_flex()
                 .flex_1()
+                .h_full()
                 .min_w_0()
                 .justify_center()
                 .items_center()
                 .px_4()
+                .when(is_windows, |el| {
+                    el.window_control_area(gpui::WindowControlArea::Drag)
+                })
                 .child(
                     div()
                         .text_size(typography::CHROME_LABEL)
@@ -10350,10 +10401,14 @@ impl TukaApp {
                 .into_any_element(),
             ActivePage::Projects => h_flex()
                 .flex_1()
+                .h_full()
                 .min_w_0()
                 .justify_center()
                 .items_center()
                 .px_4()
+                .when(is_windows, |el| {
+                    el.window_control_area(gpui::WindowControlArea::Drag)
+                })
                 .child(
                     div()
                         .text_size(typography::CHROME_LABEL)
@@ -10362,7 +10417,14 @@ impl TukaApp {
                         .child("项目管理"),
                 )
                 .into_any_element(),
-            ActivePage::Chat => div().flex_1().into_any_element(),
+            ActivePage::Chat => div()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .when(is_windows, |el| {
+                    el.window_control_area(gpui::WindowControlArea::Drag)
+                })
+                .into_any_element(),
         };
 
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
@@ -10504,6 +10566,100 @@ impl TukaApp {
                 }),
         );
 
+        if is_windows {
+            let is_maximized = window.is_maximized();
+            let controls = window.window_controls();
+            let ctrl_fg = theme.foreground.opacity(0.76);
+            let ctrl_hover_fg = theme.foreground;
+            let ctrl_hover_bg = theme.secondary_hover;
+            let ctrl_active_bg = theme.secondary_active;
+            let close_hover_bg = theme.danger;
+            let close_active_bg = theme.danger_active;
+            let close_hover_fg = theme.danger_foreground;
+
+            let mut win_controls = h_flex().items_center().h_full().flex_shrink_0();
+            if controls.minimize {
+                win_controls = win_controls.child(
+                    div()
+                        .id("win-ctrl-minimize")
+                        .accessibility_id("tuka.window.minimize")
+                        .role(Role::Button)
+                        .aria_label("最小化窗口")
+                        .flex()
+                        .w(px(46.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .text_color(ctrl_fg)
+                        .hover(move |s| s.bg(ctrl_hover_bg).text_color(ctrl_hover_fg))
+                        .active(move |s| s.bg(ctrl_active_bg).text_color(ctrl_hover_fg))
+                        .window_control_area(gpui::WindowControlArea::Min)
+                        .child(Icon::new(IconName::WindowMinimize).small()),
+                );
+            }
+            if controls.maximize {
+                win_controls = win_controls.child(
+                    div()
+                        .id("win-ctrl-maximize")
+                        .accessibility_id("tuka.window.maximize")
+                        .role(Role::Button)
+                        .aria_label(if is_maximized {
+                            "还原窗口"
+                        } else {
+                            "最大化窗口"
+                        })
+                        .flex()
+                        .w(px(46.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .text_color(ctrl_fg)
+                        .hover(move |s| s.bg(ctrl_hover_bg).text_color(ctrl_hover_fg))
+                        .active(move |s| s.bg(ctrl_active_bg).text_color(ctrl_hover_fg))
+                        .window_control_area(gpui::WindowControlArea::Max)
+                        .child(
+                            Icon::new(if is_maximized {
+                                IconName::WindowRestore
+                            } else {
+                                IconName::WindowMaximize
+                            })
+                            .small(),
+                        ),
+                );
+            }
+            win_controls = win_controls.child(
+                div()
+                    .id("win-ctrl-close")
+                    .accessibility_id("tuka.window.close")
+                    .role(Role::Button)
+                    .aria_label("关闭窗口")
+                    .flex()
+                    .w(px(46.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .text_color(ctrl_fg)
+                    .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
+                    .active(move |s| s.bg(close_active_bg).text_color(close_hover_fg))
+                    .window_control_area(gpui::WindowControlArea::Close)
+                    .child(Icon::new(IconName::WindowClose).small()),
+            );
+
+            right_cluster = right_cluster
+                .h_full()
+                .child(
+                    div()
+                        .h(px(14.))
+                        .w(px(1.))
+                        .mx_1p5()
+                        .bg(card_border.opacity(0.8)),
+                )
+                .child(win_controls);
+        }
+
         h_flex()
             .id("top-chrome")
             .accessibility_id("tuka.top-chrome")
@@ -10514,7 +10670,8 @@ impl TukaApp {
             .flex_shrink_0()
             .justify_between()
             .items_center()
-            .px_2p5()
+            .pl_2p5()
+            .when(!is_windows, |el| el.pr_2p5())
             .bg(theme.sidebar)
             .child(left_cluster)
             .child(center_cluster)
@@ -11035,32 +11192,171 @@ impl TukaApp {
                     render_section_card(
                         "settings-appearance",
                         "外观",
-                        "主题实时生效并保存在本机。",
+                        "主题、字体与界面缩放实时生效并保存在本机。",
                         cx,
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
+                        v_flex()
+                            .gap_3()
                             .child(
-                                Button::new("settings-light")
-                                    .secondary()
-                                    .small()
-                                    .label("浅色")
-                                    .selected(!self.is_dark)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_theme(false, window, cx)
-                                    })),
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(typography::SETTINGS_LABEL)
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child("主题"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("settings-light")
+                                                    .secondary()
+                                                    .small()
+                                                    .label("浅色")
+                                                    .selected(!self.is_dark)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.set_theme(false, window, cx)
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("settings-dark")
+                                                    .secondary()
+                                                    .small()
+                                                    .label("深色")
+                                                    .selected(self.is_dark)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.set_theme(true, window, cx)
+                                                    })),
+                                            ),
+                                    ),
                             )
                             .child(
-                                Button::new("settings-dark")
-                                    .secondary()
-                                    .small()
-                                    .label("深色")
-                                    .selected(self.is_dark)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_theme(true, window, cx)
-                                    })),
-                            ),
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(typography::SETTINGS_LABEL)
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child("界面字体"),
+                                    )
+                                    .child(
+                                        h_flex().gap_2().flex_wrap().children(
+                                            UiFontPreset::ALL
+                                                .iter()
+                                                .copied()
+                                                .filter(|preset| {
+                                                    crate::ui::theme::ui_font_preset_available(
+                                                        *preset, cx,
+                                                    ) || self.ui_font_preset == *preset
+                                                })
+                                                .map(|preset| {
+                                                    Button::new(SharedString::from(format!(
+                                                        "settings-ui-font-{}",
+                                                        preset.key()
+                                                    )))
+                                                        .secondary()
+                                                        .small()
+                                                        .label(preset.label())
+                                                        .selected(self.ui_font_preset == preset)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.set_ui_font_preset(
+                                                                    preset, window, cx,
+                                                                )
+                                                            },
+                                                        ))
+                                                }),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("实时切换中文字体风格（西文自动搭配 Inter / Segoe UI，代码优先 JetBrains Mono）。"),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(typography::SETTINGS_LABEL)
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child("界面缩放"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .children(UI_SCALE_PRESETS.iter().copied().map(|pct| {
+                                                Button::new(("settings-ui-scale", pct as usize))
+                                                    .secondary()
+                                                    .small()
+                                                    .label(format!("{pct}%"))
+                                                    .selected(self.ui_scale_pct == pct)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.set_ui_scale(pct, window, cx)
+                                                        },
+                                                    ))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("等比调整全局字号、行高与间距。"),
+                                    ),
+                            )
+                            .when(!cfg!(target_os = "macos"), |col| {
+                                col.child(
+                                    v_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_size(typography::SETTINGS_LABEL)
+                                                .font_medium()
+                                                .text_color(cx.theme().foreground)
+                                                .child("文字平滑"),
+                                        )
+                                        .child(
+                                            h_flex().gap_2().flex_wrap().children(
+                                                UiTextSmoothing::ALL.iter().copied().map(
+                                                    |smoothing| {
+                                                        Button::new(SharedString::from(format!(
+                                                            "settings-ui-smoothing-{}",
+                                                            smoothing.key()
+                                                        )))
+                                                        .secondary()
+                                                        .small()
+                                                        .label(smoothing.label())
+                                                        .selected(
+                                                            self.ui_text_smoothing == smoothing,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.set_ui_text_smoothing(
+                                                                    smoothing, window, cx,
+                                                                )
+                                                            },
+                                                        ))
+                                                    },
+                                                ),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("4K 200% 等高分屏可尝试「灰度平滑」（接近 macOS 观感）；低分屏建议保持「ClearType」。"),
+                                        ),
+                                )
+                            }),
                     ),
                 )
                 .child(body)
@@ -11627,7 +11923,7 @@ impl Render for TukaApp {
                     }
                 }
             }))
-            .child(self.render_top_chrome(cx))
+            .child(self.render_top_chrome(window, cx))
             .when(self.global_reconnecting, |shell| {
                 shell.child(
                     h_flex()
@@ -11643,6 +11939,9 @@ impl Render for TukaApp {
                 )
             })
             .child(main_area);
+        if let Some(fallbacks) = crate::ui::theme::ui_font_fallbacks(self.ui_font_preset, cx) {
+            shell.style().text.font_fallbacks = Some(fallbacks);
+        }
 
         if let Some(viewer) = &self.image_viewer {
             let entity = cx.entity().clone();

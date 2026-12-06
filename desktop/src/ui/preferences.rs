@@ -2,10 +2,96 @@ use gpui::{App, Bounds, Pixels, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub const DEFAULT_UI_SCALE_PCT: u16 = 100;
+pub const MIN_UI_SCALE_PCT: u16 = 85;
+pub const MAX_UI_SCALE_PCT: u16 = 130;
+pub const UI_SCALE_PRESETS: &[u16] = &[95, 100, 105, 110, 115];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFontPreset {
+    #[default]
+    Auto,
+    MiSans,
+    Harmony,
+    Noto,
+    System,
+}
+
+impl UiFontPreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::MiSans,
+        Self::Harmony,
+        Self::Noto,
+        Self::System,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动推荐",
+            Self::MiSans => "MiSans",
+            Self::Harmony => "鸿蒙黑体",
+            Self::Noto => "思源黑体",
+            Self::System => "系统默认",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::MiSans => "mi_sans",
+            Self::Harmony => "harmony",
+            Self::Noto => "noto",
+            Self::System => "system",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTextSmoothing {
+    #[default]
+    Auto,
+    Grayscale,
+    Subpixel,
+}
+
+impl UiTextSmoothing {
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::Grayscale, Self::Subpixel];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "跟随系统",
+            Self::Grayscale => "灰度平滑",
+            Self::Subpixel => "ClearType",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Grayscale => "grayscale",
+            Self::Subpixel => "subpixel",
+        }
+    }
+}
+
+pub fn normalize_ui_scale_pct(pct: u16) -> u16 {
+    if pct == 0 {
+        DEFAULT_UI_SCALE_PCT
+    } else {
+        pct.clamp(MIN_UI_SCALE_PCT, MAX_UI_SCALE_PCT)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
     pub dark: bool,
+    pub ui_scale_pct: u16,
+    pub ui_font_preset: UiFontPreset,
+    pub ui_text_smoothing: UiTextSmoothing,
     pub sidebar_visible: bool,
     pub inspector_visible: bool,
     pub tray_hint_shown: bool,
@@ -26,6 +112,9 @@ impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
             dark: false,
+            ui_scale_pct: DEFAULT_UI_SCALE_PCT,
+            ui_font_preset: UiFontPreset::Auto,
+            ui_text_smoothing: UiTextSmoothing::Auto,
             sidebar_visible: true,
             inspector_visible: false,
             tray_hint_shown: false,
@@ -37,10 +126,12 @@ impl Default for DesktopPreferences {
 
 impl DesktopPreferences {
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
+        let mut prefs: Self = std::fs::read(path)
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        prefs.ui_scale_pct = normalize_ui_scale_pct(prefs.ui_scale_pct);
+        prefs
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -111,6 +202,9 @@ mod tests {
         let path = dir.join("desktop-ui.json");
         let mut prefs = DesktopPreferences {
             dark: true,
+            ui_scale_pct: 110,
+            ui_font_preset: UiFontPreset::Harmony,
+            ui_text_smoothing: UiTextSmoothing::Grayscale,
             inspector_visible: true,
             browser_bridge_hint_dismissed: true,
             ..Default::default()
@@ -129,6 +223,10 @@ mod tests {
             DesktopPreferences::load(&path),
             DesktopPreferences::default()
         );
+        assert_eq!(normalize_ui_scale_pct(0), 100);
+        assert_eq!(normalize_ui_scale_pct(50), MIN_UI_SCALE_PCT);
+        assert_eq!(normalize_ui_scale_pct(200), MAX_UI_SCALE_PCT);
+        assert_eq!(normalize_ui_scale_pct(105), 105);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
