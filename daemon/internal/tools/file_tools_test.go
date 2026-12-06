@@ -519,6 +519,80 @@ func TestFileToolsHonorCancellation(t *testing.T) {
 	}
 }
 
+func TestGrepAndGlobRejectBroadSearchRoots(t *testing.T) {
+	sandbox := t.TempDir()
+	usersDir := filepath.Join(sandbox, "Users")
+	fakeHome := filepath.Join(usersDir, "alice")
+	projectDir := filepath.Join(fakeHome, "project")
+	writeTestFile(t, filepath.Join(projectDir, "main.txt"), "needle in project\n")
+	writeTestFile(t, filepath.Join(fakeHome, "note.txt"), "needle in home file\n")
+
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	service, err := NewFileService(FileServiceConfig{WorkingDirectory: projectDir})
+	if err != nil {
+		t.Fatalf("NewFileService: %v", err)
+	}
+
+	rootDrive := filepath.VolumeName(fakeHome) + string(filepath.Separator)
+	blocked := []string{fakeHome, "~", usersDir, rootDrive}
+	var allowedSubdir string
+	switch runtime.GOOS {
+	case "windows":
+		appData := filepath.Join(fakeHome, "AppData")
+		roaming := filepath.Join(appData, "Roaming")
+		allowedSubdir = filepath.Join(roaming, "gcloud")
+		writeTestFile(t, filepath.Join(allowedSubdir, "cfg.txt"), "needle in appdata subdir\n")
+		blocked = append(blocked, appData, roaming)
+	case "darwin":
+		library := filepath.Join(fakeHome, "Library")
+		appSupport := filepath.Join(library, "Application Support")
+		allowedSubdir = filepath.Join(appSupport, "demo")
+		writeTestFile(t, filepath.Join(allowedSubdir, "cfg.txt"), "needle in library subdir\n")
+		blocked = append(blocked, library, appSupport)
+	}
+
+	for _, target := range blocked {
+		if _, grepErr := service.Grep(context.Background(), GrepInput{Pattern: "needle", Path: target}); grepErr == nil {
+			t.Fatalf("Grep(%q) unexpectedly succeeded", target)
+		} else {
+			var te *ToolError
+			if !errors.As(grepErr, &te) || te.Code != ErrorPermissionDenied || !strings.Contains(te.Detail, "broad directory") {
+				t.Fatalf("Grep(%q) error = %v, want permission_denied broad directory", target, grepErr)
+			}
+		}
+		if _, globErr := service.Glob(context.Background(), GlobInput{Pattern: "*.txt", Path: target}); globErr == nil {
+			t.Fatalf("Glob(%q) unexpectedly succeeded", target)
+		} else {
+			var te *ToolError
+			if !errors.As(globErr, &te) || te.Code != ErrorPermissionDenied || !strings.Contains(te.Detail, "broad directory") {
+				t.Fatalf("Glob(%q) error = %v, want permission_denied broad directory", target, globErr)
+			}
+		}
+	}
+
+	// Concrete subdirectories and single files directly inside $HOME remain searchable.
+	grepProject, err := service.Grep(context.Background(), GrepInput{Pattern: "needle", Path: projectDir})
+	if err != nil || grepProject.NumFiles != 1 {
+		t.Fatalf("Grep(projectDir) = %#v, err = %v", grepProject, err)
+	}
+	globProject, err := service.Glob(context.Background(), GlobInput{Pattern: "*.txt", Path: projectDir})
+	if err != nil || len(globProject.Files) != 1 {
+		t.Fatalf("Glob(projectDir) = %#v, err = %v", globProject, err)
+	}
+	grepHomeFile, err := service.Grep(context.Background(), GrepInput{Pattern: "needle", Path: filepath.Join(fakeHome, "note.txt")})
+	if err != nil || grepHomeFile.NumFiles != 1 {
+		t.Fatalf("Grep(home file) = %#v, err = %v", grepHomeFile, err)
+	}
+	if allowedSubdir != "" {
+		grepSubdir, err := service.Grep(context.Background(), GrepInput{Pattern: "needle", Path: allowedSubdir})
+		if err != nil || grepSubdir.NumFiles != 1 {
+			t.Fatalf("Grep(%q) = %#v, err = %v", allowedSubdir, grepSubdir, err)
+		}
+	}
+}
+
 func containsString(values []string, target string) bool {
 	for _, value := range values {
 		if value == target {

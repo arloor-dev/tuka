@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,7 +19,7 @@ import (
 
 type GrepInput struct {
 	Pattern        string `json:"pattern" jsonschema:"Ripgrep regular expression to search for."`
-	Path           string `json:"path,omitempty" jsonschema:"File or directory to search. Relative paths resolve against the working directory; defaults to the working directory."`
+	Path           string `json:"path,omitempty" jsonschema:"File or directory to search. Relative paths resolve against the working directory; defaults to the working directory. Must not be a broad root such as the user home directory (~/$HOME), drive/filesystem root, /Users, /home, AppData, or Library."`
 	Type           string `json:"type,omitempty" jsonschema:"Optional ripgrep file type filter such as ts, py, go, or java."`
 	Glob           string `json:"glob,omitempty" jsonschema:"Optional glob filter such as *.js or *.{ts,tsx}."`
 	OutputMode     string `json:"output_mode,omitempty" jsonschema:"Output mode: files_with_matches, content, or count_matches. Defaults to files_with_matches."`
@@ -43,7 +44,7 @@ type GrepOutput struct {
 
 type GlobInput struct {
 	Pattern        string `json:"pattern" jsonschema:"Glob pattern to match files, including brace patterns such as *.{ts,tsx}."`
-	Path           string `json:"path,omitempty" jsonschema:"Directory to search. Relative paths resolve against the working directory; defaults to the working directory."`
+	Path           string `json:"path,omitempty" jsonschema:"Directory to search. Relative paths resolve against the working directory; defaults to the working directory. Must not be a broad root such as the user home directory (~/$HOME), drive/filesystem root, /Users, /home, AppData, or Library."`
 	IncludeIgnored bool   `json:"include_ignored,omitempty" jsonschema:"Include files excluded by ignore rules. Sensitive files and VCS metadata remain filtered."`
 }
 
@@ -73,7 +74,8 @@ func newGrepTool(service *FileService) (adktool.Tool, error) {
 		Name: "Grep",
 		Description: "Search UTF-8 file contents with ripgrep regular expressions. Supports content, files_with_matches, " +
 			"and count_matches output; type/glob filters; context lines; case-insensitive and multiline search; and offset/head_limit pagination. " +
-			"Hidden files are searched, ignored files are optional, and sensitive files are always filtered.",
+			"Hidden files are searched, ignored files are optional, and sensitive files are always filtered. " +
+			"Never recursively search broad roots such as ~, $HOME, drive/filesystem roots, or AppData/Library; narrow to a specific project or subdirectory first.",
 	}, func(ctx agent.Context, input GrepInput) (GrepOutput, error) {
 		return service.Grep(ctx, input)
 	})
@@ -120,6 +122,11 @@ func (s *FileService) Grep(ctx context.Context, input GrepInput) (GrepOutput, er
 	}
 	if !info.IsDir() && !info.Mode().IsRegular() {
 		return GrepOutput{}, toolError(ErrorInvalidArgument, operation, "search path must be a file or directory", nil)
+	}
+	if info.IsDir() {
+		if err := validateBroadSearchRoot(path, operation); err != nil {
+			return GrepOutput{}, err
+		}
 	}
 	if info.Mode().IsRegular() && isSensitiveFile(path) {
 		return GrepOutput{Content: "No non-sensitive matches found", Mode: mode}, nil
@@ -311,7 +318,8 @@ func newGlobTool(service *FileService) (adktool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name: "Glob",
 		Description: "Find files by glob pattern, most-recently-modified first. Results are files only and capped at 100. " +
-			"Ripgrep brace patterns are supported. Ignore files are respected unless include_ignored=true; sensitive files and VCS metadata are always filtered.",
+			"Ripgrep brace patterns are supported. Ignore files are respected unless include_ignored=true; sensitive files and VCS metadata are always filtered. " +
+			"Never recursively search broad roots such as ~, $HOME, drive/filesystem roots, or AppData/Library; narrow to a specific project or subdirectory first.",
 	}, func(ctx agent.Context, input GlobInput) (GlobOutput, error) {
 		return service.Glob(ctx, input)
 	})
@@ -336,6 +344,9 @@ func (s *FileService) Glob(ctx context.Context, input GlobInput) (GlobOutput, er
 	}
 	if !info.IsDir() {
 		return GlobOutput{}, toolError(ErrorInvalidArgument, operation, "search path is not a directory", nil)
+	}
+	if err := validateBroadSearchRoot(root, operation); err != nil {
+		return GlobOutput{}, err
 	}
 	args := []string{"--files", "--hidden"}
 	args = append(args, "--glob", input.Pattern)
@@ -648,4 +659,65 @@ func (s *FileService) displaySearchPath(path string, relative bool, base string)
 		}
 	}
 	return filepath.Clean(path)
+}
+
+func validateBroadSearchRoot(path, operation string) error {
+	clean := filepath.Clean(path)
+	if filepath.Dir(clean) == clean {
+		return broadSearchRootError(path, operation)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil
+	}
+	canonicalHome, err := canonicalExistingPath(home)
+	if err != nil {
+		canonicalHome = filepath.Clean(home)
+	}
+	blocked := []string{canonicalHome}
+	if parent := filepath.Dir(canonicalHome); parent != canonicalHome && filepath.Dir(parent) != parent {
+		blocked = append(blocked, parent)
+	}
+	switch runtime.GOOS {
+	case "windows":
+		blocked = append(blocked,
+			filepath.Join(canonicalHome, "AppData"),
+			filepath.Join(canonicalHome, "AppData", "Local"),
+			filepath.Join(canonicalHome, "AppData", "Roaming"),
+			filepath.Join(canonicalHome, "AppData", "LocalLow"),
+		)
+	case "darwin":
+		blocked = append(blocked,
+			filepath.Join(canonicalHome, "Library"),
+			filepath.Join(canonicalHome, "Library", "Application Support"),
+			filepath.Join(canonicalHome, "Library", "Caches"),
+		)
+	}
+	for _, candidate := range blocked {
+		if resolved, resolveErr := canonicalExistingPath(candidate); resolveErr == nil {
+			candidate = resolved
+		}
+		if sameCleanPath(clean, candidate) {
+			return broadSearchRootError(path, operation)
+		}
+	}
+	return nil
+}
+
+func broadSearchRootError(path, operation string) error {
+	return toolError(
+		ErrorPermissionDenied,
+		operation,
+		fmt.Sprintf("refusing to recursively search broad directory %q; list top-level entries non-recursively or narrow to a concrete subdirectory (for example a project folder) instead", path),
+		nil,
+	)
+}
+
+func sameCleanPath(left, right string) bool {
+	left = filepath.Clean(left)
+	right = filepath.Clean(right)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(left, right)
+	}
+	return left == right
 }

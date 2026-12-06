@@ -271,6 +271,7 @@ func TestBuildInstructionHeadlessOmitsBrowserAndComputerAgents(t *testing.T) {
 		"ask_user",
 		"shell",
 		"当前为云端无头模式",
+		"禁止对用户主目录",
 	} {
 		if !strings.Contains(headless, expected) {
 			t.Fatalf("headless instruction missing %q:\n%s", expected, headless)
@@ -283,6 +284,9 @@ func TestBuildInstructionHeadlessOmitsBrowserAndComputerAgents(t *testing.T) {
 	})
 	if full != DefaultInstruction {
 		t.Fatal("full desktop options did not return DefaultInstruction")
+	}
+	if !strings.Contains(DefaultInstruction, "禁止对用户主目录") {
+		t.Fatal("default instruction missing home-directory recursive search prohibition")
 	}
 }
 
