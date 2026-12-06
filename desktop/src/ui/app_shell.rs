@@ -11245,19 +11245,53 @@ impl TukaApp {
                                     )
                                     .child(
                                         h_flex().gap_2().flex_wrap().children(
-                                            UiFontPreset::ALL
-                                                .iter()
-                                                .copied()
-                                                .filter(|preset| {
-                                                    crate::ui::theme::ui_font_preset_available(
-                                                        *preset, cx,
-                                                    ) || self.ui_font_preset == *preset
-                                                })
-                                                .map(|preset| {
-                                                    Button::new(SharedString::from(format!(
-                                                        "settings-ui-font-{}",
-                                                        preset.key()
-                                                    )))
+                                            if cfg!(target_os = "macos") {
+                                                [UiFontPreset::Auto, UiFontPreset::Harmony]
+                                                    .into_iter()
+                                                    .filter(|preset| {
+                                                        crate::ui::theme::ui_font_preset_available(
+                                                            *preset, cx,
+                                                        ) || self.ui_font_preset == *preset
+                                                    })
+                                                    .map(|preset| {
+                                                        let label = match preset {
+                                                            UiFontPreset::Auto => "macOS 原生",
+                                                            UiFontPreset::Harmony => {
+                                                                "Windows 默认（Inter + 鸿蒙黑体）"
+                                                            }
+                                                            other => other.label(),
+                                                        };
+                                                        Button::new(SharedString::from(format!(
+                                                            "settings-ui-font-{}",
+                                                            preset.key()
+                                                        )))
+                                                        .secondary()
+                                                        .small()
+                                                        .label(label)
+                                                        .selected(self.ui_font_preset == preset)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.set_ui_font_preset(
+                                                                    preset, window, cx,
+                                                                )
+                                                            },
+                                                        ))
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            } else {
+                                                UiFontPreset::ALL
+                                                    .iter()
+                                                    .copied()
+                                                    .filter(|preset| {
+                                                        crate::ui::theme::ui_font_preset_available(
+                                                            *preset, cx,
+                                                        ) || self.ui_font_preset == *preset
+                                                    })
+                                                    .map(|preset| {
+                                                        Button::new(SharedString::from(format!(
+                                                            "settings-ui-font-{}",
+                                                            preset.key()
+                                                        )))
                                                         .secondary()
                                                         .small()
                                                         .label(preset.label())
@@ -11269,14 +11303,20 @@ impl TukaApp {
                                                                 )
                                                             },
                                                         ))
-                                                }),
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                            },
                                         ),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child("实时切换中文字体风格（西文自动搭配 Inter / Segoe UI，代码优先 JetBrains Mono）。"),
+                                            .child(if cfg!(target_os = "macos") {
+                                                "默认使用 macOS 原生字体（SF Pro + 苹方）；可一键切换至 Windows 默认方案（Inter + 鸿蒙黑体 + JetBrains Mono）实时对比。"
+                                            } else {
+                                                "实时切换中文字体风格（西文自动搭配 Inter / Segoe UI，代码优先 JetBrains Mono）。"
+                                            }),
                                     ),
                             )
                             .child(

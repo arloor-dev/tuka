@@ -42,6 +42,7 @@ Both `mac-ctl` and `win-ctl` return compact text for agents, with window IDs sho
 - Do **not** invoke `win-ctl` or `mac-ctl` directly in the main agent's `shell` for routine desktop automation—delegate to `computer_agent` so snapshots and visual loops stay isolated.
 - Sensitive system/security/password apps (Windows Settings, Windows Security, UAC, Keychain, 1Password, Bitwarden, etc.) are blocked by default. Never attempt to bypass authentication, UAC, or CAPTCHAs.
 - When `computer_agent` returns `screenshot_details` (or `screenshots`) and you genuinely need to visually verify a window state yourself, pick the exact screenshot `path` using `screenshot_details` (`step`, `kind`, `label`, `app`, `title`, `window_id`) rather than guessing by filename, and call `inspect_image` with that path. Avoid redundant `inspect_image` calls when the subagent already verified the outcome cleanly.
+- By default, `win-ctl` / `mac-ctl` `screenshot` scales HiDPI/Retina captures (e.g. Windows 4K 200%, macOS 2×) down to 1× logical pixels for routine navigation. When the user wants an original, unscaled high-res PNG (such as README/documentation screenshots, font rendering / color-fringe checks, or pixel-level UI review), explicitly instruct `computer_agent` in `task` to pass `--retina` and omit `--grid` / `--annotate` for the final deliverable screenshot.
 
 ## Spaces / Virtual Desktops and read-only tasks
 

@@ -221,11 +221,87 @@ ensure_bundled_agent_browser() {
   mv -f "$tmp" "$dest"
 }
 
+ensure_bundled_fonts() {
+  local dest_dir="$1"
+  mkdir -p "$dest_dir"
+
+  local missing=0
+  for f in \
+    Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf Inter-Bold.ttf \
+    HarmonyOS_SansSC_Regular.ttf HarmonyOS_SansSC_Medium.ttf HarmonyOS_SansSC_Bold.ttf \
+    JetBrainsMono-Regular.ttf JetBrainsMono-Medium.ttf JetBrainsMono-Bold.ttf; do
+    if [ ! -s "$dest_dir/$f" ]; then
+      missing=1
+      break
+    fi
+  done
+  if [ "$missing" -eq 0 ]; then
+    echo "Reusing cached bundled UI fonts ($dest_dir)"
+    return 0
+  fi
+
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' RETURN
+
+  fetch_font_zip() {
+    local name="$1"
+    local url="$2"
+    local zip_path="$tmpdir/$name.zip"
+    local out_dir="$tmpdir/$name"
+    echo "Downloading $name fonts for optional Windows-style comparison..."
+    curl -fsSL --retry 3 --connect-timeout 25 -o "$zip_path" "$url"
+    unzip -qo "$zip_path" -d "$out_dir"
+  }
+
+  copy_first_match() {
+    local search_dir="$1"
+    local dest_name="$2"
+    shift 2
+    if [ -s "$dest_dir/$dest_name" ]; then
+      return 0
+    fi
+    for cand in "$@"; do
+      local found
+      found="$(find "$search_dir" -type f -iname "$cand" | head -n 1 || true)"
+      if [ -n "$found" ]; then
+        cp "$found" "$dest_dir/$dest_name"
+        return 0
+      fi
+    done
+    echo "Warning: font $dest_name not found in $search_dir" >&2
+    return 1
+  }
+
+  if [ ! -s "$dest_dir/Inter-Regular.ttf" ] || [ ! -s "$dest_dir/Inter-Medium.ttf" ] || [ ! -s "$dest_dir/Inter-SemiBold.ttf" ] || [ ! -s "$dest_dir/Inter-Bold.ttf" ]; then
+    fetch_font_zip "inter" "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip"
+    copy_first_match "$tmpdir/inter" "Inter-Regular.ttf" "Inter-Regular.ttf" "Inter_18pt-Regular.ttf"
+    copy_first_match "$tmpdir/inter" "Inter-Medium.ttf" "Inter-Medium.ttf" "Inter_18pt-Medium.ttf"
+    copy_first_match "$tmpdir/inter" "Inter-SemiBold.ttf" "Inter-SemiBold.ttf" "Inter_18pt-SemiBold.ttf"
+    copy_first_match "$tmpdir/inter" "Inter-Bold.ttf" "Inter-Bold.ttf" "Inter_18pt-Bold.ttf"
+  fi
+
+  if [ ! -s "$dest_dir/HarmonyOS_SansSC_Regular.ttf" ] || [ ! -s "$dest_dir/HarmonyOS_SansSC_Medium.ttf" ] || [ ! -s "$dest_dir/HarmonyOS_SansSC_Bold.ttf" ]; then
+    fetch_font_zip "harmony" "https://developer.huawei.com/images/download/general/HarmonyOS-Sans.zip"
+    copy_first_match "$tmpdir/harmony" "HarmonyOS_SansSC_Regular.ttf" "HarmonyOS_SansSC_Regular.ttf" "HarmonyOS_Sans_SC_Regular.ttf"
+    copy_first_match "$tmpdir/harmony" "HarmonyOS_SansSC_Medium.ttf" "HarmonyOS_SansSC_Medium.ttf" "HarmonyOS_Sans_SC_Medium.ttf"
+    copy_first_match "$tmpdir/harmony" "HarmonyOS_SansSC_Bold.ttf" "HarmonyOS_SansSC_Bold.ttf" "HarmonyOS_Sans_SC_Bold.ttf"
+  fi
+
+  if [ ! -s "$dest_dir/JetBrainsMono-Regular.ttf" ] || [ ! -s "$dest_dir/JetBrainsMono-Medium.ttf" ] || [ ! -s "$dest_dir/JetBrainsMono-Bold.ttf" ]; then
+    fetch_font_zip "jbmono" "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip"
+    copy_first_match "$tmpdir/jbmono" "JetBrainsMono-Regular.ttf" "JetBrainsMono-Regular.ttf"
+    copy_first_match "$tmpdir/jbmono" "JetBrainsMono-Medium.ttf" "JetBrainsMono-Medium.ttf"
+    copy_first_match "$tmpdir/jbmono" "JetBrainsMono-Bold.ttf" "JetBrainsMono-Bold.ttf"
+  fi
+}
+
 echo "[1/6] Building bundled ripgrep (without Homebrew library dependencies)..."
 cargo install ripgrep --version 15.1.0 --locked --no-default-features --root "$TOOLS_DIR"
 
-echo "[2/6] Preparing bundled agent-browser v$AGENT_BROWSER_VERSION..."
+echo "[2/6] Preparing bundled agent-browser v$AGENT_BROWSER_VERSION and optional UI fonts..."
 ensure_bundled_agent_browser "$TOOLS_DIR/bin/agent-browser"
+ensure_bundled_fonts "$TOOLS_DIR/fonts"
 
 echo "[3/6] Building release tukad (Go ADK v2 daemon)..."
 (cd "$ROOT_DIR/daemon" && go build -trimpath -ldflags="-s -w" -o "$ROOT_DIR/daemon/tukad" ./cmd/tukad)
@@ -247,6 +323,10 @@ cp "$TOOLS_DIR/bin/agent-browser" "$APP_DIR/Contents/MacOS/agent-browser"
 cp "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "$APP_DIR/Contents/MacOS/mac-ctl"
 cp "$ROOT_DIR/desktop/assets/tuka.icns" "$APP_DIR/Contents/Resources/tuka.icns"
 cp -R "$ROOT_DIR/builtin-skills" "$APP_DIR/Contents/Resources/builtin-skills"
+if [ -d "$TOOLS_DIR/fonts" ]; then
+  mkdir -p "$APP_DIR/Contents/Resources/fonts"
+  cp "$TOOLS_DIR/fonts"/*.ttf "$APP_DIR/Contents/Resources/fonts/"
+fi
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'

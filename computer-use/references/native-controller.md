@@ -44,13 +44,16 @@
   & $WIN_CTL snapshot --window $WID --interactive --query "Submit" --bounds
   & $WIN_CTL snapshot --window $WID --interactive --query "Submit" --bounds --diff
   ```
-- **后台单窗口截屏**（基于 `PrintWindow(PW_RENDERFULLCONTENT)`，窗口被完全遮挡也能抓图；自动裁掉 DWM 阴影边，默认输出 1x 逻辑像素尺寸，与相对点击坐标 **1:1 对齐**）：
+- **后台单窗口截屏**（基于 `PrintWindow(PW_RENDERFULLCONTENT)`，窗口被完全遮挡也能抓图；自动裁掉 DWM 阴影边，默认输出 1x 逻辑像素尺寸，与相对点击坐标 **1:1 对齐**；高分屏需要原始物理像素原图时加 `--retina`）：
   ```powershell
   # 带 @eN 标注框（Set-of-Mark）
   & $WIN_CTL screenshot --window $WID -o $env:TEMP\win.png --annotate
 
   # 对 GPUI / DirectX 等自绘界面叠加 100px 坐标网格标尺
   & $WIN_CTL screenshot --window $WID -o $env:TEMP\win.png --grid
+
+  # 保留 4K / HiDPI 原始物理像素 PNG（不做 1x 逻辑像素双线性缩放，适合文档配图或字体渲染排查）
+  & $WIN_CTL screenshot --window $WID -o $env:TEMP\win_retina.png --retina
   ```
 
 ### 4. 执行交互（后台优先，支持操作后顺手截屏验收）

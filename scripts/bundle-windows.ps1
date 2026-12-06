@@ -79,6 +79,99 @@ $BundledAgentBrowser = Join-Path $ToolsDir "bin\agent-browser.exe"
 Write-Host "[bundle] Preparing bundled agent-browser v$AgentBrowserVersion (agent-browser.exe)..." -ForegroundColor Cyan
 Ensure-BundledAgentBrowser -DestPath $BundledAgentBrowser
 
+$BundledFontsDir = Join-Path $ToolsDir "fonts"
+Write-Host "[bundle] Preparing bundled Windows UI fonts (Inter + HarmonyOS Sans SC + JetBrains Mono)..." -ForegroundColor Cyan
+New-Item -ItemType Directory -Force -Path $BundledFontsDir | Out-Null
+
+$LocalFontDirs = @(
+    (Join-Path $env:LOCALAPPDATA "Microsoft\Windows\Fonts"),
+    (Join-Path $env:SystemRoot "Fonts")
+)
+
+function Find-LocalFontFile([string[]]$CandidateNames) {
+    foreach ($dir in $LocalFontDirs) {
+        if (-not $dir -or -not (Test-Path $dir)) { continue }
+        foreach ($name in $CandidateNames) {
+            $p = Join-Path $dir $name
+            if ((Test-Path $p) -and ((Get-Item $p).Length -gt 0)) {
+                return $p
+            }
+        }
+    }
+    return $null
+}
+
+function Ensure-FontPack {
+    param(
+        [string]$PackName,
+        [string]$ZipUrl,
+        [hashtable]$Targets
+    )
+    $missing = @()
+    foreach ($destName in $Targets.Keys) {
+        $destPath = Join-Path $BundledFontsDir $destName
+        if ((Test-Path $destPath) -and ((Get-Item $destPath).Length -gt 0)) {
+            continue
+        }
+        $localSrc = Find-LocalFontFile $Targets[$destName]
+        if ($localSrc) {
+            Copy-Item -Force $localSrc $destPath
+            Write-Host "[bundle] Copied local font $destName" -ForegroundColor DarkGray
+            continue
+        }
+        $missing += $destName
+    }
+    if ($missing.Count -eq 0) { return }
+
+    $tmpZip = Join-Path $env:TEMP "tuka-font-$PackName-$([guid]::NewGuid().ToString('N')).zip"
+    $tmpExtract = Join-Path $env:TEMP "tuka-font-$PackName-extract-$([guid]::NewGuid().ToString('N'))"
+    try {
+        Write-Host "[bundle] Downloading $PackName fonts from $ZipUrl ..." -ForegroundColor Yellow
+        $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+        if ($null -ne $curl) {
+            & $curl.Source -fsSL --retry 3 --connect-timeout 25 -o $tmpZip $ZipUrl
+            if ($LASTEXITCODE -ne 0) { throw "curl download failed (exit $LASTEXITCODE)" }
+        } else {
+            Invoke-WebRequest -Uri $ZipUrl -OutFile $tmpZip
+        }
+        Expand-Archive -Path $tmpZip -DestinationPath $tmpExtract -Force
+        $allExtracted = Get-ChildItem -Path $tmpExtract -Recurse -File -Filter "*.ttf"
+        foreach ($destName in $missing) {
+            $candidates = $Targets[$destName]
+            $matched = $null
+            foreach ($cand in $candidates) {
+                $matched = $allExtracted | Where-Object { $_.Name -ieq $cand } | Select-Object -First 1
+                if ($matched) { break }
+            }
+            if (-not $matched) {
+                throw "Expected font file ($($candidates -join ' / ')) not found inside $ZipUrl"
+            }
+            Copy-Item -Force $matched.FullName (Join-Path $BundledFontsDir $destName)
+            Write-Host "[bundle] Extracted $destName" -ForegroundColor DarkGray
+        }
+    } finally {
+        Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $tmpExtract -ErrorAction SilentlyContinue
+    }
+}
+
+Ensure-FontPack -PackName "Inter" -ZipUrl "https://github.com/rsms/inter/releases/download/v4.1/Inter-4.1.zip" -Targets @{
+    "Inter-Regular.ttf"  = @("Inter-Regular.ttf", "Inter_18pt-Regular.ttf")
+    "Inter-Medium.ttf"   = @("Inter-Medium.ttf", "Inter_18pt-Medium.ttf")
+    "Inter-SemiBold.ttf" = @("Inter-SemiBold.ttf", "Inter_18pt-SemiBold.ttf")
+    "Inter-Bold.ttf"     = @("Inter-Bold.ttf", "Inter_18pt-Bold.ttf")
+}
+Ensure-FontPack -PackName "HarmonyOS-SansSC" -ZipUrl "https://developer.huawei.com/images/download/general/HarmonyOS-Sans.zip" -Targets @{
+    "HarmonyOS_SansSC_Regular.ttf" = @("HarmonyOS_SansSC_Regular.ttf", "HarmonyOS_Sans_SC_Regular.ttf")
+    "HarmonyOS_SansSC_Medium.ttf"  = @("HarmonyOS_SansSC_Medium.ttf", "HarmonyOS_Sans_SC_Medium.ttf")
+    "HarmonyOS_SansSC_Bold.ttf"    = @("HarmonyOS_SansSC_Bold.ttf", "HarmonyOS_Sans_SC_Bold.ttf")
+}
+Ensure-FontPack -PackName "JetBrainsMono" -ZipUrl "https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip" -Targets @{
+    "JetBrainsMono-Regular.ttf" = @("JetBrainsMono-Regular.ttf")
+    "JetBrainsMono-Medium.ttf"  = @("JetBrainsMono-Medium.ttf")
+    "JetBrainsMono-Bold.ttf"    = @("JetBrainsMono-Bold.ttf")
+}
+
 Write-Host "[bundle] Building Go daemon (tukad.exe)..." -ForegroundColor Cyan
 Push-Location $DaemonDir
 try {
@@ -119,6 +212,13 @@ Copy-Item $BundledAgentBrowser (Join-Path $DistDir "agent-browser.exe")
 Copy-Item (Join-Path $ComputerWinDir "target\release\win-ctl.exe") (Join-Path $DistDir "win-ctl.exe")
 if (Test-Path (Join-Path $RootDir "builtin-skills")) {
     Copy-Item -Recurse -Force (Join-Path $RootDir "builtin-skills") (Join-Path $DistDir "builtin-skills")
+}
+if (Test-Path $BundledFontsDir) {
+    $DistFontsDir = Join-Path $DistDir "fonts"
+    New-Item -ItemType Directory -Force -Path $DistFontsDir | Out-Null
+    Get-ChildItem -Path $BundledFontsDir -File -Filter "*.ttf" | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $DistFontsDir $_.Name)
+    }
 }
 
 Write-Host "[bundle] Verifying bundled ripgrep and agent-browser without developer PATH..." -ForegroundColor Cyan

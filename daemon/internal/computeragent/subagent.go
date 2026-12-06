@@ -74,6 +74,7 @@ macOS / Windows 只读与跨 Space / 跨虚拟桌面策略：
 3. 视觉检查（原生直看 + 局部放大）：
    - 调用 ["screenshot", "--window", "<WID>", "--grid"] 或 ["screenshot", "--window", "<WID>", "--annotate"] 后台抓图（支持被遮挡窗口）后，最新截图会自动附在下一轮模型上下文中供你直接查看（仅当轮可见，以保持前缀缓存；无需对刚拍的截图重复调用 inspect_image）。看图后请立即把关键视觉状态与坐标记录到本轮回复或工具参数中。
    - 截图会自动附带 window logical px 坐标映射与 DPR（macOS 与 Windows 均支持，包括传 "--retina" 抓取高清图时）；点击/滚动坐标统一使用 window logical px。
+   - 默认 screenshot 会把高分屏（如 Windows 4K/200% HiDPI、macOS Retina）双线性缩放到 1× 逻辑像素，适合常规交互定位；若任务要求交付**原图 / 无缩放高清截图**（如 README/文档配图、字体渲染与彩边对比、像素级画质核查），最终交付截图必须传 "--retina" 获取原始物理像素 PNG，且不要传 "--grid" 或 "--annotate"。
    - 当 UI 语义树 snapshot 找不到入口（例如只读/预览态下的纯图标编辑按钮：铅笔 ✏️、齿轮 ⚙️、三点菜单、拖拽手柄、工具栏小图标或自绘控件），或某次点击没有产生预期变化时，不要盲目重复 snapshot：立刻截屏直看（微小图标可加 "--retina" 抓取高清图），并调用 crop_screenshot 传入该区域的 window logical px 坐标放大定位并读取精确逻辑坐标。
    - inspect_image 仅用于回看较早的历史截图，或当前模型不支持直接看图时的兜底。
    - 读取精确的字段名、Header、ID、URL、表达式时，优先采用同一已选条目 snapshot 中的完整 val，并在交接中逐字保留。截图只显示截断文本时，放大不能补回不可见字符；不得凭截图改写已确认的完整值或声称已看见完整后缀。有冲突则重新读取对应控件，仍无法确认时明确标为截断/未知。

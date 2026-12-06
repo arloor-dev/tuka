@@ -7,15 +7,32 @@ pub const MIN_UI_SCALE_PCT: u16 = 85;
 pub const MAX_UI_SCALE_PCT: u16 = 130;
 pub const UI_SCALE_PRESETS: &[u16] = &[95, 100, 105, 110, 115];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub const DEFAULT_UI_FONT_PRESET: UiFontPreset = if cfg!(target_os = "windows") {
+    UiFontPreset::Harmony
+} else {
+    UiFontPreset::Auto
+};
+
+pub const DEFAULT_UI_TEXT_SMOOTHING: UiTextSmoothing = if cfg!(target_os = "windows") {
+    UiTextSmoothing::Grayscale
+} else {
+    UiTextSmoothing::Auto
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiFontPreset {
-    #[default]
     Auto,
     MiSans,
     Harmony,
     Noto,
     System,
+}
+
+impl Default for UiFontPreset {
+    fn default() -> Self {
+        DEFAULT_UI_FONT_PRESET
+    }
 }
 
 impl UiFontPreset {
@@ -48,13 +65,18 @@ impl UiFontPreset {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiTextSmoothing {
-    #[default]
     Auto,
     Grayscale,
     Subpixel,
+}
+
+impl Default for UiTextSmoothing {
+    fn default() -> Self {
+        DEFAULT_UI_TEXT_SMOOTHING
+    }
 }
 
 impl UiTextSmoothing {
@@ -113,8 +135,8 @@ impl Default for DesktopPreferences {
         Self {
             dark: false,
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
-            ui_font_preset: UiFontPreset::Auto,
-            ui_text_smoothing: UiTextSmoothing::Auto,
+            ui_font_preset: DEFAULT_UI_FONT_PRESET,
+            ui_text_smoothing: DEFAULT_UI_TEXT_SMOOTHING,
             sidebar_visible: true,
             inspector_visible: false,
             tray_hint_shown: false,

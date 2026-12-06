@@ -245,6 +245,7 @@ fn main() {
         mac_icon::apply_dock_icon();
 
         gpui_component::init(cx);
+        ui::theme::init_bundled_fonts(cx);
         cx.bind_keys(app_key_bindings());
 
         #[cfg(target_os = "macos")]

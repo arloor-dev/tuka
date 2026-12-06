@@ -99,29 +99,35 @@
   <tr>
     <td width="50%" valign="top">
       <img src="docs/images/workbench-dark.png" alt="桌面端深色主题工作台">
-      <p align="center"><sub>深色主题工作台：浏览器子代理结果截图、Markdown 表格与 Token 统计</sub></p>
+      <p align="center"><sub>深色主题工作台：一体化深色标题栏、浏览器子代理执行卡片与 Token / 缓存统计</sub></p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/images/welcome-home.png" alt="桌面端新建任务首页">
-      <p align="center"><sub>新建任务首页：彩色品牌 Logo、快捷入口与工作区上下文条</sub></p>
+      <p align="center"><sub>新建任务首页：彩色品牌 Logo、快捷入口、右侧检视器与工作区上下文条</sub></p>
     </td>
   </tr>
 </table>
 
 <details>
-<summary>展开更多桌面端截图（模型配置 · 飞书长连接 · 本地定时任务）</summary>
+<summary>展开更多桌面端截图（模型配置 · 外观与工作区 · 飞书长连接 · 本地定时任务）</summary>
 
 <table>
   <tr>
-    <td width="33%" valign="top">
+    <td width="50%" valign="top">
       <img src="docs/images/settings-models.png" alt="多模型与密钥配置">
-      <p align="center"><sub>多模型与密钥管理：新版六页签设置栏、本机脱敏存储与默认模型切换</sub></p>
+      <p align="center"><sub>多模型与密钥管理：新版七页签设置栏、本机脱敏存储与默认模型切换</sub></p>
     </td>
-    <td width="33%" valign="top">
+    <td width="50%" valign="top">
+      <img src="docs/images/settings-workspace.png" alt="外观与工作区设置">
+      <p align="center"><sub>外观与工作区设置：浅色/深色主题、界面字体、缩放比例、文字平滑与开机自启</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <img src="docs/images/settings-feishu.png" alt="飞书长连接与 6 位配对码">
       <p align="center"><sub>飞书长连接：无需公网域名，6 位配对码保护本机安全边界</sub></p>
     </td>
-    <td width="33%" valign="top">
+    <td width="50%" valign="top">
       <img src="docs/images/settings-schedules.png" alt="本地定时任务管理">
       <p align="center"><sub>本地定时任务：每天 / 工作日 / 每周调度与飞书推送</sub></p>
     </td>
@@ -134,19 +140,15 @@
 
 <table>
   <tr>
-    <td width="50%" valign="top">
+    <td colspan="2" valign="top">
       <img src="docs/images/web-agent.png" alt="Web 端 AI 助手工作台">
       <p align="center"><sub>AI 助手工作台：云端 / 远程 Tuka 实例、联网搜索与思考链折叠</sub></p>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/images/web-stock-rank.png" alt="Web 端人气股票首页">
-      <p align="center"><sub>人气股票首页：24 小时热度变化、相关公告热帖与日期回看</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/images/web-realtime.png" alt="Web 端实时行情看板">
-      <p align="center"><sub>实时数据看板：自选行情表格、自动刷新与低调模式</sub></p>
+      <img src="docs/images/web-stock-rank.png" alt="Web 端人气股票首页">
+      <p align="center"><sub>人气股票首页：24 小时热度变化、相关公告热帖与日期回看</sub></p>
     </td>
     <td width="50%" valign="top">
       <img src="docs/images/web-settings.png" alt="Web 端设置中心">
