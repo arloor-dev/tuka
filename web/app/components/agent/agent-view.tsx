@@ -45,6 +45,17 @@ import {
   useResolvedTukaImageSrc,
 } from "~/components/agent/TukaAssetImage";
 import {
+  activityToolLabel,
+  buildAgentTimeline,
+  summarizeActivity,
+  toolCallPreview,
+  toolExecutionHasError,
+  toolExecutionIsInterrupted,
+  type ActivityStep,
+  type AssistantSegment,
+  type TimelineBlock,
+} from "~/components/agent/agent-timeline";
+import {
   browserDisplayName,
   buildSubagentExecutionView,
   extractUnembeddedSubagentScreenshots,
@@ -1616,10 +1627,15 @@ export function formatUsageTokens(usage: unknown): string | null {
     }
     return undefined;
   };
-  const formatCount = (value: number): string =>
-    value >= 1000
-      ? `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k`
-      : `${value}`;
+  const formatCount = (value: number): string => {
+    if (value >= 1_000_000) {
+      return `${(value / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+    }
+    if (value >= 1000) {
+      return `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+    }
+    return `${value}`;
+  };
   const input = readNumber(["inputTokens", "input_tokens"]);
   const output = readNumber(["outputTokens", "output_tokens"]);
   if (input === undefined && output === undefined) return null;
@@ -1643,7 +1659,9 @@ export function formatUsageTokens(usage: unknown): string | null {
   // 因此缓存比例 = 缓存命中 / 输入，即提示词缓存命中率。
   const inputValue = input ?? 0;
   const cacheHitRatio =
-    inputValue > 0 ? `${Math.round((cached / inputValue) * 100)}%` : "0%";
+    inputValue > 0
+      ? `${Math.min(100, Math.max(0, Math.round((cached / inputValue) * 100)))}%`
+      : "0%";
   const breakdown = [
     `↑ ${formatCount(inputValue)}`,
     `↓ ${formatCount(output ?? 0)}`,
@@ -3334,5 +3352,708 @@ export const EventMessage = memo(function EventMessage({
         )}
       </div>
     </article>
+  );
+});
+
+function useCopyFeedback(text: string) {
+  const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    },
+    []
+  );
+
+  const handleCopy = useCallback(async () => {
+    if (!text) return;
+    const succeeded = await copyTextToClipboard(text);
+    setCopied(succeeded);
+    setCopyFailed(!succeeded);
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      setCopyFailed(false);
+      timerRef.current = null;
+    }, 1500);
+  }, [text]);
+
+  return { copied, copyFailed, handleCopy };
+}
+
+const CompactThinkingStep = memo(function CompactThinkingStep({
+  step,
+}: {
+  step: Extract<ActivityStep, { kind: "thinking" }>;
+}) {
+  const charCount = step.text?.length ?? 0;
+  const label = step.streaming
+    ? "思考分析中…"
+    : charCount > 0
+    ? `思考过程 · ${charCount} 字`
+    : "思考过程";
+  return (
+    <details className="agent-activity-step is-thinking">
+      <summary className="agent-activity-step-summary">
+        <span className="agent-activity-step-icon">
+          <SparklesIcon aria-hidden="true" />
+        </span>
+        <span className="agent-activity-step-label">{label}</span>
+        {step.streaming && <span className="agent-live-dot" aria-hidden="true" />}
+        <ChevronRightIcon
+          className="agent-activity-step-chevron"
+          aria-hidden="true"
+        />
+      </summary>
+      <div className="agent-activity-thinking-body">
+        {step.text ||
+          (step.streaming
+            ? "正在分析…"
+            : "已完成思考，模型未返回可展示的文本。")}
+      </div>
+    </details>
+  );
+});
+
+const CompactToolCallStep = memo(function CompactToolCallStep({
+  execution,
+  running,
+}: {
+  execution: ToolExecution;
+  running: boolean;
+}) {
+  const rawName = execution.call?.name || execution.result?.name || "工具";
+  const label = activityToolLabel(rawName);
+  const preview = useMemo(() => toolCallPreview(execution, 72), [execution]);
+  const completed = execution.result !== null;
+  const interrupted = useMemo(
+    () => toolExecutionIsInterrupted(execution),
+    [execution]
+  );
+  const hasError = useMemo(() => toolExecutionHasError(execution), [execution]);
+  const inProgress = !completed && running;
+  const args = useMemo(
+    () => formatStructured(execution.call?.args),
+    [execution.call?.args]
+  );
+  const output = useMemo(
+    () => formatStructured(execution.result?.result),
+    [execution.result?.result]
+  );
+
+  return (
+    <details className="agent-activity-step is-tool">
+      <summary className="agent-activity-step-summary">
+        <span
+          className={`agent-activity-step-icon ${
+            inProgress
+              ? "is-running"
+              : hasError
+              ? "is-error"
+              : interrupted || !completed
+              ? "is-stopped"
+              : "is-done"
+          }`}
+        >
+          {inProgress ? (
+            <WrenchScrewdriverIcon aria-hidden="true" />
+          ) : hasError ? (
+            <XMarkIcon aria-hidden="true" />
+          ) : interrupted || !completed ? (
+            <StopIcon aria-hidden="true" />
+          ) : (
+            <CheckIcon aria-hidden="true" />
+          )}
+        </span>
+        <span className="agent-activity-step-label">{label}</span>
+        {preview && (
+          <code className="agent-activity-step-preview">{preview}</code>
+        )}
+        {inProgress && <span className="agent-live-dot" aria-hidden="true" />}
+        <ChevronRightIcon
+          className="agent-activity-step-chevron"
+          aria-hidden="true"
+        />
+      </summary>
+      <div className="agent-execution-tool-body agent-activity-tool-body">
+        {rawName !== label && (
+          <div className="agent-activity-raw-name">{rawName}</div>
+        )}
+        {execution.call && (
+          <section>
+            <span>参数</span>
+            <pre>{args || "无参数"}</pre>
+          </section>
+        )}
+        <section>
+          <span>结果</span>
+          <pre>
+            {execution.result
+              ? output || "无可展示结果"
+              : inProgress
+              ? "等待工具返回…"
+              : "未返回可展示结果"}
+          </pre>
+        </section>
+      </div>
+    </details>
+  );
+});
+
+const ActivitySegmentView = memo(function ActivitySegmentView({
+  segment,
+  sessionRunning,
+  subagentSteps,
+  selectedSubagent,
+  onOpenSubagent,
+}: {
+  segment: Extract<AssistantSegment, { kind: "activity" }>;
+  sessionRunning: boolean;
+  subagentSteps?: Map<string, Map<number, SubagentStep>>;
+  selectedSubagent?: SelectedSubagentRef | null;
+  onOpenSubagent?: (execution: ToolExecution) => void;
+}) {
+  const { sessionId: activeAssetSessionId } = useContext(TukaAssetContext);
+  const [expanded, setExpanded] = useState(false);
+  const segmentRunning = sessionRunning && segment.isTailSegment;
+
+  const renderSubagent = (execution: ToolExecution, key: string) => {
+    const invId = execution.invocationId || "";
+    const callId = execution.call?.callId || execution.result?.callId || "";
+    const liveSteps =
+      subagentSteps && activeAssetSessionId && invId && callId
+        ? subagentSteps.get(
+            subagentProgressKey(activeAssetSessionId, invId, callId)
+          )
+        : undefined;
+    const isSelected = Boolean(
+      selectedSubagent &&
+        ((execution.callLocation &&
+          selectedSubagent.callLocation &&
+          execution.callLocation.eventIndex ===
+            selectedSubagent.callLocation.eventIndex &&
+          execution.callLocation.partIndex ===
+            selectedSubagent.callLocation.partIndex) ||
+          (callId &&
+            selectedSubagent.callId === callId &&
+            selectedSubagent.invocationId === execution.invocationId))
+    );
+    return (
+      <SubagentCard
+        key={key}
+        execution={execution}
+        liveSteps={liveSteps}
+        sessionRunning={sessionRunning}
+        selected={isSelected}
+        onOpen={onOpenSubagent}
+      />
+    );
+  };
+
+  const allSubagents =
+    segment.steps.length > 0 &&
+    segment.steps.every(
+      (step) =>
+        step.kind === "tool_call" &&
+        isSubagentToolName(
+          step.execution.call?.name || step.execution.result?.name
+        )
+    );
+
+  if (allSubagents) {
+    return (
+      <div className="agent-subagent-stack">
+        {segment.steps.map((step) =>
+          step.kind === "tool_call"
+            ? renderSubagent(step.execution, step.key)
+            : null
+        )}
+      </div>
+    );
+  }
+
+  const summary = useMemo(
+    () => summarizeActivity(segment.steps, segmentRunning),
+    [segment.steps, segmentRunning]
+  );
+  const isActive = summary.activeTitle !== null || segmentRunning;
+  const primaryTitle =
+    summary.activeTitle ??
+    (segmentRunning ? "正在处理…" : summary.description || "执行过程");
+  const collapsedSubagents = useMemo(
+    () =>
+      segment.steps.filter(
+        (step): step is Extract<ActivityStep, { kind: "tool_call" }> =>
+          step.kind === "tool_call" &&
+          isSubagentToolName(
+            step.execution.call?.name || step.execution.result?.name
+          ) &&
+          !toolExecutionHasError(step.execution)
+      ),
+    [segment.steps]
+  );
+
+  return (
+    <div className="agent-activity-wrap">
+      <div
+        className={`agent-activity-group ${expanded ? "is-open" : ""} ${
+          isActive ? "is-active" : ""
+        }`}
+      >
+        <button
+          type="button"
+          className="agent-activity-summary"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((open) => !open)}
+        >
+          <span
+            className={`agent-activity-icon ${
+              isActive
+                ? "is-running"
+                : summary.failures > 0
+                ? "is-error"
+                : "is-done"
+            }`}
+            aria-hidden="true"
+          >
+            {isActive ? (
+              <WrenchScrewdriverIcon />
+            ) : summary.failures > 0 ? (
+              <XMarkIcon />
+            ) : (
+              <CheckIcon />
+            )}
+          </span>
+          <span className="agent-activity-title">{primaryTitle}</span>
+          {isActive && summary.toolCallCount > 1 && (
+            <span className="agent-activity-count">
+              共 {summary.toolCallCount} 步
+            </span>
+          )}
+          {isActive && <span className="agent-live-dot" aria-hidden="true" />}
+          {summary.failures > 0 && (
+            <span className="agent-activity-badge is-error">
+              {summary.failures} 失败
+            </span>
+          )}
+          {summary.stopped > 0 && (
+            <span className="agent-activity-badge is-stopped">
+              {summary.stopped} 停止
+            </span>
+          )}
+          <ChevronRightIcon
+            className="agent-activity-chevron"
+            aria-hidden="true"
+          />
+        </button>
+
+        {expanded && (
+          <div className="agent-activity-details">
+            {segment.steps.map((step) => {
+              if (step.kind === "thinking") {
+                return <CompactThinkingStep key={step.key} step={step} />;
+              }
+              if (step.kind === "hosted_tool") {
+                return <HostedToolStatusPart key={step.key} part={step.part} />;
+              }
+              const toolName =
+                step.execution.call?.name || step.execution.result?.name;
+              if (isSubagentToolName(toolName)) {
+                return renderSubagent(step.execution, step.key);
+              }
+              return (
+                <CompactToolCallStep
+                  key={step.key}
+                  execution={step.execution}
+                  running={segmentRunning}
+                />
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {!expanded && collapsedSubagents.length > 0 && (
+        <div className="agent-subagent-stack">
+          {collapsedSubagents.map((step) =>
+            renderSubagent(step.execution, step.key)
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const ThinkingSegmentView = memo(function ThinkingSegmentView({
+  segment,
+  sessionRunning,
+}: {
+  segment: Extract<AssistantSegment, { kind: "thinking" }>;
+  sessionRunning: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const streaming =
+    sessionRunning &&
+    segment.isTailSegment &&
+    segment.thoughts.some((t) => t.streaming);
+  const totalChars = useMemo(
+    () => segment.thoughts.reduce((sum, item) => sum + (item.text?.length || 0), 0),
+    [segment.thoughts]
+  );
+  const label = streaming
+    ? "思考中"
+    : segment.thoughts.length > 1
+    ? `已完成思考 · ${segment.thoughts.length} 段`
+    : totalChars > 0
+    ? `已完成思考 · ${totalChars} 字`
+    : "已完成思考";
+
+  return (
+    <div
+      className={`agent-activity-group is-thinking ${
+        expanded ? "is-open" : ""
+      } ${streaming ? "is-active" : ""}`}
+    >
+      <button
+        type="button"
+        className="agent-activity-summary"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        <span className="agent-activity-icon is-thinking" aria-hidden="true">
+          <SparklesIcon />
+        </span>
+        <span className="agent-activity-title">{label}</span>
+        {streaming && <span className="agent-live-dot" aria-hidden="true" />}
+        <ChevronRightIcon
+          className="agent-activity-chevron"
+          aria-hidden="true"
+        />
+      </button>
+      {expanded && (
+        <div className="agent-activity-details agent-activity-thinking-list">
+          {segment.thoughts.map((thought) => (
+            <div key={thought.key} className="agent-activity-thinking-body">
+              {thought.text ||
+                (thought.streaming
+                  ? "正在分析…"
+                  : "已完成思考，模型未返回可展示的文本。")}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const AssistantBodySegmentView = memo(function AssistantBodySegmentView({
+  event,
+  onImageOpen,
+  footerUsageLabel,
+}: {
+  event: AgentEvent;
+  onImageOpen: (images: ViewedImage[], initialIndex: number) => void;
+  footerUsageLabel: string | null;
+}) {
+  const { target: activeTukaTarget, sessionId: activeAssetSessionId } =
+    useContext(TukaAssetContext);
+  const copyableText = eventText(event).trim();
+  const { copied, copyFailed, handleCopy } = useCopyFeedback(copyableText);
+
+  const renderedParts: ReactNode[] = [];
+  event.parts.forEach((part, partIndex) => {
+    const key = `${event.id}-${part.type}-${partIndex}`;
+    if (part.type === "image" && part.url) {
+      const alt = part.name || "图片";
+      renderedParts.push(
+        <button
+          key={key}
+          type="button"
+          className="agent-markdown-image-button"
+          onClick={() => onImageOpen([{ src: part.url || "", alt }], 0)}
+          aria-label={`放大查看 ${alt}`}
+          title={alt}
+        >
+          <TukaAssetImage
+            className="agent-markdown-image"
+            rawSource={part.url}
+            target={activeTukaTarget}
+            sessionId={activeAssetSessionId}
+            thumbnailWidth={960}
+            alt={alt}
+          />
+        </button>
+      );
+      return;
+    }
+    if (part.type === "file" && part.url) {
+      renderedParts.push(
+        activeTukaTarget ? (
+          <button
+            key={key}
+            type="button"
+            className="agent-user-file"
+            onClick={() =>
+              void downloadTukaAttachment(
+                activeTukaTarget,
+                part.url || "",
+                part.name || "文件",
+                activeAssetSessionId
+              )
+            }
+            title={`下载/打开 ${part.name || "文件"}`}
+          >
+            <PaperClipIcon aria-hidden="true" />
+            <span>{part.name || "文件"}</span>
+          </button>
+        ) : (
+          <a
+            key={key}
+            className="agent-user-file"
+            href={part.url}
+            target="_blank"
+            rel="noreferrer"
+            title={`打开 ${part.name || "文件"}`}
+          >
+            <PaperClipIcon aria-hidden="true" />
+            <span>{part.name || "文件"}</span>
+          </a>
+        )
+      );
+      return;
+    }
+    if (part.type === "text" && part.text) {
+      renderedParts.push(
+        <StreamingMarkdown
+          key={key}
+          text={part.text}
+          streaming={event.partial}
+        />
+      );
+    }
+  });
+
+  const showTools = !event.partial && Boolean(copyableText || footerUsageLabel);
+
+  return (
+    <div className="agent-body-segment">
+      {renderedParts}
+      {event.partial && event.parts.length === 0 && (
+        <div className="agent-typing" aria-label="AI 正在回复">
+          <span />
+          <span />
+          <span />
+        </div>
+      )}
+      {event.error !== undefined && event.error !== null && (
+        <div className="agent-inline-error">
+          <ExclamationTriangleIcon aria-hidden="true" />
+          <span>{formatAgentError(event.error)}</span>
+        </div>
+      )}
+      {showTools && (
+        <div className="agent-message-tools">
+          {copyableText && (
+            <button
+              type="button"
+              className={`agent-copy-button ${copyFailed ? "is-failed" : ""}`}
+              onClick={() => void handleCopy()}
+              aria-label="复制回复内容"
+              title={copyFailed ? "复制失败，请重试" : "复制回复内容"}
+            >
+              {copied ? (
+                <CheckIcon aria-hidden="true" />
+              ) : (
+                <ClipboardDocumentIcon aria-hidden="true" />
+              )}
+              <span>
+                {copied ? "已复制" : copyFailed ? "复制失败" : "复制"}
+              </span>
+            </button>
+          )}
+          {footerUsageLabel && (
+            <span className="agent-usage-label">{footerUsageLabel}</span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
+  block,
+  onImageOpen,
+  subagentSteps,
+  sessionRunning,
+  selectedSubagent,
+  onOpenSubagent,
+  showTrailingTyping,
+}: {
+  block: Extract<TimelineBlock, { kind: "assistant" }>;
+  onImageOpen: (images: ViewedImage[], initialIndex: number) => void;
+  subagentSteps?: Map<string, Map<number, SubagentStep>>;
+  sessionRunning: boolean;
+  selectedSubagent?: SelectedSubagentRef | null;
+  onOpenSubagent?: (execution: ToolExecution) => void;
+  showTrailingTyping: boolean;
+}) {
+  const usageLabel = useMemo(
+    () => (block.aggregatedUsage ? formatUsageTokens(block.aggregatedUsage) : null),
+    [block.aggregatedUsage]
+  );
+  const lastSegment = block.segments[block.segments.length - 1];
+  const usageAttachedToLastBody =
+    Boolean(usageLabel) &&
+    lastSegment?.kind === "body" &&
+    !lastSegment.event.partial;
+
+  return (
+    <article className="agent-message is-assistant" aria-label="AI 助手回复">
+      <div className="agent-avatar" aria-hidden="true">
+        <SparklesIcon />
+      </div>
+      <div className="agent-response">
+        {block.segments.map((segment, index) => {
+          if (segment.kind === "activity") {
+            return (
+              <ActivitySegmentView
+                key={segment.key}
+                segment={segment}
+                sessionRunning={sessionRunning}
+                subagentSteps={subagentSteps}
+                selectedSubagent={selectedSubagent}
+                onOpenSubagent={onOpenSubagent}
+              />
+            );
+          }
+          if (segment.kind === "thinking") {
+            return (
+              <ThinkingSegmentView
+                key={segment.key}
+                segment={segment}
+                sessionRunning={sessionRunning}
+              />
+            );
+          }
+          const isLast = index === block.segments.length - 1;
+          return (
+            <AssistantBodySegmentView
+              key={segment.key}
+              event={segment.event}
+              onImageOpen={onImageOpen}
+              footerUsageLabel={
+                isLast && usageAttachedToLastBody ? usageLabel : null
+              }
+            />
+          );
+        })}
+        {showTrailingTyping && (
+          <div className="agent-typing" aria-label="AI 正在回复">
+            <span />
+            <span />
+            <span />
+          </div>
+        )}
+        {usageLabel && !usageAttachedToLastBody && (
+          <div className="agent-message-tools">
+            <span className="agent-usage-label">{usageLabel}</span>
+          </div>
+        )}
+      </div>
+    </article>
+  );
+});
+
+export const AgentConversationTimeline = memo(function AgentConversationTimeline({
+  events,
+  toolExecutions,
+  lastUserIndex,
+  onRollback,
+  onImageOpen,
+  subagentSteps,
+  sessionRunning = false,
+  selectedSubagent = null,
+  onOpenSubagent,
+  showTyping = false,
+}: {
+  events: AgentEvent[];
+  toolExecutions: ToolExecutionIndex;
+  lastUserIndex: number;
+  onRollback?: (event: AgentEvent) => void;
+  onImageOpen: (
+    event: AgentEvent | null,
+    images: ViewedImage[],
+    initialIndex: number
+  ) => void;
+  subagentSteps?: Map<string, Map<number, SubagentStep>>;
+  sessionRunning?: boolean;
+  selectedSubagent?: SelectedSubagentRef | null;
+  onOpenSubagent?: (execution: ToolExecution) => void;
+  showTyping?: boolean;
+}) {
+  const blocks = useMemo(
+    () => buildAgentTimeline(events, toolExecutions, sessionRunning),
+    [events, toolExecutions, sessionRunning]
+  );
+  const lastBlock = blocks[blocks.length - 1];
+  const attachTypingToLastAssistant =
+    showTyping && lastBlock?.kind === "assistant";
+
+  return (
+    <>
+      {blocks.map((block, index) => {
+        if (block.kind === "user") {
+          return (
+            <EventMessage
+              key={block.key}
+              event={block.event}
+              eventIndex={block.eventIndex}
+              toolExecutions={toolExecutions}
+              isLastUser={block.eventIndex === lastUserIndex}
+              onRollback={!block.event.local ? onRollback : undefined}
+              onImageOpen={(images, initialIndex) =>
+                onImageOpen(block.event, images, initialIndex)
+              }
+            />
+          );
+        }
+        return (
+          <AssistantTimelineBlockView
+            key={block.key}
+            block={block}
+            onImageOpen={(images, initialIndex) =>
+              onImageOpen(null, images, initialIndex)
+            }
+            subagentSteps={subagentSteps}
+            sessionRunning={sessionRunning}
+            selectedSubagent={selectedSubagent}
+            onOpenSubagent={onOpenSubagent}
+            showTrailingTyping={
+              attachTypingToLastAssistant && index === blocks.length - 1
+            }
+          />
+        );
+      })}
+      {showTyping && !attachTypingToLastAssistant && (
+        <article className="agent-message is-assistant">
+          <div className="agent-avatar" aria-hidden="true">
+            <SparklesIcon />
+          </div>
+          <div className="agent-response">
+            <div className="agent-typing" aria-label="AI 正在回复">
+              <span />
+              <span />
+              <span />
+            </div>
+          </div>
+        </article>
+      )}
+    </>
   );
 });

@@ -4,8 +4,8 @@ import { Link, useLoaderData, useParams } from "react-router";
 import { HomeIcon, SparklesIcon } from "@heroicons/react/24/outline";
 
 import {
+  AgentConversationTimeline,
   EMPTY_SESSION_TITLE,
-  EventMessage,
   ImageProxyContext,
   ImageViewer,
   buildToolExecutionIndex,
@@ -177,27 +177,25 @@ export default function SharePage() {
                 <p>这个会话还没有内容。</p>
               </div>
             ) : (
-              events.map((event, index) => (
-                <EventMessage
-                  key={event.id}
-                  event={event}
-                  eventIndex={index}
-                  toolExecutions={toolExecutions}
-                  isLastUser={index === lastUserIndex}
-                  onOpenSubagent={(exec) => setSelectedSubagent(exec)}
-                  onImageOpen={(images, initialIndex) => {
-                    const offset = conversationImageGallery.offsets.get(event.id);
-                    setViewedImages(
-                      offset === undefined
-                        ? { images, initialIndex }
-                        : {
-                            images: conversationImageGallery.images,
-                            initialIndex: offset + initialIndex,
-                          }
-                    );
-                  }}
-                />
-              ))
+              <AgentConversationTimeline
+                events={events}
+                toolExecutions={toolExecutions}
+                lastUserIndex={lastUserIndex}
+                onOpenSubagent={(exec) => setSelectedSubagent(exec)}
+                onImageOpen={(event, images, initialIndex) => {
+                  const offset = event
+                    ? conversationImageGallery.offsets.get(event.id)
+                    : undefined;
+                  setViewedImages(
+                    offset === undefined
+                      ? { images, initialIndex }
+                      : {
+                          images: conversationImageGallery.images,
+                          initialIndex: offset + initialIndex,
+                        }
+                  );
+                }}
+              />
             )}
           </div>
         </main>

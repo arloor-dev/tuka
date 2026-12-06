@@ -67,6 +67,7 @@ import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.ExperimentalMaterialApi
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -119,6 +120,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -129,6 +131,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -152,6 +155,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -1050,6 +1054,12 @@ private fun AgentChatContent(
     val toolExecutions = remember(uiState.events) {
         buildToolExecutionIndex(uiState.events)
     }
+    val timelineItems = remember(uiState.events, toolExecutions, uiState.running) {
+        buildAgentTimeline(uiState.events, toolExecutions, uiState.running)
+    }
+    val expandedSections = remember(conversationKey) {
+        mutableStateMapOf<String, Boolean>()
+    }
 
     LaunchedEffect(uiState.queuedMessages) {
         val editingId = editingQueuedMessage?.localId ?: return@LaunchedEffect
@@ -1078,7 +1088,7 @@ private fun AgentChatContent(
     LaunchedEffect(
         conversationKey,
         uiState.conversationLoading,
-        uiState.events,
+        timelineItems,
         uiState.running,
     ) {
         if (restoredConversationKey != conversationKey) {
@@ -1088,14 +1098,14 @@ private fun AgentChatContent(
         if (
             restoredConversationKey == conversationKey ||
             uiState.conversationLoading ||
-            uiState.events.isEmpty()
+            timelineItems.isEmpty()
         ) {
             return@LaunchedEffect
         }
 
         val savedPosition = conversationScrollPositions[conversationKey]
         if (savedPosition != null) {
-            val lastItemIndex = uiState.events.size + if (uiState.running && uiState.events.none { it.partial }) 1 else 0
+            val lastItemIndex = timelineItems.size + if (uiState.running && uiState.events.none { it.partial }) 1 else 0
             followOutput = savedPosition.followOutput
             listState.requestScrollToItem(
                 index = savedPosition.index.coerceIn(0, lastItemIndex),
@@ -1103,16 +1113,18 @@ private fun AgentChatContent(
             )
         } else if (uiState.running) {
             followOutput = true
-            val anchorIndex = uiState.events.size + if (uiState.events.none { it.partial }) 1 else 0
+            val anchorIndex = timelineItems.size + if (uiState.events.none { it.partial }) 1 else 0
             listState.requestScrollToItem(anchorIndex, scrollOffset = Int.MAX_VALUE)
         } else {
-            val lastUserIndex = lastUserEventIndex(uiState.events)
+            val lastUserIndex = timelineItems
+                .indexOfLast { it is AgentTimelineItem.UserMessage }
+                .takeIf { it >= 0 }
             if (lastUserIndex != null) {
                 followOutput = false
                 listState.requestScrollToItem(lastUserIndex)
             } else {
                 followOutput = true
-                listState.requestScrollToItem(uiState.events.size, scrollOffset = Int.MAX_VALUE)
+                listState.requestScrollToItem(timelineItems.size, scrollOffset = Int.MAX_VALUE)
             }
         }
         restoredConversationKey = conversationKey
@@ -1140,9 +1152,9 @@ private fun AgentChatContent(
     // 把滚动请求并入下一轮列表重测量,避免先按旧高度滚动、再因新高度二次修正。
     // 键覆盖末条事件内容,流式文本增长时也能持续跟随;目标是列表末尾的锚点项。
     val showTyping = uiState.running && uiState.events.none { it.partial }
-    LaunchedEffect(uiState.events.size, uiState.events.lastOrNull(), followOutput, uiState.conversationLoading, showTyping) {
-        if (followOutput && uiState.events.isNotEmpty()) {
-            val anchorIndex = uiState.events.size + (if (showTyping) 1 else 0)
+    LaunchedEffect(timelineItems.size, uiState.events.lastOrNull(), followOutput, uiState.conversationLoading, showTyping) {
+        if (followOutput && timelineItems.isNotEmpty()) {
+            val anchorIndex = timelineItems.size + (if (showTyping) 1 else 0)
             listState.requestScrollToItem(anchorIndex, scrollOffset = Int.MAX_VALUE)
         }
     }
@@ -1344,52 +1356,97 @@ private fun AgentChatContent(
                             horizontal = PageHorizontalPadding,
                             vertical = SpacingMd,
                         ),
-                        verticalArrangement = Arrangement.spacedBy(SpacingLg),
+                        verticalArrangement = Arrangement.spacedBy(0.dp),
                     ) {
                         itemsIndexed(
-                            items = uiState.events,
-                            key = { _, event -> event.stableId },
-                        ) { eventIndex, event ->
-                            EventMessage(
-                                event = event,
-                                activeTarget = uiState.activeTarget,
-                                sessionId = uiState.activeSessionId,
-                                onRollback = if (!rollbackBusy && !event.local && event.id != null) ({ rollbackError = null; rollbackTarget = event }) else null,
-                                eventIndex = eventIndex,
-                                toolExecutions = toolExecutions,
-                                subagentSteps = uiState.subagentSteps,
-                                sessionRunning = uiState.running,
-                                selectedSubagent = selectedSubagent,
-                                onOpenSubagent = { execution ->
-                                    selectedSubagent = SelectedSubagentRef(
-                                        invocationId = execution.invocationId,
-                                        callId = execution.call?.callId ?: execution.result?.callId,
-                                        callLocation = execution.callLocation,
-                                        resultLocation = execution.resultLocation,
-                                        fallbackExecution = execution,
-                                    )
-                                },
-                                markdownRenderer = markdownRenderer,
-                                onImageOpen = { eventImages, initialIndex ->
-                                    val offset = conversationImageGallery.offsets[event.stableId]
-                                    viewedImages = if (offset == null) {
-                                        ImageViewerSelection(eventImages, initialIndex)
-                                    } else {
-                                        ImageViewerSelection(
-                                            conversationImageGallery.images,
-                                            offset + initialIndex,
+                            items = timelineItems,
+                            key = { _, item -> item.key },
+                        ) { itemIndex, item ->
+                            val topPadding = when {
+                                itemIndex == 0 -> 0.dp
+                                item is AgentTimelineItem.UserMessage -> SpacingLg
+                                item is AgentTimelineItem.ActivityGroup -> if (item.isFirstInAssistantTurn) SpacingMd else 6.dp
+                                item is AgentTimelineItem.ThinkingGroup -> if (item.isFirstInAssistantTurn) SpacingMd else 6.dp
+                                item is AgentTimelineItem.AssistantMessage -> if (item.isFirstInAssistantTurn) SpacingMd else 6.dp
+                                else -> SpacingSm
+                            }
+                            Box(modifier = Modifier.fillMaxWidth().padding(top = topPadding)) {
+                                when (item) {
+                                    is AgentTimelineItem.UserMessage -> {
+                                        val event = item.event
+                                        UserEventMessage(
+                                            event = event,
+                                            eventIndex = item.eventIndex,
+                                            activeTarget = uiState.activeTarget,
+                                            sessionId = uiState.activeSessionId,
+                                            onRollback = if (!rollbackBusy && !event.local && event.id != null) {
+                                                { rollbackError = null; rollbackTarget = event }
+                                            } else {
+                                                null
+                                            },
+                                            onImageOpen = { eventImages, initialIndex ->
+                                                val offset = conversationImageGallery.offsets[event.stableId]
+                                                viewedImages = if (offset == null) {
+                                                    ImageViewerSelection(eventImages, initialIndex)
+                                                } else {
+                                                    ImageViewerSelection(
+                                                        conversationImageGallery.images,
+                                                        offset + initialIndex,
+                                                    )
+                                                }
+                                            },
+                                            onFileOpen = onOpenFile,
                                         )
                                     }
-                                },
-                                onAnswerImageOpen = { image ->
-                                    viewedImages = ImageViewerSelection(listOf(image), 0)
-                                },
-                                onFileOpen = onOpenFile,
-                            )
+                                    is AgentTimelineItem.ActivityGroup -> {
+                                        ActivityGroupItem(
+                                            item = item,
+                                            sessionId = uiState.activeSessionId,
+                                            subagentSteps = uiState.subagentSteps,
+                                            sessionRunning = uiState.running,
+                                            selectedSubagent = selectedSubagent,
+                                            expandedSections = expandedSections,
+                                            onOpenSubagent = { execution ->
+                                                selectedSubagent = SelectedSubagentRef(
+                                                    invocationId = execution.invocationId,
+                                                    callId = execution.call?.callId ?: execution.result?.callId,
+                                                    callLocation = execution.callLocation,
+                                                    resultLocation = execution.resultLocation,
+                                                    fallbackExecution = execution,
+                                                )
+                                            },
+                                        )
+                                    }
+                                    is AgentTimelineItem.ThinkingGroup -> {
+                                        ThinkingGroupItem(
+                                            item = item,
+                                            sessionRunning = uiState.running,
+                                            expanded = expandedSections[item.key] == true,
+                                            onToggle = {
+                                                expandedSections[item.key] = !(expandedSections[item.key] == true)
+                                            },
+                                        )
+                                    }
+                                    is AgentTimelineItem.AssistantMessage -> {
+                                        AssistantMessageItem(
+                                            item = item,
+                                            activeTarget = uiState.activeTarget,
+                                            sessionId = uiState.activeSessionId,
+                                            markdownRenderer = markdownRenderer,
+                                            onAnswerImageOpen = { image ->
+                                                viewedImages = ImageViewerSelection(listOf(image), 0)
+                                            },
+                                            onFileOpen = onOpenFile,
+                                        )
+                                    }
+                                }
+                            }
                         }
                         if (showTyping) {
                             item(key = "agent-typing") {
-                                TypingIndicator()
+                                Box(modifier = Modifier.padding(top = SpacingSm)) {
+                                    TypingIndicator()
+                                }
                             }
                         }
                         item(key = BOTTOM_ANCHOR_KEY) {
@@ -1403,7 +1460,7 @@ private fun AgentChatContent(
                 SmallFloatingActionButton(
                     onClick = {
                         followOutput = true
-                        val anchorIndex = uiState.events.size + (if (showTyping) 1 else 0)
+                        val anchorIndex = timelineItems.size + (if (showTyping) 1 else 0)
                         chatScope.launch {
                             listState.animateScrollToItem(anchorIndex)
                         }
@@ -2450,165 +2507,101 @@ internal fun StableUrlImage(
 }
 
 @Composable
-private fun EventMessage(
+private fun UserEventMessage(
     event: AgentEvent,
+    eventIndex: Int,
     activeTarget: TukaTarget,
     sessionId: String?,
     onRollback: (() -> Unit)? = null,
-    eventIndex: Int,
-    toolExecutions: ToolExecutionIndex,
-    subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>> = emptyMap(),
-    sessionRunning: Boolean = false,
-    selectedSubagent: SelectedSubagentRef? = null,
-    onOpenSubagent: (ToolExecution) -> Unit = {},
-    markdownRenderer: io.noties.markwon.Markwon,
     onImageOpen: (List<ViewerImage>, Int) -> Unit,
-    onAnswerImageOpen: (ViewerImage) -> Unit,
     onFileOpen: (url: String, name: String, mimeType: String) -> Unit,
 ) {
-    if (event.isUser) {
-        val userImages = event.parts.filter { it.isImage }.mapNotNull { part ->
-            val source = part.url ?: part.data?.let { "data:${part.mimeType ?: "image/png"};base64,$it" }
-            source?.let { ViewerImage(it, part.name ?: "上传的图片") }
+    val userImages = event.parts.filter { it.isImage }.mapNotNull { part ->
+        val source = part.url ?: part.data?.let { "data:${part.mimeType ?: "image/png"};base64,$it" }
+        source?.let { ViewerImage(it, part.name ?: "上传的图片") }
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(SpacingSm),
+    ) {
+        userImages.forEachIndexed { imageIndex, image ->
+            UserMessageImage(
+                url = image.url,
+                activeTarget = activeTarget,
+                sessionId = sessionId,
+                contentDescription = image.contentDescription,
+                onClick = { onImageOpen(userImages, imageIndex) },
+                modifier = Modifier.testTag("agent.user-image.$eventIndex.$imageIndex"),
+            )
         }
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.End,
-            verticalArrangement = Arrangement.spacedBy(SpacingSm),
-        ) {
-            userImages.forEachIndexed { imageIndex, image ->
-                UserMessageImage(
-                    url = image.url,
-                    activeTarget = activeTarget,
-                    sessionId = sessionId,
-                    contentDescription = image.contentDescription,
-                    onClick = { onImageOpen(userImages, imageIndex) },
-                    modifier = Modifier.testTag("agent.user-image.$eventIndex.$imageIndex"),
+        event.parts.filter { it.isFile }.forEachIndexed { fileIndex, part ->
+            part.url?.let { fileUrl ->
+                UserMessageFile(
+                    name = part.name ?: "文件",
+                    onClick = { onFileOpen(fileUrl, part.name ?: "attachment", part.mimeType ?: "*/*") },
+                    modifier = Modifier.testTag("agent.user-file.$eventIndex.$fileIndex"),
                 )
             }
-            event.parts.filter { it.isFile }.forEachIndexed { fileIndex, part ->
-                part.url?.let { fileUrl ->
-                    UserMessageFile(
-                        name = part.name ?: "文件",
-                        onClick = { onFileOpen(fileUrl, part.name ?: "attachment", part.mimeType ?: "*/*") },
-                        modifier = Modifier.testTag("agent.user-file.$eventIndex.$fileIndex"),
+        }
+        if (event.text.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 312.dp)
+                    .background(
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.065f),
+                        shape = RoundedCornerShape(20.dp),
+                    )
+                    .padding(horizontal = SpacingLg, vertical = 10.dp)
+                    .testTag("agent.user-text-bubble.$eventIndex"),
+            ) {
+                SelectionContainer {
+                    Text(text = event.text, style = ChatUserTextStyle, color = TextPrimary)
+                }
+            }
+        }
+        val copyableText = event.text.trim()
+        if (copyableText.isNotEmpty() || onRollback != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpacingXs),
+            ) {
+                if (copyableText.isNotEmpty()) {
+                    MessageCopyButton(copyableText, contentDescription = "复制问题内容")
+                }
+                if (onRollback != null) {
+                    MessageActionButton(
+                        icon = Icons.Default.Edit,
+                        label = "编辑",
+                        contentDescription = "回滚并编辑",
+                        onClick = onRollback,
+                        modifier = Modifier.testTag("agent.rollback.$eventIndex"),
                     )
                 }
             }
-            if (event.text.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .widthIn(max = 312.dp)
-                        .background(
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.065f),
-                            shape = RoundedCornerShape(20.dp),
-                        )
-                        .padding(horizontal = SpacingLg, vertical = 10.dp)
-                        .testTag("agent.user-text-bubble.$eventIndex"),
-                ) {
-                    SelectionContainer {
-                        Text(text = event.text, style = ChatUserTextStyle, color = TextPrimary)
-                    }
-                }
-            }
-            val copyableText = event.text.trim()
-            if (copyableText.isNotEmpty() || onRollback != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(SpacingXs),
-                ) {
-                    if (copyableText.isNotEmpty()) {
-                        MessageCopyButton(copyableText, contentDescription = "复制问题内容")
-                    }
-                    if (onRollback != null) {
-                        MessageActionButton(
-                            icon = Icons.Default.Edit,
-                            label = "编辑",
-                            contentDescription = "回滚并编辑",
-                            onClick = onRollback,
-                            modifier = Modifier.testTag("agent.rollback.$eventIndex"),
-                        )
-                    }
-                }
-            }
         }
-        return
     }
+}
 
-    val hasVisiblePart = event.parts.indices.any { partIndex ->
-        val part = event.parts[partIndex]
-        !part.isToolResult || ToolPartLocation(eventIndex, partIndex) !in toolExecutions.matchedResultLocations
-    }
-    if (
-        !hasVisiblePart &&
-        event.error == null &&
-        event.usage == null &&
-        !(event.partial && event.parts.isEmpty())
-    ) return
-
+@Composable
+private fun AssistantMessageItem(
+    item: AgentTimelineItem.AssistantMessage,
+    activeTarget: TukaTarget,
+    sessionId: String?,
+    markdownRenderer: io.noties.markwon.Markwon,
+    onAnswerImageOpen: (ViewerImage) -> Unit,
+    onFileOpen: (url: String, name: String, mimeType: String) -> Unit,
+) {
+    val event = item.event
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(SpacingMd),
+        verticalArrangement = Arrangement.spacedBy(SpacingSm),
     ) {
         if (event.parts.isEmpty() && event.partial) {
             TypingIndicator()
         }
-        var partIndex = 0
-        while (partIndex < event.parts.size) {
-            val part = event.parts[partIndex]
+        event.parts.forEach { part ->
             when {
-                part.isThinking -> ThinkingPart(part, streaming = event.partial)
-                part.isHostedToolStatus -> HostedToolStatusPart(part)
-                part.isToolCall || part.isToolResult -> {
-                    val executions = mutableListOf<ToolExecution>()
-                    while (partIndex < event.parts.size) {
-                        val toolPart = event.parts[partIndex]
-                        if (!toolPart.isToolCall && !toolPart.isToolResult) break
-                        val location = ToolPartLocation(eventIndex, partIndex)
-                        when {
-                            toolPart.isToolCall -> toolExecutions.byCallLocation[location]?.let(executions::add)
-                            location !in toolExecutions.matchedResultLocations -> {
-                                toolExecutions.unmatchedResults[location]?.let(executions::add)
-                            }
-                        }
-                        partIndex += 1
-                    }
-                    if (executions.isNotEmpty()) {
-                        val pendingRegular = mutableListOf<ToolExecution>()
-                        executions.forEach { execution ->
-                            val toolName = execution.call?.name ?: execution.result?.name
-                            if (isSubagentToolName(toolName)) {
-                                if (pendingRegular.isNotEmpty()) {
-                                    ToolExecutionGroup(executions = pendingRegular.toList())
-                                    pendingRegular.clear()
-                                }
-                                val invId = execution.invocationId.orEmpty()
-                                val callId = (execution.call?.callId ?: execution.result?.callId).orEmpty()
-                                val liveSteps = if (!sessionId.isNullOrBlank() && invId.isNotBlank() && callId.isNotBlank()) {
-                                    subagentSteps[SubagentProgressKey(sessionId, invId, callId)]
-                                } else {
-                                    null
-                                }
-                                val isSelected = selectedSubagent != null &&
-                                    ((execution.callLocation != null && selectedSubagent.callLocation == execution.callLocation) ||
-                                        (callId.isNotBlank() && selectedSubagent.callId == callId && selectedSubagent.invocationId == execution.invocationId))
-                                SubagentCallCard(
-                                    execution = execution,
-                                    liveSteps = liveSteps,
-                                    sessionRunning = sessionRunning,
-                                    selected = isSelected,
-                                    onClick = { onOpenSubagent(execution) },
-                                )
-                            } else {
-                                pendingRegular += execution
-                            }
-                        }
-                        if (pendingRegular.isNotEmpty()) {
-                            ToolExecutionGroup(executions = pendingRegular)
-                        }
-                    }
-                    continue
-                }
                 part.isImage -> {
                     val imgSource = part.url ?: part.data?.let { "data:${part.mimeType ?: "image/png"};base64,$it" }
                     if (!imgSource.isNullOrBlank()) {
@@ -2630,7 +2623,7 @@ private fun EventMessage(
                         )
                     }
                 }
-                !part.text.isNullOrEmpty() -> MarkdownText(
+                part.isText && !part.text.isNullOrEmpty() -> MarkdownText(
                     markdown = part.text,
                     renderer = markdownRenderer,
                     activeTarget = activeTarget,
@@ -2639,7 +2632,6 @@ private fun EventMessage(
                     onImageClick = { url, alt -> onAnswerImageOpen(ViewerImage(url, alt)) },
                 )
             }
-            partIndex += 1
         }
         if (event.error != null) {
             NoticeBanner(
@@ -2648,7 +2640,319 @@ private fun EventMessage(
             )
         }
         if (!event.partial) {
-            AssistantMessageTools(event)
+            AssistantMessageTools(
+                copyableText = event.text.trim(),
+                usage = item.aggregatedUsage,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActivityGroupItem(
+    item: AgentTimelineItem.ActivityGroup,
+    sessionId: String?,
+    subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>>,
+    sessionRunning: Boolean,
+    selectedSubagent: SelectedSubagentRef?,
+    expandedSections: MutableMap<String, Boolean>,
+    onOpenSubagent: (ToolExecution) -> Unit,
+) {
+    val groupRunning = sessionRunning && item.isTailGroup
+    val allSubagents = item.steps.isNotEmpty() && item.steps.all { step ->
+        step is ActivityStep.ToolCall && isSubagentToolName(step.execution.call?.name ?: step.execution.result?.name)
+    }
+
+    @Composable
+    fun RenderSubagent(execution: ToolExecution) {
+        val invId = execution.invocationId.orEmpty()
+        val callId = (execution.call?.callId ?: execution.result?.callId).orEmpty()
+        val liveSteps = if (!sessionId.isNullOrBlank() && invId.isNotBlank() && callId.isNotBlank()) {
+            subagentSteps[SubagentProgressKey(sessionId, invId, callId)]
+        } else {
+            null
+        }
+        val isSelected = selectedSubagent != null &&
+            ((execution.callLocation != null && selectedSubagent.callLocation == execution.callLocation) ||
+                (callId.isNotBlank() && selectedSubagent.callId == callId && selectedSubagent.invocationId == execution.invocationId))
+        SubagentCallCard(
+            execution = execution,
+            liveSteps = liveSteps,
+            sessionRunning = sessionRunning,
+            selected = isSelected,
+            onClick = { onOpenSubagent(execution) },
+        )
+    }
+
+    if (allSubagents) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(SpacingXs),
+        ) {
+            item.steps.filterIsInstance<ActivityStep.ToolCall>().forEach { step ->
+                RenderSubagent(step.execution)
+            }
+            item.trailingUsage?.let { usage ->
+                AssistantMessageTools(copyableText = "", usage = usage)
+            }
+        }
+        return
+    }
+
+    val expanded = expandedSections[item.key] == true
+    val summary = remember(item.steps, groupRunning) {
+        summarizeActivity(item.steps, running = groupRunning)
+    }
+    val isActive = summary.activeTitle != null || groupRunning
+    val primaryText = when {
+        summary.activeTitle != null -> summary.activeTitle
+        groupRunning -> "正在处理…"
+        summary.description.isNotEmpty() -> summary.description
+        else -> "执行过程"
+    }
+    val secondaryCount = if (isActive && summary.toolCallCount > 1) {
+        "共 ${summary.toolCallCount} 步"
+    } else {
+        null
+    }
+    val railColor = Border.copy(alpha = 0.85f)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(CardVariant.copy(alpha = if (expanded) 0.92f else 0.62f))
+                .border(
+                    width = 1.dp,
+                    color = Border.copy(alpha = if (expanded) 0.9f else 0.55f),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                .clickable { expandedSections[item.key] = !expanded }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            when {
+                isActive -> CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    color = Primary,
+                    strokeWidth = 1.6.dp,
+                )
+                summary.failures > 0 -> Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = null,
+                    tint = Danger,
+                    modifier = Modifier.size(14.dp),
+                )
+                else -> Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = Color(0xFF2F8A69),
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Text(
+                text = primaryText,
+                style = ChatMetaTextStyle.copy(
+                    fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
+                ),
+                color = if (isActive) TextPrimary else TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (secondaryCount != null) {
+                Text(
+                    text = secondaryCount,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSubtle,
+                    maxLines = 1,
+                )
+            }
+            if (summary.failures > 0) {
+                Text(
+                    text = "${summary.failures} 失败",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Danger,
+                    maxLines = 1,
+                )
+            }
+            if (summary.stopped > 0) {
+                Text(
+                    text = "${summary.stopped} 停止",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFB45309),
+                    maxLines = 1,
+                )
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = if (expanded) "收起执行过程" else "展开执行过程",
+                tint = TextSubtle,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+
+        if (!expanded) {
+            // 折叠时仍保留非报错的子代理卡片，方便直接查看截图和实时步骤。
+            item.steps.forEach { step ->
+                if (step is ActivityStep.ToolCall) {
+                    val toolName = step.execution.call?.name ?: step.execution.result?.name
+                    if (isSubagentToolName(toolName) && !toolExecutionHasError(step.execution)) {
+                        RenderSubagent(step.execution)
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp)
+                    .drawBehind {
+                        drawLine(
+                            color = railColor,
+                            start = Offset(0f, 4.dp.toPx()),
+                            end = Offset(0f, size.height - 4.dp.toPx()),
+                            strokeWidth = 1.5.dp.toPx(),
+                        )
+                    }
+                    .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                item.steps.forEach { step ->
+                    when (step) {
+                        is ActivityStep.Thinking -> {
+                            CompactThinkingStepRow(
+                                step = step,
+                                expanded = expandedSections[step.key] == true,
+                                onToggle = {
+                                    expandedSections[step.key] = !(expandedSections[step.key] == true)
+                                },
+                            )
+                        }
+                        is ActivityStep.HostedTool -> {
+                            HostedToolStatusPart(step.part)
+                        }
+                        is ActivityStep.ToolCall -> {
+                            val toolName = step.execution.call?.name ?: step.execution.result?.name
+                            if (isSubagentToolName(toolName)) {
+                                RenderSubagent(step.execution)
+                            } else {
+                                CompactToolCallStepRow(
+                                    execution = step.execution,
+                                    running = groupRunning,
+                                    expanded = expandedSections[step.key] == true,
+                                    onToggle = {
+                                        expandedSections[step.key] = !(expandedSections[step.key] == true)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item.trailingUsage?.let { usage ->
+            AssistantMessageTools(copyableText = "", usage = usage)
+        }
+    }
+}
+
+@Composable
+private fun ThinkingGroupItem(
+    item: AgentTimelineItem.ThinkingGroup,
+    sessionRunning: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val streaming = sessionRunning && item.isTailGroup && item.thoughts.any { it.streaming }
+    val totalChars = remember(item.thoughts) {
+        item.thoughts.sumOf { it.text?.length ?: 0 }
+    }
+    val label = when {
+        streaming -> "思考中"
+        item.thoughts.size > 1 -> "已完成思考 · ${item.thoughts.size} 段"
+        totalChars > 0 -> "已完成思考 · $totalChars 字"
+        else -> "已完成思考"
+    }
+    val railColor = Primary.copy(alpha = 0.28f)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(CardVariant.copy(alpha = if (expanded) 0.92f else 0.55f))
+                .border(
+                    width = 1.dp,
+                    color = Border.copy(alpha = if (expanded) 0.85f else 0.5f),
+                    shape = RoundedCornerShape(10.dp),
+                )
+                .clickable(onClick = onToggle)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                tint = if (streaming) Primary else TextSubtle,
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = label,
+                style = ChatMetaTextStyle,
+                color = if (streaming) TextPrimary else TextSubtle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (streaming) {
+                LiveDot()
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = if (expanded) "收起思考过程" else "展开思考过程",
+                tint = TextSubtle,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp)
+                    .drawBehind {
+                        drawLine(
+                            color = railColor,
+                            start = Offset(0f, 4.dp.toPx()),
+                            end = Offset(0f, size.height - 4.dp.toPx()),
+                            strokeWidth = 2.dp.toPx(),
+                        )
+                    }
+                    .padding(start = 10.dp, top = 2.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                item.thoughts.forEach { thought ->
+                    Text(
+                        text = thought.text?.takeIf { it.isNotBlank() }
+                            ?: if (thought.streaming) "正在分析…" else "已完成思考，模型未返回可展示的文本。",
+                        style = ChatMetaTextStyle,
+                        color = TextMuted,
+                    )
+                }
+            }
+        }
+        item.trailingUsage?.let { usage ->
+            AssistantMessageTools(copyableText = "", usage = usage)
         }
     }
 }
@@ -2905,41 +3209,58 @@ private fun HostedToolStatusPart(part: AgentPart) {
 }
 
 @Composable
-private fun ThinkingPart(part: AgentPart, streaming: Boolean) {
-    var expanded by remember { mutableStateOf(false) }
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+private fun CompactThinkingStepRow(
+    step: ActivityStep.Thinking,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val charCount = step.text?.length ?: 0
+    val label = when {
+        step.streaming -> "思考分析中…"
+        charCount > 0 -> "思考过程 · $charCount 字"
+        else -> "思考过程"
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(vertical = 2.dp),
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(onClick = onToggle)
+                .padding(horizontal = 4.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                tint = if (step.streaming) Primary else TextSubtle,
+                modifier = Modifier.size(12.dp),
+            )
             Text(
-                text = if (streaming) "思考中" else "已完成思考",
-                style = ChatMetaTextStyle,
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
                 color = TextSubtle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (streaming) {
+            if (step.streaming) {
                 LiveDot()
             }
             Icon(
-                Icons.Default.KeyboardArrowDown,
+                imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = if (expanded) "收起" else "展开",
                 tint = TextSubtle,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(14.dp),
             )
         }
         if (expanded) {
             Text(
-                text = part.text?.takeIf { it.isNotBlank() }
-                    ?: if (streaming) "正在分析…" else "已完成思考，模型未返回可展示的文本。",
+                text = step.text?.takeIf { it.isNotBlank() }
+                    ?: if (step.streaming) "正在分析…" else "已完成思考，模型未返回可展示的文本。",
                 style = ChatMetaTextStyle,
                 color = TextMuted,
-                modifier = Modifier.padding(top = SpacingSm, end = SpacingSm, bottom = SpacingSm),
+                modifier = Modifier.padding(start = 17.dp, top = 2.dp, end = 4.dp, bottom = 4.dp),
             )
         }
     }
@@ -2949,107 +3270,98 @@ private fun ThinkingPart(part: AgentPart, streaming: Boolean) {
 private const val TOOL_DETAIL_MAX_LINES = 8
 
 @Composable
-private fun ToolExecutionGroup(executions: List<ToolExecution>) {
-    val executing = executions.any { it.result == null }
-    var expanded by remember { mutableStateOf(false) }
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                imageVector = if (executing) Icons.Default.Build else Icons.Default.Check,
-                contentDescription = null,
-                tint = if (executing) Primary else Color(0xFF2F8A69),
-                modifier = Modifier.size(14.dp),
-            )
-            Spacer(modifier = Modifier.width(SpacingXs))
-            Text(
-                text = if (executing) "工具执行中" else "工具调用完成",
-                style = ChatMetaTextStyle,
-                color = TextMuted,
-                modifier = Modifier.weight(1f),
-            )
-            if (executing) {
-                LiveDot()
-            }
-            Spacer(modifier = Modifier.width(SpacingXs))
-            Icon(
-                Icons.Default.KeyboardArrowDown,
-                contentDescription = if (expanded) "收起" else "展开",
-                tint = TextSubtle,
-                modifier = Modifier.size(16.dp),
-            )
-        }
-        if (expanded) {
-            Column(
-                modifier = Modifier.padding(start = SpacingMd, end = SpacingSm, bottom = SpacingSm),
-                verticalArrangement = Arrangement.spacedBy(SpacingXs),
-            ) {
-                executions.forEach { execution ->
-                    ToolExecutionItem(execution = execution, executing = executing)
-                }
-            }
-        }
-    }
-}
+private fun CompactToolCallStepRow(
+    execution: ToolExecution,
+    running: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val rawName = execution.call?.name ?: execution.result?.name ?: "工具"
+    val label = activityToolLabel(rawName)
+    val preview = remember(execution.call?.args) { toolCallPreview(execution, maxChars = 64) }
+    val completed = execution.result != null
+    val interrupted = remember(execution.result) { toolExecutionIsInterrupted(execution) }
+    val hasError = remember(execution.result) { toolExecutionHasError(execution) }
+    val inProgress = !completed && running
 
-@Composable
-private fun ToolExecutionItem(execution: ToolExecution, executing: Boolean) {
-    var expanded by remember { mutableStateOf(true) }
-    val name = execution.call?.name ?: execution.result?.name ?: "工具"
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(vertical = SpacingXs),
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(onClick = onToggle)
+                .padding(horizontal = 4.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Icon(
-                Icons.Default.Build,
-                contentDescription = null,
-                tint = TextSubtle,
-                modifier = Modifier.size(14.dp),
-            )
-            Spacer(modifier = Modifier.width(SpacingXs))
+            when {
+                inProgress -> CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    color = Primary,
+                    strokeWidth = 1.5.dp,
+                )
+                hasError -> Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "执行失败",
+                    tint = Danger,
+                    modifier = Modifier.size(13.dp),
+                )
+                interrupted || !completed -> Icon(
+                    imageVector = Icons.Default.Build,
+                    contentDescription = "已停止",
+                    tint = Color(0xFFB45309),
+                    modifier = Modifier.size(12.dp),
+                )
+                else -> Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "已完成",
+                    tint = Color(0xFF2F8A69),
+                    modifier = Modifier.size(13.dp),
+                )
+            }
             Text(
-                text = "调用工具",
-                style = MaterialTheme.typography.labelSmall,
-                color = TextMuted,
-            )
-            Spacer(modifier = Modifier.width(SpacingXs))
-            Text(
-                text = name,
-                style = MaterialTheme.typography.labelSmall,
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                 color = TextMuted,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
+            if (preview.isNotEmpty()) {
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = TextSubtle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
             Icon(
-                Icons.Default.KeyboardArrowDown,
+                imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = if (expanded) "收起工具详情" else "展开工具详情",
                 tint = TextSubtle,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(14.dp),
             )
         }
         if (expanded) {
             Column(
-                modifier = Modifier.padding(start = SpacingMd),
+                modifier = Modifier.padding(start = 17.dp, top = 3.dp, bottom = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(SpacingXs),
             ) {
+                if (rawName != label) {
+                    Text(
+                        text = rawName,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = TextSubtle,
+                    )
+                }
                 execution.call?.let { call ->
                     ToolDetailSection(label = "参数", content = formatStructured(call.args).ifBlank { "无参数" })
                 }
                 val resultText = execution.result?.let { result ->
                     formatStructured(result.result).ifBlank { "无可展示结果" }
-                } ?: if (executing) {
+                } ?: if (inProgress) {
                     "等待工具返回…"
                 } else {
                     "未返回可展示结果"
@@ -3144,9 +3456,11 @@ private fun MessageActionButton(
 }
 
 @Composable
-private fun AssistantMessageTools(event: AgentEvent) {
-    val copyableText = event.text.trim()
-    val usageLabel = formatUsageTokens(event.usage)
+private fun AssistantMessageTools(
+    copyableText: String,
+    usage: AgentUsage?,
+) {
+    val usageLabel = formatUsageTokens(usage)
     if (copyableText.isEmpty() && usageLabel.isNullOrBlank()) return
 
     Row(
@@ -3161,6 +3475,8 @@ private fun AssistantMessageTools(event: AgentEvent) {
                 text = usageLabel,
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSubtle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -3264,8 +3580,13 @@ internal fun formatStructured(value: JsonElement?): String {
         .getOrElse { value.toString() }
 }
 
-private fun formatCount(value: Int): String =
-    if (value >= 1000) {
+internal fun formatCount(value: Int): String = when {
+    value >= 1_000_000 -> {
+        val divided = value / 1_000_000.0
+        val text = String.format(java.util.Locale.US, "%.2f", divided).trimEnd('0').trimEnd('.')
+        "${text}M"
+    }
+    value >= 1000 -> {
         val divided = value / 1000.0
         val text = if (divided == divided.toLong().toDouble()) {
             "${divided.toLong()}"
@@ -3273,12 +3594,12 @@ private fun formatCount(value: Int): String =
             String.format(java.util.Locale.US, "%.1f", divided)
         }
         "${text}k"
-    } else {
-        "$value"
     }
+    else -> "$value"
+}
 
 /** Token 明细:输入 · 输出 · 思考 · 缓存命中率。 */
-private fun formatUsageTokens(usage: AgentUsage?): String? {
+internal fun formatUsageTokens(usage: AgentUsage?): String? {
     if (usage == null) return null
     if (
         usage.inputTokens <= 0 &&
@@ -3287,7 +3608,8 @@ private fun formatUsageTokens(usage: AgentUsage?): String? {
         usage.cachedTokens <= 0
     ) return null
     val cacheHitRatio = if (usage.inputTokens > 0) {
-        "${(usage.cachedTokens * 100) / usage.inputTokens}%"
+        val pct = ((usage.cachedTokens.toLong() * 100L) / usage.inputTokens.toLong()).coerceIn(0L, 100L)
+        "${pct}%"
     } else {
         "0%"
     }

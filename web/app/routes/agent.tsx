@@ -156,9 +156,9 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
 export const headers: HeadersFunction = ({ loaderHeaders }) => loaderHeaders;
 
 import {
+  AgentConversationTimeline,
   AgentModelLogo,
   EMPTY_SESSION_TITLE,
-  EventMessage,
   ImageViewer,
   MESSAGE_WINDOW_SIZE,
   SESSION_PAGE_SIZE,
@@ -3357,47 +3357,34 @@ export default function AgentPage() {
                     </button>
                   </div>
                 )}
-                {visibleEvents.map((event, index) => (
-                  <EventMessage
-                    key={event.id}
-                    event={event}
-                    onRollback={!rollingBack && !conversationLoading && !event.local ? rollbackTurn : undefined}
-                    eventIndex={index}
-                    toolExecutions={toolExecutions}
-                    isLastUser={index === lastVisibleUserIndex}
-                    subagentSteps={subagentSteps}
-                    sessionRunning={running}
-                    selectedSubagent={selectedSubagent}
-                    onOpenSubagent={handleToggleSubagent}
-                    onImageOpen={(images, initialIndex) => {
-                      const offset = conversationImageGallery.offsets.get(
-                        event.id
-                      );
-                      setViewedImages(
-                        offset === undefined
-                          ? { images, initialIndex }
-                          : {
-                              images: conversationImageGallery.images,
-                              initialIndex: offset + initialIndex,
-                            }
-                      );
-                    }}
-                  />
-                ))}
-                {running && !events.some((event) => event.partial) && (
-                  <article className="agent-message is-assistant">
-                    <div className="agent-avatar" aria-hidden="true">
-                      <SparklesIcon />
-                    </div>
-                    <div className="agent-response">
-                      <div className="agent-typing" aria-label="AI 正在回复">
-                        <span />
-                        <span />
-                        <span />
-                      </div>
-                    </div>
-                  </article>
-                )}
+                <AgentConversationTimeline
+                  events={visibleEvents}
+                  toolExecutions={toolExecutions}
+                  lastUserIndex={lastVisibleUserIndex}
+                  onRollback={
+                    !rollingBack && !conversationLoading
+                      ? rollbackTurn
+                      : undefined
+                  }
+                  subagentSteps={subagentSteps}
+                  sessionRunning={running}
+                  selectedSubagent={selectedSubagent}
+                  onOpenSubagent={handleToggleSubagent}
+                  showTyping={running && !events.some((event) => event.partial)}
+                  onImageOpen={(event, images, initialIndex) => {
+                    const offset = event
+                      ? conversationImageGallery.offsets.get(event.id)
+                      : undefined;
+                    setViewedImages(
+                      offset === undefined
+                        ? { images, initialIndex }
+                        : {
+                            images: conversationImageGallery.images,
+                            initialIndex: offset + initialIndex,
+                          }
+                    );
+                  }}
+                />
               </div>
             )}
 

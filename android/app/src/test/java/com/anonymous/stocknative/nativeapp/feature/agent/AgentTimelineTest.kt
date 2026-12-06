@@ -1,0 +1,231 @@
+package com.anonymous.stocknative.nativeapp.feature.agent
+
+import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
+import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
+import com.anonymous.stocknative.nativeapp.core.agent.AgentUsage
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AgentTimelineTest {
+
+    @Test
+    fun collapsesConsecutiveThinkingAndToolCallsAcrossTurnsAndAggregatesUsage() {
+        val events = listOf(
+            AgentEvent(
+                id = "u1",
+                author = "user",
+                parts = listOf(AgentPart(type = "text", text = "检查 GCP 流量和费用")),
+            ),
+            AgentEvent(
+                id = "a1",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(type = "thinking", text = "先查 SSH 配置"),
+                    AgentPart(
+                        type = "tool_call",
+                        name = "shell",
+                        callId = "c1",
+                        args = buildJsonObject { put("command", JsonPrimitive("cat ~/.ssh/config")) },
+                    ),
+                    AgentPart(type = "text", text = "我先查一下本机配置。"),
+                ),
+                usage = AgentUsage(inputTokens = 15_000, outputTokens = 300, thinkingTokens = 200, cachedTokens = 1_000),
+            ),
+            AgentEvent(
+                id = "r1",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(
+                        type = "tool_result",
+                        name = "shell",
+                        callId = "c1",
+                        result = buildJsonObject { put("exit_code", JsonPrimitive(0)) },
+                    ),
+                ),
+            ),
+            AgentEvent(
+                id = "a2",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(type = "thinking", text = "连上 gcp 查 vnstat"),
+                    AgentPart(
+                        type = "tool_call",
+                        name = "shell",
+                        callId = "c2",
+                        args = buildJsonObject { put("command", JsonPrimitive("ssh gcp vnstat -m")) },
+                    ),
+                ),
+                usage = AgentUsage(inputTokens = 20_000, outputTokens = 120, thinkingTokens = 80, cachedTokens = 18_000),
+            ),
+            AgentEvent(
+                id = "r2",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(
+                        type = "tool_result",
+                        name = "shell",
+                        callId = "c2",
+                        result = buildJsonObject { put("exit_code", JsonPrimitive(0)) },
+                    ),
+                ),
+            ),
+            AgentEvent(
+                id = "a3",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(type = "thinking", text = "再查账单"),
+                    AgentPart(
+                        type = "tool_call",
+                        name = "Read",
+                        callId = "c3",
+                        args = buildJsonObject { put("path", JsonPrimitive("billing.json")) },
+                    ),
+                ),
+                usage = AgentUsage(inputTokens = 25_000, outputTokens = 180, thinkingTokens = 100, cachedTokens = 24_000),
+            ),
+            AgentEvent(
+                id = "r3",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(
+                        type = "tool_result",
+                        name = "Read",
+                        callId = "c3",
+                        result = buildJsonObject { put("content", JsonPrimitive("{}")) },
+                    ),
+                ),
+            ),
+            AgentEvent(
+                id = "a4",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(type = "thinking", text = "整理结论"),
+                    AgentPart(type = "text", text = "本月流量 12 GiB，费用 \$1.20。"),
+                ),
+                usage = AgentUsage(inputTokens = 30_000, outputTokens = 400, thinkingTokens = 120, cachedTokens = 28_000),
+            ),
+        )
+
+        val index = buildToolExecutionIndex(events)
+        val timeline = buildAgentTimeline(events, index, running = false)
+
+        // Expected: User -> Activity(a1) -> Assistant(a1) -> Activity(a2+a3+a4 thinking) -> Assistant(a4 with total usage)
+        assertEquals(5, timeline.size)
+        assertTrue(timeline[0] is AgentTimelineItem.UserMessage)
+
+        val firstActivity = timeline[1] as AgentTimelineItem.ActivityGroup
+        assertEquals("activity:a1", firstActivity.key)
+        assertTrue(firstActivity.isFirstInAssistantTurn)
+        assertEquals("执行命令 1 次 · 思考 1 段", summarizeActivity(firstActivity.steps, running = false).description)
+
+        val firstProse = timeline[2] as AgentTimelineItem.AssistantMessage
+        assertNull(firstProse.aggregatedUsage)
+        assertEquals(false, firstProse.isFirstInAssistantTurn)
+
+        val secondActivity = timeline[3] as AgentTimelineItem.ActivityGroup
+        assertEquals("activity:a2", secondActivity.key)
+        assertEquals(false, secondActivity.isFirstInAssistantTurn)
+        val summary2 = summarizeActivity(secondActivity.steps, running = false)
+        assertEquals("执行命令 1 次 · 读取文件 1 次 · 思考 3 段", summary2.description)
+        assertEquals(0, summary2.failures)
+        assertEquals(0, summary2.stopped)
+
+        val finalProse = timeline[4] as AgentTimelineItem.AssistantMessage
+        assertNotNull(finalProse.aggregatedUsage)
+        assertEquals(90_000, finalProse.aggregatedUsage?.inputTokens)
+        assertEquals(1_000, finalProse.aggregatedUsage?.outputTokens)
+        assertEquals(500, finalProse.aggregatedUsage?.thinkingTokens)
+        assertEquals(71_000, finalProse.aggregatedUsage?.cachedTokens)
+    }
+
+    @Test
+    fun pureThinkingWithoutToolsEmitsThinkingGroup() {
+        val events = listOf(
+            AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "你好"))),
+            AgentEvent(
+                id = "a1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(type = "thinking", text = "简单打招呼"),
+                    AgentPart(type = "text", text = "你好！有什么可以帮你的？"),
+                ),
+                usage = AgentUsage(inputTokens = 100, outputTokens = 20, thinkingTokens = 10, cachedTokens = 0),
+            ),
+        )
+        val timeline = buildAgentTimeline(events, buildToolExecutionIndex(events), running = false)
+        assertEquals(3, timeline.size)
+        assertTrue(timeline[0] is AgentTimelineItem.UserMessage)
+        val thinking = timeline[1] as AgentTimelineItem.ThinkingGroup
+        assertEquals("thinking:a1", thinking.key)
+        assertEquals(1, thinking.thoughts.size)
+        val msg = timeline[2] as AgentTimelineItem.AssistantMessage
+        assertEquals(100, msg.aggregatedUsage?.inputTokens)
+    }
+
+    @Test
+    fun activeRunningTailActivityShowsLivePreviewAndHidesUsageUntilStopped() {
+        val events = listOf(
+            AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "跑命令"))),
+            AgentEvent(
+                id = "a1",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(
+                    AgentPart(type = "thinking", text = "准备执行"),
+                    AgentPart(
+                        type = "tool_call",
+                        name = "shell",
+                        callId = "c1",
+                        args = buildJsonObject {
+                            put(
+                                "command",
+                                JsonPrimitive("\$ErrorActionPreference='Stop'; ssh gcp 'vnstat -m'"),
+                            )
+                        },
+                    ),
+                ),
+                usage = AgentUsage(inputTokens = 10_000, outputTokens = 50, thinkingTokens = 30, cachedTokens = 9_000),
+            ),
+        )
+        val index = buildToolExecutionIndex(events)
+
+        val runningTimeline = buildAgentTimeline(events, index, running = true)
+        assertEquals(2, runningTimeline.size)
+        val runningGroup = runningTimeline[1] as AgentTimelineItem.ActivityGroup
+        assertNull(runningGroup.trailingUsage)
+        val runningSummary = summarizeActivity(runningGroup.steps, running = true)
+        assertEquals("正在执行命令 · ssh gcp 'vnstat -m'", runningSummary.activeTitle)
+
+        val stoppedTimeline = buildAgentTimeline(events, index, running = false)
+        val stoppedGroup = stoppedTimeline[1] as AgentTimelineItem.ActivityGroup
+        assertEquals(10_000, stoppedGroup.trailingUsage?.inputTokens)
+        val stoppedSummary = summarizeActivity(stoppedGroup.steps, running = false)
+        assertNull(stoppedSummary.activeTitle)
+        assertEquals(1, stoppedSummary.stopped)
+    }
+
+    @Test
+    fun formatUsageTokensSupportsMillionsWithoutOverflow() {
+        val formatted = formatUsageTokens(
+            AgentUsage(
+                inputTokens = 25_000_000,
+                outputTokens = 12_500,
+                thinkingTokens = 3_000,
+                cachedTokens = 23_750_000,
+            ),
+        )
+        assertEquals("↑ 25M · ↓ 12.5k · 思考 3k · 缓存 95%", formatted)
+    }
+}
