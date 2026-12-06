@@ -882,6 +882,9 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "reload renamed session", err)
 		return
 	}
+	if s.cfg.Events != nil {
+		s.cfg.Events.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"session": sessionSummary(updated)})
 }
 
@@ -1325,10 +1328,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-	var generatedTitle *titleJob
-	if isNew && modelRuntime.TitleGenerator != nil && len([]rune(compactText(message, maxMessageBytes))) >= titleGenerationMinRunes {
-		generatedTitle = s.generateTitleAsync(modelRuntime.TitleGenerator, message)
-	}
+	stream := &sseStreamWriter{w: w, flusher: flusher, timeout: s.cfg.SSEWriteTimeout}
+	defer stream.close()
 
 	// The run is detached from the request context: a client that backgrounds
 	// the app or loses connectivity must not kill the in-flight answer. The ADK
@@ -1343,10 +1344,14 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		publishedRunStart = true
 		s.cfg.Events.Publish("run_started", map[string]any{"sessionId": sessionID, "source": "desktop"})
 	}
-	if err := writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "session", map[string]any{
+	if err := stream.writeEvent("session", map[string]any{
 		"sessionId": sessionID, "title": title, "isNew": isNew, "model": selectedModel,
 	}); err != nil {
 		return
+	}
+	var titleDone <-chan struct{}
+	if isNew && modelRuntime.TitleGenerator != nil && len([]rune(compactText(message, maxMessageBytes))) >= titleGenerationMinRunes {
+		titleDone = s.startAsyncTitleRewrite(userID, sessionID, title, modelRuntime.TitleGenerator, message, stream)
 	}
 	runInfo := telemetry.RunInfo{
 		AppName: s.cfg.AppName, AgentName: s.cfg.AgentName,
@@ -1368,7 +1373,6 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	// clientGone flips when the SSE connection breaks. The loop keeps draining
 	// the runner's event iterator regardless: abandoning it would strand the
 	// runner goroutine, drop persisted events, and hold the turn lock.
-	stream := &sseStreamWriter{w: w, flusher: flusher, timeout: s.cfg.SSEWriteTimeout}
 	stopKeepalive := stream.startKeepalive(s.cfg.SSEKeepaliveInterval)
 	defer stopKeepalive()
 
@@ -1392,7 +1396,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				if stream.isGone() {
 					return
 				}
-				_ = stream.writeEvent("error", view)
+				_ = stream.writeFinalEvent("error", view)
 				return
 			}
 			if event != nil {
@@ -1431,9 +1435,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		currentOptions = []runner.RunOption{runner.WithYieldUserMessage()}
 	}
 	stopKeepalive()
-	s.applyGeneratedTitle(w, flusher, request, userID, sessionID, generatedTitle)
+	s.waitForAsyncTitle(titleDone, titleApplyWait)
 	if !stream.isGone() {
-		_ = stream.writeEvent("done", map[string]any{"sessionId": sessionID, "status": "completed"})
+		_ = stream.writeFinalEvent("done", map[string]any{"sessionId": sessionID, "status": "completed"})
 	}
 }
 
@@ -1502,163 +1506,142 @@ var documentContentTypes = map[string]string{
 	".bash": "text/plain", ".zsh": "text/plain", ".ps1": "text/plain", ".tex": "text/plain",
 }
 
-type titleResult struct {
-	title string
-	err   error
-}
+// titleApplyWait bounds how long a fast finished run waits for an in-flight
+// async title rewrite before emitting the done frame and letting the worker
+// finish in the background. Long-running tasks normally finish title rewriting
+// mid-run and experience zero wait here.
+var titleApplyWait = 5 * time.Second
 
-type titleJob struct {
-	results   <-chan titleResult
-	generator *TitleGenerator
-	message   string
-	retried   bool
-}
+const titlePersistMaxAttempts = 5
 
-// generateTitleAsync runs the title model off the request path: the first
-// SSE frame and the run itself must not wait for it. The daemon context
-// keeps generation alive after a client disconnect. TitleGenerator.Timeout
-// still bounds it, so the result channel always receives exactly one value.
-func (s *Server) generateTitleAsync(generator *TitleGenerator, message string) *titleJob {
-	result := make(chan titleResult, 1)
+// startAsyncTitleRewrite runs title generation, persistence, SSE streaming, and
+// global event notification concurrently with the active agent run so long
+// tasks (such as browser/computer subagent runs) get their rewritten title as
+// soon as the title model responds instead of waiting for the full run to end.
+// The daemon context keeps generation and persistence alive after an SSE client
+// disconnect or a fast run completion.
+func (s *Server) startAsyncTitleRewrite(
+	userID, sessionID, initialTitle string,
+	generator *TitleGenerator,
+	message string,
+	stream *sseStreamWriter,
+) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
-		title, err := generator.Generate(s.cfg.DaemonContext, message)
-		result <- titleResult{title: title, err: err}
-	}()
-	return &titleJob{results: result, generator: generator, message: message}
-}
-
-// titleApplyWait bounds how long a finished run waits for the title model
-// before handing the job to a detached goroutine.
-const titleApplyWait = 5 * time.Second
-
-// applyGeneratedTitle runs once the run drained, before the done frame. A
-// ready title is persisted like a rename and streamed as a second session
-// frame, which clients treat as an in-place rename; the post-stream session
-// list refresh then confirms it. A slow generation is handed to
-// persistLateTitle so the stream is not held up.
-func (s *Server) applyGeneratedTitle(w http.ResponseWriter, flusher http.Flusher, request *http.Request, userID, sessionID string, job *titleJob) {
-	if job == nil {
-		return
-	}
-	var result titleResult
-	select {
-	case <-s.cfg.DaemonContext.Done():
-		return
-	case result = <-job.results:
-	case <-time.After(titleApplyWait):
-		go s.persistLateTitle(userID, sessionID, job)
-		return
-	}
-	result, pending := s.retryTitleIfNeeded(job, result, titleApplyWait)
-	if pending != nil {
-		go s.persistLateTitle(userID, sessionID, pending)
-		return
-	}
-	if result.err != nil {
-		s.cfg.Logger.Warn("session title generation failed", "session", sessionID, "error", result.err)
-		return
-	}
-	// The agent run intentionally survives an SSE client disconnect. Title
-	// persistence must do the same: by the time the run drains, the HTTP
-	// request context may already be cancelled even though generation
-	// succeeded. Keep request-scoped values, but give the database write its
-	// own bounded lifetime.
-	persistContext, cancel := context.WithTimeout(context.WithoutCancel(request.Context()), 10*time.Second)
-	defer cancel()
-	stopDaemonCancel := context.AfterFunc(s.cfg.DaemonContext, cancel)
-	defer stopDaemonCancel()
-	if err := s.persistTitle(persistContext, userID, sessionID, result.title); err != nil {
-		s.cfg.Logger.Warn("persist generated session title", "session", sessionID, "error", err)
-		return
-	}
-	_ = writeSSE(w, flusher, s.cfg.SSEWriteTimeout, "session", map[string]any{
-		"sessionId": sessionID, "title": result.title, "isNew": false,
-	})
-}
-
-// persistLateTitle runs after the SSE handler returned, for generations that
-// outlasted their run. The run is over but the user may already have started
-// the next turn, so the turn lock decides whether appending is safe; a busy
-// session simply keeps its truncated title. The handing-off runSSE still
-// holds the lock until its deferred release runs, so acquisition is retried
-// briefly — otherwise our own handoff would always lose the race.
-func (s *Server) persistLateTitle(userID, sessionID string, job *titleJob) {
-	if job == nil {
-		return
-	}
-	var result titleResult
-	select {
-	case <-s.cfg.DaemonContext.Done():
-		return
-	case result = <-job.results:
-	}
-	if result.err != nil && !job.retried {
-		result, _ = s.retryTitleIfNeeded(job, result, 0)
-	}
-	if result.err != nil {
-		s.cfg.Logger.Warn("session title generation failed", "session", sessionID, "error", result.err)
-		return
-	}
-	var release func()
-	for attempt := 0; attempt < 20; attempt++ {
-		if acquired, ok := s.turns.tryAcquire(userID, sessionID); ok {
-			release = acquired
-			break
-		}
-		select {
-		case <-s.cfg.DaemonContext.Done():
+		defer close(done)
+		title, err := s.generateTitleWithRetry(generator, message)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				s.cfg.Logger.Warn("session title generation failed", "session", sessionID, "error", err)
+			}
 			return
-		case <-time.After(100 * time.Millisecond):
 		}
+		persistCtx, cancel := context.WithTimeout(s.cfg.DaemonContext, 10*time.Second)
+		defer cancel()
+		persisted, err := s.persistGeneratedTitle(persistCtx, userID, sessionID, initialTitle, title)
+		if err != nil {
+			s.cfg.Logger.Warn("persist generated session title", "session", sessionID, "error", err)
+			return
+		}
+		if !persisted {
+			return
+		}
+		if stream != nil {
+			_ = stream.writeEvent("session", map[string]any{
+				"sessionId": sessionID, "title": title, "isNew": false,
+			})
+		}
+		if s.cfg.Events != nil {
+			s.cfg.Events.Publish("session_title_updated", map[string]any{
+				"sessionId": sessionID, "title": title,
+			})
+		}
+	}()
+	return done
+}
+
+func (s *Server) generateTitleWithRetry(generator *TitleGenerator, message string) (string, error) {
+	if generator == nil {
+		return "", fmt.Errorf("title generator is required")
 	}
-	if release == nil {
-		s.cfg.Logger.Warn("skip generated session title; session is busy", "session", sessionID)
+	title, err := generator.Generate(s.cfg.DaemonContext, message)
+	if err == nil || !shouldRetryTitle(err) || s.cfg.DaemonContext.Err() != nil {
+		return title, err
+	}
+	s.cfg.Logger.Info("retrying session title generation", "error", err)
+	return generator.Generate(s.cfg.DaemonContext, message)
+}
+
+func (s *Server) waitForAsyncTitle(done <-chan struct{}, wait time.Duration) {
+	if done == nil {
 		return
 	}
-	defer release()
-	ctx, cancel := context.WithTimeout(s.cfg.DaemonContext, 10*time.Second)
-	defer cancel()
-	if err := s.persistTitle(ctx, userID, sessionID, result.title); err != nil {
-		s.cfg.Logger.Warn("persist generated session title", "session", sessionID, "error", err)
-	}
-}
-
-func (s *Server) retryTitleIfNeeded(job *titleJob, result titleResult, wait time.Duration) (titleResult, *titleJob) {
-	if result.err == nil || job == nil || job.retried || job.generator == nil || !shouldRetryTitle(result.err) {
-		return result, nil
-	}
-	s.cfg.Logger.Info("retrying session title generation", "error", result.err)
-	done := make(chan titleResult, 1)
-	go func() {
-		title, err := job.generator.Generate(s.cfg.DaemonContext, job.message)
-		done <- titleResult{title: title, err: err}
-	}()
-	pending := &titleJob{results: done, generator: job.generator, message: job.message, retried: true}
-	var timeout <-chan time.Time
-	if wait > 0 {
-		timeout = time.After(wait)
-	}
 	select {
+	case <-done:
+		return
+	default:
+	}
+	if wait <= 0 {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
 	case <-s.cfg.DaemonContext.Done():
-		return titleResult{err: s.cfg.DaemonContext.Err()}, nil
-	case retried := <-done:
-		return retried, nil
-	case <-timeout:
-		return result, pending
+	case <-timer.C:
 	}
 }
 
-// persistTitle appends the title state delta exactly like renameSession does.
-func (s *Server) persistTitle(ctx context.Context, userID, sessionID, title string) error {
-	stored, err := s.storedSession(ctx, userID, sessionID)
-	if err != nil {
-		return err
+// persistGeneratedTitle appends the rewritten title state delta out-of-band so
+// it can land safely while the main agent run is still in progress. Anchoring
+// event.Timestamp to stored.LastUpdateTime() keeps storage UpdateTime unchanged
+// so the live runner's session handle never fails ADK's optimistic freshness
+// check; if the live runner advances UpdateTime between our Get and AppendEvent
+// we simply reload and retry. If the session was deleted or manually renamed
+// away from expectedInitialTitle, persistence is skipped without error.
+func (s *Server) persistGeneratedTitle(ctx context.Context, userID, sessionID, expectedInitialTitle, title string) (bool, error) {
+	for attempt := 0; attempt < titlePersistMaxAttempts; attempt++ {
+		stored, err := s.storedSession(ctx, userID, sessionID)
+		if err != nil {
+			if isSessionNotFound(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if expectedInitialTitle != "" && sessionSummary(stored).Title != expectedInitialTitle {
+			return false, nil
+		}
+		event := session.NewEvent(ctx, "metadata-"+platform.NewUUID(ctx))
+		event.Author = "system"
+		event.LLMResponse = model.LLMResponse{}
+		event.Actions.StateDelta[sessionTitleKey] = title
+		if ts := stored.LastUpdateTime(); !ts.IsZero() {
+			event.Timestamp = ts
+		}
+		err = s.cfg.Sessions.AppendEvent(ctx, stored, event)
+		if err == nil {
+			return true, nil
+		}
+		if isSessionNotFound(err) {
+			return false, nil
+		}
+		if !isStaleSessionError(err) || attempt+1 == titlePersistMaxAttempts {
+			return false, err
+		}
+		backoff := time.NewTimer(time.Duration(attempt+1) * 15 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			backoff.Stop()
+			return false, ctx.Err()
+		case <-backoff.C:
+		}
 	}
-	event := session.NewEvent(ctx, "metadata-"+platform.NewUUID(ctx))
-	event.Author = "system"
-	event.LLMResponse = model.LLMResponse{}
-	event.Actions.StateDelta[sessionTitleKey] = title
-	return s.cfg.Sessions.AppendEvent(ctx, stored, event)
+	return false, nil
+}
+
+func isStaleSessionError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "stale session")
 }
 
 // finalAnswerText concatenates the non-thought text parts of a completed
@@ -1821,24 +1804,33 @@ func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, timeout time.Dur
 }
 
 type sseStreamWriter struct {
-	mu      sync.Mutex
-	w       http.ResponseWriter
-	flusher http.Flusher
-	timeout time.Duration
-	gone    bool
-	stopped bool
+	mu               sync.Mutex
+	w                http.ResponseWriter
+	flusher          http.Flusher
+	timeout          time.Duration
+	gone             bool
+	keepaliveStopped bool
+	closed           bool
 }
 
 func (s *sseStreamWriter) isGone() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.gone
+	return s.gone || s.closed
+}
+
+func (s *sseStreamWriter) close() {
+	s.mu.Lock()
+	s.keepaliveStopped = true
+	s.closed = true
+	s.gone = true
+	s.mu.Unlock()
 }
 
 func (s *sseStreamWriter) writeEvent(event string, value any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.gone {
+	if s.gone || s.closed {
 		return io.ErrClosedPipe
 	}
 	err := writeSSE(s.w, s.flusher, s.timeout, event, value)
@@ -1848,10 +1840,27 @@ func (s *sseStreamWriter) writeEvent(event string, value any) error {
 	return err
 }
 
+// writeFinalEvent writes the terminal SSE frame (done/error) and seals the
+// writer atomically so concurrent emitters (such as async title rewriting) can
+// never emit a frame after the terminal frame or after the HTTP handler returns.
+func (s *sseStreamWriter) writeFinalEvent(event string, value any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gone || s.closed {
+		s.closed = true
+		s.gone = true
+		return io.ErrClosedPipe
+	}
+	err := writeSSE(s.w, s.flusher, s.timeout, event, value)
+	s.closed = true
+	s.gone = true
+	return err
+}
+
 func (s *sseStreamWriter) writePing() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.gone || s.stopped {
+	if s.gone || s.keepaliveStopped || s.closed {
 		return false
 	}
 	if err := writeSSEComment(s.w, s.flusher, s.timeout, "ping"); err != nil {
@@ -1886,7 +1895,7 @@ func (s *sseStreamWriter) startKeepalive(interval time.Duration) func() {
 	return func() {
 		stopOnce.Do(func() {
 			s.mu.Lock()
-			s.stopped = true
+			s.keepaliveStopped = true
 			s.mu.Unlock()
 			close(stopCh)
 			<-doneCh

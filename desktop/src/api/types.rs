@@ -267,6 +267,8 @@ pub struct SessionSSEEvent {
     pub title: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub is_new: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

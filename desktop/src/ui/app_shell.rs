@@ -873,6 +873,19 @@ impl TukaApp {
         .detach();
     }
 
+    fn apply_session_title_locally(&mut self, session_id: &str, title: &str) {
+        if session_id.is_empty() || title.is_empty() {
+            return;
+        }
+        for list in self.task_lists.values_mut() {
+            for item in &mut list.page.sessions {
+                if item.id == session_id {
+                    item.title = title.to_string();
+                }
+            }
+        }
+    }
+
     fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().trim().to_owned();
         if self.merge_projects || !query.is_empty() {
@@ -1220,6 +1233,21 @@ impl TukaApp {
                                     && !this.session_loading
                                 {
                                     this.attach_running_session_stream(sid.to_string(), cx);
+                                }
+                            }
+                            this.refresh_sessions(cx);
+                        }
+                        "session_title_updated" => {
+                            if let (Some(sid), Some(title)) = (
+                                evt.payload.get("sessionId").and_then(|v| v.as_str()),
+                                evt.payload.get("title").and_then(|v| v.as_str()),
+                            ) {
+                                let title = title.trim();
+                                if !sid.is_empty() && !title.is_empty() {
+                                    if this.current_vm.session_id == sid {
+                                        this.current_vm.title = title.to_string();
+                                    }
+                                    this.apply_session_title_locally(sid, title);
                                 }
                             }
                             this.refresh_sessions(cx);
@@ -2337,22 +2365,28 @@ impl TukaApp {
                     }
                     match msg {
                         RunStreamMessage::Session(ev) => {
+                            let title_only_update = !ev.session_id.is_empty()
+                                && this.current_vm.session_id == ev.session_id
+                                && !ev.is_new;
                             if !ev.session_id.is_empty() {
                                 if this.current_vm.session_id.is_empty() {
                                     this.composer_session = ev.session_id.clone();
                                 }
                                 this.current_vm.session_id = ev.session_id.clone();
-                                this.running_sessions.insert(ev.session_id);
+                                this.running_sessions.insert(ev.session_id.clone());
                             }
                             if !ev.title.is_empty() {
-                                this.current_vm.title = ev.title;
+                                this.current_vm.title = ev.title.clone();
+                                this.apply_session_title_locally(&ev.session_id, &ev.title);
                             }
                             if !ev.model.is_empty() {
                                 this.current_vm.model = ev.model.clone();
                                 this.selected_model = ev.model;
                             }
                             this.refresh_sessions(cx);
-                            this.refresh_workspace(cx);
+                            if !title_only_update {
+                                this.refresh_workspace(cx);
+                            }
                         }
                         RunStreamMessage::Event(ev) => {
                             this.current_vm.apply_event(&ev);

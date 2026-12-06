@@ -167,6 +167,8 @@ type Config struct {
 	OnBindRequest func(openID, code string)
 	// OnRunEvent notifies the desktop UI when a Feishu or scheduled run starts or finishes.
 	OnRunEvent func(kind, sessionID, source string)
+	// OnTitleUpdated notifies connected clients when an async title rewrite persists.
+	OnTitleUpdated func(sessionID, title string)
 	// Questions coordinates in-turn Human-in-the-Loop user questions.
 	Questions *hitl.Broker
 }
@@ -818,79 +820,145 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 		prompt = fmt.Sprintf("飞书群话题成员 %s 说：\n\n%s", hashedMemberID(message.UserID), content)
 	}
 	var options []runner.RunOption
+	var initialTitle string
+	prepersisted := false
 	if isNew {
 		state := p.newSessionState(ctx, scope.kind, content, modelName)
 		state[sessionStateFeishuEmpty] = false
-		options = append(options, runner.WithStateDelta(state))
+		initialTitle, _ = state["title"].(string)
+		if p.cfg.Sessions != nil {
+			if current == nil {
+				if _, createErr := p.cfg.Sessions.Create(ctx, &session.CreateRequest{
+					AppName: p.cfg.AppName, UserID: scope.userID, SessionID: sessionID, State: state,
+				}); createErr != nil {
+					return fmt.Errorf("create Feishu session: %w", createErr)
+				}
+				prepersisted = true
+			} else {
+				meta := session.NewEvent(ctx, "metadata-"+platform.NewUUID(ctx))
+				meta.Author = "system"
+				meta.LLMResponse = model.LLMResponse{}
+				meta.Actions.StateDelta = state
+				if ts := current.LastUpdateTime(); !ts.IsZero() {
+					meta.Timestamp = ts
+				}
+				if appendErr := p.cfg.Sessions.AppendEvent(ctx, current, meta); appendErr != nil {
+					return fmt.Errorf("initialize Feishu session state: %w", appendErr)
+				}
+				prepersisted = true
+			}
+		}
+		if !prepersisted {
+			options = append(options, runner.WithStateDelta(state))
+		}
 	}
-	var generatedTitle <-chan titleResult
-	if isNew && runtime.TitleGenerator != nil && visibleRuneCount(content) >= titleGenerationMinRunes {
-		generatedTitle = p.generateTitleAsync(ctx, runtime.TitleGenerator, content)
+	var titleDone <-chan struct{}
+	if isNew && prepersisted && runtime.TitleGenerator != nil && visibleRuneCount(content) >= titleGenerationMinRunes {
+		titleDone = p.startAsyncTitleRewrite(ctx, scope.userID, sessionID, initialTitle, runtime.TitleGenerator, content)
 	}
 	runErr = p.streamAgent(ctx, runtime, modelName, scope.userID, sessionID, prompt, imageParts, responses, options...)
 	if runErr == nil {
-		p.applyGeneratedTitle(ctx, scope.userID, sessionID, generatedTitle)
+		p.waitForAsyncTitle(titleDone, titleApplyWait)
 	}
 	return runErr
 }
 
-type titleResult struct {
-	title string
-	err   error
-}
+const feishuTitlePersistMaxAttempts = 5
 
-func (p *Plugin) generateTitleAsync(ctx context.Context, generator TitleGenerator, message string) <-chan titleResult {
-	result := make(chan titleResult, 1)
+func (p *Plugin) startAsyncTitleRewrite(
+	ctx context.Context,
+	userID, sessionID, initialTitle string,
+	generator TitleGenerator,
+	message string,
+) <-chan struct{} {
+	done := make(chan struct{})
+	baseCtx := context.WithoutCancel(ctx)
 	go func() {
-		title, err := generator.Generate(context.WithoutCancel(ctx), message)
-		result <- titleResult{title: title, err: err}
+		defer close(done)
+		title, err := generator.Generate(baseCtx, message)
+		if err != nil {
+			p.cfg.Logger.Warn("Feishu session title generation failed", "session", sessionID, "error", err)
+			return
+		}
+		title = strings.TrimSpace(title)
+		if title == "" {
+			p.cfg.Logger.Warn("Feishu session title generation returned an empty title", "session", sessionID)
+			return
+		}
+		persisted, err := p.persistGeneratedTitle(baseCtx, userID, sessionID, initialTitle, title)
+		if err != nil {
+			p.cfg.Logger.Warn("persist generated Feishu session title", "session", sessionID, "error", err)
+			return
+		}
+		if persisted && p.cfg.OnTitleUpdated != nil {
+			p.cfg.OnTitleUpdated(sessionID, title)
+		}
 	}()
-	return result
+	return done
 }
 
-// applyGeneratedTitle normally observes a title that finished in parallel
-// with the Agent run. A slow title must not hold the Feishu response card
-// open, so persistence continues in the background after a short handoff.
-func (p *Plugin) applyGeneratedTitle(ctx context.Context, userID, sessionID string, result <-chan titleResult) {
-	if result == nil {
+func (p *Plugin) waitForAsyncTitle(done <-chan struct{}, wait time.Duration) {
+	if done == nil {
 		return
 	}
 	select {
-	case generated := <-result:
-		p.persistGeneratedTitle(ctx, userID, sessionID, generated)
-	case <-time.After(titleApplyWait):
-		go func() {
-			p.persistGeneratedTitle(context.Background(), userID, sessionID, <-result)
-		}()
+	case <-done:
+		return
+	default:
+	}
+	if wait <= 0 {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 
-func (p *Plugin) persistGeneratedTitle(ctx context.Context, userID, sessionID string, result titleResult) {
-	if result.err != nil {
-		p.cfg.Logger.Warn("Feishu session title generation failed", "session", sessionID, "error", result.err)
-		return
-	}
-	title := strings.TrimSpace(result.title)
-	if title == "" {
-		p.cfg.Logger.Warn("Feishu session title generation returned an empty title", "session", sessionID)
-		return
-	}
+func (p *Plugin) persistGeneratedTitle(ctx context.Context, userID, sessionID, expectedInitialTitle, title string) (bool, error) {
 	persistContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	stored, err := p.cfg.Sessions.Get(persistContext, &session.GetRequest{
-		AppName: p.cfg.AppName, UserID: userID, SessionID: sessionID,
-	})
-	if err != nil {
-		p.cfg.Logger.Warn("load Feishu session for generated title", "session", sessionID, "error", err)
-		return
+	for attempt := 0; attempt < feishuTitlePersistMaxAttempts; attempt++ {
+		stored, err := p.cfg.Sessions.Get(persistContext, &session.GetRequest{
+			AppName: p.cfg.AppName, UserID: userID, SessionID: sessionID,
+		})
+		if err != nil {
+			if errors.Is(err, session.ErrNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		if expectedInitialTitle != "" && sessionTitle(stored.Session) != expectedInitialTitle {
+			return false, nil
+		}
+		event := session.NewEvent(persistContext, "metadata-"+platform.NewUUID(persistContext))
+		event.Author = "system"
+		event.LLMResponse = model.LLMResponse{}
+		event.Actions.StateDelta["title"] = title
+		if ts := stored.Session.LastUpdateTime(); !ts.IsZero() {
+			event.Timestamp = ts
+		}
+		err = p.cfg.Sessions.AppendEvent(persistContext, stored.Session, event)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, session.ErrNotFound) {
+			return false, nil
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "stale session") || attempt+1 == feishuTitlePersistMaxAttempts {
+			return false, err
+		}
+		backoff := time.NewTimer(time.Duration(attempt+1) * 15 * time.Millisecond)
+		select {
+		case <-persistContext.Done():
+			backoff.Stop()
+			return false, persistContext.Err()
+		case <-backoff.C:
+		}
 	}
-	event := session.NewEvent(persistContext, "metadata-"+platform.NewUUID(persistContext))
-	event.Author = "system"
-	event.LLMResponse = model.LLMResponse{}
-	event.Actions.StateDelta["title"] = title
-	if err := p.cfg.Sessions.AppendEvent(persistContext, stored.Session, event); err != nil {
-		p.cfg.Logger.Warn("persist generated Feishu session title", "session", sessionID, "error", err)
-	}
+	return false, nil
 }
 
 // newSessionState mirrors the HTTP API's new-session state: a title derived

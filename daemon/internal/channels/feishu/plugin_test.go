@@ -2528,6 +2528,69 @@ func TestEmptySessionFromNewUsesFirstMessageForGeneratedTitle(t *testing.T) {
 	}
 }
 
+func TestFeishuRewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
+	plugin, service := newBoundTestPlugin(t, &fakeBinder{userID: "demo@arloor.com"})
+	titleUpdated := make(chan string, 1)
+	plugin.cfg.OnTitleUpdated = func(_ string, title string) {
+		titleUpdated <- title
+	}
+	releaseAgent := make(chan struct{})
+	slowAgent, err := agent.New(agent.Config{
+		Name: "feishu_slow_agent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				step := session.NewEvent(ctx, ctx.InvocationID())
+				step.Author = "feishu_slow_agent"
+				step.LLMResponse = model.LLMResponse{Content: genai.NewContentFromText("正在操作浏览器", genai.RoleModel)}
+				if !yield(step, nil) {
+					return
+				}
+				<-releaseAgent
+				final := session.NewEvent(ctx, ctx.InvocationID())
+				final.Author = "feishu_slow_agent"
+				final.LLMResponse = model.LLMResponse{Content: genai.NewContentFromText("任务完成", genai.RoleModel), TurnComplete: true}
+				yield(final, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowRunner, err := runner.New(runner.Config{
+		AppName: "tuke", Agent: slowAgent, SessionService: service, AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	generator := &fixedTitleGenerator{title: "飞书长程任务标题"}
+	plugin.cfg.Runtimes["grok"] = ModelRuntime{
+		Runner: slowRunner, ModelSystem: "grok", TitleGenerator: generator,
+	}
+
+	message := &channeltypes.NormalizedMessage{
+		ChatID: "oc_private", ChatType: "p2p", MessageID: "om_long", UserID: "ou_bound",
+	}
+	scope := plugin.resolveScope(context.Background(), message)
+	runErrCh := make(chan error, 1)
+	go func() {
+		runErrCh <- plugin.runAgent(context.Background(), scope, message, "请打开浏览器帮我排查今天的所有订单异常情况", nil, newRecordingResponses())
+	}()
+
+	select {
+	case gotTitle := <-titleUpdated:
+		if gotTitle != "飞书长程任务标题" {
+			t.Fatalf("OnTitleUpdated title = %q, want %q", gotTitle, "飞书长程任务标题")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Feishu mid-run title update before agent completes")
+	}
+
+	close(releaseAgent)
+	if err := <-runErrCh; err != nil {
+		t.Fatalf("runAgent err = %v", err)
+	}
+}
+
 func TestUnboundPrivateChatKeepsChannelIdentity(t *testing.T) {
 	plugin, service := newBoundTestPlugin(t, &fakeBinder{})
 	message := &channeltypes.NormalizedMessage{

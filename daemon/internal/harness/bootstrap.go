@@ -587,6 +587,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			OnRunEvent: func(kind, sessionID, source string) {
 				eventHub.Publish(kind, map[string]any{"sessionId": sessionID, "source": source})
 			},
+			OnTitleUpdated: func(sessionID, title string) {
+				eventHub.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
+			},
 			Questions: questionBroker,
 		}
 		if app.memories != nil {
