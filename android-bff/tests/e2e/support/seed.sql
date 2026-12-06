@@ -1,0 +1,4 @@
+-- Seed placeholders for e2e environment
+-- users(id, username, email, password_hash)
+-- user_stock(email, stocks, update_time)
+-- stock_rank_changes(...)

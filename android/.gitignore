@@ -1,0 +1,21 @@
+# Build artifacts
+build/
+app/build/
+dist/
+.gradle/
+artifacts_android_window.xml
+
+# Local config
+local.properties
+keystore.properties
+*.jks
+*.keystore
+!debug.keystore
+
+# IDE
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

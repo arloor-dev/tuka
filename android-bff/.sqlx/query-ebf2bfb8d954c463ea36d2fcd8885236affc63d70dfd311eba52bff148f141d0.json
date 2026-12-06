@@ -1,0 +1,12 @@
+{
+  "db_name": "MySQL",
+  "query": "INSERT INTO user_stock (email, stocks, update_time) VALUES (?, ?, NOW()) ON DUPLICATE KEY UPDATE stocks = VALUES(stocks), update_time = NOW()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "ebf2bfb8d954c463ea36d2fcd8885236affc63d70dfd311eba52bff148f141d0"
+}

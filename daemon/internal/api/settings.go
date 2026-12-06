@@ -37,10 +37,25 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "设置请求格式无效")
 		return
 	}
+	if req.RemoteAccess != nil && AuthScopeFromContext(request.Context()) != ScopeLocalAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端修改远程访问配置")
+		return
+	}
 	restartRequired, err := s.cfg.Settings.Update(request.Context(), req)
 	if err != nil {
 		s.internalError(w, "update local settings", err)
 		return
+	}
+	var remoteStatus *RemoteStatus
+	if req.RemoteAccess != nil {
+		if remoteCfg, cfgErr := s.cfg.Settings.RemoteAccess(request.Context()); cfgErr == nil {
+			if s.cfg.Remote != nil {
+				st := s.cfg.Remote.Apply(request.Context(), remoteCfg)
+				remoteStatus = &st
+			} else {
+				s.SetRemoteRuntime(remoteCfg.Token, remoteCfg.AllowedOrigins)
+			}
+		}
 	}
 	if req.DefaultModel != nil {
 		candidate := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
@@ -53,10 +68,14 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "reload local settings", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"settings":        view,
 		"restartRequired": restartRequired,
-	})
+	}
+	if remoteStatus != nil {
+		payload["remote"] = remoteStatus
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) getFeishuStatus(w http.ResponseWriter, request *http.Request) {

@@ -1,0 +1,466 @@
+#!/usr/bin/env node
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+
+const SCRIPT_DIR = __dirname;
+const NATIVE_DIR = path.resolve(SCRIPT_DIR, "..");
+const LEGACY_REPO_ROOT = path.resolve(NATIVE_DIR, "..");
+const REPO_ROOT = fs.existsSync(path.join(NATIVE_DIR, ".git"))
+  ? NATIVE_DIR
+  : LEGACY_REPO_ROOT;
+const VERSION_PROPERTIES_PATH = path.join(NATIVE_DIR, "version.properties");
+const DEFAULT_APK_PATH = path.join(
+  NATIVE_DIR,
+  "app",
+  "build",
+  "outputs",
+  "apk",
+  "prod",
+  "release",
+  "app-prod-release.apk",
+);
+const DIST_DIR = path.join(NATIVE_DIR, "dist");
+const DIST_APK_PATH = path.join(DIST_DIR, "release.apk");
+
+const TAG_PREFIX = "v";
+const RELEASE_ASSET_NAME = "release.apk";
+
+function fail(message) {
+  console.error(`[release-native] ${message}`);
+  process.exit(1);
+}
+
+function log(message) {
+  console.log(`[release-native] ${message}`);
+}
+
+function parseArgs(argv) {
+  const args = {
+    bumpVersion: null,
+    apkPath: DEFAULT_APK_PATH,
+    remote: "origin",
+    notesFile: null,
+    allowDirty: false,
+    dryRun: false,
+    skipRelease: false,
+  };
+
+  const positionals = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+
+    if (arg === "--help" || arg === "-h") {
+      printHelp();
+      process.exit(0);
+    }
+
+    if (arg === "--allow-dirty") {
+      args.allowDirty = true;
+      continue;
+    }
+
+    if (arg === "--dry-run") {
+      args.dryRun = true;
+      continue;
+    }
+
+    if (arg === "--skip-release") {
+      args.skipRelease = true;
+      continue;
+    }
+
+    if (arg === "--bump-version") {
+      const value = argv[i + 1];
+      if (!value) fail("--bump-version requires patch, minor, or major");
+      args.bumpVersion = value;
+      i += 1;
+      continue;
+    }
+
+    if (arg === "--apk") {
+      const value = argv[i + 1];
+      if (!value) fail("--apk requires a path");
+      args.apkPath = value;
+      i += 1;
+      continue;
+    }
+
+    if (arg === "--remote") {
+      const value = argv[i + 1];
+      if (!value) fail("--remote requires a git remote name, e.g. origin");
+      args.remote = value;
+      i += 1;
+      continue;
+    }
+
+    if (arg === "--notes-file") {
+      const value = argv[i + 1];
+      if (!value) fail("--notes-file requires a file path");
+      args.notesFile = value;
+      i += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--")) {
+      fail(`Unknown argument: ${arg}`);
+    }
+
+    positionals.push(arg);
+  }
+
+  if (positionals.length > 1) {
+    fail(`Unexpected positional arguments: ${positionals.join(" ")}`);
+  }
+
+  if (positionals[0]) {
+    if (args.bumpVersion) {
+      fail("Use either --bump-version or the legacy positional bump type, not both");
+    }
+    args.bumpVersion = positionals[0];
+  }
+
+  if (args.bumpVersion && !["patch", "minor", "major"].includes(args.bumpVersion)) {
+    fail(
+      `Unsupported semantic version bump: ${args.bumpVersion} (allowed: patch | minor | major)`,
+    );
+  }
+
+  return args;
+}
+
+function printHelp() {
+  console.log(`
+Usage:
+  node scripts/release-native.js [options]
+
+Default behavior:
+  1) Increment versionCode and keep versionName unchanged in version.properties
+  2) Build Android prod release APK (assembleProdRelease)
+  3) Copy APK to android/dist/release.apk
+  4) git commit + git tag (vX.Y.Z+code.N)
+  5) git push commit and tag
+  6) gh release create vX.Y.Z+code.N and upload release.apk
+
+Options:
+  --bump-version <type>  Also bump versionName (patch | minor | major)
+  --apk <path>         APK path to upload (defaults to app-prod-release.apk output path)
+  --notes-file <path>  Use custom release notes file
+  --remote <name>      Git remote name (default: origin)
+  --allow-dirty        Allow a dirty working tree (not recommended)
+  --skip-release       Skip gh release create (do version + build + git only)
+  --dry-run            Print plan only, do not write files or run commands
+
+Compatibility:
+  A positional patch, minor, or major value is still accepted as an alias for --bump-version.
+`);
+}
+
+function shouldUseShellForCommand(command) {
+  return process.platform === "win32" && String(command).toLowerCase() === "npm";
+}
+
+function run(command, args, options = {}) {
+  const { cwd = REPO_ROOT, capture = false, allowFailure = false } = options;
+  const useShell = shouldUseShellForCommand(command);
+
+  const result = spawnSync(command, args, {
+    cwd,
+    shell: useShell,
+    stdio: capture ? ["inherit", "pipe", "pipe"] : "inherit",
+    encoding: "utf8",
+  });
+
+  if (result.error) {
+    fail(`Failed to execute command: ${command} ${args.join(" ")}\n${result.error.message}`);
+  }
+
+  if (result.status !== 0 && !allowFailure) {
+    if (capture) {
+      const stderr = (result.stderr || "").trim();
+      if (stderr) {
+        console.error(stderr);
+      }
+    }
+    fail(`Command exited with code ${result.status}: ${command} ${args.join(" ")}`);
+  }
+
+  return result;
+}
+
+function readText(filePath) {
+  try {
+    return fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    fail(`Failed to read file: ${filePath}\n${error.message}`);
+  }
+}
+
+function writeText(filePath, content) {
+  try {
+    fs.writeFileSync(filePath, content, "utf8");
+  } catch (error) {
+    fail(`Failed to write file: ${filePath}\n${error.message}`);
+  }
+}
+
+function parseSemver(version) {
+  const match = String(version).trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!match) {
+    return null;
+  }
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function bumpVersion(currentVersion, bumpType) {
+  const parsed = parseSemver(currentVersion);
+  if (!parsed) {
+    fail(`Current version is not valid semver: ${currentVersion}`);
+  }
+  let [major, minor, patch] = parsed;
+
+  if (bumpType === "major") {
+    major += 1;
+    minor = 0;
+    patch = 0;
+  } else if (bumpType === "minor") {
+    minor += 1;
+    patch = 0;
+  } else {
+    patch += 1;
+  }
+
+  return `${major}.${minor}.${patch}`;
+}
+
+function parseVersionCodeFromProperties(content) {
+  const match = String(content).match(/^\s*versionCode\s*=\s*(\d+)\s*$/m);
+  if (!match) {
+    return null;
+  }
+  return Number(match[1]);
+}
+
+function parseVersionNameFromProperties(content) {
+  const match = String(content).match(/^\s*versionName\s*=\s*(\S+)\s*$/m);
+  if (!match) {
+    return null;
+  }
+  return match[1];
+}
+
+function replaceVersionInProperties(content, versionName, versionCode) {
+  let next = String(content);
+  let replacedVersionCode = false;
+  let replacedVersionName = false;
+
+  next = next.replace(/^\s*versionCode\s*=\s*\d+\s*$/m, () => {
+    replacedVersionCode = true;
+    return `versionCode = ${versionCode}`;
+  });
+
+  next = next.replace(/^\s*versionName\s*=\s*\S+\s*$/m, () => {
+    replacedVersionName = true;
+    return `versionName = ${versionName}`;
+  });
+
+  if (!replacedVersionCode || !replacedVersionName) {
+    fail("Could not find versionCode/versionName in version.properties");
+  }
+
+  return next;
+}
+
+function readReleaseVersionFromProperties(filePath) {
+  ensureFileExists(filePath, "Version file");
+  const versionPropertiesText = readText(filePath);
+  const versionName = String(parseVersionNameFromProperties(versionPropertiesText) || "").trim();
+  const versionCode = parseVersionCodeFromProperties(versionPropertiesText);
+
+  if (!parseSemver(versionName)) {
+    fail(`versionName in version.properties is not semver: ${versionName || "(empty)"}`);
+  }
+
+  if (!Number.isInteger(versionCode) || versionCode < 1) {
+    fail("versionCode in version.properties must be an integer >= 1");
+  }
+
+  return {
+    versionPropertiesText,
+    versionName,
+    versionCode,
+  };
+}
+
+function resolvePathMaybeRelative(inputPath) {
+  if (path.isAbsolute(inputPath)) {
+    return inputPath;
+  }
+  return path.resolve(REPO_ROOT, inputPath);
+}
+
+function ensureCleanGit(allowDirty) {
+  const result = run("git", ["status", "--porcelain"], { capture: true });
+  const output = (result.stdout || "").trim();
+  if (output && !allowDirty) {
+    fail(
+      "Git working tree is not clean. Commit or stash changes first, or use --allow-dirty.\n" + output,
+    );
+  }
+}
+
+function ensureCommandInstalled(command, versionArgs = ["--version"]) {
+  const result = run(command, versionArgs, { capture: true, allowFailure: true });
+  if (result.error || result.status !== 0) {
+    fail(`Command not found: ${command}`);
+  }
+}
+
+function ensureGhAuth() {
+  const result = run("gh", ["auth", "status"], {
+    capture: true,
+    allowFailure: true,
+  });
+  if (result.status !== 0) {
+    const stderr = (result.stderr || "").trim();
+    fail(`gh is not authenticated. Run "gh auth login" first.\n${stderr}`);
+  }
+}
+
+function ensureFileExists(filePath, label) {
+  if (!fs.existsSync(filePath)) {
+    fail(`${label} does not exist: ${filePath}`);
+  }
+}
+
+function createReleaseApkTempCopy(sourceApkPath) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "tuka-android-release-"));
+  const tempApkPath = path.join(tempDir, RELEASE_ASSET_NAME);
+  fs.copyFileSync(sourceApkPath, tempApkPath);
+  return {
+    tempDir,
+    tempApkPath,
+    cleanup() {
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    },
+  };
+}
+
+function normalizeRelativePathForGit(filePath) {
+  return path.relative(REPO_ROOT, filePath).replace(/\\/g, "/");
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+
+  ensureCommandInstalled("git");
+  ensureCommandInstalled("node");
+  if (!args.skipRelease) {
+    ensureCommandInstalled("gh");
+  }
+  ensureCleanGit(args.allowDirty);
+  if (!args.skipRelease) {
+    ensureGhAuth();
+  }
+
+  const releaseVersion = readReleaseVersionFromProperties(VERSION_PROPERTIES_PATH);
+  const currentVersion = releaseVersion.versionName;
+  const currentVersionCode = releaseVersion.versionCode;
+  const versionPropertiesText = releaseVersion.versionPropertiesText;
+
+  const nextVersion = args.bumpVersion
+    ? bumpVersion(currentVersion, args.bumpVersion)
+    : currentVersion;
+  const nextVersionCode = currentVersionCode + 1;
+  const tagName = `${TAG_PREFIX}${nextVersion}+code.${nextVersionCode}`;
+  const releaseTitle = `${TAG_PREFIX}${nextVersion}`;
+  const apkPath = resolvePathMaybeRelative(args.apkPath);
+  const notesFilePath = args.notesFile ? resolvePathMaybeRelative(args.notesFile) : null;
+
+  const localTagCheck = run("git", ["rev-parse", "-q", "--verify", `refs/tags/${tagName}`], {
+    capture: true,
+    allowFailure: true,
+  });
+  if (localTagCheck.status === 0) {
+    fail(`Local tag already exists: ${tagName}`);
+  }
+
+  if (notesFilePath) {
+    ensureFileExists(notesFilePath, "Release notes file");
+  }
+
+  log(`Current version: ${currentVersion} (${currentVersionCode})`);
+  log(`Next version: ${nextVersion} (${nextVersionCode})`);
+  log(
+    args.bumpVersion
+      ? `Semantic version bump: ${args.bumpVersion}`
+      : "Semantic version unchanged (versionCode-only release)",
+  );
+  log(`Tag: ${tagName}`);
+  log(`APK source path: ${apkPath}`);
+  log(`APK dist path: ${DIST_APK_PATH}`);
+  log(`Git remote: ${args.remote}`);
+  if (args.skipRelease) {
+    log("GitHub Release creation is disabled (--skip-release)");
+  }
+
+  if (args.dryRun) {
+    log("Dry-run mode enabled. No file writes or commands executed.");
+    return;
+  }
+
+  const nextVersionPropertiesText = replaceVersionInProperties(
+    versionPropertiesText,
+    nextVersion,
+    nextVersionCode,
+  );
+  writeText(VERSION_PROPERTIES_PATH, nextVersionPropertiesText);
+  log("Wrote version updates to version.properties");
+
+  log("Building Android prod release APK...");
+  run("node", ["scripts/run-gradle.js", "assembleProdRelease"], { cwd: NATIVE_DIR });
+  ensureFileExists(apkPath, "Built APK");
+  log("Android prod release APK build completed");
+
+  fs.mkdirSync(DIST_DIR, { recursive: true });
+  fs.copyFileSync(apkPath, DIST_APK_PATH);
+  log(`Copied APK to ${DIST_APK_PATH}`);
+
+  const relativeVersionProperties = normalizeRelativePathForGit(VERSION_PROPERTIES_PATH);
+
+  run("git", ["add", relativeVersionProperties], { cwd: REPO_ROOT });
+  run("git", ["commit", "-m", `chore(android): release ${tagName}`], { cwd: REPO_ROOT });
+  run("git", ["tag", tagName], { cwd: REPO_ROOT });
+  log("Created commit and tag");
+
+  run("git", ["push", args.remote, "HEAD"], { cwd: REPO_ROOT });
+  run("git", ["push", args.remote, tagName], { cwd: REPO_ROOT });
+  log("Pushed commit and tag");
+
+  if (args.skipRelease) {
+    return;
+  }
+
+  const tempCopy = createReleaseApkTempCopy(DIST_APK_PATH);
+  try {
+    const ghArgs = ["release", "create", tagName, tempCopy.tempApkPath, "--title", releaseTitle];
+    if (notesFilePath) {
+      ghArgs.push("--notes-file", notesFilePath);
+    } else {
+      ghArgs.push("--generate-notes");
+    }
+    run("gh", ghArgs, { cwd: REPO_ROOT });
+    log(`GitHub Release created: ${tagName} (asset: ${RELEASE_ASSET_NAME})`);
+  } finally {
+    tempCopy.cleanup();
+  }
+}
+
+main();

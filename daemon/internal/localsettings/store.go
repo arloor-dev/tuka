@@ -5,7 +5,9 @@ package localsettings
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +65,36 @@ type ContextConfig struct {
 	EventRetentionSize int     `json:"eventRetentionSize,omitempty"`
 }
 
+// RemoteAccessConfig configures optional remote Web/Android access to tukad.
+type RemoteAccessConfig struct {
+	Enabled        bool     `json:"enabled"`
+	Addr           string   `json:"addr,omitempty"`
+	Token          string   `json:"token,omitempty"`
+	PublicBaseURL  string   `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
+}
+
+// RemoteAccessView is the redacted view of RemoteAccessConfig returned to UI.
+type RemoteAccessView struct {
+	Enabled        bool     `json:"enabled"`
+	Addr           string   `json:"addr"`
+	HasToken       bool     `json:"hasToken"`
+	TokenMasked    string   `json:"tokenMasked,omitempty"`
+	PublicBaseURL  string   `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins []string `json:"allowedOrigins"`
+}
+
+// RemoteAccessUpdateRequest updates remote access settings via PUT /api/chat/settings.
+type RemoteAccessUpdateRequest struct {
+	Enabled           *bool    `json:"enabled,omitempty"`
+	Addr              *string  `json:"addr,omitempty"`
+	PublicBaseURL     *string  `json:"publicBaseUrl,omitempty"`
+	AllowedOrigins    []string `json:"allowedOrigins,omitempty"`
+	HasAllowedOrigins bool     `json:"hasAllowedOrigins,omitempty"`
+}
+
+const DefaultRemoteAddr = "127.0.0.1:18789"
+
 // FileConfig is the full local configuration stored in <data_dir>/config.json.
 type FileConfig struct {
 	DefaultModel string          `json:"defaultModel,omitempty"`
@@ -72,9 +104,10 @@ type FileConfig struct {
 	Grok         ProviderConfig  `json:"grok,omitempty"`
 	Gemini       ProviderConfig  `json:"gemini,omitempty"`
 	Feishu       FeishuConfig    `json:"feishu,omitempty"`
-	Memory       MemoryConfig    `json:"memory,omitempty"`
-	Context      ContextConfig   `json:"context,omitempty"`
-	Telemetry    TelemetryConfig `json:"telemetry,omitempty"`
+	Memory       MemoryConfig       `json:"memory,omitempty"`
+	Context      ContextConfig      `json:"context,omitempty"`
+	Telemetry    TelemetryConfig    `json:"telemetry,omitempty"`
+	RemoteAccess RemoteAccessConfig `json:"remoteAccess,omitempty"`
 
 	GoogleAIStudio    ProviderConfig `json:"googleAiStudio,omitempty"`
 	UseGoogleAIStudio bool           `json:"useGoogleAiStudio,omitempty"`
@@ -113,9 +146,10 @@ type PublicView struct {
 	Grok         ProviderView    `json:"grok"`
 	Gemini       ProviderView    `json:"gemini"`
 	Feishu       FeishuView      `json:"feishu"`
-	Memory       MemoryConfig    `json:"memory"`
-	Context      ContextConfig   `json:"context"`
-	Telemetry    TelemetryConfig `json:"telemetry"`
+	Memory       MemoryConfig     `json:"memory"`
+	Context      ContextConfig    `json:"context"`
+	Telemetry    TelemetryConfig  `json:"telemetry"`
+	RemoteAccess RemoteAccessView `json:"remoteAccess"`
 
 	GoogleAIStudio    ProviderView `json:"googleAiStudio"`
 	UseGoogleAIStudio bool         `json:"useGoogleAiStudio"`
@@ -132,8 +166,9 @@ type UpdateRequest struct {
 	Grok         *ProviderUpdateRequest `json:"grok,omitempty"`
 	Gemini       *ProviderUpdateRequest `json:"gemini,omitempty"`
 	Feishu       *FeishuUpdateRequest   `json:"feishu,omitempty"`
-	Memory       *MemoryConfig          `json:"memory,omitempty"`
-	Context      *ContextConfig         `json:"context,omitempty"`
+	Memory       *MemoryConfig              `json:"memory,omitempty"`
+	Context      *ContextConfig             `json:"context,omitempty"`
+	RemoteAccess *RemoteAccessUpdateRequest `json:"remoteAccess,omitempty"`
 
 	GoogleAIStudio    *ProviderUpdateRequest `json:"googleAiStudio,omitempty"`
 	UseGoogleAIStudio *bool                  `json:"useGoogleAiStudio,omitempty"`
@@ -297,6 +332,14 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	if telemetryView.APIKey != "" {
 		telemetryView.APIKey = maskSecret(telemetryView.APIKey)
 	}
+	remoteAddr := strings.TrimSpace(cfg.RemoteAccess.Addr)
+	if remoteAddr == "" {
+		remoteAddr = DefaultRemoteAddr
+	}
+	remoteOrigins := cfg.RemoteAccess.AllowedOrigins
+	if remoteOrigins == nil {
+		remoteOrigins = []string{}
+	}
 	return PublicView{
 		DefaultModel: defaultModel,
 		WorkspaceDir: workspace,
@@ -315,6 +358,14 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 		Memory:    cfg.Memory,
 		Context:   cfg.Context,
 		Telemetry: telemetryView,
+		RemoteAccess: RemoteAccessView{
+			Enabled:        cfg.RemoteAccess.Enabled,
+			Addr:           remoteAddr,
+			HasToken:       strings.TrimSpace(cfg.RemoteAccess.Token) != "",
+			TokenMasked:    maskSecret(cfg.RemoteAccess.Token),
+			PublicBaseURL:  strings.TrimSpace(cfg.RemoteAccess.PublicBaseURL),
+			AllowedOrigins: remoteOrigins,
+		},
 
 		GoogleAIStudio:    redactProvider(cfg.GoogleAIStudio),
 		UseGoogleAIStudio: cfg.UseGoogleAIStudio,
@@ -387,10 +438,113 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 			restartRequired = true
 		}
 	}
+	if req.RemoteAccess != nil {
+		applyRemoteAccessUpdate(&cfg.RemoteAccess, *req.RemoteAccess)
+		if cfg.RemoteAccess.Enabled && len(strings.TrimSpace(cfg.RemoteAccess.Token)) < 32 {
+			cfg.RemoteAccess.Token = generateRandomTokenHex(32)
+		}
+	}
 	if err := SaveFile(s.configPath, cfg); err != nil {
 		return false, err
 	}
 	return restartRequired, nil
+}
+
+// RemoteAccess returns the current RemoteAccessConfig (with default addr applied).
+func (s *Store) RemoteAccess(ctx context.Context) (RemoteAccessConfig, error) {
+	cfg, err := s.Load(ctx)
+	if err != nil {
+		return RemoteAccessConfig{}, err
+	}
+	if strings.TrimSpace(cfg.RemoteAccess.Addr) == "" {
+		cfg.RemoteAccess.Addr = DefaultRemoteAddr
+	}
+	return cfg.RemoteAccess, nil
+}
+
+// EnsureRemoteToken guarantees a persistent >=32-byte hex remote token exists in config.json.
+func (s *Store) EnsureRemoteToken(ctx context.Context) (RemoteAccessConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := LoadFile(s.configPath)
+	if err != nil {
+		return RemoteAccessConfig{}, err
+	}
+	changed := false
+	if strings.TrimSpace(cfg.RemoteAccess.Addr) == "" {
+		cfg.RemoteAccess.Addr = DefaultRemoteAddr
+		changed = true
+	}
+	if len(strings.TrimSpace(cfg.RemoteAccess.Token)) < 32 {
+		cfg.RemoteAccess.Token = generateRandomTokenHex(32)
+		changed = true
+	}
+	if changed {
+		if err := SaveFile(s.configPath, cfg); err != nil {
+			return RemoteAccessConfig{}, err
+		}
+	}
+	return cfg.RemoteAccess, nil
+}
+
+// RotateRemoteToken replaces the persisted remote access token with a fresh random value.
+func (s *Store) RotateRemoteToken(ctx context.Context) (RemoteAccessConfig, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := LoadFile(s.configPath)
+	if err != nil {
+		return RemoteAccessConfig{}, err
+	}
+	if strings.TrimSpace(cfg.RemoteAccess.Addr) == "" {
+		cfg.RemoteAccess.Addr = DefaultRemoteAddr
+	}
+	cfg.RemoteAccess.Token = generateRandomTokenHex(32)
+	if err := SaveFile(s.configPath, cfg); err != nil {
+		return RemoteAccessConfig{}, err
+	}
+	return cfg.RemoteAccess, nil
+}
+
+func applyRemoteAccessUpdate(dst *RemoteAccessConfig, patch RemoteAccessUpdateRequest) bool {
+	changed := false
+	if patch.Enabled != nil && *patch.Enabled != dst.Enabled {
+		dst.Enabled = *patch.Enabled
+		changed = true
+	}
+	if patch.Addr != nil {
+		val := strings.TrimSpace(*patch.Addr)
+		if val == "" {
+			val = DefaultRemoteAddr
+		}
+		if val != dst.Addr {
+			dst.Addr = val
+			changed = true
+		}
+	}
+	if patch.PublicBaseURL != nil {
+		val := strings.TrimRight(strings.TrimSpace(*patch.PublicBaseURL), "/")
+		if val != dst.PublicBaseURL {
+			dst.PublicBaseURL = val
+			changed = true
+		}
+	}
+	if patch.HasAllowedOrigins || patch.AllowedOrigins != nil {
+		cleaned := make([]string, 0, len(patch.AllowedOrigins))
+		for _, o := range patch.AllowedOrigins {
+			if trimmed := strings.TrimRight(strings.TrimSpace(o), "/"); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		dst.AllowedOrigins = cleaned
+		changed = true
+	}
+	return changed
+}
+
+func generateRandomTokenHex(numBytes int) string {
+	b := make([]byte, numBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // DefaultModel implements feishu.DefaultModelResolver.

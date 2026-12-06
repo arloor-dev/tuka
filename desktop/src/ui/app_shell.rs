@@ -25,6 +25,7 @@ use crate::ui::image_viewer::{
 };
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
 use crate::ui::preferences::DesktopPreferences;
+use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
 use crate::ui::selectable_text::{begin_render_frame, selectable_text};
 use crate::ui::settings_view::*;
@@ -234,6 +235,10 @@ pub struct TukaApp {
     memory_saving: bool,
     memory_request: u64,
     allow_unbound_dm_draft: bool,
+    remote_status: RemoteRuntimeStatus,
+    remote_enabled_draft: bool,
+    remote_revealed: Option<RemoteTokenReveal>,
+    remote_qr_image: Option<std::sync::Arc<gpui::Image>>,
 
     // Inputs
     search_input: Entity<InputState>,
@@ -453,6 +458,10 @@ impl TukaApp {
             memory_saving: false,
             memory_request: 0,
             allow_unbound_dm_draft: false,
+            remote_status: RemoteRuntimeStatus::default(),
+            remote_enabled_draft: false,
+            remote_revealed: None,
+            remote_qr_image: None,
             search_input,
             composer_input,
             settings_inputs,
@@ -980,10 +989,11 @@ impl TukaApp {
                     let s = api.get_settings().await?;
                     let f_stat = api.get_feishu_status().await.unwrap_or_default();
                     let f_bind = api.get_feishu_bind().await.unwrap_or_default();
-                    Ok::<_, anyhow::Error>((s, f_stat, f_bind))
+                    let r_stat = api.get_remote_status().await.unwrap_or_default();
+                    Ok::<_, anyhow::Error>((s, f_stat, f_bind, r_stat))
                 })
                 .await;
-            if let Ok(Ok((settings, f_stat, f_bind))) = res {
+            if let Ok(Ok((settings, f_stat, f_bind, r_stat))) = res {
                 let _ = this.update_in(cx, |this, window, cx| {
                     if !this.settings_inputs.models_dirty(&this.settings, cx) {
                         this.settings_inputs.hydrate_models(&settings, window, cx);
@@ -994,9 +1004,16 @@ impl TukaApp {
                         this.settings_inputs.hydrate_feishu(&settings, window, cx);
                         this.allow_unbound_dm_draft = settings.feishu.allow_unbound_dm;
                     }
+                    if !this.settings_inputs.remote_dirty(&this.settings, cx)
+                        && this.remote_enabled_draft == this.settings.remote_access.enabled
+                    {
+                        this.settings_inputs.hydrate_remote(&settings, window, cx);
+                        this.remote_enabled_draft = settings.remote_access.enabled;
+                    }
                     this.settings = settings;
                     this.feishu_status = f_stat;
                     this.feishu_bind = f_bind;
+                    this.remote_status = r_stat;
                     cx.notify();
                 });
             }
@@ -1174,6 +1191,13 @@ impl TukaApp {
                                 .unwrap_or("")
                                 .to_string();
                             this.feishu_status = FeishuRuntimeStatus { state, error: err };
+                        }
+                        "remote_status" => {
+                            if let Ok(status) =
+                                serde_json::from_value::<RemoteRuntimeStatus>(evt.payload.clone())
+                            {
+                                this.remote_status = status;
+                            }
                         }
                         "feishu_bind_request" => {
                             let code = evt
@@ -1375,6 +1399,10 @@ impl TukaApp {
                     || self.gemini_mode_draft.is_some()
                     || !self.keys_to_clear.is_empty()
             }
+            SettingsTab::RemoteAccess => {
+                self.settings_inputs.remote_dirty(&self.settings, cx)
+                    || self.remote_enabled_draft != self.settings.remote_access.enabled
+            }
             SettingsTab::Feishu => {
                 self.settings_inputs.feishu_dirty(&self.settings, cx)
                     || self.allow_unbound_dm_draft != self.settings.feishu.allow_unbound_dm
@@ -1446,6 +1474,11 @@ impl TukaApp {
                 self.keys_to_clear.clear();
                 self.settings_inputs
                     .hydrate_models(&self.settings, window, cx);
+            }
+            SettingsTab::RemoteAccess => {
+                self.remote_enabled_draft = self.settings.remote_access.enabled;
+                self.settings_inputs
+                    .hydrate_remote(&self.settings, window, cx);
             }
             SettingsTab::Feishu => {
                 self.allow_unbound_dm_draft = self.settings.feishu.allow_unbound_dm;
@@ -3254,6 +3287,88 @@ impl TukaApp {
         self.apply_settings_update(payload, window, cx);
     }
 
+    fn save_remote_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let addr = self
+            .settings_inputs
+            .remote_addr
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let public_base_url = self
+            .settings_inputs
+            .remote_public_url
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let origins: Vec<String> = self
+            .settings_inputs
+            .remote_allowed_origins
+            .read(cx)
+            .value()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let payload = json!({
+            "remoteAccess": {
+                "enabled": self.remote_enabled_draft,
+                "addr": addr,
+                "publicBaseUrl": public_base_url,
+                "allowedOrigins": origins,
+                "hasAllowedOrigins": true,
+            }
+        });
+        self.apply_settings_update(payload, window, cx);
+    }
+
+    fn fetch_remote_pairing(
+        &mut self,
+        rotate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    if rotate {
+                        api.rotate_remote_token().await
+                    } else {
+                        api.reveal_remote_token().await
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(Ok(info)) => {
+                    let qr = encode_qr(&info.connect_url).map(|m| m.to_gpui_image(5));
+                    this.remote_revealed = Some(info);
+                    this.remote_qr_image = qr;
+                    this.refresh_settings_and_feishu(window, cx);
+                    this.set_banner(
+                        if rotate {
+                            "已重置远程访问 Token，旧设备将立即失效"
+                        } else {
+                            "已生成配对二维码"
+                        },
+                        false,
+                        cx,
+                    );
+                }
+                Ok(Err(err)) => {
+                    this.set_banner(format!("获取远程凭据失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.set_banner(format!("获取远程凭据失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_settings_update(
         &mut self,
         payload: serde_json::Value,
@@ -3265,6 +3380,7 @@ impl TukaApp {
         }
         let saved_models = payload.get("defaultModel").is_some();
         let saved_feishu = payload.get("feishu").is_some();
+        let saved_remote = payload.get("remoteAccess").is_some();
         self.settings_saving = true;
         self.focus_handle.focus(window, cx);
         self.set_banner("正在保存设置…", false, cx);
@@ -3305,6 +3421,12 @@ impl TukaApp {
                         if saved_feishu {
                             this.settings_inputs.hydrate_feishu(&updated, window, cx);
                             this.allow_unbound_dm_draft = updated.feishu.allow_unbound_dm;
+                        }
+                        if saved_remote {
+                            this.settings_inputs.hydrate_remote(&updated, window, cx);
+                            this.remote_enabled_draft = updated.remote_access.enabled;
+                            this.remote_revealed = None;
+                            this.remote_qr_image = None;
                         }
                         this.settings = updated;
                         this.refresh_models(cx);
@@ -10466,6 +10588,32 @@ impl TukaApp {
                         }
                     })
                     .detach();
+                },
+            ),
+            SettingsTab::RemoteAccess => render_remote_panel(
+                &self.settings,
+                &self.remote_status,
+                &self.settings_inputs,
+                self.remote_enabled_draft,
+                self.remote_revealed.as_ref(),
+                self.remote_qr_image.clone(),
+                self.settings_saving,
+                cx,
+                |this, checked, _, cx| {
+                    this.remote_enabled_draft = checked;
+                    cx.notify();
+                },
+                |this, window, cx| this.save_remote_settings(window, cx),
+                |this, window, cx| this.fetch_remote_pairing(false, window, cx),
+                |this, _, cx| {
+                    this.remote_revealed = None;
+                    this.remote_qr_image = None;
+                    cx.notify();
+                },
+                |this, window, cx| this.fetch_remote_pairing(true, window, cx),
+                |this, text, label, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    this.set_banner(label, false, cx);
                 },
             ),
             SettingsTab::Feishu => render_feishu_panel(

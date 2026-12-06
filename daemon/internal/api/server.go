@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -99,6 +98,10 @@ type Config struct {
 	WorkspaceDir         string
 	Projects             *workspace.Store
 	WorkspaceLoader      workspace.Loader
+	// SubagentRunDirs lists durable automation run directories (browser-runs,
+	// computer-runs) whose <session>/<run>/screenshots/{shot-,crop-}* images may
+	// be read via /api/chat/workspace/file using os.OpenInRoot.
+	SubagentRunDirs      []string
 	// Media stores locally uploaded images and documents content-addressed on disk.
 	Media *localmedia.Store
 	// Settings manages local config.json and dynamic preferences (default_model).
@@ -125,6 +128,9 @@ type Config struct {
 	FeishuBind *feishubind.Service
 	Schedules  scheduleAPI
 	Images     ImageFetcher
+	Version    string
+	Headless   bool
+	Remote     RemoteController
 }
 
 type scheduleAPI interface {
@@ -143,12 +149,19 @@ type ModelRuntime struct {
 }
 
 type Server struct {
-	cfg                Config
-	internalAPIKeyHash [sha256.Size]byte
-	handler            http.Handler
-	turns              sessionTurnLocks
-	runs               runRegistry
-	admit              *runAdmission
+	cfg                  Config
+	internalAPIKeyHash   [sha256.Size]byte
+	ticketSalt           [32]byte
+	staticAllowedOrigins map[string]struct{}
+	remoteMu             sync.RWMutex
+	remoteAPIKeyHash     [sha256.Size]byte
+	hasRemoteAPIKey      bool
+	remoteAllowedOrigins map[string]struct{}
+	handler              http.Handler
+	remoteHandler        http.Handler
+	turns                sessionTurnLocks
+	runs                 runRegistry
+	admit                *runAdmission
 }
 
 type runAdmission struct {
@@ -368,11 +381,26 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	internalAPIKeyHash := sha256.Sum256([]byte(internalAPIKey))
 	cfg.InternalAPIKey = ""
+	staticOrigins := make(map[string]struct{}, len(cfg.AllowedOrigins))
+	for _, origin := range cfg.AllowedOrigins {
+		if cleaned := strings.TrimRight(strings.TrimSpace(origin), "/"); cleaned != "" {
+			staticOrigins[cleaned] = struct{}{}
+		}
+	}
 	server := &Server{
-		cfg: cfg, internalAPIKeyHash: internalAPIKeyHash,
-		admit: newRunAdmission(cfg.MaxConcurrentRuns, cfg.RunStartsPerMinute),
+		cfg:                  cfg,
+		internalAPIKeyHash:   internalAPIKeyHash,
+		ticketSalt:           newTicketSalt(),
+		staticAllowedOrigins: staticOrigins,
+		remoteAllowedOrigins: make(map[string]struct{}),
+		admit:                newRunAdmission(cfg.MaxConcurrentRuns, cfg.RunStartsPerMinute),
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/chat/capabilities", server.getCapabilities)
+	mux.HandleFunc("GET /api/chat/remote/status", server.getRemoteStatus)
+	mux.HandleFunc("POST /api/chat/remote/token/reveal", server.revealRemoteToken)
+	mux.HandleFunc("POST /api/chat/remote/token/rotate", server.rotateRemoteToken)
+	mux.HandleFunc("POST /api/chat/media-ticket", server.issueMediaTicket)
 	mux.HandleFunc("GET /api/chat/events", server.streamGlobalEvents)
 	mux.HandleFunc("GET /api/chat/models", server.listModels)
 	mux.HandleFunc("GET /api/chat/projects", server.projects)
@@ -380,12 +408,15 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("PUT /api/chat/projects/{projectID}", server.projects)
 	mux.HandleFunc("DELETE /api/chat/projects/{projectID}", server.projects)
 	mux.HandleFunc("GET /api/chat/workspace", server.workspaceContext)
+	mux.HandleFunc("GET /api/chat/workspace/file", server.serveWorkspaceFile)
+	mux.HandleFunc("HEAD /api/chat/workspace/file", server.serveWorkspaceFile)
 	mux.HandleFunc("GET /api/chat/workspace/git", server.workspaceGitStatus)
 	mux.HandleFunc("GET /api/chat/workspace/diff", server.workspaceGitDiff)
 	mux.HandleFunc("GET /api/chat/settings", server.getSettings)
 	mux.HandleFunc("PUT /api/chat/settings", server.updateSettings)
 	mux.HandleFunc("POST /api/chat/media", server.uploadMedia)
 	mux.HandleFunc("GET /api/chat/media/{id}", server.serveMedia)
+	mux.HandleFunc("HEAD /api/chat/media/{id}", server.serveMedia)
 	mux.HandleFunc("GET /api/chat/memories", server.memories)
 	mux.HandleFunc("GET /api/chat/memories/search", server.memories)
 	mux.HandleFunc("GET /api/chat/memories/files/{path...}", server.memories)
@@ -422,7 +453,13 @@ func NewServer(cfg Config) (*Server, error) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "app": cfg.AppName})
 	})
 	server.handler = server.withHeaders(server.withInternalAuthentication(mux))
+	server.remoteHandler = server.withHeaders(server.withRemoteAuthentication(mux))
 	return server, nil
+}
+
+// SetRemoteController attaches a live RemoteController after server construction.
+func (s *Server) SetRemoteController(ctrl RemoteController) {
+	s.cfg.Remote = ctrl
 }
 
 func (s *Server) withInternalAuthentication(next http.Handler) http.Handler {
@@ -431,23 +468,15 @@ func (s *Server) withInternalAuthentication(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		var token string
-		parts := strings.Fields(r.Header.Get("Authorization"))
-		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-			token = parts[1]
-		} else if strings.HasPrefix(r.URL.Path, "/api/chat/media/") || r.URL.Path == "/api/chat/image_proxy" {
-			token = strings.TrimSpace(r.URL.Query().Get("token"))
-		}
-		if token == "" {
+		if !s.authenticateRequest(r, s.internalAPIKeyHash) {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "缺少有效的内部凭据")
 			return
 		}
-		providedHash := sha256.Sum256([]byte(token))
-		if subtle.ConstantTimeCompare(providedHash[:], s.internalAPIKeyHash[:]) != 1 {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "缺少有效的内部凭据")
-			return
+		scope := ScopeLocalAdmin
+		if s.cfg.Headless {
+			scope = ScopeRemoteClient
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(WithAuthScope(r.Context(), scope)))
 	})
 }
 
@@ -456,19 +485,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 }
 
 func (s *Server) withHeaders(next http.Handler) http.Handler {
-	allowed := make(map[string]struct{}, len(s.cfg.AllowedOrigins))
-	for _, origin := range s.cfg.AllowedOrigins {
-		allowed[strings.TrimSpace(origin)] = struct{}{}
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if origin := r.Header.Get("Origin"); origin != "" {
-			if _, ok := allowed[origin]; ok {
+			if s.isOriginAllowed(origin) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, "+s.cfg.UserHeader)
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag")
+				if strings.EqualFold(r.Header.Get("Access-Control-Request-Private-Network"), "true") {
+					w.Header().Set("Access-Control-Allow-Private-Network", "true")
+				}
 			}
 		}
 		if r.Method == http.MethodOptions {

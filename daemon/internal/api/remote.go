@@ -1,0 +1,321 @@
+package api
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+
+	"github.com/arloor/tuka/daemon/internal/localsettings"
+)
+
+// AuthScope distinguishes requests arriving via the local sidecar listener from
+// requests arriving via the optional remote listener.
+type AuthScope string
+
+const (
+	ScopeLocalAdmin   AuthScope = "local_admin"
+	ScopeRemoteClient AuthScope = "remote_client"
+)
+
+type authScopeContextKey struct{}
+
+// WithAuthScope attaches an AuthScope to a request context.
+func WithAuthScope(ctx context.Context, scope AuthScope) context.Context {
+	return context.WithValue(ctx, authScopeContextKey{}, scope)
+}
+
+// AuthScopeFromContext returns the AuthScope for the request (defaulting to ScopeLocalAdmin).
+func AuthScopeFromContext(ctx context.Context) AuthScope {
+	if v, ok := ctx.Value(authScopeContextKey{}).(AuthScope); ok && v != "" {
+		return v
+	}
+	return ScopeLocalAdmin
+}
+
+// RemoteStatus describes the live state of the optional remote HTTP listener.
+type RemoteStatus struct {
+	State         string `json:"state"` // "disabled" | "listening" | "error"
+	Enabled       bool   `json:"enabled"`
+	Addr          string `json:"addr"`
+	BoundAddr     string `json:"boundAddr,omitempty"`
+	PublicBaseURL string `json:"publicBaseUrl,omitempty"`
+	LastError     string `json:"lastError,omitempty"`
+}
+
+// RemoteController bridges API remote endpoints with the harness RemoteListenerManager.
+type RemoteController interface {
+	Status() RemoteStatus
+	Apply(ctx context.Context, cfg localsettings.RemoteAccessConfig) RemoteStatus
+}
+
+// BuildConnectURI builds a standard pairing URI for QR / copy-paste import by Web and Android clients.
+func BuildConnectURI(baseURL, token, name string) string {
+	q := url.Values{}
+	q.Set("v", "1")
+	q.Set("url", strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+	q.Set("token", strings.TrimSpace(token))
+	if trimmedName := strings.TrimSpace(name); trimmedName != "" {
+		q.Set("name", trimmedName)
+	}
+	return "tuka://connect?" + q.Encode()
+}
+
+// RemoteHandler returns an http.Handler for the optional remote listener.
+// Requests handled here authenticate against the hot-swappable remote token
+// (or a short-lived read-only media ticket derived from it) and execute under ScopeRemoteClient.
+func (s *Server) RemoteHandler() http.Handler {
+	return s.remoteHandler
+}
+
+// SetRemoteRuntime updates the remote listener's active token and CORS allowlist.
+func (s *Server) SetRemoteRuntime(token string, allowedOrigins []string) {
+	s.remoteMu.Lock()
+	defer s.remoteMu.Unlock()
+	trimmed := strings.TrimSpace(token)
+	if len(trimmed) >= MinimumInternalAPIKeyBytes {
+		s.remoteAPIKeyHash = sha256.Sum256([]byte(trimmed))
+		s.hasRemoteAPIKey = true
+	} else {
+		s.remoteAPIKeyHash = [sha256.Size]byte{}
+		s.hasRemoteAPIKey = false
+	}
+	origins := make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		if cleaned := strings.TrimRight(strings.TrimSpace(o), "/"); cleaned != "" {
+			origins[cleaned] = struct{}{}
+		}
+	}
+	s.remoteAllowedOrigins = origins
+}
+
+func (s *Server) currentRemoteKeyHash() ([sha256.Size]byte, bool) {
+	s.remoteMu.RLock()
+	defer s.remoteMu.RUnlock()
+	return s.remoteAPIKeyHash, s.hasRemoteAPIKey
+}
+
+func (s *Server) isOriginAllowed(origin string) bool {
+	cleaned := strings.TrimRight(strings.TrimSpace(origin), "/")
+	if cleaned == "" {
+		return false
+	}
+	if _, ok := s.staticAllowedOrigins[cleaned]; ok {
+		return true
+	}
+	s.remoteMu.RLock()
+	_, ok := s.remoteAllowedOrigins[cleaned]
+	s.remoteMu.RUnlock()
+	if ok {
+		return true
+	}
+	// Always allow loopback origins for local Web development / same-host Web UI.
+	parsed, err := url.Parse(cleaned)
+	if err != nil {
+		return false
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func (s *Server) requireLocalAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if AuthScopeFromContext(r.Context()) != ScopeLocalAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "该操作仅允许在本机桌面端执行")
+		return false
+	}
+	return true
+}
+
+func (s *Server) withRemoteAuthentication(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.Method == http.MethodOptions {
+			next.ServeHTTP(w, r)
+			return
+		}
+		remoteHash, ok := s.currentRemoteKeyHash()
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "远程访问凭据未配置")
+			return
+		}
+		if s.authenticateRequest(r, remoteHash) {
+			next.ServeHTTP(w, r.WithContext(WithAuthScope(r.Context(), ScopeRemoteClient)))
+			return
+		}
+		writeError(w, http.StatusUnauthorized, "unauthorized", "缺少有效的访问凭据")
+	})
+}
+
+func (s *Server) authenticateRequest(r *http.Request, keyHash [sha256.Size]byte) bool {
+	parts := strings.Fields(r.Header.Get("Authorization"))
+	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		providedHash := sha256.Sum256([]byte(parts[1]))
+		return subtle.ConstantTimeCompare(providedHash[:], keyHash[:]) == 1
+	}
+	if isReadOnlyMediaRequest(r) {
+		if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+			return s.verifyMediaTicket(ticket, keyHash)
+		}
+		if token := strings.TrimSpace(r.URL.Query().Get("token")); token != "" {
+			providedHash := sha256.Sum256([]byte(token))
+			return subtle.ConstantTimeCompare(providedHash[:], keyHash[:]) == 1
+		}
+	}
+	return false
+}
+
+func isReadOnlyMediaRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return strings.HasPrefix(r.URL.Path, "/api/chat/media/") ||
+		r.URL.Path == "/api/chat/image_proxy" ||
+		r.URL.Path == "/api/chat/workspace/file"
+}
+
+func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.userID(w, r); !ok {
+		return
+	}
+	mode := "desktop"
+	if s.cfg.Headless {
+		mode = "headless"
+	}
+	version := strings.TrimSpace(s.cfg.Version)
+	if version == "" {
+		version = "dev"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app":     s.cfg.AppName,
+		"version": version,
+		"mode":    mode,
+		"features": map[string]bool{
+			"projects":        s.cfg.Projects != nil,
+			"workspaceFiles":  true,
+			"git":             true,
+			"browserAgent":    len(s.cfg.BrowserTasks) > 0,
+			"computerAgent":   len(s.cfg.ComputerTasks) > 0,
+			"askUser":         s.cfg.Questions != nil,
+			"steer":           s.cfg.Steer != nil,
+			"memories":        s.cfg.Memories != nil,
+			"schedules":       s.cfg.Schedules != nil,
+			"feishu":          s.cfg.FeishuBind != nil,
+			"mediaThumbnails": s.cfg.Media != nil,
+			"mediaTickets":    true,
+		},
+	})
+}
+
+func (s *Server) getRemoteStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalAdmin(w, r) {
+		return
+	}
+	if _, ok := s.userID(w, r); !ok {
+		return
+	}
+	status := RemoteStatus{
+		State: "disabled",
+		Addr:  localsettings.DefaultRemoteAddr,
+	}
+	if s.cfg.Remote != nil {
+		status = s.cfg.Remote.Status()
+	} else if s.cfg.Settings != nil {
+		if cfg, err := s.cfg.Settings.RemoteAccess(r.Context()); err == nil {
+			status.Enabled = cfg.Enabled
+			status.Addr = cfg.Addr
+			status.PublicBaseURL = cfg.PublicBaseURL
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"remote": status})
+}
+
+func (s *Server) revealRemoteToken(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalAdmin(w, r) {
+		return
+	}
+	if _, ok := s.userID(w, r); !ok {
+		return
+	}
+	if s.cfg.Settings == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
+		return
+	}
+	cfg, err := s.cfg.Settings.EnsureRemoteToken(r.Context())
+	if err != nil {
+		s.internalError(w, "ensure remote token", err)
+		return
+	}
+	if s.cfg.Remote != nil && cfg.Enabled {
+		s.cfg.Remote.Apply(r.Context(), cfg)
+	}
+	baseURL := effectiveRemoteBaseURL(cfg, s.cfg.Remote)
+	hostName, _ := os.Hostname()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":         cfg.Token,
+		"addr":          cfg.Addr,
+		"publicBaseUrl": cfg.PublicBaseURL,
+		"baseUrl":       baseURL,
+		"connectUrl":    BuildConnectURI(baseURL, cfg.Token, hostName),
+	})
+}
+
+func (s *Server) rotateRemoteToken(w http.ResponseWriter, r *http.Request) {
+	if !s.requireLocalAdmin(w, r) {
+		return
+	}
+	if _, ok := s.userID(w, r); !ok {
+		return
+	}
+	if s.cfg.Settings == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
+		return
+	}
+	cfg, err := s.cfg.Settings.RotateRemoteToken(r.Context())
+	if err != nil {
+		s.internalError(w, "rotate remote token", err)
+		return
+	}
+	if s.cfg.Remote != nil {
+		s.cfg.Remote.Apply(r.Context(), cfg)
+	} else {
+		s.SetRemoteRuntime(cfg.Token, cfg.AllowedOrigins)
+	}
+	baseURL := effectiveRemoteBaseURL(cfg, s.cfg.Remote)
+	hostName, _ := os.Hostname()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":         cfg.Token,
+		"addr":          cfg.Addr,
+		"publicBaseUrl": cfg.PublicBaseURL,
+		"baseUrl":       baseURL,
+		"connectUrl":    BuildConnectURI(baseURL, cfg.Token, hostName),
+	})
+}
+
+func effectiveRemoteBaseURL(cfg localsettings.RemoteAccessConfig, controller RemoteController) string {
+	if pub := strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"); pub != "" {
+		return pub
+	}
+	addr := strings.TrimSpace(cfg.Addr)
+	if controller != nil {
+		if bound := strings.TrimSpace(controller.Status().BoundAddr); bound != "" {
+			addr = bound
+		}
+	}
+	if addr == "" {
+		addr = localsettings.DefaultRemoteAddr
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err == nil {
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
+		addr = net.JoinHostPort(host, port)
+	}
+	return "http://" + addr
+}

@@ -1,0 +1,37 @@
+# VCS and metadata
+.git/
+.gitignore
+
+# Build artifacts
+target/**
+!target/x86_64-unknown-linux-gnu/
+!target/x86_64-unknown-linux-gnu/release/
+!target/x86_64-unknown-linux-gnu/release/stock-api
+debug/
+release/
+coverage/
+
+# Local env and secrets
+.env
+.env.*
+*.secret.yaml
+secrets/
+.kube/
+kubeconfig*
+*.key
+*.crt
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp
+
+# Docker files themselves
+Dockerfile*
+.dockerignore
+
+# Logs
+*.log

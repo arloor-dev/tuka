@@ -2,6 +2,16 @@
 /daemon/tukad
 /daemon/tukad.exe
 /desktop/target
+/android-bff/target
+/android/build
+/android/app/build
+/android/.gradle
+/android/.kotlin
+/android/dist
+/android/local.properties
+/web/node_modules
+/web/.react-router
+/web/build
 /computer-use/windows/target
 /computer-use/macos/.build
 /computer-use/bin

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"google.golang.org/adk/v2/agent"
@@ -47,6 +48,8 @@ type Config struct {
 	Limits     LimitsConfig
 	ConfigPath string
 	DataDir    string
+	Version    string
+	Headless   bool
 
 	Telemetry  *telemetry.Telemetry
 	HTTPClient *http.Client
@@ -126,6 +129,7 @@ type HTTPConfig struct {
 	DefaultUserID  string
 	AllowedOrigins []string
 	DefaultModel   string
+	RemoteAccess   localsettings.RemoteAccessConfig
 }
 
 type FeishuConfig struct {
@@ -149,10 +153,18 @@ func (c *Config) applyDefaults() {
 		c.AgentName = agentapp.Name
 	}
 	if c.Description == "" {
-		c.Description = agentapp.DefaultDescription
+		if c.Headless {
+			c.Description = agentapp.HeadlessDescription
+		} else {
+			c.Description = agentapp.DefaultDescription
+		}
 	}
 	if c.Instruction == "" {
-		c.Instruction = agentapp.DefaultInstruction
+		c.Instruction = agentapp.BuildInstruction(agentapp.InstructionOptions{
+			Headless:      c.Headless,
+			BrowserAgent:  c.Tools.BrowserAgent,
+			ComputerAgent: c.Tools.ComputerAgent,
+		})
 	}
 	if c.HTTP.Addr == "" {
 		c.HTTP.Addr = defaultAddr

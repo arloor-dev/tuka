@@ -1,0 +1,161 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: android-bff-config
+  labels:
+    app: android-bff
+data:
+  api_pub_url_base: "https://stock.arloor.com"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: android-bff-secrets
+  labels:
+    app: android-bff
+type: Opaque
+stringData:
+  mobile_api_secret: "replace-with-a-long-random-secret"
+  database_url: "mysql://user:replace-with-password@mysql.default:3306/db"
+  github_releases_pat: "replace-with-github-token"
+  tuke_internal_api_key: "replace-with-at-least-32-random-bytes"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: android-bff-tls
+  labels:
+    app: android-bff
+type: kubernetes.io/tls
+stringData:
+  tls.crt: |
+    -----BEGIN CERTIFICATE-----
+    replace-with-real-certificate
+    -----END CERTIFICATE-----
+  tls.key: |
+    -----BEGIN PRIVATE KEY-----
+    replace-with-real-private-key
+    -----END PRIVATE KEY-----
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: android-bff
+  labels:
+    app: android-bff
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: android-bff
+  template:
+    metadata:
+      labels:
+        app: android-bff
+    spec:
+      containers:
+        - name: android-bff
+          image: quay.io/arloor/app:tuka-android-bff
+          imagePullPolicy: Always
+          ports:
+            - name: https
+              containerPort: 3000
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "3000"
+            - name: RUST_LOG
+              value: "info"
+            - name: TLS_ENABLED
+              value: "true"
+            - name: TLS_CERT_PATH
+              value: "/var/run/tls/tls.crt"
+            - name: TLS_KEY_PATH
+              value: "/var/run/tls/tls.key"
+            - name: HTTP_PROXY
+              value: "http://mihomo:7890"
+            - name: HTTPS_PROXY
+              value: "http://mihomo:7890"
+            - name: http_proxy
+              value: "http://mihomo:7890"
+            - name: https_proxy
+              value: "http://mihomo:7890"
+            - name: NO_PROXY
+              value: "localhost,127.0.0.1,.svc,.cluster.local"
+            - name: no_proxy
+              value: "localhost,127.0.0.1,.svc,.cluster.local"
+            - name: MOBILE_API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: android-bff-secrets
+                  key: mobile_api_secret
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: android-bff-secrets
+                  key: database_url
+            - name: API_PUB_URL_BASE
+              valueFrom:
+                configMapKeyRef:
+                  name: android-bff-config
+                  key: api_pub_url_base
+            - name: GITHUB_RELEASES_PAT
+              valueFrom:
+                secretKeyRef:
+                  name: android-bff-secrets
+                  key: github_releases_pat
+                  optional: true
+            - name: TUKE_INTERNAL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: android-bff-secrets
+                  key: tuke_internal_api_key
+          volumeMounts:
+            - name: tls-secret
+              mountPath: /var/run/tls
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+              scheme: HTTPS
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: tls-secret
+          secret:
+            secretName: android-bff-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: android-bff
+  labels:
+    app: android-bff
+spec:
+  selector:
+    app: android-bff
+  ports:
+    - name: https
+      port: 443
+      targetPort: https

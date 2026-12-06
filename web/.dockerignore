@@ -1,0 +1,11 @@
+.react-router
+.git
+build
+node_modules
+README.md
+tuke
+.env
+data
+*.db
+*.db-shm
+*.db-wal

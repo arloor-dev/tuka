@@ -1,0 +1,12 @@
+{
+  "endpoints": [
+    "/api/mobile/login",
+    "/api/mobile/me",
+    "/api/mobile/logout",
+    "/api/mobile/stocks",
+    "/api/mobile/stock-rank",
+    "/api/mobile/app-release",
+    "/api/mobile/app-release-apk"
+  ],
+  "excluded": ["/api/mobile/realtime"]
+}

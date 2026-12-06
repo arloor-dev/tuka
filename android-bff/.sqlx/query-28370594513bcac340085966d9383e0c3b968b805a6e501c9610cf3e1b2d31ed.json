@@ -1,0 +1,24 @@
+{
+  "db_name": "MySQL",
+  "query": "SELECT stocks FROM user_stock WHERE email = ?",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "stocks",
+        "type_info": {
+          "type": "Blob",
+          "flags": "NOT_NULL | BLOB | NO_DEFAULT_VALUE",
+          "max_size": 67108860
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "28370594513bcac340085966d9383e0c3b968b805a6e501c9610cf3e1b2d31ed"
+}

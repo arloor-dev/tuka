@@ -1,0 +1,10 @@
+{
+  "name": "tuka-android",
+  "private": true,
+  "scripts": {
+    "android:build:prod:debug": "node scripts/run-gradle.js assembleProdDebug",
+    "android:build:prod:release": "node scripts/run-gradle.js assembleProdRelease",
+    "android:debug:device": "node scripts/debug-device.js",
+    "release:apk": "node scripts/release-native.js"
+  }
+}

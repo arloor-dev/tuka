@@ -1,0 +1,805 @@
+import { redirect } from "react-router";
+import type { LoaderFunctionArgs, MetaFunction } from "react-router";
+import { useCallback, useEffect, useState } from "react";
+import {
+  BookmarkSquareIcon,
+  CheckIcon,
+  ClockIcon,
+  CpuChipIcon,
+  LinkIcon,
+  ServerStackIcon,
+} from "@heroicons/react/24/outline";
+
+import { DeepSeekLogo, GrokLogo, OpenAILogo } from "~/components/AgentModelIcons";
+import { SiteHeader } from "~/components/SiteHeader";
+import { MemoriesManager } from "~/components/MemoriesManager";
+import { SchedulesManager, type ScheduleItem } from "~/components/SchedulesManager";
+import { TukaTargetManagerModal } from "~/components/agent/TukaTargetManagerModal";
+import type { MemoryNote } from "~/lib/memory-notes";
+import { tukaFetch } from "~/lib/tuka-client";
+import {
+  displayTargetEndpoint,
+  effectiveConnectionMode,
+  useTukaTargets,
+} from "~/lib/tuka-targets";
+import { getAuthenticatedAgentUserId } from "~/lib/tuke-agent.server";
+import "./agent.css";
+
+export const meta: MetaFunction = () => [
+  { title: "设置 | Tuka Stock" },
+  {
+    name: "description",
+    content: "管理 Tuka 连接目标、AI 助手默认模型、长期记忆、定时任务和飞书绑定。",
+  },
+];
+
+type AgentModel = string;
+
+function parseAgentModel(value: unknown): AgentModel | undefined {
+  return typeof value === "string" && value.trim()
+    ? value.trim()
+    : undefined;
+}
+
+function modelLabel(model: AgentModel): string {
+  if (model === "openai") return "OpenAI";
+  if (model === "grok") return "Grok";
+  if (model === "deepseek") return "DeepSeek";
+  if (model === "gemini") return "Gemini";
+  return model;
+}
+
+function modelDescription(model: AgentModel): string {
+  if (model === "openai") return "通用对话，支持图片与文档附件";
+  if (model === "grok") return "联网搜索与图像理解";
+  if (model === "deepseek") return "深度推理，支持图像理解";
+  if (model === "gemini") return "多模态推理，支持图片与文档附件";
+  return "";
+}
+
+function ModelLogo({ model }: { model: AgentModel }) {
+  if (model === "openai") return <OpenAILogo className="h-6 w-6" />;
+  if (model === "grok") return <GrokLogo className="h-6 w-6" />;
+  return <DeepSeekLogo className="h-6 w-6" />;
+}
+
+export async function loader({ request }: LoaderFunctionArgs) {
+  const userId = await getAuthenticatedAgentUserId(request);
+  if (!userId) {
+    const url = new URL(request.url);
+    const callback = `${url.pathname}${url.search}`;
+    return redirect(`/login?callback=${encodeURIComponent(callback)}`);
+  }
+  return { ready: true };
+}
+
+const SECTION_IDS = [
+  "section-target",
+  "section-model",
+  "section-feishu",
+  "section-memories",
+  "section-schedules",
+] as const;
+
+type SectionId = (typeof SECTION_IDS)[number];
+
+export default function SettingsPage() {
+  const {
+    state: targetState,
+    hydrated: targetsHydrated,
+    selectTarget,
+    upsertTarget,
+    deleteTarget,
+  } = useTukaTargets();
+  const activeTarget = targetState.activeTarget;
+
+  const [targetModalOpen, setTargetModalOpen] = useState(false);
+  const [targetStatus, setTargetStatus] = useState<
+    "checking" | "online" | "offline"
+  >("checking");
+  const [targetStatusDetail, setTargetStatusDetail] = useState<string>("");
+  const [models, setModels] = useState<AgentModel[]>(["deepseek"]);
+  const [currentDefault, setCurrentDefault] = useState<AgentModel>("deepseek");
+  const [savingModel, setSavingModel] = useState<AgentModel | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
+  const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
+  const [schedulesError, setSchedulesError] = useState<string | null>(null);
+  const [memories, setMemories] = useState<MemoryNote[]>([]);
+  const [memoriesEnabled, setMemoriesEnabled] = useState(true);
+  const [memoriesError, setMemoriesError] = useState<string | null>(null);
+  const [feishuBound, setFeishuBound] = useState(false);
+  const [feishuOpenId, setFeishuOpenId] = useState<string | null>(null);
+  const [feishuError, setFeishuError] = useState<string | null>(null);
+  const [feishuBusy, setFeishuBusy] = useState(false);
+  const [feishuActionError, setFeishuActionError] = useState<string | null>(null);
+  const [unbindConfirmOpen, setUnbindConfirmOpen] = useState(false);
+  const [activeSection, setActiveSection] = useState<SectionId>("section-target");
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const reloadAll = useCallback(() => {
+    setReloadNonce((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!targetsHydrated) return;
+    const controller = new AbortController();
+    setTargetStatus("checking");
+    setTargetStatusDetail("");
+    setModelError(null);
+    setMemoriesError(null);
+    setSchedulesError(null);
+    setFeishuError(null);
+
+    const loadAll = async () => {
+      try {
+        const [capRes, modelsRes, memoriesRes, schedulesRes, feishuRes] =
+          await Promise.all([
+            tukaFetch(activeTarget, "capabilities", {
+              headers: { Accept: "application/json" },
+              signal: controller.signal,
+            }).catch(() => null),
+            tukaFetch(activeTarget, "models", {
+              headers: { Accept: "application/json" },
+              signal: controller.signal,
+            }).catch(() => null),
+            tukaFetch(activeTarget, "memories", {
+              headers: { Accept: "application/json" },
+              signal: controller.signal,
+            }).catch(() => null),
+            tukaFetch(activeTarget, "schedules", {
+              headers: { Accept: "application/json" },
+              signal: controller.signal,
+            }).catch(() => null),
+            tukaFetch(activeTarget, "feishu/bind", {
+              headers: { Accept: "application/json" },
+              signal: controller.signal,
+            }).catch(() => null),
+          ]);
+        if (controller.signal.aborted) return;
+
+        if (!capRes || !capRes.ok) {
+          setTargetStatus("offline");
+          setTargetStatusDetail(
+            capRes?.status === 401 || capRes?.status === 403
+              ? "鉴权失败，请检查 Token"
+              : "无法连接到目标 Tuka 服务",
+          );
+        } else {
+          const cap = (await capRes.json().catch(() => null)) as {
+            mode?: string;
+            version?: string;
+          } | null;
+          setTargetStatus("online");
+          setTargetStatusDetail(
+            `在线 · ${cap?.mode || "tuka"} ${cap?.version || ""}`.trim(),
+          );
+        }
+
+        if (modelsRes?.ok) {
+          const payload = (await modelsRes.json().catch(() => null)) as {
+            defaultModel?: unknown;
+            models?: Array<{ name?: unknown }>;
+          } | null;
+          const names = Array.isArray(payload?.models)
+            ? payload.models
+                .map((m) => (typeof m?.name === "string" ? m.name.trim() : ""))
+                .filter(Boolean)
+            : [];
+          if (names.length > 0) {
+            setModels(names);
+            const def = parseAgentModel(payload?.defaultModel);
+            setCurrentDefault(def && names.includes(def) ? def : names[0]);
+          }
+        } else {
+          setModelError("无法从当前 Tuka 目标加载模型列表。");
+        }
+
+        if (!memoriesRes) {
+          setMemories([]);
+          setMemoriesEnabled(true);
+          setMemoriesError("AI 服务暂时不可用，请稍后重试。");
+        } else if (memoriesRes.status === 503 || memoriesRes.status === 404) {
+          setMemories([]);
+          setMemoriesEnabled(false);
+          setMemoriesError(null);
+        } else if (!memoriesRes.ok) {
+          const payload = (await memoriesRes.json().catch(() => null)) as {
+            message?: string;
+          } | null;
+          setMemories([]);
+          setMemoriesEnabled(true);
+          setMemoriesError(payload?.message || "长期记忆加载失败，请稍后重试。");
+        } else {
+          const payload = (await memoriesRes.json().catch(() => null)) as {
+            notes?: MemoryNote[];
+          } | null;
+          setMemories(payload?.notes ?? []);
+          setMemoriesEnabled(true);
+          setMemoriesError(null);
+        }
+
+        if (!schedulesRes) {
+          setSchedules([]);
+          setSchedulesError("AI 服务暂时不可用，请稍后重试。");
+        } else if (schedulesRes.status === 503 || schedulesRes.status === 404) {
+          setSchedules([]);
+          setSchedulesError(null);
+        } else if (!schedulesRes.ok) {
+          const payload = (await schedulesRes.json().catch(() => null)) as {
+            message?: string;
+          } | null;
+          setSchedules([]);
+          setSchedulesError(payload?.message || "定时任务列表加载失败，请稍后重试。");
+        } else {
+          const payload = (await schedulesRes.json().catch(() => null)) as {
+            schedules?: ScheduleItem[];
+          } | null;
+          setSchedules(payload?.schedules ?? []);
+          setSchedulesError(null);
+        }
+
+        if (!feishuRes) {
+          setFeishuBound(false);
+          setFeishuOpenId(null);
+          setFeishuError("飞书绑定状态加载失败。");
+        } else if (feishuRes.status === 503 || feishuRes.status === 404) {
+          setFeishuBound(false);
+          setFeishuOpenId(null);
+          setFeishuError(null);
+        } else if (!feishuRes.ok) {
+          const payload = (await feishuRes.json().catch(() => null)) as {
+            message?: string;
+          } | null;
+          setFeishuBound(false);
+          setFeishuOpenId(null);
+          setFeishuError(payload?.message || "飞书绑定状态加载失败。");
+        } else {
+          const payload = (await feishuRes.json().catch(() => null)) as {
+            bound?: boolean;
+            openId?: string;
+          } | null;
+          setFeishuBound(Boolean(payload?.bound));
+          setFeishuOpenId(
+            typeof payload?.openId === "string" && payload.openId.trim()
+              ? payload.openId.trim()
+              : null,
+          );
+          setFeishuError(null);
+        }
+      } catch {
+        if (!controller.signal.aborted) {
+          setTargetStatus("offline");
+        }
+      }
+    };
+
+    void loadAll();
+    return () => controller.abort();
+  }, [
+    activeTarget,
+    targetsHydrated,
+    reloadNonce,
+  ]);
+
+  useEffect(() => {
+    if (!unbindConfirmOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !feishuBusy) {
+        setUnbindConfirmOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [unbindConfirmOpen, feishuBusy]);
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") return;
+    const elements = SECTION_IDS.map((id) => document.getElementById(id)).filter(
+      (el): el is HTMLElement => Boolean(el),
+    );
+    if (elements.length === 0) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((entry) => entry.isIntersecting)
+          .sort(
+            (a, b) => a.boundingClientRect.top - b.boundingClientRect.top,
+          );
+        if (visible[0]?.target.id) {
+          setActiveSection(visible[0].target.id as SectionId);
+        }
+      },
+      { rootMargin: "-110px 0px -55% 0px", threshold: 0.05 },
+    );
+
+    elements.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, []);
+
+  const navItems: {
+    id: SectionId;
+    label: string;
+    icon: typeof CpuChipIcon;
+    badge?: string | number;
+    dot?: boolean;
+  }[] = [
+    {
+      id: "section-target",
+      label: "Tuka 目标",
+      icon: ServerStackIcon,
+      dot: targetStatus === "online",
+    },
+    { id: "section-model", label: "默认模型", icon: CpuChipIcon },
+    {
+      id: "section-feishu",
+      label: "飞书绑定",
+      icon: LinkIcon,
+      dot: feishuBound,
+    },
+    {
+      id: "section-memories",
+      label: "长期记忆",
+      icon: BookmarkSquareIcon,
+      badge: memories.length > 0 ? memories.length : undefined,
+    },
+    {
+      id: "section-schedules",
+      label: "定时任务",
+      icon: ClockIcon,
+      badge: schedules.length > 0 ? schedules.length : undefined,
+    },
+  ];
+
+  const saveDefaultModel = async (model: AgentModel) => {
+    if (model === currentDefault || savingModel) return;
+    setSavingModel(model);
+    setModelError(null);
+    try {
+      const response = await tukaFetch(activeTarget, "settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ defaultModel: model }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        defaultModel?: unknown;
+        error?: string;
+        message?: string;
+      } | null;
+      if (!response.ok) {
+        throw new Error(payload?.message || payload?.error || "保存默认模型失败");
+      }
+      const next = parseAgentModel(payload?.defaultModel) || model;
+      setCurrentDefault(next);
+    } catch (error) {
+      setModelError(error instanceof Error ? error.message : "保存默认模型失败");
+    } finally {
+      setSavingModel(null);
+    }
+  };
+
+  const unbindFeishu = async () => {
+    if (feishuBusy) return;
+    setFeishuBusy(true);
+    setFeishuActionError(null);
+    try {
+      const response = await tukaFetch(activeTarget, "feishu/bind", {
+        method: "DELETE",
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        error?: string;
+        message?: string;
+        ok?: boolean;
+      } | null;
+      if (!response.ok) {
+        throw new Error(payload?.message || payload?.error || "解除绑定失败");
+      }
+      setUnbindConfirmOpen(false);
+      reloadAll();
+    } catch (error) {
+      setFeishuActionError(
+        error instanceof Error ? error.message : "解除绑定失败",
+      );
+      setUnbindConfirmOpen(false);
+    } finally {
+      setFeishuBusy(false);
+    }
+  };
+
+  const effectiveMode = effectiveConnectionMode(activeTarget);
+
+  return (
+    <div className="min-h-screen bg-[#f7f8fb]">
+      <SiteHeader />
+
+      {/* 移动端横向快捷导航 */}
+      <div className="sticky top-16 z-20 border-b border-slate-200/80 bg-[#f7f8fb]/95 backdrop-blur-md lg:hidden">
+        <nav
+          aria-label="设置分组导航"
+          className="flex items-center gap-1 overflow-x-auto px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:gap-1.5 sm:px-4"
+        >
+          {navItems.map((item) => {
+            const active = activeSection === item.id;
+            return (
+              <a
+                key={item.id}
+                href={`#${item.id}`}
+                onClick={() => setActiveSection(item.id)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-all sm:px-3 sm:py-1.5 sm:text-xs ${
+                  active
+                    ? "bg-[#5b49ce] text-white shadow-2xs"
+                    : "border border-slate-200/80 bg-white text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <span>{item.label}</span>
+                {item.badge !== undefined && (
+                  <span
+                    className={`rounded-full px-1 text-[10px] tabular-nums ${
+                      active
+                        ? "bg-white/20 text-white"
+                        : "bg-slate-100 text-slate-500"
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </a>
+            );
+          })}
+        </nav>
+      </div>
+
+      <main className="mx-auto max-w-6xl px-4 py-7 sm:px-6">
+        <div className="mb-7">
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            设置
+          </h1>
+          <p className="mt-1 text-sm text-slate-500">
+            管理 Tuka 连接目标、AI 助手默认模型、飞书绑定、长期记忆与定时任务。
+          </p>
+        </div>
+
+        <div className="lg:grid lg:grid-cols-[216px_minmax(0,1fr)] lg:items-start lg:gap-8">
+          {/* 桌面端左侧粘性目录 */}
+          <aside className="hidden lg:sticky lg:top-24 lg:block">
+            <nav
+              aria-label="设置分组目录"
+              className="space-y-1 rounded-2xl border border-slate-200/80 bg-white p-2 shadow-xs"
+            >
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeSection === item.id;
+                return (
+                  <a
+                    key={item.id}
+                    href={`#${item.id}`}
+                    onClick={() => setActiveSection(item.id)}
+                    className={`flex items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-sm font-medium transition-all ${
+                      active
+                        ? "bg-[#f3f1ff] text-[#5b49ce]"
+                        : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                    }`}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Icon
+                        className={`h-[18px] w-[18px] shrink-0 ${
+                          active ? "text-[#5b49ce]" : "text-slate-400"
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {item.badge !== undefined ? (
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-semibold tabular-nums ${
+                          active
+                            ? "bg-white text-[#5b49ce]"
+                            : "bg-slate-100 text-slate-500"
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    ) : item.dot ? (
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                    ) : null}
+                  </a>
+                );
+              })}
+            </nav>
+          </aside>
+
+          {/* 右侧内容区 */}
+          <div className="min-w-0 space-y-10">
+            {/* Tuka 连接目标 */}
+            <section id="section-target" className="scroll-mt-32 lg:scroll-mt-24">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900">
+                  Tuka 连接目标
+                </h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  AI 助手对话、模型配置、长期记忆和定时任务均连接到当前选中的 Tuka 实例。
+                </p>
+              </div>
+              <div
+                data-testid="settings.tukaTarget"
+                className="mt-4 flex flex-col gap-4 rounded-2xl border border-slate-200/85 bg-white p-5 shadow-xs sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                        targetStatus === "online"
+                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/70"
+                          : targetStatus === "offline"
+                            ? "bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200/70"
+                            : "bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-200/70"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          targetStatus === "online"
+                            ? "bg-emerald-500"
+                            : targetStatus === "offline"
+                              ? "bg-rose-500"
+                              : "bg-amber-500"
+                        }`}
+                      />
+                      {targetStatus === "online"
+                        ? targetStatusDetail || "在线"
+                        : targetStatus === "offline"
+                          ? targetStatusDetail || "连接异常"
+                          : "检测中…"}
+                    </span>
+                    <span className="text-sm font-semibold text-slate-900">
+                      {activeTarget.name}
+                    </span>
+                    <span className="rounded-full bg-[#f3f1ff] px-2 py-0.5 text-[11px] font-medium text-[#5b49ce]">
+                      {effectiveMode === "direct" ? "浏览器直连" : "服务端代理"}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 truncate font-mono text-xs text-slate-500">
+                    {displayTargetEndpoint(activeTarget)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTargetModalOpen(true)}
+                  data-testid="settings.manageTargets"
+                  className="shrink-0 self-start rounded-xl bg-[#5b49ce] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#4c3bb8] sm:self-auto"
+                >
+                  切换 / 管理目标
+                </button>
+              </div>
+            </section>
+
+            {/* 默认模型 */}
+            <section id="section-model" className="scroll-mt-32 lg:scroll-mt-24">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900">
+                  默认模型
+                </h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  写入当前 Tuka 实例配置，仅对新对话生效；已经开始的对话会保持原模型。
+                </p>
+              </div>
+              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                {models.map((model) => {
+                  const selected = currentDefault === model;
+                  const saving = savingModel === model;
+                  return (
+                    <button
+                      key={model}
+                      type="button"
+                      onClick={() => void saveDefaultModel(model)}
+                      disabled={savingModel !== null}
+                      className={`group relative flex items-start gap-3 rounded-2xl border p-4 text-left transition-all disabled:cursor-wait ${
+                        selected
+                          ? "border-[#5b49ce] bg-[#f7f5ff] shadow-xs ring-1 ring-[#5b49ce]/20"
+                          : "border-slate-200/85 bg-white shadow-2xs hover:border-[#cfc8f4] hover:bg-[#fbfaff]"
+                      }`}
+                    >
+                      <span
+                        className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl border transition-colors ${
+                          selected
+                            ? "border-[#ded8fb] bg-white text-slate-900"
+                            : "border-slate-100 bg-slate-50 text-slate-800 group-hover:bg-white"
+                        }`}
+                      >
+                        <ModelLogo model={model} />
+                      </span>
+                      <span className="min-w-0 flex-1 pr-5">
+                        <span
+                          className={`block text-sm font-semibold ${
+                            selected ? "text-[#5b49ce]" : "text-slate-900"
+                          }`}
+                        >
+                          {modelLabel(model)}
+                        </span>
+                        {modelDescription(model) && (
+                          <span className="mt-0.5 block text-xs leading-5 text-slate-500">
+                            {modelDescription(model)}
+                          </span>
+                        )}
+                      </span>
+                      <span className="absolute top-3.5 right-3.5">
+                        {saving ? (
+                          <span className="text-[11px] font-medium text-slate-400">
+                            保存中
+                          </span>
+                        ) : selected ? (
+                          <span className="grid h-5 w-5 place-items-center rounded-full bg-[#5b49ce] text-white">
+                            <CheckIcon
+                              className="h-3.5 w-3.5 stroke-[2.5]"
+                              aria-hidden="true"
+                            />
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {modelError && (
+                <p className="mt-3 text-sm text-rose-600" role="alert">
+                  {modelError}
+                </p>
+              )}
+            </section>
+
+            {/* 飞书绑定 */}
+            <section id="section-feishu" className="scroll-mt-32 lg:scroll-mt-24">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900">
+                  飞书绑定
+                </h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  在飞书私聊发送{" "}
+                  <code className="rounded-md bg-slate-200/70 px-1.5 py-0.5 font-mono text-xs text-slate-700">
+                    /bind
+                  </code>
+                  。绑定后定时任务结果会发送到已绑定的飞书私聊。
+                </p>
+              </div>
+              <div className="mt-4 flex flex-col gap-4 rounded-2xl border border-slate-200/85 bg-white p-5 shadow-xs sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                        feishuBound
+                          ? "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/70"
+                          : "bg-slate-100 text-slate-600"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          feishuBound ? "bg-emerald-500" : "bg-slate-400"
+                        }`}
+                      />
+                      {feishuBound ? "已绑定" : "未绑定"}
+                    </span>
+                    <span className="text-sm font-medium text-slate-800">
+                      {feishuBound
+                        ? "已关联当前 Tuka 实例"
+                        : "尚未绑定飞书账号"}
+                    </span>
+                  </div>
+                  {feishuBound && feishuOpenId ? (
+                    <p className="mt-2 text-xs text-slate-500">
+                      飞书 Open ID：
+                      <span className="ml-1 inline-block rounded-md bg-slate-100 px-2 py-0.5 font-mono text-slate-700 break-all">
+                        {feishuOpenId}
+                      </span>
+                    </p>
+                  ) : null}
+                </div>
+                {feishuBound ? (
+                  <button
+                    type="button"
+                    onClick={() => setUnbindConfirmOpen(true)}
+                    disabled={feishuBusy}
+                    className="shrink-0 self-start rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 py-2 text-xs font-semibold text-rose-600 transition-colors hover:bg-rose-100/80 disabled:opacity-60 sm:self-auto"
+                  >
+                    {feishuBusy ? "解绑中…" : "解除绑定"}
+                  </button>
+                ) : null}
+              </div>
+              {(feishuError || feishuActionError) && (
+                <p className="mt-3 text-sm text-rose-600" role="alert">
+                  {feishuActionError || feishuError}
+                </p>
+              )}
+            </section>
+
+            {/* 长期记忆 */}
+            <div id="section-memories" className="scroll-mt-32 lg:scroll-mt-24">
+              <MemoriesManager
+                notes={memories}
+                enabled={memoriesEnabled}
+                loadError={memoriesError}
+                activeTarget={activeTarget}
+                onReload={reloadAll}
+              />
+            </div>
+
+            {/* 定时任务 */}
+            <div id="section-schedules" className="scroll-mt-32 lg:scroll-mt-24">
+              <SchedulesManager
+                schedules={schedules}
+                loadError={schedulesError}
+                feishuBound={feishuBound}
+                activeTarget={activeTarget}
+                onReload={reloadAll}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* 解除飞书绑定确认弹窗 */}
+        {unbindConfirmOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-[2px]"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="解除飞书绑定"
+            onClick={() => {
+              if (!feishuBusy) setUnbindConfirmOpen(false);
+            }}
+          >
+            <div
+              className="w-full max-w-sm rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xl"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <h2 className="text-base font-semibold text-slate-900">
+                解除飞书绑定
+              </h2>
+              <p className="mt-2 text-sm leading-6 text-slate-600">
+                确定解除绑定
+                {feishuOpenId ? (
+                  <>
+                    {" "}
+                    <span className="font-mono font-medium text-slate-900 break-all">
+                      {feishuOpenId}
+                    </span>{" "}
+                  </>
+                ) : null}
+                ？可随时在飞书私聊发送{" "}
+                <code className="rounded bg-slate-100 px-1 font-mono text-xs">
+                  /bind
+                </code>{" "}
+                重新绑定。
+              </p>
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUnbindConfirmOpen(false)}
+                  disabled={feishuBusy}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void unbindFeishu()}
+                  disabled={feishuBusy}
+                  className="rounded-xl bg-rose-600 px-4 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-rose-700 disabled:opacity-50"
+                >
+                  {feishuBusy ? "解绑中…" : "确认解绑"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <TukaTargetManagerModal
+          open={targetModalOpen}
+          onClose={() => setTargetModalOpen(false)}
+          targets={targetState.targets}
+          activeTargetId={targetState.activeTargetId}
+          onSelectTarget={selectTarget}
+          onSaveTarget={upsertTarget}
+          onDeleteTarget={deleteTarget}
+        />
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,144 @@
+{
+  "db_name": "MySQL",
+  "query": "\n                SELECT market,\n                       code,\n                       name,\n                       calc_time,\n                       current_rank,\n                       ten_minute_change,\n                       thirty_minute_change,\n                       hour_change,\n                       day_change,\n                       realtime_data,\n                       today_posts,\n                       today_posts_fetch_err,\n                       created_at\n                FROM (\n                    SELECT market,\n                           code,\n                           name,\n                           calc_time,\n                           current_rank,\n                           ten_minute_change,\n                           thirty_minute_change,\n                           hour_change,\n                           day_change,\n                           realtime_data,\n                           today_posts,\n                           today_posts_fetch_err,\n                           created_at,\n                           ROW_NUMBER() OVER (PARTITION BY code ORDER BY id DESC) AS row_num\n                    FROM stock_rank_changes\n                    WHERE created_at BETWEEN ? AND ?\n                ) ranked\n                WHERE row_num = 1\n                ORDER BY created_at DESC\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "market",
+        "type_info": {
+          "type": "VarString",
+          "flags": "NOT_NULL | NO_DEFAULT_VALUE",
+          "max_size": 40
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "code",
+        "type_info": {
+          "type": "VarString",
+          "flags": "NOT_NULL | NO_DEFAULT_VALUE",
+          "max_size": 40
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": {
+          "type": "VarString",
+          "flags": "NOT_NULL | NO_DEFAULT_VALUE",
+          "max_size": 200
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "calc_time",
+        "type_info": {
+          "type": "Datetime",
+          "flags": "BINARY",
+          "max_size": 19
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "current_rank",
+        "type_info": {
+          "type": "Long",
+          "flags": "NOT_NULL | NO_DEFAULT_VALUE",
+          "max_size": 11
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "ten_minute_change",
+        "type_info": {
+          "type": "Long",
+          "flags": "",
+          "max_size": 11
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "thirty_minute_change",
+        "type_info": {
+          "type": "Long",
+          "flags": "",
+          "max_size": 11
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "hour_change",
+        "type_info": {
+          "type": "Long",
+          "flags": "NOT_NULL | NO_DEFAULT_VALUE",
+          "max_size": 11
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "day_change",
+        "type_info": {
+          "type": "Long",
+          "flags": "NOT_NULL | NO_DEFAULT_VALUE",
+          "max_size": 11
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "realtime_data",
+        "type_info": {
+          "type": "Blob",
+          "flags": "BLOB",
+          "max_size": 262140
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "today_posts",
+        "type_info": {
+          "type": "Blob",
+          "flags": "BLOB",
+          "max_size": 262140
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "today_posts_fetch_err",
+        "type_info": {
+          "type": "Blob",
+          "flags": "BLOB",
+          "max_size": 262140
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "created_at",
+        "type_info": {
+          "type": "Datetime",
+          "flags": "BINARY",
+          "max_size": 19
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "94cf7bef75d2712b2f0dc2f480ff3751360052600e158aa5fb1edf149c9d8604"
+}

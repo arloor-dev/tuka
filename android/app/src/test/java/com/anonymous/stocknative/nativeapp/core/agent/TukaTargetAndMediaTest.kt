@@ -1,0 +1,138 @@
+package com.anonymous.stocknative.nativeapp.core.agent
+
+import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TukaTargetAndMediaTest {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val token64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    private val target = TukaTarget(
+        id = "cloud-default",
+        name = "云端 Tuka",
+        baseUrl = "https://tuke.arloor.com/tuka",
+        token = token64,
+        isBuiltIn = true,
+    )
+
+    @Test
+    fun `normalizeTukaBaseUrl preserves path prefix and removes trailing slash`() {
+        assertEquals("https://tuke.arloor.com/tuka", normalizeTukaBaseUrl(" https://tuke.arloor.com/tuka/ "))
+        assertEquals("http://192.168.1.10:18789", normalizeTukaBaseUrl("http://192.168.1.10:18789/"))
+        assertEquals("", normalizeTukaBaseUrl("ftp://example.com"))
+        assertEquals("", normalizeTukaBaseUrl("not-a-url"))
+    }
+
+    @Test
+    fun `parseTukaConnectUri parses valid pairing uri and rejects short token`() {
+        val uri = "tuka://connect?v=1&url=https%3A%2F%2Ftuka.arloor.com&token=$token64&name=WorkPC"
+        val parsed = parseTukaConnectUri(uri)
+        assertNotNull(parsed)
+        assertEquals("https://tuka.arloor.com", parsed!!.baseUrl)
+        assertEquals(token64, parsed.token)
+        assertEquals("WorkPC", parsed.name)
+
+        assertNull(parseTukaConnectUri("tuka://connect?v=1&url=https%3A%2F%2Ftuka.arloor.com&token=short"))
+    }
+
+    @Test
+    fun `resolve handles tuka media uri, relative path, external image proxy, and workspace file`() {
+        val mediaId = "a".repeat(64)
+        val fromUri = AgentImageProxy.resolve("tuka-media://$mediaId", target, thumbnailWidth = 640)
+        assertNotNull(fromUri)
+        assertEquals("https://tuke.arloor.com/tuka/api/chat/media/$mediaId?w=640", fromUri!!.coilData)
+        assertEquals("https://tuke.arloor.com/tuka/api/chat/media/$mediaId", fromUri.originalUrl)
+
+        val fromPath = AgentImageProxy.resolve("/api/chat/media/$mediaId", target)
+        assertNotNull(fromPath)
+        assertEquals("https://tuke.arloor.com/tuka/api/chat/media/$mediaId", fromPath!!.coilData)
+
+        val external = AgentImageProxy.resolve("https://example.com/chart.png", target)
+        assertNotNull(external)
+        assertEquals(ResolvedAgentAssetKind.EXTERNAL_PROXY, external!!.kind)
+        assertEquals(
+            "https://tuke.arloor.com/tuka/api/chat/image_proxy?url=https%3A%2F%2Fexample.com%2Fchart.png",
+            external.coilData,
+        )
+
+        val workspace = AgentImageProxy.resolve("output/plot.png", target, sessionId = "sess-1", thumbnailWidth = 800)
+        assertNotNull(workspace)
+        assertEquals(ResolvedAgentAssetKind.WORKSPACE_FILE, workspace!!.kind)
+        assertTrue((workspace.coilData as String).contains("/api/chat/workspace/file?sessionId=sess-1&path=output%2Fplot.png&w=800"))
+    }
+
+    @Test
+    fun `matchesTukaApiUrl scopes bearer auth strictly to target prefix`() {
+        assertTrue(
+            AgentImageProxy.matchesTukaApiUrl(
+                "https://tuke.arloor.com/tuka/api/chat/media/abc".toHttpUrl(),
+                target,
+            ),
+        )
+        assertFalse(
+            AgentImageProxy.matchesTukaApiUrl(
+                "https://tuke.arloor.com/mobile-api/api/mobile/me".toHttpUrl(),
+                target,
+            ),
+        )
+        assertFalse(
+            AgentImageProxy.matchesTukaApiUrl(
+                "https://evil.example.com/tuka/api/chat/media/abc".toHttpUrl(),
+                target,
+            ),
+        )
+    }
+
+    @Test
+    fun `decodes tuka media upload response and ask_user pending question`() {
+        val upload = json.decodeFromString<TukaUploadMediaResponse>(
+            """
+            {
+              "media": {
+                "id": "${"b".repeat(64)}",
+                "uri": "tuka-media://${"b".repeat(64)}",
+                "url": "/api/chat/media/${"b".repeat(64)}",
+                "mimeType": "image/png",
+                "size": 1234,
+                "name": "test.png"
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals("tuka-media://${"b".repeat(64)}", upload.media.uri)
+        assertEquals("/api/chat/media/${"b".repeat(64)}", upload.media.url)
+
+        val runEvents = json.decodeFromString<RunEventsResponse>(
+            """
+            {
+              "events": [],
+              "nextCursor": 3,
+              "running": true,
+              "pendingQuestion": {
+                "requestId": "req-1",
+                "sessionId": "sess-1",
+                "questions": [{
+                  "id": "q1",
+                  "header": "风格",
+                  "question": "你希望输出什么格式？",
+                  "multiSelect": false,
+                  "options": [
+                    {"label": "表格", "description": "适合横向对比"},
+                    {"label": "要点列表"}
+                  ]
+                }]
+              }
+            }
+            """.trimIndent(),
+        )
+        assertNotNull(runEvents.pendingQuestion)
+        assertEquals("req-1", runEvents.pendingQuestion!!.requestId)
+        assertEquals("q1", runEvents.pendingQuestion!!.questions[0].id)
+        assertEquals(2, runEvents.pendingQuestion!!.questions[0].options.size)
+    }
+}

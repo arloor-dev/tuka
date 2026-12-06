@@ -1,0 +1,59 @@
+# Tuka Web + Android BFF 部署编排模板（对应远端 /opt/stock-stack/compose.yaml）。
+# 从 stock-vite / stock-mobile-api 迁入 tuka monorepo 后，服务名与镜像已统一为 web / android-bff。
+name: tuka-stack
+
+services:
+  web:
+    image: docker.io/arloor/app:tuka-web
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - /etc/stock-stack/stock-vite.env
+    environment:
+      HOST: 127.0.0.1
+      PORT: "7780"
+      TUKE_AGENT_URL: http://192.168.5.16:8080
+      TUKA_DEFAULT_URL: http://192.168.5.16:18790
+      HTTP_PROXY: http://127.0.0.1:3128
+      HTTPS_PROXY: http://127.0.0.1:3128
+      http_proxy: http://127.0.0.1:3128
+      https_proxy: http://127.0.0.1:3128
+      NO_PROXY: localhost,127.0.0.1,192.168.5.16,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+      no_proxy: localhost,127.0.0.1,192.168.5.16,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+    healthcheck:
+      test:
+        [
+          CMD,
+          node,
+          -e,
+          "fetch('http://127.0.0.1:7780/').then(r=>process.exit(r.ok ? 0 : 1)).catch(()=>process.exit(1))",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 9
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+  android-bff:
+    image: quay.io/arloor/app:tuka-android-bff
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - /etc/stock-stack/stock-mobile-api.env
+    environment:
+      HOST: 127.0.0.1
+      PORT: "4560"
+      TLS_ENABLED: "false"
+      TUKE_AGENT_URL: http://192.168.5.16:8080
+      RN_RELEASE_REPO_NAME: tuka
+      HTTP_PROXY: http://127.0.0.1:3128
+      HTTPS_PROXY: http://127.0.0.1:3128
+      http_proxy: http://127.0.0.1:3128
+      https_proxy: http://127.0.0.1:3128
+      NO_PROXY: localhost,127.0.0.1,192.168.5.16,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+      no_proxy: localhost,127.0.0.1,192.168.5.16,tuke.arloor.com,stock.arloor.com,.myqcloud.com
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m

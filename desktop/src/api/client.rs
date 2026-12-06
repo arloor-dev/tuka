@@ -832,6 +832,34 @@ impl ApiClient {
         }
         Ok(())
     }
+
+    pub async fn get_remote_status(&self) -> Result<RemoteRuntimeStatus> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            remote: RemoteRuntimeStatus,
+        }
+        let resp = self
+            .request(Method::GET, "/api/chat/remote/status")
+            .send()
+            .await?;
+        Ok(Self::check_json::<Wrap>(resp).await?.remote)
+    }
+
+    pub async fn reveal_remote_token(&self) -> Result<RemoteTokenReveal> {
+        let resp = self
+            .request(Method::POST, "/api/chat/remote/token/reveal")
+            .send()
+            .await?;
+        Self::check_json(resp).await
+    }
+
+    pub async fn rotate_remote_token(&self) -> Result<RemoteTokenReveal> {
+        let resp = self
+            .request(Method::POST, "/api/chat/remote/token/rotate")
+            .send()
+            .await?;
+        Self::check_json(resp).await
+    }
 }
 
 async fn dispatch_run_sse(

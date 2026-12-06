@@ -1,0 +1,33 @@
+# Rust build artifacts
+target/
+debug/
+release/
+*.rlib
+*.prof*
+*.rs.bk
+
+# Environment and logs
+.env
+.env.*
+!.env.example
+*.log
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/launch.json
+.idea/
+*.swp
+*.tmp
+
+# Coverage / reports
+coverage/
+
+# Kubernetes / TLS secrets
+*.secret.yaml
+secrets/
+.kube/
+kubeconfig*
+*.key
+*.crt

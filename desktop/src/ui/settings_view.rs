@@ -24,6 +24,7 @@ use gpui_kit_assets::IconName;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Models,
+    RemoteAccess,
     Feishu,
     Schedules,
     Memory,
@@ -34,6 +35,7 @@ impl SettingsTab {
     pub fn all() -> &'static [SettingsTab] {
         &[
             SettingsTab::Models,
+            SettingsTab::RemoteAccess,
             SettingsTab::Feishu,
             SettingsTab::Schedules,
             SettingsTab::Memory,
@@ -44,6 +46,7 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             SettingsTab::Models => "模型与密钥",
+            SettingsTab::RemoteAccess => "远程访问",
             SettingsTab::Feishu => "飞书长连接",
             SettingsTab::Schedules => "定时任务",
             SettingsTab::Memory => "长期记忆",
@@ -54,6 +57,7 @@ impl SettingsTab {
     pub fn key(self) -> &'static str {
         match self {
             SettingsTab::Models => "models",
+            SettingsTab::RemoteAccess => "remote",
             SettingsTab::Feishu => "feishu",
             SettingsTab::Schedules => "schedules",
             SettingsTab::Memory => "memory",
@@ -64,6 +68,7 @@ impl SettingsTab {
     pub fn icon(self) -> IconName {
         match self {
             SettingsTab::Models => IconName::Cpu,
+            SettingsTab::RemoteAccess => IconName::Globe,
             SettingsTab::Feishu => IconName::MessageSquare,
             SettingsTab::Schedules => IconName::Clock,
             SettingsTab::Memory => IconName::Brain,
@@ -101,6 +106,10 @@ pub struct SettingsInputs {
     pub sched_prompt: Entity<TextareaState>,
 
     pub memory_editor: Entity<TextareaState>,
+
+    pub remote_addr: Entity<InputState>,
+    pub remote_public_url: Entity<InputState>,
+    pub remote_allowed_origins: Entity<TextareaState>,
 }
 
 impl SettingsInputs {
@@ -185,6 +194,21 @@ impl SettingsInputs {
                 TextareaState::new(window, cx)
                     .auto_grow(10, 20)
                     .placeholder("选择左侧记忆文件进行编辑...")
+            }),
+
+            remote_addr: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value("127.0.0.1:18789")
+                    .placeholder("127.0.0.1:18789 或 0.0.0.0:18789")
+            }),
+            remote_public_url: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("如 https://tuka-home.arloor.com（用于生成配对二维码）")
+            }),
+            remote_allowed_origins: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 5)
+                    .placeholder("每行一个允许跨域的 Web Origin，如 https://tuka.arloor.com")
             }),
         }
     }
@@ -295,6 +319,49 @@ impl SettingsInputs {
                 .ne(settings
                     .feishu
                     .allowed_group_chat_ids
+                    .iter()
+                    .map(String::as_str))
+    }
+
+    pub fn hydrate_remote(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
+        let addr = if settings.remote_access.addr.trim().is_empty() {
+            "127.0.0.1:18789".to_string()
+        } else {
+            settings.remote_access.addr.clone()
+        };
+        self.remote_addr
+            .update(cx, |s, cx| s.set_value(addr, window, cx));
+        self.remote_public_url.update(cx, |s, cx| {
+            s.set_value(settings.remote_access.public_base_url.clone(), window, cx)
+        });
+        self.remote_allowed_origins.update(cx, |s, cx| {
+            s.set_value(
+                settings.remote_access.allowed_origins.join("\n"),
+                window,
+                cx,
+            )
+        });
+    }
+
+    pub fn remote_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
+        let saved_addr = if settings.remote_access.addr.trim().is_empty() {
+            "127.0.0.1:18789"
+        } else {
+            settings.remote_access.addr.as_str()
+        };
+        self.remote_addr.read(cx).value().trim() != saved_addr
+            || self.remote_public_url.read(cx).value().trim()
+                != settings.remote_access.public_base_url.trim()
+            || self
+                .remote_allowed_origins
+                .read(cx)
+                .value()
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .ne(settings
+                    .remote_access
+                    .allowed_origins
                     .iter()
                     .map(String::as_str))
     }
@@ -1862,6 +1929,303 @@ pub fn render_workspace_panel<T: 'static>(
                     )
             }),
         )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_remote_panel<T: 'static>(
+    settings: &PublicSettings,
+    status: &RemoteRuntimeStatus,
+    inputs: &SettingsInputs,
+    enabled_draft: bool,
+    revealed: Option<&RemoteTokenReveal>,
+    qr_image: Option<std::sync::Arc<gpui::Image>>,
+    saving: bool,
+    cx: &mut Context<T>,
+    on_toggle_enabled: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_save: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_reveal: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_hide: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_rotate: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
+) -> AnyElement {
+    let theme = cx.theme();
+    let (status_label, status_color) = match status.state.as_str() {
+        "listening" => (
+            format!(
+                "监听中 · {}",
+                if status.bound_addr.is_empty() {
+                    status.addr.as_str()
+                } else {
+                    status.bound_addr.as_str()
+                }
+            ),
+            theme.success,
+        ),
+        "error" => (
+            format!("监听失败：{}", status.last_error),
+            theme.danger,
+        ),
+        _ => ("未开启远程监听（仅本机桌面端可访问）".to_string(), theme.muted_foreground),
+    };
+
+    let config_card = render_section_card(
+        "remote.listener",
+        "远程客户端接入",
+        "开启独立远程监听器供 stock-vite Web 与 stock-android-native 客户端连接。保存即时生效，不影响桌面端连接与运行中任务。",
+        cx,
+    )
+    .child(
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme.secondary)
+            .child(div().size(px(8.)).rounded_full().bg(status_color))
+            .child(
+                a11y_status("remote-runtime-status", status_label.clone(), status_label)
+                    .text_xs()
+                    .text_color(theme.foreground),
+            ),
+    )
+    .child(
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        a11y_label("remote-enable-label", "启用远程访问监听")
+                            .text_sm()
+                            .font_medium(),
+                    )
+                    .child(
+                        a11y_label(
+                            "remote-enable-hint",
+                            "开启后自动生成独立持久化访问 Token，可随时重置踢掉旧设备。",
+                        )
+                        .text_xs()
+                        .text_color(theme.muted_foreground),
+                    ),
+            )
+            .child(
+                Switch::new("remote-enabled-switch")
+                    .checked(enabled_draft)
+                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                        on_toggle_enabled(this, *checked, window, cx);
+                    })),
+            ),
+    )
+    .child(
+        v_flex()
+            .gap_1()
+            .child(a11y_label("remote-addr-label", "监听地址").text_xs().font_medium())
+            .child(Input::new(&inputs.remote_addr))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child({
+                        let addr_entity = inputs.remote_addr.clone();
+                        Button::new("remote-preset-loopback")
+                            .secondary()
+                            .xsmall()
+                            .label("仅本机 127.0.0.1:18789")
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                addr_entity.update(cx, |s, cx| {
+                                    s.set_value("127.0.0.1:18789", window, cx);
+                                });
+                            }))
+                    })
+                    .child({
+                        let addr_entity = inputs.remote_addr.clone();
+                        Button::new("remote-preset-lan")
+                            .secondary()
+                            .xsmall()
+                            .label("所有网卡 0.0.0.0:18789")
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                addr_entity.update(cx, |s, cx| {
+                                    s.set_value("0.0.0.0:18789", window, cx);
+                                });
+                            }))
+                    }),
+            ),
+    )
+    .child(
+        v_flex()
+            .gap_1()
+            .child(
+                a11y_label(
+                    "remote-public-url-label",
+                    "公网 / 反代访问地址（可选，写入配对二维码）",
+                )
+                .text_xs()
+                .font_medium(),
+            )
+            .child(Input::new(&inputs.remote_public_url)),
+    )
+    .child(
+        v_flex()
+            .gap_1()
+            .child(
+                a11y_label("remote-origins-label", "允许跨域的 Web 来源（每行一个 Origin）")
+                    .text_xs()
+                    .font_medium(),
+            )
+            .child(Textarea::new(&inputs.remote_allowed_origins)),
+    )
+    .child(
+        h_flex().gap_2().child(
+            Button::new("remote-save-btn")
+                .primary()
+                .disabled(saving)
+                .label(if saving { "正在应用…" } else { "保存并立即生效" })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_save(this, window, cx);
+                })),
+        ),
+    );
+
+    let mut token_card = render_section_card(
+        "remote.pairing",
+        "访问凭据与配对链接",
+        "复制下方配对链接粘贴到 stock-vite Web 或 Android 客户端「添加目标」即可一键接入。",
+        cx,
+    );
+
+    let masked = if settings.remote_access.has_token {
+        settings.remote_access.token_masked.clone()
+    } else {
+        "尚未生成（开启远程访问或点击下方按钮后自动生成）".to_string()
+    };
+
+    token_card = token_card.child(
+        h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                a11y_label("remote-token-masked", format!("当前 Token：{masked}"))
+                    .text_xs()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(if revealed.is_some() {
+                        Button::new("remote-hide-token")
+                            .secondary()
+                            .small()
+                            .label("隐藏二维码与明文")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_hide(this, window, cx);
+                            }))
+                    } else {
+                        Button::new("remote-reveal-token")
+                            .primary()
+                            .small()
+                            .label("显示配对二维码")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_reveal(this, window, cx);
+                            }))
+                    })
+                    .child(
+                        Button::new("remote-rotate-token")
+                            .danger()
+                            .small()
+                            .label("重置 Token")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_rotate(this, window, cx);
+                            })),
+                    ),
+            ),
+    );
+
+    if let Some(info) = revealed {
+        let on_copy_token = on_copy_text.clone();
+        let on_copy_uri = on_copy_text;
+        let token_val = info.token.clone();
+        let uri_val = info.connect_url.clone();
+        let mut reveal_row = h_flex().gap_4().items_start().flex_wrap();
+        if let Some(img) = qr_image {
+            reveal_row = reveal_row.child(
+                div()
+                    .p_2()
+                    .rounded_lg()
+                    .bg(gpui::rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(gpui::img(img).size(px(184.))),
+            );
+        }
+        reveal_row = reveal_row.child(
+            v_flex()
+                .flex_1()
+                .min_w(px(220.))
+                .gap_2()
+                .child(
+                    a11y_label("remote-base-url", format!("连接地址：{}", info.base_url))
+                        .text_xs()
+                        .font_medium(),
+                )
+                .child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(info.connect_url.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("remote-copy-uri")
+                                .primary()
+                                .small()
+                                .label("复制配对链接")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_copy_uri(
+                                        this,
+                                        uri_val.clone(),
+                                        "已复制配对链接（tuka://connect）".into(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("remote-copy-token")
+                                .secondary()
+                                .small()
+                                .label("仅复制 Token")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_copy_token(
+                                        this,
+                                        token_val.clone(),
+                                        "已复制远程访问 Token".into(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                ),
+        );
+        token_card = token_card.child(reveal_row);
+    }
+
+    v_flex()
+        .w_full()
+        .gap_4()
+        .child(config_card)
+        .child(token_card)
         .into_any_element()
 }
 

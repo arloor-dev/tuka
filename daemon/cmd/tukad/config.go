@@ -27,6 +27,7 @@ type launchOptions struct {
 	BuiltinSkillsDir string
 	Addr             string
 	Token            string
+	Headless         bool
 }
 
 func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Logger) (harness.Config, localsettings.FileConfig, error) {
@@ -214,14 +215,44 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		}
 	}
 
+	headless := opts.Headless
+	if !headless {
+		if raw := strings.TrimSpace(getenv("TUKA_HEADLESS")); raw != "" {
+			if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
+				headless = parsed
+			}
+		}
+	}
+	var allowedOrigins []string
+	if raw := strings.TrimSpace(getenv("TUKA_ALLOWED_ORIGINS")); raw != "" {
+		for _, item := range strings.Split(raw, ",") {
+			if cleaned := strings.TrimRight(strings.TrimSpace(item), "/"); cleaned != "" {
+				allowedOrigins = append(allowedOrigins, cleaned)
+			}
+		}
+	}
+	allowedOrigins = append(allowedOrigins, fileCfg.RemoteAccess.AllowedOrigins...)
+
+	description := agentapp.DefaultDescription
+	if headless {
+		description = agentapp.HeadlessDescription
+	}
+	instruction := agentapp.BuildInstruction(agentapp.InstructionOptions{
+		Headless:      headless,
+		BrowserAgent:  !headless,
+		ComputerAgent: !headless,
+	})
+
 	cfg := harness.Config{
 		AppName:     appName,
 		AgentName:   "tuka_general_agent",
-		Description: agentapp.DefaultDescription,
-		Instruction: agentapp.DefaultInstruction,
+		Description: description,
+		Instruction: instruction,
 		Logger:      logger,
 		DataDir:     absDataDir,
 		ConfigPath:  configPath,
+		Version:     "0.2.0",
+		Headless:    headless,
 		Isolation: harness.IsolationConfig{
 			DatabasePath:   filepath.Join(absDataDir, "sessions", "tuka.db"),
 			WorkspaceDir:   absWorkspaceDir,
@@ -241,7 +272,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			InspectImage: true,
 			Shell:        true,
 			AskUser:      true,
-			BrowserAgent: true,
+			BrowserAgent: !headless,
 			Browser: harness.BrowserToolsConfig{
 				PreferredBrowser: getenv("TUKA_BROWSER"),
 				Profile:          getenv("TUKA_BROWSER_PROFILE"),
@@ -250,7 +281,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 				AgentBrowserBin:  getenv("TUKA_AGENT_BROWSER_BIN"),
 				RelayAddr:        getenv("TUKA_BROWSER_RELAY_ADDR"),
 			},
-			ComputerAgent: true,
+			ComputerAgent: !headless,
 			Computer: harness.ComputerToolsConfig{
 				ControlBin: getenv("TUKA_COMPUTER_CTL_BIN"),
 			},
@@ -260,7 +291,9 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			Addr:           addr,
 			InternalAPIKey: opts.Token,
 			DefaultUserID:  "local",
+			AllowedOrigins: allowedOrigins,
 			DefaultModel:   defaultModel,
+			RemoteAccess:   fileCfg.RemoteAccess,
 		},
 		Feishu: feishuCfg,
 		Limits: harness.LimitsConfig{

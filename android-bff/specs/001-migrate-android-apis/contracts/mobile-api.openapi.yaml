@@ -1,0 +1,629 @@
+openapi: 3.1.0
+info:
+  title: Stock Mobile API Compatibility Contract
+  version: 1.0.0
+  description: |
+    Compatibility contract for Android Native migrated endpoints.
+    This contract intentionally excludes /api/mobile/realtime.
+servers:
+  - url: https://stock.example.com
+
+tags:
+  - name: MobileAuth
+  - name: MobileStocks
+  - name: MobileRank
+  - name: MobileRelease
+
+paths:
+  /api/mobile/login:
+    post:
+      tags: [MobileAuth]
+      summary: Login and issue mobile bearer token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Login succeeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          description: Invalid request body or missing credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Invalid username/password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '405':
+          description: Method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/mobile/me:
+    get:
+      tags: [MobileAuth]
+      summary: Get current mobile user
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Authorized user info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          description: Missing/invalid token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/mobile/logout:
+    post:
+      tags: [MobileAuth]
+      summary: Logout mobile user (idempotent)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Logout succeeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BasicResponse'
+        '401':
+          description: Missing/invalid token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '405':
+          description: Method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/mobile/stocks:
+    get:
+      tags: [MobileStocks]
+      summary: Get user watchlist
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Watchlist returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockListEnvelope'
+        '401':
+          description: Missing/invalid token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Server failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    post:
+      tags: [MobileStocks]
+      summary: Save user watchlist
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SaveStocksRequest'
+      responses:
+        '200':
+          description: Watchlist saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockListEnvelope'
+        '400':
+          description: Invalid stock payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Missing/invalid token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Server failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/mobile/stock-rank:
+    get:
+      tags: [MobileRank]
+      summary: Query stock rank list
+      parameters:
+        - name: date
+          in: query
+          required: false
+          schema:
+            type: string
+            pattern: '^\\d{4}-\\d{2}-\\d{2}$'
+          description: Target date, fallback to server default date when absent
+        - name: distinctCode
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: true
+      responses:
+        '200':
+          description: Rank list returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockRankEnvelope'
+        '400':
+          description: Invalid date parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Query failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelopeWithRankData'
+
+  /api/mobile/app-release:
+    get:
+      tags: [MobileRelease]
+      summary: Check latest release metadata for app update
+      parameters:
+        - name: currentVersion
+          in: query
+          required: false
+          schema:
+            type: string
+            default: '0.0.0'
+        - name: currentVersionCode
+          in: query
+          required: false
+          description: Android versionCode. When both release and client provide it, this takes precedence over semantic version comparison.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        '200':
+          description: Release check result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppReleaseEnvelope'
+        '404':
+          description: No matching release
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '502':
+          description: Upstream release provider failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /api/mobile/app-release-apk:
+    get:
+      tags: [MobileRelease]
+      summary: Proxy APK binary for app installation
+      parameters:
+        - name: tag
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: APK stream
+          content:
+            application/vnd.android.package-archive:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: No APK asset found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '502':
+          description: Upstream download failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Token
+
+  schemas:
+    ApiEnvelope:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+          nullable: true
+
+    ErrorEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/ApiEnvelope'
+        - type: object
+          required: [ok, message]
+          properties:
+            ok:
+              type: boolean
+              enum: [false]
+
+    BasicResponse:
+      allOf:
+        - $ref: '#/components/schemas/ApiEnvelope'
+        - type: object
+          required: [ok]
+
+    MobileUser:
+      type: object
+      required: [id, userId, username, email]
+      properties:
+        id:
+          type: string
+        userId:
+          type: string
+        username:
+          type: string
+        email:
+          type: string
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+      example:
+        username: demo@example.com
+        password: password123
+
+    LoginResponse:
+      type: object
+      required: [ok, token, user]
+      properties:
+        ok:
+          type: boolean
+          enum: [true]
+        token:
+          type: string
+        user:
+          $ref: '#/components/schemas/MobileUser'
+      example:
+        ok: true
+        token: v1.eyJpZCI6IjEiLCJ1c2VySWQiOiJkZW1vQGV4YW1wbGUuY29tIn0.signature
+        user:
+          id: "1"
+          userId: demo@example.com
+          username: demo
+          email: demo@example.com
+
+    MeResponse:
+      type: object
+      required: [ok, user]
+      properties:
+        ok:
+          type: boolean
+          enum: [true]
+        user:
+          $ref: '#/components/schemas/MobileUser'
+
+    StockEntry:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+          pattern: '^(sh|sz|bj|hk)[a-z0-9]+$'
+        count:
+          type: integer
+          minimum: 0
+          nullable: true
+      example:
+        code: sz000001
+        count: 100
+
+    SaveStocksRequest:
+      type: object
+      required: [stocks]
+      properties:
+        stocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/StockEntry'
+
+    StockListEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/ApiEnvelope'
+        - type: object
+          required: [ok, data]
+          properties:
+            ok:
+              type: boolean
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/StockEntry'
+
+    Post:
+      type: object
+      properties:
+        post_id:
+          oneOf:
+            - type: string
+            - type: integer
+        post_title:
+          type: string
+        stockbar_code:
+          type: string
+        user_nickname:
+          type: string
+        post_click_count:
+          type: integer
+        post_forward_count:
+          type: integer
+        post_comment_count:
+          type: integer
+        post_publish_time:
+          type: string
+        post_last_time:
+          type: string
+        post_type:
+          type: integer
+        notice_type:
+          type: string
+          nullable: true
+        post_display_time:
+          type: string
+        url:
+          type: string
+          nullable: true
+        post_url:
+          type: string
+          nullable: true
+        share_url:
+          type: string
+          nullable: true
+        post_link:
+          type: string
+          nullable: true
+
+    RealtimeData:
+      type: object
+      properties:
+        price:
+          type: number
+          nullable: true
+        highest:
+          type: number
+          nullable: true
+        lowest:
+          type: number
+          nullable: true
+        opening:
+          type: number
+          nullable: true
+        trading_volume:
+          type: number
+          nullable: true
+        yesterday_close:
+          type: number
+          nullable: true
+        unix_timestamp_sec:
+          type: integer
+          nullable: true
+        data_time:
+          type: string
+          nullable: true
+        total_market_capitalization:
+          type: number
+          nullable: true
+        float_market_capitalization:
+          type: number
+          nullable: true
+        bankuai:
+          type: string
+          nullable: true
+        region:
+          type: string
+          nullable: true
+        pe_ratio:
+          type: number
+          nullable: true
+        pb_ratio:
+          type: number
+          nullable: true
+        turnover_rate:
+          type: number
+          nullable: true
+        price_change:
+          type: number
+          nullable: true
+        price_change_rate:
+          type: number
+          nullable: true
+
+    StockRankItem:
+      type: object
+      required: [market, code, name, calc_time, current_rank]
+      properties:
+        market:
+          type: string
+        code:
+          type: string
+        name:
+          type: string
+        calc_time:
+          type: string
+        current_rank:
+          type: integer
+        ten_minute_change:
+          type: number
+          nullable: true
+        thirty_minute_change:
+          type: number
+          nullable: true
+        hour_change:
+          type: number
+          nullable: true
+        day_change:
+          type: number
+          nullable: true
+        realtime_data:
+          $ref: '#/components/schemas/RealtimeData'
+        today_posts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Post'
+        today_posts_fetch_err:
+          type: string
+          nullable: true
+
+    StockRankEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/ApiEnvelope'
+        - type: object
+          required: [ok, data]
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/StockRankItem'
+
+    ErrorEnvelopeWithRankData:
+      allOf:
+        - $ref: '#/components/schemas/ErrorEnvelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/StockRankItem'
+
+    GithubReleaseAsset:
+      type: object
+      required: [name, browserDownloadUrl, size]
+      properties:
+        name:
+          type: string
+        browserDownloadUrl:
+          type: string
+        size:
+          type: integer
+        contentType:
+          type: string
+          nullable: true
+
+    AppReleaseInfo:
+      type: object
+      required:
+        - currentVersion
+        - latestVersion
+        - latestTagName
+        - releaseName
+        - releasePageUrl
+        - body
+        - hasUpdate
+      properties:
+        currentVersion:
+          type: string
+        currentVersionCode:
+          type: integer
+          format: int64
+          nullable: true
+        latestVersion:
+          type: string
+        latestVersionCode:
+          type: integer
+          format: int64
+          nullable: true
+        latestTagName:
+          type: string
+        releaseName:
+          type: string
+        releasePageUrl:
+          type: string
+        publishedAt:
+          type: string
+          nullable: true
+        body:
+          type: string
+        hasUpdate:
+          type: boolean
+        apkAsset:
+          oneOf:
+            - $ref: '#/components/schemas/GithubReleaseAsset'
+            - type: 'null'
+      example:
+        currentVersion: 1.0.0
+        currentVersionCode: 100
+        latestVersion: 1.1.0
+        latestVersionCode: 110
+        latestTagName: v1.1.0+code.110
+        releaseName: v1.1.0
+        releasePageUrl: https://github.com/arloor/stock-vite/releases
+        publishedAt: "2026-01-01T00:00:00Z"
+        body: bug fixes
+        hasUpdate: true
+        apkAsset:
+          name: release.apk
+          browserDownloadUrl: https://stock.example.com/api/mobile/app-release-apk?tag=v1.1.0%2Bcode.110
+          size: 1024
+          contentType: application/vnd.android.package-archive
+
+    AppReleaseEnvelope:
+      allOf:
+        - $ref: '#/components/schemas/ApiEnvelope'
+        - type: object
+          required: [ok, data]
+          properties:
+            data:
+              $ref: '#/components/schemas/AppReleaseInfo'

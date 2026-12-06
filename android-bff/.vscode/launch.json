@@ -1,0 +1,29 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug stock-mobile-api",
+      "cargo": {
+        "args": [
+          "build",
+          "--bin",
+          "stock-api"
+        ],
+        "filter": {
+          "name": "stock-api",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "env": {
+        "HOST": "127.0.0.1",
+        "PORT": "3000",
+        "RUST_LOG": "info"
+      }
+    }
+  ]
+}

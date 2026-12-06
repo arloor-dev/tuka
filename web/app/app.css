@@ -1,0 +1,187 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans:
+    "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+    "Segoe UI", sans-serif, "Apple Color Emoji", "Segoe UI Emoji",
+    "Segoe UI Symbol", "Noto Color Emoji";
+}
+
+:root {
+  color-scheme: light;
+  --tuke-bg: #f7f8fb;
+  --tuke-surface: #ffffff;
+  --tuke-ink: #172033;
+  --tuke-muted: #64748b;
+  --tuke-line: #e5e7ef;
+  --tuke-brand: #5b49ce;
+  --tuke-brand-hover: #4c3bb8;
+  --tuke-brand-soft: #f3f1ff;
+}
+
+html,
+body {
+  background-color: var(--tuke-bg);
+  color: var(--tuke-ink);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html {
+  scrollbar-gutter: stable;
+  overflow-x: clip;
+  scroll-behavior: smooth;
+}
+
+.tuke-ambient-bg {
+  background:
+    radial-gradient(56rem 26rem at 85% -12%, rgba(105, 87, 232, 0.08), transparent 65%),
+    radial-gradient(40rem 22rem at 8% -10%, rgba(105, 87, 232, 0.045), transparent 60%),
+    var(--tuke-bg);
+}
+
+@layer components {
+  .gutter-bleed {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .gutter-bleed::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 100vw;
+    transform: translateX(-50%);
+    pointer-events: none;
+    background: inherit;
+    backdrop-filter: inherit;
+    -webkit-backdrop-filter: inherit;
+  }
+}
+
+/* 额外样式 */
+.bg-card {
+  background-color: white;
+}
+
+.text-card-foreground {
+  color: #172033;
+}
+
+.text-muted-foreground {
+  color: #64748b;
+}
+
+.text-link {
+  color: #5b49ce;
+}
+
+.text-link:hover {
+  color: #4332b0;
+}
+
+/* react-day-picker 品牌主题覆盖 */
+.tuke-day-picker {
+  --rdp-accent-color: #5b49ce;
+  --rdp-accent-background-color: #f0edff;
+  --rdp-today-color: #5b49ce;
+  --rdp-day-height: 36px;
+  --rdp-day-width: 36px;
+  --rdp-day_button-height: 34px;
+  --rdp-day_button-width: 34px;
+  --rdp-day_button-border-radius: 10px;
+  --rdp-selected-font: 600 13px var(--font-sans);
+  font-size: 13px;
+  color: #1e293b;
+}
+
+.tuke-day-picker .rdp-month_caption {
+  font-size: 14px;
+  font-weight: 600;
+  color: #172033;
+}
+
+.tuke-day-picker .rdp-weekday {
+  font-size: 12px;
+  font-weight: 500;
+  color: #94a3b8;
+}
+
+.tuke-day-picker .rdp-button_previous,
+.tuke-day-picker .rdp-button_next {
+  border-radius: 8px;
+  transition: background-color 140ms ease;
+}
+
+.tuke-day-picker .rdp-button_previous:hover,
+.tuke-day-picker .rdp-button_next:hover {
+  background-color: #f3f1ff;
+}
+
+.tuke-day-picker .rdp-day_button:hover:not(:disabled) {
+  background-color: #f3f1ff;
+  color: #5b49ce;
+}
+
+.tuke-day-picker .rdp-selected .rdp-day_button {
+  background-color: #5b49ce;
+  border-color: #5b49ce;
+  color: #ffffff;
+}
+
+@keyframes skill-upload-indeterminate {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.skill-upload-indeterminate {
+  width: 100%;
+  background-color: rgb(91 73 206 / 0.22);
+  background-image: linear-gradient(
+    90deg,
+    rgb(91 73 206 / 0) 0%,
+    rgb(91 73 206) 50%,
+    rgb(91 73 206 / 0) 100%
+  );
+  background-size: 45% 100%;
+  background-repeat: no-repeat;
+  animation: skill-upload-indeterminate 1.2s linear infinite;
+}
+
+@keyframes toast-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-toast-in {
+  animation: toast-slide-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .skill-upload-indeterminate {
+    animation: none;
+    background-image: none;
+    background-color: rgb(91 73 206 / 0.7);
+  }
+
+  .animate-toast-in {
+    animation: none;
+  }
+}

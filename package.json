@@ -1,0 +1,13 @@
+{
+  "name": "tuka",
+  "private": true,
+  "scripts": {
+    "android:build:prod:debug": "npm --prefix android run android:build:prod:debug",
+    "android:build:prod:release": "npm --prefix android run android:build:prod:release",
+    "android:debug:device": "npm --prefix android run android:debug:device",
+    "release:apk": "npm --prefix android run release:apk",
+    "web:dev": "npm --prefix web run dev",
+    "web:build": "npm --prefix web run build",
+    "web:typecheck": "npm --prefix web run typecheck"
+  }
+}

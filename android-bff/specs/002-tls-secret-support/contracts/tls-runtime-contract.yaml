@@ -1,0 +1,81 @@
+contractVersion: 1.0.0
+feature: tls-secret-support
+service:
+  name: stock-mobile-api
+  namespaceScope: same-namespace
+
+runtimeModes:
+  - name: compatibility
+    description: Legacy mode for phased rollout where TLS is not enabled.
+    trigger:
+      tlsEnabled: false
+    listener:
+      protocol: http
+      portSource: PORT
+    guarantees:
+      - Existing mobile API routes and payload contracts remain unchanged.
+
+  - name: tls-enabled
+    description: Secure mode requiring TLS handshake for all inbound API requests.
+    trigger:
+      tlsEnabled: true
+    listener:
+      protocol: https
+      portSource: PORT
+    guarantees:
+      - Plain HTTP requests to the listener are rejected.
+      - Mobile API route paths and JSON payload schemas remain backward compatible.
+
+tlsMaterial:
+  source:
+    type: kubernetes-secret-volume
+    secretType: kubernetes.io/tls
+    secretName: stock-mobile-api-tls
+    requiredKeys:
+      cert: tls.crt
+      key: tls.key
+  runtimePaths:
+    certPathEnv: TLS_CERT_PATH
+    keyPathEnv: TLS_KEY_PATH
+  validation:
+    startupChecks:
+      - cert file exists and is readable
+      - key file exists and is readable
+      - certificate parses as PEM
+      - private key parses as PEM
+      - cert/key pair match
+      - certificate is not expired at startup
+    failureBehavior:
+      readiness: blocked
+      trafficServing: blocked
+      errorSignal: structured startup error log
+
+rotationContract:
+  mechanism: update-secret-and-rollout-restart
+  rolloutPolicy:
+    strategy: RollingUpdate
+    maxUnavailable: 0
+    maxSurge: 1
+  guarantees:
+    - New pods load updated cert/key during startup.
+    - Invalid replacement cert/key blocks pod readiness.
+  nonGoals:
+    - in-process hot reload without restart
+
+observabilityContract:
+  requiredEvents:
+    - tls_startup_validated
+    - tls_startup_failed
+    - tls_rotation_applied
+  requiredProbes:
+    - readinessProbe uses HTTPS /healthz
+    - livenessProbe uses HTTPS /healthz
+  diagnostics:
+    includeReasonCodeOnFailure: true
+    includeCertificateFingerprintOnSuccess: true
+
+compatibilityImpact:
+  apiPathOrSchemaChanges: none
+  transportBehaviorChange:
+    - In tls-enabled mode, clients must use HTTPS.
+    - In compatibility mode, existing HTTP behavior remains available.

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 )
@@ -27,6 +28,10 @@ func (s *Server) uploadMedia(w http.ResponseWriter, request *http.Request) {
 	if s.cfg.Media == nil {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地媒体存储未启用")
 		return
+	}
+
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetReadDeadline(time.Now().Add(5 * time.Minute))
 	}
 
 	contentType, _, _ := mime.ParseMediaType(request.Header.Get("Content-Type"))
@@ -136,7 +141,13 @@ func (s *Server) serveMedia(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	id := strings.TrimSpace(request.PathValue("id"))
-	rc, obj, err := s.cfg.Media.Open(request.Context(), id)
+	requestedWidth := 0
+	if rawW := strings.TrimSpace(request.URL.Query().Get("w")); rawW != "" {
+		if parsed, parseErr := strconv.Atoi(rawW); parseErr == nil && parsed > 0 {
+			requestedWidth = parsed
+		}
+	}
+	rc, obj, etagKey, err := s.cfg.Media.OpenThumbnail(request.Context(), id, requestedWidth)
 	if err != nil {
 		if errors.Is(err, localmedia.ErrNotFound) || errors.Is(err, localmedia.ErrInvalidID) {
 			writeError(w, http.StatusNotFound, "not_found", "媒体文件不存在")
@@ -147,13 +158,23 @@ func (s *Server) serveMedia(w http.ResponseWriter, request *http.Request) {
 	}
 	defer func() { _ = rc.Close() }()
 
+	etag := `"` + etagKey + `"`
+	if request.Header.Get("If-None-Match") == etag {
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
 	header := w.Header()
 	header.Set("Content-Type", obj.MIMEType)
 	header.Set("Content-Length", strconv.FormatInt(obj.Size, 10))
-	header.Set("ETag", `"`+obj.ID+`"`)
+	header.Set("ETag", etag)
 	header.Set("Cache-Control", "private, max-age=31536000, immutable")
 	header.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.WriteHeader(http.StatusOK)
+	if request.Method == http.MethodHead {
+		return
+	}
 	_, _ = io.Copy(w, rc)
 }
 

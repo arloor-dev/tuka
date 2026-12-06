@@ -247,6 +247,45 @@ func TestBaseInstructionDocumentsCrossPlatformShellWithoutBashSession(t *testing
 	}
 }
 
+func TestBuildInstructionHeadlessOmitsBrowserAndComputerAgents(t *testing.T) {
+	headless := BuildInstruction(InstructionOptions{
+		Headless:      true,
+		BrowserAgent:  false,
+		ComputerAgent: false,
+	})
+	for _, forbidden := range []string{
+		"browser_agent",
+		"computer_agent",
+		"agent-browser",
+		"human_takeover",
+		"Microsoft Edge",
+		"UI Automation",
+		"运行在用户电脑上的本地",
+	} {
+		if strings.Contains(headless, forbidden) {
+			t.Fatalf("headless instruction unexpectedly mentions %q:\n%s", forbidden, headless)
+		}
+	}
+	for _, expected := range []string{
+		"云端无头",
+		"ask_user",
+		"shell",
+		"当前为云端无头模式",
+	} {
+		if !strings.Contains(headless, expected) {
+			t.Fatalf("headless instruction missing %q:\n%s", expected, headless)
+		}
+	}
+	full := BuildInstruction(InstructionOptions{
+		Headless:      false,
+		BrowserAgent:  true,
+		ComputerAgent: true,
+	})
+	if full != DefaultInstruction {
+		t.Fatal("full desktop options did not return DefaultInstruction")
+	}
+}
+
 func TestStructuredToolFailureContinuesToolLoop(t *testing.T) {
 	type fixtureInput struct {
 		Index int `json:"index"`

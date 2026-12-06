@@ -59,6 +59,38 @@ func TestLoadBuiltinSkillsRejectsMissingDirectory(t *testing.T) {
 	}
 }
 
+func TestLoadBuiltinSkillsFilteredOmitsDisabledDesktopSkills(t *testing.T) {
+	skillsDir := filepath.Join("..", "..", "..", "builtin-skills")
+	src, names, err := loadBuiltinSkillsFiltered(
+		context.Background(),
+		skillsDir,
+		nil,
+		[]string{"agent-browser", "computer-use"},
+	)
+	if err != nil {
+		t.Fatalf("loadBuiltinSkillsFiltered: %v", err)
+	}
+	if src != nil || len(names) != 0 {
+		t.Fatalf("expected empty skill source when all desktop skills are excluded, got src=%v names=%v", src, names)
+	}
+
+	onlyBrowser, names, err := loadBuiltinSkillsFiltered(
+		context.Background(),
+		skillsDir,
+		nil,
+		[]string{"computer-use"},
+	)
+	if err != nil {
+		t.Fatalf("loadBuiltinSkillsFiltered(computer-use excluded): %v", err)
+	}
+	if !slices.Equal(names, []string{"agent-browser"}) {
+		t.Fatalf("names = %v, want [agent-browser]", names)
+	}
+	if _, err := onlyBrowser.LoadFrontmatter(context.Background(), "computer-use"); err == nil {
+		t.Fatal("excluded computer-use skill remained loadable")
+	}
+}
+
 func TestLoadBuiltinSkillsRejectsMissingRequiredSkill(t *testing.T) {
 	_, _, err := loadBuiltinSkills(context.Background(), filepath.Join("..", "..", ".agents", "skills"), []string{"not-a-real-skill"})
 	if err == nil {

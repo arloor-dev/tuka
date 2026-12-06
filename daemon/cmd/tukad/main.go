@@ -63,13 +63,15 @@ func main() {
 		workspaceDir     string
 		builtinSkillsDir string
 		addr             string
+		headless         bool
 		tokenStdin       bool
 		watchParentStdin bool
 	)
 	flag.StringVar(&dataDir, "data-dir", "", "Tuka local data directory (default OS app support dir)")
 	flag.StringVar(&workspaceDir, "workspace-dir", "", "Agent working directory (default ~/tuka-workspace)")
 	flag.StringVar(&builtinSkillsDir, "builtin-skills-dir", "", "Built-in skills directory")
-	flag.StringVar(&addr, "addr", "", "Loopback listen address (e.g. 127.0.0.1:0 or 127.0.0.1:18789)")
+	flag.StringVar(&addr, "addr", "", "Listen address (e.g. 127.0.0.1:0, 127.0.0.1:18789, or 0.0.0.0:18789)")
+	flag.BoolVar(&headless, "headless", false, "Run in standalone headless cloud mode (disables browser/computer desktop agents)")
 	flag.BoolVar(&tokenStdin, "token-stdin", false, "Read daemon bearer token from first line of stdin")
 	flag.BoolVar(&watchParentStdin, "watch-stdin", false, "Exit gracefully when stdin reaches EOF (sidecar parent exited)")
 	flag.Parse()
@@ -105,6 +107,7 @@ func main() {
 		BuiltinSkillsDir: builtinSkillsDir,
 		Addr:             addr,
 		Token:            token,
+		Headless:         headless,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -57,6 +57,9 @@ type App struct {
 	scheduler       *scheduletask.Scheduler
 	memories        *usermemory.Service
 	httpServer      *http.Server
+	remoteManager   *RemoteListenerManager
+	remoteInitCfg   localsettings.RemoteAccessConfig
+	headless        bool
 	eventHub        *api.EventHub
 	cancelAPIRuns   context.CancelFunc
 	browserSessions *browseragent.Manager
@@ -657,6 +660,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		WorkspaceDir:       workspaceDir,
 		Projects:           projectStore,
 		WorkspaceLoader:    workspaceLoader,
+		SubagentRunDirs:    runScreenshotDirs,
 		Media:              mediaStore,
 		Settings:           settingsStore,
 		Events:             eventHub,
@@ -669,6 +673,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		FeishuBind:         feishuBinder,
 		Schedules:          scheduleService,
 		Images:             imageFetcher,
+		Version:            cfg.Version,
+		Headless:           cfg.Headless,
 	}
 	if app.browserSessions != nil {
 		apiConfig.BrowserSessions = app.browserSessions
@@ -676,6 +682,16 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	productAPI, err := api.NewServer(apiConfig)
 	if err != nil {
 		return app, err
+	}
+	app.headless = cfg.Headless
+	app.remoteInitCfg = cfg.HTTP.RemoteAccess
+	if !cfg.Headless {
+		remoteMgr := newRemoteListenerManager(apiContext, productAPI, eventHub, logger)
+		productAPI.SetRemoteController(remoteMgr)
+		app.remoteManager = remoteMgr
+		app.addCloser(func(closeCtx context.Context) {
+			remoteMgr.Close(closeCtx)
+		})
 	}
 	app.Handler = productAPI
 	return app, nil
@@ -761,7 +777,14 @@ func assembleTools(
 	var builtinSkills skill.Source
 	if strings.TrimSpace(cfg.Tools.SkillsDir) != "" {
 		if info, statErr := os.Stat(cfg.Tools.SkillsDir); statErr == nil && info.IsDir() {
-			builtinSkillSource, names, err := loadBuiltinSkills(ctx, cfg.Tools.SkillsDir, cfg.Tools.RequiredSkills)
+			var excludedSkills []string
+			if !cfg.Tools.BrowserAgent {
+				excludedSkills = append(excludedSkills, "agent-browser")
+			}
+			if !cfg.Tools.ComputerAgent {
+				excludedSkills = append(excludedSkills, "computer-use")
+			}
+			builtinSkillSource, names, err := loadBuiltinSkillsFiltered(ctx, cfg.Tools.SkillsDir, cfg.Tools.RequiredSkills, excludedSkills)
 			if err != nil {
 				return nil, nil, fmt.Errorf("configure builtin skills: %w", err)
 			}
@@ -886,13 +909,16 @@ func (a *App) Run(ctx context.Context) error {
 	httpServer := &http.Server{
 		Addr: boundAddr, Handler: a.Handler,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
-		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 1 << 20,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute, MaxHeaderBytes: 1 << 20,
 		ErrorLog: slog.NewLogLogger(a.logger.Handler(), slog.LevelError),
 	}
 	a.httpServer = httpServer
 	if a.memories != nil {
 		a.memories.Start(ctx)
+	}
+	if a.remoteManager != nil && a.remoteInitCfg.Enabled {
+		a.remoteManager.Apply(ctx, a.remoteInitCfg)
 	}
 	if a.onReady != nil {
 		a.onReady(boundAddr)

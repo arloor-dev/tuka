@@ -379,6 +379,55 @@ pub struct MemorySettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteAccessSettingsView {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub has_token: bool,
+    #[serde(default)]
+    pub token_masked: String,
+    #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRuntimeStatus {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub bound_addr: String,
+    #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default)]
+    pub last_error: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTokenReveal {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub public_base_url: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub connect_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct PublicSettings {
     #[serde(default)]
     pub default_model: String,
@@ -402,6 +451,8 @@ pub struct PublicSettings {
     pub feishu: FeishuSettingsView,
     #[serde(default)]
     pub memory: MemorySettings,
+    #[serde(default)]
+    pub remote_access: RemoteAccessSettingsView,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

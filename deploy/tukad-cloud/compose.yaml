@@ -1,0 +1,27 @@
+services:
+  tukad-cloud:
+    build:
+      context: ../..
+      dockerfile: daemon/Dockerfile
+    container_name: tukad-cloud
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18789:18789"
+    environment:
+      TUKA_HEADLESS: "true"
+      TUKA_ADDR: "0.0.0.0:18789"
+      # Replace with a 64-char hex secret (`openssl rand -hex 32`)
+      TUKA_DAEMON_TOKEN: "${TUKA_DAEMON_TOKEN:?TUKA_DAEMON_TOKEN is required}"
+      TUKA_ALLOWED_ORIGINS: "${TUKA_ALLOWED_ORIGINS:-}"
+      TUKA_MEMORY_ENABLED: "true"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GROK_API_KEY: "${GROK_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+    volumes:
+      - tukad_data:/data/tuka
+      - tukad_workspace:/data/workspace
+
+volumes:
+  tukad_data:
+  tukad_workspace:

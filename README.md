@@ -5,14 +5,15 @@
 <h1 align="center">Tuka</h1>
 
 <p align="center">
-  <strong>面向本地代码仓库与个人电脑自动化的原生 Coding Agent 工作台</strong><br>
-  Rust + GPUI 原生桌面端 · Go Google ADK v2 守护进程 · 隔离式浏览器与桌面子代理 · 飞书长连接
+  <strong>面向本地代码仓库与个人电脑自动化的多端 Coding Agent Monorepo</strong><br>
+  Go Google ADK v2 守护进程 · Rust + GPUI 原生桌面端 · Kotlin Compose Android 端 · React Router 7 Web 端 · Rust Android BFF
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Desktop-Rust%20%2B%20GPUI-orange?style=flat-square" alt="Rust + GPUI">
   <img src="https://img.shields.io/badge/Engine-Go%20ADK%20v2-00ADD8?style=flat-square" alt="Go ADK v2">
-  <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-555555?style=flat-square" alt="Windows | macOS">
+  <img src="https://img.shields.io/badge/Android-Kotlin%20%2B%20Compose-3DDC84?style=flat-square" alt="Kotlin + Compose">
+  <img src="https://img.shields.io/badge/Web-React%20Router%207-61DAFB?style=flat-square" alt="React Router 7">
   <img src="https://img.shields.io/badge/Storage-SQLite%20WAL%20(Zero%20Deps)-2E7D32?style=flat-square" alt="SQLite WAL">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License"></a>
 </p>
@@ -224,13 +225,19 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 
 ## 目录结构
 
-- `daemon/`：Go Google ADK v2 本地引擎（`tukad`，含多模型适配、工具集、`browseragent`、`computeragent`、`usermemory`、`scheduletask`、飞书长连接等）
+本仓库为不使用 Git Submodule 的统一 Monorepo：
+
+- `daemon/`：Go Google ADK v2 引擎（`tukad`，支持桌面端本地 Sidecar 与云端无头模式，含多模型适配、工具集、`browseragent`、`computeragent`、`usermemory`、`scheduletask`、飞书长连接等）
 - `desktop/`：Rust GPUI + `gpui-component` 跨平台原生桌面应用（`tuka`）
+- `android/`：Kotlin + Jetpack Compose 原生 Android 客户端（`tuka-android`）
+- `web/`：React Router 7 + React 19 Web 端与同源 BFF（`tuka-web`）
+- `android-bff/`：Rust Axum Android 移动端 BFF（`android-bff`，提供登录、自选股、人气榜、版本更新等接口）
 - `computer-use/`：跨平台原生桌面操控引擎（`windows/` Rust `win-ctl`、`macos/` Swift `mac-ctl`，支持独立 CLI / Skill / MCP Server）
 - `browser-use/`：面向外部 Agent 的 Tuka 浏览器操控 Skill（`SKILL.md`）
 - `builtin-skills/`：内置技能（`agent-browser`、`computer-use`）
+- `deploy/`：云端无头 `tukad`（`deploy/tukad-cloud/`）及 Web/Android BFF 编排（`deploy/stack/`）
 - `docs/`：专题文档与实机界面截图（`docs/images/`）
-- `scripts/`：开发启动脚本、图标生成脚本与 Windows / macOS 自包含打包脚本
+- `scripts/`：开发启动脚本、全平台彩色图标生成脚本（`generate-icons.py`）与 Windows / macOS 自包含打包脚本
 
 ---
 
@@ -244,6 +251,18 @@ go test -gcflags="all=-N -l" ./...
 # Rust 桌面端单元测试
 cd ../desktop
 cargo test --offline
+
+# Rust Android BFF 单元测试（内置 SQLX_OFFLINE=true）
+cd ../android-bff
+cargo test
+
+# Web 端类型检查与构建
+cd ../web
+npm run typecheck && npm run build
+
+# Android 端构建与真机调试（也可在仓库根目录直接执行 npm run android:*）
+npm run android:build:prod:debug
+npm run android:debug:device
 ```
 
 操控与隔离回归测试：
