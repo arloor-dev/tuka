@@ -106,10 +106,13 @@ import {
   MAX_AUTO_SESSION_RETRIES,
   computeHealthRetryDelayMs,
   computeSessionRetryDelayMs,
+  getCachedTargetDefaultModel,
   getTukaTargetKey,
   isConnectivityFailure,
   probeAndCacheTargetHealth,
+  recordTargetDefaultModel,
   recordTargetHealth,
+  subscribeTargetDefaultModelChange,
 } from "~/lib/tuka-health";
 import {
   effectiveConnectionMode,
@@ -293,6 +296,8 @@ export default function AgentPage() {
     index: number;
   } | null>(null);
   const [selectedModel, setSelectedModel] = useState<AgentModel>("deepseek");
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [sessionsLoadingMore, setSessionsLoadingMore] = useState(false);
   const [sessionsHasMore, setSessionsHasMore] = useState(false);
@@ -384,6 +389,8 @@ export default function AgentPage() {
   const sessionRetryTimerRef = useRef<number | null>(null);
   const targetEpochRef = useRef(0);
   const sessionsLoadedEpochRef = useRef(-1);
+  const modelsLoadedEpochRef = useRef(-1);
+  const modelsAbortRef = useRef<AbortController | null>(null);
   const targetProbeAbortRef = useRef<AbortController | null>(null);
   const healthRetryTimerRef = useRef<number | null>(null);
   const bootstrapTargetRef = useRef<
@@ -444,6 +451,8 @@ export default function AgentPage() {
     events.length === 0 &&
     !running &&
     !conversationLoading;
+  const modelEditableRef = useRef(modelEditable);
+  modelEditableRef.current = modelEditable;
   const composerModel = activeSession?.model || selectedModel;
   const composerModelRef = useRef(composerModel);
   composerModelRef.current = composerModel;
@@ -461,6 +470,107 @@ export default function AgentPage() {
       }
     },
     [checkModelSupportsFiles, checkModelSupportsImages]
+  );
+
+  const applyDefaultModelSync = useCallback(
+    (
+      nextDefault: AgentModel,
+      options?: { forceFollow?: boolean; knownNames?: AgentModel[] },
+    ) => {
+      const normalized = nextDefault.trim().toLowerCase();
+      if (!normalized) return;
+      const knownNames = options?.knownNames ?? modelInfosRef.current.map((item) => item.name);
+      if (knownNames.length > 0 && !knownNames.includes(normalized)) return;
+      const prevDefault = defaultModelRef.current;
+      setDefaultModel(normalized);
+      if (!modelEditableRef.current) return;
+      const currentSelected = selectedModelRef.current;
+      const shouldFollow =
+        Boolean(options?.forceFollow) ||
+        normalized !== prevDefault ||
+        !currentSelected ||
+        currentSelected === prevDefault ||
+        (knownNames.length > 0 && !knownNames.includes(currentSelected));
+      if (shouldFollow && currentSelected !== normalized) {
+        applyComposerModel(normalized);
+      }
+    },
+    [applyComposerModel],
+  );
+
+  const refreshModels = useCallback(
+    async (
+      target: TukaTarget,
+      epoch: number,
+      options?: { forceFollow?: boolean },
+    ) => {
+      modelsAbortRef.current?.abort();
+      const controller = new AbortController();
+      modelsAbortRef.current = controller;
+      try {
+        const modelsRes = await tukaFetch(target, "models", {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+        });
+        if (
+          !modelsRes.ok ||
+          controller.signal.aborted ||
+          targetEpochRef.current !== epoch
+        ) {
+          return;
+        }
+        const modelsPayload = (await modelsRes.json().catch(() => null)) as {
+          defaultModel?: unknown;
+          models?: unknown;
+        } | null;
+        const infos: TukaModelInfo[] = Array.isArray(modelsPayload?.models)
+          ? modelsPayload.models.flatMap((item) => {
+              if (!item || typeof item !== "object") return [];
+              const rec = item as Record<string, unknown>;
+              const name = typeof rec.name === "string" ? rec.name.trim() : "";
+              if (!name) return [];
+              return [
+                {
+                  name,
+                  supportsImages: rec.supportsImages === true,
+                  supportsFiles: rec.supportsFiles === true,
+                },
+              ];
+            })
+          : [];
+        if (
+          controller.signal.aborted ||
+          targetEpochRef.current !== epoch ||
+          infos.length === 0
+        ) {
+          return;
+        }
+        const names = infos.map((item) => item.name);
+        const nextDefault =
+          typeof modelsPayload?.defaultModel === "string" &&
+          names.includes(modelsPayload.defaultModel)
+            ? modelsPayload.defaultModel
+            : names[0];
+        const wasLoaded = modelsLoadedEpochRef.current === epoch;
+        modelsLoadedEpochRef.current = epoch;
+        recordTargetDefaultModel(target, nextDefault, { notify: false });
+        setModelInfos(infos);
+        setAvailableModels(names);
+        applyDefaultModelSync(nextDefault, {
+          forceFollow: !wasLoaded || options?.forceFollow,
+          knownNames: names,
+        });
+      } catch {
+        // Non-fatal: fallback model catalog stays usable.
+      } finally {
+        if (modelsAbortRef.current === controller) {
+          modelsAbortRef.current = null;
+        }
+      }
+    },
+    [applyDefaultModelSync],
   );
 
   useEffect(() => {
@@ -1012,54 +1122,10 @@ export default function AgentPage() {
       setTargetStatus("online");
       setTargetError(null);
 
-      // Load models in parallel without blocking session recovery.
-      void tukaFetch(target, "models", {
-        headers: { Accept: "application/json" },
-        signal: abortController.signal,
-        timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
-      })
-        .then(async (modelsRes) => {
-          if (!modelsRes.ok || abortController.signal.aborted || targetEpochRef.current !== epoch) {
-            return;
-          }
-          const modelsPayload = (await modelsRes.json().catch(() => null)) as {
-            defaultModel?: unknown;
-            models?: unknown;
-          } | null;
-          const infos: TukaModelInfo[] = Array.isArray(modelsPayload?.models)
-            ? modelsPayload.models.flatMap((item) => {
-                if (!item || typeof item !== "object") return [];
-                const rec = item as Record<string, unknown>;
-                const name =
-                  typeof rec.name === "string" ? rec.name.trim() : "";
-                if (!name) return [];
-                return [
-                  {
-                    name,
-                    supportsImages: rec.supportsImages === true,
-                    supportsFiles: rec.supportsFiles === true,
-                  },
-                ];
-              })
-            : [];
-          if (!abortController.signal.aborted && targetEpochRef.current === epoch && infos.length > 0) {
-            const names = infos.map((item) => item.name);
-            const nextDefault =
-              typeof modelsPayload?.defaultModel === "string" &&
-              names.includes(modelsPayload.defaultModel)
-                ? modelsPayload.defaultModel
-                : names[0];
-            setModelInfos(infos);
-            setAvailableModels(names);
-            setDefaultModel(nextDefault);
-            if (!activeSessionIdRef.current) {
-              setSelectedModel(nextDefault);
-            }
-          }
-        })
-        .catch(() => {
-          // Non-fatal: fallback model catalog stays usable.
-        });
+      // Refresh model catalog without blocking session recovery.
+      if (modelsLoadedEpochRef.current !== epoch) {
+        void refreshModels(target, epoch);
+      }
 
       const needsSessionLoad =
         sessionsLoadedEpochRef.current !== epoch ||
@@ -1075,7 +1141,13 @@ export default function AgentPage() {
         void refreshPendingQuestions(activeSessionIdRef.current);
       }
     },
-    [clearHealthRetryTimer, clearSessionRetryTimer, loadSessions, refreshPendingQuestions],
+    [
+      clearHealthRetryTimer,
+      clearSessionRetryTimer,
+      loadSessions,
+      refreshModels,
+      refreshPendingQuestions,
+    ],
   );
 
   bootstrapTargetRef.current = (options) => {
@@ -1130,12 +1202,23 @@ export default function AgentPage() {
 
     const epoch = ++targetEpochRef.current;
     sessionsLoadedEpochRef.current = -1;
+    modelsLoadedEpochRef.current = -1;
     clearSessionRetryTimer();
     clearHealthRetryTimer();
     sessionListAbortRef.current?.abort();
     sessionListAbortRef.current = null;
+    modelsAbortRef.current?.abort();
+    modelsAbortRef.current = null;
     targetProbeAbortRef.current?.abort();
     targetProbeAbortRef.current = null;
+
+    const cachedDefault = getCachedTargetDefaultModel(activeTarget);
+    if (cachedDefault) {
+      setDefaultModel(cachedDefault);
+      if (modelEditableRef.current) {
+        setSelectedModel(cachedDefault);
+      }
+    }
 
     if (isTargetSwitch) {
       sessionListRequestRef.current += 1;
@@ -1178,6 +1261,7 @@ export default function AgentPage() {
       }
     }
 
+    void refreshModels(activeTarget, epoch, { forceFollow: true });
     void runTargetBootstrap(activeTarget, epoch, {
       quiet: false,
       forceReloadSessions: true,
@@ -1193,6 +1277,8 @@ export default function AgentPage() {
       clearHealthRetryTimer();
       sessionListAbortRef.current?.abort();
       sessionListAbortRef.current = null;
+      modelsAbortRef.current?.abort();
+      modelsAbortRef.current = null;
       targetProbeAbortRef.current?.abort();
       targetProbeAbortRef.current = null;
     };
@@ -1206,10 +1292,22 @@ export default function AgentPage() {
     clearSessionRetryTimer,
     loadSessions,
     navigate,
+    refreshModels,
     runTargetBootstrap,
   ]);
 
-  // Immediately probe recovery when browser regains network or tab returns to foreground.
+  // Immediately sync default model updates saved in Settings (same tab or another tab).
+  useEffect(() => {
+    if (!targetsHydrated) return;
+    return subscribeTargetDefaultModelChange((changedTargetKey, nextDefault) => {
+      if (changedTargetKey !== getTukaTargetKey(activeTargetRef.current)) {
+        return;
+      }
+      applyDefaultModelSync(nextDefault, { forceFollow: true });
+    });
+  }, [applyDefaultModelSync, targetsHydrated]);
+
+  // Immediately probe recovery and refresh default model when browser regains network or tab returns to foreground.
   useEffect(() => {
     if (!targetsHydrated) return;
     const triggerRecoveryIfNeeded = () => {
@@ -1220,25 +1318,31 @@ export default function AgentPage() {
           targetEpochRef.current,
           { quiet: true, forceReloadSessions: true },
         );
-      } else if (
-        targetStatusRef.current === "online" &&
-        sessionsLoadedEpochRef.current !== targetEpochRef.current &&
-        !sessionListAbortRef.current
-      ) {
-        void loadSessions(false, sessionQueryRef.current, {
-          retryAttempt: 0,
-          expectedEpoch: targetEpochRef.current,
-          targetOverride: activeTargetRef.current,
-        });
+      } else if (targetStatusRef.current === "online") {
+        void refreshModels(activeTargetRef.current, targetEpochRef.current);
+        if (
+          sessionsLoadedEpochRef.current !== targetEpochRef.current &&
+          !sessionListAbortRef.current
+        ) {
+          void loadSessions(false, sessionQueryRef.current, {
+            retryAttempt: 0,
+            expectedEpoch: targetEpochRef.current,
+            targetOverride: activeTargetRef.current,
+          });
+        }
       }
     };
     window.addEventListener("online", triggerRecoveryIfNeeded);
+    window.addEventListener("focus", triggerRecoveryIfNeeded);
+    window.addEventListener("pageshow", triggerRecoveryIfNeeded);
     document.addEventListener("visibilitychange", triggerRecoveryIfNeeded);
     return () => {
       window.removeEventListener("online", triggerRecoveryIfNeeded);
+      window.removeEventListener("focus", triggerRecoveryIfNeeded);
+      window.removeEventListener("pageshow", triggerRecoveryIfNeeded);
       document.removeEventListener("visibilitychange", triggerRecoveryIfNeeded);
     };
-  }, [targetsHydrated, loadSessions, runTargetBootstrap]);
+  }, [targetsHydrated, loadSessions, refreshModels, runTargetBootstrap]);
 
   // Global SSE subscription for live ask_user prompts and session events.
   // Only stays active while target is online; repeated disconnects trigger a fast health re-probe.
@@ -1344,15 +1448,13 @@ export default function AgentPage() {
                 const next = (
                   firstString(rec, ["defaultModel", "default_model"]) || ""
                 ).toLowerCase();
-                const knownNames = modelInfosRef.current.map((item) => item.name);
-                if (next && (knownNames.length === 0 || knownNames.includes(next))) {
-                  const prevDefault = defaultModelRef.current;
-                  setDefaultModel(next);
-                  if (!activeSessionIdRef.current) {
-                    setSelectedModel((current) =>
-                      !current || current === prevDefault ? next : current
-                    );
-                  }
+                if (next) {
+                  recordTargetDefaultModel(activeTargetRef.current, next, {
+                    notify: false,
+                  });
+                  applyDefaultModelSync(next, {
+                    forceFollow: next !== defaultModelRef.current,
+                  });
                 }
               } else if (
                 event.type === "run_started" ||
@@ -1368,6 +1470,7 @@ export default function AgentPage() {
                 backoffMs = 1000;
                 if (hadConnectedOnce && targetEpochRef.current === expectedEpoch) {
                   void loadSessions(true);
+                  void refreshModels(activeTargetRef.current, expectedEpoch);
                   if (activeSessionIdRef.current) {
                     void refreshPendingQuestions(activeSessionIdRef.current);
                   }
@@ -1407,7 +1510,9 @@ export default function AgentPage() {
     activeTarget.connectionMode,
     targetStatus,
     targetsHydrated,
+    applyDefaultModelSync,
     loadSessions,
+    refreshModels,
     refreshPendingQuestions,
   ]);
 

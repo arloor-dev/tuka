@@ -11,6 +11,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPendingQuestion
 import com.anonymous.stocknative.nativeapp.core.agent.AgentQuestionAnswer
 import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
+import com.anonymous.stocknative.nativeapp.core.agent.AgentSettings
 import com.anonymous.stocknative.nativeapp.core.agent.AgentStreamKeepAlive
 import com.anonymous.stocknative.nativeapp.core.agent.AgentStreamPacket
 import com.anonymous.stocknative.nativeapp.core.agent.BUILTIN_TUKA_TARGET_ID
@@ -285,6 +286,14 @@ class AgentViewModel(
         viewModelScope.launch {
             agentRepository.targetHealth.collect { healthMap ->
                 _uiState.update { it.copy(targetHealthById = healthMap) }
+            }
+        }
+        viewModelScope.launch {
+            agentRepository.settingsUpdates.collect { update ->
+                val active = targetStore.currentTarget()
+                if (update.targetId == active.id && update.baseUrl == active.baseUrl) {
+                    applySyncedModelSettings(update.settings, forceFollowDefault = true)
+                }
             }
         }
         viewModelScope.launch {
@@ -697,23 +706,17 @@ class AgentViewModel(
                                         ?: payloadObj?.get("default_model")?.jsonPrimitive?.contentOrNull
                                 ).orEmpty().trim().lowercase()
                                 if (next.isNotEmpty()) {
-                                    _uiState.update { state ->
-                                        if (state.availableModels.isNotEmpty() && next !in state.availableModels) {
-                                            state
-                                        } else {
-                                            val nextSelected =
-                                                if (state.activeSessionId == null &&
-                                                    (state.selectedModel.isBlank() || state.selectedModel == state.defaultModel)
-                                                ) {
-                                                    next
-                                                } else {
-                                                    state.selectedModel
-                                                }
-                                            state.copy(
+                                    val state = _uiState.value
+                                    val models = state.availableModels.ifEmpty { listOf(next) }
+                                    if (next in models) {
+                                        applySyncedModelSettings(
+                                            settings = AgentSettings(
                                                 defaultModel = next,
-                                                selectedModel = nextSelected,
-                                            )
-                                        }
+                                                models = models,
+                                                modelInfos = state.modelInfos,
+                                            ),
+                                            forceFollowDefault = next != state.defaultModel,
+                                        )
                                     }
                                 }
                             }
@@ -904,12 +907,17 @@ class AgentViewModel(
         }
     }
 
-    fun loadModelSettings(target: TukaTarget = targetStore.currentTarget()) {
+    fun loadModelSettings(
+        target: TukaTarget = targetStore.currentTarget(),
+        quiet: Boolean = false,
+    ) {
         if (!hasTargetConfigured()) return
         val expectedSig = lastTargetSignature
         modelSettingsJob?.cancel()
         val generation = ++modelSettingsGeneration
-        _uiState.update { it.copy(modelSettingsLoading = true, modelSettingsError = null) }
+        if (!quiet) {
+            _uiState.update { it.copy(modelSettingsLoading = true, modelSettingsError = null) }
+        }
         modelSettingsJob = viewModelScope.launch {
             val result = try {
                 Result.success(agentRepository.getSettings(target = target))
@@ -923,34 +931,65 @@ class AgentViewModel(
             }
             result
                 .onSuccess { settings ->
-                    _uiState.update { state ->
-                        val nextSelected = if (state.modelEditable && state.pendingImages.isEmpty() && state.pendingFiles.isEmpty()) {
-                            settings.defaultModel
-                        } else if (state.selectedModel in settings.models) {
-                            state.selectedModel
-                        } else {
-                            settings.defaultModel
-                        }
-                        state.copy(
-                            defaultModel = settings.defaultModel,
-                            selectedModel = nextSelected,
-                            availableModels = settings.models.ifEmpty { state.availableModels },
-                            modelInfos = settings.modelInfos,
-                            modelSettingsLoading = false,
-                            modelSettingsInitialized = true,
-                            modelSettingsError = null,
-                        )
-                    }
+                    applySyncedModelSettings(
+                        settings = settings,
+                        forceFollowDefault = !_uiState.value.modelSettingsInitialized,
+                    )
                 }
                 .onFailure { error ->
                     _uiState.update {
                         it.copy(
                             modelSettingsLoading = false,
                             modelSettingsInitialized = true,
-                            modelSettingsError = error.message ?: "无法加载模型设置。",
+                            modelSettingsError = if (quiet) it.modelSettingsError else (error.message ?: "无法加载模型设置。"),
                         )
                     }
                 }
+        }
+    }
+
+    private fun applySyncedModelSettings(
+        settings: AgentSettings,
+        forceFollowDefault: Boolean,
+    ) {
+        val current = _uiState.value
+        val resolvedModels = settings.models.ifEmpty { current.availableModels }
+        val resolvedInfos = settings.modelInfos.ifEmpty { current.modelInfos }
+        val resolvedDefault = settings.defaultModel.takeIf { it.isNotBlank() } ?: current.defaultModel
+        val defaultChanged = resolvedDefault != current.defaultModel
+        val shouldFollowDefault = current.modelEditable && (
+            forceFollowDefault ||
+                defaultChanged ||
+                current.selectedModel.isBlank() ||
+                current.selectedModel == current.defaultModel ||
+                (resolvedModels.isNotEmpty() && current.selectedModel !in resolvedModels)
+        )
+        val nextSelected = when {
+            shouldFollowDefault -> resolvedDefault
+            resolvedModels.isEmpty() || current.selectedModel in resolvedModels -> current.selectedModel
+            else -> resolvedDefault
+        }
+        if (current.modelEditable && nextSelected != current.selectedModel) {
+            val supportsImages = resolvedInfos.firstOrNull { it.name == nextSelected }?.supportsImages
+                ?: agentModelSupportsImages(nextSelected)
+            val supportsFiles = resolvedInfos.firstOrNull { it.name == nextSelected }?.supportsFiles
+                ?: agentModelSupportsFiles(nextSelected)
+            if (!supportsImages) {
+                discardPendingAttachments()
+            } else if (!supportsFiles) {
+                discardPendingFiles()
+            }
+        }
+        _uiState.update { state ->
+            state.copy(
+                defaultModel = resolvedDefault,
+                selectedModel = nextSelected,
+                availableModels = resolvedModels,
+                modelInfos = resolvedInfos,
+                modelSettingsLoading = false,
+                modelSettingsInitialized = true,
+                modelSettingsError = null,
+            )
         }
     }
 
@@ -1597,6 +1636,9 @@ class AgentViewModel(
     fun onForeground() {
         onAppResumed()
         if (!hasTargetConfigured()) return
+        if (_uiState.value.connectionState == TukaConnectionState.ONLINE) {
+            loadModelSettings(targetStore.currentTarget(), quiet = true)
+        }
         for (sessionId in interruptedSessionIds.toList()) {
             val key = sessionKey(sessionId)
             if (!sessionStreams.containsKey(key)) {

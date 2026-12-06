@@ -39,7 +39,12 @@ import {
   WrenchScrewdriverIcon,
   XMarkIcon,
 } from "@heroicons/react/24/outline";
-import { DeepSeekLogo, GrokLogo, OpenAILogo } from "~/components/AgentModelIcons";
+import {
+  DeepSeekLogo,
+  GeminiLogo,
+  GrokLogo,
+  OpenAILogo,
+} from "~/components/AgentModelIcons";
 import {
   TukaAssetImage,
   useResolvedTukaImageSrc,
@@ -104,6 +109,7 @@ export function modelDescription(model: AgentModel): string {
 export function AgentModelLogo({ model }: { model: AgentModel }) {
   if (model === "openai") return <OpenAILogo />;
   if (model === "grok") return <GrokLogo />;
+  if (model === "gemini") return <GeminiLogo />;
   return <DeepSeekLogo />;
 }
 

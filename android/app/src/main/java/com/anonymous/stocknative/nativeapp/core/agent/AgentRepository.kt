@@ -15,7 +15,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -73,6 +76,15 @@ class AgentRepository(
 
     private val healthRegistry = TukaTargetHealthRegistry()
     val targetHealth: StateFlow<Map<String, TukaTargetHealth>> = healthRegistry.healthByTargetId
+
+    data class TargetSettingsUpdate(
+        val targetId: String,
+        val baseUrl: String,
+        val settings: AgentSettings,
+    )
+
+    private val _settingsUpdates = MutableSharedFlow<TargetSettingsUpdate>(extraBufferCapacity = 8)
+    val settingsUpdates: SharedFlow<TargetSettingsUpdate> = _settingsUpdates.asSharedFlow()
 
     fun recordTargetOnline(
         target: TukaTarget,
@@ -281,7 +293,15 @@ class AgentRepository(
             .put(payload.toRequestBody(JSON_MEDIA_TYPE))
             .build()
         execute(request)
-        getSettings()
+        val updated = getSettings(target = target)
+        _settingsUpdates.tryEmit(
+            TargetSettingsUpdate(
+                targetId = target.id,
+                baseUrl = target.baseUrl,
+                settings = updated,
+            ),
+        )
+        updated
     }
 
     suspend fun listSkills(): AgentSkillListResponse = AgentSkillListResponse(emptyList())

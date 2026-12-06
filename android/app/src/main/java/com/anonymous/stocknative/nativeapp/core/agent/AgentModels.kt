@@ -62,6 +62,7 @@ fun agentModelSubtitle(model: String): String = when (model.lowercase()) {
 fun agentModelIcon(model: String): Int = when (model.lowercase()) {
     AGENT_MODEL_OPENAI -> R.drawable.ic_model_openai
     AGENT_MODEL_GROK -> R.drawable.ic_model_grok
+    AGENT_MODEL_GEMINI -> R.drawable.ic_model_gemini
     else -> R.drawable.ic_model_deepseek
 }
 

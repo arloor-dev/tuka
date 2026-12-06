@@ -11,7 +11,12 @@ import {
   ServerStackIcon,
 } from "@heroicons/react/24/outline";
 
-import { DeepSeekLogo, GrokLogo, OpenAILogo } from "~/components/AgentModelIcons";
+import {
+  DeepSeekLogo,
+  GeminiLogo,
+  GrokLogo,
+  OpenAILogo,
+} from "~/components/AgentModelIcons";
 import { SiteHeader } from "~/components/SiteHeader";
 import { MemoriesManager } from "~/components/MemoriesManager";
 import { SchedulesManager, type ScheduleItem } from "~/components/SchedulesManager";
@@ -25,6 +30,7 @@ import {
 import {
   getTukaTargetKey,
   probeAndCacheTargetHealth,
+  recordTargetDefaultModel,
 } from "~/lib/tuka-health";
 import {
   displayTargetEndpoint,
@@ -69,6 +75,7 @@ function modelDescription(model: AgentModel): string {
 function ModelLogo({ model }: { model: AgentModel }) {
   if (model === "openai") return <OpenAILogo className="h-6 w-6" />;
   if (model === "grok") return <GrokLogo className="h-6 w-6" />;
+  if (model === "gemini") return <GeminiLogo className="h-6 w-6" />;
   return <DeepSeekLogo className="h-6 w-6" />;
 }
 
@@ -243,7 +250,9 @@ export default function SettingsPage() {
           if (names.length > 0) {
             setModels(names);
             const def = parseAgentModel(payload?.defaultModel);
-            setCurrentDefault(def && names.includes(def) ? def : names[0]);
+            const resolved = def && names.includes(def) ? def : names[0];
+            setCurrentDefault(resolved);
+            recordTargetDefaultModel(activeTarget, resolved, { notify: false });
           }
         } else {
           setModelError("无法从当前 Tuka 目标加载模型列表。");
@@ -445,6 +454,7 @@ export default function SettingsPage() {
         parseAgentModel(payload?.settings?.defaultModel ?? payload?.defaultModel) ||
         model;
       setCurrentDefault(next);
+      recordTargetDefaultModel(activeTarget, next, { notify: true });
     } catch (error) {
       setModelError(error instanceof Error ? error.message : "保存默认模型失败");
     } finally {

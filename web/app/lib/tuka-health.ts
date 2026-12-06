@@ -32,10 +32,113 @@ export interface TukaTargetHealthEntry {
 }
 
 const HEALTH_CHANGE_EVENT = "tuka-target-health-changed";
+const DEFAULT_MODEL_STORAGE_KEY = "tuka_web_default_models_v1";
+const DEFAULT_MODEL_CHANGE_EVENT = "tuka-target-default-model-changed";
 const healthCache = new Map<string, TukaTargetHealthEntry>();
+const defaultModelCache = new Map<string, string>();
 
 export function getTukaTargetKey(target: TukaTarget): string {
   return `${target.id}|${target.baseUrl}|${target.token}|${target.connectionMode}`;
+}
+
+function readStoredDefaultModels(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(DEFAULT_MODEL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) {
+        out[k] = v.trim().toLowerCase();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function getCachedTargetDefaultModel(target: TukaTarget): string | null {
+  const key = getTukaTargetKey(target);
+  const inMem = defaultModelCache.get(key);
+  if (inMem) return inMem;
+  const stored = readStoredDefaultModels()[key];
+  if (stored) {
+    defaultModelCache.set(key, stored);
+    return stored;
+  }
+  return null;
+}
+
+export function recordTargetDefaultModel(
+  target: TukaTarget,
+  defaultModel: string,
+  options?: { notify?: boolean },
+): void {
+  const normalized = defaultModel.trim().toLowerCase();
+  if (!normalized) return;
+  const key = getTukaTargetKey(target);
+  const prev = defaultModelCache.get(key);
+  defaultModelCache.set(key, normalized);
+  if (typeof window !== "undefined") {
+    try {
+      const current = readStoredDefaultModels();
+      if (current[key] !== normalized) {
+        current[key] = normalized;
+        window.localStorage.setItem(
+          DEFAULT_MODEL_STORAGE_KEY,
+          JSON.stringify(current),
+        );
+      }
+    } catch {
+      // Ignore storage errors in privacy mode.
+    }
+    if (options?.notify !== false || prev !== normalized) {
+      if (options?.notify !== false) {
+        window.dispatchEvent(
+          new CustomEvent<{ targetKey: string; defaultModel: string }>(
+            DEFAULT_MODEL_CHANGE_EVENT,
+            { detail: { targetKey: key, defaultModel: normalized } },
+          ),
+        );
+      }
+    }
+  }
+}
+
+export function subscribeTargetDefaultModelChange(
+  onChange: (targetKey: string, defaultModel: string) => void,
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const onCustom = (event: Event) => {
+    const detail = (
+      event as CustomEvent<{ targetKey?: string; defaultModel?: string }>
+    ).detail;
+    if (detail?.targetKey && detail?.defaultModel) {
+      defaultModelCache.set(detail.targetKey, detail.defaultModel);
+      onChange(detail.targetKey, detail.defaultModel);
+    }
+  };
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== DEFAULT_MODEL_STORAGE_KEY) return;
+    const nextMap = readStoredDefaultModels();
+    for (const [k, v] of Object.entries(nextMap)) {
+      if (defaultModelCache.get(k) !== v) {
+        defaultModelCache.set(k, v);
+        onChange(k, v);
+      }
+    }
+  };
+  window.addEventListener(DEFAULT_MODEL_CHANGE_EVENT, onCustom);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener(DEFAULT_MODEL_CHANGE_EVENT, onCustom);
+    window.removeEventListener("storage", onStorage);
+  };
 }
 
 export function computeHealthRetryDelayMs(consecutiveFailures: number): number {

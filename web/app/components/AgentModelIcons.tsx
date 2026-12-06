@@ -1,4 +1,15 @@
-/** DeepSeek / OpenAI / Grok 品牌 Logo。 */
+/** DeepSeek / OpenAI / Grok / Gemini 品牌 Logo。 */
+
+export function GeminiLogo({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" role="img" aria-label="Gemini" className={className}>
+      <path
+        fill="#4E86F6"
+        d="M12 1.5C12 7.3 7.3 12 1.5 12c5.8 0 10.5 4.7 10.5 10.5 0-5.8 4.7-10.5 10.5-10.5C16.7 12 12 7.3 12 1.5Z"
+      />
+    </svg>
+  );
+}
 
 export function DeepSeekLogo({ className }: { className?: string }) {
   return (
