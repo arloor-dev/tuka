@@ -32,7 +32,7 @@ func (s *Server) browserTask(w http.ResponseWriter, r *http.Request) {
 	}
 	model := strings.TrimSpace(input.Model)
 	if model == "" {
-		model = s.cfg.DefaultModel
+		model = s.defaultModel()
 	}
 	tasks := s.cfg.BrowserTasks[model]
 	if tasks == nil {

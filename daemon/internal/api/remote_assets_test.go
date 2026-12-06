@@ -19,6 +19,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	_ "github.com/glebarez/sqlite"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -368,4 +369,146 @@ func TestCORSAndPrivateNetworkAccessHeaders(t *testing.T) {
 	if rec.Header().Get("Access-Control-Allow-Private-Network") != "true" {
 		t.Fatalf("missing PNA header: %v", rec.Header())
 	}
+}
+
+func TestRemoteAndHeadlessDefaultModelUpdateAndBroadcast(t *testing.T) {
+	newWithModels := func(t *testing.T, headless bool) (*Server, string, *EventHub, *localsettings.Store) {
+		t.Helper()
+		dir := t.TempDir()
+		wsDir := filepath.Join(dir, "workspace")
+		if err := os.MkdirAll(wsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", filepath.Join(dir, "test.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		settingsStore, err := localsettings.New(context.Background(), dir, filepath.Join(dir, "config.json"), db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hub := NewEventHub()
+		t.Cleanup(hub.Close)
+		localKey := strings.Repeat("a", 64)
+		srv, err := NewServer(Config{
+			AppName:        "tuka",
+			Sessions:       session.InMemoryService(),
+			InternalAPIKey: localKey,
+			DefaultUserID:  "local",
+			WorkspaceDir:   wsDir,
+			Settings:       settingsStore,
+			Events:         hub,
+			Headless:       headless,
+			Models:         []string{"deepseek", "grok"},
+			DefaultModel:   "deepseek",
+			Runtimes: map[string]ModelRuntime{
+				"deepseek": {Runner: &runner.Runner{}},
+				"grok":     {Runner: &runner.Runner{}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return srv, localKey, hub, settingsStore
+	}
+
+	t.Run("headless persists defaultModel to SQLite only, rejects non-defaultModel mutations, and broadcasts event", func(t *testing.T) {
+		srv, token, hub, store := newWithModels(t, true)
+		subID, subCh := hub.subscribe()
+		defer hub.unsubscribe(subID)
+
+		// Non-defaultModel setting mutations are rejected under headless (ScopeRemoteClient).
+		req := httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(`{"workspaceDir":"/tmp/other"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for headless workspaceDir update, got %d (%s)", rec.Code, rec.Body.String())
+		}
+
+		// Unsupported model returns 400 and does not pollute storage.
+		req = httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(`{"defaultModel":"openai"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for unsupported defaultModel, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if dm, err := store.DefaultModel(context.Background(), "local"); err == nil && dm == "openai" {
+			t.Fatalf("unsupported defaultModel leaked into store")
+		}
+
+		// Valid defaultModel succeeds, updates /models, writes SQLite without creating config.json, and broadcasts SSE.
+		req = httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(`{"defaultModel":"grok"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for headless defaultModel update, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if _, err := os.Stat(store.ConfigPath()); !os.IsNotExist(err) {
+			t.Fatalf("headless defaultModel update should not create config.json, stat err=%v", err)
+		}
+		if dm, err := store.DefaultModel(context.Background(), "local"); err != nil || dm != "grok" {
+			t.Fatalf("store.DefaultModel = %q, %v; want grok", dm, err)
+		}
+
+		select {
+		case evt := <-subCh:
+			if evt.Type != "default_model_updated" || evt.Payload["defaultModel"] != "grok" {
+				t.Fatalf("unexpected event: %+v", evt)
+			}
+		default:
+			t.Fatal("expected default_model_updated event on EventHub")
+		}
+
+		req = httptest.NewRequest(http.MethodGet, "/api/chat/models", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec = httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		var modelsResp struct {
+			DefaultModel string `json:"defaultModel"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &modelsResp); err != nil {
+			t.Fatal(err)
+		}
+		if modelsResp.DefaultModel != "grok" {
+			t.Fatalf("GET /api/chat/models defaultModel = %q, want grok", modelsResp.DefaultModel)
+		}
+	})
+
+	t.Run("desktop RemoteHandler updates defaultModel in SQLite + config.json and notifies desktop EventHub", func(t *testing.T) {
+		srv, _, hub, store := newWithModels(t, false)
+		remoteKey := strings.Repeat("r", 64)
+		srv.SetRemoteRuntime(remoteKey, nil)
+		subID, subCh := hub.subscribe()
+		defer hub.unsubscribe(subID)
+
+		req := httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(`{"defaultModel":"grok"}`))
+		req.Header.Set("Authorization", "Bearer "+remoteKey)
+		rec := httptest.NewRecorder()
+		srv.RemoteHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for desktop remote defaultModel update, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if dm, err := store.DefaultModel(context.Background(), "local"); err != nil || dm != "grok" {
+			t.Fatalf("store.DefaultModel = %q, %v; want grok", dm, err)
+		}
+		fileCfg, err := localsettings.LoadFile(store.ConfigPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fileCfg.DefaultModel != "grok" {
+			t.Fatalf("config.json defaultModel = %q, want grok", fileCfg.DefaultModel)
+		}
+		select {
+		case evt := <-subCh:
+			if evt.Type != "default_model_updated" || evt.Payload["defaultModel"] != "grok" {
+				t.Fatalf("unexpected event: %+v", evt)
+			}
+		default:
+			t.Fatal("expected default_model_updated event for desktop client")
+		}
+	})
 }

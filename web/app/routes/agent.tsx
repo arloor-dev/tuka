@@ -244,6 +244,8 @@ export default function AgentPage() {
     null
   );
   const [defaultModel, setDefaultModel] = useState<AgentModel>("deepseek");
+  const defaultModelRef = useRef(defaultModel);
+  defaultModelRef.current = defaultModel;
   const [availableModels, setAvailableModels] = useState<AgentModel[]>([
     "deepseek",
   ]);
@@ -1337,6 +1339,21 @@ export default function AgentPage() {
                   );
                 }
                 void loadSessions(true);
+              } else if (event.type === "default_model_updated") {
+                const rec = asRecord(event.payload);
+                const next = (
+                  firstString(rec, ["defaultModel", "default_model"]) || ""
+                ).toLowerCase();
+                const knownNames = modelInfosRef.current.map((item) => item.name);
+                if (next && (knownNames.length === 0 || knownNames.includes(next))) {
+                  const prevDefault = defaultModelRef.current;
+                  setDefaultModel(next);
+                  if (!activeSessionIdRef.current) {
+                    setSelectedModel((current) =>
+                      !current || current === prevDefault ? next : current
+                    );
+                  }
+                }
               } else if (
                 event.type === "run_started" ||
                 event.type === "run_finished"

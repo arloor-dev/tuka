@@ -174,6 +174,22 @@ type UpdateRequest struct {
 	UseGoogleAIStudio *bool                  `json:"useGoogleAiStudio,omitempty"`
 }
 
+// HasNonDefaultModelFields reports whether the request mutates any setting other
+// than the dynamic default model preference.
+func (r UpdateRequest) HasNonDefaultModelFields() bool {
+	return r.WorkspaceDir != nil ||
+		r.DeepSeek != nil ||
+		r.OpenAI != nil ||
+		r.Grok != nil ||
+		r.Gemini != nil ||
+		r.Feishu != nil ||
+		r.Memory != nil ||
+		r.Context != nil ||
+		r.RemoteAccess != nil ||
+		r.GoogleAIStudio != nil ||
+		r.UseGoogleAIStudio != nil
+}
+
 type ProviderUpdateRequest struct {
 	APIKey          *string `json:"apiKey,omitempty"`
 	ClearAPIKey     bool    `json:"clearApiKey,omitempty"`
@@ -579,6 +595,16 @@ func (s *Store) SetDefaultModel(ctx context.Context, modelID string) error {
 	}
 	cfg.DefaultModel = dm
 	return SaveFile(s.configPath, cfg)
+}
+
+// SetDefaultModelOnly persists the dynamic default model exclusively in SQLite
+// without touching config.json (used in headless cloud deployments where
+// config.json may be absent or mounted read-only).
+func (s *Store) SetDefaultModelOnly(ctx context.Context, modelID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dm := strings.ToLower(strings.TrimSpace(modelID))
+	return s.setKV(ctx, KeyDefaultModel, dm)
 }
 
 func (s *Store) getKV(ctx context.Context, key string) (string, error) {

@@ -248,6 +248,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		providers = append(providers, id)
 	}
 	app.Providers = providers
+	if storedDefault, err := settingsStore.DefaultModel(ctx, ""); err == nil && storedDefault != "" {
+		if _, ok := modelStacks[storedDefault]; ok {
+			app.DefaultModel = storedDefault
+		}
+	}
 	if app.DefaultModel == "" && len(providers) > 0 {
 		app.DefaultModel = providers[0]
 	}

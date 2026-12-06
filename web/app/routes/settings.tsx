@@ -434,13 +434,16 @@ export default function SettingsPage() {
       });
       const payload = (await response.json().catch(() => null)) as {
         defaultModel?: unknown;
+        settings?: { defaultModel?: unknown } | null;
         error?: string;
         message?: string;
       } | null;
       if (!response.ok) {
         throw new Error(payload?.message || payload?.error || "保存默认模型失败");
       }
-      const next = parseAgentModel(payload?.defaultModel) || model;
+      const next =
+        parseAgentModel(payload?.settings?.defaultModel ?? payload?.defaultModel) ||
+        model;
       setCurrentDefault(next);
     } catch (error) {
       setModelError(error instanceof Error ? error.message : "保存默认模型失败");

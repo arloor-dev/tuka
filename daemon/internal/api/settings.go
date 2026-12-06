@@ -16,7 +16,7 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
 		return
 	}
-	view, err := s.cfg.Settings.Public(request.Context(), s.cfg.WorkspaceDir, s.cfg.DefaultModel)
+	view, err := s.cfg.Settings.Public(request.Context(), s.cfg.WorkspaceDir, s.defaultModel())
 	if err != nil {
 		s.internalError(w, "load local settings", err)
 		return
@@ -37,15 +37,54 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "设置请求格式无效")
 		return
 	}
-	if req.RemoteAccess != nil && AuthScopeFromContext(request.Context()) != ScopeLocalAdmin {
+	isLocalAdmin := AuthScopeFromContext(request.Context()) == ScopeLocalAdmin
+	if req.RemoteAccess != nil && !isLocalAdmin {
 		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端修改远程访问配置")
 		return
 	}
-	restartRequired, err := s.cfg.Settings.Update(request.Context(), req)
-	if err != nil {
-		s.internalError(w, "update local settings", err)
+	hasOtherFields := req.HasNonDefaultModelFields()
+	if hasOtherFields && !isLocalAdmin {
+		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端修改该设置")
 		return
 	}
+
+	var (
+		restartRequired bool
+		err             error
+	)
+	if !hasOtherFields && req.DefaultModel != nil {
+		candidate := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
+		if candidate == "" {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "默认模型不能为空")
+			return
+		}
+		if _, ok := s.cfg.Runtimes[candidate]; !ok {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的默认模型")
+			return
+		}
+		if s.cfg.Headless {
+			err = s.cfg.Settings.SetDefaultModelOnly(request.Context(), candidate)
+		} else {
+			err = s.cfg.Settings.SetDefaultModel(request.Context(), candidate)
+		}
+		if err != nil {
+			s.internalError(w, "update default model", err)
+			return
+		}
+		s.setDefaultModel(candidate)
+		if s.cfg.Events != nil {
+			s.cfg.Events.Publish("default_model_updated", map[string]any{
+				"defaultModel": candidate,
+			})
+		}
+	} else if hasOtherFields || req.DefaultModel != nil {
+		restartRequired, err = s.cfg.Settings.Update(request.Context(), req)
+		if err != nil {
+			s.internalError(w, "update local settings", err)
+			return
+		}
+	}
+
 	var remoteStatus *RemoteStatus
 	if req.RemoteAccess != nil {
 		if remoteCfg, cfgErr := s.cfg.Settings.RemoteAccess(request.Context()); cfgErr == nil {
@@ -57,13 +96,18 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
-	if req.DefaultModel != nil {
+	if hasOtherFields && req.DefaultModel != nil {
 		candidate := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
 		if _, ok := s.cfg.Runtimes[candidate]; ok {
-			s.cfg.DefaultModel = candidate
+			s.setDefaultModel(candidate)
+			if s.cfg.Events != nil {
+				s.cfg.Events.Publish("default_model_updated", map[string]any{
+					"defaultModel": candidate,
+				})
+			}
 		}
 	}
-	view, err := s.cfg.Settings.Public(request.Context(), s.cfg.WorkspaceDir, s.cfg.DefaultModel)
+	view, err := s.cfg.Settings.Public(request.Context(), s.cfg.WorkspaceDir, s.defaultModel())
 	if err != nil {
 		s.internalError(w, "reload local settings", err)
 		return

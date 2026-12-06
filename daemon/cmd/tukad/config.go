@@ -179,17 +179,22 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		})
 	}
 
-	defaultModel := strings.ToLower(firstNonEmpty(getenv("TUKA_DEFAULT_MODEL"), fileCfg.DefaultModel))
-	if defaultModel != "" {
-		found := false
+	// Persisted config.json defaultModel takes precedence over TUKA_DEFAULT_MODEL,
+	// which serves as the initial/fallback default (e.g. on first cloud startup).
+	defaultModel := ""
+	for _, candidate := range []string{fileCfg.DefaultModel, getenv("TUKA_DEFAULT_MODEL")} {
+		normalized := strings.ToLower(strings.TrimSpace(candidate))
+		if normalized == "" {
+			continue
+		}
 		for _, m := range models {
-			if m.ID == defaultModel {
-				found = true
+			if m.ID == normalized {
+				defaultModel = normalized
 				break
 			}
 		}
-		if !found {
-			defaultModel = ""
+		if defaultModel != "" {
+			break
 		}
 	}
 	if defaultModel == "" && len(models) > 0 {

@@ -150,6 +150,7 @@ type ModelRuntime struct {
 
 type Server struct {
 	cfg                  Config
+	defaultModelMu       sync.RWMutex
 	internalAPIKeyHash   [sha256.Size]byte
 	ticketSalt           [32]byte
 	staticAllowedOrigins map[string]struct{}
@@ -462,6 +463,18 @@ func (s *Server) SetRemoteController(ctrl RemoteController) {
 	s.cfg.Remote = ctrl
 }
 
+func (s *Server) defaultModel() string {
+	s.defaultModelMu.RLock()
+	defer s.defaultModelMu.RUnlock()
+	return s.cfg.DefaultModel
+}
+
+func (s *Server) setDefaultModel(model string) {
+	s.defaultModelMu.Lock()
+	s.cfg.DefaultModel = model
+	s.defaultModelMu.Unlock()
+}
+
 func (s *Server) withInternalAuthentication(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" || r.Method == http.MethodOptions {
@@ -733,7 +746,7 @@ func (s *Server) sessionModel(value session.Session) string {
 			}
 		}
 	}
-	return s.cfg.DefaultModel
+	return s.defaultModel()
 }
 
 func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
@@ -1151,7 +1164,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if isNew {
 		selectedModel = requestedModel
 		if selectedModel == "" {
-			selectedModel = s.cfg.DefaultModel
+			selectedModel = s.defaultModel()
 		}
 		if _, supported := s.cfg.Runtimes[selectedModel]; !supported {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型")
@@ -1463,7 +1476,7 @@ func (s *Server) listModels(w http.ResponseWriter, _ *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"defaultModel": s.cfg.DefaultModel,
+		"defaultModel": s.defaultModel(),
 		"models":       models,
 	})
 }

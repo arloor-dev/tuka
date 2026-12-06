@@ -691,6 +691,32 @@ class AgentViewModel(
                                 }
                                 loadSessions(quiet = true)
                             }
+                            "default_model_updated" -> {
+                                val next = (
+                                    payloadObj?.get("defaultModel")?.jsonPrimitive?.contentOrNull
+                                        ?: payloadObj?.get("default_model")?.jsonPrimitive?.contentOrNull
+                                ).orEmpty().trim().lowercase()
+                                if (next.isNotEmpty()) {
+                                    _uiState.update { state ->
+                                        if (state.availableModels.isNotEmpty() && next !in state.availableModels) {
+                                            state
+                                        } else {
+                                            val nextSelected =
+                                                if (state.activeSessionId == null &&
+                                                    (state.selectedModel.isBlank() || state.selectedModel == state.defaultModel)
+                                                ) {
+                                                    next
+                                                } else {
+                                                    state.selectedModel
+                                                }
+                                            state.copy(
+                                                defaultModel = next,
+                                                selectedModel = nextSelected,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             "run_started", "run_finished" -> {
                                 loadSessions(quiet = true)
                             }

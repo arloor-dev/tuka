@@ -122,3 +122,67 @@ func TestLoadConfigGoogleAIStudioUsesOnlyItsOwnProfile(t *testing.T) {
 		t.Fatal("Google AI Studio without a key fell back to Vertex AI credentials")
 	}
 }
+
+func TestLoadConfigDefaultModelPrecedence(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "ws")
+	baseEnv := map[string]string{
+		"DEEPSEEK_API_KEY":   "ds-key",
+		"GROK_API_KEY":       "gr-key",
+		"TUKA_DEFAULT_MODEL": "deepseek",
+	}
+
+	t.Run("uses env as initial fallback when config file has no defaultModel", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg, _, err := loadConfig(
+			launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok", Headless: true},
+			func(k string) string { return baseEnv[k] },
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.HTTP.DefaultModel != harness.ProviderDeepSeek {
+			t.Fatalf("DefaultModel = %q, want deepseek", cfg.HTTP.DefaultModel)
+		}
+	})
+
+	t.Run("persisted config.json defaultModel overrides TUKA_DEFAULT_MODEL", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+			DefaultModel: "grok",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(
+			launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok", Headless: true},
+			func(k string) string { return baseEnv[k] },
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.HTTP.DefaultModel != harness.ProviderGrok {
+			t.Fatalf("DefaultModel = %q, want grok", cfg.HTTP.DefaultModel)
+		}
+	})
+
+	t.Run("falls back to TUKA_DEFAULT_MODEL when persisted defaultModel is unconfigured", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+			DefaultModel: "openai",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(
+			launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok", Headless: true},
+			func(k string) string { return baseEnv[k] },
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if cfg.HTTP.DefaultModel != harness.ProviderDeepSeek {
+			t.Fatalf("DefaultModel = %q, want deepseek", cfg.HTTP.DefaultModel)
+		}
+	})
+}

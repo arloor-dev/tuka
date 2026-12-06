@@ -32,7 +32,7 @@ func (s *Server) computerTask(w http.ResponseWriter, r *http.Request) {
 	}
 	model := strings.TrimSpace(input.Model)
 	if model == "" {
-		model = s.cfg.DefaultModel
+		model = s.defaultModel()
 	}
 	tasks := s.cfg.ComputerTasks[model]
 	if tasks == nil {

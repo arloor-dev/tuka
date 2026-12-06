@@ -834,6 +834,30 @@ impl TukaApp {
         .detach();
     }
 
+    fn apply_synced_default_model(&mut self, next_raw: &str) {
+        let next = next_raw.trim().to_ascii_lowercase();
+        if next.is_empty() {
+            return;
+        }
+        if !self.models.is_empty() && !self.models.contains(&next) {
+            return;
+        }
+        let prev_default = self.default_model.clone();
+        self.default_model = next.clone();
+        self.settings.default_model = next.clone();
+        if self.default_model_draft.as_deref() == Some(next.as_str()) {
+            self.default_model_draft = None;
+        }
+        if self.current_vm.session_id.is_empty()
+            && !self.current_vm.running
+            && (self.selected_model.is_empty()
+                || (!self.models.is_empty() && !self.models.contains(&self.selected_model))
+                || self.selected_model == prev_default)
+        {
+            self.selected_model = next;
+        }
+    }
+
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let rt = self.rt.clone();
@@ -847,15 +871,16 @@ impl TukaApp {
                 match result {
                     Ok(Ok(resp)) => {
                         this.models = resp.models.into_iter().map(|model| model.name).collect();
-                        this.default_model = if this.models.contains(&resp.default_model) {
+                        let next_default = if this.models.contains(&resp.default_model) {
                             resp.default_model
                         } else {
                             this.models.first().cloned().unwrap_or_default()
                         };
-                        if this.selected_model.is_empty()
-                            || !this.models.contains(&this.selected_model)
-                        {
-                            this.selected_model = this.default_model.clone();
+                        if next_default.is_empty() {
+                            this.default_model.clear();
+                            this.selected_model.clear();
+                        } else {
+                            this.apply_synced_default_model(&next_default);
                         }
                     }
                     Ok(Err(err)) => {
@@ -1023,7 +1048,9 @@ impl TukaApp {
                         this.settings_inputs.hydrate_remote(&settings, window, cx);
                         this.remote_enabled_draft = settings.remote_access.enabled;
                     }
+                    let synced_default = settings.default_model.clone();
                     this.settings = settings;
+                    this.apply_synced_default_model(&synced_default);
                     this.feishu_status = f_stat;
                     this.feishu_bind = f_bind;
                     this.remote_status = r_stat;
@@ -1204,6 +1231,15 @@ impl TukaApp {
                                 .unwrap_or("")
                                 .to_string();
                             this.feishu_status = FeishuRuntimeStatus { state, error: err };
+                        }
+                        "default_model_updated" => {
+                            if let Some(dm) = evt
+                                .payload
+                                .get("defaultModel")
+                                .and_then(|v| v.as_str())
+                            {
+                                this.apply_synced_default_model(dm);
+                            }
                         }
                         "remote_status" => {
                             if let Ok(status) =
@@ -1614,6 +1650,9 @@ impl TukaApp {
         self.settings_tab = tab;
         self.autostart_status = crate::autostart::status();
         self.record_nav(NavEntry::Settings(tab));
+        if tab == SettingsTab::Models {
+            self.refresh_models(cx);
+        }
         self.refresh_management_tabs(cx);
         cx.notify();
     }
