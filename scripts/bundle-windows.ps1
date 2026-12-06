@@ -1,5 +1,6 @@
 ﻿param(
     [switch]$Install,
+    [switch]$StopRunning,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Tuka")
 )
 
@@ -256,17 +257,115 @@ Write-Host "[bundle] Bundle verified: $DistDir" -ForegroundColor Green
 
 if ($Install) {
     Write-Host "[install] Installing Tuka to $InstallDir..." -ForegroundColor Cyan
-    # Stop existing Tuka instances if running
-    Get-Process -Name "tuka","tukad" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Get-Process -Name "win-ctl","agent-browser" -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$InstallDir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 500
 
-    if (Test-Path $InstallDir) {
-        Get-ChildItem -Force -Path $InstallDir | Remove-Item -Recurse -Force
-    } else {
+    if ($StopRunning) {
+        Write-Host "[install] Stopping existing Tuka instances (-StopRunning)..." -ForegroundColor Yellow
+        Get-Process -Name "tuka","tukad" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Process -Name "win-ctl","agent-browser" -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$InstallDir*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+
+    if (-not (Test-Path $InstallDir)) {
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     }
-    Copy-Item -Recurse -Force (Join-Path $DistDir "*") $InstallDir
+
+    $OldRoot = Join-Path $InstallDir ".old"
+    if (Test-Path $OldRoot) {
+        Get-ChildItem -Force -Path $OldRoot -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
+            } catch {
+                # Previous running process still holds this file; retry on a later install.
+            }
+        }
+        if (-not (Get-ChildItem -Force -Path $OldRoot -ErrorAction SilentlyContinue)) {
+            Remove-Item -LiteralPath $OldRoot -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $OldRunDir = $null
+    $StagedLockedFiles = [System.Collections.Generic.List[string]]::new()
+
+    function Get-RelativePathCompat {
+        param(
+            [Parameter(Mandatory)][string]$BaseDir,
+            [Parameter(Mandatory)][string]$FullPath
+        )
+        $base = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        $target = [System.IO.Path]::GetFullPath($FullPath)
+        if ($target.StartsWith($base, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $target.Substring($base.Length)
+        }
+        throw "Path '$FullPath' is outside base directory '$BaseDir'"
+    }
+
+    function Remove-OrStageLockedPath {
+        param([Parameter(Mandatory)][string]$TargetPath)
+
+        if (-not (Test-Path -LiteralPath $TargetPath)) {
+            return
+        }
+
+        $item = Get-Item -LiteralPath $TargetPath -Force
+        if ($item.PSIsContainer) {
+            try {
+                Remove-Item -LiteralPath $TargetPath -Recurse -Force -ErrorAction Stop
+                return
+            } catch {
+                Get-ChildItem -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    Remove-OrStageLockedPath -TargetPath $_.FullName
+                }
+                if (-not (Get-ChildItem -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
+                }
+                return
+            }
+        }
+
+        try {
+            Remove-Item -LiteralPath $TargetPath -Force -ErrorAction Stop
+        } catch {
+            if ($null -eq $script:OldRunDir) {
+                $script:OldRunDir = Join-Path $OldRoot (Get-Date -Format "yyyyMMdd-HHmmss-fff")
+                New-Item -ItemType Directory -Force -Path $script:OldRunDir | Out-Null
+            }
+            $relPath = Get-RelativePathCompat -BaseDir $InstallDir -FullPath $TargetPath
+            $stageDest = Join-Path $script:OldRunDir $relPath
+            $stageParent = Split-Path -Parent $stageDest
+            if (-not (Test-Path -LiteralPath $stageParent)) {
+                New-Item -ItemType Directory -Force -Path $stageParent | Out-Null
+            }
+            try {
+                # NTFS allows renaming/moving running executables within the same volume
+                # without terminating the running process.
+                Move-Item -LiteralPath $TargetPath -Destination $stageDest -Force -ErrorAction Stop
+                $script:StagedLockedFiles.Add($relPath)
+            } catch {
+                throw "Failed to replace locked file '$TargetPath' (re-run with -StopRunning if needed): $($_.Exception.Message)"
+            }
+        }
+    }
+
+    Get-ChildItem -Force -Path $InstallDir | Where-Object { $_.Name -ne ".old" } | ForEach-Object {
+        Remove-OrStageLockedPath -TargetPath $_.FullName
+    }
+
+    Get-ChildItem -LiteralPath $DistDir -Recurse -Directory | ForEach-Object {
+        $rel = Get-RelativePathCompat -BaseDir $DistDir -FullPath $_.FullName
+        $destDir = Join-Path $InstallDir $rel
+        if (-not (Test-Path -LiteralPath $destDir)) {
+            New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+        }
+    }
+    Get-ChildItem -LiteralPath $DistDir -Recurse -File | ForEach-Object {
+        $rel = Get-RelativePathCompat -BaseDir $DistDir -FullPath $_.FullName
+        $destFile = Join-Path $InstallDir $rel
+        $destParent = Split-Path -Parent $destFile
+        if (-not (Test-Path -LiteralPath $destParent)) {
+            New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+        }
+        Copy-Item -LiteralPath $_.FullName -Destination $destFile -Force
+    }
 
     # Create Start Menu shortcut
     $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
@@ -280,4 +379,8 @@ if ($Install) {
 
     Write-Host "[install] Installed Tuka to $InstallDir" -ForegroundColor Green
     Write-Host "[install] Created Start Menu shortcut: $ShortcutPath" -ForegroundColor Green
+    if ($StagedLockedFiles.Count -gt 0) {
+        Write-Host "[install] Tuka is still running; hot-swapped in-use binaries ($($StagedLockedFiles -join ', ')) into $OldRunDir." -ForegroundColor Yellow
+        Write-Host "[install] Restart Tuka when convenient to switch to the newly installed version." -ForegroundColor Yellow
+    }
 }
