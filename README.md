@@ -214,6 +214,8 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 
 | 文档 | 内容概览 |
 | :--- | :--- |
+| [本地开发与多端联调指南](docs/local-development.md) | `daemon` / `desktop` / `android` / `web` / `android-bff` 全模块环境搭建、本地联调、全仓测试矩阵与图标生成 |
+| [部署、发版与运维指南](docs/deployment.md) | 生产路由拓扑、WSL Buildx 规范、云端 `tukad` / Web / Android BFF 部署、Android APK 发版与 Argo CD 同步 |
 | [工作台、规则体系与技能指南](docs/workbench-and-context.md) | 三栏工作台操作、Project 快照、排队与实时引导、`ask_user`、`AGENTS.md`/`TUKA.md` 与 Skills 覆盖规则、托盘与自启 |
 | [浏览器与桌面操控自动化指南](docs/automation.md) | `browser_agent`（Browser Bridge 安装、页内接管、证据日志）与 `computer_agent`（三层后台策略、安全护栏、外部 CLI/MCP） |
 | [飞书长连接、定时任务与长期记忆](docs/feishu-and-schedules.md) | 飞书机器人配对与斜杠命令、定时任务调度策略、Markdown 长期记忆格式与崩溃恢复机制 |

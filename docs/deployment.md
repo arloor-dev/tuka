@@ -1,0 +1,163 @@
+# 部署、发版与运维指南
+
+本文档描述 `tuka` Monorepo 各端的生产拓扑、镜像构建约定、发版流程与 Argo CD GitOps 维护方式。
+
+---
+
+## 1. 生产架构与路由拓扑
+
+```mermaid
+flowchart LR
+    Client["浏览器 / Android 客户端"] -->|HTTPS| Proxy["ttl.arloor.com\nproxy.service (/etc/location.yaml)"]
+
+    Proxy -->|"tuke.arloor.com/"| Web["Compose: web\n127.0.0.1:7780\ndocker.io/arloor/app:tuka-web"]
+    Proxy -->|"tuke.arloor.com/mobile-api/"| BFF["Compose: android-bff\n127.0.0.1:4560\nquay.io/arloor/app:tuka-android-bff"]
+    Proxy -->|"tuke.arloor.com/tuka/"| K3sTuka["k3s: default/tuka-agent\n192.168.5.16:18790\nquay.io/arloor/app:tuka"]
+    Proxy -->|"tuka.arloor.com/"| DesktopPC["桌面端本机 tukad\n(WireGuard 10.0.0.7:18789)"]
+
+    Web -->|wg0| K3sTuka
+    Web -->|wg0 兼容| K3sTuke["k3s: default/tuke-agent\n192.168.5.16:8080"]
+    BFF -->|GitHub API| GH["GitHub Releases\narloor/tuka (release.apk)"]
+    BFF -->|wg0 兼容| K3sTuke
+```
+
+核心宿主机与集群分工：
+- **`root@ttl.arloor.com`（Docker Compose `/opt/stock-stack/compose.yaml`）**：运行 `web`、`android-bff` 与同机 `media-gateway`，密钥存放在服务器 `/etc/stock-stack/*.env`（权限 `0600`，不入 Git）。编排模板参考 [`deploy/stack/compose.yaml`](../deploy/stack/compose.yaml)。
+- **k3s（`kubectl context=default`，`default` namespace）**：运行云端无头 `tuka-agent`（`replicas: 1`，PVC `tuka-agent-data`）。
+- **公网反代**：`ttl.arloor.com` 的 `proxy.service`（`/etc/location.yaml`，改动后执行 `systemctl restart proxy.service`）。
+
+---
+
+## 2. Docker Buildx 统一构建规范
+
+在 Windows 宿主机上进行容器构建时，遵循以下约定：
+
+1. **禁止在 `/mnt/*` 路径直接构建**：进入 WSL Debian（`wsl -d debian`），将对应目录同步到 WSL 原生文件系统（如 `~/build/tuka-web`、`~/build/tuka-android-bff`、`~/build/tuka`）后再编译和 `docker buildx build`。
+2. **统一使用 `cache-builder`**（`docker-container` driver + host 网络 + 继承代理环境变量）：
+
+   ```bash
+   docker buildx create \
+     --name cache-builder \
+     --driver docker-container \
+     --driver-opt network=host \
+     --driver-opt "env.HTTP_PROXY=${HTTP_PROXY:-}" \
+     --driver-opt "env.HTTPS_PROXY=${HTTPS_PROXY:-${HTTP_PROXY:-}}" \
+     --driver-opt "\"env.NO_PROXY=${NO_PROXY:-localhost}\"" \
+     --buildkitd-flags '--allow-insecure-entitlement=network.host'
+   ```
+
+3. **Registry 缓存命名固定**：`--cache-from type=registry,ref=<image>-buildcache` 与 `--cache-to type=registry,ref=<image>-buildcache,mode=max`。
+
+---
+
+## 3. 各模块部署与发版流程
+
+### 3.1 云端无头 `tukad`（k3s `tuka-agent`）
+
+在 WSL Debian 中执行 [`deploy/tukad-cloud/deploy-k3s.sh`](../deploy/tukad-cloud/deploy-k3s.sh)（脚本会自动避开 `/mnt/*`，打包 `daemon/` 与 `builtin-skills/` 到 `~/build/tuka`）：
+
+```bash
+./deploy/tukad-cloud/deploy-k3s.sh
+```
+
+执行内容：
+1. 基于 `daemon/Dockerfile` 构建并推送 `quay.io/arloor/app:tuka`；
+2. 触发 `kubectl --context default -n default rollout restart deployment/tuka-agent` 并等待 rollout 就绪。
+
+### 3.2 Web 端（`web/`）
+
+在 WSL Debian 原生文件系统同步 `web/` 后执行 [`web/deploy.sh`](../web/deploy.sh)：
+
+```bash
+BUILD_DIR="$HOME/build/tuka-web"
+rm -rf "$BUILD_DIR" && mkdir -p "$BUILD_DIR"
+tar -C /mnt/c/Users/arloor/tuka/web --exclude=node_modules --exclude=build --exclude=.react-router -cf - . | tar -C "$BUILD_DIR" -xf -
+"$BUILD_DIR/deploy.sh"
+```
+
+- 镜像：`docker.io/arloor/app:tuka-web`
+- 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull web && docker compose -f /opt/stock-stack/compose.yaml up -d web"`
+- 验收：`curl -fsSI https://tuke.arloor.com/tuka.svg` 与访问 `https://tuke.arloor.com/login`。
+
+### 3.3 Android BFF（`android-bff/`）
+
+`android-bff/Dockerfile` 采用预编译产物打包（`quay.io/arloor/ubi-micro:10`），需先在 WSL Debian 原生文件系统交叉/本机编译 Linux Release 二进制再执行 [`android-bff/deploy.sh`](../android-bff/deploy.sh)：
+
+```bash
+BUILD_DIR="$HOME/build/tuka-android-bff"
+mkdir -p "$BUILD_DIR"
+find "$BUILD_DIR" -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$BUILD_DIR" -xf -
+"$BUILD_DIR/deploy.sh"
+```
+
+- 镜像：`quay.io/arloor/app:tuka-android-bff`（入口二进制 `/android-bff`）
+- 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull android-bff && docker compose -f /opt/stock-stack/compose.yaml up -d android-bff"`
+- 关键环境变量：`RN_RELEASE_REPO_NAME=tuka`（从 `arloor/tuka` 拉取 Android GitHub Release）
+- 验收：
+  - `curl -fsS https://tuke.arloor.com/mobile-api/healthz` → `{"ok":true}`
+  - `curl -fsS "https://tuke.arloor.com/mobile-api/api/mobile/app-release?currentVersion=1.1.20&currentVersionCode=1"` → 应返回最新 `vX.Y.Z+code.N` 与 `release.apk` 下载地址。
+
+### 3.4 Android 正式版发布（`android/`）
+
+发布前检查：
+1. 确认本机 `android/local.properties` 已配置正确的 `sdk.dir` 与 `TUKA_DEFAULT_TOKEN`（该文件被 `.gitignore` 忽略，不会被提交）；
+2. 确认 Git 工作区干净（无未提交修改）且 `gh auth status` 已登录。
+
+在仓库根目录执行：
+
+```bash
+# 默认仅递增 versionCode，保持 versionName 不变
+npm run release:apk
+
+# 需要同时递增语义化版本号时
+npm run release:apk -- --bump-version patch   # 或 minor / major
+```
+
+脚本 [`android/scripts/release-native.js`](../android/scripts/release-native.js) 会依次执行：
+1. 递增 [`android/version.properties`](../android/version.properties) 的 `versionCode`；
+2. 执行 `assembleProdRelease`（未提供 `keystore.properties` 时回退使用 `android/debug.keystore`，保持与历史版本同签名以支持覆盖安装）；
+3. 复制产物到 `android/dist/release.apk`；
+4. 提交 `chore(android): release vX.Y.Z+code.N`、打 Tag 并推送到 `origin`；
+5. 调用 `gh release create` 在 `arloor/tuka` 创建 GitHub Release 并上传 `release.apk`。
+
+### 3.5 Desktop 桌面端打包（`desktop/`）
+
+详见 [`docs/architecture.md#4-打包内置工具与平台签名`](architecture.md#4-打包内置工具与平台签名)：
+
+```bash
+# macOS
+./scripts/bundle-macos.sh --install
+```
+
+```powershell
+# Windows
+.\scripts\bundle-windows.ps1 -Install
+```
+
+---
+
+## 4. Argo CD / k3s GitOps 同步（`../settings`）
+
+k3s 集群由 `argocd/settings` 应用自动同步 `https://github.com/arloor/settings` 的 `k3s/` 目录（已启用 `automated.prune: true`）：
+
+- `../settings/k3s/tuka-agent.yaml`：云端无头 `tukad`（`replicas: 1`，`quay.io/arloor/app:tuka`）
+
+操作规范：
+1. 修改 `../settings` 前必须先拉取最新远端：`git -C ../settings pull --ff-only`；
+2. 修改后在 `../settings` 提交并推送到 `origin/master`；
+3. 如需立即触发同步验证（在 WSL Debian）：
+
+   ```bash
+   kubectl --context default annotate application settings -n argocd argocd.argoproj.io/refresh=hard --overwrite
+   kubectl --context default get application settings -n argocd -o wide
+   ```
+
+---
+
+## 5. 发版前安全检查清单
+
+由于 `arloor/tuka` 为公开仓库，每次提交推送前请确认：
+- `android/gradle.properties` 不包含真实 `TUKA_DEFAULT_TOKEN`；
+- `android-bff/deploy/k8s/android-bff.yaml`、`web/Dockerfile`、`*.env.example` 均仅包含占位符，不含真实数据库密码、会话密钥或 GitHub PAT；
+- `git status` 未追踪任何 `.env`、`local.properties`、`keystore.properties`、`*.apk` 或构建产物目录。

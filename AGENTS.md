@@ -1,20 +1,69 @@
 # AGENTS.md
 
-## 仓库概览
+本仓库 `tuka` 是**不使用 Git Submodule** 的多端 Monorepo，统一维护守护进程、桌面端、Android 端、Web 端与 Android BFF。
 
-`tuka` 是统一多端 Monorepo（**不使用 Git Submodule**），在一个仓库内维护守护进程与全平台客户端：
+> **公开仓库红线**：`arloor/tuka` 为公开仓库。**严禁**将真实生产 Token、数据库密码、大模型 API Key、GitHub PAT、`.env`、`android/local.properties` 或真实私钥提交到 Git。本地/生产凭据一律通过被 `.gitignore` 忽略的本地文件或进程环境变量注入。
 
-| 路径 | 名称 | 技术栈 | 角色 |
+---
+
+## 1. 仓库目录结构
+
+| 路径 | 模块名 | 技术栈 | 职责 |
 | --- | --- | --- | --- |
-| `daemon/` | `tukad` | Go (ADK v2 + SQLite WAL) | 本地 Sidecar / 云端无头 AI Agent 引擎 |
-| `desktop/` | `tuka-desktop` | Rust + GPUI | Windows / macOS 原生桌面端 |
-| `android/` | `tuka-android` | Kotlin + Jetpack Compose | 原生 Android 客户端 |
-| `web/` | `tuka-web` | React Router 7 + React 19 + MySQL | Web 端页面与同源 BFF |
-| `android-bff/` | `android-bff` | Rust (axum + sqlx/MySQL) | Android 端登录、自选股、人气榜、版本更新 BFF |
+| `daemon/` | `tukad` | Go 1.24 + Google ADK v2 + SQLite WAL | 核心 AI Agent 引擎，支持桌面端本地 Sidecar 与云端无头模式（`TUKA_HEADLESS=true`） |
+| `desktop/` | `tuka-desktop` | Rust + GPUI (`gpui-component`) | Windows / macOS 原生三栏工作台、托管 `tukad`、局域网/远程连接二维码 |
+| `android/` | `tuka-android` | Kotlin + Jetpack Compose | 原生 Android 客户端（AI 助手直连多端 `tukad`、行情自选、版本更新） |
+| `web/` | `tuka-web` | React Router 7 + React 19 + MySQL | Web 页面与同源 BFF（`/api/agent/tuka/*` 代理 `tukad`、兼容旧 `/api/agent/*`、股票/行情/设置） |
+| `android-bff/` | `android-bff` | Rust (`axum` + `sqlx`/MySQL) | Android 端账号登录、自选股、人气榜、GitHub Release 更新检查与 APK 代理下载 |
+| `computer-use/` | `win-ctl` / `mac-ctl` | Rust (Win) / Swift (macOS) | 后台优先原生桌面操控控制器 |
+| `browser-use/` | Browser Skill | Markdown | 供外部 Agent 复用已登录浏览器子代理的 Skill 定义 |
+| `builtin-skills/` | 内置 Skills | Markdown / Scripts | 内置技能（`agent-browser`、`computer-use` 等） |
+| `deploy/` | 部署清单 | Docker Compose / Shell | `deploy/tukad-cloud/`（云端无头 `tukad` 与 k3s 脚本）、`deploy/stack/`（Web + Android BFF 编排模板） |
+| `docs/` | 专题文档 | Markdown | 架构、工作台、自动化、飞书/定时任务、本地开发、部署运维指南 |
+| `scripts/` | 工程脚本 | Shell / PowerShell / Python | 桌面端开发启动、Windows/macOS 打包签名、全平台品牌图标生成 |
 
-子目录内含各自更细的约定文档：[`android/AGENTS.md`](android/AGENTS.md)、[`web/AGENTS.md`](web/AGENTS.md)、[`android-bff/AGENTS.md`](android-bff/AGENTS.md)。
+子模块级约定文档（进入对应目录开发前先阅读）：
+- Android：[`android/AGENTS.md`](android/AGENTS.md)
+- Web：[`web/AGENTS.md`](web/AGENTS.md)
+- Android BFF：[`android-bff/AGENTS.md`](android-bff/AGENTS.md)
 
-## 品牌图标（单一数据源）
+专题指南：
+- 本地开发与联调：[`docs/local-development.md`](docs/local-development.md)
+- 部署、发版与 Argo CD 运维：[`docs/deployment.md`](docs/deployment.md)
+- 系统架构与打包签名：[`docs/architecture.md`](docs/architecture.md)
+
+---
+
+## 2. 模块依赖与协议边界
+
+```text
+Desktop (desktop/)
+  └─ Loopback HTTP/SSE + 32B Bearer Token ──> 本地 tukad Sidecar (daemon/)
+                                               └─ 可选开启远程监听（二维码配对）
+
+Android (android/)
+  ├─ AI 助手 ──────────> 直连当前选中的 Tuka 目标（云端无头 tukad 或桌面端 tukad）
+  ├─ /api/mobile/* ───> android-bff/（登录、自选股、人气榜、应用更新检查）
+  └─ 实时行情 ─────────> 客户端直连东方财富 / 腾讯 / 新浪，不经过任何后端
+
+Web (web/)
+  ├─ 页面 + /api/stock-search ──> MySQL
+  ├─ /api/agent/tuka/* ─────────> 代理到云端无头 tukad 或用户配置的 Tuka 目标
+  └─ /api/agent/* ──────────────> 兼容代理到遗留 tuke-agent（位于 ../stock-project）
+
+Android BFF (android-bff/)
+  ├─ /api/mobile/* ─────────────> MySQL（登录、自选股、人气榜）+ GitHub Releases（arloor/tuka）
+  └─ /api/agent/* ──────────────> 兼容代理到遗留 tuke-agent / media-gateway
+```
+
+协议修改约束：
+- 修改 `daemon/` 的 HTTP/SSE 接口或事件格式时，需同步核对 `desktop/`、`web/app/lib/tuka-client.ts` 与 `android/app/src/main/java/.../core/agent/`。
+- 修改 `android-bff/` 的 `/api/mobile/*` 契约时，需同步核对 `android/app/src/main/java/.../core/network/MobileApiService.kt`。
+- 保持 `android/` 的 `applicationId = "com.anonymous.stocknative"`（prod）与签名策略不变，确保已有手机可覆盖安装。
+
+---
+
+## 3. 品牌图标（单一数据源）
 
 全平台品牌图标统一由 [`desktop/assets/tuka.svg`](desktop/assets/tuka.svg) 派生：
 
@@ -22,22 +71,42 @@
 python scripts/generate-icons.py
 ```
 
-该脚本会同步生成：
-- Desktop：`desktop/assets/tuka.ico`、`tray.rgba`（macOS 上另生成 `tuka.icns`）
-- Web：`web/public/tuka.svg`、`favicon.ico`、`logo.png`、`share-card-logo-v2.png`
-- Android：`android/app/src/main/res/mipmap-{mdpi..xxxhdpi}/ic_launcher{,_round}.png`（配合 `mipmap-anydpi-v26/` 的 Adaptive Icon 矢量资源）
+依赖 Python `Pillow` 与 `resvg-py`，会同步生成：
+- **Desktop**：`desktop/assets/tuka.ico`、`tray.rgba`（macOS 上另通过 `iconutil` 生成 `tuka.icns`；非 macOS 宿主不会覆盖已有 `tuka.icns`）
+- **Web**：`web/public/tuka.svg`、`favicon.ico`、`logo.png`（192px）、`share-card-logo-v2.png`（512px）
+- **Android**：`android/app/src/main/res/mipmap-{mdpi..xxxhdpi}/ic_launcher.png` 与 `ic_launcher_round.png`（API 26+ 另由 `mipmap-anydpi-v26/` + `drawable/ic_launcher_{background,foreground}.xml` 提供矢量 Adaptive Icon）
 
-## 常用构建与测试命令
+---
 
-- **Daemon**：`cd daemon && go test -gcflags="all=-N -l" ./...`
-- **Desktop**：`cd desktop && cargo test --offline`
-- **Android BFF**：`cd android-bff && cargo test`（`.cargo/config.toml` 默认 `SQLX_OFFLINE=true`）
-- **Web**：`npm run web:typecheck` / `npm run web:build` / `npm run web:dev`
-- **Android**：`npm run android:build:prod:debug` / `npm run android:debug:device` / `npm run release:apk`
+## 4. 本地开发与验证速查
 
-## 部署
+详细步骤与环境变量见 [`docs/local-development.md`](docs/local-development.md)。
 
-- 云端无头 `tukad`：`deploy/tukad-cloud/deploy-k3s.sh`（镜像 `quay.io/arloor/app:tuka`）
-- Web：`web/deploy.sh`（镜像 `docker.io/arloor/app:tuka-web`，Compose 服务 `web`）
-- Android BFF：`android-bff/deploy.sh`（镜像 `quay.io/arloor/app:tuka-android-bff`，Compose 服务 `android-bff`）
-- 编排参考：`deploy/stack/compose.yaml`
+| 模块 | 开发启动 | 测试 / 构建验证 | 注意事项 |
+| --- | --- | --- | --- |
+| `daemon/` | `.\scripts\dev.ps1` 或 `./scripts/dev.sh` | `cd daemon && go test -gcflags="all=-N -l" ./...` | macOS 路径断言差异可加 `TMPDIR=/private/tmp` |
+| `desktop/` | 同上 | `cd desktop && cargo test --offline` | 依赖本机已安装 Go（用于自动编译 `tukad`） |
+| `android-bff/` | `cd android-bff && cargo run` | `cd android-bff && cargo test --locked` | `.cargo/config.toml` 默认 `SQLX_OFFLINE=true`；如本机设置了 `HTTP_PROXY`，跑 TLS E2E 测试前需清空代理环境变量 |
+| `web/` | `npm run web:dev` | `npm run web:typecheck && npm run web:build` | 首次运行先在 `web/` 执行 `npm ci` |
+| `android/` | `npm run android:debug:device` | `cd android && .\gradlew.bat testProdDebugUnitTest` | `TUKA_DEFAULT_TOKEN` 写在 `.gitignore` 忽略的 `android/local.properties`（或环境变量 `ORG_GRADLE_PROJECT_TUKA_DEFAULT_TOKEN`），不要写入 `gradle.properties` |
+
+Android 端到端真机/模拟器测试规范见 [`android/references/android-app-testing.md`](android/references/android-app-testing.md)。
+
+---
+
+## 5. 发布与部署约定
+
+完整运维流程与生产拓扑见 [`docs/deployment.md`](docs/deployment.md)。
+
+- **Docker 镜像构建硬约束（Windows 宿主机）**：
+  - 必须在 WSL Debian **原生文件系统**（如 `~/build/...`）构建，**禁止**直接在 `/mnt/*` 路径执行 `docker buildx` 或 `cargo build`。
+  - 统一使用 `cache-builder`（`docker-container` driver + `--network host` + 继承 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），缓存固定为 `<image>-buildcache`（`type=registry,mode=max`）。
+- **服务镜像与部署脚本**：
+  - 云端无头 `tukad`：[`deploy/tukad-cloud/deploy-k3s.sh`](deploy/tukad-cloud/deploy-k3s.sh) → `quay.io/arloor/app:tuka` → 重启 k3s `default/tuka-agent`
+  - Web：[`web/deploy.sh`](web/deploy.sh) → `docker.io/arloor/app:tuka-web` → 更新 `root@ttl.arloor.com:/opt/stock-stack/compose.yaml` 的 `web` 服务
+  - Android BFF：[`android-bff/deploy.sh`](android-bff/deploy.sh) → `quay.io/arloor/app:tuka-android-bff` → 更新 `root@ttl.arloor.com:/opt/stock-stack/compose.yaml` 的 `android-bff` 服务（`RN_RELEASE_REPO_NAME=tuka`）
+  - Android 正式发版：`npm run release:apk` → 递增 `android/version.properties` 的 `versionCode` → 构建 `assembleProdRelease` → 打 tag `vX.Y.Z+code.N` 并推送至 `arloor/tuka` → 创建 GitHub Release 上传 `release.apk`
+  - Desktop 自包含打包：`./scripts/bundle-macos.sh` / `.\scripts\bundle-windows.ps1`
+- **Argo CD / GitOps（`../settings`）**：
+  - 修改 `../settings/k3s/` 前必须先 `git -C ../settings pull --ff-only`，修改后必须提交并推送到 GitHub。
+  - k3s 中仅保留 `tuka-agent`（`replicas: 1`）；`web`、`android-bff` 统一由 `root@ttl.arloor.com` Docker Compose 托管。
