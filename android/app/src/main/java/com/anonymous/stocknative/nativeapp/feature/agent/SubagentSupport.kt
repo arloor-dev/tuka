@@ -4,6 +4,8 @@ package com.anonymous.stocknative.nativeapp.feature.agent
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -11,6 +13,9 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -54,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -72,7 +80,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.ui.Background
@@ -715,6 +725,18 @@ private fun SubagentStatusPill(
     }
 }
 
+internal fun shouldDismissSubagentDrawer(
+    dragOffsetPx: Float,
+    velocityPxPerSec: Float,
+    drawerWidthPx: Float,
+    velocityThresholdPx: Float,
+): Boolean {
+    if (drawerWidthPx <= 0f) return false
+    val distanceThreshold = drawerWidthPx * 0.25f
+    return dragOffsetPx >= distanceThreshold ||
+        (dragOffsetPx > 0f && velocityPxPerSec >= velocityThresholdPx)
+}
+
 @Composable
 internal fun SubagentDetailDrawerOverlay(
     visible: Boolean,
@@ -730,7 +752,29 @@ internal fun SubagentDetailDrawerOverlay(
     if (visible) {
         BackHandler(onBack = onDismiss)
     }
-    Box(modifier = Modifier.fillMaxSize()) {
+    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    var isDragging by remember { mutableStateOf(false) }
+    LaunchedEffect(visible) {
+        if (visible) {
+            dragOffsetX = 0f
+            isDragging = false
+        }
+    }
+    val settledOffsetX by animateFloatAsState(
+        targetValue = dragOffsetX,
+        animationSpec = spring(stiffness = 600f),
+        label = "subagentDrawerOffsetX",
+    )
+    val effectiveOffsetX = if (isDragging) dragOffsetX else settledOffsetX
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val drawerWidth = (maxWidth * 0.90f).coerceAtMost(440.dp)
+        val drawerWidthPx = with(density) { drawerWidth.toPx() }.coerceAtLeast(1f)
+        val velocityThresholdPx = with(density) { 600.dp.toPx() }
+        val dragProgress = (effectiveOffsetX / drawerWidthPx).coerceIn(0f, 1f)
+        val scrimAlpha = 0.42f * (1f - dragProgress)
+
         AnimatedVisibility(
             visible = visible,
             enter = fadeIn(),
@@ -739,7 +783,7 @@ internal fun SubagentDetailDrawerOverlay(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.42f))
+                    .background(Color.Black.copy(alpha = scrimAlpha))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -758,87 +802,107 @@ internal fun SubagentDetailDrawerOverlay(
             val view = remember(currentExecution, liveSteps, sessionRunning) {
                 buildSubagentExecutionView(currentExecution, liveSteps, sessionRunning)
             }
-            BoxWithConstraints(modifier = Modifier.fillMaxHeight()) {
-                val drawerWidth = (maxWidth * 0.90f).coerceAtMost(440.dp)
-                Surface(
-                    color = Background,
-                    shadowElevation = 12.dp,
-                    modifier = Modifier
-                        .width(drawerWidth)
-                        .fillMaxHeight()
-                        .semantics { testTagsAsResourceId = true }
-                        .testTag("agent.subagent.drawer"),
+            val draggableState = rememberDraggableState { delta ->
+                dragOffsetX = (dragOffsetX + delta).coerceIn(0f, drawerWidthPx)
+            }
+            Surface(
+                color = Background,
+                shadowElevation = 12.dp,
+                modifier = Modifier
+                    .width(drawerWidth)
+                    .fillMaxHeight()
+                    .offset { IntOffset(effectiveOffsetX.roundToInt(), 0) }
+                    .draggable(
+                        orientation = Orientation.Horizontal,
+                        state = draggableState,
+                        onDragStarted = { isDragging = true },
+                        onDragStopped = { velocity ->
+                            isDragging = false
+                            if (shouldDismissSubagentDrawer(
+                                    dragOffsetPx = dragOffsetX,
+                                    velocityPxPerSec = velocity,
+                                    drawerWidthPx = drawerWidthPx,
+                                    velocityThresholdPx = velocityThresholdPx,
+                                )
+                            ) {
+                                onDismiss()
+                            } else {
+                                dragOffsetX = 0f
+                            }
+                        },
+                    )
+                    .semantics { testTagsAsResourceId = true }
+                    .testTag("agent.subagent.drawer"),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
                 ) {
+                    SubagentDrawerHeader(
+                        view = view,
+                        onClose = onDismiss,
+                    )
+                    HorizontalDivider(color = Border)
                     Column(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                            .padding(SpacingMd),
+                        verticalArrangement = Arrangement.spacedBy(SpacingMd),
                     ) {
-                        SubagentDrawerHeader(
-                            view = view,
-                            onClose = onDismiss,
-                        )
-                        HorizontalDivider(color = Border)
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .verticalScroll(rememberScrollState())
-                                .padding(SpacingMd),
-                            verticalArrangement = Arrangement.spacedBy(SpacingMd),
-                        ) {
-                            if (view.task.isNotEmpty()) {
-                                SubagentTaskCard(task = view.task)
-                            }
-                            SubagentEnvironmentCard(view = view)
-                            if (view.resolvedSteps.isNotEmpty()) {
-                                SubagentStepTimelineCard(
-                                    steps = view.resolvedSteps,
-                                    galleryImages = view.galleryImages,
-                                    activeTarget = activeTarget,
-                                    sessionId = sessionId,
-                                    onOpenGallery = onOpenGallery,
-                                )
-                            }
-                            if (view.errorText != null) {
-                                SubagentErrorBanner(
-                                    interrupted = view.status == SubagentStatus.INTERRUPTED,
-                                    errorText = view.errorText,
-                                )
-                            } else if (!view.summary.isNullOrBlank()) {
-                                SubagentSummaryCard(
-                                    summary = view.summary,
-                                    activeTarget = activeTarget,
-                                    sessionId = sessionId,
-                                    markdownRenderer = markdownRenderer,
-                                    onImageClick = { url, alt ->
-                                        onOpenGallery(listOf(ViewerImage(url, alt)), 0)
-                                    },
-                                )
-                            } else if (view.status != SubagentStatus.RUNNING) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(CardVariant)
-                                        .border(1.dp, Border, RoundedCornerShape(12.dp))
-                                        .padding(12.dp),
-                                ) {
-                                    Text(
-                                        text = "执行已结束，未收到返回结果。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = TextMuted,
-                                    )
-                                }
-                            }
-                            if (view.remainingScreenshots.isNotEmpty()) {
-                                SubagentScreenshotsGalleryCard(
-                                    screenshots = view.remainingScreenshots,
-                                    galleryImages = view.galleryImages,
-                                    activeTarget = activeTarget,
-                                    sessionId = sessionId,
-                                    onOpenGallery = onOpenGallery,
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(SpacingSm))
+                        if (view.task.isNotEmpty()) {
+                            SubagentTaskCard(task = view.task)
                         }
+                        SubagentEnvironmentCard(view = view)
+                        if (view.resolvedSteps.isNotEmpty()) {
+                            SubagentStepTimelineCard(
+                                steps = view.resolvedSteps,
+                                galleryImages = view.galleryImages,
+                                activeTarget = activeTarget,
+                                sessionId = sessionId,
+                                onOpenGallery = onOpenGallery,
+                            )
+                        }
+                        if (view.errorText != null) {
+                            SubagentErrorBanner(
+                                interrupted = view.status == SubagentStatus.INTERRUPTED,
+                                errorText = view.errorText,
+                            )
+                        } else if (!view.summary.isNullOrBlank()) {
+                            SubagentSummaryCard(
+                                summary = view.summary,
+                                activeTarget = activeTarget,
+                                sessionId = sessionId,
+                                markdownRenderer = markdownRenderer,
+                                onImageClick = { url, alt ->
+                                    onOpenGallery(listOf(ViewerImage(url, alt)), 0)
+                                },
+                            )
+                        } else if (view.status != SubagentStatus.RUNNING) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CardVariant)
+                                    .border(1.dp, Border, RoundedCornerShape(12.dp))
+                                    .padding(12.dp),
+                            ) {
+                                Text(
+                                    text = "执行已结束，未收到返回结果。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextMuted,
+                                )
+                            }
+                        }
+                        if (view.remainingScreenshots.isNotEmpty()) {
+                            SubagentScreenshotsGalleryCard(
+                                screenshots = view.remainingScreenshots,
+                                galleryImages = view.galleryImages,
+                                activeTarget = activeTarget,
+                                sessionId = sessionId,
+                                onOpenGallery = onOpenGallery,
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(SpacingSm))
                     }
                 }
             }

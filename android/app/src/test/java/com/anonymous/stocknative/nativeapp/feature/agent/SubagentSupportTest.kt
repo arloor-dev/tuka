@@ -134,4 +134,18 @@ class SubagentSupportTest {
         assertEquals(1, dedupBlocks.size)
         assertEquals(1, dedupBlocks[0].images.size)
     }
+
+    @Test
+    fun swipeRightDismissThresholdAndFlickVelocityWork() {
+        val width = 400f
+        val velThreshold = 600f
+        // Small slow drag snaps back
+        assertFalse(shouldDismissSubagentDrawer(40f, 100f, width, velThreshold))
+        // Dragging >= 25% of drawer width dismisses
+        assertTrue(shouldDismissSubagentDrawer(100f, 0f, width, velThreshold))
+        // Fast rightward flick dismisses even below distance threshold
+        assertTrue(shouldDismissSubagentDrawer(24f, 750f, width, velThreshold))
+        // Zero/negative offset never dismisses even with velocity
+        assertFalse(shouldDismissSubagentDrawer(0f, 800f, width, velThreshold))
+    }
 }
