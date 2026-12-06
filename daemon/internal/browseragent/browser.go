@@ -89,6 +89,7 @@ type ManagerConfig struct {
 	allowEmptyExtOrigin   bool
 	relayExtPingInterval  time.Duration
 	relayExtReadTimeout   time.Duration
+	executablePath        func() (string, error)
 	homeDir               func() (string, error)
 	getenv                func(string) string
 	statFile              func(string) (os.FileInfo, error)
@@ -191,6 +192,9 @@ func NewManager(cfg ManagerConfig) *Manager {
 	}
 	if cfg.goos == "" {
 		cfg.goos = runtime.GOOS
+	}
+	if cfg.executablePath == nil {
+		cfg.executablePath = os.Executable
 	}
 	if cfg.homeDir == nil {
 		cfg.homeDir = os.UserHomeDir
@@ -370,6 +374,26 @@ func (m *Manager) ResolveAgentBrowserBin() (string, error) {
 			Code:      tools.ErrorUnavailable,
 			Operation: "browser_agent",
 			Detail:    fmt.Sprintf("configured agent-browser executable %q was not found", explicit),
+		}
+	}
+	// Desktop distributions bundle agent-browser next to tukad so browser
+	// automation works out of the box without Node.js or external PATH setup.
+	binName := "agent-browser"
+	if m.cfg.goos == "windows" {
+		binName = "agent-browser.exe"
+	}
+	if exe, err := m.cfg.executablePath(); err == nil && strings.TrimSpace(exe) != "" {
+		exeDir := filepath.Dir(exe)
+		for _, candidate := range []string{
+			filepath.Join(exeDir, binName),
+			filepath.Join(exeDir, "..", "Resources", binName),
+		} {
+			if info, statErr := m.cfg.statFile(candidate); statErr == nil && !info.IsDir() {
+				if abs, absErr := filepath.Abs(candidate); absErr == nil {
+					return unwrap(abs), nil
+				}
+				return unwrap(candidate), nil
+			}
 		}
 	}
 	if found, err := m.cfg.lookPath("agent-browser"); err == nil {
@@ -1053,9 +1077,20 @@ func (m *Manager) EnsureSession(ctx context.Context, userID, parentSessionID str
 	}
 	if req.RequireLive {
 		_ = os.RemoveAll(screenshotDir)
+		detail := fmt.Sprintf("could not attach to running %s; open the browser and connect Tuka Browser Bridge or enable live remote debugging", spec.Kind)
+		if extDir := m.relay.ExtensionDir(); extDir != "" {
+			extURL := "edge://extensions"
+			if spec.Kind == BrowserChrome {
+				extURL = "chrome://extensions"
+			}
+			detail = fmt.Sprintf(
+				"could not attach to running %s; install and enable the Tuka Browser Bridge extension from %q via %s (Developer Mode -> Load unpacked), or enable live remote debugging",
+				spec.Kind, extDir, extURL,
+			)
+		}
 		return nil, "", &tools.ToolError{
 			Code: tools.ErrorUnavailable, Operation: ToolName,
-			Detail: fmt.Sprintf("could not attach to running %s; open the browser and connect Tuka Browser Bridge or enable live remote debugging", spec.Kind),
+			Detail: detail,
 		}
 	}
 

@@ -9,6 +9,7 @@ pub struct DesktopPreferences {
     pub sidebar_visible: bool,
     pub inspector_visible: bool,
     pub tray_hint_shown: bool,
+    pub browser_bridge_hint_dismissed: bool,
     window: Option<WindowGeometry>,
 }
 
@@ -28,6 +29,7 @@ impl Default for DesktopPreferences {
             sidebar_visible: true,
             inspector_visible: false,
             tray_hint_shown: false,
+            browser_bridge_hint_dismissed: false,
             window: None,
         }
     }
@@ -110,6 +112,7 @@ mod tests {
         let mut prefs = DesktopPreferences {
             dark: true,
             inspector_visible: true,
+            browser_bridge_hint_dismissed: true,
             ..Default::default()
         };
         prefs.capture_bounds(WindowBounds::Maximized(Bounds::new(

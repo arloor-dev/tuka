@@ -24,7 +24,8 @@ Tuka 默认优先识别并复用当前用户档案下的 **Microsoft Edge**；�
 
 1. **首选：Tuka Browser Bridge MV3 扩展 + 本地 Loopback CDP Relay（零弹窗直连）**
    - 首次启动 `tukad` 后，会自动在 `<data_dir>/browser-extension/` 生成包含本地随机令牌的 MV3 扩展目录。
-   - 在 Edge 打开 `edge://extensions`（Chrome 打开 `chrome://extensions`），启用**开发人员模式**，点击**「加载解压缩的扩展」**选择该目录即可免弹窗、免调试确认直接操控现有已登录浏览器。
+   - 可直接在桌面端首页引导卡片、左下角 **「插件」** 状态入口或 **「设置 → 浏览器插件」** 一键复制 `browser-extension` 路径并直接打开 Edge 扩展管理页。
+   - 在 Edge 打开 `edge://extensions`（Chrome 打开 `chrome://extensions`），启用**开发人员模式**，点击**「加载解压缩的扩展」**选择该目录即可免弹窗、免调试确认直接操控现有已登录浏览器；桌面端会自动刷新为绿色 **「扩展已连接」**。
 2. **备选：持久化远程调试端口附着**
    - 若未安装扩展，但浏览器已开启 `edge://inspect/#remote-debugging`（或 `chrome://inspect/#remote-debugging`），则通过持久共享的 WebSocket CDP 配合 `--pin-tab` 复用已有窗口。
 3. **兜底：轻量只读档案快照新窗口**

@@ -1487,7 +1487,7 @@ impl TukaApp {
                     || self.settings_inputs.sched_time.read(cx).value().as_str() != "09:00"
                     || self.schedule_draft_kind != "daily"
             }
-            SettingsTab::Workspace => false,
+            SettingsTab::Browser | SettingsTab::Workspace => false,
         }
     }
 
@@ -1558,7 +1558,7 @@ impl TukaApp {
                     .update(cx, |s, cx| s.set_value(saved, window, cx));
             }
             SettingsTab::Schedules => self.reset_schedule_form(window, cx),
-            SettingsTab::Workspace => {}
+            SettingsTab::Browser | SettingsTab::Workspace => {}
         }
     }
 
@@ -3546,6 +3546,60 @@ impl TukaApp {
             cx,
         );
         cx.notify();
+    }
+
+    fn open_edge_extensions_page(&mut self, cx: &mut Context<Self>) {
+        let opened = {
+            #[cfg(target_os = "windows")]
+            {
+                let mut candidates: Vec<PathBuf> = Vec::new();
+                for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+                    if let Ok(base) = std::env::var(env_key) {
+                        if !base.trim().is_empty() {
+                            candidates.push(
+                                PathBuf::from(base)
+                                    .join("Microsoft")
+                                    .join("Edge")
+                                    .join("Application")
+                                    .join("msedge.exe"),
+                            );
+                        }
+                    }
+                }
+                let exe = candidates
+                    .into_iter()
+                    .find(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("msedge.exe"));
+                std::process::Command::new(exe)
+                    .arg("edge://extensions")
+                    .spawn()
+                    .is_ok()
+            }
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("open")
+                    .args(["-a", "Microsoft Edge", "edge://extensions"])
+                    .spawn()
+                    .is_ok()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                std::process::Command::new("microsoft-edge")
+                    .arg("edge://extensions")
+                    .spawn()
+                    .is_ok()
+            }
+        };
+        if opened {
+            self.set_banner("已打开 Edge 扩展管理页", false, cx);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string("edge://extensions".into()));
+            self.set_banner(
+                "未检测到 Edge，已复制 edge://extensions，请在浏览器地址栏粘贴打开",
+                false,
+                cx,
+            );
+        }
     }
 
     fn open_in_finder(&self, path: String) {
@@ -6848,6 +6902,15 @@ impl TukaApp {
             "error" => ("飞书连接异常", theme.danger),
             _ => ("飞书未启用", quiet),
         };
+        let (browser_tip, browser_color) = if self.browser_bridge_status_unavailable {
+            ("浏览器扩展状态暂不可用 · 点击查看安装指引", quiet)
+        } else {
+            match self.browser_bridge_connected {
+                Some(true) => ("浏览器扩展已连接 · 点击查看说明", theme.success),
+                Some(false) => ("浏览器扩展尚未连接 · 点击查看安装指引", theme.warning),
+                None => ("正在检测浏览器扩展 · 点击查看安装指引", quiet),
+            }
+        };
 
         let (sidebar_w, _, _) = self.pane_widths();
         let hover_border = crate::ui::theme::focused_card_border(is_dark);
@@ -7112,9 +7175,10 @@ impl TukaApp {
             .tab_stop(true)
             .h(px(30.))
             .flex_1()
+            .min_w_0()
             .items_center()
-            .gap_2()
-            .px_2p5()
+            .gap_1p5()
+            .px_2()
             .rounded(px(8.))
             .border_1()
             .border_color(if on_settings {
@@ -7224,7 +7288,48 @@ impl TukaApp {
                     .child(
                         h_flex()
                             .items_center()
+                            .flex_shrink_0()
                             .gap_1()
+                            .child(
+                                h_flex()
+                                    .id("sidebar-browser-status")
+                                    .accessibility_id("tuka.statusbar.browser")
+                                    .role(Role::Button)
+                                    .aria_label(browser_tip)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(browser_tip).build(window, cx)
+                                    })
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .h(px(30.))
+                                    .px_2()
+                                    .gap_1()
+                                    .justify_center()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(theme.popover.opacity(0.75))
+                                    .border_1()
+                                    .border_color(card_border)
+                                    .hover(move |s| s.bg(theme.popover).border_color(hover_border))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings_tab(SettingsTab::Browser, cx);
+                                    }))
+                                    .on_key_down(cx.listener(|this, event, _, cx| {
+                                        if is_activation_key(event) {
+                                            cx.stop_propagation();
+                                            this.open_settings_tab(SettingsTab::Browser, cx);
+                                        }
+                                    }))
+                                    .child(div().size(px(7.)).rounded_full().bg(browser_color))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(theme.foreground.opacity(0.78))
+                                            .child("插件"),
+                                    ),
+                            )
                             .child(
                                 h_flex()
                                     .id("sidebar-feishu-status")
@@ -7237,8 +7342,8 @@ impl TukaApp {
                                     .focusable()
                                     .tab_stop(true)
                                     .h(px(30.))
-                                    .px_2p5()
-                                    .gap_1p5()
+                                    .px_2()
+                                    .gap_1()
                                     .justify_center()
                                     .items_center()
                                     .rounded(px(8.))
@@ -7330,6 +7435,8 @@ impl TukaApp {
         let e2 = entity.clone();
         let e3 = entity.clone();
         let e5 = entity.clone();
+        let e_browser = entity.clone();
+        let e_dismiss_browser = entity.clone();
         let e7 = entity.clone();
         let e8 = entity.clone();
         let e9 = entity.clone();
@@ -7484,6 +7591,20 @@ impl TukaApp {
                     this.open_settings_tab(SettingsTab::Models, cx);
                 });
             }),
+            on_open_browser_guide: Rc::new(move |cx| {
+                e_browser.update(cx, |this, cx| {
+                    this.open_settings_tab(SettingsTab::Browser, cx);
+                });
+            }),
+            on_dismiss_browser_hint: Rc::new(move |cx| {
+                e_dismiss_browser.update(cx, |this, cx| {
+                    this.preferences.browser_bridge_hint_dismissed = true;
+                    if let Err(error) = this.preferences.save(&this.preferences_path) {
+                        tracing::warn!(%error, "saving browser bridge hint preference failed");
+                    }
+                    cx.notify();
+                });
+            }),
             on_inspect_file: Rc::new(move |path, cx| {
                 e7.update(cx, |this, cx| {
                     this.load_file_diff(path, cx);
@@ -7520,6 +7641,9 @@ impl TukaApp {
             is_git_repo: self.git_status.is_repo,
             has_models: !self.models.is_empty(),
             models_loading: self.models_loading,
+            show_browser_bridge_hint: !self.browser_bridge_status_unavailable
+                && self.browser_bridge_connected == Some(false)
+                && !self.preferences.browser_bridge_hint_dismissed,
             dismissed_suggestions: self.dismissed_suggestions.clone(),
         };
 
@@ -10647,6 +10771,21 @@ impl TukaApp {
                     .detach();
                 },
             ),
+            SettingsTab::Browser => {
+                let data_dir = self.api.endpoint().data_dir;
+                render_browser_panel(
+                    &data_dir,
+                    self.browser_bridge_connected,
+                    self.browser_bridge_status_unavailable,
+                    cx,
+                    |this, dir, _, _| this.open_in_finder(dir),
+                    |this, _, cx| this.open_edge_extensions_page(cx),
+                    |this, text, label, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        this.set_banner(label, false, cx);
+                    },
+                )
+            }
             SettingsTab::RemoteAccess => render_remote_panel(
                 &self.settings,
                 &self.remote_status,
@@ -10945,17 +11084,6 @@ impl TukaApp {
         };
 
         let body = if self.settings_tab == SettingsTab::Workspace {
-            let ext_path = Path::new(&self.api.endpoint().data_dir).join("browser-extension");
-            let ext_path_copy = ext_path.to_string_lossy().into_owned();
-            let bridge_status = if self.browser_bridge_status_unavailable {
-                "无法确认连接状态"
-            } else {
-                match self.browser_bridge_connected {
-                    Some(true) => "扩展已连接",
-                    Some(false) => "扩展尚未连接",
-                    None => "正在检查或当前引擎未启用桥接",
-                }
-            };
             v_flex()
                 .gap_4()
                 .child(
@@ -10988,47 +11116,6 @@ impl TukaApp {
                                         this.set_theme(true, window, cx)
                                     })),
                             ),
-                    ),
-                )
-                .child(
-                    render_section_card(
-                        "settings-browser-bridge",
-                        "Browser Bridge",
-                        bridge_status,
-                        cx,
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .child("1. 打开 Edge 扩展管理页（edge://extensions）。"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .child("2. 开启开发人员模式，选择「加载解压缩的扩展」。"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .child("3. 选择 Tuka 生成的 browser-extension 文件夹。"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .child(ext_path_copy.clone()),
-                            )
-                            .child(copy_button(
-                                "copy-bridge-path",
-                                ext_path_copy,
-                                "复制扩展路径",
-                                None,
-                                cx,
-                            )),
                     ),
                 )
                 .child(body)

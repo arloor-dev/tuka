@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -2705,5 +2706,168 @@ func (m *dynamicBrowserTestModel) GenerateContent(_ context.Context, req *adkmod
 		resp := m.onCall(req)
 		resp.TurnComplete = true
 		yield(resp, nil)
+	}
+}
+
+func TestResolveAgentBrowserBinPrefersBundledNextToExecutable(t *testing.T) {
+	t.Run("windows sibling binary", func(t *testing.T) {
+		bundleDir := t.TempDir()
+		bundled := filepath.Join(bundleDir, "agent-browser.exe")
+		if err := os.WriteFile(bundled, []byte("stub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		m := NewManager(ManagerConfig{
+			goos:           "windows",
+			executablePath: func() (string, error) { return filepath.Join(bundleDir, "tukad.exe"), nil },
+			lookPath:       func(string) (string, error) { return `C:\outside\agent-browser.cmd`, nil },
+			homeDir:        func() (string, error) { return t.TempDir(), nil },
+			getenv:         func(string) string { return "" },
+		})
+		defer m.Close(context.Background())
+
+		got, err := m.ResolveAgentBrowserBin()
+		if err != nil {
+			t.Fatalf("ResolveAgentBrowserBin: %v", err)
+		}
+		if got != bundled {
+			t.Fatalf("got %q, want bundled %q", got, bundled)
+		}
+	})
+
+	t.Run("darwin Resources fallback", func(t *testing.T) {
+		appRoot := t.TempDir()
+		macOSDir := filepath.Join(appRoot, "Contents", "MacOS")
+		resourcesDir := filepath.Join(appRoot, "Contents", "Resources")
+		if err := os.MkdirAll(macOSDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(resourcesDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		bundled := filepath.Join(resourcesDir, "agent-browser")
+		if err := os.WriteFile(bundled, []byte("stub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		m := NewManager(ManagerConfig{
+			goos:           "darwin",
+			executablePath: func() (string, error) { return filepath.Join(macOSDir, "tukad"), nil },
+			lookPath:       func(string) (string, error) { return "", exec.ErrNotFound },
+			homeDir:        func() (string, error) { return t.TempDir(), nil },
+			getenv:         func(string) string { return "" },
+		})
+		defer m.Close(context.Background())
+
+		got, err := m.ResolveAgentBrowserBin()
+		if err != nil {
+			t.Fatalf("ResolveAgentBrowserBin: %v", err)
+		}
+		if got != bundled {
+			t.Fatalf("got %q, want bundled %q", got, bundled)
+		}
+	})
+
+	t.Run("explicit invalid override does not fall back to bundled", func(t *testing.T) {
+		bundleDir := t.TempDir()
+		bundled := filepath.Join(bundleDir, "agent-browser")
+		if err := os.WriteFile(bundled, []byte("stub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		m := NewManager(ManagerConfig{
+			goos:            "darwin",
+			AgentBrowserBin: filepath.Join(bundleDir, "missing-agent-browser"),
+			executablePath:  func() (string, error) { return filepath.Join(bundleDir, "tukad"), nil },
+			lookPath:        func(string) (string, error) { return "", exec.ErrNotFound },
+		})
+		defer m.Close(context.Background())
+
+		if got, err := m.ResolveAgentBrowserBin(); err == nil {
+			t.Fatalf("expected error for invalid explicit override, got %q", got)
+		}
+	})
+}
+
+func TestManagerUsesBundledAgentBrowserWithoutPATH(t *testing.T) {
+	if os.Getenv("TUKA_TEST_BUNDLED_AGENT_BROWSER") == "1" {
+		m := NewManager(ManagerConfig{})
+		defer m.Close(context.Background())
+
+		executable, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolved, err := m.ResolveAgentBrowserBin()
+		if err != nil {
+			t.Fatalf("ResolveAgentBrowserBin without PATH: %v", err)
+		}
+		if filepath.Dir(resolved) != filepath.Dir(executable) {
+			t.Fatalf("agent-browser resolved outside bundle: %s (exe dir %s)", resolved, filepath.Dir(executable))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, resolved, "--version").CombinedOutput()
+		if err != nil || !strings.Contains(strings.ToLower(string(out)), "agent-browser") {
+			t.Fatalf("bundled agent-browser --version failed: %v\n%s", err, out)
+		}
+
+		badMgr := NewManager(ManagerConfig{
+			AgentBrowserBin: filepath.Join(filepath.Dir(executable), "missing-agent-browser"),
+		})
+		defer badMgr.Close(context.Background())
+		if _, err := badMgr.ResolveAgentBrowserBin(); err == nil {
+			t.Fatal("explicit invalid agent-browser override must not silently use bundled binary")
+		}
+		return
+	}
+
+	probeMgr := NewManager(ManagerConfig{})
+	abPath, err := probeMgr.ResolveAgentBrowserBin()
+	probeMgr.Close(context.Background())
+	if err != nil {
+		if os.Getenv("TUKA_REQUIRE_BUNDLED_AGENT_BROWSER") == "1" {
+			t.Fatalf("agent-browser required for bundle verification: %v", err)
+		}
+		t.Skipf("agent-browser not installed: %v", err)
+	}
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(abPath), ".exe") {
+		if os.Getenv("TUKA_REQUIRE_BUNDLED_AGENT_BROWSER") == "1" {
+			t.Fatalf("expected native .exe agent-browser binary, got %s", abPath)
+		}
+		t.Skipf("non-native agent-browser wrapper on windows: %s", abPath)
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	bundle := t.TempDir()
+	helper := filepath.Join(bundle, "browseragent-test"+suffix)
+	for source, destination := range map[string]string{
+		executable: helper,
+		abPath:     filepath.Join(bundle, "agent-browser"+suffix),
+	} {
+		data, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(destination, data, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	emptyDir := t.TempDir()
+	t.Setenv("PATH", emptyDir)
+	t.Setenv("APPDATA", emptyDir)
+	t.Setenv("HOME", emptyDir)
+	t.Setenv("USERPROFILE", emptyDir)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, helper, "-test.run=^TestManagerUsesBundledAgentBrowserWithoutPATH$")
+	cmd.Env = append(os.Environ(), "TUKA_TEST_BUNDLED_AGENT_BROWSER=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bundled agent-browser subprocess failed: %v\n%s", err, output)
 	}
 }

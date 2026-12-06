@@ -109,7 +109,7 @@ Tuka **零 MySQL 依赖、零对象存储 / media-gateway 依赖**，全部状�
 open /Applications/Tuka.app
 ```
 
-- **内置 ripgrep（`rg`）**：打包脚本会构建并内置 `rg` 至与 `tukad` 同目录，文件搜索优先使用同目录 `rg`，因此从 Finder 直接启动时无需依赖 Homebrew `PATH`。
+- **内置 ripgrep（`rg`）与 `agent-browser`**：打包脚本会构建并内置 `rg`，并下载校验固定版本的原生 `agent-browser` 二进制至与 `tukad` 同目录（一并纳入持久证书签名与最小 `PATH` 验证）；文件搜索与浏览器子代理均优先使用同目录随附二进制，因此从 Finder 直接启动或在新机器安装时无需依赖 Homebrew / Node.js `PATH`。
 - **持久化本地签名证书**：
   - 默认在用户登录钥匙串中创建并复用名为 `Tuka Local Code Signing` 的证书（也可通过环境变量 `TUKA_CODESIGN_IDENTITY` 指定）。
   - 首次解析后，脚本会将证书指纹固定记录在 `~/Library/Application Support/Tuka/codesign-identity`。若后续证书或私钥缺失、或签名身份发生变化，打包会**直接失败**，不会静默生成替代证书，也不会降级为 ad-hoc 签名——从而避免重装应用后 macOS「辅助功能」「屏幕录制」等 TCC 权限反复失效。
@@ -122,8 +122,8 @@ open /Applications/Tuka.app
 .\scripts\bundle-windows.ps1 -Install # 覆盖安装到 %LOCALAPPDATA%\Programs\Tuka 并创建开始菜单快捷方式
 ```
 
-- 安装包自包含 `tuka.exe`、`tukad.exe`、`win-ctl.exe`、固定版本 `rg.exe` 及 `builtin-skills/`。
-- 打包阶段会自动运行**无外部 ripgrep PATH** 的文件搜索回归测试，并校验 `rg.exe` 在仅包含 Windows 系统目录的最小 `PATH` 下可正常执行；任意构建或校验失败都会立即终止打包，不会继续覆盖现有安装。
+- 安装包自包含 `tuka.exe`、`tukad.exe`、`win-ctl.exe`、固定版本 `rg.exe`、经 SHA-256 校验的原生 `agent-browser.exe` 及 `builtin-skills/`。
+- 打包阶段会自动运行**无外部 ripgrep / agent-browser PATH** 的回归测试，并校验 `rg.exe` 与 `agent-browser.exe` 在仅包含 Windows 系统目录的最小 `PATH` 下可正常执行；任意构建或校验失败都会立即终止打包，不会继续覆盖现有安装。
 
 ---
 

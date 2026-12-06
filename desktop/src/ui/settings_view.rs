@@ -26,6 +26,7 @@ use gpui_kit_assets::IconName;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Models,
+    Browser,
     RemoteAccess,
     Feishu,
     Schedules,
@@ -37,6 +38,7 @@ impl SettingsTab {
     pub fn all() -> &'static [SettingsTab] {
         &[
             SettingsTab::Models,
+            SettingsTab::Browser,
             SettingsTab::RemoteAccess,
             SettingsTab::Feishu,
             SettingsTab::Schedules,
@@ -48,6 +50,7 @@ impl SettingsTab {
     pub fn label(self) -> &'static str {
         match self {
             SettingsTab::Models => "模型与密钥",
+            SettingsTab::Browser => "浏览器插件",
             SettingsTab::RemoteAccess => "远程访问",
             SettingsTab::Feishu => "飞书长连接",
             SettingsTab::Schedules => "定时任务",
@@ -59,6 +62,7 @@ impl SettingsTab {
     pub fn key(self) -> &'static str {
         match self {
             SettingsTab::Models => "models",
+            SettingsTab::Browser => "browser",
             SettingsTab::RemoteAccess => "remote",
             SettingsTab::Feishu => "feishu",
             SettingsTab::Schedules => "schedules",
@@ -70,6 +74,7 @@ impl SettingsTab {
     pub fn icon(self) -> IconName {
         match self {
             SettingsTab::Models => IconName::Cpu,
+            SettingsTab::Browser => IconName::Layers,
             SettingsTab::RemoteAccess => IconName::Globe,
             SettingsTab::Feishu => IconName::MessageSquare,
             SettingsTab::Schedules => IconName::Clock,
@@ -2242,6 +2247,293 @@ pub fn render_remote_panel<T: 'static>(
         .into_any_element()
 }
 
+fn render_guide_step(
+    step_num: &str,
+    title: &str,
+    description: &str,
+    extra: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let mut body = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .child(
+            div()
+                .text_sm()
+                .font_medium()
+                .text_color(theme.foreground)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(description.to_string()),
+        );
+    if let Some(extra) = extra {
+        body = body.child(div().pt_1().child(extra));
+    }
+    h_flex()
+        .items_start()
+        .gap_3()
+        .p_3()
+        .rounded(px(10.))
+        .bg(theme.secondary.opacity(if is_dark { 0.45 } else { 0.55 }))
+        .border_1()
+        .border_color(crate::ui::theme::subtle_card_border(is_dark))
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .size(px(22.))
+                .mt(px(1.))
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(theme.primary.opacity(if is_dark { 0.22 } else { 0.12 }))
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.primary)
+                .child(step_num.to_string()),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+pub fn render_browser_panel<T: 'static>(
+    data_dir: &str,
+    bridge_connected: Option<bool>,
+    bridge_status_unavailable: bool,
+    cx: &mut Context<T>,
+    on_open_dir: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
+    on_open_edge_extensions: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let ext_dir = if data_dir.trim().is_empty() {
+        String::new()
+    } else {
+        std::path::PathBuf::from(data_dir)
+            .join("browser-extension")
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let (badge_dot, badge_bg, badge_fg, badge_border, status_text, status_hint) =
+        if bridge_status_unavailable {
+            (
+                crate::ui::theme::quiet_text(is_dark),
+                theme.muted,
+                theme.muted_foreground,
+                crate::ui::theme::subtle_card_border(is_dark),
+                "无法确认状态",
+                "暂时无法查询本地引擎的桥接状态，请确认 Tuka 引擎运行正常。",
+            )
+        } else {
+            match bridge_connected {
+                Some(true) => (
+                    theme.success,
+                    theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+                    theme.success,
+                    theme.success.opacity(0.30),
+                    "扩展已连接",
+                    "Tuka Browser Bridge 已就绪，浏览器任务将零弹窗直连当前已登录的 Edge / Chrome。",
+                ),
+                Some(false) => (
+                    theme.warning,
+                    theme.warning.opacity(if is_dark { 0.18 } else { 0.12 }),
+                    theme.warning,
+                    theme.warning.opacity(0.35),
+                    "尚未连接",
+                    "完成下方两步加载扩展后，状态会在 1–2 秒内自动变为绿色「扩展已连接」。",
+                ),
+                None => (
+                    crate::ui::theme::quiet_text(is_dark),
+                    theme.muted,
+                    theme.muted_foreground,
+                    crate::ui::theme::subtle_card_border(is_dark),
+                    "检测中",
+                    "正在检查浏览器桥接状态，或当前连接的远程引擎未启用本机浏览器桥接。",
+                ),
+            }
+        };
+
+    let status_badge = h_flex()
+        .id("browser-bridge-status-badge")
+        .accessibility_id("tuka.settings.browser.status")
+        .role(Role::Status)
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(badge_bg)
+        .border_1()
+        .border_color(badge_border)
+        .text_xs()
+        .font_medium()
+        .text_color(badge_fg)
+        .child(div().size(px(6.)).rounded_full().bg(badge_dot))
+        .child(status_text)
+        .into_any_element();
+
+    let leading_icon = h_flex()
+        .size(px(28.))
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(theme.primary.opacity(if is_dark { 0.18 } else { 0.10 }))
+        .child(Icon::new(IconName::Layers).small().text_color(theme.primary))
+        .into_any_element();
+
+    let mut card = render_section_card_with_header(
+        "browser.bridge",
+        "Tuka Browser Bridge 浏览器扩展",
+        "免弹窗直连本机已登录的 Microsoft Edge（或 Chrome），操控期间支持页内一键「我要接管」。",
+        Some(leading_icon),
+        Some(status_badge),
+        cx,
+    )
+    .child(
+        a11y_status("browser-bridge-status-hint", status_hint, status_hint)
+            .text_xs()
+            .text_color(theme.muted_foreground),
+    );
+
+    if !ext_dir.is_empty() {
+        let open_dir_val = ext_dir.clone();
+        let copy_dir_val = ext_dir.clone();
+        let on_copy_path = on_copy_text.clone();
+        let step1_extra = v_flex()
+            .gap_2()
+            .child(render_copyable_path_box(
+                "browser-ext-dir-path",
+                "tuka.settings.browser.ext-path",
+                ext_dir.clone(),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("browser-copy-ext-btn")
+                            .accessibility_id("tuka.settings.browser.copy-ext-path")
+                            .accessibility_label("复制浏览器扩展目录路径")
+                            .primary()
+                            .small()
+                            .icon(Icon::new(IconName::Copy).xsmall())
+                            .label("复制扩展路径")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_copy_path(
+                                    this,
+                                    copy_dir_val.clone(),
+                                    "已复制扩展目录路径".into(),
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                    .child(
+                        Button::new("browser-open-ext-btn")
+                            .accessibility_id("tuka.settings.browser.open-ext-dir")
+                            .accessibility_label(if cfg!(target_os = "windows") {
+                                "在资源管理器中打开浏览器扩展目录"
+                            } else {
+                                "在 Finder 中打开浏览器扩展目录"
+                            })
+                            .secondary()
+                            .small()
+                            .icon(Icon::new(IconName::FolderOpen).xsmall())
+                            .label(if cfg!(target_os = "windows") {
+                                "打开目录"
+                            } else {
+                                "在 Finder 中打开"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_open_dir(this, open_dir_val.clone(), window, cx)
+                            })),
+                    ),
+            )
+            .into_any_element();
+
+        card = card.child(render_guide_step(
+            "1",
+            "复制扩展目录路径",
+            "扩展文件与本地令牌已自动生成到下方目录，点击复制路径（请勿删除该目录）。",
+            Some(step1_extra),
+            cx,
+        ));
+    } else {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("当前未获取到本机数据目录路径（若连接到远端引擎，请在本地桌面端安装扩展）。"),
+        );
+    }
+
+    let on_copy_edge = on_copy_text;
+    let step2_extra = h_flex()
+        .gap_2()
+        .flex_wrap()
+        .child(
+            Button::new("open-edge-extensions-btn")
+                .accessibility_id("tuka.settings.browser.open-edge-extensions")
+                .accessibility_label("打开 Edge 扩展管理页")
+                .primary()
+                .small()
+                .icon(Icon::new(IconName::ExternalLink).xsmall())
+                .label("打开 Edge 扩展页")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_open_edge_extensions(this, window, cx)
+                })),
+        )
+        .child(
+            Button::new("copy-edge-extensions-url")
+                .accessibility_id("tuka.settings.browser.copy-edge-url")
+                .secondary()
+                .small()
+                .icon(Icon::new(IconName::Copy).xsmall())
+                .label("复制 edge://extensions")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_copy_edge(
+                        this,
+                        "edge://extensions".into(),
+                        "已复制 edge://extensions，请在浏览器地址栏粘贴打开".into(),
+                        window,
+                        cx,
+                    )
+                })),
+        )
+        .into_any_element();
+
+    card = card
+        .child(render_guide_step(
+            "2",
+            "打开 Edge 扩展管理页并加载解压缩的扩展",
+            "开启「开发人员模式」→ 点击「加载解压缩的扩展」并粘贴上一步路径即可（Chrome 请打开 chrome://extensions）。",
+            Some(step2_extra),
+            cx,
+        ))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("提示：发行版已内置 agent-browser；升级 Tuka 后在扩展页点击「重新加载」即可同步最新扩展。"),
+        );
+
+    v_flex()
+        .w_full()
+        .gap_4()
+        .child(card)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::SettingsTab;
@@ -2256,5 +2548,6 @@ mod tests {
         assert_eq!(labels.len(), tabs.len());
         assert!(keys.iter().all(|k| !k.is_empty()));
         assert!(labels.iter().all(|l| !l.is_empty()));
+        assert!(tabs.contains(&SettingsTab::Browser));
     }
 }

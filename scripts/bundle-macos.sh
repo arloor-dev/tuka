@@ -8,6 +8,7 @@ APP_DIR="$DIST_DIR/$APP_NAME"
 TOOLS_DIR="$ROOT_DIR/desktop/target/bundle-tools"
 DEFAULT_CERT_NAME="Tuka Local Code Signing"
 IDENTITY_PIN="$HOME/Library/Application Support/Tuka/codesign-identity"
+AGENT_BROWSER_VERSION="0.45.0"
 INSTALL_APP=0
 INSTALL_DIR="/Applications"
 
@@ -160,25 +161,89 @@ printf '%s\n' "$RESOLVED_IDENTITY" > "$IDENTITY_PIN"
 chmod 600 "$IDENTITY_PIN"
 SIGN_IDENTITY="$RESOLVED_IDENTITY"
 
-echo "[1/5] Building bundled ripgrep (without Homebrew library dependencies)..."
+ensure_bundled_agent_browser() {
+  local dest="$1"
+  mkdir -p "$(dirname "$dest")"
+
+  if [ -n "${TUKA_AGENT_BROWSER_BIN:-}" ]; then
+    if [ ! -f "$TUKA_AGENT_BROWSER_BIN" ]; then
+      echo "Error: TUKA_AGENT_BROWSER_BIN does not exist: $TUKA_AGENT_BROWSER_BIN" >&2
+      return 1
+    fi
+    cp "$TUKA_AGENT_BROWSER_BIN" "$dest"
+    chmod 755 "$dest"
+    return 0
+  fi
+
+  local asset expected_sha
+  case "$(uname -m)" in
+    arm64)
+      asset="agent-browser-darwin-arm64"
+      expected_sha="bdd665cddefcc61488e0ffe383d7aee33d47b7a6b5b36dc75ae10d1e827826f7"
+      ;;
+    x86_64)
+      asset="agent-browser-darwin-x64"
+      expected_sha="4696167af4c90394c1cd1da78d461f39bd074d3e0d686ac57cf67b29e28b2171"
+      ;;
+    *)
+      echo "Error: unsupported macOS architecture $(uname -m) for bundled agent-browser" >&2
+      return 1
+      ;;
+  esac
+
+  if [ -f "$dest" ]; then
+    local existing_sha
+    existing_sha="$(shasum -a 256 "$dest" | awk '{print $1}')"
+    if [ "$existing_sha" = "$expected_sha" ]; then
+      echo "Reusing cached agent-browser v$AGENT_BROWSER_VERSION ($dest)"
+      chmod 755 "$dest"
+      return 0
+    fi
+  fi
+
+  local url="https://github.com/vercel-labs/agent-browser/releases/download/v${AGENT_BROWSER_VERSION}/${asset}"
+  local tmp="${dest}.download-$$"
+  rm -f "$tmp"
+  echo "Downloading agent-browser v$AGENT_BROWSER_VERSION ($asset)..."
+  if ! curl -fsSL --retry 3 -o "$tmp" "$url"; then
+    rm -f "$tmp"
+    echo "Error: failed to download $url" >&2
+    return 1
+  fi
+  local actual_sha
+  actual_sha="$(shasum -a 256 "$tmp" | awk '{print $1}')"
+  if [ "$actual_sha" != "$expected_sha" ]; then
+    rm -f "$tmp"
+    echo "Error: agent-browser SHA-256 mismatch: expected $expected_sha, got $actual_sha" >&2
+    return 1
+  fi
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
+echo "[1/6] Building bundled ripgrep (without Homebrew library dependencies)..."
 cargo install ripgrep --version 15.1.0 --locked --no-default-features --root "$TOOLS_DIR"
 
-echo "[2/5] Building release tukad (Go ADK v2 daemon)..."
+echo "[2/6] Preparing bundled agent-browser v$AGENT_BROWSER_VERSION..."
+ensure_bundled_agent_browser "$TOOLS_DIR/bin/agent-browser"
+
+echo "[3/6] Building release tukad (Go ADK v2 daemon)..."
 (cd "$ROOT_DIR/daemon" && go build -trimpath -ldflags="-s -w" -o "$ROOT_DIR/daemon/tukad" ./cmd/tukad)
 
-echo "[3/5] Building release mac-ctl (Swift native computer-use controller)..."
+echo "[4/6] Building release mac-ctl (Swift native computer-use controller)..."
 (cd "$ROOT_DIR/computer-use/macos" && swift build -c release)
 
-echo "[4/5] Building release tuka (Rust GPUI desktop)..."
+echo "[5/6] Building release tuka (Rust GPUI desktop)..."
 (cd "$ROOT_DIR/desktop" && cargo build --release --bin tuka)
 
-echo "[5/5] Assembling $APP_DIR..."
+echo "[6/6] Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$ROOT_DIR/desktop/target/release/tuka" "$APP_DIR/Contents/MacOS/tuka"
 cp "$ROOT_DIR/daemon/tukad" "$APP_DIR/Contents/MacOS/tukad"
 cp "$TOOLS_DIR/bin/rg" "$APP_DIR/Contents/MacOS/rg"
+cp "$TOOLS_DIR/bin/agent-browser" "$APP_DIR/Contents/MacOS/agent-browser"
 cp "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "$APP_DIR/Contents/MacOS/mac-ctl"
 cp "$ROOT_DIR/desktop/assets/tuka.icns" "$APP_DIR/Contents/Resources/tuka.icns"
 cp -R "$ROOT_DIR/builtin-skills" "$APP_DIR/Contents/Resources/builtin-skills"
@@ -218,7 +283,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "Signing $APP_DIR with identity: $SIGN_IDENTITY"
-for binary in tukad mac-ctl rg; do
+for binary in tukad mac-ctl rg agent-browser; do
   codesign --force --sign "$SIGN_IDENTITY" --identifier "com.arloor.tuka.$binary" "$APP_DIR/Contents/MacOS/$binary"
 done
 codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
@@ -234,7 +299,9 @@ for signed_path in "$APP_DIR" "$APP_DIR/Contents/MacOS/tukad" "$APP_DIR/Contents
   fi
 done
 
+(cd "$ROOT_DIR/daemon" && PATH="$APP_DIR/Contents/MacOS:$PATH" TUKA_REQUIRE_BUNDLED_AGENT_BROWSER=1 go test -gcflags="all=-N -l" ./internal/browseragent -run '^TestManagerUsesBundledAgentBrowserWithoutPATH$' -count=1)
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/rg" --version
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/agent-browser" --version
 touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 

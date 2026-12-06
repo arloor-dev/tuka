@@ -68,7 +68,7 @@
 - **渐进式本地与内置 Skills**：自动发现用户与工作区下的 `.tuka/skills`、`.agents/skills`、`.codex/skills`（支持符号链接，遵循「项目 > 用户、`.tuka` > `.agents` > `.codex`」覆盖），仅注入名称与描述，按需加载正文与辅助资源。
 
 ### 5. 上下文隔离的浏览器操控子代理（`browser_agent`）
-- **零弹窗复用现有已登录浏览器**：默认自动识别并连接正在运行的 **Microsoft Edge**（未安装时回退 **Google Chrome**）。首次启动自动生成 **Tuka Browser Bridge** MV3 扩展，加载后通过本地 Loopback CDP Relay 零弹窗直连现有登录态；亦支持远程调试端口 `--pin-tab` 与只读档案快照兜底。
+- **零弹窗复用现有已登录浏览器**：默认自动识别并连接正在运行的 **Microsoft Edge**（未安装时回退 **Google Chrome**），桌面发行版已内置原生 `agent-browser` 二进制。首次启动自动生成 **Tuka Browser Bridge** MV3 扩展，可在桌面端首页引导、左下角「插件」状态入口或 **设置 → 浏览器插件** 一键打开扩展目录并按步骤加载，之后通过本地 Loopback CDP Relay 零弹窗直连现有登录态；亦支持远程调试端口 `--pin-tab` 与只读档案快照兜底。
 - **页内「我要接管」与标签页分组**：按任务意图划分语义化标签页组；扩展操控标签页时展示高亮边框与底部 **「我要接管」** 按钮，点击后立刻恢复手动输入并释放调试连接，父对话无缝保留上下文。
 - **完整可审计证据**：每次调用在独立隔离的 `tukad --automation-worker` 进程中运行，原生 ADK 子会话落盘 SQLite，运行日志与截图保存在 `<data_dir>/browser-runs/.../events.jsonl` 与 `screenshots/`，密钥绝不传入 worker；桌面端、Web 端与 Android 端均可实时查看执行步骤与截图。
 
@@ -242,7 +242,7 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 
 #### 打包自包含应用
 
-- **macOS**：自动内置 `rg` 并在登录钥匙串创建/复用持久化签名证书 `Tuka Local Code Signing`（指纹固定在 `~/Library/Application Support/Tuka/codesign-identity`，也可通过 `TUKA_CODESIGN_IDENTITY` 指定），避免重编译后辅助功能/屏幕录制等 TCC 权限失效：
+- **macOS**：自动内置 `rg` 与经 SHA-256 校验的原生 `agent-browser`，并在登录钥匙串创建/复用持久化签名证书 `Tuka Local Code Signing`（指纹固定在 `~/Library/Application Support/Tuka/codesign-identity`，也可通过 `TUKA_CODESIGN_IDENTITY` 指定），避免重编译后辅助功能/屏幕录制等 TCC 权限失效：
 
   ```bash
   ./scripts/bundle-macos.sh            # 生成 dist/Tuka.app
@@ -250,7 +250,7 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
   open /Applications/Tuka.app
   ```
 
-- **Windows**：自动内置固定版本 `rg.exe`、`tukad.exe` 与 `win-ctl.exe`，并在打包前执行无外部 ripgrep PATH 的回归检查：
+- **Windows**：自动内置固定版本 `rg.exe`、经 SHA-256 校验的原生 `agent-browser.exe`、`tukad.exe` 与 `win-ctl.exe`，并在打包前执行无外部 PATH 的回归检查：
 
   ```powershell
   .\scripts\bundle-windows.ps1          # 生成 dist\Tuka

@@ -32,6 +32,7 @@ pub struct ChatEmptyStateContext {
     pub is_git_repo: bool,
     pub has_models: bool,
     pub models_loading: bool,
+    pub show_browser_bridge_hint: bool,
     pub dismissed_suggestions: HashSet<usize>,
 }
 
@@ -50,6 +51,8 @@ pub struct ChatTimelineCallbacks {
     pub pending_call_id: Option<String>,
     pub on_focus_question: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_open_settings: Rc<dyn Fn(&mut App)>,
+    pub on_open_browser_guide: Rc<dyn Fn(&mut App)>,
+    pub on_dismiss_browser_hint: Rc<dyn Fn(&mut App)>,
     pub on_inspect_file: Rc<dyn Fn(String, &mut App)>,
     pub on_pick_suggestion: Rc<dyn Fn(String, &mut App)>,
     #[allow(dead_code)]
@@ -618,6 +621,84 @@ pub fn render_empty_workbench(
                         .icon(Icon::new(IconName::Settings).xsmall())
                         .label("配置模型")
                         .on_click(move |_, _, cx| on_settings(cx)),
+                ),
+        );
+    }
+
+    if ctx.show_browser_bridge_hint {
+        let on_open_guide = callbacks.on_open_browser_guide.clone();
+        let on_dismiss_hint = callbacks.on_dismiss_browser_hint.clone();
+        inner = inner.child(
+            h_flex()
+                .id("empty-browser-bridge-hint")
+                .accessibility_id("tuka.chat.empty.browser-bridge-hint")
+                .role(Role::Status)
+                .aria_label("浏览器扩展尚未安装或未连接")
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .rounded_xl()
+                .bg(theme.info.opacity(if is_dark { 0.12 } else { 0.07 }))
+                .border_1()
+                .border_color(theme.info.opacity(0.30))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2p5()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Layers)
+                                .small()
+                                .text_color(theme.info),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .min_w_0()
+                                .child(
+                                    a11y_label("empty-browser-bridge-title", "尚未连接浏览器扩展")
+                                        .text_xs()
+                                        .font_semibold(),
+                                )
+                                .child(
+                                    a11y_label(
+                                        "empty-browser-bridge-desc",
+                                        "按指引加载 Tuka Browser Bridge 后，可免弹窗直连已登录的 Edge / Chrome 执行网页任务。",
+                                    )
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("empty-goto-browser-guide")
+                                .accessibility_id("tuka.chat.empty.goto-browser-guide")
+                                .accessibility_label("查看浏览器插件安装指引")
+                                .secondary()
+                                .xsmall()
+                                .icon(Icon::new(IconName::BookOpen).xsmall())
+                                .label("安装指引")
+                                .on_click(move |_, _, cx| on_open_guide(cx)),
+                        )
+                        .child(
+                            Button::new("empty-dismiss-browser-hint")
+                                .accessibility_id("tuka.chat.empty.dismiss-browser-hint")
+                                .accessibility_label("暂不提示浏览器插件安装")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X).xsmall())
+                                .tooltip("暂不提示（随时可在左下角「插件」查看）")
+                                .on_click(move |_, _, cx| on_dismiss_hint(cx)),
+                        ),
                 ),
         );
     }

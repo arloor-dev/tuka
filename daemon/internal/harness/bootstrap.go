@@ -329,6 +329,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		} else {
 			logger.Warn("browser subagent browser detection deferred", "error", detectErr)
 		}
+		if abBin, abErr := app.browserSessions.ResolveAgentBrowserBin(); abErr == nil {
+			logger.Info("agent-browser CLI ready", "binary", abBin)
+		} else {
+			logger.Warn("agent-browser CLI detection deferred", "error", abErr)
+		}
 	}
 
 	if cfg.Tools.ComputerAgent {
