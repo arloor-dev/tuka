@@ -353,3 +353,37 @@ async fn tuka_proxy_rejects_path_traversal_and_unconfigured_upstream() {
     .await;
     assert_eq!(traversal_status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn tuka_proxy_fails_fast_on_partial_config_or_missing_database_and_runtime_drops_demo_user() {
+    // Partial config must fail startup instead of silently turning into 503.
+    assert!(TukaProxyService::from_parts(Some("http://192.168.5.16:18790"), None).is_err());
+    assert!(TukaProxyService::from_parts(None, Some(TEST_CLOUD_TUKA_TOKEN)).is_err());
+    assert!(
+        !TukaProxyService::from_parts(None, None)
+            .expect("both unset allowed")
+            .is_configured()
+    );
+
+    let configured = TukaProxyService::from_parts(
+        Some("http://192.168.5.16:18790"),
+        Some(TEST_CLOUD_TUKA_TOKEN),
+    )
+    .expect("complete config succeeds");
+    assert!(configured.is_configured());
+
+    // Cloud Tuka proxy must not run against in-memory auth without DATABASE_URL.
+    assert!(TukaProxyService::validate_auth_backing(false, &configured).is_err());
+    assert!(TukaProxyService::validate_auth_backing(true, &configured).is_ok());
+
+    // Runtime in-memory store (without DATABASE_URL) must NOT seed demo@example.com / password123.
+    let runtime_repo = android_bff::repository::users_repo::runtime_user_repository(None);
+    let demo_auth = runtime_repo
+        .validate_credentials("demo@example.com", "password123")
+        .await
+        .expect("validate demo credentials");
+    assert!(
+        demo_auth.is_none(),
+        "runtime in-memory repository must not accept hardcoded demo@example.com account"
+    );
+}

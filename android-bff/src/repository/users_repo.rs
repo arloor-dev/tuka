@@ -28,6 +28,7 @@ pub struct InMemoryUserRepository {
 }
 
 impl InMemoryUserRepository {
+    /// Test-only helper that includes the `demo@example.com` fixture account.
     pub fn new_with_seed() -> Self {
         let mut users = HashMap::new();
         users.insert(
@@ -42,8 +43,28 @@ impl InMemoryUserRepository {
                 "password123".to_string(),
             ),
         );
-        // 本地开发可用 MOBILE_API_SEED_USERS="email:pass,email2:pass2" 追加种子用户,
-        // 仅在未配置 DATABASE_URL 时生效(生产走 MySQL 不受影响)。
+        Self::append_env_seed_users(&mut users);
+        Self {
+            users: Arc::new(RwLock::new(users)),
+            default_models: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Runtime in-memory user store when `DATABASE_URL` is unset:
+    /// never seeds a hardcoded public `demo@example.com` password; only accounts
+    /// explicitly supplied via `MOBILE_API_SEED_USERS` are accepted.
+    pub fn new_from_env_without_demo() -> Self {
+        let mut users = HashMap::new();
+        Self::append_env_seed_users(&mut users);
+        Self {
+            users: Arc::new(RwLock::new(users)),
+            default_models: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    fn append_env_seed_users(users: &mut HashMap<String, (MobileUser, String)>) {
+        // 本地开发可用 MOBILE_API_SEED_USERS="email:pass,email2:pass2" 配置临时账号，
+        // 仅在未配置 DATABASE_URL 时生效（生产走 MySQL 不受影响）。
         if let Ok(extra) = std::env::var("MOBILE_API_SEED_USERS") {
             for (index, pair) in extra.split(',').enumerate() {
                 let mut parts = pair.splitn(2, ':');
@@ -66,10 +87,6 @@ impl InMemoryUserRepository {
                     ),
                 );
             }
-        }
-        Self {
-            users: Arc::new(RwLock::new(users)),
-            default_models: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -191,6 +208,13 @@ pub fn default_user_repository(pool: Option<MySqlPool>) -> Arc<dyn UserRepositor
     match pool {
         Some(pool) => Arc::new(MySqlUserRepository::new(pool)),
         None => Arc::new(InMemoryUserRepository::new_with_seed()),
+    }
+}
+
+pub fn runtime_user_repository(pool: Option<MySqlPool>) -> Arc<dyn UserRepository> {
+    match pool {
+        Some(pool) => Arc::new(MySqlUserRepository::new(pool)),
+        None => Arc::new(InMemoryUserRepository::new_from_env_without_demo()),
     }
 }
 

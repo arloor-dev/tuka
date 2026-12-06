@@ -1,3 +1,5 @@
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
@@ -7,33 +9,183 @@ import {
   tukeUnavailableResponse,
 } from "~/lib/tuke-agent.server";
 
-const DEFAULT_TUKA_URL = "http://127.0.0.1:18789";
-
-function getDefaultTukaTarget(): { baseUrl: string; token: string } {
-  const baseUrl = (
-    process.env.TUKA_DEFAULT_URL?.trim() ||
-    process.env.TUKE_AGENT_URL?.trim() ||
-    DEFAULT_TUKA_URL
-  ).replace(/\/+$/, "");
-  const token = (
-    process.env.TUKA_DEFAULT_TOKEN?.trim() ||
-    process.env.TUKE_INTERNAL_API_KEY?.trim() ||
-    ""
-  ).trim();
-  return { baseUrl, token };
+function getDefaultTukaTarget(): { baseUrl: string; token: string } | null {
+  const baseUrl = (process.env.TUKA_DEFAULT_URL?.trim() || "").replace(/\/+$/, "");
+  const token = (process.env.TUKA_DEFAULT_TOKEN?.trim() || "").trim();
+  if (!baseUrl || !token) {
+    return null;
+  }
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return {
+      baseUrl: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, ""),
+      token,
+    };
+  } catch {
+    return null;
+  }
 }
 
-function resolveUpstreamTarget(
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return true;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = nums;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8 private
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT / Tailscale
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast + reserved + broadcast
+  return false;
+}
+
+function expandIpv6(raw: string): number[] | null {
+  const cleaned = raw.toLowerCase().split("%")[0];
+  if (cleaned.includes(".")) {
+    const lastColon = cleaned.lastIndexOf(":");
+    if (lastColon < 0) return null;
+    const v4Part = cleaned.slice(lastColon + 1);
+    const v4Octets = v4Part.split(".").map((p) => Number(p));
+    if (v4Octets.length !== 4 || v4Octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const hi = ((v4Octets[0] << 8) | v4Octets[1]).toString(16);
+    const lo = ((v4Octets[2] << 8) | v4Octets[3]).toString(16);
+    return expandIpv6(`${cleaned.slice(0, lastColon)}:${hi}:${lo}`);
+  }
+  const halves = cleaned.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...left, ...Array<string>(missing).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+  const parsed = groups.map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? Number.parseInt(g, 16) : -1));
+  if (parsed.some((n) => n < 0 || n > 0xffff)) return null;
+  return parsed;
+}
+
+function isBlockedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().replace(/^\[|\]$/g, "");
+  const kind = isIP(ip);
+  if (kind === 4) {
+    return isBlockedIpv4(ip);
+  }
+  if (kind === 6) {
+    const groups = expandIpv6(ip);
+    if (!groups) return true;
+    // Unspecified :: or loopback ::1
+    const firstSevenZero = groups.slice(0, 7).every((g) => g === 0);
+    if (firstSevenZero && (groups[7] === 0 || groups[7] === 1)) return true;
+    // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
+    const firstFiveZero = groups.slice(0, 5).every((g) => g === 0);
+    if (firstFiveZero && (groups[5] === 0xffff || groups[5] === 0)) {
+      const a = (groups[6] >> 8) & 0xff;
+      const b = groups[6] & 0xff;
+      const c = (groups[7] >> 8) & 0xff;
+      const d = groups[7] & 0xff;
+      return isBlockedIpv4(`${a}.${b}.${c}.${d}`);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (embedded IPv4)
+    if (
+      groups[0] === 0x0064 &&
+      groups[1] === 0xff9b &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0
+    ) {
+      return true;
+    }
+    if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((groups[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+    if ((groups[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return true; // 100::/64 discard
+    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true; // 2001:db8::/32 docs
+    return false;
+  }
+  return true;
+}
+
+function isBlockedHostname(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/\.+$/, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function validateCustomProxyTarget(parsed: URL): Promise<string | null> {
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "Tuka 目标地址仅支持 http 或 https 协议。";
+  }
+  if (parsed.username || parsed.password) {
+    return "Tuka 目标地址不允许包含用户名或密码。";
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (isBlockedHostname(hostname)) {
+    return "出于安全限制，服务端代理不允许访问本机或内网地址（本机 Tuka 请使用浏览器直连模式）。";
+  }
+  if (isIP(hostname) !== 0) {
+    if (isBlockedIp(hostname)) {
+      return "出于安全限制，服务端代理不允许访问本机或内网 IP（本机 Tuka 请使用浏览器直连模式）。";
+    }
+    return null;
+  }
+  if (!hostname.includes(".")) {
+    return "出于安全限制，服务端代理不允许访问内网短主机名。";
+  }
+  let resolved: Array<{ address: string }>;
+  try {
+    resolved = await lookup(hostname, { all: true, verbatim: true });
+  } catch {
+    return "无法解析目标 Tuka 域名。";
+  }
+  if (!resolved.length) {
+    return "无法解析目标 Tuka 域名。";
+  }
+  for (const entry of resolved) {
+    if (isBlockedIp(entry.address)) {
+      return "出于安全限制，服务端代理不允许访问解析到内网或保留地址的目标。";
+    }
+  }
+  return null;
+}
+
+async function resolveUpstreamTarget(
   request: Request,
-): { ok: true; baseUrl: string; token: string } | { ok: false; response: Response } {
+): Promise<{ ok: true; baseUrl: string; token: string } | { ok: false; response: Response }> {
   const headerUrl = request.headers.get("X-Tuka-Target-URL")?.trim();
   if (!headerUrl) {
     const def = getDefaultTukaTarget();
-    if (!def.token) {
+    if (!def) {
+      console.error(
+        "[tuka-proxy] Default cloud Tuka is misconfigured: both TUKA_DEFAULT_URL and TUKA_DEFAULT_TOKEN are required.",
+      );
       return {
         ok: false,
         response: Response.json(
-          { ok: false, error: "云端默认 Tuka 凭据未配置。" },
+          { ok: false, error: "云端默认 Tuka 未配置（缺少 TUKA_DEFAULT_URL 或 TUKA_DEFAULT_TOKEN）。" },
           { status: 503, headers: { "Cache-Control": "no-store" } },
         ),
       };
@@ -52,11 +204,12 @@ function resolveUpstreamTarget(
       ),
     };
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+  const ssrfError = await validateCustomProxyTarget(parsed);
+  if (ssrfError) {
     return {
       ok: false,
       response: Response.json(
-        { ok: false, error: "Tuka 目标地址仅支持 http 或 https 协议。" },
+        { ok: false, error: ssrfError },
         { status: 400, headers: { "Cache-Control": "no-store" } },
       ),
     };
@@ -68,21 +221,43 @@ function resolveUpstreamTarget(
 
 function buildUpstreamUrl(baseUrl: string, splat: string, search: string): string | null {
   const cleaned = splat.replace(/^\/+/, "");
-  if (!cleaned || cleaned.includes("..")) {
+  if (
+    !cleaned ||
+    cleaned.includes("\\") ||
+    cleaned.includes("?") ||
+    cleaned.includes("#") ||
+    /[\x00-\x1f\x7f]/.test(cleaned) ||
+    /[\x00-\x1f\x7f]/.test(search)
+  ) {
     return null;
   }
-  const normalizedBase = baseUrl.replace(/\/+$/, "");
-  if (cleaned === "healthz") {
-    return `${normalizedBase}/healthz${search}`;
+  for (const segment of cleaned.split("/")) {
+    if (!segment || segment === "." || segment === "..") {
+      return null;
+    }
   }
-  return `${normalizedBase}/api/chat/${cleaned}${search}`;
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const candidate =
+    cleaned === "healthz"
+      ? `${normalizedBase}/healthz${search}`
+      : `${normalizedBase}/api/chat/${cleaned}${search}`;
+  try {
+    const baseOrigin = new URL(normalizedBase).origin;
+    const finalUrl = new URL(candidate);
+    if (finalUrl.origin !== baseOrigin) {
+      return null;
+    }
+    return finalUrl.toString();
+  } catch {
+    return null;
+  }
 }
 
 async function handleTukaProxy(request: Request, splat: string): Promise<Response> {
   const userId = await getAuthenticatedAgentUserId(request);
   if (!userId) return agentUnauthorizedResponse();
 
-  const resolved = resolveUpstreamTarget(request);
+  const resolved = await resolveUpstreamTarget(request);
   if (!resolved.ok) return resolved.response;
 
   const incomingUrl = new URL(request.url);
@@ -102,6 +277,8 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
   if (contentType) headers.set("Content-Type", contentType);
   const ifNoneMatch = request.headers.get("If-None-Match");
   if (ifNoneMatch) headers.set("If-None-Match", ifNoneMatch);
+  const lastEventId = request.headers.get("Last-Event-ID");
+  if (lastEventId) headers.set("Last-Event-ID", lastEventId);
   if (resolved.token) {
     headers.set("Authorization", `Bearer ${resolved.token}`);
   }
@@ -111,6 +288,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     const fetchInit: RequestInit & { duplex?: "half" } = {
       method,
       headers,
+      redirect: "manual",
       signal: request.signal,
     };
     if (hasBody) {

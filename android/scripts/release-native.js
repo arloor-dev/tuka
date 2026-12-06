@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const zlib = require("node:zlib");
 const { spawnSync } = require("node:child_process");
 
 const SCRIPT_DIR = __dirname;
@@ -336,36 +337,23 @@ function ensureFileExists(filePath, label) {
   }
 }
 
-function collectForbiddenLocalSecrets() {
-  const forbidden = [];
+function ensureNoForbiddenLocalConfig() {
   for (const key of ["TUKA_DEFAULT_TOKEN", "ORG_GRADLE_PROJECT_TUKA_DEFAULT_TOKEN"]) {
-    const val = (process.env[key] || "").trim();
-    if (val.length >= 16) {
-      forbidden.push({ source: `env:${key}`, value: val });
+    if ((process.env[key] || "").trim().length > 0) {
+      fail(`Refusing to release: environment variable ${key} must not be set during Android release builds`);
     }
   }
-  const localPropsPath = path.join(NATIVE_DIR, "local.properties");
-  if (fs.existsSync(localPropsPath)) {
-    const text = readText(localPropsPath);
-    for (const line of text.split(/\r?\n/)) {
-      const match = line.match(/^\s*TUKA_DEFAULT_TOKEN\s*=\s*(.+?)\s*$/);
-      if (match && match[1].trim().length >= 16) {
-        forbidden.push({ source: "android/local.properties:TUKA_DEFAULT_TOKEN", value: match[1].trim() });
-      }
+  for (const rel of ["gradle.properties", "local.properties"]) {
+    const propsPath = path.join(NATIVE_DIR, rel);
+    if (!fs.existsSync(propsPath)) continue;
+    const text = readText(propsPath);
+    if (/^\s*TUKA_DEFAULT_TOKEN\s*=/m.test(text)) {
+      fail(`Refusing to release: android/${rel} must not define TUKA_DEFAULT_TOKEN`);
     }
   }
-  return forbidden;
 }
 
 function verifyBuildConfigHasNoDaemonToken() {
-  const gradlePropsPath = path.join(NATIVE_DIR, "gradle.properties");
-  if (fs.existsSync(gradlePropsPath)) {
-    const gradlePropsText = readText(gradlePropsPath);
-    if (/^\s*TUKA_DEFAULT_TOKEN\s*=/m.test(gradlePropsText)) {
-      fail("android/gradle.properties must not define TUKA_DEFAULT_TOKEN");
-    }
-  }
-
   const buildConfigPath = path.join(
     NATIVE_DIR,
     "app",
@@ -381,23 +369,107 @@ function verifyBuildConfigHasNoDaemonToken() {
     "nativeapp",
     "BuildConfig.java",
   );
-  if (fs.existsSync(buildConfigPath)) {
-    const buildConfigText = readText(buildConfigPath);
-    if (buildConfigText.includes("TUKA_DEFAULT_TOKEN")) {
-      fail("Generated prod release BuildConfig.java must not contain TUKA_DEFAULT_TOKEN");
+  if (!fs.existsSync(buildConfigPath)) {
+    fail(`Expected prod release BuildConfig.java not found at ${buildConfigPath}`);
+  }
+  const buildConfigText = readText(buildConfigPath);
+  for (const forbidden of ["TUKA_DEFAULT_TOKEN", "TUKA_DEFAULT_URL"]) {
+    if (buildConfigText.includes(forbidden)) {
+      fail(`Generated prod release BuildConfig.java must not contain ${forbidden}`);
     }
   }
 }
 
-function verifyApkHasNoForbiddenSecrets(apkFilePath, forbiddenSecrets) {
-  if (!forbiddenSecrets.length) return;
-  const apkBuffer = fs.readFileSync(apkFilePath);
-  // Also inspect uncompressed entries or raw bytes; dex strings may be stored or deflated.
-  for (const secret of forbiddenSecrets) {
-    if (apkBuffer.includes(Buffer.from(secret.value, "utf8"))) {
-      fail(`Refusing to release APK: secret from ${secret.source} was found inside ${apkFilePath}`);
+function readZipDexEntries(apkBuffer) {
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from the tail (max comment 65535B).
+  const minOffset = Math.max(0, apkBuffer.length - 22 - 65535);
+  let eocdOffset = -1;
+  for (let i = apkBuffer.length - 22; i >= minOffset; i -= 1) {
+    if (apkBuffer.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
     }
   }
+  if (eocdOffset < 0) {
+    fail("Invalid APK archive: ZIP End-of-Central-Directory record not found");
+  }
+
+  const totalEntries = apkBuffer.readUInt16LE(eocdOffset + 10);
+  const cdSize = apkBuffer.readUInt32LE(eocdOffset + 12);
+  const cdOffset = apkBuffer.readUInt32LE(eocdOffset + 16);
+  const cdEnd = cdOffset + cdSize;
+  if (cdEnd > apkBuffer.length) {
+    fail("Invalid APK archive: Central Directory exceeds file bounds");
+  }
+
+  const dexEntries = [];
+  let offset = cdOffset;
+  for (let idx = 0; idx < totalEntries && offset < cdEnd; idx += 1) {
+    if (apkBuffer.readUInt32LE(offset) !== 0x02014b50) {
+      fail(`Invalid APK archive: bad Central Directory header at offset ${offset}`);
+    }
+    const compressionMethod = apkBuffer.readUInt16LE(offset + 10);
+    const compressedSize = apkBuffer.readUInt32LE(offset + 20);
+    const uncompressedSize = apkBuffer.readUInt32LE(offset + 24);
+    const nameLen = apkBuffer.readUInt16LE(offset + 28);
+    const extraLen = apkBuffer.readUInt16LE(offset + 30);
+    const commentLen = apkBuffer.readUInt16LE(offset + 32);
+    const localHeaderOffset = apkBuffer.readUInt32LE(offset + 42);
+    const name = apkBuffer.toString("utf8", offset + 46, offset + 46 + nameLen);
+    offset += 46 + nameLen + extraLen + commentLen;
+
+    if (!/^classes\d*\.dex$/.test(name)) {
+      continue;
+    }
+    if (apkBuffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      fail(`Invalid APK archive: bad Local File Header for ${name}`);
+    }
+    const localNameLen = apkBuffer.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = apkBuffer.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const rawSlice = apkBuffer.subarray(dataStart, dataStart + compressedSize);
+
+    let content;
+    if (compressionMethod === 0) {
+      content = rawSlice;
+    } else if (compressionMethod === 8) {
+      content = zlib.inflateRawSync(rawSlice);
+    } else {
+      fail(`Unsupported ZIP compression method ${compressionMethod} for ${name}`);
+    }
+    if (content.length !== uncompressedSize) {
+      fail(`Decompressed size mismatch for ${name}: expected ${uncompressedSize}, got ${content.length}`);
+    }
+    dexEntries.push({ name, content });
+  }
+
+  return dexEntries;
+}
+
+function verifyApkHasNoForbiddenSecrets(apkFilePath) {
+  const apkBuffer = fs.readFileSync(apkFilePath);
+  const dexEntries = readZipDexEntries(apkBuffer);
+  if (dexEntries.length === 0) {
+    fail(`Refusing to release APK: no classes*.dex entries found inside ${apkFilePath}`);
+  }
+
+  const forbiddenLiterals = [
+    "TUKA_DEFAULT_TOKEN",
+    "TUKA_DEFAULT_URL",
+    "https://tuke.arloor.com/tuka",
+  ];
+  let totalBytes = 0;
+  for (const entry of dexEntries) {
+    totalBytes += entry.content.length;
+    for (const literal of forbiddenLiterals) {
+      if (entry.content.includes(Buffer.from(literal, "utf8"))) {
+        fail(`Refusing to release APK: forbidden literal "${literal}" found in decompressed ${entry.name}`);
+      }
+    }
+  }
+  log(
+    `DEX secret scan passed: verified ${dexEntries.length} decompressed dex file(s) (${(totalBytes / 1024 / 1024).toFixed(2)} MiB)`,
+  );
 }
 
 function createReleaseApkTempCopy(sourceApkPath) {
@@ -480,6 +552,8 @@ function main() {
     return;
   }
 
+  ensureNoForbiddenLocalConfig();
+
   const nextVersionPropertiesText = replaceVersionInProperties(
     versionPropertiesText,
     nextVersion,
@@ -488,14 +562,12 @@ function main() {
   writeText(VERSION_PROPERTIES_PATH, nextVersionPropertiesText);
   log("Wrote version updates to version.properties");
 
-  const forbiddenSecrets = collectForbiddenLocalSecrets();
-
   log("Building Android prod release APK...");
   run("node", ["scripts/run-gradle.js", "assembleProdRelease"], { cwd: NATIVE_DIR });
   ensureFileExists(apkPath, "Built APK");
   verifyBuildConfigHasNoDaemonToken();
-  verifyApkHasNoForbiddenSecrets(apkPath, forbiddenSecrets);
-  log("Android prod release APK build completed (secret scan passed)");
+  verifyApkHasNoForbiddenSecrets(apkPath);
+  log("Android prod release APK build completed");
 
   fs.mkdirSync(DIST_DIR, { recursive: true });
   fs.copyFileSync(apkPath, DIST_APK_PATH);

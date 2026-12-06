@@ -102,7 +102,7 @@ Get-Content .env | ForEach-Object {
 cargo run
 ```
 
-- 不设 `DATABASE_URL` 时自动使用内存仓库，内置种子账号 `demo@example.com` / `password123`（可通过 `MOBILE_API_SEED_USERS` 追加）。
+- 不设 `DATABASE_URL` 时使用内存仓库（运行时不内置默认 `demo` 账号，需通过 `MOBILE_API_SEED_USERS` 配置本地账号，且禁止启用云端 Tuka 代理）。
 - 设了 `DATABASE_URL` 时连接 MySQL，与 Web 端共用 `users` / `user_stock` 表。
 - 默认监听 `HOST=0.0.0.0`、`PORT=4560`（`.env.example`），方便 Android 模拟器经 `http://10.0.2.2:4560` 访问；探活：`GET http://127.0.0.1:4560/healthz`。
 - 修改 SQLx 编译期校验查询后，需连真库执行 `SQLX_OFFLINE=false cargo sqlx prepare -- --all-targets` 刷新 `.sqlx/` 缓存。

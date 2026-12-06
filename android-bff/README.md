@@ -16,7 +16,7 @@ cargo run
 
 默认监听 `127.0.0.1:3000`。要对齐生产端口、并让模拟器访问，用 `.env.example` 里的 `HOST=0.0.0.0`、`PORT=4560`。
 
-- 不设 `DATABASE_URL`：内存仓库，种子账号 `demo@example.com` / `password123`（可用 `MOBILE_API_SEED_USERS` 追加）。
+- 不设 `DATABASE_URL`：内存仓库（运行时**不**内置默认 `demo@example.com` 账号，本地登录需通过 `MOBILE_API_SEED_USERS` 显式配置，且禁止启用云端 `/api/agent/tuka/*` 代理）。
 - 设了 `DATABASE_URL`：读生产同构的 `users` / `user_stock` 表，密码按 bcrypt（也兼容明文哈希，仅历史数据）。
 - `TUKE_INTERNAL_API_KEY` 必填，且必须与 tuke 相同（tuke 要求至少 32 字节）。
 - `MEDIA_GATEWAY_URL` 必填且必须是 `https://...`。启动时只校验 URL，不会探活；不测附件时可以指向线上 origin。
@@ -42,8 +42,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 | `MOBILE_API_SEED_USERS` | 否 | 无 | 仅内存模式：`email:pass,email2:pass2` |
 | `TUKE_AGENT_URL` | 否 | `http://127.0.0.1:8080` | tuke 根地址 |
 | `TUKE_INTERNAL_API_KEY` | 是 | 无 | 转发给 tuke 的 Bearer。缺了拒绝启动 |
-| `TUKA_DEFAULT_URL` | 否 | 无 | 云端无头 `tukad` 根地址，供 `/api/agent/tuka/*` 代理转发 |
-| `TUKA_DEFAULT_TOKEN` | 否 | 无 | 转发给云端无头 `tukad` 的 Bearer；仅存服务端 env，绝不打包进 APK |
+| `TUKA_DEFAULT_URL` | 条件 | 无 | 云端无头 `tukad` 根地址，供 `/api/agent/tuka/*` 代理转发；须与 `TUKA_DEFAULT_TOKEN`、`DATABASE_URL` 同时配置，只配其一将拒绝启动 |
+| `TUKA_DEFAULT_TOKEN` | 条件 | 无 | 转发给云端无头 `tukad` 的 Bearer；仅存服务端 env，绝不打包进 APK；须与 `TUKA_DEFAULT_URL`、`DATABASE_URL` 同时配置，只配其一将拒绝启动 |
 | `MEDIA_GATEWAY_URL` | 是 | 无 | 必须 HTTPS。上传打 `{url}/v1/media` |
 | `MEDIA_GATEWAY_SECRET` | 是 | 无 | 至少 32 字符，转给 media-gateway |
 | `TLS_ENABLED` | 否 | `false` | k3s 上关 TLS，由入口反代终止 |

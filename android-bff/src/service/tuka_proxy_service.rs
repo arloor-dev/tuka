@@ -50,25 +50,43 @@ impl TukaProxyService {
         }
     }
 
-    pub fn from_env() -> AppResult<Self> {
-        let base_url = std::env::var("TUKA_DEFAULT_URL")
-            .ok()
+    pub fn is_configured(&self) -> bool {
+        self.target.is_some()
+    }
+
+    pub fn from_parts(base_url: Option<&str>, token: Option<&str>) -> AppResult<Self> {
+        let base_url = base_url
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        let token = std::env::var("TUKA_DEFAULT_TOKEN")
-            .ok()
+        let token = token
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
 
         match (base_url, token) {
             (Some(url), Some(tok)) => Self::new(url, tok),
-            (Some(url), None) => {
-                // Validate URL format eagerly even if token is not yet injected.
-                let _ = parse_tuka_base_url(&url)?;
-                Ok(Self::unconfigured())
-            }
-            (None, _) => Ok(Self::unconfigured()),
+            (Some(_), None) => Err(ApiError::server_error(
+                "TUKA_DEFAULT_TOKEN is required when TUKA_DEFAULT_URL is set",
+            )),
+            (None, Some(_)) => Err(ApiError::server_error(
+                "TUKA_DEFAULT_URL is required when TUKA_DEFAULT_TOKEN is set",
+            )),
+            (None, None) => Ok(Self::unconfigured()),
         }
+    }
+
+    pub fn from_env() -> AppResult<Self> {
+        let base_url = std::env::var("TUKA_DEFAULT_URL").ok();
+        let token = std::env::var("TUKA_DEFAULT_TOKEN").ok();
+        Self::from_parts(base_url.as_deref(), token.as_deref())
+    }
+
+    pub fn validate_auth_backing(has_database: bool, service: &Self) -> AppResult<()> {
+        if !has_database && service.is_configured() {
+            return Err(ApiError::server_error(
+                "DATABASE_URL is required when TUKA_DEFAULT_URL / TUKA_DEFAULT_TOKEN is configured",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn forward(

@@ -6,7 +6,9 @@ use crate::app::error::AppResult;
 use crate::repository::db::create_mysql_pool_from_env;
 use crate::repository::stock_rank_repo::{default_stock_rank_repository, StockRankRepository};
 use crate::repository::user_stock_repo::{default_user_stock_repository, UserStockRepository};
-use crate::repository::users_repo::{default_user_repository, UserRepository};
+use crate::repository::users_repo::{
+    default_user_repository, runtime_user_repository, UserRepository,
+};
 use crate::service::agent_service::{self, AgentService};
 use crate::service::auth_service::AuthService;
 use crate::service::release_service::{
@@ -31,11 +33,12 @@ pub struct AppState {
 impl AppState {
     pub async fn from_env() -> AppResult<Self> {
         let pool = create_mysql_pool_from_env().await?;
+        let has_database = pool.is_some();
         let pool_for_users = pool.clone();
         let pool_for_stocks = pool.clone();
         let pool_for_rank = pool;
 
-        let users_repo = default_user_repository(pool_for_users);
+        let users_repo = runtime_user_repository(pool_for_users);
         let user_stock_repo = default_user_stock_repository(pool_for_stocks);
         let stock_rank_repo = default_stock_rank_repository(pool_for_rank);
 
@@ -51,6 +54,7 @@ impl AppState {
             Arc::new(ReleaseService::new(ReleaseConfig::from_env()));
         let agent_service = Arc::new(AgentService::from_env()?);
         let tuka_proxy_service = Arc::new(TukaProxyService::from_env()?);
+        TukaProxyService::validate_auth_backing(has_database, &tuka_proxy_service)?;
 
         Ok(Self {
             auth_service,

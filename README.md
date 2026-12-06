@@ -5,7 +5,7 @@
 <h1 align="center">Tuka</h1>
 
 <p align="center">
-  <strong>面向本地代码仓库、个人电脑自动化与移动/Web 随身协作的多端 Coding Agent Monorepo</strong><br>
+  <strong>面向本地代码仓库、个人电脑自动化与股票行情 / 移动随身协作的多端 AI Agent Monorepo</strong><br>
   Go Google ADK v2 守护进程 · Rust + GPUI 原生桌面端 · React Router 7 Web 端 · Kotlin Compose Android 端 · Rust Android BFF
 </p>
 
@@ -34,7 +34,7 @@
 
 - **桌面端（`desktop/` + `daemon/`）**：本地优先、零外部数据库依赖的 Coding Agent，直接在你的本机代码仓库读写代码、执行命令与回归验证，内置**上下文隔离的浏览器操控子代理**与**后台优先的原生桌面操控子代理**，并支持开启远程监听与 `tuka://connect` 二维码配对。
 - **Web 端（`web/`）**：基于 React Router 7 + React 19 的浏览器工作台与同源 BFF，支持在云端无头 `tukad` 与桌面端 `tukad` 之间切换、实时查看子代理步骤与截图、生成会话公开分享页、统一管理记忆/定时任务/自定义技能，同时集成股票人气榜与实时行情面板。
-- **Android 端（`android/`）与 Android BFF（`android-bff/`）**：基于 Kotlin + Jetpack Compose 的纯原生移动端，支持 `tuka://connect` 深链/链接导入直连本机或云端 `tukad`、前台保活与断线续传、子代理详情侧滑抽屉与截图浏览、应用内自动更新，以及直连行情数据源的自选股与实时行情看板。
+- **Android 端（`android/`）与 Android BFF（`android-bff/`）**：基于 Kotlin + Jetpack Compose 的纯原生移动端，默认云端目标经 `android-bff` `/api/agent/tuka/*` 登录态代理访问（APK 零静态密钥），自定义目标支持 `tuka://connect` 深链直连本机或局域网 `tukad`；同时支持前台保活与断线续传、子代理详情侧滑抽屉与截图浏览、应用内自动更新，以及直连行情数据源的自选股与实时行情看板。
 - **飞书长连接与定时任务**：无需公网域名与 Webhook，通过飞书 WebSocket 长连接与本地/云端定时调度随时随地与 Agent 协作。
 
 ![Tuka 开发工作台（浅色主题）](docs/images/workbench-light.png)
@@ -57,7 +57,7 @@
 - **股票人气榜与实时行情看板**：内置人气榜首页（`/`）、自选股管理（`/stock-manager`）、实时行情看板（`/realtime`）与股票搜索接口（`/api/stock-search`）。
 
 ### 3. Kotlin + Compose 原生 Android 客户端与 BFF（`android/` + `android-bff/`）
-- **多端直连与 `tuka://connect` 深链配对**：支持系统级 `tuka://connect` 深链唤起及手动导入配置，一键在云端无头 `tukad` 与桌面端本机 `tukad` 间切换，手机端即可随时指挥本机电脑上的 Coding Agent、浏览器与桌面操控任务。
+- **多端切换与 `tuka://connect` 深链配对**：默认云端目标通过 `android-bff` 登录态代理访问云端无头 `tukad`（公开 APK 不内嵌任何 daemon Token）；自定义目标支持系统级 `tuka://connect` 深链唤起及手动导入配置，一键切到桌面端本机 `tukad`，手机端即可随时指挥本机电脑上的 Coding Agent、浏览器与桌面操控任务。
 - **移动优先的流式保活与断线续传**：内置前台保活服务（`AgentStreamService`）与 WakeLock 防止长任务切后台断流；SSE 断连或杀进程后自动通过 `run_events` 增量续传并与持久会话对账；支持 GFM Markdown、表格与 Mermaid 图表渲染、应用内大图相册选图上传、排队续发、`ask_user` 交互与对话回滚。
 - **子代理侧滑抽屉与截图预览**：点击 `browser_agent` / `computer_agent` 任务项即可展开右侧详情抽屉（支持右滑手势关闭），实时追踪子代理步骤并全屏浏览操作截图。
 - **自选行情与无感应用更新**：底部四栏导航（人气榜、实时行情、AI 助手、设置）；实时行情内置在客户端直连东方财富/腾讯/新浪公开接口，不经过后端，自选股支持拖拽排序；配套 Rust Axum 实现的 `android-bff` 提供登录鉴权（30 天滑动续期）、自选同步、人气榜以及基于 GitHub Releases 的应用内 APK 自动检查与覆盖安装。
@@ -139,29 +139,21 @@
       <p align="center"><sub>AI 助手工作台：云端 / 远程 Tuka 实例、联网搜索与思考链折叠</sub></p>
     </td>
     <td width="50%" valign="top">
+      <img src="docs/images/web-stock-rank.png" alt="Web 端人气股票首页">
+      <p align="center"><sub>人气股票首页：24 小时热度变化、相关公告热帖与日期回看</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/images/web-realtime.png" alt="Web 端实时行情看板">
+      <p align="center"><sub>实时数据看板：自选行情表格、自动刷新与低调模式</sub></p>
+    </td>
+    <td width="50%" valign="top">
       <img src="docs/images/web-settings.png" alt="Web 端设置中心">
       <p align="center"><sub>设置中心：多 Tuka 目标切换、默认模型、飞书绑定与长期记忆</sub></p>
     </td>
   </tr>
 </table>
-
-<details>
-<summary>展开更多 Web 端截图（人气股票首页 · 实时行情看板）</summary>
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/images/web-stock-rank.png" alt="Web 端人气股票首页">
-      <p align="center"><sub>人气股票首页：24 小时热度变化、相关公告热帖与日期回看</sub></p>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/images/web-realtime.png" alt="Web 端实时行情看板">
-      <p align="center"><sub>实时数据看板：自选行情表格、自动刷新与低调模式</sub></p>
-    </td>
-  </tr>
-</table>
-
-</details>
 
 ### Android 端（Kotlin + Jetpack Compose）
 
@@ -302,12 +294,10 @@ npm run web:dev
 
 ### 4. Android 原生客户端（`android/`）
 
-在已被 `.gitignore` 忽略的 `android/local.properties` 中配置 Android SDK 路径（以及可选的 `TUKA_DEFAULT_TOKEN`）：
+在已被 `.gitignore` 忽略的 `android/local.properties` 中仅需配置 Android SDK 路径（默认云端目标由 `android-bff` 登录态代理访问，**严禁**配置 `TUKA_DEFAULT_TOKEN`；发版脚本会解压扫描 APK 内所有 `classes*.dex` 并拦截残留密钥配置）：
 
 ```properties
 sdk.dir=C\:\\Users\\<user>\\AppData\\Local\\Android\\Sdk
-# 可选：为默认云端 Tuka 目标注入 Bearer Token（切勿提交到 Git）
-TUKA_DEFAULT_TOKEN=replace-with-your-tuka-daemon-token
 ```
 
 在仓库根目录执行构建、真机调试或正式发版：
@@ -327,7 +317,7 @@ npm run release:apk                # 递增 versionCode、构建 release APK 并
 ```bash
 cd android-bff
 cp .env.example .env
-# 编辑并导出环境变量（不设 DATABASE_URL 时自动使用内存仓库，内置账号 demo@example.com / password123）
+# 编辑并导出环境变量（不设 DATABASE_URL 时为内存模式，不再内置默认 demo 账号，需通过 MOBILE_API_SEED_USERS 显式配置本地账号，且禁止启用云端 Tuka 代理）
 set -a && source .env && set +a
 cargo run
 ```
