@@ -253,6 +253,25 @@ function buildUpstreamUrl(baseUrl: string, splat: string, search: string): strin
   }
 }
 
+const HEALTH_HEADER_TIMEOUT_MS = 8_000;
+const SSE_HEADER_TIMEOUT_MS = 15_000;
+const DEFAULT_HEADER_TIMEOUT_MS = 25_000;
+const LONG_HEADER_TIMEOUT_MS = 60_000;
+
+function upstreamHeaderTimeoutMs(splat: string): number {
+  const cleaned = splat.replace(/^\/+/, "");
+  if (cleaned === "healthz" || cleaned === "capabilities") {
+    return HEALTH_HEADER_TIMEOUT_MS;
+  }
+  if (cleaned === "events" || cleaned === "run_sse") {
+    return SSE_HEADER_TIMEOUT_MS;
+  }
+  if (cleaned === "media" || cleaned.endsWith("/rollback")) {
+    return LONG_HEADER_TIMEOUT_MS;
+  }
+  return DEFAULT_HEADER_TIMEOUT_MS;
+}
+
 async function handleTukaProxy(request: Request, splat: string): Promise<Response> {
   const userId = await getAuthenticatedAgentUserId(request);
   if (!userId) return agentUnauthorizedResponse();
@@ -284,12 +303,28 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
   }
 
   const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
+  const upstreamController = new AbortController();
+  let timedOut = false;
+  const onClientAbort = () => {
+    upstreamController.abort(request.signal.reason);
+  };
+  if (request.signal.aborted) {
+    upstreamController.abort(request.signal.reason);
+  } else {
+    request.signal.addEventListener("abort", onClientAbort, { once: true });
+  }
+  const timeoutMs = upstreamHeaderTimeoutMs(splat);
+  const headerTimer = setTimeout(() => {
+    timedOut = true;
+    upstreamController.abort(new Error(`upstream_timeout_${timeoutMs}ms`));
+  }, timeoutMs);
+
   try {
     const fetchInit: RequestInit & { duplex?: "half" } = {
       method,
       headers,
       redirect: "manual",
-      signal: request.signal,
+      signal: upstreamController.signal,
     };
     if (hasBody) {
       fetchInit.body = request.body;
@@ -297,6 +332,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     }
 
     const upstream = await fetch(upstreamUrl, fetchInit);
+    clearTimeout(headerTimer);
     const upstreamContentType = upstream.headers.get("Content-Type") || "";
     const isEventStream = upstreamContentType.toLowerCase().includes("text/event-stream");
     const isMediaPath =
@@ -313,7 +349,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
       responseHeaders.set("Cache-Control", "no-cache, no-store, no-transform");
       responseHeaders.set("X-Accel-Buffering", "no");
       const safeBody = upstream.body
-        ? makeAbortSafeStream(upstream.body, request.signal)
+        ? makeAbortSafeStream(upstream.body, upstreamController.signal)
         : null;
       return new Response(safeBody, {
         status: upstream.status,
@@ -358,6 +394,21 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
       headers: responseHeaders,
     });
   } catch (error) {
+    clearTimeout(headerTimer);
+    request.signal.removeEventListener("abort", onClientAbort);
+    if (timedOut) {
+      return Response.json(
+        {
+          ok: false,
+          code: "upstream_timeout",
+          error: "连接目标 Tuka 超时，请检查目标是否在线。",
+        },
+        { status: 504, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    if (request.signal.aborted) {
+      return new Response(null, { status: 499 });
+    }
     return tukeUnavailableResponse(error);
   }
 }

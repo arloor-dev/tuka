@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -44,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -60,9 +63,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
+import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
+import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetHealth
 import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
 import com.anonymous.stocknative.nativeapp.core.agent.parseTukaConnectUri
+import com.anonymous.stocknative.nativeapp.core.agent.tukaTargetHealthKey
 import com.anonymous.stocknative.nativeapp.ui.BannerTone
 import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.Card
@@ -85,6 +91,8 @@ import kotlinx.coroutines.launch
 fun TukaTargetManagerSheet(
     targets: List<TukaTarget>,
     activeTargetId: String,
+    healthByTargetId: Map<String, TukaTargetHealth> = emptyMap(),
+    onRefreshHealth: () -> Unit = {},
     onSelectTarget: (String) -> Unit,
     onSaveTarget: (id: String?, name: String, baseUrl: String, token: String) -> Result<TukaTarget>,
     onDeleteTarget: (String) -> Unit,
@@ -94,6 +102,16 @@ fun TukaTargetManagerSheet(
     var editingTarget by remember { mutableStateOf<TukaTarget?>(null) }
     var editorOpen by remember { mutableStateOf(false) }
     var deleteConfirmTarget by remember { mutableStateOf<TukaTarget?>(null) }
+
+    val targetIdsSignature = remember(targets) { targets.joinToString(",") { tukaTargetHealthKey(it) } }
+    LaunchedEffect(targetIdsSignature) {
+        onRefreshHealth()
+    }
+
+    val anyChecking = targets.any { target ->
+        val health = healthByTargetId[target.id]?.takeIf { it.targetKey == tukaTargetHealthKey(target) }
+        health?.state == TukaConnectionState.CHECKING
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -115,6 +133,7 @@ fun TukaTargetManagerSheet(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpacingXs),
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -128,6 +147,26 @@ fun TukaTargetManagerSheet(
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted,
                     )
+                }
+                IconButton(
+                    onClick = onRefreshHealth,
+                    enabled = !anyChecking,
+                    modifier = Modifier.testTag("tuka.target.refreshHealth"),
+                ) {
+                    if (anyChecking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = Primary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "刷新目标状态",
+                            tint = TextMuted,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
                 OutlinedButton(
                     onClick = {
@@ -146,14 +185,49 @@ fun TukaTargetManagerSheet(
             Column(verticalArrangement = Arrangement.spacedBy(SpacingSm)) {
                 targets.forEach { target ->
                     val selected = target.id == activeTargetId
+                    val health = healthByTargetId[target.id]?.takeIf { it.targetKey == tukaTargetHealthKey(target) }
+                    val isUnhealthy = health?.state == TukaConnectionState.OFFLINE ||
+                        health?.state == TukaConnectionState.AUTH_ERROR
+                    val badgeColor = when (health?.state) {
+                        TukaConnectionState.ONLINE -> Success
+                        TukaConnectionState.CHECKING -> Color(0xFFD97706)
+                        TukaConnectionState.OFFLINE, TukaConnectionState.AUTH_ERROR -> Danger
+                        null -> TextSubtle
+                    }
+                    val badgeBg = when (health?.state) {
+                        TukaConnectionState.ONLINE -> Success.copy(alpha = 0.12f)
+                        TukaConnectionState.CHECKING -> Color(0xFFD97706).copy(alpha = 0.14f)
+                        TukaConnectionState.OFFLINE, TukaConnectionState.AUTH_ERROR -> Danger.copy(alpha = 0.12f)
+                        null -> Border.copy(alpha = 0.35f)
+                    }
+                    val badgeLabel = when (health?.state) {
+                        TukaConnectionState.ONLINE -> {
+                            val ms = health.latencyMs
+                            if (ms != null && ms > 0L) "在线 · ${ms}ms" else "在线"
+                        }
+                        TukaConnectionState.CHECKING -> "检测中…"
+                        TukaConnectionState.AUTH_ERROR -> if (health.requiresLogin) "需登录" else "鉴权失败"
+                        TukaConnectionState.OFFLINE -> "离线"
+                        null -> "未检测"
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
-                            .background(if (selected) PrimaryContainer.copy(alpha = 0.5f) else Card)
+                            .background(
+                                when {
+                                    selected && isUnhealthy -> Danger.copy(alpha = 0.06f)
+                                    selected -> PrimaryContainer.copy(alpha = 0.5f)
+                                    else -> Card
+                                },
+                            )
                             .border(
                                 width = 1.dp,
-                                color = if (selected) Primary else Border,
+                                color = when {
+                                    selected && isUnhealthy -> Danger.copy(alpha = 0.6f)
+                                    selected -> Primary
+                                    else -> Border
+                                },
                                 shape = RoundedCornerShape(14.dp),
                             )
                             .clickable {
@@ -169,7 +243,13 @@ fun TukaTargetManagerSheet(
                             modifier = Modifier
                                 .size(22.dp)
                                 .clip(CircleShape)
-                                .background(if (selected) Primary else Border.copy(alpha = 0.4f)),
+                                .background(
+                                    when {
+                                        selected && isUnhealthy -> Danger
+                                        selected -> Primary
+                                        else -> badgeColor.copy(alpha = 0.25f)
+                                    },
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
                             if (selected) {
@@ -178,6 +258,13 @@ fun TukaTargetManagerSheet(
                                     contentDescription = "当前选中",
                                     tint = MaterialTheme.colorScheme.onPrimary,
                                     modifier = Modifier.size(14.dp),
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(badgeColor),
                                 )
                             }
                         }
@@ -193,6 +280,7 @@ fun TukaTargetManagerSheet(
                                     color = TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                                 if (target.isBuiltIn) {
                                     Text(
@@ -205,6 +293,16 @@ fun TukaTargetManagerSheet(
                                             .padding(horizontal = 6.dp, vertical = 1.dp),
                                     )
                                 }
+                                Text(
+                                    text = badgeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = badgeColor,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(badgeBg)
+                                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                                        .testTag("tuka.target.status.${target.id}"),
+                                )
                             }
                             Text(
                                 text = displayTukaTargetEndpoint(target),
@@ -213,6 +311,15 @@ fun TukaTargetManagerSheet(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (isUnhealthy && !health?.message.isNullOrBlank()) {
+                                Text(
+                                    text = health?.message.orEmpty(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Danger,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         if (!target.isBuiltIn) {
                             IconButton(

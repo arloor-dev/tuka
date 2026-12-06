@@ -4,12 +4,21 @@ import com.anonymous.stocknative.nativeapp.core.data.SessionStore
 import com.anonymous.stocknative.nativeapp.core.network.ApiException
 import java.io.EOFException
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -21,12 +30,15 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import okio.BufferedSource
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 
 /**
  * AI 助手接口仓库：
@@ -40,17 +52,105 @@ class AgentRepository(
     private val sessionStore: SessionStore,
 ) {
     private val httpClient = httpClient.newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         // Rollback may wait up to 15 seconds for the active run to stop.
         .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(120, TimeUnit.SECONDS)
         .build()
 
+    /** 快速健康探测客户端：离线目标在 8s 内快速失败，不长时间阻塞切换体验。 */
+    private val probeClient = httpClient.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        .build()
+
     /** SSE 需要无限读取超时，单独派生一个 client。 */
     private val sseClient = httpClient.newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)
         .build()
+
+    private val healthRegistry = TukaTargetHealthRegistry()
+    val targetHealth: StateFlow<Map<String, TukaTargetHealth>> = healthRegistry.healthByTargetId
+
+    fun recordTargetOnline(
+        target: TukaTarget,
+        capabilities: TukaCapabilitiesResponse? = null,
+        latencyMs: Long? = null,
+    ) {
+        healthRegistry.recordOnline(target, capabilities = capabilities, latencyMs = latencyMs)
+    }
+
+    /** 探测指定 TukaTarget 的健康状态与延迟，并同步写入共享健康缓存。 */
+    suspend fun probeTargetHealth(
+        target: TukaTarget,
+        markChecking: Boolean = true,
+    ): TukaTargetHealth = withContext(Dispatchers.IO) {
+        val normalizedUrl = normalizeTukaBaseUrl(target.baseUrl)
+        if (normalizedUrl.isEmpty()) {
+            return@withContext healthRegistry.recordFailure(
+                target = target,
+                state = TukaConnectionState.OFFLINE,
+                message = "尚未配置有效的 Tuka 连接地址",
+            )
+        }
+        val bearer = try {
+            resolveBearerToken(target)
+        } catch (err: ApiException) {
+            val isAuth = err.statusCode == 401 || err.statusCode == 403
+            return@withContext healthRegistry.recordFailure(
+                target = target,
+                state = if (isAuth) TukaConnectionState.AUTH_ERROR else TukaConnectionState.OFFLINE,
+                message = err.message,
+                requiresLogin = isAuth && target.usesMobileSessionAuth,
+            )
+        }
+        if (markChecking) {
+            healthRegistry.markChecking(target)
+        }
+        val startedNs = System.nanoTime()
+        try {
+            val request = Request.Builder()
+                .url("$normalizedUrl/api/chat/capabilities")
+                .header("Authorization", "Bearer $bearer")
+                .get()
+                .build()
+            val body = execute(request, client = probeClient)
+            val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+            val caps = json.decodeFromString<TukaCapabilitiesResponse>(body)
+            healthRegistry.recordOnline(target, capabilities = caps, latencyMs = latencyMs)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Throwable) {
+            val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+            val statusCode = (err as? ApiException)?.statusCode
+            val isAuth = statusCode == 401 || statusCode == 403
+            val requiresLogin = isAuth && target.usesMobileSessionAuth
+            val msg = when {
+                requiresLogin -> err.message ?: "登录状态已失效，请重新登录后使用云端默认 Tuka"
+                isAuth -> err.message ?: "目标 Tuka 鉴权失败，请检查 Token"
+                else -> err.message ?: "无法连接到目标 Tuka"
+            }
+            healthRegistry.recordFailure(
+                target = target,
+                state = if (isAuth) TukaConnectionState.AUTH_ERROR else TukaConnectionState.OFFLINE,
+                message = msg,
+                requiresLogin = requiresLogin,
+                latencyMs = latencyMs,
+            )
+        }
+    }
+
+    /** 并发探测所有已配置目标的健康状态，每个目标独立回调更新 targetHealth。 */
+    suspend fun probeAllTargets(targets: List<TukaTarget>) = coroutineScope {
+        targets.map { target ->
+            async {
+                runCatching { probeTargetHealth(target, markChecking = true) }
+            }
+        }.awaitAll()
+        Unit
+    }
 
     private fun resolveBearerToken(target: TukaTarget): String {
         if (target.usesMobileSessionAuth) {
@@ -90,32 +190,32 @@ class AgentRepository(
                 baseUrl = normalized,
                 token = trimmedToken,
             )
-            execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build())
+            execute(Request.Builder().url("${probeTarget.baseUrl}/healthz").get().build(), client = probeClient)
             val capReq = Request.Builder()
                 .url("${probeTarget.baseUrl}/api/chat/capabilities")
                 .withTukaAuth(probeTarget)
                 .get()
                 .build()
-            json.decodeFromString<TukaCapabilitiesResponse>(execute(capReq))
+            json.decodeFromString<TukaCapabilitiesResponse>(execute(capReq, client = probeClient))
         }
 
-    suspend fun getCapabilities(): TukaCapabilitiesResponse = withContext(Dispatchers.IO) {
-        val target = requireTarget()
-        val request = Request.Builder()
-            .url("${target.baseUrl}/api/chat/capabilities")
-            .withTukaAuth(target)
-            .get()
-            .build()
-        json.decodeFromString<TukaCapabilitiesResponse>(execute(request))
-    }
+    suspend fun getCapabilities(target: TukaTarget = requireTarget()): TukaCapabilitiesResponse =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url("${target.baseUrl}/api/chat/capabilities")
+                .withTukaAuth(target)
+                .get()
+                .build()
+            json.decodeFromString<TukaCapabilitiesResponse>(execute(request, client = probeClient))
+        }
 
     suspend fun listSessions(
         query: String = "",
         cursor: String? = null,
         limit: Int = 20,
         starredOnly: Boolean = false,
+        target: TukaTarget = requireTarget(),
     ): SessionListResponse = withContext(Dispatchers.IO) {
-        val target = requireTarget()
         val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
             .addQueryParameter("limit", limit.toString())
             .addQueryParameter("archived", "false")
@@ -155,8 +255,7 @@ class AgentRepository(
         json.decodeFromString<SessionDetailResponse>(body)
     }
 
-    suspend fun getSettings(): AgentSettings = withContext(Dispatchers.IO) {
-        val target = requireTarget()
+    suspend fun getSettings(target: TukaTarget = requireTarget()): AgentSettings = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/models")
             .withTukaAuth(target)
@@ -631,20 +730,52 @@ class AgentRepository(
         }
     }.flowOn(Dispatchers.IO)
 
-    private fun execute(request: Request): String {
-        return try {
-            httpClient.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw ApiException(errorMessage(body, response.code), statusCode = response.code)
-                }
-                body
-            }
-        } catch (error: ApiException) {
-            throw error
-        } catch (error: IOException) {
-            throw ApiException("网络请求失败：${error.message ?: "无法连接到 Tuka"}", error)
+    private suspend fun execute(
+        request: Request,
+        client: OkHttpClient = httpClient,
+    ): String = suspendCancellableCoroutine { continuation ->
+        val call = client.newCall(request)
+        continuation.invokeOnCancellation {
+            call.cancel()
         }
+        call.enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!continuation.isActive) return
+                    val message = when (e) {
+                        is SocketTimeoutException -> "连接目标 Tuka 超时，请检查目标是否在线"
+                        else -> "网络请求失败：${e.message ?: "无法连接到 Tuka"}"
+                    }
+                    continuation.resumeWithException(ApiException(message, e))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { res ->
+                            val body = res.body?.string().orEmpty()
+                            if (!continuation.isActive) return
+                            if (!res.isSuccessful) {
+                                continuation.resumeWithException(
+                                    ApiException(errorMessage(body, res.code), statusCode = res.code),
+                                )
+                            } else {
+                                continuation.resume(body)
+                            }
+                        }
+                    } catch (e: IOException) {
+                        if (!continuation.isActive) return
+                        val message = when (e) {
+                            is SocketTimeoutException -> "读取目标 Tuka 响应超时，请稍后重试"
+                            else -> "网络请求失败：${e.message ?: "无法连接到 Tuka"}"
+                        }
+                        continuation.resumeWithException(ApiException(message, e))
+                    } catch (e: Throwable) {
+                        if (!continuation.isActive) return
+                        continuation.resumeWithException(e)
+                    }
+                }
+            },
+        )
     }
 
     private fun errorMessage(body: String, code: Int): String {

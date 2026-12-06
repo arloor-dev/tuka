@@ -8,6 +8,8 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentScheduleDraft
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.util.nextMinuteTimeOfDay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -52,24 +54,58 @@ class ScheduleListViewModel(
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ScheduleListUiState())
     val uiState: StateFlow<ScheduleListUiState> = _uiState.asStateFlow()
+    private var loadJob: Job? = null
+    private var loadedTargetKey: String? = null
+
+    init {
+        viewModelScope.launch {
+            targetStore.state.collect { state ->
+                val active = state.activeTarget
+                val key = "${active.id}|${active.baseUrl}|${active.token}"
+                if (loadedTargetKey != null && loadedTargetKey != key) {
+                    loadJob?.cancel()
+                    loadedTargetKey = key
+                    _uiState.value = ScheduleListUiState()
+                    load(force = true)
+                } else if (loadedTargetKey == null) {
+                    loadedTargetKey = key
+                }
+            }
+        }
+    }
 
     fun load(force: Boolean = false) {
         val state = _uiState.value
-        if (state.loading || (state.loaded && !force)) return
+        if ((!force && state.loading) || (state.loaded && !force)) return
         val target = targetStore.currentTarget()
+        val expectedKey = "${target.id}|${target.baseUrl}|${target.token}"
         if (!target.isConfigured) {
-            _uiState.update { it.copy(error = "尚未配置有效的 Tuka 连接目标") }
+            _uiState.update { it.copy(loading = false, feishuLoading = false, error = "尚未配置有效的 Tuka 连接目标") }
             return
         }
         val auth = authManager.state.value
         if (target.usesMobileSessionAuth && (auth.loading || auth.token.isNullOrBlank() || auth.user == null)) {
-            _uiState.update { it.copy(error = "请先登录账号后再使用云端默认 Tuka") }
+            _uiState.update { it.copy(loading = false, feishuLoading = false, error = "请先登录账号后再使用云端默认 Tuka") }
             return
         }
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             _uiState.update { it.copy(loading = true, feishuLoading = true, error = null) }
-            val bind = runCatching { agentRepository.getFeishuBind() }
-            val list = runCatching { agentRepository.listSchedules() }
+            val bind = try {
+                Result.success(agentRepository.getFeishuBind())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
+            val list = try {
+                Result.success(agentRepository.listSchedules())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
+            if (loadedTargetKey != expectedKey) return@launch
             _uiState.update { current ->
                 current.copy(
                     loading = false,

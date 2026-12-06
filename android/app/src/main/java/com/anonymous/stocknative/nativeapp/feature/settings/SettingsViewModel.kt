@@ -6,7 +6,9 @@ import com.anonymous.stocknative.nativeapp.core.agent.AGENT_MODEL_DEEPSEEK
 import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
 import com.anonymous.stocknative.nativeapp.core.agent.BUILTIN_TUKA_TARGET_ID
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
+import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
+import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetHealth
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
 import com.anonymous.stocknative.nativeapp.core.data.AppPreferences
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
@@ -14,6 +16,8 @@ import com.anonymous.stocknative.nativeapp.core.data.AuthState
 import com.anonymous.stocknative.nativeapp.core.data.HomeTab
 import com.anonymous.stocknative.nativeapp.core.model.AppReleaseCheckResult
 import com.anonymous.stocknative.nativeapp.core.update.AppUpdateChecker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +35,9 @@ data class SettingsUiState(
         isBuiltIn = true,
     ),
     val targets: List<TukaTarget> = emptyList(),
+    val targetHealthById: Map<String, TukaTargetHealth> = emptyMap(),
+    val targetConnectionState: TukaConnectionState = TukaConnectionState.CHECKING,
+    val targetConnectionMessage: String? = null,
     val loggingOut: Boolean = false,
     val accountError: String? = null,
     val checkingUpdate: Boolean = false,
@@ -67,8 +74,17 @@ class SettingsViewModel(
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
     private var lastTargetSignature: String = ""
+    private var targetHealthJob: Job? = null
+    private var modelLoadJob: Job? = null
+    private var feishuLoadJob: Job? = null
+    private var probeAllTargetsJob: Job? = null
 
     init {
+        viewModelScope.launch {
+            agentRepository.targetHealth.collect { healthMap ->
+                _uiState.update { it.copy(targetHealthById = healthMap) }
+            }
+        }
         viewModelScope.launch {
             appUpdateChecker.state.collect { checker ->
                 _uiState.update {
@@ -94,21 +110,83 @@ class SettingsViewModel(
                 val sig = targetSignature(active, authState)
                 if (sig != lastTargetSignature) {
                     lastTargetSignature = sig
-                    _uiState.update {
-                        it.copy(
-                            modelError = null,
-                            feishuError = null,
-                            feishuBound = false,
-                            feishuOpenId = null,
-                            feishuBoundAt = null,
-                        )
-                    }
-                    if (canAccessCurrentTarget(active, authState)) {
-                        loadDefaultModel()
-                        loadFeishuBind()
-                    }
+                    refreshActiveTarget(active, authState, sig)
                 }
             }
+        }
+    }
+
+    private fun refreshActiveTarget(
+        target: TukaTarget,
+        authState: AuthState,
+        expectedSig: String,
+    ) {
+        targetHealthJob?.cancel()
+        modelLoadJob?.cancel()
+        feishuLoadJob?.cancel()
+        val awaitingAuth = target.usesMobileSessionAuth && authState.loading
+        val needsLogin = target.usesMobileSessionAuth && !authState.loading && !isLoggedIn(authState)
+        val accessible = target.isConfigured && !awaitingAuth && !needsLogin
+        _uiState.update {
+            it.copy(
+                targetConnectionState = when {
+                    awaitingAuth -> TukaConnectionState.CHECKING
+                    needsLogin -> TukaConnectionState.AUTH_ERROR
+                    !target.isConfigured -> TukaConnectionState.OFFLINE
+                    else -> TukaConnectionState.CHECKING
+                },
+                targetConnectionMessage = when {
+                    needsLogin -> "请先登录账号后再使用云端默认 Tuka"
+                    !target.isConfigured -> "尚未配置有效的 Tuka 地址或 Token"
+                    else -> null
+                },
+                defaultModel = AGENT_MODEL_DEEPSEEK,
+                availableModels = listOf(AGENT_MODEL_DEEPSEEK),
+                modelLoading = false,
+                modelError = null,
+                feishuLoading = false,
+                feishuError = null,
+                feishuBound = false,
+                feishuOpenId = null,
+                feishuBoundAt = null,
+            )
+        }
+        if (!accessible) return
+
+        targetHealthJob = viewModelScope.launch {
+            val health = try {
+                agentRepository.probeTargetHealth(target, markChecking = true)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            }
+            if (lastTargetSignature != expectedSig) return@launch
+            _uiState.update {
+                it.copy(
+                    targetConnectionState = health.state,
+                    targetConnectionMessage = health.message,
+                )
+            }
+            if (health.state == TukaConnectionState.ONLINE) {
+                loadDefaultModel(force = true)
+                loadFeishuBind(force = true)
+            }
+        }
+    }
+
+    fun retryActiveTarget() {
+        val target = targetStore.currentTarget()
+        val authState = authManager.state.value
+        val sig = targetSignature(target, authState)
+        lastTargetSignature = sig
+        refreshActiveTarget(target, authState, sig)
+    }
+
+    fun probeAllTargets() {
+        val targets = targetStore.state.value.targets
+        if (targets.isEmpty()) return
+        probeAllTargetsJob?.cancel()
+        probeAllTargetsJob = viewModelScope.launch {
+            agentRepository.probeAllTargets(targets)
         }
     }
 
@@ -133,6 +211,12 @@ class SettingsViewModel(
         }
 
     fun selectTarget(targetId: String) {
+        if (targetId == targetStore.currentTarget().id) {
+            if (_uiState.value.targetConnectionState != TukaConnectionState.ONLINE) {
+                retryActiveTarget()
+            }
+            return
+        }
         targetStore.selectTarget(targetId)
     }
 
@@ -163,14 +247,23 @@ class SettingsViewModel(
         _uiState.update { it.copy(homeTab = tab) }
     }
 
-    fun loadDefaultModel() {
-        if (_uiState.value.modelLoading || !canAccessCurrentTarget()) return
+    fun loadDefaultModel(force: Boolean = false) {
+        if ((!force && _uiState.value.modelLoading) || !canAccessCurrentTarget()) return
         val expectedSig = lastTargetSignature
-        viewModelScope.launch {
+        val target = targetStore.currentTarget()
+        modelLoadJob?.cancel()
+        modelLoadJob = viewModelScope.launch {
             _uiState.update { it.copy(modelLoading = true, modelError = null) }
-            runCatching { agentRepository.getSettings() }
+            val result = try {
+                Result.success(agentRepository.getSettings(target = target))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
+            if (lastTargetSignature != expectedSig) return@launch
+            result
                 .onSuccess { settings ->
-                    if (lastTargetSignature != expectedSig) return@onSuccess
                     _uiState.update {
                         it.copy(
                             defaultModel = settings.defaultModel,
@@ -180,7 +273,6 @@ class SettingsViewModel(
                     }
                 }
                 .onFailure { error ->
-                    if (lastTargetSignature != expectedSig) return@onFailure
                     _uiState.update {
                         it.copy(modelLoading = false, modelError = error.message ?: "加载默认模型失败")
                     }
@@ -211,14 +303,22 @@ class SettingsViewModel(
         }
     }
 
-    fun loadFeishuBind() {
-        if (_uiState.value.feishuLoading || !canAccessCurrentTarget()) return
+    fun loadFeishuBind(force: Boolean = false) {
+        if ((!force && _uiState.value.feishuLoading) || !canAccessCurrentTarget()) return
         val expectedSig = lastTargetSignature
-        viewModelScope.launch {
+        feishuLoadJob?.cancel()
+        feishuLoadJob = viewModelScope.launch {
             _uiState.update { it.copy(feishuLoading = true, feishuError = null) }
-            runCatching { agentRepository.getFeishuBind() }
+            val result = try {
+                Result.success(agentRepository.getFeishuBind())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
+            if (lastTargetSignature != expectedSig) return@launch
+            result
                 .onSuccess { status ->
-                    if (lastTargetSignature != expectedSig) return@onSuccess
                     _uiState.update {
                         it.copy(
                             feishuLoading = false,
@@ -229,7 +329,6 @@ class SettingsViewModel(
                     }
                 }
                 .onFailure { error ->
-                    if (lastTargetSignature != expectedSig) return@onFailure
                     _uiState.update {
                         it.copy(feishuLoading = false, feishuError = error.message ?: "加载飞书绑定状态失败")
                     }

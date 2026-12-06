@@ -91,6 +91,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PhotoCamera
@@ -109,6 +110,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
@@ -234,6 +236,7 @@ fun AgentDrawerSheetContent(
     var renameTarget by remember { mutableStateOf<ChatSession?>(null) }
     var deleteTarget by remember { mutableStateOf<ChatSession?>(null) }
     var unstarTarget by remember { mutableStateOf<ChatSession?>(null) }
+    var targetManagerOpen by remember { mutableStateOf(false) }
 
     AgentSessionDrawer(
         uiState = uiState,
@@ -241,7 +244,17 @@ fun AgentDrawerSheetContent(
             viewModel.startNewConversation()
             onCloseDrawer()
         },
-        onRefresh = { viewModel.loadSessions() },
+        onRefresh = {
+            if (uiState.connectionState == TukaConnectionState.OFFLINE ||
+                uiState.connectionState == TukaConnectionState.AUTH_ERROR
+            ) {
+                viewModel.retryConnection()
+            } else {
+                viewModel.loadSessions()
+            }
+        },
+        onRetryConnection = viewModel::retryConnection,
+        onOpenTargetManager = { targetManagerOpen = true },
         onLoadMore = viewModel::loadMoreSessions,
         onQueryChange = viewModel::setSessionQuery,
         onStarredOnlyChange = viewModel::setStarredOnly,
@@ -259,6 +272,20 @@ fun AgentDrawerSheetContent(
             }
         },
     )
+
+    if (targetManagerOpen) {
+        TukaTargetManagerSheet(
+            targets = uiState.targets,
+            activeTargetId = uiState.activeTarget.id,
+            healthByTargetId = uiState.targetHealthById,
+            onRefreshHealth = viewModel::probeAllTargets,
+            onSelectTarget = viewModel::selectTarget,
+            onSaveTarget = viewModel::upsertTarget,
+            onDeleteTarget = viewModel::deleteTarget,
+            onTestTarget = viewModel::testTarget,
+            onDismiss = { targetManagerOpen = false },
+        )
+    }
 
     renameTarget?.let { target ->
         RenameSessionDialog(
@@ -532,6 +559,8 @@ fun AgentScreen(
         TukaTargetManagerSheet(
             targets = uiState.targets,
             activeTargetId = uiState.activeTarget.id,
+            healthByTargetId = uiState.targetHealthById,
+            onRefreshHealth = viewModel::probeAllTargets,
             onSelectTarget = viewModel::selectTarget,
             onSaveTarget = viewModel::upsertTarget,
             onDeleteTarget = viewModel::deleteTarget,
@@ -590,6 +619,8 @@ private fun AgentSessionDrawer(
     uiState: AgentUiState,
     onNewChat: () -> Unit,
     onRefresh: () -> Unit,
+    onRetryConnection: () -> Unit,
+    onOpenTargetManager: () -> Unit,
     onLoadMore: () -> Unit,
     onQueryChange: (String) -> Unit,
     onStarredOnlyChange: (Boolean) -> Unit,
@@ -680,6 +711,35 @@ private fun AgentSessionDrawer(
                 uiState.sessionsLoading && uiState.sessions.isEmpty() -> {
                     LoadingState("正在加载会话...")
                 }
+                uiState.sessions.isEmpty() &&
+                    (uiState.connectionState == TukaConnectionState.OFFLINE ||
+                        uiState.connectionState == TukaConnectionState.AUTH_ERROR) -> {
+                    DrawerErrorHint(
+                        title = if (uiState.connectionState == TukaConnectionState.AUTH_ERROR) {
+                            "目标鉴权失败"
+                        } else {
+                            "当前目标暂不可达"
+                        },
+                        detail = uiState.connectionMessage
+                            ?: "请检查目标是否在线，或切换到其他在线 Tuka 实例。",
+                        primaryLabel = if (uiState.connectionReconnecting) "重连中…" else "重试连接",
+                        primaryEnabled = !uiState.connectionReconnecting,
+                        onPrimary = onRetryConnection,
+                        secondaryLabel = "切换目标",
+                        onSecondary = onOpenTargetManager,
+                    )
+                }
+                uiState.sessions.isEmpty() && !uiState.sidebarError.isNullOrBlank() -> {
+                    DrawerErrorHint(
+                        title = "会话列表加载失败",
+                        detail = uiState.sidebarError,
+                        primaryLabel = "重新加载",
+                        primaryEnabled = true,
+                        onPrimary = onRefresh,
+                        secondaryLabel = "切换目标",
+                        onSecondary = onOpenTargetManager,
+                    )
+                }
                 uiState.sessions.isEmpty() && uiState.sessionQuery.isEmpty() -> {
                     DrawerEmptyHint(
                         icon = if (uiState.starredOnly) Icons.Filled.StarBorder else Icons.Default.ChatBubbleOutline,
@@ -748,14 +808,84 @@ private fun AgentSessionDrawer(
             )
         }
 
-        if (!uiState.sidebarError.isNullOrBlank()) {
-            NoticeBanner(
-                text = uiState.sidebarError,
-                tone = BannerTone.Error,
-                modifier = Modifier.padding(vertical = SpacingSm),
-            )
+        if (!uiState.sidebarError.isNullOrBlank() && uiState.sessions.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = SpacingSm),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpacingXs),
+            ) {
+                NoticeBanner(
+                    text = uiState.sidebarError,
+                    tone = BannerTone.Error,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onRefresh) {
+                    Text("重试")
+                }
+            }
         }
         Spacer(modifier = Modifier.height(SpacingXs))
+    }
+}
+
+@Composable
+private fun DrawerErrorHint(
+    title: String,
+    detail: String,
+    primaryLabel: String,
+    primaryEnabled: Boolean,
+    onPrimary: () -> Unit,
+    secondaryLabel: String? = null,
+    onSecondary: (() -> Unit)? = null,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = SpacingSm, vertical = SpacingMd * 2),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(SpacingSm),
+    ) {
+        Icon(
+            imageVector = Icons.Default.WarningAmber,
+            contentDescription = null,
+            tint = Danger,
+            modifier = Modifier.size(32.dp),
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = TextPrimary,
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            text = detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = TextMuted,
+            textAlign = TextAlign.Center,
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Button(
+                onClick = onPrimary,
+                enabled = primaryEnabled,
+                contentPadding = PaddingValues(horizontal = SpacingMd, vertical = 6.dp),
+            ) {
+                Text(primaryLabel, style = MaterialTheme.typography.labelLarge)
+            }
+            if (secondaryLabel != null && onSecondary != null) {
+                OutlinedButton(
+                    onClick = onSecondary,
+                    contentPadding = PaddingValues(horizontal = SpacingMd, vertical = 6.dp),
+                ) {
+                    Text(secondaryLabel, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
     }
 }
 
@@ -1200,10 +1330,10 @@ private fun AgentChatContent(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                 }
-                val dotColor = when (uiState.connectionState) {
-                    TukaConnectionState.ONLINE -> Success
-                    TukaConnectionState.CHECKING -> Color(0xFFD97706)
-                    TukaConnectionState.OFFLINE, TukaConnectionState.AUTH_ERROR -> Danger
+                val dotColor = when {
+                    uiState.connectionState == TukaConnectionState.ONLINE -> Success
+                    uiState.connectionState == TukaConnectionState.CHECKING || uiState.connectionReconnecting -> Color(0xFFD97706)
+                    else -> Danger
                 }
                 Row(
                     modifier = Modifier
@@ -1259,13 +1389,21 @@ private fun AgentChatContent(
                 horizontalArrangement = Arrangement.spacedBy(SpacingXs),
             ) {
                 NoticeBanner(
-                    text = uiState.connectionMessage
-                        ?: "无法连接到 Tuka（${displayTukaTargetEndpoint(uiState.activeTarget)}）",
+                    text = (uiState.connectionMessage
+                        ?: "无法连接到 Tuka（${displayTukaTargetEndpoint(uiState.activeTarget)}）") +
+                        if (uiState.connectionState == TukaConnectionState.OFFLINE && !uiState.connectionReconnecting) {
+                            "（将自动重试）"
+                        } else {
+                            ""
+                        },
                     tone = BannerTone.Error,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = onRetryConnection) {
-                    Text("重试")
+                TextButton(
+                    onClick = onRetryConnection,
+                    enabled = !uiState.connectionReconnecting,
+                ) {
+                    Text(if (uiState.connectionReconnecting) "重连中" else "重试")
                 }
                 TextButton(onClick = onOpenTargetManager) {
                     Text("目标")

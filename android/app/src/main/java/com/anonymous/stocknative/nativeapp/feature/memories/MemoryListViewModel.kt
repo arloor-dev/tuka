@@ -82,25 +82,57 @@ class MemoryListViewModel(
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(MemoryListUiState())
     val uiState: StateFlow<MemoryListUiState> = _uiState.asStateFlow()
+    private var loadJob: Job? = null
     private var viewJob: Job? = null
     private var memoryReadToken: Any? = null
+    private var loadedTargetKey: String? = null
+
+    init {
+        viewModelScope.launch {
+            targetStore.state.collect { state ->
+                val active = state.activeTarget
+                val key = "${active.id}|${active.baseUrl}|${active.token}"
+                if (loadedTargetKey != null && loadedTargetKey != key) {
+                    loadJob?.cancel()
+                    viewJob?.cancel()
+                    loadedTargetKey = key
+                    _uiState.update {
+                        MemoryListUiState(category = it.category)
+                    }
+                    load(force = true)
+                } else if (loadedTargetKey == null) {
+                    loadedTargetKey = key
+                }
+            }
+        }
+    }
 
     fun load(force: Boolean = false) {
         val state = _uiState.value
-        if (state.loading || (state.loaded && !force)) return
+        if ((!force && state.loading) || (state.loaded && !force)) return
         val target = targetStore.currentTarget()
+        val expectedKey = "${target.id}|${target.baseUrl}|${target.token}"
         if (!target.isConfigured) {
-            _uiState.update { it.copy(error = "尚未配置有效的 Tuka 连接目标") }
+            _uiState.update { it.copy(loading = false, error = "尚未配置有效的 Tuka 连接目标") }
             return
         }
         val auth = authManager.state.value
         if (target.usesMobileSessionAuth && (auth.loading || auth.token.isNullOrBlank() || auth.user == null)) {
-            _uiState.update { it.copy(error = "请先登录账号后再使用云端默认 Tuka") }
+            _uiState.update { it.copy(loading = false, error = "请先登录账号后再使用云端默认 Tuka") }
             return
         }
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             _uiState.update { it.copy(loading = true, error = null) }
-            runCatching { agentRepository.listMemories() }
+            val result = try {
+                Result.success(agentRepository.listMemories())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
+            if (loadedTargetKey != expectedKey) return@launch
+            result
                 .onSuccess { response ->
                     _uiState.update {
                         it.copy(loading = false, loaded = true, enabled = true, notes = response.notes)

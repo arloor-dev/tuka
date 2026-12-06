@@ -1,7 +1,8 @@
 import { redirect } from "react-router";
 import type { LoaderFunctionArgs, MetaFunction } from "react-router";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowPathIcon,
   BookmarkSquareIcon,
   CheckIcon,
   ClockIcon,
@@ -16,7 +17,15 @@ import { MemoriesManager } from "~/components/MemoriesManager";
 import { SchedulesManager, type ScheduleItem } from "~/components/SchedulesManager";
 import { TukaTargetManagerModal } from "~/components/agent/TukaTargetManagerModal";
 import type { MemoryNote } from "~/lib/memory-notes";
-import { tukaFetch } from "~/lib/tuka-client";
+import {
+  DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+  DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+  tukaFetch,
+} from "~/lib/tuka-client";
+import {
+  getTukaTargetKey,
+  probeAndCacheTargetHealth,
+} from "~/lib/tuka-health";
 import {
   displayTargetEndpoint,
   effectiveConnectionMode,
@@ -95,8 +104,10 @@ export default function SettingsPage() {
 
   const [targetModalOpen, setTargetModalOpen] = useState(false);
   const [targetStatus, setTargetStatus] = useState<
-    "checking" | "online" | "offline"
+    "checking" | "online" | "offline" | "auth_error"
   >("checking");
+  const targetStatusRef = useRef(targetStatus);
+  targetStatusRef.current = targetStatus;
   const [targetStatusDetail, setTargetStatusDetail] = useState<string>("");
   const [models, setModels] = useState<AgentModel[]>(["deepseek"]);
   const [currentDefault, setCurrentDefault] = useState<AgentModel>("deepseek");
@@ -120,6 +131,21 @@ export default function SettingsPage() {
     setReloadNonce((n) => n + 1);
   }, []);
 
+  const handleSelectTarget = useCallback(
+    (id: string) => {
+      if (id === activeTarget.id) {
+        if (targetStatusRef.current !== "online") {
+          reloadAll();
+        }
+        return;
+      }
+      selectTarget(id);
+    },
+    [activeTarget.id, reloadAll, selectTarget],
+  );
+
+  const activeTargetKey = getTukaTargetKey(activeTarget);
+
   useEffect(() => {
     if (!targetsHydrated) return;
     const controller = new AbortController();
@@ -129,64 +155,80 @@ export default function SettingsPage() {
     setMemoriesError(null);
     setSchedulesError(null);
     setFeishuError(null);
+    setModels(["deepseek"]);
+    setCurrentDefault("deepseek");
+    setMemories([]);
+    setSchedules([]);
+    setFeishuBound(false);
+    setFeishuOpenId(null);
 
     const loadAll = async () => {
       try {
-        const [capRes, modelsRes, memoriesRes, schedulesRes, feishuRes] =
+        const entry = await probeAndCacheTargetHealth(activeTarget, {
+          signal: controller.signal,
+          timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+          markChecking: true,
+        });
+        if (!entry || controller.signal.aborted) return;
+
+        if (entry.status === "auth_error") {
+          if (entry.requiresLogin) {
+            const callback = `${window.location.pathname}${window.location.search}`;
+            window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
+            return;
+          }
+          setTargetStatus("auth_error");
+          setTargetStatusDetail(entry.error || "鉴权失败，请检查 Token");
+          setModelError(entry.error || "目标鉴权失败，无法加载模型列表。");
+          setMemoriesError(entry.error || "目标鉴权失败，无法加载长期记忆。");
+          setSchedulesError(entry.error || "目标鉴权失败，无法加载定时任务。");
+          setFeishuError(entry.error || "目标鉴权失败，无法加载飞书绑定状态。");
+          return;
+        }
+
+        if (entry.status === "offline") {
+          setTargetStatus("offline");
+          setTargetStatusDetail(entry.error || "无法连接到目标 Tuka 服务");
+          setModelError("当前目标离线，请重新检测或切换其他在线目标。");
+          setMemoriesError("当前目标离线，暂无法加载长期记忆。");
+          setSchedulesError("当前目标离线，暂无法加载定时任务。");
+          setFeishuError("当前目标离线，暂无法加载飞书绑定状态。");
+          return;
+        }
+
+        const latencySuffix =
+          typeof entry.latencyMs === "number" && entry.latencyMs > 0
+            ? ` · ${entry.latencyMs}ms`
+            : "";
+        setTargetStatus("online");
+        setTargetStatusDetail(
+          `在线 · ${entry.mode || "tuka"} ${entry.version || ""}${latencySuffix}`.trim(),
+        );
+
+        const [modelsRes, memoriesRes, schedulesRes, feishuRes] =
           await Promise.all([
-            tukaFetch(activeTarget, "capabilities", {
-              headers: { Accept: "application/json" },
-              signal: controller.signal,
-            }).catch(() => null),
             tukaFetch(activeTarget, "models", {
               headers: { Accept: "application/json" },
               signal: controller.signal,
+              timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
             }).catch(() => null),
             tukaFetch(activeTarget, "memories", {
               headers: { Accept: "application/json" },
               signal: controller.signal,
+              timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
             }).catch(() => null),
             tukaFetch(activeTarget, "schedules", {
               headers: { Accept: "application/json" },
               signal: controller.signal,
+              timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
             }).catch(() => null),
             tukaFetch(activeTarget, "feishu/bind", {
               headers: { Accept: "application/json" },
               signal: controller.signal,
+              timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
             }).catch(() => null),
           ]);
         if (controller.signal.aborted) return;
-
-        if (!capRes || !capRes.ok) {
-          if (capRes?.status === 401) {
-            const errPayload = (await capRes.json().catch(() => null)) as {
-              code?: unknown;
-              error?: unknown;
-            } | null;
-            if (errPayload?.code === "auth_required") {
-              const callback = `${window.location.pathname}${window.location.search}`;
-              window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
-              return;
-            }
-          }
-          setTargetStatus("offline");
-          setTargetStatusDetail(
-            capRes?.status === 401 || capRes?.status === 403
-              ? activeTarget.isDefault
-                ? "登录失效或云端默认 Tuka 鉴权失败"
-                : "鉴权失败，请检查 Token"
-              : "无法连接到目标 Tuka 服务",
-          );
-        } else {
-          const cap = (await capRes.json().catch(() => null)) as {
-            mode?: string;
-            version?: string;
-          } | null;
-          setTargetStatus("online");
-          setTargetStatusDetail(
-            `在线 · ${cap?.mode || "tuka"} ${cap?.version || ""}`.trim(),
-          );
-        }
 
         if (modelsRes?.ok) {
           const payload = (await modelsRes.json().catch(() => null)) as {
@@ -289,10 +331,26 @@ export default function SettingsPage() {
     void loadAll();
     return () => controller.abort();
   }, [
-    activeTarget,
+    activeTargetKey,
     targetsHydrated,
     reloadNonce,
   ]);
+
+  useEffect(() => {
+    if (!targetsHydrated) return;
+    const onRecover = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (targetStatusRef.current === "offline") {
+        reloadAll();
+      }
+    };
+    window.addEventListener("online", onRecover);
+    document.addEventListener("visibilitychange", onRecover);
+    return () => {
+      window.removeEventListener("online", onRecover);
+      document.removeEventListener("visibilitychange", onRecover);
+    };
+  }, [reloadAll, targetsHydrated]);
 
   useEffect(() => {
     if (!unbindConfirmOpen) return;
@@ -543,7 +601,7 @@ export default function SettingsPage() {
                       className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
                         targetStatus === "online"
                           ? "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/70"
-                          : targetStatus === "offline"
+                          : targetStatus === "offline" || targetStatus === "auth_error"
                             ? "bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200/70"
                             : "bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-200/70"
                       }`}
@@ -552,14 +610,14 @@ export default function SettingsPage() {
                         className={`h-1.5 w-1.5 rounded-full ${
                           targetStatus === "online"
                             ? "bg-emerald-500"
-                            : targetStatus === "offline"
+                            : targetStatus === "offline" || targetStatus === "auth_error"
                               ? "bg-rose-500"
                               : "bg-amber-500"
                         }`}
                       />
                       {targetStatus === "online"
                         ? targetStatusDetail || "在线"
-                        : targetStatus === "offline"
+                        : targetStatus === "offline" || targetStatus === "auth_error"
                           ? targetStatusDetail || "连接异常"
                           : "检测中…"}
                     </span>
@@ -574,14 +632,31 @@ export default function SettingsPage() {
                     {displayTargetEndpoint(activeTarget)}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setTargetModalOpen(true)}
-                  data-testid="settings.manageTargets"
-                  className="shrink-0 self-start rounded-xl bg-[#5b49ce] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#4c3bb8] sm:self-auto"
-                >
-                  切换 / 管理目标
-                </button>
+                <div className="flex shrink-0 items-center gap-2 self-start sm:self-auto">
+                  <button
+                    type="button"
+                    onClick={reloadAll}
+                    disabled={targetStatus === "checking"}
+                    data-testid="settings.retryTarget"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <ArrowPathIcon
+                      className={`h-3.5 w-3.5 ${
+                        targetStatus === "checking" ? "animate-spin" : ""
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {targetStatus === "checking" ? "检测中…" : "重新检测"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTargetModalOpen(true)}
+                    data-testid="settings.manageTargets"
+                    className="rounded-xl bg-[#5b49ce] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#4c3bb8]"
+                  >
+                    切换 / 管理目标
+                  </button>
+                </div>
               </div>
             </section>
 
@@ -808,7 +883,7 @@ export default function SettingsPage() {
           onClose={() => setTargetModalOpen(false)}
           targets={targetState.targets}
           activeTargetId={targetState.activeTargetId}
-          onSelectTarget={selectTarget}
+          onSelectTarget={handleSelectTarget}
           onSaveTarget={upsertTarget}
           onDeleteTarget={deleteTarget}
         />

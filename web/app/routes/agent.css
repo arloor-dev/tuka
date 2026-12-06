@@ -617,18 +617,87 @@
   line-height: 1.55;
 }
 
+.agent-no-sessions.is-error svg {
+  color: #e11d48;
+}
+
+.agent-no-sessions.is-error p {
+  color: #9f1239;
+}
+
+.agent-no-sessions-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.agent-no-sessions-actions button {
+  border: 1px solid #d9dce8;
+  border-radius: 8px;
+  background: #ffffff;
+  padding: 5px 12px;
+  color: #42495c;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.agent-no-sessions-actions button:hover:not(:disabled) {
+  border-color: #c2c7db;
+  background: #f6f7fb;
+}
+
+.agent-no-sessions-actions button.is-primary {
+  border-color: #5b49ce;
+  background: #5b49ce;
+  color: #ffffff;
+}
+
+.agent-no-sessions-actions button.is-primary:hover:not(:disabled) {
+  background: #4c3bb8;
+}
+
+.agent-no-sessions-actions button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .agent-sidebar-error {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 7px;
   margin: 8px 2px;
   border: 1px solid #f3d5d9;
   border-radius: 9px;
   background: #fff5f6;
-  padding: 9px;
+  padding: 8px 9px;
   color: #b84250;
   font-size: 10.5px;
   line-height: 1.45;
+}
+
+.agent-sidebar-error span {
+  flex: 1;
+  min-width: 0;
+}
+
+.agent-sidebar-error-retry {
+  flex: 0 0 auto;
+  border: 1px solid #f2bcc3;
+  border-radius: 6px;
+  background: #ffffff;
+  padding: 3px 8px;
+  color: #b84250;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.agent-sidebar-error-retry:hover {
+  background: #ffe4e8;
 }
 
 .agent-sidebar-error svg {
@@ -725,6 +794,13 @@
   min-width: 0;
 }
 
+.agent-target-banner-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
 .agent-target-banner button {
   flex: none;
   padding: 4px 10px;
@@ -737,8 +813,13 @@
   cursor: pointer;
 }
 
-.agent-target-banner button:hover {
+.agent-target-banner button:hover:not(:disabled) {
   background: #ffe4e6;
+}
+
+.agent-target-banner button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .agent-share-session {

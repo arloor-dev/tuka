@@ -91,6 +91,9 @@ import {
   modelSupportsImages,
 } from "~/lib/agent-attachments";
 import {
+  DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+  DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+  isAbortError,
   normalizePendingQuestion,
   subscribeTukaGlobalEvents,
   tukaFetch,
@@ -100,9 +103,19 @@ import {
   type TukaQuestionAnswer,
 } from "~/lib/tuka-client";
 import {
+  MAX_AUTO_SESSION_RETRIES,
+  computeHealthRetryDelayMs,
+  computeSessionRetryDelayMs,
+  getTukaTargetKey,
+  isConnectivityFailure,
+  probeAndCacheTargetHealth,
+  recordTargetHealth,
+} from "~/lib/tuka-health";
+import {
   effectiveConnectionMode,
   parseTukaConnectUri,
   useTukaTargets,
+  type TukaTarget,
 } from "~/lib/tuka-targets";
 import { getAuthenticatedAgentUserId } from "~/lib/tuke-agent.server";
 import "./agent.css";
@@ -221,9 +234,12 @@ export default function AgentPage() {
   const [targetModalOpen, setTargetModalOpen] = useState(false);
   const [initialImportUri, setInitialImportUri] = useState<string | null>(null);
   const [targetStatus, setTargetStatus] = useState<
-    "checking" | "online" | "offline"
+    "checking" | "online" | "offline" | "auth_error"
   >("checking");
+  const targetStatusRef = useRef(targetStatus);
+  targetStatusRef.current = targetStatus;
   const [targetError, setTargetError] = useState<string | null>(null);
+  const [targetReconnecting, setTargetReconnecting] = useState(false);
   const [capabilities, setCapabilities] = useState<TukaCapabilities | null>(
     null
   );
@@ -362,6 +378,19 @@ export default function AgentPage() {
   const drainQueuedMessagesRef = useRef<(key: string) => void>(() => {});
   const editingQueuedMessageIdRef = useRef<string | null>(null);
   const sessionListRequestRef = useRef(0);
+  const sessionListAbortRef = useRef<AbortController | null>(null);
+  const sessionRetryTimerRef = useRef<number | null>(null);
+  const targetEpochRef = useRef(0);
+  const sessionsLoadedEpochRef = useRef(-1);
+  const targetProbeAbortRef = useRef<AbortController | null>(null);
+  const healthRetryTimerRef = useRef<number | null>(null);
+  const bootstrapTargetRef = useRef<
+    | ((options?: {
+        quiet?: boolean;
+        forceReloadSessions?: boolean;
+      }) => void)
+    | null
+  >(null);
   const sessionListCursorRef = useRef<string | null>(null);
   const sessionQueryRef = useRef("");
   const starredOnlyRef = useRef(false);
@@ -571,13 +600,47 @@ export default function AgentPage() {
     []
   );
 
+  const clearSessionRetryTimer = useCallback(() => {
+    if (sessionRetryTimerRef.current !== null) {
+      window.clearTimeout(sessionRetryTimerRef.current);
+      sessionRetryTimerRef.current = null;
+    }
+  }, []);
+
+  const clearHealthRetryTimer = useCallback(() => {
+    if (healthRetryTimerRef.current !== null) {
+      window.clearTimeout(healthRetryTimerRef.current);
+      healthRetryTimerRef.current = null;
+    }
+  }, []);
+
   const loadSessions = useCallback(
-    async (quiet = false, query = sessionQueryRef.current) => {
+    async (
+      quiet = false,
+      query = sessionQueryRef.current,
+      options?: {
+        retryAttempt?: number;
+        expectedEpoch?: number;
+        targetOverride?: TukaTarget;
+      },
+    ) => {
+      const target = options?.targetOverride ?? activeTargetRef.current;
+      const epoch = options?.expectedEpoch ?? targetEpochRef.current;
+      const retryAttempt = options?.retryAttempt ?? 0;
+
+      clearSessionRetryTimer();
+      sessionListAbortRef.current?.abort();
+      const controller = new AbortController();
+      sessionListAbortRef.current = controller;
+
       const requestId = ++sessionListRequestRef.current;
       if (!quiet) {
         setSessionsLoading(true);
         setSessionsLoadingMore(false);
+        setSidebarError(null);
       }
+
+      let httpStatus: number | undefined;
       try {
         const params = new URLSearchParams({
           limit: String(SESSION_PAGE_SIZE),
@@ -585,39 +648,117 @@ export default function AgentPage() {
         });
         if (query.trim()) params.set("q", query.trim());
         if (starredOnlyRef.current) params.set("pinned", "true");
-        const response = await tukaFetch(
-          activeTargetRef.current,
-          `sessions?${params}`,
-          {
-            headers: { Accept: "application/json" },
-          }
-        );
+        const response = await tukaFetch(target, `sessions?${params}`, {
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+          timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+        });
+        httpStatus = response.status;
         if (!response.ok) throw new Error(await responseError(response));
         const payload: unknown = await response.json();
-        if (sessionListRequestRef.current !== requestId) return;
+        if (
+          controller.signal.aborted ||
+          sessionListRequestRef.current !== requestId ||
+          targetEpochRef.current !== epoch
+        ) {
+          return;
+        }
         const page = extractSessionPage(payload);
         setSessions(page.sessions);
         sessionListCursorRef.current = page.nextCursor;
         setSessionsHasMore(page.hasMore);
         setSidebarError(null);
+        sessionsLoadedEpochRef.current = epoch;
+        if (targetStatusRef.current !== "online") {
+          setTargetStatus("online");
+          setTargetError(null);
+          setTargetReconnecting(false);
+          clearHealthRetryTimer();
+          recordTargetHealth(target, { status: "online", error: null });
+        }
       } catch (error) {
-        if (sessionListRequestRef.current !== requestId) return;
-        setSidebarError(
-          error instanceof Error ? error.message : "暂时无法加载会话。"
-        );
+        if (
+          isAbortError(error) ||
+          controller.signal.aborted ||
+          sessionListRequestRef.current !== requestId ||
+          targetEpochRef.current !== epoch
+        ) {
+          return;
+        }
+        const message =
+          error instanceof Error ? error.message : "暂时无法加载会话。";
+        const isAuthFail = httpStatus === 401 || httpStatus === 403;
+        const isConnFail = isConnectivityFailure(error, httpStatus);
+
+        if (isAuthFail) {
+          setSidebarError(null);
+          bootstrapTargetRef.current?.({
+            quiet: true,
+            forceReloadSessions: false,
+          });
+          return;
+        }
+
+        // If the active target is already known to be offline, the offline state banner/panel
+        // owns the UI instead of duplicating a stale sidebar error.
+        if (targetStatusRef.current === "offline") {
+          setSidebarError(null);
+          return;
+        }
+
+        setSidebarError(message);
+
+        const canAutoRetry =
+          retryAttempt < MAX_AUTO_SESSION_RETRIES &&
+          (isConnFail || (httpStatus !== undefined && httpStatus >= 500));
+        if (canAutoRetry) {
+          const delayMs = computeSessionRetryDelayMs(retryAttempt);
+          sessionRetryTimerRef.current = window.setTimeout(() => {
+            sessionRetryTimerRef.current = null;
+            if (targetEpochRef.current !== epoch) return;
+            if (
+              targetStatusRef.current === "offline" ||
+              targetStatusRef.current === "auth_error"
+            ) {
+              return;
+            }
+            void loadSessions(false, sessionQueryRef.current, {
+              retryAttempt: retryAttempt + 1,
+              expectedEpoch: epoch,
+              targetOverride: target,
+            });
+          }, delayMs);
+        } else if (isConnFail) {
+          // Repeated connectivity failures while target appeared online: re-verify health so
+          // the status indicator & background auto-recovery kick in promptly.
+          bootstrapTargetRef.current?.({
+            quiet: true,
+            forceReloadSessions: true,
+          });
+        }
       } finally {
-        if (!quiet && sessionListRequestRef.current === requestId) {
+        if (sessionListAbortRef.current === controller) {
+          sessionListAbortRef.current = null;
+        }
+        if (sessionListRequestRef.current === requestId) {
+          // Unconditionally clear foreground skeleton when the latest request settles so a
+          // quiet refresh can never leave sessionsLoading stuck at true.
           setSessionsLoading(false);
         }
       }
     },
-    []
+    [clearHealthRetryTimer, clearSessionRetryTimer]
   );
 
   const loadMoreSessions = useCallback(async () => {
     const cursor = sessionListCursorRef.current;
     if (sessionsLoading || sessionsLoadingMore || !sessionsHasMore || !cursor)
       return;
+    const target = activeTargetRef.current;
+    const epoch = targetEpochRef.current;
+    const controller = new AbortController();
+    sessionListAbortRef.current?.abort();
+    sessionListAbortRef.current = controller;
     const requestId = ++sessionListRequestRef.current;
     setSessionsLoadingMore(true);
     try {
@@ -629,16 +770,20 @@ export default function AgentPage() {
       const query = sessionQueryRef.current.trim();
       if (query) params.set("q", query);
       if (starredOnlyRef.current) params.set("pinned", "true");
-      const response = await tukaFetch(
-        activeTargetRef.current,
-        `sessions?${params}`,
-        {
-          headers: { Accept: "application/json" },
-        }
-      );
+      const response = await tukaFetch(target, `sessions?${params}`, {
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+        timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+      });
       if (!response.ok) throw new Error(await responseError(response));
       const page = extractSessionPage(await response.json());
-      if (sessionListRequestRef.current !== requestId) return;
+      if (
+        controller.signal.aborted ||
+        sessionListRequestRef.current !== requestId ||
+        targetEpochRef.current !== epoch
+      ) {
+        return;
+      }
       setSessions((current) => {
         const ids = new Set(current.map((session) => session.id));
         return [
@@ -650,11 +795,21 @@ export default function AgentPage() {
       setSessionsHasMore(page.hasMore);
       setSidebarError(null);
     } catch (error) {
-      if (sessionListRequestRef.current !== requestId) return;
+      if (
+        isAbortError(error) ||
+        controller.signal.aborted ||
+        sessionListRequestRef.current !== requestId ||
+        targetEpochRef.current !== epoch
+      ) {
+        return;
+      }
       setSidebarError(
         error instanceof Error ? error.message : "暂时无法加载更多会话。"
       );
     } finally {
+      if (sessionListAbortRef.current === controller) {
+        sessionListAbortRef.current = null;
+      }
       if (sessionListRequestRef.current === requestId)
         setSessionsLoadingMore(false);
     }
@@ -775,18 +930,214 @@ export default function AgentPage() {
     }
   }, [pendingQuestion, submittingQuestion]);
 
+  const runTargetBootstrap = useCallback(
+    async (
+      target: TukaTarget,
+      epoch: number,
+      options?: { quiet?: boolean; forceReloadSessions?: boolean },
+    ) => {
+      clearHealthRetryTimer();
+      targetProbeAbortRef.current?.abort();
+      const abortController = new AbortController();
+      targetProbeAbortRef.current = abortController;
+
+      if (!options?.quiet) {
+        setTargetStatus("checking");
+        setTargetError(null);
+      } else if (targetStatusRef.current === "offline") {
+        setTargetReconnecting(true);
+      }
+
+      const entry = await probeAndCacheTargetHealth(target, {
+        signal: abortController.signal,
+        timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+        markChecking: !options?.quiet,
+      });
+
+      if (
+        !entry ||
+        abortController.signal.aborted ||
+        targetEpochRef.current !== epoch
+      ) {
+        return;
+      }
+
+      setTargetReconnecting(false);
+
+      if (entry.status === "auth_error") {
+        if (entry.requiresLogin) {
+          const callback = `${window.location.pathname}${window.location.search}`;
+          window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
+          return;
+        }
+        sessionListAbortRef.current?.abort();
+        clearSessionRetryTimer();
+        setSessionsLoading(false);
+        setSidebarError(null);
+        setTargetStatus("auth_error");
+        setTargetError(
+          entry.error ||
+            (target.isDefault
+              ? "云端默认 Tuka 鉴权失败，请重新登录或检查服务端配置。"
+              : "目标 Tuka 鉴权失败，请检查 Token。"),
+        );
+        return;
+      }
+
+      if (entry.status === "offline") {
+        sessionListAbortRef.current?.abort();
+        clearSessionRetryTimer();
+        setSessionsLoading(false);
+        setSidebarError(null);
+        setTargetStatus("offline");
+        setTargetError(entry.error || "无法连接到目标 Tuka 服务。");
+
+        const delayMs = computeHealthRetryDelayMs(entry.consecutiveFailures);
+        healthRetryTimerRef.current = window.setTimeout(() => {
+          healthRetryTimerRef.current = null;
+          if (targetEpochRef.current !== epoch) return;
+          if (typeof document !== "undefined" && document.hidden) return;
+          void runTargetBootstrap(target, epoch, {
+            quiet: true,
+            forceReloadSessions: true,
+          });
+        }, delayMs);
+        return;
+      }
+
+      // Target is online!
+      setCapabilities(entry.capabilities ?? null);
+      setTargetStatus("online");
+      setTargetError(null);
+
+      // Load models in parallel without blocking session recovery.
+      void tukaFetch(target, "models", {
+        headers: { Accept: "application/json" },
+        signal: abortController.signal,
+        timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+      })
+        .then(async (modelsRes) => {
+          if (!modelsRes.ok || abortController.signal.aborted || targetEpochRef.current !== epoch) {
+            return;
+          }
+          const modelsPayload = (await modelsRes.json().catch(() => null)) as {
+            defaultModel?: unknown;
+            models?: unknown;
+          } | null;
+          const infos: TukaModelInfo[] = Array.isArray(modelsPayload?.models)
+            ? modelsPayload.models.flatMap((item) => {
+                if (!item || typeof item !== "object") return [];
+                const rec = item as Record<string, unknown>;
+                const name =
+                  typeof rec.name === "string" ? rec.name.trim() : "";
+                if (!name) return [];
+                return [
+                  {
+                    name,
+                    supportsImages: rec.supportsImages === true,
+                    supportsFiles: rec.supportsFiles === true,
+                  },
+                ];
+              })
+            : [];
+          if (!abortController.signal.aborted && targetEpochRef.current === epoch && infos.length > 0) {
+            const names = infos.map((item) => item.name);
+            const nextDefault =
+              typeof modelsPayload?.defaultModel === "string" &&
+              names.includes(modelsPayload.defaultModel)
+                ? modelsPayload.defaultModel
+                : names[0];
+            setModelInfos(infos);
+            setAvailableModels(names);
+            setDefaultModel(nextDefault);
+            if (!activeSessionIdRef.current) {
+              setSelectedModel(nextDefault);
+            }
+          }
+        })
+        .catch(() => {
+          // Non-fatal: fallback model catalog stays usable.
+        });
+
+      const needsSessionLoad =
+        sessionsLoadedEpochRef.current !== epoch ||
+        (options?.forceReloadSessions && !sessionListAbortRef.current);
+      if (needsSessionLoad && !sessionListAbortRef.current) {
+        void loadSessions(false, sessionQueryRef.current, {
+          retryAttempt: 0,
+          expectedEpoch: epoch,
+          targetOverride: target,
+        });
+      }
+      if (activeSessionIdRef.current) {
+        void refreshPendingQuestions(activeSessionIdRef.current);
+      }
+    },
+    [clearHealthRetryTimer, clearSessionRetryTimer, loadSessions, refreshPendingQuestions],
+  );
+
+  bootstrapTargetRef.current = (options) => {
+    void runTargetBootstrap(
+      activeTargetRef.current,
+      targetEpochRef.current,
+      options,
+    );
+  };
+
+  const retryActiveTargetConnection = useCallback(() => {
+    const target = activeTargetRef.current;
+    const epoch = targetEpochRef.current;
+    clearSessionRetryTimer();
+    clearHealthRetryTimer();
+    void runTargetBootstrap(target, epoch, {
+      quiet: false,
+      forceReloadSessions: true,
+    });
+    void loadSessions(false, sessionQueryRef.current, {
+      retryAttempt: 0,
+      expectedEpoch: epoch,
+      targetOverride: target,
+    });
+  }, [clearHealthRetryTimer, clearSessionRetryTimer, loadSessions, runTargetBootstrap]);
+
+  const handleSelectTarget = useCallback(
+    (id: string) => {
+      if (id === activeTargetRef.current.id) {
+        if (
+          targetStatusRef.current === "offline" ||
+          targetStatusRef.current === "auth_error"
+        ) {
+          retryActiveTargetConnection();
+        }
+        return;
+      }
+      selectTarget(id);
+    },
+    [retryActiveTargetConnection, selectTarget],
+  );
+
   // Reload models, capabilities, and session list whenever the active Tuka target changes.
   const prevTargetKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (!targetsHydrated) return;
-    const targetKey = `${activeTarget.id}|${activeTarget.baseUrl}|${activeTarget.token}|${activeTarget.connectionMode}`;
+    const targetKey = getTukaTargetKey(activeTarget);
     const isTargetSwitch =
       prevTargetKeyRef.current !== null &&
       prevTargetKeyRef.current !== targetKey;
     prevTargetKeyRef.current = targetKey;
 
+    const epoch = ++targetEpochRef.current;
+    sessionsLoadedEpochRef.current = -1;
+    clearSessionRetryTimer();
+    clearHealthRetryTimer();
+    sessionListAbortRef.current?.abort();
+    sessionListAbortRef.current = null;
+    targetProbeAbortRef.current?.abort();
+    targetProbeAbortRef.current = null;
+
     if (isTargetSwitch) {
       sessionListRequestRef.current += 1;
+      sessionListCursorRef.current = null;
       for (const run of runsRef.current.values()) run.controller.abort();
       runsRef.current.clear();
       detailAbortRef.current?.abort();
@@ -803,7 +1154,10 @@ export default function AgentPage() {
       activeSessionIdRef.current = null;
       setActiveSessionId(null);
       setSessions([]);
+      setSessionsHasMore(false);
+      setSessionsLoadingMore(false);
       setRunningSessionIds(new Set());
+      setCapabilities(null);
       setPendingQuestion(null);
       setQuestionError(null);
       setPendingImages([]);
@@ -816,110 +1170,29 @@ export default function AgentPage() {
       setQueuedMessages([]);
       setShareLinkUrl(null);
       setShareLinkOpen(false);
+      setTargetReconnecting(false);
       if (routeSessionId) {
         navigate("/agent", { replace: true });
       }
     }
 
-    const abortController = new AbortController();
-    setTargetStatus("checking");
-    setTargetError(null);
-
-    const bootstrapTarget = async () => {
-      try {
-        const [capRes, modelsRes] = await Promise.all([
-          tukaFetch(activeTarget, "capabilities", {
-            headers: { Accept: "application/json" },
-            signal: abortController.signal,
-          }),
-          tukaFetch(activeTarget, "models", {
-            headers: { Accept: "application/json" },
-            signal: abortController.signal,
-          }),
-        ]);
-        if (abortController.signal.aborted) return;
-        if (capRes.status === 401 || capRes.status === 403) {
-          const errPayload = (await capRes.json().catch(() => null)) as {
-            code?: unknown;
-            error?: unknown;
-          } | null;
-          if (errPayload?.code === "auth_required") {
-            const callback = `${window.location.pathname}${window.location.search}`;
-            window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
-            return;
-          }
-          setTargetStatus("offline");
-          setTargetError(
-            activeTarget.isDefault
-              ? (typeof errPayload?.error === "string" && errPayload.error) ||
-                  "云端默认 Tuka 鉴权失败，请重新登录或检查服务端配置。"
-              : "目标 Tuka 鉴权失败，请检查 Token。",
-          );
-          return;
-        }
-        if (!capRes.ok) {
-          setTargetStatus("offline");
-          setTargetError(`目标 Tuka 响应异常（HTTP ${capRes.status}）`);
-          return;
-        }
-        const capPayload = (await capRes.json().catch(() => null)) as
-          | TukaCapabilities
-          | null;
-        if (!abortController.signal.aborted) {
-          setCapabilities(capPayload);
-          setTargetStatus("online");
-          setTargetError(null);
-        }
-        if (modelsRes.ok) {
-          const modelsPayload = (await modelsRes.json().catch(() => null)) as {
-            defaultModel?: unknown;
-            models?: unknown;
-          } | null;
-          const infos: TukaModelInfo[] = Array.isArray(modelsPayload?.models)
-            ? modelsPayload.models.flatMap((entry) => {
-                if (!entry || typeof entry !== "object") return [];
-                const rec = entry as Record<string, unknown>;
-                const name =
-                  typeof rec.name === "string" ? rec.name.trim() : "";
-                if (!name) return [];
-                return [
-                  {
-                    name,
-                    supportsImages: rec.supportsImages === true,
-                    supportsFiles: rec.supportsFiles === true,
-                  },
-                ];
-              })
-            : [];
-          if (!abortController.signal.aborted && infos.length > 0) {
-            const names = infos.map((item) => item.name);
-            const nextDefault =
-              typeof modelsPayload?.defaultModel === "string" &&
-              names.includes(modelsPayload.defaultModel)
-                ? modelsPayload.defaultModel
-                : names[0];
-            setModelInfos(infos);
-            setAvailableModels(names);
-            setDefaultModel(nextDefault);
-            if (!activeSessionIdRef.current) {
-              setSelectedModel(nextDefault);
-            }
-          }
-        }
-      } catch (error) {
-        if (abortController.signal.aborted) return;
-        setTargetStatus("offline");
-        setTargetError(
-          error instanceof Error ? error.message : "无法连接到目标 Tuka 服务。"
-        );
-      }
-    };
-
-    void bootstrapTarget();
-    void loadSessions(false, sessionQueryRef.current);
+    void runTargetBootstrap(activeTarget, epoch, {
+      quiet: false,
+      forceReloadSessions: true,
+    });
+    void loadSessions(false, sessionQueryRef.current, {
+      retryAttempt: 0,
+      expectedEpoch: epoch,
+      targetOverride: activeTarget,
+    });
 
     return () => {
-      abortController.abort();
+      clearSessionRetryTimer();
+      clearHealthRetryTimer();
+      sessionListAbortRef.current?.abort();
+      sessionListAbortRef.current = null;
+      targetProbeAbortRef.current?.abort();
+      targetProbeAbortRef.current = null;
     };
   }, [
     activeTarget.id,
@@ -927,17 +1200,55 @@ export default function AgentPage() {
     activeTarget.token,
     activeTarget.connectionMode,
     targetsHydrated,
+    clearHealthRetryTimer,
+    clearSessionRetryTimer,
     loadSessions,
     navigate,
+    runTargetBootstrap,
   ]);
 
-  // Global SSE subscription for live ask_user prompts and session events.
+  // Immediately probe recovery when browser regains network or tab returns to foreground.
   useEffect(() => {
     if (!targetsHydrated) return;
+    const triggerRecoveryIfNeeded = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (targetStatusRef.current === "offline") {
+        void runTargetBootstrap(
+          activeTargetRef.current,
+          targetEpochRef.current,
+          { quiet: true, forceReloadSessions: true },
+        );
+      } else if (
+        targetStatusRef.current === "online" &&
+        sessionsLoadedEpochRef.current !== targetEpochRef.current &&
+        !sessionListAbortRef.current
+      ) {
+        void loadSessions(false, sessionQueryRef.current, {
+          retryAttempt: 0,
+          expectedEpoch: targetEpochRef.current,
+          targetOverride: activeTargetRef.current,
+        });
+      }
+    };
+    window.addEventListener("online", triggerRecoveryIfNeeded);
+    document.addEventListener("visibilitychange", triggerRecoveryIfNeeded);
+    return () => {
+      window.removeEventListener("online", triggerRecoveryIfNeeded);
+      document.removeEventListener("visibilitychange", triggerRecoveryIfNeeded);
+    };
+  }, [targetsHydrated, loadSessions, runTargetBootstrap]);
+
+  // Global SSE subscription for live ask_user prompts and session events.
+  // Only stays active while target is online; repeated disconnects trigger a fast health re-probe.
+  useEffect(() => {
+    if (!targetsHydrated || targetStatus !== "online") return;
     setSubagentSteps(new Map());
     setSelectedSubagent(null);
     const controller = new AbortController();
+    const expectedEpoch = targetEpochRef.current;
     let backoffMs = 1000;
+    let consecutiveErrors = 0;
+    let hadConnectedOnce = false;
 
     const loop = async () => {
       while (!controller.signal.aborted) {
@@ -1014,13 +1325,52 @@ export default function AgentPage() {
                     return next;
                   });
                 }
+              } else if (event.type === "session_title_updated") {
+                const rec = asRecord(event.payload);
+                const sid = firstString(rec, ["sessionId", "session_id"]);
+                const title = firstString(rec, ["title"]);
+                if (sid && title) {
+                  setSessions((current) =>
+                    current.map((session) =>
+                      session.id === sid ? { ...session, title } : session
+                    )
+                  );
+                }
+                void loadSessions(true);
+              } else if (
+                event.type === "run_started" ||
+                event.type === "run_finished"
+              ) {
+                void loadSessions(true);
               }
             },
-            controller.signal
+            controller.signal,
+            {
+              onOpen: () => {
+                consecutiveErrors = 0;
+                backoffMs = 1000;
+                if (hadConnectedOnce && targetEpochRef.current === expectedEpoch) {
+                  void loadSessions(true);
+                  if (activeSessionIdRef.current) {
+                    void refreshPendingQuestions(activeSessionIdRef.current);
+                  }
+                }
+                hadConnectedOnce = true;
+              },
+            },
           );
           backoffMs = 1000;
-        } catch {
+        } catch (error) {
           if (controller.signal.aborted) break;
+          consecutiveErrors += 1;
+          const status = (error as { status?: number })?.status;
+          if (status === 401 || status === 403 || consecutiveErrors >= 2) {
+            bootstrapTargetRef.current?.({
+              quiet: true,
+              forceReloadSessions: false,
+            });
+            if (status === 401 || status === 403) break;
+          }
           await new Promise((resolve) =>
             window.setTimeout(resolve, backoffMs)
           );
@@ -1038,7 +1388,10 @@ export default function AgentPage() {
     activeTarget.baseUrl,
     activeTarget.token,
     activeTarget.connectionMode,
+    targetStatus,
     targetsHydrated,
+    loadSessions,
+    refreshPendingQuestions,
   ]);
 
   useEffect(() => {
@@ -1046,22 +1399,36 @@ export default function AgentPage() {
     const firstLoad = !sessionSearchInitializedRef.current;
     sessionSearchInitializedRef.current = true;
     if (firstLoad) return;
+    clearSessionRetryTimer();
+    sessionListAbortRef.current?.abort();
+    sessionListAbortRef.current = null;
     sessionListRequestRef.current += 1;
     sessionListCursorRef.current = null;
     setSessions([]);
     setSessionsHasMore(false);
     setSessionsLoadingMore(false);
+    if (
+      targetStatusRef.current === "offline" ||
+      targetStatusRef.current === "auth_error"
+    ) {
+      setSessionsLoading(false);
+      return;
+    }
     setSessionsLoading(true);
     const timer = window.setTimeout(
       () => void loadSessions(false, sessionQuery),
       SESSION_SEARCH_DEBOUNCE_MS
     );
     return () => window.clearTimeout(timer);
-  }, [loadSessions, sessionQuery, starredOnly, targetsHydrated]);
+  }, [clearSessionRetryTimer, loadSessions, sessionQuery, starredOnly, targetsHydrated]);
 
   useEffect(() => {
     return () => {
       sessionListRequestRef.current += 1;
+      clearSessionRetryTimer();
+      clearHealthRetryTimer();
+      sessionListAbortRef.current?.abort();
+      targetProbeAbortRef.current?.abort();
       for (const run of runsRef.current.values()) run.controller.abort();
       runsRef.current.clear();
       detailAbortRef.current?.abort();
@@ -1076,7 +1443,7 @@ export default function AgentPage() {
         cancelAnimationFrame(flushFrameRef.current);
       }
     };
-  }, []);
+  }, [clearHealthRetryTimer, clearSessionRetryTimer]);
 
   const flushPendingEvents = useCallback(() => {
     if (flushFrameRef.current !== null) {
@@ -2853,7 +3220,9 @@ export default function AgentPage() {
             <button
               type="button"
               className={`agent-target-switcher ${
-                targetStatus === "offline" ? "is-offline" : ""
+                targetStatus === "offline" || targetStatus === "auth_error"
+                  ? "is-offline"
+                  : ""
               }`}
               data-testid="agent.targetSelector"
               onClick={() => {
@@ -2872,24 +3241,28 @@ export default function AgentPage() {
                 <span className="agent-target-switcher-meta">
                   <span
                     className={`agent-online-dot ${
-                      targetStatus === "offline"
+                      targetStatus === "offline" || targetStatus === "auth_error"
                         ? "is-offline"
-                        : targetStatus === "checking"
+                        : targetStatus === "checking" || targetReconnecting
                           ? "is-checking"
                           : ""
                     }`}
                     aria-hidden="true"
                   />
                   <span>
-                    {targetStatus === "offline"
-                      ? "连接异常"
-                      : targetStatus === "checking"
-                        ? "正在连接…"
-                        : activeTarget.isDefault
-                          ? "在线 · 云端实例"
-                          : effectiveConnectionMode(activeTarget) === "direct"
-                            ? "在线 · 本地直连"
-                            : "在线 · 远程代理"}
+                    {targetStatus === "auth_error"
+                      ? "鉴权失败"
+                      : targetStatus === "offline"
+                        ? targetReconnecting
+                          ? "正在重连…"
+                          : "连接异常"
+                        : targetStatus === "checking"
+                          ? "正在连接…"
+                          : activeTarget.isDefault
+                            ? "在线 · 云端实例"
+                            : effectiveConnectionMode(activeTarget) === "direct"
+                              ? "在线 · 本地直连"
+                              : "在线 · 远程代理"}
                   </span>
                 </span>
               </span>
@@ -2928,11 +3301,29 @@ export default function AgentPage() {
               </button>
               <button
                 type="button"
-                onClick={() => void loadSessions()}
+                onClick={() => {
+                  if (
+                    targetStatus === "offline" ||
+                    targetStatus === "auth_error"
+                  ) {
+                    retryActiveTargetConnection();
+                  } else {
+                    void loadSessions(false, sessionQueryRef.current, {
+                      retryAttempt: 0,
+                      expectedEpoch: targetEpochRef.current,
+                    });
+                  }
+                }}
                 aria-label="刷新会话列表"
-                disabled={sessionsLoading}
+                title="刷新会话列表"
               >
-                <ArrowPathIcon className={sessionsLoading ? "is-spinning" : ""} />
+                <ArrowPathIcon
+                  className={
+                    sessionsLoading || targetStatus === "checking" || targetReconnecting
+                      ? "is-spinning"
+                      : ""
+                  }
+                />
               </button>
             </div>
           </div>
@@ -2982,6 +3373,59 @@ export default function AgentPage() {
                 <span />
                 <span />
                 <span />
+              </div>
+            ) : sessions.length === 0 &&
+              (targetStatus === "offline" || targetStatus === "auth_error") ? (
+              <div className="agent-no-sessions is-error">
+                <ExclamationTriangleIcon aria-hidden="true" />
+                <p>
+                  {targetStatus === "auth_error"
+                    ? "目标鉴权失败"
+                    : "当前目标暂不可达"}
+                </p>
+                <span>
+                  {targetError ||
+                    "请检查目标是否在线，或切换到其他在线 Tuka 实例。"}
+                </span>
+                <div className="agent-no-sessions-actions">
+                  <button
+                    type="button"
+                    className="is-primary"
+                    onClick={retryActiveTargetConnection}
+                    disabled={targetReconnecting}
+                  >
+                    {targetReconnecting ? "重连中…" : "重试连接"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInitialImportUri(null);
+                      setTargetModalOpen(true);
+                    }}
+                  >
+                    切换目标
+                  </button>
+                </div>
+              </div>
+            ) : sessions.length === 0 && sidebarError ? (
+              <div className="agent-no-sessions is-error">
+                <ExclamationTriangleIcon aria-hidden="true" />
+                <p>会话列表加载失败</p>
+                <span>{sidebarError}</span>
+                <div className="agent-no-sessions-actions">
+                  <button
+                    type="button"
+                    className="is-primary"
+                    onClick={() =>
+                      void loadSessions(false, sessionQueryRef.current, {
+                        retryAttempt: 0,
+                        expectedEpoch: targetEpochRef.current,
+                      })
+                    }
+                  >
+                    重新加载
+                  </button>
+                </div>
               </div>
             ) : sessions.length === 0 && sessionQuery ? (
               <div className="agent-no-sessions">
@@ -3138,10 +3582,22 @@ export default function AgentPage() {
             )}
           </div>
 
-          {sidebarError && (
+          {sidebarError && sessions.length > 0 && (
             <div className="agent-sidebar-error" role="alert">
               <ExclamationTriangleIcon aria-hidden="true" />
               <span>{sidebarError}</span>
+              <button
+                type="button"
+                className="agent-sidebar-error-retry"
+                onClick={() =>
+                  void loadSessions(false, sessionQueryRef.current, {
+                    retryAttempt: 0,
+                    expectedEpoch: targetEpochRef.current,
+                  })
+                }
+              >
+                重试
+              </button>
             </div>
           )}
           </div>
@@ -3176,19 +3632,25 @@ export default function AgentPage() {
               <span className="agent-chat-status">
                 <span
                   className={`agent-online-dot ${
-                    targetStatus === "offline"
+                    targetStatus === "offline" || targetStatus === "auth_error"
                       ? "is-offline"
-                      : targetStatus === "checking"
+                      : targetStatus === "checking" || targetReconnecting
                         ? "is-checking"
                         : ""
                   }`}
                   aria-hidden="true"
                 />
-                {targetStatus === "offline"
-                  ? "连接异常"
-                  : running
-                    ? "正在处理你的请求"
-                    : "随时可以开始"}
+                {targetStatus === "auth_error"
+                  ? "鉴权失败"
+                  : targetStatus === "offline"
+                    ? targetReconnecting
+                      ? "正在重连…"
+                      : "连接异常"
+                    : targetStatus === "checking"
+                      ? "正在连接…"
+                      : running
+                        ? "正在处理你的请求"
+                        : "随时可以开始"}
               </span>
             </div>
             {activeSessionId && capabilities?.features?.share && (
@@ -3293,16 +3755,32 @@ export default function AgentPage() {
           {targetError && (
             <div className="agent-target-banner" role="alert">
               <ExclamationTriangleIcon aria-hidden="true" />
-              <span>{targetError}</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setInitialImportUri(null);
-                  setTargetModalOpen(true);
-                }}
-              >
-                切换目标
-              </button>
+              <span>
+                {targetError}
+                {targetStatus === "offline" && !targetReconnecting
+                  ? "（后台将自动检测恢复）"
+                  : ""}
+              </span>
+              <div className="agent-target-banner-actions">
+                <button
+                  type="button"
+                  onClick={retryActiveTargetConnection}
+                  disabled={targetStatus === "checking" || targetReconnecting}
+                >
+                  {targetStatus === "checking" || targetReconnecting
+                    ? "重连中…"
+                    : "重试连接"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInitialImportUri(null);
+                    setTargetModalOpen(true);
+                  }}
+                >
+                  切换目标
+                </button>
+              </div>
             </div>
           )}
 
@@ -3929,7 +4407,7 @@ export default function AgentPage() {
         }}
         targets={targetState.targets}
         activeTargetId={targetState.activeTargetId}
-        onSelectTarget={selectTarget}
+        onSelectTarget={handleSelectTarget}
         onSaveTarget={upsertTarget}
         onDeleteTarget={deleteTukaTarget}
         initialImportUri={initialImportUri}

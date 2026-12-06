@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowPathIcon,
   CheckCircleIcon,
   PencilSquareIcon,
   PlusIcon,
@@ -18,6 +19,10 @@ import {
   type TukaTarget,
 } from "~/lib/tuka-targets";
 import { testTukaTarget, type TukaTargetTestResult } from "~/lib/tuka-client";
+import {
+  useAllTargetsHealth,
+  type TukaTargetHealthEntry,
+} from "~/lib/tuka-health";
 
 interface TukaTargetManagerModalProps {
   open: boolean;
@@ -35,6 +40,51 @@ interface TukaTargetManagerModalProps {
   }) => void;
   onDeleteTarget: (id: string) => void;
   initialImportUri?: string | null;
+}
+
+function targetHealthBadge(entry?: TukaTargetHealthEntry): {
+  dotClass: string;
+  pillClass: string;
+  label: string;
+} {
+  if (!entry || entry.status === "checking") {
+    return {
+      dotClass: "bg-amber-400 animate-pulse",
+      pillClass: "bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-200/80",
+      label: "检测中…",
+    };
+  }
+  if (entry.status === "online") {
+    const latency =
+      typeof entry.latencyMs === "number" && entry.latencyMs > 0
+        ? ` · ${entry.latencyMs}ms`
+        : "";
+    return {
+      dotClass: "bg-emerald-500",
+      pillClass:
+        "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/80",
+      label: `在线${latency}`,
+    };
+  }
+  if (entry.status === "auth_error") {
+    return {
+      dotClass: "bg-rose-500",
+      pillClass: "bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200/80",
+      label: entry.requiresLogin ? "需登录" : "鉴权失败",
+    };
+  }
+  if (entry.status === "offline") {
+    return {
+      dotClass: "bg-rose-500",
+      pillClass: "bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200/80",
+      label: "离线",
+    };
+  }
+  return {
+    dotClass: "bg-slate-300",
+    pillClass: "bg-slate-100 text-slate-600",
+    label: "未检测",
+  };
 }
 
 interface EditorState {
@@ -69,6 +119,10 @@ export function TukaTargetManagerModal({
   const [formError, setFormError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<TukaTargetTestResult | null>(null);
+  const { healthMap, probingAll, refreshAll } = useAllTargetsHealth(
+    targets,
+    open && !editing,
+  );
 
   useEffect(() => {
     if (!open) {
@@ -249,13 +303,19 @@ export function TukaTargetManagerModal({
               {targets.map((target) => {
                 const selected = target.id === activeTargetId;
                 const effectiveMode = effectiveConnectionMode(target);
+                const health = healthMap[target.id];
+                const badge = targetHealthBadge(health);
+                const isUnhealthy =
+                  health?.status === "offline" || health?.status === "auth_error";
                 return (
                   <div
                     key={target.id}
                     data-testid={`tuka.target.${target.id}`}
                     className={`flex items-center gap-3 rounded-xl border p-3.5 transition-all ${
                       selected
-                        ? "border-[#5b49ce] bg-[#f7f5ff] ring-1 ring-[#5b49ce]/20"
+                        ? isUnhealthy
+                          ? "border-rose-300 bg-rose-50/40 ring-1 ring-rose-200/70"
+                          : "border-[#5b49ce] bg-[#f7f5ff] ring-1 ring-[#5b49ce]/20"
                         : "border-slate-200/85 bg-white hover:border-slate-300"
                     }`}
                   >
@@ -268,15 +328,19 @@ export function TukaTargetManagerModal({
                       className="flex min-w-0 flex-1 items-start gap-3 text-left"
                     >
                       <span
-                        className={`mt-1 h-2.5 w-2.5 shrink-0 rounded-full ${
-                          selected ? "bg-emerald-500" : "bg-slate-300"
-                        }`}
+                        className={`mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full ${badge.dotClass}`}
+                        title={badge.label}
                       />
                       <span className="min-w-0 flex-1">
                         <span className="flex flex-wrap items-center gap-1.5">
                           <span className="truncate text-sm font-semibold text-slate-900">
                             {target.name}
                           </span>
+                          {selected && (
+                            <span className="rounded-full bg-[#5b49ce] px-2 py-0.5 text-[10px] font-medium text-white">
+                              当前
+                            </span>
+                          )}
                           {target.isDefault && (
                             <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
                               默认
@@ -285,10 +349,21 @@ export function TukaTargetManagerModal({
                           <span className="rounded-full bg-[#f3f1ff] px-2 py-0.5 text-[10px] font-medium text-[#5b49ce]">
                             {effectiveMode === "direct" ? "浏览器直连" : "服务端代理"}
                           </span>
+                          <span
+                            data-testid={`tuka.target.${target.id}.status`}
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${badge.pillClass}`}
+                          >
+                            {badge.label}
+                          </span>
                         </span>
                         <span className="mt-0.5 block truncate font-mono text-xs text-slate-500">
                           {displayTargetEndpoint(target)}
                         </span>
+                        {isUnhealthy && health?.error && (
+                          <span className="mt-1 block truncate text-[11px] text-rose-600">
+                            {health.error}
+                          </span>
+                        )}
                       </span>
                     </button>
                     {!target.isDefault && (
@@ -451,15 +526,30 @@ export function TukaTargetManagerModal({
         <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/70 px-5 py-3.5">
           {!editing ? (
             <>
-              <button
-                type="button"
-                onClick={openAdd}
-                data-testid="tuka.addTarget"
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#5b49ce] px-4 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-[#4c3bb8]"
-              >
-                <PlusIcon className="h-4 w-4" />
-                添加目标
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={openAdd}
+                  data-testid="tuka.addTarget"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#5b49ce] px-4 py-2 text-sm font-medium text-white shadow-xs transition-colors hover:bg-[#4c3bb8]"
+                >
+                  <PlusIcon className="h-4 w-4" />
+                  添加目标
+                </button>
+                <button
+                  type="button"
+                  onClick={refreshAll}
+                  disabled={probingAll}
+                  data-testid="tuka.refreshTargetsHealth"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60"
+                >
+                  <ArrowPathIcon
+                    className={`h-3.5 w-3.5 ${probingAll ? "animate-spin" : ""}`}
+                    aria-hidden="true"
+                  />
+                  {probingAll ? "检测中…" : "刷新状态"}
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={onClose}

@@ -78,6 +78,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle as collectState
 import com.anonymous.stocknative.nativeapp.BuildConfig
+import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelIcon
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelLabel
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSubtitle
@@ -107,6 +108,7 @@ import com.anonymous.stocknative.nativeapp.ui.SpacingMd
 import com.anonymous.stocknative.nativeapp.ui.SpacingSm
 import com.anonymous.stocknative.nativeapp.ui.SpacingXl
 import com.anonymous.stocknative.nativeapp.ui.SpacingXs
+import com.anonymous.stocknative.nativeapp.ui.Success
 import com.anonymous.stocknative.nativeapp.ui.SyncExpandedBottomSheetOnHeightChange
 import com.anonymous.stocknative.nativeapp.ui.TextMuted
 import com.anonymous.stocknative.nativeapp.ui.TextPrimary
@@ -371,6 +373,11 @@ fun SettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(SpacingSm)) {
                 SettingsSectionLabel("AI 助手")
                 SettingsGroupCard {
+                    val targetDotColor = when (uiState.targetConnectionState) {
+                        TukaConnectionState.ONLINE -> Success
+                        TukaConnectionState.CHECKING -> Color(0xFFD97706)
+                        TukaConnectionState.OFFLINE, TukaConnectionState.AUTH_ERROR -> Danger
+                    }
                     SettingsRow(
                         title = "Tuka 连接目标",
                         subtitle = displayTukaTargetEndpoint(uiState.activeTarget),
@@ -378,10 +385,18 @@ fun SettingsScreen(
                         showChevron = true,
                         onClick = { targetManagerOpen = true },
                         trailing = {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(targetDotColor),
+                            )
                             Text(
                                 text = uiState.activeTarget.name,
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = Primary,
+                                color = if (uiState.targetConnectionState == TukaConnectionState.OFFLINE ||
+                                    uiState.targetConnectionState == TukaConnectionState.AUTH_ERROR
+                                ) Danger else Primary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -465,6 +480,25 @@ fun SettingsScreen(
                     color = TextSubtle,
                     modifier = Modifier.padding(horizontal = SpacingXs),
                 )
+                if ((uiState.targetConnectionState == TukaConnectionState.OFFLINE ||
+                        uiState.targetConnectionState == TukaConnectionState.AUTH_ERROR) &&
+                    !uiState.targetConnectionMessage.isNullOrBlank()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(SpacingXs),
+                    ) {
+                        NoticeBanner(
+                            text = uiState.targetConnectionMessage.orEmpty(),
+                            tone = BannerTone.Error,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = viewModel::retryActiveTarget) {
+                            Text("重试")
+                        }
+                    }
+                }
                 if (!uiState.modelError.isNullOrBlank()) {
                     NoticeBanner(text = uiState.modelError.orEmpty(), tone = BannerTone.Error)
                 }
@@ -639,6 +673,8 @@ fun SettingsScreen(
         TukaTargetManagerSheet(
             targets = uiState.targets,
             activeTargetId = uiState.activeTarget.id,
+            healthByTargetId = uiState.targetHealthById,
+            onRefreshHealth = viewModel::probeAllTargets,
             onSelectTarget = viewModel::selectTarget,
             onSaveTarget = viewModel::upsertTarget,
             onDeleteTarget = viewModel::deleteTarget,

@@ -70,8 +70,47 @@ export interface TukaTargetTestResult {
   mode?: string;
   version?: string;
   modelCount?: number;
+  latencyMs?: number;
   error?: string;
 }
+
+export interface TukaFetchInit extends RequestInit {
+  /** Optional timeout (ms) waiting for response headers; distinguishes timeout from caller abort. */
+  timeoutMs?: number;
+}
+
+export class TukaTimeoutError extends Error {
+  readonly timeoutMs: number;
+  constructor(timeoutMs: number, message = "连接目标 Tuka 超时，请检查目标是否在线。") {
+    super(message);
+    this.name = "TukaTimeoutError";
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+export interface TukaHealthProbeResult {
+  status: "online" | "offline" | "auth_error";
+  capabilities?: TukaCapabilities | null;
+  mode?: string;
+  version?: string;
+  latencyMs: number;
+  httpStatus?: number;
+  requiresLogin?: boolean;
+  timedOut?: boolean;
+  error: string | null;
+}
+
+export const DEFAULT_TUKA_PROBE_TIMEOUT_MS = 8_000;
+export const DEFAULT_TUKA_REQUEST_TIMEOUT_MS = 20_000;
 
 export interface ResolvedTukaAsset {
   kind: "media" | "external_proxy" | "workspace_file" | "inline_data";
@@ -101,48 +140,180 @@ function cleanTukaPath(path: string): string {
   return cleaned;
 }
 
-export function tukaFetch(
+export async function tukaFetch(
   target: TukaTarget,
   path: string,
-  init: RequestInit = {},
+  init: TukaFetchInit = {},
 ): Promise<Response> {
+  const { timeoutMs, signal: externalSignal, ...restInit } = init;
   const cleaned = cleanTukaPath(path);
   const mode = effectiveConnectionMode(target);
-  const headers = new Headers(init.headers);
+  const headers = new Headers(restInit.headers);
 
+  let url: string;
   if (mode === "direct") {
     const base = normalizeTukaBaseUrl(target.baseUrl);
     if (!base) {
-      return Promise.reject(new Error("Tuka 目标地址未配置"));
+      throw new Error("Tuka 目标地址未配置");
     }
-    const url =
+    url =
       cleaned === "healthz" || cleaned.startsWith("healthz?")
         ? `${base}/${cleaned}`
         : `${base}/api/chat/${cleaned}`;
     if (target.token) {
       headers.set("Authorization", `Bearer ${target.token}`);
     }
-    return fetch(url, { ...init, headers });
+  } else {
+    // Server-side proxy mode via /api/agent/tuka/*
+    if (!target.isDefault) {
+      headers.set("X-Tuka-Target-URL", normalizeTukaBaseUrl(target.baseUrl));
+      if (target.token) {
+        headers.set("X-Tuka-Target-Token", target.token);
+      }
+    }
+    url = `/api/agent/tuka/${cleaned}`;
   }
 
-  // Server-side proxy mode via /api/agent/tuka/*
-  if (!target.isDefault) {
-    headers.set("X-Tuka-Target-URL", normalizeTukaBaseUrl(target.baseUrl));
-    if (target.token) {
-      headers.set("X-Tuka-Target-Token", target.token);
+  if (!timeoutMs || timeoutMs <= 0) {
+    return fetch(url, { ...restInit, headers, signal: externalSignal });
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
     }
   }
-  return fetch(`/api/agent/tuka/${cleaned}`, { ...init, headers });
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new TukaTimeoutError(timeoutMs));
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, { ...restInit, headers, signal: controller.signal });
+  } catch (error) {
+    if (timedOut) {
+      throw new TukaTimeoutError(timeoutMs);
+    }
+    throw error;
+  } finally {
+    globalThis.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
+export async function probeTukaTarget(
+  target: TukaTarget,
+  options?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<TukaHealthProbeResult> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TUKA_PROBE_TIMEOUT_MS;
+  const signal = options?.signal;
+  const startedAt = Date.now();
+  try {
+    const capResp = await tukaFetch(target, "capabilities", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal,
+      timeoutMs,
+    });
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    if (capResp.status === 401 || capResp.status === 403) {
+      const errPayload = (await capResp.json().catch(() => null)) as {
+        code?: unknown;
+        error?: unknown;
+        message?: unknown;
+      } | null;
+      const requiresLogin = errPayload?.code === "auth_required";
+      const serverErr =
+        (typeof errPayload?.error === "string" && errPayload.error.trim()) ||
+        (typeof errPayload?.message === "string" && errPayload.message.trim()) ||
+        "";
+      return {
+        status: "auth_error",
+        latencyMs,
+        httpStatus: capResp.status,
+        requiresLogin,
+        error: requiresLogin
+          ? serverErr || "请先登录后再使用默认云端 Tuka。"
+          : target.isDefault
+            ? serverErr || "云端默认 Tuka 鉴权失败，请重新登录或检查服务端配置。"
+            : serverErr || "目标 Tuka 鉴权失败，请检查 Token。",
+      };
+    }
+    if (!capResp.ok) {
+      const errPayload = (await capResp.json().catch(() => null)) as {
+        error?: unknown;
+        message?: unknown;
+        code?: unknown;
+      } | null;
+      const serverErr =
+        (typeof errPayload?.error === "string" && errPayload.error.trim()) ||
+        (typeof errPayload?.message === "string" && errPayload.message.trim()) ||
+        "";
+      const timedOut = capResp.status === 504 || errPayload?.code === "upstream_timeout";
+      return {
+        status: "offline",
+        latencyMs,
+        httpStatus: capResp.status,
+        timedOut,
+        error:
+          serverErr ||
+          (timedOut
+            ? "连接目标 Tuka 超时，请检查目标是否在线。"
+            : `目标 Tuka 响应异常（HTTP ${capResp.status}）`),
+      };
+    }
+    const cap = (await capResp.json().catch(() => null)) as TukaCapabilities | null;
+    return {
+      status: "online",
+      capabilities: cap,
+      mode: cap?.mode || "unknown",
+      version: cap?.version || "dev",
+      latencyMs,
+      httpStatus: capResp.status,
+      error: null,
+    };
+  } catch (error) {
+    if (signal?.aborted && !(error instanceof TukaTimeoutError)) {
+      throw error;
+    }
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    const timedOut = error instanceof TukaTimeoutError;
+    const rawMsg =
+      error instanceof Error && error.message
+        ? error.message
+        : "无法连接到目标 Tuka 服务";
+    const friendly =
+      !timedOut && effectiveConnectionMode(target) === "direct"
+        ? `${rawMsg}（请确认本机/局域网 Tuka 已启动且允许当前源访问）`
+        : rawMsg;
+    return {
+      status: "offline",
+      latencyMs,
+      timedOut,
+      error: friendly,
+    };
+  }
 }
 
 export async function testTukaTarget(
   target: TukaTarget,
   signal?: AbortSignal,
 ): Promise<TukaTargetTestResult> {
+  const startedAt = Date.now();
   try {
     const healthResp = await tukaFetch(target, "healthz", {
       method: "GET",
       signal,
+      timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
     });
     if (!healthResp.ok) {
       return {
@@ -155,6 +326,7 @@ export async function testTukaTarget(
       method: "GET",
       headers: { Accept: "application/json" },
       signal,
+      timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
     });
     if (capResp.status === 401 || capResp.status === 403) {
       return {
@@ -176,6 +348,7 @@ export async function testTukaTarget(
         method: "GET",
         headers: { Accept: "application/json" },
         signal,
+        timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
       });
       if (modelsResp.ok) {
         const payload = (await modelsResp.json()) as { models?: unknown[] };
@@ -192,6 +365,7 @@ export async function testTukaTarget(
       mode: cap?.mode || "unknown",
       version: cap?.version || "dev",
       modelCount,
+      latencyMs: Math.max(0, Date.now() - startedAt),
     };
   } catch (error) {
     const message =
@@ -201,7 +375,7 @@ export async function testTukaTarget(
     return {
       ok: false,
       error:
-        effectiveConnectionMode(target) === "direct"
+        !(error instanceof TukaTimeoutError) && effectiveConnectionMode(target) === "direct"
           ? `${message}（若目标为远程地址请切换为“服务端代理”，若为本机请确认 Tuka 已启动且允许当前源 CORS）`
           : message,
     };
@@ -486,15 +660,22 @@ export async function subscribeTukaGlobalEvents(
   target: TukaTarget,
   onEvent: (event: TukaGlobalEvent) => void,
   signal: AbortSignal,
+  options?: { onOpen?: () => void; connectTimeoutMs?: number },
 ): Promise<void> {
   const response = await tukaFetch(target, "events", {
     method: "GET",
     headers: { Accept: "text/event-stream" },
     signal,
+    timeoutMs: options?.connectTimeoutMs ?? 15_000,
   });
   if (!response.ok || !response.body) {
-    throw new Error(`events stream HTTP ${response.status}`);
+    const err = new Error(`events stream HTTP ${response.status}`) as Error & {
+      status?: number;
+    };
+    err.status = response.status;
+    throw err;
   }
+  options?.onOpen?.();
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
