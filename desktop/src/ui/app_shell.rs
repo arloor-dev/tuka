@@ -24,6 +24,7 @@ use crate::ui::image_viewer::{
     subagent_step_shot_key,
 };
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
+use crate::ui::model_icons::{model_display_name, model_logo_icon};
 use crate::ui::preferences::DesktopPreferences;
 use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
@@ -48,7 +49,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::spinner::Spinner;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
-    ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, ThemeMode, WindowExt as _,
+    ActiveTheme, Disableable as _, Icon, Side, Sizable as _, StyledExt, ThemeMode, WindowExt as _,
     h_flex, v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -6395,7 +6396,7 @@ impl TukaApp {
                 meta_parts.push(format!("来源：{b}"));
             }
             if !item.model.is_empty() {
-                meta_parts.push(format!("模型：{}", item.model));
+                meta_parts.push(format!("模型：{}", model_display_name(&item.model)));
             }
             let project_name = project.is_none().then(|| {
                 self.projects
@@ -7646,15 +7647,20 @@ impl TukaApp {
         let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
         let model_selector = if model_locked {
             let locked_model = self.current_vm.model.clone();
-            let locked_tip = format!("当前对话已锁定模型 {locked_model}（新建对话可切换其他模型）");
+            let locked_label = if locked_model.trim().is_empty() {
+                "默认模型".to_string()
+            } else {
+                model_display_name(&locked_model)
+            };
+            let locked_tip = format!("当前对话已锁定模型 {locked_label}（新建对话可切换其他模型）");
             h_flex()
                 .id("chat-model-locked")
                 .accessibility_id("tuka.chat.model-locked")
                 .role(Role::Status)
-                .aria_label(format!("当前任务已锁定模型：{locked_model}"))
+                .aria_label(format!("当前任务已锁定模型：{locked_label}"))
                 .tooltip(move |window, cx| Tooltip::new(locked_tip.clone()).build(window, cx))
                 .items_center()
-                .gap_1()
+                .gap_1p5()
                 .px_2p5()
                 .py_1()
                 .rounded_full()
@@ -7662,20 +7668,16 @@ impl TukaApp {
                 .text_xs()
                 .font_medium()
                 .text_color(crate::ui::theme::quiet_text(self.is_dark))
-                .child(
-                    Icon::new(IconName::Sparkles)
-                        .xsmall()
-                        .text_color(crate::ui::theme::quiet_text(self.is_dark)),
-                )
-                .child(locked_model)
+                .child(model_logo_icon(&locked_model, cx).size(px(14.)))
+                .child(locked_label)
                 .into_any_element()
         } else {
             let models = self.models.clone();
             let selected = self.selected_model.clone();
-            let label = if selected.is_empty() {
-                "选择模型"
+            let label = if selected.trim().is_empty() {
+                "选择模型".to_string()
             } else {
-                selected.as_str()
+                model_display_name(&selected)
             };
             let app = cx.weak_entity();
             Button::new("chat-model-selector")
@@ -7685,24 +7687,23 @@ impl TukaApp {
                 .secondary()
                 .small()
                 .rounded_full()
-                .icon(
-                    Icon::new(IconName::Sparkles)
-                        .xsmall()
-                        .text_color(theme.muted_foreground),
-                )
-                .label(label.to_owned())
+                .icon(model_logo_icon(&selected, cx))
+                .label(label)
                 .dropdown_caret(true)
                 .disabled(models.is_empty() || self.models_loading || self.models_error.is_some())
-                .dropdown_menu(move |mut menu, _, _| {
+                .dropdown_menu(move |mut menu, _, cx| {
                     menu = menu
+                        .check_side(Side::Right)
                         .label("新对话使用的模型")
                         .scrollable(true)
                         .max_h(px(300.));
                     for model in &models {
                         let value = model.clone();
+                        let display = model_display_name(model);
                         let app = app.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(model.clone())
+                            PopupMenuItem::new(display)
+                                .icon(model_logo_icon(model, cx).size(px(14.)))
                                 .checked(model == &selected)
                                 .on_click(move |_, _, cx| {
                                     let _ = app.update(cx, |this, cx| {

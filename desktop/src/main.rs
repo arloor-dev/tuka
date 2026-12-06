@@ -35,6 +35,9 @@ struct TukaAssets;
 
 impl AssetSource for TukaAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(bytes) = crate::ui::model_icons::load_model_asset(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         match path {
             "tuka/logo.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/tuka.svg")))),
             _ => gpui_kit_assets::AllAssets.load(path),
@@ -44,6 +47,9 @@ impl AssetSource for TukaAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         if path == "tuka" {
             return Ok(vec!["tuka/logo.svg".into()]);
+        }
+        if path == "tuka/models" {
+            return Ok(crate::ui::model_icons::list_model_assets());
         }
         gpui_kit_assets::AllAssets.list(path)
     }
@@ -480,5 +486,19 @@ mod keybinding_tests {
         let win = non_macos_key_bindings();
         assert_eq!(mac.len(), if cfg!(target_os = "macos") { 10 } else { 9 });
         assert_eq!(win.len(), 9);
+    }
+
+    #[test]
+    fn tuka_assets_serves_all_model_logos() {
+        let assets = TukaAssets;
+        let listed = assets.list("tuka/models").unwrap();
+        assert_eq!(listed.len(), 4);
+        for path in listed {
+            let data = assets
+                .load(path.as_ref())
+                .unwrap()
+                .unwrap_or_else(|| panic!("asset {path} should load from TukaAssets"));
+            assert!(!data.is_empty(), "asset {path} should not be empty");
+        }
     }
 }

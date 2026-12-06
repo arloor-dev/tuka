@@ -4,6 +4,7 @@ use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_label, a11y_status, is_activation_key, named_id,
 };
 use crate::ui::app_shell::copy_button;
+use crate::ui::model_icons::{model_logo_badge, model_logo_icon};
 use crate::ui::theme::typography;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -369,33 +370,39 @@ impl SettingsInputs {
 }
 
 pub fn render_section_card(id: &str, title: &str, subtitle: &str, cx: &App) -> Stateful<Div> {
-    render_section_card_with_badge(id, title, subtitle, None, cx)
+    render_section_card_with_header(id, title, subtitle, None, None, cx)
 }
 
-fn render_section_card_with_badge(
+fn render_section_card_with_header(
     id: &str,
     title: &str,
     subtitle: &str,
+    leading: Option<AnyElement>,
     badge: Option<AnyElement>,
     cx: &App,
 ) -> Stateful<Div> {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
+    let mut title_group = h_flex().items_center().gap_2p5().min_w_0();
+    if let Some(leading) = leading {
+        title_group = title_group.child(leading);
+    }
+    title_group = title_group.child(
+        a11y_heading(
+            named_id(format!("settings-card:{id}:title")),
+            2,
+            title.to_string(),
+        )
+        .text_size(typography::SECTION_TITLE)
+        .font_semibold()
+        .text_color(theme.foreground),
+    );
     let mut header_row = h_flex()
         .w_full()
         .justify_between()
         .items_center()
         .gap_3()
-        .child(
-            a11y_heading(
-                named_id(format!("settings-card:{id}:title")),
-                2,
-                title.to_string(),
-            )
-            .text_size(typography::SECTION_TITLE)
-            .font_semibold()
-            .text_color(theme.foreground),
-        );
+        .child(title_group);
     if let Some(badge) = badge {
         header_row = header_row.child(badge);
     }
@@ -654,8 +661,9 @@ pub fn render_models_panel<T: 'static>(
                     on_select_default(this, prov.to_string(), window, cx);
                 }
             }))
-            .child(div().size(px(6.5)).rounded_full().bg(dot_color))
-            .child(display_name);
+            .child(model_logo_icon(prov, cx).size(px(15.)))
+            .child(display_name)
+            .child(div().size(px(6.)).rounded_full().bg(dot_color));
         if active {
             seg = seg.shadow_xs();
         }
@@ -738,10 +746,11 @@ pub fn render_models_panel<T: 'static>(
             .child(default_bar),
         )
         .child(
-            render_section_card_with_badge(
+            render_section_card_with_header(
                 "models.deepseek",
                 "DeepSeek",
                 &ds_hint,
+                Some(model_logo_badge("deepseek", cx)),
                 Some(render_config_badge(
                     settings.deepseek.has_api_key,
                     if settings.deepseek.has_api_key {
@@ -784,10 +793,11 @@ pub fn render_models_panel<T: 'static>(
             )),
         )
         .child(
-            render_section_card_with_badge(
+            render_section_card_with_header(
                 "models.openai",
                 "OpenAI (Responses API)",
                 &oa_hint,
+                Some(model_logo_badge("openai", cx)),
                 Some(render_config_badge(
                     settings.openai.has_api_key,
                     if settings.openai.has_api_key {
@@ -830,10 +840,11 @@ pub fn render_models_panel<T: 'static>(
             )),
         )
         .child(
-            render_section_card_with_badge(
+            render_section_card_with_header(
                 "models.grok",
                 "Grok (Responses API)",
                 &gr_hint,
+                Some(model_logo_badge("grok", cx)),
                 Some(render_config_badge(
                     settings.grok.has_api_key,
                     if settings.grok.has_api_key {
@@ -876,10 +887,11 @@ pub fn render_models_panel<T: 'static>(
             )),
         )
         .child(
-            render_section_card_with_badge(
+            render_section_card_with_header(
                 "models.gemini",
                 "Gemini",
                 &gm_hint,
+                Some(model_logo_badge("gemini", cx)),
                 Some(render_config_badge(
                     gemini_configured,
                     if gemini_configured {

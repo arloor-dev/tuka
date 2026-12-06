@@ -4,6 +4,7 @@ pub mod chat_view;
 pub mod clipboard_image;
 pub mod image_viewer;
 pub mod markdown_view;
+pub mod model_icons;
 pub mod preferences;
 pub mod qr;
 pub mod question_panel;
