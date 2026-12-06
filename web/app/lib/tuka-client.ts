@@ -660,7 +660,11 @@ export async function subscribeTukaGlobalEvents(
   target: TukaTarget,
   onEvent: (event: TukaGlobalEvent) => void,
   signal: AbortSignal,
-  options?: { onOpen?: () => void; connectTimeoutMs?: number },
+  options?: {
+    onOpen?: () => void;
+    connectTimeoutMs?: number;
+    idleTimeoutMs?: number;
+  },
 ): Promise<void> {
   const response = await tukaFetch(target, "events", {
     method: "GET",
@@ -678,6 +682,8 @@ export async function subscribeTukaGlobalEvents(
   options?.onOpen?.();
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
+  // 服务端每 25s 发送 `: ping` 保活；默认超过 55s 无任何字节即判定半开连接已失效。
+  const idleTimeoutMs = options?.idleTimeoutMs ?? 55_000;
   let buffer = "";
   let eventType = "message";
   let dataLines: string[] = [];
@@ -705,22 +711,58 @@ export async function subscribeTukaGlobalEvents(
     }
   };
 
-  while (!signal.aborted) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let newlineIndex = buffer.indexOf("\n");
-    while (newlineIndex >= 0) {
-      const line = buffer.slice(0, newlineIndex).replace(/\r$/, "");
-      buffer = buffer.slice(newlineIndex + 1);
-      if (line === "") {
-        flush();
-      } else if (line.startsWith("event:")) {
-        eventType = line.slice(6).trim() || "message";
-      } else if (line.startsWith("data:")) {
-        dataLines.push(line.slice(5).trimStart());
+  const readChunkWithIdleTimeout = async () => {
+    if (!(idleTimeoutMs > 0)) {
+      return reader.read();
+    }
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    try {
+      const result = await Promise.race([
+        reader.read(),
+        new Promise<never>((_, reject) => {
+          timerId = setTimeout(() => {
+            timedOut = true;
+            reject(new TukaTimeoutError(idleTimeoutMs));
+            void reader.cancel().catch(() => {});
+          }, idleTimeoutMs);
+        }),
+      ]);
+      if (timedOut) {
+        throw new TukaTimeoutError(idleTimeoutMs);
       }
-      newlineIndex = buffer.indexOf("\n");
+      return result;
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    }
+  };
+
+  try {
+    while (!signal.aborted) {
+      const { done, value } = await readChunkWithIdleTimeout();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIndex = buffer.indexOf("\n");
+      while (newlineIndex >= 0) {
+        const line = buffer.slice(0, newlineIndex).replace(/\r$/, "");
+        buffer = buffer.slice(newlineIndex + 1);
+        if (line === "") {
+          flush();
+        } else if (line.startsWith("event:")) {
+          eventType = line.slice(6).trim() || "message";
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+        newlineIndex = buffer.indexOf("\n");
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if already cancelled or released.
     }
   }
   flush();

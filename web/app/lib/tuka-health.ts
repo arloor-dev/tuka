@@ -153,6 +153,34 @@ export function computeSessionRetryDelayMs(attempt: number): number {
 }
 
 export const MAX_AUTO_SESSION_RETRIES = 2;
+export const ONLINE_HEALTH_CHECK_INTERVAL_MS = 20_000;
+export const FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS = 5_000;
+export const GLOBAL_SSE_IDLE_TIMEOUT_MS = 55_000;
+
+export function shouldRefreshOnlineHealth(
+  lastCheckedAt: number | null | undefined,
+  nowMs = Date.now(),
+  minAgeMs = FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+): boolean {
+  if (typeof lastCheckedAt !== "number" || !Number.isFinite(lastCheckedAt)) {
+    return true;
+  }
+  const ageMs = nowMs - lastCheckedAt;
+  return ageMs < 0 || ageMs >= minAgeMs;
+}
+
+export function nextOnlineHealthCheckDelayMs(
+  lastCheckedAt: number | null | undefined,
+  nowMs = Date.now(),
+  intervalMs = ONLINE_HEALTH_CHECK_INTERVAL_MS,
+): number {
+  if (typeof lastCheckedAt !== "number" || !Number.isFinite(lastCheckedAt)) {
+    return intervalMs;
+  }
+  const ageMs = nowMs - lastCheckedAt;
+  if (ageMs < 0) return intervalMs;
+  return Math.max(1_000, Math.min(intervalMs, intervalMs - ageMs));
+}
 
 export function isConnectivityFailure(
   error: unknown,
@@ -208,6 +236,12 @@ function emitHealthChange(): void {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(HEALTH_CHANGE_EVENT));
   }
+}
+
+export function subscribeTargetHealthChange(onChange: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener(HEALTH_CHANGE_EVENT, onChange);
+  return () => window.removeEventListener(HEALTH_CHANGE_EVENT, onChange);
 }
 
 export function getCachedTargetHealth(

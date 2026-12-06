@@ -365,10 +365,12 @@ fun AgentScreen(
     val scope = rememberCoroutineScope()
     var targetManagerOpen by remember { mutableStateOf(false) }
 
-    // 回前台时对齐服务端:流异常中断(切后台断网等)后服务端可能已跑完并持久化。
+    // 回前台时对齐服务端并开启前台健康保活；切后台或切离本页时停止前台心跳。
     LifecycleStartEffect(Unit) {
         viewModel.onForeground()
-        onStopOrDispose { }
+        onStopOrDispose {
+            viewModel.onBackground()
+        }
     }
 
     // 登录态下首次进入请求通知权限(API 33+),用于前台服务通知;

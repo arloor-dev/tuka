@@ -83,4 +83,22 @@ class TukaTargetHealthTest {
         val modified = targetA.copy(baseUrl = "https://b.example.com")
         assertNull(registry.get(modified))
     }
+
+    @Test
+    fun `shouldRefreshOnlineHealth respects min age and handles missing or clock rollback`() {
+        assertTrue(shouldRefreshOnlineHealth(lastCheckedAtMs = null, nowMs = 10_000L, minAgeMs = 5_000L))
+        assertFalse(shouldRefreshOnlineHealth(lastCheckedAtMs = 8_000L, nowMs = 10_000L, minAgeMs = 5_000L))
+        assertFalse(shouldRefreshOnlineHealth(lastCheckedAtMs = 5_001L, nowMs = 10_000L, minAgeMs = 5_000L))
+        assertTrue(shouldRefreshOnlineHealth(lastCheckedAtMs = 5_000L, nowMs = 10_000L, minAgeMs = 5_000L))
+        assertTrue(shouldRefreshOnlineHealth(lastCheckedAtMs = 12_000L, nowMs = 10_000L, minAgeMs = 5_000L))
+    }
+
+    @Test
+    fun `nextOnlineHealthCheckDelayMs waits remaining window and clamps floor`() {
+        assertEquals(20_000L, nextOnlineHealthCheckDelayMs(lastCheckedAtMs = null, nowMs = 50_000L, intervalMs = 20_000L))
+        assertEquals(15_000L, nextOnlineHealthCheckDelayMs(lastCheckedAtMs = 45_000L, nowMs = 50_000L, intervalMs = 20_000L))
+        assertEquals(1_000L, nextOnlineHealthCheckDelayMs(lastCheckedAtMs = 20_000L, nowMs = 50_000L, intervalMs = 20_000L))
+        assertEquals(1_000L, nextOnlineHealthCheckDelayMs(lastCheckedAtMs = 30_500L, nowMs = 50_000L, intervalMs = 20_000L))
+        assertEquals(20_000L, nextOnlineHealthCheckDelayMs(lastCheckedAtMs = 60_000L, nowMs = 50_000L, intervalMs = 20_000L))
+    }
 }

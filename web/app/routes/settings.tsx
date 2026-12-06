@@ -28,9 +28,15 @@ import {
   tukaFetch,
 } from "~/lib/tuka-client";
 import {
+  FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+  ONLINE_HEALTH_CHECK_INTERVAL_MS,
+  getCachedTargetHealth,
   getTukaTargetKey,
+  nextOnlineHealthCheckDelayMs,
   probeAndCacheTargetHealth,
   recordTargetDefaultModel,
+  shouldRefreshOnlineHealth,
+  subscribeTargetHealthChange,
 } from "~/lib/tuka-health";
 import {
   displayTargetEndpoint,
@@ -108,6 +114,10 @@ export default function SettingsPage() {
     deleteTarget,
   } = useTukaTargets();
   const activeTarget = targetState.activeTarget;
+  const activeTargetRef = useRef(activeTarget);
+  activeTargetRef.current = activeTarget;
+  const targetLoadStartedAtRef = useRef(0);
+  const quietProbeAbortRef = useRef<AbortController | null>(null);
 
   const [targetModalOpen, setTargetModalOpen] = useState(false);
   const [targetStatus, setTargetStatus] = useState<
@@ -155,6 +165,9 @@ export default function SettingsPage() {
 
   useEffect(() => {
     if (!targetsHydrated) return;
+    targetLoadStartedAtRef.current = Date.now();
+    quietProbeAbortRef.current?.abort();
+    quietProbeAbortRef.current = null;
     const controller = new AbortController();
     setTargetStatus("checking");
     setTargetStatusDetail("");
@@ -338,12 +351,130 @@ export default function SettingsPage() {
     };
 
     void loadAll();
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      quietProbeAbortRef.current?.abort();
+      quietProbeAbortRef.current = null;
+    };
   }, [
     activeTargetKey,
     targetsHydrated,
     reloadNonce,
   ]);
+
+  const runQuietHealthCheck = useCallback(() => {
+    if (quietProbeAbortRef.current) return;
+    const target = activeTargetRef.current;
+    const controller = new AbortController();
+    quietProbeAbortRef.current = controller;
+    void probeAndCacheTargetHealth(target, {
+      signal: controller.signal,
+      timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+      markChecking: false,
+    }).finally(() => {
+      if (quietProbeAbortRef.current === controller) {
+        quietProbeAbortRef.current = null;
+      }
+    });
+  }, []);
+
+  // Sync shared target health cache updates (e.g., Target Manager modal or quiet heartbeat).
+  useEffect(() => {
+    if (!targetsHydrated) return;
+    return subscribeTargetHealthChange(() => {
+      const target = activeTargetRef.current;
+      const entry = getCachedTargetHealth(target);
+      if (!entry || entry.status === "checking" || entry.status === "unknown") {
+        return;
+      }
+      if (
+        entry.checkedAt !== null &&
+        entry.checkedAt < targetLoadStartedAtRef.current
+      ) {
+        return;
+      }
+      if (entry.status === "online") {
+        const latencySuffix =
+          typeof entry.latencyMs === "number" && entry.latencyMs > 0
+            ? ` · ${entry.latencyMs}ms`
+            : "";
+        const wasUnavailable =
+          targetStatusRef.current === "offline" ||
+          targetStatusRef.current === "auth_error";
+        setTargetStatus("online");
+        setTargetStatusDetail(
+          `在线 · ${entry.mode || "tuka"} ${entry.version || ""}${latencySuffix}`.trim(),
+        );
+        if (wasUnavailable) {
+          reloadAll();
+        }
+      } else if (entry.status === "auth_error") {
+        setTargetStatus("auth_error");
+        setTargetStatusDetail(entry.error || "鉴权失败，请检查 Token");
+      } else if (entry.status === "offline") {
+        setTargetStatus("offline");
+        setTargetStatusDetail(entry.error || "无法连接到目标 Tuka 服务");
+      }
+    });
+  }, [reloadAll, targetsHydrated]);
+
+  // Periodic quiet heartbeat while active target is online and Settings tab is visible.
+  useEffect(() => {
+    if (!targetsHydrated || targetStatus !== "online") return;
+    let timerId: number | null = null;
+    let cancelled = false;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (cancelled || targetStatusRef.current !== "online") return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      const cached = getCachedTargetHealth(activeTargetRef.current);
+      const waitMs = nextOnlineHealthCheckDelayMs(
+        cached?.checkedAt,
+        Date.now(),
+        ONLINE_HEALTH_CHECK_INTERVAL_MS,
+      );
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (cancelled || targetStatusRef.current !== "online") return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        const latestCached = getCachedTargetHealth(activeTargetRef.current);
+        if (
+          shouldRefreshOnlineHealth(
+            latestCached?.checkedAt,
+            Date.now(),
+            ONLINE_HEALTH_CHECK_INTERVAL_MS,
+          )
+        ) {
+          runQuietHealthCheck();
+        }
+        scheduleNext();
+      }, waitMs);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [activeTargetKey, runQuietHealthCheck, targetStatus, targetsHydrated]);
 
   useEffect(() => {
     if (!targetsHydrated) return;
@@ -351,15 +482,30 @@ export default function SettingsPage() {
       if (typeof document !== "undefined" && document.hidden) return;
       if (targetStatusRef.current === "offline") {
         reloadAll();
+      } else if (targetStatusRef.current === "online") {
+        const cached = getCachedTargetHealth(activeTargetRef.current);
+        if (
+          shouldRefreshOnlineHealth(
+            cached?.checkedAt,
+            Date.now(),
+            FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+          )
+        ) {
+          runQuietHealthCheck();
+        }
       }
     };
     window.addEventListener("online", onRecover);
+    window.addEventListener("focus", onRecover);
+    window.addEventListener("pageshow", onRecover);
     document.addEventListener("visibilitychange", onRecover);
     return () => {
       window.removeEventListener("online", onRecover);
+      window.removeEventListener("focus", onRecover);
+      window.removeEventListener("pageshow", onRecover);
       document.removeEventListener("visibilitychange", onRecover);
     };
-  }, [reloadAll, targetsHydrated]);
+  }, [reloadAll, runQuietHealthCheck, targetsHydrated]);
 
   useEffect(() => {
     if (!unbindConfirmOpen) return;

@@ -16,7 +16,9 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentStreamKeepAlive
 import com.anonymous.stocknative.nativeapp.core.agent.AgentStreamPacket
 import com.anonymous.stocknative.nativeapp.core.agent.BUILTIN_TUKA_TARGET_ID
 import com.anonymous.stocknative.nativeapp.core.agent.ChatSession
+import com.anonymous.stocknative.nativeapp.core.agent.FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS
 import com.anonymous.stocknative.nativeapp.core.agent.MAX_AUTO_SESSION_RETRIES
+import com.anonymous.stocknative.nativeapp.core.agent.ONLINE_HEALTH_CHECK_INTERVAL_MS
 import com.anonymous.stocknative.nativeapp.core.agent.RunEventsResponse
 import com.anonymous.stocknative.nativeapp.core.agent.SessionDetailResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
@@ -30,6 +32,9 @@ import com.anonymous.stocknative.nativeapp.core.agent.agentModelSupportsImages
 import com.anonymous.stocknative.nativeapp.core.agent.computeHealthRetryDelayMs
 import com.anonymous.stocknative.nativeapp.core.agent.computeSessionRetryDelayMs
 import com.anonymous.stocknative.nativeapp.core.agent.isConnectivityApiError
+import com.anonymous.stocknative.nativeapp.core.agent.nextOnlineHealthCheckDelayMs
+import com.anonymous.stocknative.nativeapp.core.agent.shouldRefreshOnlineHealth
+import com.anonymous.stocknative.nativeapp.core.agent.tukaTargetHealthKey
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.data.AuthState
 import com.anonymous.stocknative.nativeapp.core.network.ApiException
@@ -260,7 +265,13 @@ class AgentViewModel(
     private var globalEventsJob: Job? = null
     private var targetConnectJob: Job? = null
     private var healthRecoveryJob: Job? = null
+    private var onlineHeartbeatJob: Job? = null
     private var probeAllTargetsJob: Job? = null
+    private var isForeground: Boolean = false
+    private var targetConnectStartedAtMs: Long = 0L
+    private var lastAppliedHealthKey: String? = null
+    private var lastAppliedHealthState: TukaConnectionState? = null
+    private var lastAppliedHealthCheckedAtMs: Long? = null
     private var sessionListGeneration = 0L
     private var sessionListCursor: String? = null
     private var sessionsLoadedSignature: String? = null
@@ -286,6 +297,22 @@ class AgentViewModel(
         viewModelScope.launch {
             agentRepository.targetHealth.collect { healthMap ->
                 _uiState.update { it.copy(targetHealthById = healthMap) }
+                val active = targetStore.currentTarget()
+                val expectedSig = lastTargetSignature
+                if (expectedSig.isEmpty()) return@collect
+                if (active.usesMobileSessionAuth && authManager.state.value.loading) return@collect
+                val activeHealth = healthMap[active.id]
+                    ?.takeIf { it.targetKey == tukaTargetHealthKey(active) }
+                    ?: return@collect
+                if (activeHealth.state == TukaConnectionState.CHECKING) return@collect
+                val checkedAt = activeHealth.checkedAtMs
+                if (checkedAt != null && checkedAt < targetConnectStartedAtMs) return@collect
+                applyTargetHealth(
+                    target = active,
+                    expectedSig = expectedSig,
+                    health = activeHealth,
+                    reloadSessionsOnOnline = true,
+                )
             }
         }
         viewModelScope.launch {
@@ -352,15 +379,36 @@ class AgentViewModel(
         val state = _uiState.value
         val target = targetStore.currentTarget()
         val expectedSig = lastTargetSignature
-        if (expectedSig.isEmpty()) return
-        if (state.connectionState == TukaConnectionState.OFFLINE && target.isConfigured) {
-            verifyTargetHealth(target, expectedSig, quiet = true, reloadSessionsOnOnline = true)
-        } else if (
-            state.connectionState == TukaConnectionState.ONLINE &&
-            sessionsLoadedSignature != expectedSig &&
-            sessionListJob?.isActive != true
-        ) {
-            loadSessions()
+        if (expectedSig.isEmpty() || !target.isConfigured) return
+        when (state.connectionState) {
+            TukaConnectionState.OFFLINE -> {
+                verifyTargetHealth(target, expectedSig, quiet = true, reloadSessionsOnOnline = true)
+            }
+            TukaConnectionState.ONLINE -> {
+                val lastCheckedAt = agentRepository.getTargetHealth(target)?.checkedAtMs
+                if (
+                    targetConnectJob?.isActive != true &&
+                    shouldRefreshOnlineHealth(
+                        lastCheckedAtMs = lastCheckedAt,
+                        minAgeMs = FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+                    )
+                ) {
+                    verifyTargetHealth(target, expectedSig, quiet = true, reloadSessionsOnOnline = false)
+                }
+                if (
+                    sessionsLoadedSignature != expectedSig &&
+                    sessionListJob?.isActive != true
+                ) {
+                    loadSessions()
+                }
+                if (globalEventsJob?.isActive != true) {
+                    startGlobalEventsSync(target, expectedSig)
+                }
+                if (isForeground) {
+                    startOnlineHeartbeatIfNeeded(target, expectedSig)
+                }
+            }
+            TukaConnectionState.AUTH_ERROR, TukaConnectionState.CHECKING -> Unit
         }
     }
 
@@ -421,6 +469,12 @@ class AgentViewModel(
         targetConnectJob = null
         healthRecoveryJob?.cancel()
         healthRecoveryJob = null
+        onlineHeartbeatJob?.cancel()
+        onlineHeartbeatJob = null
+        targetConnectStartedAtMs = System.currentTimeMillis()
+        lastAppliedHealthKey = null
+        lastAppliedHealthState = null
+        lastAppliedHealthCheckedAtMs = null
         interruptedSessionIds.clear()
         conversationStore.clear()
         imageUploadGeneration++
@@ -516,6 +570,174 @@ class AgentViewModel(
         }
     }
 
+    private fun startOnlineHeartbeatIfNeeded(
+        target: TukaTarget,
+        expectedSig: String,
+    ) {
+        if (!isForeground || !target.isConfigured) return
+        if (_uiState.value.connectionState != TukaConnectionState.ONLINE) return
+        if (onlineHeartbeatJob?.isActive == true) return
+        onlineHeartbeatJob = viewModelScope.launch {
+            while (
+                isActive &&
+                isForeground &&
+                lastTargetSignature == expectedSig &&
+                _uiState.value.connectionState == TukaConnectionState.ONLINE
+            ) {
+                val lastCheckedAt = agentRepository.getTargetHealth(target)?.checkedAtMs
+                val waitMs = nextOnlineHealthCheckDelayMs(
+                    lastCheckedAtMs = lastCheckedAt,
+                    intervalMs = ONLINE_HEALTH_CHECK_INTERVAL_MS,
+                )
+                delay(waitMs)
+                if (
+                    !isActive ||
+                    !isForeground ||
+                    lastTargetSignature != expectedSig ||
+                    _uiState.value.connectionState != TukaConnectionState.ONLINE
+                ) {
+                    break
+                }
+                val refreshedCheckedAt = agentRepository.getTargetHealth(target)?.checkedAtMs
+                if (
+                    targetConnectJob?.isActive != true &&
+                    shouldRefreshOnlineHealth(
+                        lastCheckedAtMs = refreshedCheckedAt,
+                        minAgeMs = ONLINE_HEALTH_CHECK_INTERVAL_MS,
+                    )
+                ) {
+                    verifyTargetHealth(
+                        target = target,
+                        expectedSig = expectedSig,
+                        quiet = true,
+                        reloadSessionsOnOnline = false,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun triggerQuietHealthRecheckIfIdle(
+        target: TukaTarget,
+        expectedSig: String,
+        reloadSessionsOnOnline: Boolean = false,
+    ) {
+        if (lastTargetSignature != expectedSig || !target.isConfigured) return
+        if (targetConnectJob?.isActive == true) return
+        verifyTargetHealth(
+            target = target,
+            expectedSig = expectedSig,
+            quiet = true,
+            reloadSessionsOnOnline = reloadSessionsOnOnline,
+        )
+    }
+
+    private fun applyTargetHealth(
+        target: TukaTarget,
+        expectedSig: String,
+        health: TukaTargetHealth,
+        reloadSessionsOnOnline: Boolean,
+    ) {
+        if (lastTargetSignature != expectedSig) return
+        if (health.targetKey != tukaTargetHealthKey(target)) return
+        val isDuplicate =
+            health.targetKey == lastAppliedHealthKey &&
+                health.state == lastAppliedHealthState &&
+                health.checkedAtMs != null &&
+                health.checkedAtMs == lastAppliedHealthCheckedAtMs
+        if (isDuplicate) return
+        lastAppliedHealthKey = health.targetKey
+        lastAppliedHealthState = health.state
+        lastAppliedHealthCheckedAtMs = health.checkedAtMs
+
+        when (health.state) {
+            TukaConnectionState.ONLINE -> {
+                healthRecoveryJob?.cancel()
+                healthRecoveryJob = null
+                val wasOffline = _uiState.value.connectionState != TukaConnectionState.ONLINE
+                _uiState.update {
+                    it.copy(
+                        connectionState = TukaConnectionState.ONLINE,
+                        connectionMessage = null,
+                        connectionReconnecting = false,
+                        authRestoring = false,
+                        requiresLogin = false,
+                        capabilities = health.capabilities ?: it.capabilities,
+                    )
+                }
+                if (!_uiState.value.modelSettingsInitialized || wasOffline) {
+                    loadModelSettings(target)
+                }
+                if (
+                    sessionsLoadedSignature != expectedSig ||
+                    (reloadSessionsOnOnline && wasOffline)
+                ) {
+                    loadSessions(quiet = false, retryAttempt = 0)
+                }
+                if (wasOffline) {
+                    refreshPendingQuestions()
+                }
+                if (globalEventsJob?.isActive != true) {
+                    startGlobalEventsSync(target, expectedSig)
+                }
+                if (isForeground) {
+                    startOnlineHeartbeatIfNeeded(target, expectedSig)
+                }
+            }
+            TukaConnectionState.AUTH_ERROR -> {
+                val wasAuthError = _uiState.value.connectionState == TukaConnectionState.AUTH_ERROR
+                healthRecoveryJob?.cancel()
+                healthRecoveryJob = null
+                onlineHeartbeatJob?.cancel()
+                onlineHeartbeatJob = null
+                sessionListJob?.cancel()
+                sessionRetryJob?.cancel()
+                globalEventsJob?.cancel()
+                if (health.requiresLogin && !wasAuthError) {
+                    authManager.restoreSession()
+                }
+                _uiState.update {
+                    it.copy(
+                        connectionState = TukaConnectionState.AUTH_ERROR,
+                        connectionMessage = health.message ?: if (health.requiresLogin) {
+                            "登录状态已失效，请重新登录后使用云端默认 Tuka"
+                        } else {
+                            "目标 Tuka 鉴权失败，请检查 Token"
+                        },
+                        connectionReconnecting = false,
+                        authRestoring = false,
+                        requiresLogin = health.requiresLogin,
+                        sessionsLoading = false,
+                        sessionsLoadingMore = false,
+                        sidebarError = null,
+                        modelSettingsInitialized = true,
+                    )
+                }
+            }
+            TukaConnectionState.OFFLINE, TukaConnectionState.CHECKING -> {
+                onlineHeartbeatJob?.cancel()
+                onlineHeartbeatJob = null
+                sessionListJob?.cancel()
+                sessionRetryJob?.cancel()
+                globalEventsJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        connectionState = TukaConnectionState.OFFLINE,
+                        connectionMessage = health.message ?: "无法连接到 Tuka",
+                        connectionReconnecting = false,
+                        authRestoring = false,
+                        requiresLogin = false,
+                        sessionsLoading = false,
+                        sessionsLoadingMore = false,
+                        sidebarError = null,
+                        modelSettingsInitialized = true,
+                    )
+                }
+                scheduleHealthRecovery(target, expectedSig, health.consecutiveFailures)
+            }
+        }
+    }
+
     private fun verifyTargetHealth(
         target: TukaTarget,
         expectedSig: String,
@@ -534,80 +756,12 @@ class AgentViewModel(
             } catch (cancel: CancellationException) {
                 throw cancel
             }
-            if (lastTargetSignature != expectedSig) return@launch
-
-            when (health.state) {
-                TukaConnectionState.ONLINE -> {
-                    val wasOffline = _uiState.value.connectionState != TukaConnectionState.ONLINE
-                    _uiState.update {
-                        it.copy(
-                            connectionState = TukaConnectionState.ONLINE,
-                            connectionMessage = null,
-                            connectionReconnecting = false,
-                            authRestoring = false,
-                            requiresLogin = false,
-                            capabilities = health.capabilities ?: it.capabilities,
-                        )
-                    }
-                    if (!_uiState.value.modelSettingsInitialized || wasOffline) {
-                        loadModelSettings(target)
-                    }
-                    if (
-                        sessionsLoadedSignature != expectedSig ||
-                        (reloadSessionsOnOnline && wasOffline)
-                    ) {
-                        loadSessions(quiet = false, retryAttempt = 0)
-                    }
-                    refreshPendingQuestions()
-                    if (globalEventsJob?.isActive != true) {
-                        startGlobalEventsSync(target, expectedSig)
-                    }
-                }
-                TukaConnectionState.AUTH_ERROR -> {
-                    sessionListJob?.cancel()
-                    sessionRetryJob?.cancel()
-                    globalEventsJob?.cancel()
-                    if (health.requiresLogin) {
-                        authManager.restoreSession()
-                    }
-                    _uiState.update {
-                        it.copy(
-                            connectionState = TukaConnectionState.AUTH_ERROR,
-                            connectionMessage = health.message ?: if (health.requiresLogin) {
-                                "登录状态已失效，请重新登录后使用云端默认 Tuka"
-                            } else {
-                                "目标 Tuka 鉴权失败，请检查 Token"
-                            },
-                            connectionReconnecting = false,
-                            authRestoring = false,
-                            requiresLogin = health.requiresLogin,
-                            sessionsLoading = false,
-                            sessionsLoadingMore = false,
-                            sidebarError = null,
-                            modelSettingsInitialized = true,
-                        )
-                    }
-                }
-                TukaConnectionState.OFFLINE, TukaConnectionState.CHECKING -> {
-                    sessionListJob?.cancel()
-                    sessionRetryJob?.cancel()
-                    globalEventsJob?.cancel()
-                    _uiState.update {
-                        it.copy(
-                            connectionState = TukaConnectionState.OFFLINE,
-                            connectionMessage = health.message ?: "无法连接到 Tuka",
-                            connectionReconnecting = false,
-                            authRestoring = false,
-                            requiresLogin = false,
-                            sessionsLoading = false,
-                            sessionsLoadingMore = false,
-                            sidebarError = null,
-                            modelSettingsInitialized = true,
-                        )
-                    }
-                    scheduleHealthRecovery(target, expectedSig, health.consecutiveFailures)
-                }
-            }
+            applyTargetHealth(
+                target = target,
+                expectedSig = expectedSig,
+                health = health,
+                reloadSessionsOnOnline = reloadSessionsOnOnline,
+            )
         }
     }
 
@@ -624,11 +778,10 @@ class AgentViewModel(
                         failed = true
                         consecutiveErrors++
                         val code = (err as? ApiException)?.statusCode
-                        if (code == 401 || code == 403 || consecutiveErrors >= 2) {
-                            verifyTargetHealth(
+                        if (code == 401 || code == 403 || isConnectivityApiError(err) || consecutiveErrors >= 2) {
+                            triggerQuietHealthRecheckIfIdle(
                                 target = target,
                                 expectedSig = expectedSig,
-                                quiet = true,
                                 reloadSessionsOnOnline = false,
                             )
                         }
@@ -726,7 +879,7 @@ class AgentViewModel(
                         }
                     }
                 if (!isActive || lastTargetSignature != expectedSig) break
-                delay(if (failed) backoffMs else 3_000L)
+                delay(if (failed) backoffMs else 1_500L)
                 if (failed) {
                     backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
                 }
@@ -942,6 +1095,14 @@ class AgentViewModel(
                             modelSettingsLoading = false,
                             modelSettingsInitialized = true,
                             modelSettingsError = if (quiet) it.modelSettingsError else (error.message ?: "无法加载模型设置。"),
+                        )
+                    }
+                    val statusCode = (error as? ApiException)?.statusCode
+                    if (statusCode == 401 || statusCode == 403 || isConnectivityApiError(error)) {
+                        triggerQuietHealthRecheckIfIdle(
+                            target = target,
+                            expectedSig = expectedSig,
+                            reloadSessionsOnOnline = false,
                         )
                     }
                 }
@@ -1531,6 +1692,14 @@ class AgentViewModel(
                 throw error
             } catch (error: Throwable) {
                 failureMessage = streamErrorMessage(error)
+                val statusCode = (error as? ApiException)?.statusCode
+                if (!streamAccepted && (statusCode == 401 || statusCode == 403 || isConnectivityApiError(error))) {
+                    triggerQuietHealthRecheckIfIdle(
+                        target = targetStore.currentTarget(),
+                        expectedSig = expectedSig,
+                        reloadSessionsOnOnline = false,
+                    )
+                }
             } finally {
                 if (sessionStreams[stream.key] === stream) {
                     sessionStreams.remove(stream.key)
@@ -1632,8 +1801,9 @@ class AgentViewModel(
         }
     }
 
-    /** 回前台时对齐服务端与挂起提问。 */
+    /** 回前台时对齐服务端与挂起提问，并启动在线态前台健康心跳。 */
     fun onForeground() {
+        isForeground = true
         onAppResumed()
         if (!hasTargetConfigured()) return
         if (_uiState.value.connectionState == TukaConnectionState.ONLINE) {
@@ -1649,6 +1819,13 @@ class AgentViewModel(
         if (activeSid != null && _uiState.value.running) {
             refreshPendingQuestions(activeSid)
         }
+    }
+
+    /** 切出 AI 助手页或应用退后台时停止前台健康心跳，避免无谓耗电。 */
+    fun onBackground() {
+        isForeground = false
+        onlineHeartbeatJob?.cancel()
+        onlineHeartbeatJob = null
     }
 
     fun dismissStreamError() {

@@ -4,6 +4,7 @@ import { describe, it, afterEach } from "node:test";
 import {
   TukaTimeoutError,
   probeTukaTarget,
+  subscribeTukaGlobalEvents,
   tukaFetch,
 } from "~/lib/tuka-client";
 import {
@@ -11,7 +12,9 @@ import {
   computeSessionRetryDelayMs,
   getCachedTargetHealth,
   isConnectivityFailure,
+  nextOnlineHealthCheckDelayMs,
   recordTargetHealth,
+  shouldRefreshOnlineHealth,
 } from "~/lib/tuka-health";
 import type { TukaTarget } from "~/lib/tuka-targets";
 
@@ -146,5 +149,50 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
     const offRes = await probeTukaTarget(sampleDirectTarget);
     assert.equal(offRes.status, "offline");
     assert.equal(offRes.timedOut, true);
+  });
+
+  it("evaluates online health refresh age and next heartbeat delay", () => {
+    assert.equal(shouldRefreshOnlineHealth(null, 10_000, 5_000), true);
+    assert.equal(shouldRefreshOnlineHealth(8_000, 10_000, 5_000), false);
+    assert.equal(shouldRefreshOnlineHealth(5_000, 10_000, 5_000), true);
+    assert.equal(shouldRefreshOnlineHealth(12_000, 10_000, 5_000), true);
+
+    assert.equal(nextOnlineHealthCheckDelayMs(null, 50_000, 20_000), 20_000);
+    assert.equal(nextOnlineHealthCheckDelayMs(45_000, 50_000, 20_000), 15_000);
+    assert.equal(nextOnlineHealthCheckDelayMs(20_000, 50_000, 20_000), 1_000);
+    assert.equal(nextOnlineHealthCheckDelayMs(60_000, 50_000, 20_000), 20_000);
+  });
+
+  it("throws TukaTimeoutError when global SSE stream stalls past idleTimeoutMs", async () => {
+    globalThis.fetch = (async () => {
+      const stalledStream = new ReadableStream<Uint8Array>({
+        start() {
+          // Never enqueues chunks to simulate half-open TCP connection.
+        },
+      });
+      return new Response(stalledStream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }) as typeof fetch;
+
+    const controller = new AbortController();
+    let opened = false;
+    await assert.rejects(
+      () =>
+        subscribeTukaGlobalEvents(
+          sampleDirectTarget,
+          () => {},
+          controller.signal,
+          {
+            onOpen: () => {
+              opened = true;
+            },
+            idleTimeoutMs: 40,
+          },
+        ),
+      (err: unknown) => err instanceof TukaTimeoutError,
+    );
+    assert.equal(opened, true);
   });
 });

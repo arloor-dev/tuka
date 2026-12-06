@@ -103,16 +103,24 @@ import {
   type TukaQuestionAnswer,
 } from "~/lib/tuka-client";
 import {
+  FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+  GLOBAL_SSE_IDLE_TIMEOUT_MS,
   MAX_AUTO_SESSION_RETRIES,
+  ONLINE_HEALTH_CHECK_INTERVAL_MS,
   computeHealthRetryDelayMs,
   computeSessionRetryDelayMs,
   getCachedTargetDefaultModel,
+  getCachedTargetHealth,
   getTukaTargetKey,
   isConnectivityFailure,
+  nextOnlineHealthCheckDelayMs,
   probeAndCacheTargetHealth,
   recordTargetDefaultModel,
   recordTargetHealth,
+  shouldRefreshOnlineHealth,
   subscribeTargetDefaultModelChange,
+  subscribeTargetHealthChange,
+  type TukaTargetHealthEntry,
 } from "~/lib/tuka-health";
 import {
   effectiveConnectionMode,
@@ -393,6 +401,12 @@ export default function AgentPage() {
   const modelsAbortRef = useRef<AbortController | null>(null);
   const targetProbeAbortRef = useRef<AbortController | null>(null);
   const healthRetryTimerRef = useRef<number | null>(null);
+  const targetConnectStartedAtRef = useRef<number>(0);
+  const lastAppliedHealthRef = useRef<{
+    targetKey: string;
+    status: TukaTargetHealthEntry["status"];
+    checkedAt: number | null;
+  } | null>(null);
   const bootstrapTargetRef = useRef<
     | ((options?: {
         quiet?: boolean;
@@ -515,10 +529,23 @@ export default function AgentPage() {
           timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
         });
         if (
-          !modelsRes.ok ||
           controller.signal.aborted ||
           targetEpochRef.current !== epoch
         ) {
+          return;
+        }
+        if (!modelsRes.ok) {
+          if (
+            (modelsRes.status === 401 ||
+              modelsRes.status === 403 ||
+              isConnectivityFailure(null, modelsRes.status)) &&
+            !targetProbeAbortRef.current
+          ) {
+            bootstrapTargetRef.current?.({
+              quiet: true,
+              forceReloadSessions: false,
+            });
+          }
           return;
         }
         const modelsPayload = (await modelsRes.json().catch(() => null)) as {
@@ -562,7 +589,19 @@ export default function AgentPage() {
           forceFollow: !wasLoaded || options?.forceFollow,
           knownNames: names,
         });
-      } catch {
+      } catch (error) {
+        if (
+          !isAbortError(error) &&
+          !controller.signal.aborted &&
+          targetEpochRef.current === epoch &&
+          isConnectivityFailure(error) &&
+          !targetProbeAbortRef.current
+        ) {
+          bootstrapTargetRef.current?.({
+            quiet: true,
+            forceReloadSessions: false,
+          });
+        }
         // Non-fatal: fallback model catalog stays usable.
       } finally {
         if (modelsAbortRef.current === controller) {
@@ -1042,41 +1081,47 @@ export default function AgentPage() {
     }
   }, [pendingQuestion, submittingQuestion]);
 
-  const runTargetBootstrap = useCallback(
-    async (
+  const runTargetBootstrapRef = useRef<
+    | ((
+        target: TukaTarget,
+        epoch: number,
+        options?: { quiet?: boolean; forceReloadSessions?: boolean },
+      ) => Promise<void>)
+    | null
+  >(null);
+
+  const applyTargetHealthEntry = useCallback(
+    (
       target: TukaTarget,
       epoch: number,
-      options?: { quiet?: boolean; forceReloadSessions?: boolean },
+      entry: TukaTargetHealthEntry,
+      options?: { forceReloadSessions?: boolean },
     ) => {
-      clearHealthRetryTimer();
-      targetProbeAbortRef.current?.abort();
-      const abortController = new AbortController();
-      targetProbeAbortRef.current = abortController;
+      if (targetEpochRef.current !== epoch) return;
+      const expectedKey = getTukaTargetKey(target);
+      if (entry.targetKey !== expectedKey) return;
+      if (entry.status === "checking" || entry.status === "unknown") return;
 
-      if (!options?.quiet) {
-        setTargetStatus("checking");
-        setTargetError(null);
-      } else if (targetStatusRef.current === "offline") {
-        setTargetReconnecting(true);
-      }
-
-      const entry = await probeAndCacheTargetHealth(target, {
-        signal: abortController.signal,
-        timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
-        markChecking: !options?.quiet,
-      });
-
+      const prevApplied = lastAppliedHealthRef.current;
       if (
-        !entry ||
-        abortController.signal.aborted ||
-        targetEpochRef.current !== epoch
+        prevApplied &&
+        prevApplied.targetKey === entry.targetKey &&
+        prevApplied.status === entry.status &&
+        entry.checkedAt !== null &&
+        prevApplied.checkedAt === entry.checkedAt
       ) {
         return;
       }
+      lastAppliedHealthRef.current = {
+        targetKey: entry.targetKey,
+        status: entry.status,
+        checkedAt: entry.checkedAt,
+      };
 
       setTargetReconnecting(false);
 
       if (entry.status === "auth_error") {
+        clearHealthRetryTimer();
         if (entry.requiresLogin) {
           const callback = `${window.location.pathname}${window.location.search}`;
           window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
@@ -1099,6 +1144,7 @@ export default function AgentPage() {
       if (entry.status === "offline") {
         sessionListAbortRef.current?.abort();
         clearSessionRetryTimer();
+        clearHealthRetryTimer();
         setSessionsLoading(false);
         setSidebarError(null);
         setTargetStatus("offline");
@@ -1109,7 +1155,7 @@ export default function AgentPage() {
           healthRetryTimerRef.current = null;
           if (targetEpochRef.current !== epoch) return;
           if (typeof document !== "undefined" && document.hidden) return;
-          void runTargetBootstrap(target, epoch, {
+          void runTargetBootstrapRef.current?.(target, epoch, {
             quiet: true,
             forceReloadSessions: true,
           });
@@ -1118,18 +1164,20 @@ export default function AgentPage() {
       }
 
       // Target is online!
+      clearHealthRetryTimer();
+      const wasOffline = targetStatusRef.current !== "online";
       setCapabilities(entry.capabilities ?? null);
       setTargetStatus("online");
       setTargetError(null);
 
       // Refresh model catalog without blocking session recovery.
-      if (modelsLoadedEpochRef.current !== epoch) {
+      if (modelsLoadedEpochRef.current !== epoch || wasOffline) {
         void refreshModels(target, epoch);
       }
 
       const needsSessionLoad =
         sessionsLoadedEpochRef.current !== epoch ||
-        (options?.forceReloadSessions && !sessionListAbortRef.current);
+        (wasOffline && options?.forceReloadSessions && !sessionListAbortRef.current);
       if (needsSessionLoad && !sessionListAbortRef.current) {
         void loadSessions(false, sessionQueryRef.current, {
           retryAttempt: 0,
@@ -1137,7 +1185,7 @@ export default function AgentPage() {
           targetOverride: target,
         });
       }
-      if (activeSessionIdRef.current) {
+      if (wasOffline && activeSessionIdRef.current) {
         void refreshPendingQuestions(activeSessionIdRef.current);
       }
     },
@@ -1149,6 +1197,50 @@ export default function AgentPage() {
       refreshPendingQuestions,
     ],
   );
+
+  const runTargetBootstrap = useCallback(
+    async (
+      target: TukaTarget,
+      epoch: number,
+      options?: { quiet?: boolean; forceReloadSessions?: boolean },
+    ) => {
+      clearHealthRetryTimer();
+      targetProbeAbortRef.current?.abort();
+      const abortController = new AbortController();
+      targetProbeAbortRef.current = abortController;
+
+      if (!options?.quiet) {
+        setTargetStatus("checking");
+        setTargetError(null);
+      } else if (targetStatusRef.current === "offline") {
+        setTargetReconnecting(true);
+      }
+
+      try {
+        const entry = await probeAndCacheTargetHealth(target, {
+          signal: abortController.signal,
+          timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+          markChecking: !options?.quiet,
+        });
+
+        if (
+          !entry ||
+          abortController.signal.aborted ||
+          targetEpochRef.current !== epoch
+        ) {
+          return;
+        }
+
+        applyTargetHealthEntry(target, epoch, entry, options);
+      } finally {
+        if (targetProbeAbortRef.current === abortController) {
+          targetProbeAbortRef.current = null;
+        }
+      }
+    },
+    [applyTargetHealthEntry, clearHealthRetryTimer],
+  );
+  runTargetBootstrapRef.current = runTargetBootstrap;
 
   bootstrapTargetRef.current = (options) => {
     void runTargetBootstrap(
@@ -1201,6 +1293,8 @@ export default function AgentPage() {
     prevTargetKeyRef.current = targetKey;
 
     const epoch = ++targetEpochRef.current;
+    targetConnectStartedAtRef.current = Date.now();
+    lastAppliedHealthRef.current = null;
     sessionsLoadedEpochRef.current = -1;
     modelsLoadedEpochRef.current = -1;
     clearSessionRetryTimer();
@@ -1307,27 +1401,138 @@ export default function AgentPage() {
     });
   }, [applyDefaultModelSync, targetsHydrated]);
 
-  // Immediately probe recovery and refresh default model when browser regains network or tab returns to foreground.
+  // Sync shared target health cache updates (e.g., from Target Manager modal refresh).
+  useEffect(() => {
+    if (!targetsHydrated) return;
+    return subscribeTargetHealthChange(() => {
+      const target = activeTargetRef.current;
+      const entry = getCachedTargetHealth(target);
+      if (!entry || entry.status === "checking" || entry.status === "unknown") {
+        return;
+      }
+      if (
+        entry.checkedAt !== null &&
+        entry.checkedAt < targetConnectStartedAtRef.current
+      ) {
+        return;
+      }
+      applyTargetHealthEntry(target, targetEpochRef.current, entry, {
+        forceReloadSessions: true,
+      });
+    });
+  }, [applyTargetHealthEntry, targetsHydrated]);
+
+  // Periodic quiet heartbeat while active target is online and page is visible.
+  useEffect(() => {
+    if (!targetsHydrated || targetStatus !== "online") return;
+    let timerId: number | null = null;
+    let cancelled = false;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (cancelled || targetStatusRef.current !== "online") return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      const target = activeTargetRef.current;
+      const cached = getCachedTargetHealth(target);
+      const waitMs = nextOnlineHealthCheckDelayMs(
+        cached?.checkedAt,
+        Date.now(),
+        ONLINE_HEALTH_CHECK_INTERVAL_MS,
+      );
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (cancelled || targetStatusRef.current !== "online") return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        const currentTarget = activeTargetRef.current;
+        const currentCached = getCachedTargetHealth(currentTarget);
+        if (
+          !targetProbeAbortRef.current &&
+          shouldRefreshOnlineHealth(
+            currentCached?.checkedAt,
+            Date.now(),
+            ONLINE_HEALTH_CHECK_INTERVAL_MS,
+          )
+        ) {
+          void runTargetBootstrap(currentTarget, targetEpochRef.current, {
+            quiet: true,
+            forceReloadSessions: false,
+          }).finally(() => {
+            if (!cancelled) scheduleNext();
+          });
+          return;
+        }
+        scheduleNext();
+      }, waitMs);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [
+    activeTarget.id,
+    activeTarget.baseUrl,
+    activeTarget.token,
+    activeTarget.connectionMode,
+    targetStatus,
+    targetsHydrated,
+    runTargetBootstrap,
+  ]);
+
+  // Immediately probe recovery and verify online health when browser regains network or tab returns to foreground.
   useEffect(() => {
     if (!targetsHydrated) return;
     const triggerRecoveryIfNeeded = () => {
       if (typeof document !== "undefined" && document.hidden) return;
+      const target = activeTargetRef.current;
+      const epoch = targetEpochRef.current;
       if (targetStatusRef.current === "offline") {
-        void runTargetBootstrap(
-          activeTargetRef.current,
-          targetEpochRef.current,
-          { quiet: true, forceReloadSessions: true },
-        );
+        void runTargetBootstrap(target, epoch, {
+          quiet: true,
+          forceReloadSessions: true,
+        });
       } else if (targetStatusRef.current === "online") {
-        void refreshModels(activeTargetRef.current, targetEpochRef.current);
+        const cached = getCachedTargetHealth(target);
         if (
-          sessionsLoadedEpochRef.current !== targetEpochRef.current &&
+          !targetProbeAbortRef.current &&
+          shouldRefreshOnlineHealth(
+            cached?.checkedAt,
+            Date.now(),
+            FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+          )
+        ) {
+          void runTargetBootstrap(target, epoch, {
+            quiet: true,
+            forceReloadSessions: false,
+          });
+        }
+        void refreshModels(target, epoch);
+        if (
+          sessionsLoadedEpochRef.current !== epoch &&
           !sessionListAbortRef.current
         ) {
           void loadSessions(false, sessionQueryRef.current, {
             retryAttempt: 0,
-            expectedEpoch: targetEpochRef.current,
-            targetOverride: activeTargetRef.current,
+            expectedEpoch: epoch,
+            targetOverride: target,
           });
         }
       }
@@ -1465,6 +1670,7 @@ export default function AgentPage() {
             },
             controller.signal,
             {
+              idleTimeoutMs: GLOBAL_SSE_IDLE_TIMEOUT_MS,
               onOpen: () => {
                 consecutiveErrors = 0;
                 backoffMs = 1000;
@@ -1480,11 +1686,20 @@ export default function AgentPage() {
             },
           );
           backoffMs = 1000;
+          if (!controller.signal.aborted) {
+            await new Promise((resolve) => window.setTimeout(resolve, 1_500));
+          }
         } catch (error) {
           if (controller.signal.aborted) break;
           consecutiveErrors += 1;
           const status = (error as { status?: number })?.status;
-          if (status === 401 || status === 403 || consecutiveErrors >= 2) {
+          if (
+            (status === 401 ||
+              status === 403 ||
+              isConnectivityFailure(error, status) ||
+              consecutiveErrors >= 2) &&
+            !targetProbeAbortRef.current
+          ) {
             bootstrapTargetRef.current?.({
               quiet: true,
               forceReloadSessions: false,
@@ -2657,6 +2872,7 @@ export default function AgentPage() {
       let completedSuccessfully = false;
       let needsRecovery = false;
 
+      let httpStatus: number | undefined;
       try {
         const response = await tukaFetch(activeTargetRef.current, "run_sse", {
           method: "POST",
@@ -2667,6 +2883,7 @@ export default function AgentPage() {
           body: serializedPayload,
           signal: controller.signal,
         });
+        httpStatus = response.status;
 
         if (!response.ok) throw new Error(await responseError(response));
         streamAccepted = true;
@@ -2738,6 +2955,18 @@ export default function AgentPage() {
           }));
           if (streamAccepted && run.sessionId) {
             needsRecovery = true;
+          }
+          if (
+            !streamAccepted &&
+            (httpStatus === 401 ||
+              httpStatus === 403 ||
+              isConnectivityFailure(error, httpStatus)) &&
+            !targetProbeAbortRef.current
+          ) {
+            bootstrapTargetRef.current?.({
+              quiet: true,
+              forceReloadSessions: false,
+            });
           }
           updateConversationView(run.key, (current) => ({
             ...current,

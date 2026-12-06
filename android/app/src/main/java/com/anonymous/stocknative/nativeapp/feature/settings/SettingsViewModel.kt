@@ -5,11 +5,14 @@ import androidx.lifecycle.viewModelScope
 import com.anonymous.stocknative.nativeapp.core.agent.AGENT_MODEL_DEEPSEEK
 import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
 import com.anonymous.stocknative.nativeapp.core.agent.BUILTIN_TUKA_TARGET_ID
+import com.anonymous.stocknative.nativeapp.core.agent.FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetHealth
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
+import com.anonymous.stocknative.nativeapp.core.agent.shouldRefreshOnlineHealth
+import com.anonymous.stocknative.nativeapp.core.agent.tukaTargetHealthKey
 import com.anonymous.stocknative.nativeapp.core.data.AppPreferences
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.data.AuthState
@@ -74,6 +77,7 @@ class SettingsViewModel(
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
     private var lastTargetSignature: String = ""
+    private var targetRefreshStartedAtMs: Long = 0L
     private var targetHealthJob: Job? = null
     private var modelLoadJob: Job? = null
     private var feishuLoadJob: Job? = null
@@ -83,6 +87,17 @@ class SettingsViewModel(
         viewModelScope.launch {
             agentRepository.targetHealth.collect { healthMap ->
                 _uiState.update { it.copy(targetHealthById = healthMap) }
+                val active = targetStore.currentTarget()
+                val expectedSig = lastTargetSignature
+                if (expectedSig.isEmpty()) return@collect
+                if (active.usesMobileSessionAuth && authManager.state.value.loading) return@collect
+                val activeHealth = healthMap[active.id]
+                    ?.takeIf { it.targetKey == tukaTargetHealthKey(active) }
+                    ?: return@collect
+                if (activeHealth.state == TukaConnectionState.CHECKING) return@collect
+                val checkedAt = activeHealth.checkedAtMs
+                if (checkedAt != null && checkedAt < targetRefreshStartedAtMs) return@collect
+                applyTargetHealth(activeHealth, expectedSig)
             }
         }
         viewModelScope.launch {
@@ -116,6 +131,21 @@ class SettingsViewModel(
         }
     }
 
+    private fun applyTargetHealth(health: TukaTargetHealth, expectedSig: String) {
+        if (lastTargetSignature != expectedSig) return
+        val wasOnline = _uiState.value.targetConnectionState == TukaConnectionState.ONLINE
+        _uiState.update {
+            it.copy(
+                targetConnectionState = health.state,
+                targetConnectionMessage = health.message,
+            )
+        }
+        if (health.state == TukaConnectionState.ONLINE && !wasOnline) {
+            loadDefaultModel(force = true)
+            loadFeishuBind(force = true)
+        }
+    }
+
     private fun refreshActiveTarget(
         target: TukaTarget,
         authState: AuthState,
@@ -124,6 +154,7 @@ class SettingsViewModel(
         targetHealthJob?.cancel()
         modelLoadJob?.cancel()
         feishuLoadJob?.cancel()
+        targetRefreshStartedAtMs = System.currentTimeMillis()
         val awaitingAuth = target.usesMobileSessionAuth && authState.loading
         val needsLogin = target.usesMobileSessionAuth && !authState.loading && !isLoggedIn(authState)
         val accessible = target.isConfigured && !awaitingAuth && !needsLogin
@@ -159,17 +190,26 @@ class SettingsViewModel(
             } catch (cancel: CancellationException) {
                 throw cancel
             }
-            if (lastTargetSignature != expectedSig) return@launch
-            _uiState.update {
-                it.copy(
-                    targetConnectionState = health.state,
-                    targetConnectionMessage = health.message,
-                )
+            applyTargetHealth(health, expectedSig)
+        }
+    }
+
+    fun onForeground() {
+        val target = targetStore.currentTarget()
+        val expectedSig = lastTargetSignature
+        if (expectedSig.isEmpty() || !canAccessCurrentTarget(target)) return
+        if (targetHealthJob?.isActive == true) return
+        val lastCheckedAt = agentRepository.getTargetHealth(target)?.checkedAtMs
+        if (!shouldRefreshOnlineHealth(lastCheckedAt, minAgeMs = FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS)) {
+            return
+        }
+        targetHealthJob = viewModelScope.launch {
+            val health = try {
+                agentRepository.probeTargetHealth(target, markChecking = false)
+            } catch (cancel: CancellationException) {
+                throw cancel
             }
-            if (health.state == TukaConnectionState.ONLINE) {
-                loadDefaultModel(force = true)
-                loadFeishuBind(force = true)
-            }
+            applyTargetHealth(health, expectedSig)
         }
     }
 

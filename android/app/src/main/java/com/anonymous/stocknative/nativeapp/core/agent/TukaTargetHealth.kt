@@ -31,6 +31,30 @@ fun tukaTargetHealthKey(target: TukaTarget): String =
     "${target.id}|${target.baseUrl}|${target.token}|${target.isBuiltIn}"
 
 const val MAX_AUTO_SESSION_RETRIES = 2
+const val ONLINE_HEALTH_CHECK_INTERVAL_MS = 20_000L
+const val FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS = 5_000L
+const val GLOBAL_SSE_READ_TIMEOUT_SECONDS = 55L
+
+fun shouldRefreshOnlineHealth(
+    lastCheckedAtMs: Long?,
+    nowMs: Long = System.currentTimeMillis(),
+    minAgeMs: Long = FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+): Boolean {
+    if (lastCheckedAtMs == null) return true
+    val ageMs = nowMs - lastCheckedAtMs
+    return ageMs < 0L || ageMs >= minAgeMs
+}
+
+fun nextOnlineHealthCheckDelayMs(
+    lastCheckedAtMs: Long?,
+    nowMs: Long = System.currentTimeMillis(),
+    intervalMs: Long = ONLINE_HEALTH_CHECK_INTERVAL_MS,
+): Long {
+    if (lastCheckedAtMs == null) return intervalMs
+    val ageMs = nowMs - lastCheckedAtMs
+    if (ageMs < 0L) return intervalMs
+    return (intervalMs - ageMs).coerceIn(1_000L, intervalMs)
+}
 
 fun computeHealthRetryDelayMs(consecutiveFailures: Int): Long = when {
     consecutiveFailures <= 1 -> 5_000L

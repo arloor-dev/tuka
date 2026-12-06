@@ -68,14 +68,25 @@ class AgentRepository(
         .callTimeout(10, TimeUnit.SECONDS)
         .build()
 
-    /** SSE 需要无限读取超时，单独派生一个 client。 */
+    /** SSE 需要无限读取超时，单独派生一个 client（用于 /api/chat/run_sse）。 */
     private val sseClient = httpClient.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)
         .build()
 
+    /**
+     * 全局事件流（/api/chat/events）服务端每 25s 发送 `: ping` 保活；
+     * 超过 55s 无任何字节即判定连接失效，避免远端离线/休眠导致半开 TCP 永久挂死。
+     */
+    private val globalSseClient = httpClient.newBuilder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(GLOBAL_SSE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
     private val healthRegistry = TukaTargetHealthRegistry()
     val targetHealth: StateFlow<Map<String, TukaTargetHealth>> = healthRegistry.healthByTargetId
+
+    fun getTargetHealth(target: TukaTarget): TukaTargetHealth? = healthRegistry.get(target)
 
     data class TargetSettingsUpdate(
         val targetId: String,
@@ -635,7 +646,7 @@ class AgentRepository(
             .header("Accept", "text/event-stream")
             .get()
             .build()
-        val call = sseClient.newCall(request)
+        val call = globalSseClient.newCall(request)
         val thread = Thread {
             try {
                 call.execute().use { response ->
