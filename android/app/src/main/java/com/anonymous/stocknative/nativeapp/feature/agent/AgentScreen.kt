@@ -1138,6 +1138,7 @@ private fun AgentChatContent(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1683,6 +1684,38 @@ private fun AgentChatContent(
         }
     }
 
+        val activeSubagentExecution = selectedSubagent?.let { ref ->
+            resolveSelectedSubagentExecution(ref, uiState.events, toolExecutions)
+        }
+        val activeSubagentLiveSteps = remember(
+            activeSubagentExecution,
+            uiState.activeSessionId,
+            uiState.subagentSteps,
+        ) {
+            val sid = uiState.activeSessionId.orEmpty()
+            val inv = activeSubagentExecution?.invocationId.orEmpty()
+            val cid = (activeSubagentExecution?.call?.callId ?: activeSubagentExecution?.result?.callId).orEmpty()
+            if (sid.isNotBlank() && inv.isNotBlank() && cid.isNotBlank()) {
+                uiState.subagentSteps[SubagentProgressKey(sid, inv, cid)]
+            } else {
+                null
+            }
+        }
+        SubagentDetailDrawerOverlay(
+            visible = activeSubagentExecution != null,
+            execution = activeSubagentExecution,
+            liveSteps = activeSubagentLiveSteps,
+            sessionRunning = uiState.running,
+            activeTarget = uiState.activeTarget,
+            sessionId = uiState.activeSessionId,
+            markdownRenderer = markdownRenderer,
+            onDismiss = { selectedSubagent = null },
+            onOpenGallery = { images, initialIndex ->
+                viewedImages = ImageViewerSelection(images, initialIndex)
+            },
+        )
+    }
+
     editingQueuedMessage?.let { queuedMessage ->
         val canSave = queuedMessageDraft.isNotBlank() ||
             queuedMessage.images.isNotEmpty() || queuedMessage.files.isNotEmpty()
@@ -1725,38 +1758,6 @@ private fun AgentChatContent(
                 ) {
                     Text("取消")
                 }
-            },
-        )
-    }
-
-    val activeSubagentExecution = selectedSubagent?.let { ref ->
-        resolveSelectedSubagentExecution(ref, uiState.events, toolExecutions)
-    }
-    if (activeSubagentExecution != null) {
-        val activeSubagentLiveSteps = remember(
-            activeSubagentExecution,
-            uiState.activeSessionId,
-            uiState.subagentSteps,
-        ) {
-            val sid = uiState.activeSessionId.orEmpty()
-            val inv = activeSubagentExecution.invocationId.orEmpty()
-            val cid = (activeSubagentExecution.call?.callId ?: activeSubagentExecution.result?.callId).orEmpty()
-            if (sid.isNotBlank() && inv.isNotBlank() && cid.isNotBlank()) {
-                uiState.subagentSteps[SubagentProgressKey(sid, inv, cid)]
-            } else {
-                null
-            }
-        }
-        SubagentDetailFullScreen(
-            execution = activeSubagentExecution,
-            liveSteps = activeSubagentLiveSteps,
-            sessionRunning = uiState.running,
-            activeTarget = uiState.activeTarget,
-            sessionId = uiState.activeSessionId,
-            markdownRenderer = markdownRenderer,
-            onDismiss = { selectedSubagent = null },
-            onOpenGallery = { images, initialIndex ->
-                viewedImages = ImageViewerSelection(images, initialIndex)
             },
         )
     }

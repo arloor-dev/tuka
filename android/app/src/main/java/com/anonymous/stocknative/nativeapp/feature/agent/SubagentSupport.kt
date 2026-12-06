@@ -2,34 +2,42 @@
 
 package com.anonymous.stocknative.nativeapp.feature.agent
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -41,6 +49,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -64,8 +73,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.ui.Background
@@ -73,7 +80,6 @@ import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.Card
 import com.anonymous.stocknative.nativeapp.ui.CardVariant
 import com.anonymous.stocknative.nativeapp.ui.Danger
-import com.anonymous.stocknative.nativeapp.ui.LocalStockColors
 import com.anonymous.stocknative.nativeapp.ui.Primary
 import com.anonymous.stocknative.nativeapp.ui.PrimaryContainer
 import com.anonymous.stocknative.nativeapp.ui.SpacingMd
@@ -710,8 +716,9 @@ private fun SubagentStatusPill(
 }
 
 @Composable
-internal fun SubagentDetailFullScreen(
-    execution: ToolExecution,
+internal fun SubagentDetailDrawerOverlay(
+    visible: Boolean,
+    execution: ToolExecution?,
     liveSteps: Map<Int, SubagentStep>?,
     sessionRunning: Boolean,
     activeTarget: TukaTarget,
@@ -720,123 +727,138 @@ internal fun SubagentDetailFullScreen(
     onDismiss: () -> Unit,
     onOpenGallery: (List<ViewerImage>, Int) -> Unit,
 ) {
-    val view = remember(execution, liveSteps, sessionRunning) {
-        buildSubagentExecutionView(execution, liveSteps, sessionRunning)
+    if (visible) {
+        BackHandler(onBack = onDismiss)
     }
-    val lightSystemBars = !LocalStockColors.current.isDark
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        FullScreenDialogWindow(lightSystemBars = lightSystemBars)
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Background)
-                .semantics { testTagsAsResourceId = true }
-                .testTag("agent.subagent.detail"),
+    Box(modifier = Modifier.fillMaxSize()) {
+        AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(),
+            exit = fadeOut(),
         ) {
-            SubagentDetailTopBar(
-                view = view,
-                onBack = onDismiss,
-            )
-            HorizontalDivider(color = Border)
-            Column(
+            Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .padding(SpacingMd),
-                verticalArrangement = Arrangement.spacedBy(SpacingMd),
-            ) {
-                if (view.task.isNotEmpty()) {
-                    SubagentTaskCard(task = view.task)
-                }
-                SubagentEnvironmentCard(view = view)
-                if (view.resolvedSteps.isNotEmpty()) {
-                    SubagentStepTimelineCard(
-                        steps = view.resolvedSteps,
-                        galleryImages = view.galleryImages,
-                        activeTarget = activeTarget,
-                        sessionId = sessionId,
-                        onOpenGallery = onOpenGallery,
-                    )
-                }
-                if (view.errorText != null) {
-                    SubagentErrorBanner(
-                        interrupted = view.status == SubagentStatus.INTERRUPTED,
-                        errorText = view.errorText,
-                    )
-                } else if (!view.summary.isNullOrBlank()) {
-                    SubagentSummaryCard(
-                        summary = view.summary,
-                        activeTarget = activeTarget,
-                        sessionId = sessionId,
-                        markdownRenderer = markdownRenderer,
-                        onImageClick = { url, alt ->
-                            onOpenGallery(listOf(ViewerImage(url, alt)), 0)
-                        },
-                    )
-                } else if (view.status != SubagentStatus.RUNNING) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(CardVariant)
-                            .border(1.dp, Border, RoundedCornerShape(12.dp))
-                            .padding(12.dp),
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismiss,
+                    ),
+            )
+        }
+
+        AnimatedVisibility(
+            visible = visible && execution != null,
+            enter = slideInHorizontally(initialOffsetX = { it }),
+            exit = slideOutHorizontally(targetOffsetX = { it }),
+            modifier = Modifier.align(Alignment.CenterEnd),
+        ) {
+            val currentExecution = execution ?: return@AnimatedVisibility
+            val view = remember(currentExecution, liveSteps, sessionRunning) {
+                buildSubagentExecutionView(currentExecution, liveSteps, sessionRunning)
+            }
+            BoxWithConstraints(modifier = Modifier.fillMaxHeight()) {
+                val drawerWidth = (maxWidth * 0.90f).coerceAtMost(440.dp)
+                Surface(
+                    color = Background,
+                    shadowElevation = 12.dp,
+                    modifier = Modifier
+                        .width(drawerWidth)
+                        .fillMaxHeight()
+                        .semantics { testTagsAsResourceId = true }
+                        .testTag("agent.subagent.drawer"),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
                     ) {
-                        Text(
-                            text = "执行已结束，未收到返回结果。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextMuted,
+                        SubagentDrawerHeader(
+                            view = view,
+                            onClose = onDismiss,
                         )
+                        HorizontalDivider(color = Border)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                                .padding(SpacingMd),
+                            verticalArrangement = Arrangement.spacedBy(SpacingMd),
+                        ) {
+                            if (view.task.isNotEmpty()) {
+                                SubagentTaskCard(task = view.task)
+                            }
+                            SubagentEnvironmentCard(view = view)
+                            if (view.resolvedSteps.isNotEmpty()) {
+                                SubagentStepTimelineCard(
+                                    steps = view.resolvedSteps,
+                                    galleryImages = view.galleryImages,
+                                    activeTarget = activeTarget,
+                                    sessionId = sessionId,
+                                    onOpenGallery = onOpenGallery,
+                                )
+                            }
+                            if (view.errorText != null) {
+                                SubagentErrorBanner(
+                                    interrupted = view.status == SubagentStatus.INTERRUPTED,
+                                    errorText = view.errorText,
+                                )
+                            } else if (!view.summary.isNullOrBlank()) {
+                                SubagentSummaryCard(
+                                    summary = view.summary,
+                                    activeTarget = activeTarget,
+                                    sessionId = sessionId,
+                                    markdownRenderer = markdownRenderer,
+                                    onImageClick = { url, alt ->
+                                        onOpenGallery(listOf(ViewerImage(url, alt)), 0)
+                                    },
+                                )
+                            } else if (view.status != SubagentStatus.RUNNING) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(CardVariant)
+                                        .border(1.dp, Border, RoundedCornerShape(12.dp))
+                                        .padding(12.dp),
+                                ) {
+                                    Text(
+                                        text = "执行已结束，未收到返回结果。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextMuted,
+                                    )
+                                }
+                            }
+                            if (view.remainingScreenshots.isNotEmpty()) {
+                                SubagentScreenshotsGalleryCard(
+                                    screenshots = view.remainingScreenshots,
+                                    galleryImages = view.galleryImages,
+                                    activeTarget = activeTarget,
+                                    sessionId = sessionId,
+                                    onOpenGallery = onOpenGallery,
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(SpacingSm))
+                        }
                     }
                 }
-                if (view.remainingScreenshots.isNotEmpty()) {
-                    SubagentScreenshotsGalleryCard(
-                        screenshots = view.remainingScreenshots,
-                        galleryImages = view.galleryImages,
-                        activeTarget = activeTarget,
-                        sessionId = sessionId,
-                        onOpenGallery = onOpenGallery,
-                    )
-                }
-                Spacer(modifier = Modifier.height(SpacingSm))
             }
         }
     }
 }
 
 @Composable
-private fun SubagentDetailTopBar(
+private fun SubagentDrawerHeader(
     view: SubagentExecutionView,
-    onBack: () -> Unit,
+    onClose: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(Card)
-            .statusBarsPadding()
-            .padding(start = 4.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        IconButton(
-            onClick = onBack,
-            modifier = Modifier
-                .semantics { testTagsAsResourceId = true }
-                .testTag("agent.subagent.detail.back"),
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "返回对话",
-                tint = TextPrimary,
-            )
-        }
         Box(
             modifier = Modifier
                 .size(28.dp)
@@ -851,25 +873,43 @@ private fun SubagentDetailTopBar(
                 modifier = Modifier.size(16.dp),
             )
         }
-        Text(
-            text = view.title,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        SubagentStatusPill(status = view.status, label = view.statusLabel)
-        view.stepsCount?.let { count ->
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Text(
-                text = "$count 步",
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSubtle,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(CardVariant)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                text = view.title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            SubagentStatusPill(status = view.status, label = view.statusLabel)
+            view.stepsCount?.let { count ->
+                Text(
+                    text = "$count 步",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSubtle,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CardVariant)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+        }
+        IconButton(
+            onClick = onClose,
+            modifier = Modifier
+                .semantics { testTagsAsResourceId = true }
+                .testTag("agent.subagent.drawer.close"),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "关闭子代理详情",
+                tint = TextMuted,
             )
         }
     }
