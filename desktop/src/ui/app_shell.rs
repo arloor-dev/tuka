@@ -3548,60 +3548,6 @@ impl TukaApp {
         cx.notify();
     }
 
-    fn open_edge_extensions_page(&mut self, cx: &mut Context<Self>) {
-        let opened = {
-            #[cfg(target_os = "windows")]
-            {
-                let mut candidates: Vec<PathBuf> = Vec::new();
-                for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-                    if let Ok(base) = std::env::var(env_key) {
-                        if !base.trim().is_empty() {
-                            candidates.push(
-                                PathBuf::from(base)
-                                    .join("Microsoft")
-                                    .join("Edge")
-                                    .join("Application")
-                                    .join("msedge.exe"),
-                            );
-                        }
-                    }
-                }
-                let exe = candidates
-                    .into_iter()
-                    .find(|p| p.is_file())
-                    .unwrap_or_else(|| PathBuf::from("msedge.exe"));
-                std::process::Command::new(exe)
-                    .arg("edge://extensions")
-                    .spawn()
-                    .is_ok()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                std::process::Command::new("open")
-                    .args(["-a", "Microsoft Edge", "edge://extensions"])
-                    .spawn()
-                    .is_ok()
-            }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            {
-                std::process::Command::new("microsoft-edge")
-                    .arg("edge://extensions")
-                    .spawn()
-                    .is_ok()
-            }
-        };
-        if opened {
-            self.set_banner("已打开 Edge 扩展管理页", false, cx);
-        } else {
-            cx.write_to_clipboard(ClipboardItem::new_string("edge://extensions".into()));
-            self.set_banner(
-                "未检测到 Edge，已复制 edge://extensions，请在浏览器地址栏粘贴打开",
-                false,
-                cx,
-            );
-        }
-    }
-
     fn open_in_finder(&self, path: String) {
         #[cfg(target_os = "macos")]
         {
@@ -10779,7 +10725,6 @@ impl TukaApp {
                     self.browser_bridge_status_unavailable,
                     cx,
                     |this, dir, _, _| this.open_in_finder(dir),
-                    |this, _, cx| this.open_edge_extensions_page(cx),
                     |this, text, label, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         this.set_banner(label, false, cx);

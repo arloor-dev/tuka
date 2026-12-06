@@ -2308,7 +2308,6 @@ pub fn render_browser_panel<T: 'static>(
     bridge_status_unavailable: bool,
     cx: &mut Context<T>,
     on_open_dir: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
-    on_open_edge_extensions: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -2390,6 +2389,47 @@ pub fn render_browser_panel<T: 'static>(
         .child(Icon::new(IconName::Layers).small().text_color(theme.primary))
         .into_any_element();
 
+    let on_copy_edge = on_copy_text.clone();
+    let on_copy_chrome = on_copy_text.clone();
+    let step1_extra = h_flex()
+        .gap_2()
+        .flex_wrap()
+        .child(
+            Button::new("copy-edge-extensions-url")
+                .accessibility_id("tuka.settings.browser.copy-edge-url")
+                .primary()
+                .small()
+                .icon(Icon::new(IconName::Copy).xsmall())
+                .label("复制 edge://extensions")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_copy_edge(
+                        this,
+                        "edge://extensions".into(),
+                        "已复制 edge://extensions，请在 Edge 地址栏粘贴并回车".into(),
+                        window,
+                        cx,
+                    )
+                })),
+        )
+        .child(
+            Button::new("copy-chrome-extensions-url")
+                .accessibility_id("tuka.settings.browser.copy-chrome-url")
+                .secondary()
+                .small()
+                .icon(Icon::new(IconName::Copy).xsmall())
+                .label("复制 chrome://extensions")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_copy_chrome(
+                        this,
+                        "chrome://extensions".into(),
+                        "已复制 chrome://extensions，请在 Chrome 地址栏粘贴并回车".into(),
+                        window,
+                        cx,
+                    )
+                })),
+        )
+        .into_any_element();
+
     let mut card = render_section_card_with_header(
         "browser.bridge",
         "Tuka Browser Bridge 浏览器扩展",
@@ -2402,13 +2442,20 @@ pub fn render_browser_panel<T: 'static>(
         a11y_status("browser-bridge-status-hint", status_hint, status_hint)
             .text_xs()
             .text_color(theme.muted_foreground),
-    );
+    )
+    .child(render_guide_step(
+        "1",
+        "在浏览器中打开扩展管理页并开启「开发人员模式」",
+        "浏览器出于安全策略限制外部直接跳转内部页面，请复制地址并在浏览器地址栏粘贴回车。",
+        Some(step1_extra),
+        cx,
+    ));
 
     if !ext_dir.is_empty() {
         let open_dir_val = ext_dir.clone();
         let copy_dir_val = ext_dir.clone();
-        let on_copy_path = on_copy_text.clone();
-        let step1_extra = v_flex()
+        let on_copy_path = on_copy_text;
+        let step2_extra = v_flex()
             .gap_2()
             .child(render_copyable_path_box(
                 "browser-ext-dir-path",
@@ -2462,10 +2509,10 @@ pub fn render_browser_panel<T: 'static>(
             .into_any_element();
 
         card = card.child(render_guide_step(
-            "1",
-            "复制扩展目录路径",
-            "扩展文件与本地令牌已自动生成到下方目录，点击复制路径（请勿删除该目录）。",
-            Some(step1_extra),
+            "2",
+            "加载解压缩的扩展并选择下方目录",
+            "点击浏览器中的「加载解压缩的扩展」（Chrome 为「加载已解压的扩展程序」），粘贴路径选择该目录即可（请勿删除该目录）。",
+            Some(step2_extra),
             cx,
         ));
     } else {
@@ -2477,55 +2524,12 @@ pub fn render_browser_panel<T: 'static>(
         );
     }
 
-    let on_copy_edge = on_copy_text;
-    let step2_extra = h_flex()
-        .gap_2()
-        .flex_wrap()
-        .child(
-            Button::new("open-edge-extensions-btn")
-                .accessibility_id("tuka.settings.browser.open-edge-extensions")
-                .accessibility_label("打开 Edge 扩展管理页")
-                .primary()
-                .small()
-                .icon(Icon::new(IconName::ExternalLink).xsmall())
-                .label("打开 Edge 扩展页")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_open_edge_extensions(this, window, cx)
-                })),
-        )
-        .child(
-            Button::new("copy-edge-extensions-url")
-                .accessibility_id("tuka.settings.browser.copy-edge-url")
-                .secondary()
-                .small()
-                .icon(Icon::new(IconName::Copy).xsmall())
-                .label("复制 edge://extensions")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_copy_edge(
-                        this,
-                        "edge://extensions".into(),
-                        "已复制 edge://extensions，请在浏览器地址栏粘贴打开".into(),
-                        window,
-                        cx,
-                    )
-                })),
-        )
-        .into_any_element();
-
-    card = card
-        .child(render_guide_step(
-            "2",
-            "打开 Edge 扩展管理页并加载解压缩的扩展",
-            "开启「开发人员模式」→ 点击「加载解压缩的扩展」并粘贴上一步路径即可（Chrome 请打开 chrome://extensions）。",
-            Some(step2_extra),
-            cx,
-        ))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("提示：发行版已内置 agent-browser；升级 Tuka 后在扩展页点击「重新加载」即可同步最新扩展。"),
-        );
+    card = card.child(
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("提示：发行版已内置 agent-browser；升级 Tuka 后在扩展页点击「重新加载」即可同步最新扩展。"),
+    );
 
     v_flex()
         .w_full()
