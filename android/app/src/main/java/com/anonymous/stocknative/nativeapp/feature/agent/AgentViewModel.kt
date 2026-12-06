@@ -23,6 +23,8 @@ import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
 import com.anonymous.stocknative.nativeapp.core.agent.agentDocumentMimeType
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSupportsFiles
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSupportsImages
+import com.anonymous.stocknative.nativeapp.core.data.AuthManager
+import com.anonymous.stocknative.nativeapp.core.data.AuthState
 import com.anonymous.stocknative.nativeapp.core.network.ApiException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -37,6 +39,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -67,6 +70,8 @@ data class AgentUiState(
     val targets: List<TukaTarget> = emptyList(),
     val connectionState: TukaConnectionState = TukaConnectionState.CHECKING,
     val connectionMessage: String? = null,
+    val authRestoring: Boolean = false,
+    val requiresLogin: Boolean = false,
     val capabilities: TukaCapabilitiesResponse? = null,
     val sessions: List<ChatSession> = emptyList(),
     val sessionsLoading: Boolean = true,
@@ -229,6 +234,7 @@ private fun sessionIdFromKey(key: String): String? =
  * - `ask_user` 人机协同提问（全局 SSE + 工具触发 + `run_events`/`getSession` 三通道同步）
  */
 class AgentViewModel(
+    private val authManager: AuthManager,
     private val targetStore: TukaTargetStore,
     private val agentRepository: AgentRepository,
     private val keepAlive: AgentStreamKeepAlive,
@@ -268,7 +274,9 @@ class AgentViewModel(
 
     init {
         viewModelScope.launch {
-            targetStore.state.collect { targetState ->
+            combine(targetStore.state, authManager.state) { targetState, authState ->
+                targetState to authState
+            }.collect { (targetState, authState) ->
                 val active = targetState.activeTarget
                 _uiState.update {
                     it.copy(
@@ -276,17 +284,36 @@ class AgentViewModel(
                         targets = targetState.targets,
                     )
                 }
-                val signature = "${active.id}|${active.baseUrl}|${active.token}"
+                val signature = targetSignature(active, authState)
                 if (signature != lastTargetSignature) {
                     lastTargetSignature = signature
-                    connectToTarget(active)
+                    connectToTarget(active, authState, signature)
                 }
             }
         }
     }
 
+    private fun isLoggedIn(authState: AuthState = authManager.state.value): Boolean =
+        !authState.token.isNullOrBlank() && authState.user != null
+
+    private fun targetSignature(target: TukaTarget, authState: AuthState): String =
+        if (target.usesMobileSessionAuth) {
+            val authPart = when {
+                authState.loading -> "loading"
+                isLoggedIn(authState) -> "user:${authState.user?.id}"
+                else -> "anonymous"
+            }
+            "${target.id}|${target.baseUrl}|$authPart"
+        } else {
+            "${target.id}|${target.baseUrl}|${target.token}"
+        }
+
     fun retryConnection() {
-        connectToTarget(targetStore.currentTarget())
+        val target = targetStore.currentTarget()
+        val authState = authManager.state.value
+        val signature = targetSignature(target, authState)
+        lastTargetSignature = signature
+        connectToTarget(target, authState, signature)
     }
 
     fun selectTarget(targetId: String) {
@@ -346,16 +373,37 @@ class AgentViewModel(
         activeConversationKey = key
     }
 
-    private fun connectToTarget(target: TukaTarget) {
+    private fun connectToTarget(
+        target: TukaTarget,
+        authState: AuthState,
+        expectedSig: String,
+    ) {
         resetForTargetSwitch()
+        val awaitingAuthRestore = target.usesMobileSessionAuth && authState.loading
+        val needsLogin = target.usesMobileSessionAuth && !authState.loading && !isLoggedIn(authState)
+        val canConnect = target.isConfigured && !awaitingAuthRestore && !needsLogin
+        val initialConnectionState = when {
+            awaitingAuthRestore -> TukaConnectionState.CHECKING
+            needsLogin -> TukaConnectionState.AUTH_ERROR
+            !target.isConfigured -> TukaConnectionState.OFFLINE
+            else -> TukaConnectionState.CHECKING
+        }
+        val initialMessage = when {
+            awaitingAuthRestore -> null
+            needsLogin -> "请先登录账号后再使用云端默认 Tuka"
+            !target.isConfigured -> "尚未配置有效的 Tuka 地址或 Token"
+            else -> null
+        }
         _uiState.update {
             it.copy(
                 activeTarget = target,
-                connectionState = if (target.isConfigured) TukaConnectionState.CHECKING else TukaConnectionState.OFFLINE,
-                connectionMessage = if (target.isConfigured) null else "尚未配置有效的 Tuka 地址或 Token",
+                connectionState = initialConnectionState,
+                connectionMessage = initialMessage,
+                authRestoring = awaitingAuthRestore,
+                requiresLogin = needsLogin,
                 capabilities = null,
                 sessions = emptyList(),
-                sessionsLoading = target.isConfigured,
+                sessionsLoading = canConnect || awaitingAuthRestore,
                 sessionsLoadingMore = false,
                 sessionsHasMore = false,
                 sidebarError = null,
@@ -375,7 +423,7 @@ class AgentViewModel(
                 availableModels = listOf(AGENT_MODEL_DEEPSEEK),
                 modelInfos = emptyList(),
                 modelSettingsLoading = false,
-                modelSettingsInitialized = false,
+                modelSettingsInitialized = !canConnect && !awaitingAuthRestore,
                 modelSettingsError = null,
                 pendingImages = emptyList(),
                 pendingFiles = emptyList(),
@@ -384,9 +432,8 @@ class AgentViewModel(
                 subagentSteps = emptyMap(),
             )
         }
-        if (!target.isConfigured) return
+        if (!canConnect) return
 
-        val expectedSig = "${target.id}|${target.baseUrl}|${target.token}"
         targetConnectJob = viewModelScope.launch {
             runCatching { agentRepository.getCapabilities() }
                 .onSuccess { caps ->
@@ -395,6 +442,8 @@ class AgentViewModel(
                         it.copy(
                             connectionState = TukaConnectionState.ONLINE,
                             connectionMessage = null,
+                            authRestoring = false,
+                            requiresLogin = false,
                             capabilities = caps,
                         )
                     }
@@ -406,10 +455,20 @@ class AgentViewModel(
                 .onFailure { error ->
                     if (lastTargetSignature != expectedSig) return@onFailure
                     val isAuth = (error as? ApiException)?.statusCode == 401
+                    val loginInvalid = isAuth && target.usesMobileSessionAuth
+                    if (loginInvalid) {
+                        authManager.restoreSession()
+                    }
                     _uiState.update {
                         it.copy(
                             connectionState = if (isAuth) TukaConnectionState.AUTH_ERROR else TukaConnectionState.OFFLINE,
-                            connectionMessage = error.message ?: "无法连接到 Tuka",
+                            connectionMessage = if (loginInvalid) {
+                                error.message ?: "登录状态已失效，请重新登录后使用云端默认 Tuka"
+                            } else {
+                                error.message ?: "无法连接到 Tuka"
+                            },
+                            authRestoring = false,
+                            requiresLogin = loginInvalid,
                             sessionsLoading = false,
                             modelSettingsInitialized = true,
                         )
@@ -1613,7 +1672,15 @@ class AgentViewModel(
         syncJobs.remove(key)?.cancel()
     }
 
-    private fun hasTargetConfigured(): Boolean = targetStore.currentTarget().isConfigured
+    private fun hasTargetConfigured(): Boolean {
+        val target = targetStore.currentTarget()
+        if (!target.isConfigured) return false
+        if (target.usesMobileSessionAuth) {
+            val auth = authManager.state.value
+            return !auth.loading && isLoggedIn(auth)
+        }
+        return true
+    }
 
     private fun newLocalId(): String = "local-${++localEventSeq}"
 

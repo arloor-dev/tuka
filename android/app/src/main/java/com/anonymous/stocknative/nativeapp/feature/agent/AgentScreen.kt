@@ -176,6 +176,8 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentQuestionAnswer
 import com.anonymous.stocknative.nativeapp.core.agent.AgentUsage
 import com.anonymous.stocknative.nativeapp.core.agent.HostedToolKind
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
+import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
+import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolKind
 import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolStatusFailed
 import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolStatusLabel
@@ -194,6 +196,7 @@ import com.anonymous.stocknative.nativeapp.ui.Card
 import com.anonymous.stocknative.nativeapp.ui.CardVariant
 import com.anonymous.stocknative.nativeapp.ui.Danger
 import com.anonymous.stocknative.nativeapp.ui.LoadingState
+import com.anonymous.stocknative.nativeapp.ui.LoginCard
 import com.anonymous.stocknative.nativeapp.ui.NoticeBanner
 import com.anonymous.stocknative.nativeapp.ui.PageHorizontalPadding
 import com.anonymous.stocknative.nativeapp.ui.Primary
@@ -322,10 +325,12 @@ fun AgentDrawerSheetContent(
 @Composable
 fun AgentScreen(
     viewModel: AgentViewModel,
+    authManager: AuthManager,
     attachmentDownloader: AgentAttachmentDownloader,
     onOpenDrawer: () -> Unit = {},
 ) {
     val uiState by viewModel.uiState.collectState()
+    val authState by authManager.state.collectState()
     val scope = rememberCoroutineScope()
     var targetManagerOpen by remember { mutableStateOf(false) }
 
@@ -447,6 +452,8 @@ fun AgentScreen(
 
     AgentChatContent(
         uiState = uiState,
+        authenticating = authState.authenticating,
+        onLogin = { username, password -> authManager.login(username, password) },
         onOpenDrawer = onOpenDrawer,
         onOpenTargetManager = { targetManagerOpen = true },
         onRetryConnection = viewModel::retryConnection,
@@ -959,6 +966,8 @@ private fun SessionSourceBadge(label: String) {
 @Composable
 private fun AgentChatContent(
     uiState: AgentUiState,
+    authenticating: Boolean,
+    onLogin: suspend (String, String) -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenTargetManager: () -> Unit,
     onRetryConnection: () -> Unit,
@@ -1224,7 +1233,12 @@ private fun AgentChatContent(
             }
         }
 
-        if (uiState.connectionState == TukaConnectionState.OFFLINE || uiState.connectionState == TukaConnectionState.AUTH_ERROR) {
+        val blockingForLogin = uiState.activeTarget.usesMobileSessionAuth &&
+            (uiState.authRestoring || uiState.requiresLogin)
+
+        if (!blockingForLogin &&
+            (uiState.connectionState == TukaConnectionState.OFFLINE || uiState.connectionState == TukaConnectionState.AUTH_ERROR)
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1233,7 +1247,8 @@ private fun AgentChatContent(
                 horizontalArrangement = Arrangement.spacedBy(SpacingXs),
             ) {
                 NoticeBanner(
-                    text = uiState.connectionMessage ?: "无法连接到 Tuka（${uiState.activeTarget.baseUrl}）",
+                    text = uiState.connectionMessage
+                        ?: "无法连接到 Tuka（${displayTukaTargetEndpoint(uiState.activeTarget)}）",
                     tone = BannerTone.Error,
                     modifier = Modifier.weight(1f),
                 )
@@ -1253,6 +1268,39 @@ private fun AgentChatContent(
                 }
             }
             when {
+                uiState.activeTarget.usesMobileSessionAuth && uiState.authRestoring -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(PageHorizontalPadding),
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        LoadingState("正在验证登录状态…")
+                    }
+                }
+                uiState.activeTarget.usesMobileSessionAuth && uiState.requiresLogin -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(PageHorizontalPadding),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        LoginCard(
+                            authenticating = authenticating,
+                            error = null,
+                            onLogin = onLogin,
+                        )
+                        Spacer(modifier = Modifier.height(SpacingSm))
+                        Text(
+                            text = "默认云端 Tuka 需登录账号后使用；也可点击上方目标标签切换自定义 Tuka 实例。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSubtle,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
                 uiState.conversationLoading -> {
                     Column(
                         modifier = Modifier
@@ -1485,6 +1533,7 @@ private fun AgentChatContent(
                 onDismiss = onDismissQuestion,
             )
         }
+        if (!blockingForLogin) {
         val canSend = (input.isNotBlank() || uiState.pendingImages.isNotEmpty() || uiState.pendingFiles.isNotEmpty()) &&
             !uiState.conversationLoading && uiState.imageUploadsInProgress == 0
         val composerShape = RoundedCornerShape(24.dp)
@@ -1680,6 +1729,7 @@ private fun AgentChatContent(
                     )
                 }
             }
+        }
         }
     }
 

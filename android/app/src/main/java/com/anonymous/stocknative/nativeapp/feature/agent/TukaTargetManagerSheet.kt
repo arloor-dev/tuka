@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
+import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
 import com.anonymous.stocknative.nativeapp.core.agent.parseTukaConnectUri
 import com.anonymous.stocknative.nativeapp.ui.BannerTone
 import com.anonymous.stocknative.nativeapp.ui.Border
@@ -123,7 +124,7 @@ fun TukaTargetManagerSheet(
                         color = TextPrimary,
                     )
                     Text(
-                        text = "默认连接云端无头 Tuka，也可切换到本机或局域网 Tuka 实例",
+                        text = "默认云端目标经登录态服务端代理连接，也可添加桌面端或局域网直连 Tuka 实例",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted,
                     )
@@ -206,28 +207,28 @@ fun TukaTargetManagerSheet(
                                 }
                             }
                             Text(
-                                text = target.baseUrl,
+                                text = displayTukaTargetEndpoint(target),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSubtle,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        IconButton(
-                            onClick = {
-                                editingTarget = target
-                                editorOpen = true
-                            },
-                            modifier = Modifier.size(34.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = "编辑目标",
-                                tint = TextMuted,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
                         if (!target.isBuiltIn) {
+                            IconButton(
+                                onClick = {
+                                    editingTarget = target
+                                    editorOpen = true
+                                },
+                                modifier = Modifier.size(34.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "编辑目标",
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                             IconButton(
                                 onClick = { deleteConfirmTarget = target },
                                 modifier = Modifier.size(34.dp),

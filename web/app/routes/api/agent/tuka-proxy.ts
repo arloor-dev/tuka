@@ -29,6 +29,15 @@ function resolveUpstreamTarget(
   const headerUrl = request.headers.get("X-Tuka-Target-URL")?.trim();
   if (!headerUrl) {
     const def = getDefaultTukaTarget();
+    if (!def.token) {
+      return {
+        ok: false,
+        response: Response.json(
+          { ok: false, error: "云端默认 Tuka 凭据未配置。" },
+          { status: 503, headers: { "Cache-Control": "no-store" } },
+        ),
+      };
+    }
     return { ok: true, baseUrl: def.baseUrl, token: def.token };
   }
   let parsed: URL;

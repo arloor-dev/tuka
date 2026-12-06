@@ -99,7 +99,7 @@ export async function getAuthenticatedAgentUserId(
 
 export function agentUnauthorizedResponse(): Response {
   return Response.json(
-    { ok: false, error: "请先登录后再使用 AI 助手。" },
+    { ok: false, code: "auth_required", error: "请先登录后再使用 AI 助手。" },
     { status: 401, headers: { "Cache-Control": "no-store" } },
   );
 }

@@ -1,5 +1,6 @@
 package com.anonymous.stocknative.nativeapp.core.agent
 
+import com.anonymous.stocknative.nativeapp.core.data.SessionStore
 import com.anonymous.stocknative.nativeapp.core.network.ApiException
 import java.io.EOFException
 import java.io.IOException
@@ -28,13 +29,15 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
- * AI 助手接口仓库：直连当前选中的 Tuka 守护进程（`/api/chat/` 与 `/healthz`），
- * 不再经过 stock-mobile-api、MySQL 或 COS 媒体网关。
+ * AI 助手接口仓库：
+ * - 内置默认云端目标走 android-bff `/api/agent/tuka/...` 代理并校验移动账号登录态；
+ * - 自定义目标直连对应 Tuka 守护进程（`/api/chat/` 与 `/healthz`）。
  */
 class AgentRepository(
     httpClient: OkHttpClient,
     private val json: Json,
     private val targetStore: TukaTargetStore,
+    private val sessionStore: SessionStore,
 ) {
     private val httpClient = httpClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -49,16 +52,26 @@ class AgentRepository(
         .readTimeout(0, TimeUnit.SECONDS)
         .build()
 
+    private fun resolveBearerToken(target: TukaTarget): String {
+        if (target.usesMobileSessionAuth) {
+            return target.resolveBearerToken(sessionStore.getToken())
+                ?: throw ApiException("请先登录账号后再使用默认云端 Tuka", statusCode = 401)
+        }
+        return target.resolveBearerToken(null)
+            ?: throw ApiException("尚未配置有效的 Tuka 连接目标，请先设置地址与 Token。")
+    }
+
     private fun requireTarget(): TukaTarget {
         val target = targetStore.currentTarget()
-        if (!target.isConfigured) {
-            throw ApiException("尚未配置有效的 Tuka 连接目标，请先设置地址与 Token。")
+        if (normalizeTukaBaseUrl(target.baseUrl).isEmpty()) {
+            throw ApiException("尚未配置有效的 Tuka 连接目标，请先设置地址。")
         }
+        resolveBearerToken(target)
         return target
     }
 
     private fun Request.Builder.withTukaAuth(target: TukaTarget): Request.Builder =
-        header("Authorization", "Bearer ${target.token}")
+        header("Authorization", "Bearer ${resolveBearerToken(target)}")
 
     /** 探测指定 Tuka 目标的连通性与能力（用于新增/编辑目标时的“测试连接”）。 */
     suspend fun testTarget(baseUrl: String, token: String): TukaCapabilitiesResponse =
@@ -491,9 +504,15 @@ class AgentRepository(
 
     /** 订阅 Tuka 全局 SSE 事件流（实时接收 user_question_requested / user_question_resolved / run_started / run_finished）。 */
     fun subscribeGlobalEvents(target: TukaTarget): Flow<AgentGlobalEvent> = callbackFlow {
+        val bearer = try {
+            resolveBearerToken(target)
+        } catch (err: Throwable) {
+            close(err)
+            return@callbackFlow
+        }
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/events")
-            .withTukaAuth(target)
+            .header("Authorization", "Bearer $bearer")
             .header("Accept", "text/event-stream")
             .get()
             .build()

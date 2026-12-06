@@ -22,9 +22,28 @@ data class TukaTarget(
     val token: String,
     val isBuiltIn: Boolean = false,
 ) {
+    /** 内置云端默认目标由 android-bff 服务端代理，复用意图登录态鉴权，客户端不保存静态 daemon Token。 */
+    val usesMobileSessionAuth: Boolean
+        get() = isBuiltIn
+
     val isConfigured: Boolean
-        get() = normalizeTukaBaseUrl(baseUrl).isNotEmpty() && token.trim().length >= MIN_TUKA_TOKEN_LENGTH
+        get() = normalizeTukaBaseUrl(baseUrl).isNotEmpty() &&
+            (usesMobileSessionAuth || token.trim().length >= MIN_TUKA_TOKEN_LENGTH)
+
+    fun resolveBearerToken(sessionToken: String?): String? =
+        if (usesMobileSessionAuth) {
+            sessionToken?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            token.trim().takeIf { it.length >= MIN_TUKA_TOKEN_LENGTH }
+        }
 }
+
+fun displayTukaTargetEndpoint(target: TukaTarget): String =
+    if (target.usesMobileSessionAuth) {
+        "云端无头 Tuka（服务端代理，需登录）"
+    } else {
+        target.baseUrl.ifBlank { "未配置地址" }
+    }
 
 data class TukaTargetState(
     val targets: List<TukaTarget> = emptyList(),
@@ -99,13 +118,12 @@ fun parseTukaConnectUri(raw: String): ParsedTukaConnectUri? {
 }
 
 /**
- * 持久化管理多个 Tuka 连接目标，内置 k3s 无头 Tuka 作为默认目标。
+ * 持久化管理多个 Tuka 连接目标，内置云端无头 Tuka 作为默认目标（经 android-bff 登录态代理，不保存静态 Token）。
  */
 class TukaTargetStore(
     context: Context,
     private val json: Json,
-    defaultUrl: String,
-    defaultToken: String,
+    defaultProxyBaseUrl: String,
 ) {
     private val prefs = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -113,8 +131,9 @@ class TukaTargetStore(
     private val builtInDefault = TukaTarget(
         id = BUILTIN_TUKA_TARGET_ID,
         name = "云端 Tuka（默认）",
-        baseUrl = normalizeTukaBaseUrl(defaultUrl).ifEmpty { "https://tuke.arloor.com/tuka" },
-        token = defaultToken.trim(),
+        baseUrl = normalizeTukaBaseUrl(defaultProxyBaseUrl)
+            .ifEmpty { "https://tuke.arloor.com/mobile-api/api/agent/tuka" },
+        token = "",
         isBuiltIn = true,
     )
 
@@ -138,6 +157,7 @@ class TukaTargetStore(
         id: String? = null,
         makeActive: Boolean = true,
     ): TukaTarget {
+        require(id != BUILTIN_TUKA_TARGET_ID) { "内置云端默认目标由服务端代理托管，不可修改" }
         val normalizedUrl = normalizeTukaBaseUrl(baseUrl)
         require(normalizedUrl.isNotEmpty()) { "请输入有效的 http:// 或 https:// 地址" }
         val trimmedToken = token.trim()
@@ -222,21 +242,18 @@ class TukaTargetStore(
         val targets = ensureBuiltIn(storedTargets)
         val storedActive = prefs.getString(KEY_ACTIVE_TARGET_ID, null)
         val activeId = targets.firstOrNull { it.id == storedActive }?.id ?: BUILTIN_TUKA_TARGET_ID
-        return TukaTargetState(targets = targets, activeTargetId = activeId)
+        val initial = TukaTargetState(targets = targets, activeTargetId = activeId)
+        // 若旧版本在本地持久化过内置默认目标的静态 Token 或直连地址，启动时立即覆写清理。
+        if (storedTargets != targets) {
+            persist(initial)
+        }
+        return initial
     }
 
     private fun ensureBuiltIn(list: List<TukaTarget>): List<TukaTarget> {
-        val existing = list.firstOrNull { it.id == BUILTIN_TUKA_TARGET_ID }
-        if (existing == null) {
-            return listOf(builtInDefault) + list
-        }
-        // 如果内置默认目标尚未配置有效 token，但新构建已下发默认 token，则自动补齐。
-        val patchedBuiltIn = if (!existing.isConfigured && builtInDefault.isConfigured) {
-            builtInDefault
-        } else {
-            existing.copy(isBuiltIn = true)
-        }
-        return list.map { if (it.id == BUILTIN_TUKA_TARGET_ID) patchedBuiltIn else it }
+        val customs = list.filterNot { it.id == BUILTIN_TUKA_TARGET_ID }
+            .map { it.copy(isBuiltIn = false) }
+        return listOf(builtInDefault) + customs
     }
 
     private fun persist(state: TukaTargetState) {

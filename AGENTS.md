@@ -42,17 +42,19 @@ Desktop (desktop/)
                                                └─ 可选开启远程监听（二维码配对）
 
 Android (android/)
-  ├─ AI 助手 ──────────> 直连当前选中的 Tuka 目标（云端无头 tukad 或桌面端 tukad）
+  ├─ 默认云端 AI ──────> 经 android-bff /api/agent/tuka/* 登录态代理转发到云端无头 tukad（APK 零密钥）
+  ├─ 自定义 Tuka 目标 ──> 直连用户手动/扫码配对的桌面端或其他 tukad
   ├─ /api/mobile/* ───> android-bff/（登录、自选股、人气榜、应用更新检查）
   └─ 实时行情 ─────────> 客户端直连东方财富 / 腾讯 / 新浪，不经过任何后端
 
 Web (web/)
   ├─ 页面 + /api/stock-search ──> MySQL
-  ├─ /api/agent/tuka/* ─────────> 代理到云端无头 tukad 或用户配置的 Tuka 目标
+  ├─ /api/agent/tuka/* ─────────> 登录态代理到云端无头 tukad 或用户配置的 Tuka 目标
   └─ /api/agent/* ──────────────> 兼容代理到遗留 tuke-agent（位于 ../stock-project）
 
 Android BFF (android-bff/)
   ├─ /api/mobile/* ─────────────> MySQL（登录、自选股、人气榜）+ GitHub Releases（arloor/tuka）
+  ├─ /api/agent/tuka/* ─────────> 登录态代理到云端无头 tukad（服务端注入 TUKA_DEFAULT_TOKEN）
   └─ /api/agent/* ──────────────> 兼容代理到遗留 tuke-agent / media-gateway
 ```
 
@@ -88,7 +90,7 @@ python scripts/generate-icons.py
 | `desktop/` | 同上 | `cd desktop && cargo test --offline` | 依赖本机已安装 Go（用于自动编译 `tukad`） |
 | `android-bff/` | `cd android-bff && cargo run` | `cd android-bff && cargo test --locked` | `.cargo/config.toml` 默认 `SQLX_OFFLINE=true`；如本机设置了 `HTTP_PROXY`，跑 TLS E2E 测试前需清空代理环境变量 |
 | `web/` | `npm run web:dev` | `npm run web:typecheck && npm run web:build` | 首次运行先在 `web/` 执行 `npm ci` |
-| `android/` | `npm run android:debug:device` | `cd android && .\gradlew.bat testProdDebugUnitTest` | `TUKA_DEFAULT_TOKEN` 写在 `.gitignore` 忽略的 `android/local.properties`（或环境变量 `ORG_GRADLE_PROJECT_TUKA_DEFAULT_TOKEN`），不要写入 `gradle.properties` |
+| `android/` | `npm run android:debug:device` | `cd android && .\gradlew.bat testProdDebugUnitTest` | 默认云端目标经 `android-bff` 登录态代理访问；严禁向 APK 注入任何 `tukad` 静态 Token |
 
 Android 端到端真机/模拟器测试规范见 [`android/references/android-app-testing.md`](android/references/android-app-testing.md)。
 

@@ -111,19 +111,19 @@ cargo run
 
 ## 6. Android 端本地开发（`android/`）
 
-### 配置本地密钥与 SDK
+### 配置本地 SDK
 
 编辑已被 `.gitignore` 忽略的 `android/local.properties`：
 
 ```properties
 sdk.dir=C\:\\Users\\<user>\\AppData\\Local\\Android\\Sdk
-# 可选：为默认云端 Tuka 目标注入 Bearer Token（切勿提交到 gradle.properties）
-TUKA_DEFAULT_TOKEN=replace-with-your-tuka-daemon-token
 ```
+
+> 默认云端 Tuka 目标经 `android-bff` 的 `/api/agent/tuka/*` 登录态代理访问，切勿在 `local.properties` 或 `gradle.properties` 中注入任何 `TUKA_DEFAULT_TOKEN`。
 
 ### 构建与安装调试
 
-默认配置直连线上后端（`API_BASE_URL=https://tuke.arloor.com/mobile-api`、`TUKA_DEFAULT_URL=https://tuke.arloor.com/tuka`）。在仓库根目录执行：
+默认配置指向线上 BFF（`API_BASE_URL=https://tuke.arloor.com/mobile-api`）。在仓库根目录执行：
 
 ```bash
 # 构建 prod debug APK

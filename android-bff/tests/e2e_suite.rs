@@ -14,3 +14,5 @@ mod mobile_tls_access_flow_test;
 mod mobile_tls_invalid_material_flow_test;
 #[path = "e2e/mobile_tls_rotation_flow_test.rs"]
 mod mobile_tls_rotation_flow_test;
+#[path = "e2e/mobile_tuka_proxy_flow_test.rs"]
+mod mobile_tuka_proxy_flow_test;

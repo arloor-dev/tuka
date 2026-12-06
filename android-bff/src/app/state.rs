@@ -15,6 +15,7 @@ use crate::service::release_service::{
 use crate::service::stock_rank_service::StockRankService;
 use crate::service::stocks_service::StocksService;
 use crate::service::token_service::TokenService;
+use crate::service::tuka_proxy_service::TukaProxyService;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -24,6 +25,7 @@ pub struct AppState {
     pub stock_rank_service: Arc<StockRankService>,
     pub release_provider: Arc<dyn ReleaseProvider>,
     pub agent_service: Arc<AgentService>,
+    pub tuka_proxy_service: Arc<TukaProxyService>,
 }
 
 impl AppState {
@@ -48,6 +50,7 @@ impl AppState {
         let release_provider: Arc<dyn ReleaseProvider> =
             Arc::new(ReleaseService::new(ReleaseConfig::from_env()));
         let agent_service = Arc::new(AgentService::from_env()?);
+        let tuka_proxy_service = Arc::new(TukaProxyService::from_env()?);
 
         Ok(Self {
             auth_service,
@@ -56,6 +59,7 @@ impl AppState {
             stock_rank_service,
             release_provider,
             agent_service,
+            tuka_proxy_service,
         })
     }
 
@@ -99,7 +103,13 @@ impl AppState {
             stock_rank_service,
             release_provider,
             agent_service,
+            tuka_proxy_service: Arc::new(TukaProxyService::unconfigured()),
         }
+    }
+
+    pub fn with_tuka_proxy(mut self, tuka_proxy_service: Arc<TukaProxyService>) -> Self {
+        self.tuka_proxy_service = tuka_proxy_service;
+        self
     }
 
     pub fn test_default() -> Self {

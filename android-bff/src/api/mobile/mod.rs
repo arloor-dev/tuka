@@ -2,7 +2,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::extract::Request;
 use axum::middleware::{from_fn, Next};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::Router;
 use tracing::info;
 
@@ -17,6 +17,7 @@ pub mod logout;
 pub mod me;
 pub mod stock_rank;
 pub mod stocks;
+pub mod tuka_proxy;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -98,6 +99,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/agent/media",
             post(agent::upload_media).layer(DefaultBodyLimit::max(11 * 1024 * 1024)),
+        )
+        .route(
+            "/api/agent/tuka/*path",
+            any(tuka_proxy::proxy_tuka).layer(DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
         .layer(from_fn(with_request_id))
 }

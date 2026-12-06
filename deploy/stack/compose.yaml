@@ -47,6 +47,7 @@ services:
       PORT: "4560"
       TLS_ENABLED: "false"
       TUKE_AGENT_URL: http://192.168.5.16:8080
+      TUKA_DEFAULT_URL: http://192.168.5.16:18790
       RN_RELEASE_REPO_NAME: tuka
       HTTP_PROXY: http://127.0.0.1:3128
       HTTPS_PROXY: http://127.0.0.1:3128

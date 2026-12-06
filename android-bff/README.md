@@ -42,6 +42,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 | `MOBILE_API_SEED_USERS` | 否 | 无 | 仅内存模式：`email:pass,email2:pass2` |
 | `TUKE_AGENT_URL` | 否 | `http://127.0.0.1:8080` | tuke 根地址 |
 | `TUKE_INTERNAL_API_KEY` | 是 | 无 | 转发给 tuke 的 Bearer。缺了拒绝启动 |
+| `TUKA_DEFAULT_URL` | 否 | 无 | 云端无头 `tukad` 根地址，供 `/api/agent/tuka/*` 代理转发 |
+| `TUKA_DEFAULT_TOKEN` | 否 | 无 | 转发给云端无头 `tukad` 的 Bearer；仅存服务端 env，绝不打包进 APK |
 | `MEDIA_GATEWAY_URL` | 是 | 无 | 必须 HTTPS。上传打 `{url}/v1/media` |
 | `MEDIA_GATEWAY_SECRET` | 是 | 无 | 至少 32 字符，转给 media-gateway |
 | `TLS_ENABLED` | 否 | `false` | k3s 上关 TLS，由入口反代终止 |
@@ -61,7 +63,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 - 安卓缓存 token 和用户资料，断网、超时、服务端错误不会清除登录；仅 `/me` 返回 401 或用户主动退出时清除。
 - 之后请求带 `Authorization: Bearer <token>`。`POST /api/mobile/logout` 只校验 token，服务端不撤销（客户端丢 token 即可）。
 - 无需登录：`GET /healthz`、`GET /api/mobile/stock-rank`、`GET /api/mobile/app-release`、`GET /api/mobile/app-release-apk`。
-- 其余 `/api/mobile/*` 和全部 `/api/agent/*` 都要登录。
+- 其余 `/api/mobile/*` 和全部 `/api/agent/*`（含 `/api/agent/tuka/*`）都要登录。
+- `/api/agent/tuka/*path` 校验移动端登录态后，将请求透传至 `TUKA_DEFAULT_URL` 并由服务端注入 `Authorization: Bearer $TUKA_DEFAULT_TOKEN`（支持 JSON、SSE、multipart 与媒体流；未配置时返回 503）。
 
 本服务错误信封：
 

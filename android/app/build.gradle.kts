@@ -22,12 +22,6 @@ fun configValue(name: String): String? =
 val apiBaseUrl = configValue("API_BASE_URL")?.removeSuffix("/")
     ?: "https://tuke.arloor.com/mobile-api"
 
-val tukaDefaultUrl = configValue("TUKA_DEFAULT_URL")?.removeSuffix("/")
-    ?: "https://tuke.arloor.com/tuka"
-
-val tukaDefaultToken = configValue("TUKA_DEFAULT_TOKEN")
-    ?: ""
-
 val versionPropsFile = rootProject.file("version.properties")
 check(versionPropsFile.exists()) { "Missing version.properties at ${versionPropsFile.absolutePath}" }
 val versionProps = Properties().apply {
@@ -63,8 +57,6 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "API_BASE_URL", "\"$apiBaseUrl\"")
-        buildConfigField("String", "TUKA_DEFAULT_URL", "\"$tukaDefaultUrl\"")
-        buildConfigField("String", "TUKA_DEFAULT_TOKEN", "\"$tukaDefaultToken\"")
         buildConfigField("long", "REALTIME_REFRESH_MS", "3000L")
     }
 

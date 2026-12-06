@@ -336,6 +336,70 @@ function ensureFileExists(filePath, label) {
   }
 }
 
+function collectForbiddenLocalSecrets() {
+  const forbidden = [];
+  for (const key of ["TUKA_DEFAULT_TOKEN", "ORG_GRADLE_PROJECT_TUKA_DEFAULT_TOKEN"]) {
+    const val = (process.env[key] || "").trim();
+    if (val.length >= 16) {
+      forbidden.push({ source: `env:${key}`, value: val });
+    }
+  }
+  const localPropsPath = path.join(NATIVE_DIR, "local.properties");
+  if (fs.existsSync(localPropsPath)) {
+    const text = readText(localPropsPath);
+    for (const line of text.split(/\r?\n/)) {
+      const match = line.match(/^\s*TUKA_DEFAULT_TOKEN\s*=\s*(.+?)\s*$/);
+      if (match && match[1].trim().length >= 16) {
+        forbidden.push({ source: "android/local.properties:TUKA_DEFAULT_TOKEN", value: match[1].trim() });
+      }
+    }
+  }
+  return forbidden;
+}
+
+function verifyBuildConfigHasNoDaemonToken() {
+  const gradlePropsPath = path.join(NATIVE_DIR, "gradle.properties");
+  if (fs.existsSync(gradlePropsPath)) {
+    const gradlePropsText = readText(gradlePropsPath);
+    if (/^\s*TUKA_DEFAULT_TOKEN\s*=/m.test(gradlePropsText)) {
+      fail("android/gradle.properties must not define TUKA_DEFAULT_TOKEN");
+    }
+  }
+
+  const buildConfigPath = path.join(
+    NATIVE_DIR,
+    "app",
+    "build",
+    "generated",
+    "source",
+    "buildConfig",
+    "prod",
+    "release",
+    "com",
+    "anonymous",
+    "stocknative",
+    "nativeapp",
+    "BuildConfig.java",
+  );
+  if (fs.existsSync(buildConfigPath)) {
+    const buildConfigText = readText(buildConfigPath);
+    if (buildConfigText.includes("TUKA_DEFAULT_TOKEN")) {
+      fail("Generated prod release BuildConfig.java must not contain TUKA_DEFAULT_TOKEN");
+    }
+  }
+}
+
+function verifyApkHasNoForbiddenSecrets(apkFilePath, forbiddenSecrets) {
+  if (!forbiddenSecrets.length) return;
+  const apkBuffer = fs.readFileSync(apkFilePath);
+  // Also inspect uncompressed entries or raw bytes; dex strings may be stored or deflated.
+  for (const secret of forbiddenSecrets) {
+    if (apkBuffer.includes(Buffer.from(secret.value, "utf8"))) {
+      fail(`Refusing to release APK: secret from ${secret.source} was found inside ${apkFilePath}`);
+    }
+  }
+}
+
 function createReleaseApkTempCopy(sourceApkPath) {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "tuka-android-release-"));
   const tempApkPath = path.join(tempDir, RELEASE_ASSET_NAME);
@@ -424,10 +488,14 @@ function main() {
   writeText(VERSION_PROPERTIES_PATH, nextVersionPropertiesText);
   log("Wrote version updates to version.properties");
 
+  const forbiddenSecrets = collectForbiddenLocalSecrets();
+
   log("Building Android prod release APK...");
   run("node", ["scripts/run-gradle.js", "assembleProdRelease"], { cwd: NATIVE_DIR });
   ensureFileExists(apkPath, "Built APK");
-  log("Android prod release APK build completed");
+  verifyBuildConfigHasNoDaemonToken();
+  verifyApkHasNoForbiddenSecrets(apkPath, forbiddenSecrets);
+  log("Android prod release APK build completed (secret scan passed)");
 
   fs.mkdirSync(DIST_DIR, { recursive: true });
   fs.copyFileSync(apkPath, DIST_APK_PATH);

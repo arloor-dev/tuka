@@ -12,11 +12,11 @@ flowchart LR
 
     Proxy -->|"tuke.arloor.com/"| Web["Compose: web\n127.0.0.1:7780\ndocker.io/arloor/app:tuka-web"]
     Proxy -->|"tuke.arloor.com/mobile-api/"| BFF["Compose: android-bff\n127.0.0.1:4560\nquay.io/arloor/app:tuka-android-bff"]
-    Proxy -->|"tuke.arloor.com/tuka/"| K3sTuka["k3s: default/tuka-agent\n192.168.5.16:18790\nquay.io/arloor/app:tuka"]
     Proxy -->|"tuka.arloor.com/"| DesktopPC["桌面端本机 tukad\n(WireGuard 10.0.0.7:18789)"]
 
-    Web -->|wg0| K3sTuka
+    Web -->|wg0| K3sTuka["k3s: default/tuka-agent\n192.168.5.16:18790\nquay.io/arloor/app:tuka"]
     Web -->|wg0 兼容| K3sTuke["k3s: default/tuke-agent\n192.168.5.16:8080"]
+    BFF -->|wg0| K3sTuka
     BFF -->|GitHub API| GH["GitHub Releases\narloor/tuka (release.apk)"]
     BFF -->|wg0 兼容| K3sTuke
 ```
@@ -93,7 +93,7 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 
 - 镜像：`quay.io/arloor/app:tuka-android-bff`（入口二进制 `/android-bff`）
 - 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull android-bff && docker compose -f /opt/stock-stack/compose.yaml up -d android-bff"`
-- 关键环境变量：`RN_RELEASE_REPO_NAME=tuka`（从 `arloor/tuka` 拉取 Android GitHub Release）
+- 关键环境变量：`RN_RELEASE_REPO_NAME=tuka`（从 `arloor/tuka` 拉取 Android GitHub Release）、`TUKA_DEFAULT_URL=http://192.168.5.16:18790`（`compose.yaml`）与 `TUKA_DEFAULT_TOKEN`（存放于服务器 `/etc/stock-stack/stock-mobile-api.env`，供 `/api/agent/tuka/*` 登录态代理转发）
 - 验收：
   - `curl -fsS https://tuke.arloor.com/mobile-api/healthz` → `{"ok":true}`
   - `curl -fsS "https://tuke.arloor.com/mobile-api/api/mobile/app-release?currentVersion=1.1.20&currentVersionCode=1"` → 应返回最新 `vX.Y.Z+code.N` 与 `release.apk` 下载地址。
@@ -101,7 +101,7 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 ### 3.4 Android 正式版发布（`android/`）
 
 发布前检查：
-1. 确认本机 `android/local.properties` 已配置正确的 `sdk.dir` 与 `TUKA_DEFAULT_TOKEN`（该文件被 `.gitignore` 忽略，不会被提交）；
+1. 确认本机 `android/local.properties` 已配置正确的 `sdk.dir`，且**不包含**任何 `TUKA_DEFAULT_TOKEN`（默认云端目标由 `android-bff` 登录态代理访问，APK 严禁内嵌任何 daemon Token）；
 2. 确认 Git 工作区干净（无未提交修改）且 `gh auth status` 已登录。
 
 在仓库根目录执行：
@@ -158,6 +158,6 @@ k3s 集群由 `argocd/settings` 应用自动同步 `https://github.com/arloor/se
 ## 5. 发版前安全检查清单
 
 由于 `arloor/tuka` 为公开仓库，每次提交推送前请确认：
-- `android/gradle.properties` 不包含真实 `TUKA_DEFAULT_TOKEN`；
+- `android/gradle.properties`、`android/app/build.gradle.kts` 及产出的 APK 均不包含任何 `TUKA_DEFAULT_TOKEN`（`release-native.js` 亦会自动拦截）；
 - `android-bff/deploy/k8s/android-bff.yaml`、`web/Dockerfile`、`*.env.example` 均仅包含占位符，不含真实数据库密码、会话密钥或 GitHub PAT；
 - `git status` 未追踪任何 `.env`、`local.properties`、`keystore.properties`、`*.apk` 或构建产物目录。

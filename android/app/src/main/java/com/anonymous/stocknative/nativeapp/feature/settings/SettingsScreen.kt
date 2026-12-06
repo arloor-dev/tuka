@@ -81,6 +81,7 @@ import com.anonymous.stocknative.nativeapp.BuildConfig
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelIcon
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelLabel
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSubtitle
+import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
 import com.anonymous.stocknative.nativeapp.feature.agent.TukaTargetManagerSheet
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.data.HomeTab
@@ -213,7 +214,7 @@ fun SettingsScreen(
     }
     val displayName = user?.username?.ifBlank { null } ?: user?.email?.ifBlank { null } ?: "当前未登录"
     val displayEmail = when {
-        user == null -> "登录后可同步实时自选股列表"
+        user == null -> "登录后可使用云端默认 Tuka 并同步自选股"
         user.email.isNotBlank() && user.email != displayName -> user.email
         else -> user.email.ifBlank { "已登录" }
     }
@@ -372,7 +373,7 @@ fun SettingsScreen(
                 SettingsGroupCard {
                     SettingsRow(
                         title = "Tuka 连接目标",
-                        subtitle = uiState.activeTarget.baseUrl,
+                        subtitle = displayTukaTargetEndpoint(uiState.activeTarget),
                         modifier = Modifier.testTag("settings.tukaTarget"),
                         showChevron = true,
                         onClick = { targetManagerOpen = true },
@@ -459,7 +460,7 @@ fun SettingsScreen(
                     )
                 }
                 Text(
-                    text = "AI 助手直连当前选中的 Tuka 目标，默认连接云端无头 Tuka，可随时切换到桌面端或其他 Tuka 实例。",
+                    text = "默认云端 Tuka 经服务端代理访问（需登录账号），也可随时切换到桌面端或其他直连 Tuka 实例。",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSubtle,
                     modifier = Modifier.padding(horizontal = SpacingXs),

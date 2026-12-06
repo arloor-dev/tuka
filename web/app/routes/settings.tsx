@@ -158,10 +158,23 @@ export default function SettingsPage() {
         if (controller.signal.aborted) return;
 
         if (!capRes || !capRes.ok) {
+          if (capRes?.status === 401) {
+            const errPayload = (await capRes.json().catch(() => null)) as {
+              code?: unknown;
+              error?: unknown;
+            } | null;
+            if (errPayload?.code === "auth_required") {
+              const callback = `${window.location.pathname}${window.location.search}`;
+              window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
+              return;
+            }
+          }
           setTargetStatus("offline");
           setTargetStatusDetail(
             capRes?.status === 401 || capRes?.status === 403
-              ? "鉴权失败，请检查 Token"
+              ? activeTarget.isDefault
+                ? "登录失效或云端默认 Tuka 鉴权失败"
+                : "鉴权失败，请检查 Token"
               : "无法连接到目标 Tuka 服务",
           );
         } else {

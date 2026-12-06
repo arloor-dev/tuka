@@ -20,6 +20,48 @@ class TukaTargetAndMediaTest {
         isBuiltIn = true,
     )
 
+    private val proxyBuiltInTarget = TukaTarget(
+        id = BUILTIN_TUKA_TARGET_ID,
+        name = "云端 Tuka（默认）",
+        baseUrl = "https://tuke.arloor.com/mobile-api/api/agent/tuka",
+        token = "",
+        isBuiltIn = true,
+    )
+    private val customTarget = TukaTarget(
+        id = "desktop-custom",
+        name = "桌面 Tuka",
+        baseUrl = "https://tuka.arloor.com",
+        token = token64,
+        isBuiltIn = false,
+    )
+
+    @Test
+    fun `built-in target uses mobile session auth and never requires static token`() {
+        assertTrue(proxyBuiltInTarget.usesMobileSessionAuth)
+        assertTrue(proxyBuiltInTarget.isConfigured)
+        assertNull(proxyBuiltInTarget.resolveBearerToken(null))
+        assertNull(proxyBuiltInTarget.resolveBearerToken("   "))
+        assertEquals("v1.payload.sig", proxyBuiltInTarget.resolveBearerToken("v1.payload.sig"))
+
+        assertFalse(customTarget.usesMobileSessionAuth)
+        assertTrue(customTarget.isConfigured)
+        assertEquals(token64, customTarget.resolveBearerToken(null))
+        assertEquals(token64, customTarget.resolveBearerToken("v1.ignored.sig"))
+
+        assertTrue(
+            AgentImageProxy.matchesTukaApiUrl(
+                "https://tuke.arloor.com/mobile-api/api/agent/tuka/api/chat/media/abc".toHttpUrl(),
+                proxyBuiltInTarget,
+            ),
+        )
+        assertFalse(
+            AgentImageProxy.matchesTukaApiUrl(
+                "https://tuke.arloor.com/mobile-api/api/mobile/me".toHttpUrl(),
+                proxyBuiltInTarget,
+            ),
+        )
+    }
+
     @Test
     fun `normalizeTukaBaseUrl preserves path prefix and removes trailing slash`() {
         assertEquals("https://tuke.arloor.com/tuka", normalizeTukaBaseUrl(" https://tuke.arloor.com/tuka/ "))

@@ -10,12 +10,14 @@ import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTargetStore
 import com.anonymous.stocknative.nativeapp.core.data.AppPreferences
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
+import com.anonymous.stocknative.nativeapp.core.data.AuthState
 import com.anonymous.stocknative.nativeapp.core.data.HomeTab
 import com.anonymous.stocknative.nativeapp.core.model.AppReleaseCheckResult
 import com.anonymous.stocknative.nativeapp.core.update.AppUpdateChecker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -79,7 +81,9 @@ class SettingsViewModel(
             }
         }
         viewModelScope.launch {
-            targetStore.state.collect { targetState ->
+            combine(targetStore.state, authManager.state) { targetState, authState ->
+                targetState to authState
+            }.collect { (targetState, authState) ->
                 val active = targetState.activeTarget
                 _uiState.update {
                     it.copy(
@@ -87,7 +91,7 @@ class SettingsViewModel(
                         targets = targetState.targets,
                     )
                 }
-                val sig = "${active.id}|${active.baseUrl}|${active.token}"
+                val sig = targetSignature(active, authState)
                 if (sig != lastTargetSignature) {
                     lastTargetSignature = sig
                     _uiState.update {
@@ -99,12 +103,34 @@ class SettingsViewModel(
                             feishuBoundAt = null,
                         )
                     }
-                    loadDefaultModel()
-                    loadFeishuBind()
+                    if (canAccessCurrentTarget(active, authState)) {
+                        loadDefaultModel()
+                        loadFeishuBind()
+                    }
                 }
             }
         }
     }
+
+    private fun isLoggedIn(authState: AuthState = authManager.state.value): Boolean =
+        !authState.token.isNullOrBlank() && authState.user != null
+
+    private fun canAccessCurrentTarget(
+        target: TukaTarget = targetStore.currentTarget(),
+        authState: AuthState = authManager.state.value,
+    ): Boolean = target.isConfigured && (!target.usesMobileSessionAuth || (!authState.loading && isLoggedIn(authState)))
+
+    private fun targetSignature(target: TukaTarget, authState: AuthState): String =
+        if (target.usesMobileSessionAuth) {
+            val authPart = when {
+                authState.loading -> "loading"
+                isLoggedIn(authState) -> "user:${authState.user?.id}"
+                else -> "anonymous"
+            }
+            "${target.id}|${target.baseUrl}|$authPart"
+        } else {
+            "${target.id}|${target.baseUrl}|${target.token}"
+        }
 
     fun selectTarget(targetId: String) {
         targetStore.selectTarget(targetId)
@@ -138,7 +164,7 @@ class SettingsViewModel(
     }
 
     fun loadDefaultModel() {
-        if (_uiState.value.modelLoading || !targetStore.currentTarget().isConfigured) return
+        if (_uiState.value.modelLoading || !canAccessCurrentTarget()) return
         val expectedSig = lastTargetSignature
         viewModelScope.launch {
             _uiState.update { it.copy(modelLoading = true, modelError = null) }
@@ -186,7 +212,7 @@ class SettingsViewModel(
     }
 
     fun loadFeishuBind() {
-        if (_uiState.value.feishuLoading || !targetStore.currentTarget().isConfigured) return
+        if (_uiState.value.feishuLoading || !canAccessCurrentTarget()) return
         val expectedSig = lastTargetSignature
         viewModelScope.launch {
             _uiState.update { it.copy(feishuLoading = true, feishuError = null) }

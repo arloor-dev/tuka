@@ -83,7 +83,7 @@ export function effectiveConnectionMode(target: TukaTarget): "proxy" | "direct" 
 
 export function displayTargetEndpoint(target: TukaTarget): string {
   if (target.isDefault) {
-    return "云端无头 Tuka（服务端默认配置）";
+    return "云端无头 Tuka（服务端代理，需登录）";
   }
   return target.baseUrl || "未配置地址";
 }

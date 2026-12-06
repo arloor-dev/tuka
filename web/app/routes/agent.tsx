@@ -839,8 +839,22 @@ export default function AgentPage() {
         ]);
         if (abortController.signal.aborted) return;
         if (capRes.status === 401 || capRes.status === 403) {
+          const errPayload = (await capRes.json().catch(() => null)) as {
+            code?: unknown;
+            error?: unknown;
+          } | null;
+          if (errPayload?.code === "auth_required") {
+            const callback = `${window.location.pathname}${window.location.search}`;
+            window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
+            return;
+          }
           setTargetStatus("offline");
-          setTargetError("目标 Tuka 鉴权失败，请检查 Token。");
+          setTargetError(
+            activeTarget.isDefault
+              ? (typeof errPayload?.error === "string" && errPayload.error) ||
+                  "云端默认 Tuka 鉴权失败，请重新登录或检查服务端配置。"
+              : "目标 Tuka 鉴权失败，请检查 Token。",
+          );
           return;
         }
         if (!capRes.ok) {
