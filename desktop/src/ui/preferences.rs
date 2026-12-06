@@ -37,9 +37,9 @@ impl Default for UiFontPreset {
 
 impl UiFontPreset {
     pub const ALL: &'static [Self] = &[
+        Self::Harmony,
         Self::Auto,
         Self::MiSans,
-        Self::Harmony,
         Self::Noto,
         Self::System,
     ];
@@ -80,7 +80,7 @@ impl Default for UiTextSmoothing {
 }
 
 impl UiTextSmoothing {
-    pub const ALL: &'static [Self] = &[Self::Auto, Self::Grayscale, Self::Subpixel];
+    pub const ALL: &'static [Self] = &[Self::Grayscale, Self::Auto, Self::Subpixel];
 
     pub fn label(self) -> &'static str {
         match self {
