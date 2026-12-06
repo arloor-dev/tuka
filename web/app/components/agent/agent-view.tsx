@@ -3613,22 +3613,10 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
           onClick={() => setExpanded((open) => !open)}
         >
           <span
-            className={`agent-activity-icon ${
-              isActive
-                ? "is-running"
-                : summary.failures > 0
-                ? "is-error"
-                : "is-done"
-            }`}
+            className={`agent-activity-icon ${isActive ? "is-running" : "is-done"}`}
             aria-hidden="true"
           >
-            {isActive ? (
-              <WrenchScrewdriverIcon />
-            ) : summary.failures > 0 ? (
-              <XMarkIcon />
-            ) : (
-              <CheckIcon />
-            )}
+            {isActive ? <WrenchScrewdriverIcon /> : <CheckIcon />}
           </span>
           <span className="agent-activity-title">{primaryTitle}</span>
           {isActive && summary.toolCallCount > 1 && (

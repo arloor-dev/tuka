@@ -2736,19 +2736,14 @@ private fun ActivityGroupItem(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            when {
-                isActive -> CircularProgressIndicator(
+            if (isActive) {
+                CircularProgressIndicator(
                     modifier = Modifier.size(13.dp),
                     color = Primary,
                     strokeWidth = 1.6.dp,
                 )
-                summary.failures > 0 -> Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = null,
-                    tint = Danger,
-                    modifier = Modifier.size(14.dp),
-                )
-                else -> Icon(
+            } else {
+                Icon(
                     imageVector = Icons.Default.Check,
                     contentDescription = null,
                     tint = Color(0xFF2F8A69),
