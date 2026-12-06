@@ -29,6 +29,7 @@ const DEBUGGER_ATTACH_TIMEOUT_MS = 10000;
 const DEBUGGER_DETACH_TIMEOUT_MS = 3000;
 const DEBUGGER_COMMAND_TIMEOUT_MS = 35000;
 const OVERLAY_COMMAND_TIMEOUT_MS = 2500;
+const TARGET_SNAPSHOT_TTL_MS = 2000;
 const RECONNECT_MIN_MS = 500;
 const RECONNECT_MAX_MS = 5000;
 const VIRTUAL_CURSOR_STORAGE_KEY = "virtualCursorEnabled";
@@ -68,6 +69,7 @@ let clientGeneration = 0;
 let virtualCursorEnabled = true;
 let cachedOverlayScript = null;
 let takeoverActive = false;
+let activeTakeoverTabId = null;
 let controlAllowed = true;
 let activeControlLease = "";
 let controlRevocation = null;
@@ -89,6 +91,7 @@ async function changeControlLease(allow, leaseId = "") {
   controlAllowed = false;
   activeControlLease = "";
   takeoverActive = false;
+  activeTakeoverTabId = null;
   clientGeneration++;
   controlRevocation = (async () => {
     // Raw debugger promises remain tracked when their timeout wrappers expire.
@@ -137,6 +140,13 @@ const attachedTabs = new Set();
 const demoAttachedTabs = new Set();
 // In-flight chrome.debugger.attach promises per tabId to avoid duplicate attach races
 const pendingAttaches = new Map();
+// tabId -> { tab, expiresAt } cached briefly from Target.getTargets / Target.createTarget
+// so burst Target.attachToTarget across many tabs stays pure in-memory.
+const recentTabSnapshots = new Map();
+// tabId -> Map<method, params> of deferred *.enable commands before debugger attaches
+const pendingTabEnables = new Map();
+// tabId -> Promise tail for flushing deferred *.enable commands after debugger attaches
+const pendingTabEnableFlushes = new Map();
 // Active intent tab group spec ({ title, color }) pushed by Tuka relay.
 let activeTabGroup = null;
 
@@ -248,7 +258,7 @@ function tabToTargetInfo(tab) {
     type: "page",
     title: tab.title || "",
     url: tab.url || tab.pendingUrl || "about:blank",
-    attached: attachedTabs.has(tabId),
+    attached: attachedTabs.has(tabId) || tabToSessions.has(tabId),
     canAccessOpener: false,
     browserContextId: "default",
   };
@@ -534,6 +544,7 @@ async function handlePrepareTabGroup(msg) {
             continue;
           }
           const chosen =
+            usable.find((t) => activeTakeoverTabId === t.id) ||
             usable.find((t) => attachedTabs.has(t.id) && t.active) ||
             usable.find((t) => attachedTabs.has(t.id)) ||
             usable.find((t) => t.active) ||
@@ -711,6 +722,8 @@ function clearTabOverlayTracking(tabId) {
   tabOverlayState.delete(tabId);
   tabOverlayInjectPending.delete(tabId);
   tabInputQueues.delete(tabId);
+  pendingTabEnables.delete(tabId);
+  pendingTabEnableFlushes.delete(tabId);
   const timer = demoCleanupTimers.get(tabId);
   if (timer) {
     clearTimeout(timer);
@@ -758,7 +771,114 @@ function isTakeoverVisualActive(tabId) {
 }
 
 function isPageHandoverActive(tabId) {
-  return controlAllowed && takeoverActive && attachedTabs.has(tabId) && !demoAttachedTabs.has(tabId);
+  return (
+    controlAllowed &&
+    takeoverActive &&
+    activeTakeoverTabId === tabId &&
+    attachedTabs.has(tabId) &&
+    !demoAttachedTabs.has(tabId)
+  );
+}
+
+function isLivenessProbeEval(method, params) {
+  return (
+    method === "Runtime.evaluate" &&
+    typeof params?.expression === "string" &&
+    params.expression.trim() === "1"
+  );
+}
+
+function isTabOperationCommand(method, params) {
+  if (typeof method !== "string" || !method) {
+    return false;
+  }
+  if (
+    method === "Target.setAutoAttach" ||
+    method === "Runtime.runIfWaitingForDebugger" ||
+    method === "Runtime.releaseObject" ||
+    method === "Runtime.releaseObjectGroup" ||
+    /^[A-Za-z]+\.(enable|disable)$/.test(method)
+  ) {
+    return false;
+  }
+  if (isLivenessProbeEval(method, params)) {
+    return false;
+  }
+  return true;
+}
+
+function cacheTabSnapshot(tab) {
+  if (!tab || typeof tab.id !== "number") {
+    return;
+  }
+  recentTabSnapshots.set(tab.id, {
+    tab,
+    expiresAt: Date.now() + TARGET_SNAPSHOT_TTL_MS,
+  });
+}
+
+function getFreshTabSnapshot(tabId) {
+  const entry = recentTabSnapshots.get(tabId);
+  if (!entry) {
+    return null;
+  }
+  if (entry.expiresAt <= Date.now()) {
+    recentTabSnapshots.delete(tabId);
+    return null;
+  }
+  return entry.tab;
+}
+
+async function flushPendingTabEnables(tabId) {
+  const inFlight = pendingTabEnableFlushes.get(tabId);
+  if (inFlight) {
+    await inFlight;
+  }
+  const queued = pendingTabEnables.get(tabId);
+  if (!queued || queued.size === 0) {
+    return;
+  }
+  pendingTabEnables.delete(tabId);
+  const entries = Array.from(queued.entries());
+  const flushPromise = Promise.all(
+    entries.map(([enableMethod, enableParams]) =>
+      sendDebuggerCommand(tabId, enableMethod, enableParams || {}, 5000).catch(() => {})
+    )
+  ).finally(() => {
+    if (pendingTabEnableFlushes.get(tabId) === flushPromise) {
+      pendingTabEnableFlushes.delete(tabId);
+    }
+  });
+  pendingTabEnableFlushes.set(tabId, flushPromise);
+  await flushPromise;
+}
+
+function setActiveTakeoverTab(tabId) {
+  const nextTabId = typeof tabId === "number" ? tabId : null;
+  const prevTabId = activeTakeoverTabId;
+  if (prevTabId !== nextTabId) {
+    activeTakeoverTabId = nextTabId;
+    if (prevTabId !== null && !demoAttachedTabs.has(prevTabId)) {
+      const prevPending = tabOverlayInjectPending.get(prevTabId);
+      const cleanupPrev = () => {
+        if (activeTakeoverTabId !== prevTabId && !demoAttachedTabs.has(prevTabId)) {
+          return destroyOverlayOnTab(prevTabId, true);
+        }
+        return undefined;
+      };
+      if (prevPending) {
+        void prevPending.finally(cleanupPrev);
+      } else {
+        void cleanupPrev();
+      }
+    }
+  }
+  if (nextTabId !== null && isTakeoverVisualActive(nextTabId)) {
+    const st = tabOverlayState.get(nextTabId);
+    if (!st || !st.injected || st.contextId === null) {
+      void ensureOverlayInjected(nextTabId, false);
+    }
+  }
 }
 
 async function getTabFallbackFaviconUrl(tabId) {
@@ -887,6 +1007,7 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
           );
         } catch (_) {}
         st.contextId = null;
+        st.handoverContextId = null;
         st.injected = false;
         return null;
       }
@@ -986,8 +1107,12 @@ async function destroyOverlayOnTab(tabId, immediate = false) {
       OVERLAY_COMMAND_TIMEOUT_MS, true
     );
   } catch (_) {}
-  st.handoverContextId = null;
-  invalidateTabOverlayContext(tabId);
+  if (st.handoverContextId === contextId) {
+    st.handoverContextId = null;
+  }
+  if (st.contextId === contextId) {
+    invalidateTabOverlayContext(tabId);
+  }
 }
 
 async function loadRelayConfig() {
@@ -1129,6 +1254,7 @@ function dropStaleSocket(socket, reason) {
   controlAllowed = false;
   activeControlLease = "";
   takeoverActive = false;
+  activeTakeoverTabId = null;
   ws = null;
   wsConnectingSince = 0;
   connected = false;
@@ -1145,20 +1271,29 @@ function dropStaleSocket(socket, reason) {
 
 async function setTakeoverActiveLocked(active) {
   takeoverActive = Boolean(active);
-  const tabs = Array.from(attachedTabs);
   if (takeoverActive) {
-    await Promise.all(tabs.map((tabId) => ensureOverlayInjected(tabId, false)));
+    if (activeTakeoverTabId !== null && isTakeoverVisualActive(activeTakeoverTabId)) {
+      await ensureOverlayInjected(activeTakeoverTabId, false);
+    }
   } else {
-    await Promise.all(tabs.map((tabId) => destroyOverlayOnTab(tabId, false)));
+    const tabs = new Set([...attachedTabs, ...tabOverlayState.keys()]);
+    for (const tabId of demoAttachedTabs) {
+      tabs.delete(tabId);
+    }
+    await Promise.all(Array.from(tabs, (tabId) => destroyOverlayOnTab(tabId, false)));
   }
 }
 
 async function detachAllTabsLocked(retryTabs = []) {
   clientGeneration++;
   discoverTargets = false;
+  activeTakeoverTabId = null;
   const tabs = new Set([...attachedTabs, ...retryTabs]);
   sessionToTab.clear();
   tabToSessions.clear();
+  recentTabSnapshots.clear();
+  pendingTabEnables.clear();
+  pendingTabEnableFlushes.clear();
   await Promise.all(Array.from(tabs, async (tabId) => {
     await destroyOverlayOnTab(tabId, true);
     attachedTabs.delete(tabId);
@@ -1478,6 +1613,7 @@ async function handleBrowserLevelCommand(method, params) {
     case "Target.getTargets": {
       await lifecycleChain;
       const tabs = await chrome.tabs.query({});
+      recentTabSnapshots.clear();
       const targetInfos = [];
       for (const tab of tabs) {
         if (typeof tab.id !== "number") {
@@ -1487,6 +1623,7 @@ async function handleBrowserLevelCommand(method, params) {
         if (isRestrictedUrl(url)) {
           continue;
         }
+        cacheTabSnapshot(tab);
         targetInfos.push(tabToTargetInfo(tab));
       }
       return { targetInfos };
@@ -1508,6 +1645,7 @@ async function handleBrowserLevelCommand(method, params) {
       if (typeof tab.id === "number") {
         recentlyCreatedTabs.add(tab.id);
         bridgeCreatedTabs.add(tab.id);
+        cacheTabSnapshot(tab);
         setTimeout(() => recentlyCreatedTabs.delete(tab.id), 2000);
         await ensureTabInGroup(tab);
       }
@@ -1531,6 +1669,12 @@ async function handleBrowserLevelCommand(method, params) {
           }
           tabToSessions.delete(tabId);
         }
+        if (activeTakeoverTabId === tabId) {
+          activeTakeoverTabId = null;
+        }
+        recentTabSnapshots.delete(tabId);
+        pendingTabEnables.delete(tabId);
+        pendingTabEnableFlushes.delete(tabId);
         if (attachedTabs.has(tabId)) {
           await destroyOverlayOnTab(tabId, true);
           attachedTabs.delete(tabId);
@@ -1558,6 +1702,9 @@ async function handleBrowserLevelCommand(method, params) {
         throw new Error(`Unknown targetId: ${params && params.targetId}`);
       }
       await chrome.tabs.update(tabId, { active: true });
+      if (attachedTabs.has(tabId)) {
+        setActiveTakeoverTab(tabId);
+      }
       return {};
     }
 
@@ -1567,12 +1714,14 @@ async function handleBrowserLevelCommand(method, params) {
         throw new Error(`Unknown targetId: ${params && params.targetId}`);
       }
       return enqueueLifecycle(async () => {
+        if (!controlAllowed) {
+          throw new Error("浏览器控制权限已撤销");
+        }
         const gen = clientGeneration;
-        const tab = await chrome.tabs.get(tabId);
+        const tab = getFreshTabSnapshot(tabId) || (await chrome.tabs.get(tabId));
         if (isRestrictedUrl(tab.url || tab.pendingUrl || "")) {
           throw new Error(`Cannot attach to restricted browser URL: ${tab.url}`);
         }
-        await ensureDebuggerAttached(tabId);
         if (gen !== clientGeneration) {
           throw new Error("Client session reset during Target.attachToTarget");
         }
@@ -1620,6 +1769,11 @@ async function handleBrowserLevelCommand(method, params) {
             }
             if (set.size === 0) {
               tabToSessions.delete(tabId);
+              pendingTabEnables.delete(tabId);
+              pendingTabEnableFlushes.delete(tabId);
+              if (activeTakeoverTabId === tabId) {
+                activeTakeoverTabId = null;
+              }
               if (attachedTabs.has(tabId)) {
                 await destroyOverlayOnTab(tabId, false);
                 attachedTabs.delete(tabId);
@@ -1663,7 +1817,52 @@ async function handleSessionCommand(sessionId, method, params) {
     return {};
   }
 
+  // Defer chrome.debugger.attach until the tab receives a real operation.
+  // Connection probes and domain *.enable calls on untouched user tabs are
+  // handled in memory (with *.enable replayed on first real operation).
+  if (!attachedTabs.has(tabId) && !pendingAttaches.has(tabId)) {
+    if (!controlAllowed) {
+      throw new Error("浏览器控制权限已撤销");
+    }
+    if (isLivenessProbeEval(method, params)) {
+      return { result: { type: "number", value: 1, description: "1" } };
+    }
+    const domainToggle = /^([A-Za-z]+)\.(enable|disable)$/.exec(method);
+    if (domainToggle) {
+      const domain = domainToggle[1];
+      const action = domainToggle[2];
+      if (action === "enable") {
+        let queued = pendingTabEnables.get(tabId);
+        if (!queued) {
+          queued = new Map();
+          pendingTabEnables.set(tabId, queued);
+        }
+        queued.set(method, params || {});
+      } else {
+        const queued = pendingTabEnables.get(tabId);
+        if (queued) {
+          queued.delete(`${domain}.enable`);
+          if (queued.size === 0) {
+            pendingTabEnables.delete(tabId);
+          }
+        }
+      }
+      return {};
+    }
+    if (
+      method === "Runtime.runIfWaitingForDebugger" ||
+      method === "Runtime.releaseObject" ||
+      method === "Runtime.releaseObjectGroup"
+    ) {
+      return {};
+    }
+  }
+
   await ensureDebuggerAttached(tabId);
+  await flushPendingTabEnables(tabId);
+  if (isTabOperationCommand(method, params)) {
+    setActiveTakeoverTab(tabId);
+  }
 
   if (method === "Runtime.runIfWaitingForDebugger") {
     try {
@@ -1919,6 +2118,7 @@ async function connectRelay() {
         controlAllowed = false;
         activeControlLease = "";
         takeoverActive = false;
+        activeTakeoverTabId = null;
         ws = null;
         wsConnectingSince = 0;
         connected = false;
@@ -1957,6 +2157,7 @@ async function forceReconnect() {
   controlAllowed = false;
   activeControlLease = "";
   takeoverActive = false;
+  activeTakeoverTabId = null;
   ws = null;
   wsConnectingSince = 0;
   connected = false;
@@ -2019,6 +2220,9 @@ chrome.debugger.onDetach.addListener((source) => {
     return;
   }
   const tabId = source.tabId;
+  if (activeTakeoverTabId === tabId) {
+    activeTakeoverTabId = null;
+  }
   attachedTabs.delete(tabId);
   demoAttachedTabs.delete(tabId);
   clearTabOverlayTracking(tabId);
@@ -2040,7 +2244,7 @@ chrome.tabs.onCreated.addListener((tab) => {
     return;
   }
   const createdByBridge = recentlyCreatedTabs.has(tab.id);
-  if (!createdByBridge && typeof tab.openerTabId === "number" && attachedTabs.has(tab.openerTabId)) {
+  if (!createdByBridge && typeof tab.openerTabId === "number" && isPageHandoverActive(tab.openerTabId)) {
     ensureChildTabInOpenerOrActiveGroup(tab);
   }
   if (!discoverTargets) {
@@ -2064,6 +2268,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!tab || typeof tab.id !== "number") {
     return;
   }
+  recentTabSnapshots.delete(tabId);
   const url = tab.url || tab.pendingUrl || "";
   if (attachedTabs.has(tabId) && !isRestrictedUrl(url)) {
     if (changeInfo.status === "loading") {
@@ -2121,6 +2326,10 @@ if (chrome.tabGroups && chrome.tabGroups.onUpdated) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   bridgeCreatedTabs.delete(tabId);
+  recentTabSnapshots.delete(tabId);
+  if (activeTakeoverTabId === tabId) {
+    activeTakeoverTabId = null;
+  }
   attachedTabs.delete(tabId);
   demoAttachedTabs.delete(tabId);
   clearTabOverlayTracking(tabId);

@@ -281,7 +281,7 @@ test('background installs the binding in the isolated world even with cursor dis
     if (method === 'Page.createIsolatedWorld') return { executionContextId: 44 };
     return {};
   });
-  run('cachedOverlayScript = "true"; virtualCursorEnabled = false; attachedTabs.add(1); demoAttachedTabs.add(2);');
+  run('cachedOverlayScript = "true"; virtualCursorEnabled = false; attachedTabs.add(1); activeTakeoverTabId = 1; demoAttachedTabs.add(2);');
   await run('setTakeoverActiveLocked(true)');
   assert.deepEqual(commands.map(c => c.method), [
     'Page.getFrameTree', 'Page.createIsolatedWorld', 'Runtime.addBinding', 'Runtime.evaluate', 'Runtime.evaluate',
@@ -311,6 +311,7 @@ test('queued CDP input and screenshots restore the overlay on success and failur
   });
   run(`
     attachedTabs.add(1);
+    activeTakeoverTabId = 1;
     sessionToTab.set("s", 1);
     takeoverActive = true;
     virtualCursorEnabled = false;
@@ -339,6 +340,7 @@ test('binding event stops the CDP generation and reports handover only after det
     sendJSON = message => sent.push(message);
     chrome.debugger.detach = () => new Promise(resolve => { detach = resolve; });
     attachedTabs.add(1);
+    activeTakeoverTabId = 1;
     tabToSessions.set(1, new Set(["s"]));
     takeoverActive = true;
     Object.assign(getTabOverlayState(1), { injected: true, contextId: 44, handoverContextId: 44 });
@@ -366,4 +368,165 @@ test('binding event stops the CDP generation and reports handover only after det
   assert.equal(run('attachedTabs.size'), 0);
   await run('changeControlLease(true, "next-lease")');
   assert.equal(run('controlAllowed'), true);
+});
+
+test('input shield and overlay stay scoped to the single active agent tab', async () => {
+  const attached = [];
+  const commands = [];
+  let contextSeq = 100;
+  const run = bridge(async (target, method, params) => {
+    commands.push({ tabId: target.tabId, method, params });
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: `frame-${target.tabId}` } } };
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: ++contextSeq };
+    return {};
+  });
+  const chrome = run('chrome');
+  chrome.debugger.attach = async (target) => { attached.push(target.tabId); };
+  chrome.tabs.get = async (tabId) => ({ id: tabId, url: `https://tab${tabId}.example/`, title: `Tab ${tabId}` });
+  run('cachedOverlayScript = "true"; sendJSON = () => {};');
+
+  // Attach three tabs like agent-browser connect does; none should attach debugger or inject overlay yet.
+  const s1 = (await run('handleBrowserLevelCommand("Target.attachToTarget", { targetId: "tab-1" })')).sessionId;
+  const s2 = (await run('handleBrowserLevelCommand("Target.attachToTarget", { targetId: "tab-2" })')).sessionId;
+  const s3 = (await run('handleBrowserLevelCommand("Target.attachToTarget", { targetId: "tab-3" })')).sessionId;
+  assert.deepEqual(attached, []);
+  assert.equal(run('activeTakeoverTabId'), null);
+
+  await run('setTakeoverActiveLocked(true)');
+  assert.equal(commands.length, 0);
+
+  // Startup probe commands on an unrelated user tab (tab 1) must not attach debugger or shield it.
+  const probeRes = await run(`handleSessionCommand(${JSON.stringify(s1)}, "Runtime.evaluate", { expression: "1", returnByValue: true })`);
+  assert.equal(probeRes.result.value, 1);
+  await run(`handleSessionCommand(${JSON.stringify(s1)}, "Page.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s1)}, "Runtime.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s1)}, "Network.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s1)}, "Runtime.runIfWaitingForDebugger", {})`);
+  assert.deepEqual(attached, []);
+  assert.equal(run('activeTakeoverTabId'), null);
+  assert.equal(run('isPageHandoverActive(1)'), false);
+  assert.equal(commands.length, 0);
+
+  // Real page operation on tab 3 activates overlay + input shield ONLY on tab 3.
+  await run(`handleSessionCommand(${JSON.stringify(s3)}, "Page.getFrameTree", {})`);
+  await run('tabOverlayInjectPending.get(3)');
+  assert.deepEqual(attached, [3]);
+  assert.equal(run('activeTakeoverTabId'), 3);
+  assert.equal(run('isPageHandoverActive(1)'), false);
+  assert.equal(run('isPageHandoverActive(2)'), false);
+  assert.equal(run('isPageHandoverActive(3)'), true);
+  assert.ok(commands.some(c => c.tabId === 3 && c.params?.expression?.includes('setInputShield(true)')));
+  assert.ok(!commands.some(c => c.tabId !== 3 && c.method === 'Page.createIsolatedWorld'));
+
+  // Navigation completion on unrelated tab 1 must never inject overlay.
+  const beforeTab1Update = commands.length;
+  run('chrome.tabs.onUpdated.fire(1, { status: "complete" }, { id: 1, url: "https://tab1.example/" })');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commands.length, beforeTab1Update);
+
+  // Switching agent work to tab 2 immediately destroys tab 3's overlay/shield and moves it to tab 2.
+  commands.length = 0;
+  await run(`handleSessionCommand(${JSON.stringify(s2)}, "Page.bringToFront", {})`);
+  await run('tabOverlayInjectPending.get(2)');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(attached, [3, 2]);
+  assert.equal(run('activeTakeoverTabId'), 2);
+  assert.equal(run('isPageHandoverActive(3)'), false);
+  assert.equal(run('isPageHandoverActive(2)'), true);
+  assert.ok(commands.some(c => c.tabId === 3 && c.params?.expression?.includes('destroy(true)')));
+  assert.ok(commands.some(c => c.tabId === 2 && c.params?.expression?.includes('setInputShield(true)')));
+
+  // Ending takeover removes the shield from the active tab and leaves other tabs untouched.
+  commands.length = 0;
+  await run('setTakeoverActiveLocked(false)');
+  assert.ok(commands.some(c => c.tabId === 2 && c.params?.expression?.includes('destroy(false)')));
+  assert.equal(run('isPageHandoverActive(2)'), false);
+});
+
+test('pre-takeover operation remembers the active tab for subsequent takeover_state=true', async () => {
+  const commands = [];
+  const run = bridge(async (target, method, params) => {
+    commands.push({ tabId: target.tabId, method, params });
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: `frame-${target.tabId}` } } };
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: 77 };
+    return {};
+  });
+  const chrome = run('chrome');
+  chrome.debugger.attach = async () => {};
+  chrome.tabs.get = async (tabId) => ({ id: tabId, url: `https://tab${tabId}.example/` });
+  run('cachedOverlayScript = "true"; sendJSON = () => {};');
+
+  const s1 = (await run('handleBrowserLevelCommand("Target.attachToTarget", { targetId: "tab-1" })')).sessionId;
+  const s4 = (await run('handleBrowserLevelCommand("Target.attachToTarget", { targetId: "tab-4" })')).sessionId;
+  await run(`handleSessionCommand(${JSON.stringify(s1)}, "Runtime.evaluate", { expression: "1", returnByValue: true })`);
+  await run(`handleSessionCommand(${JSON.stringify(s1)}, "Page.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s4)}, "Page.getFrameTree", {})`);
+  assert.equal(run('activeTakeoverTabId'), 4);
+
+  commands.length = 0;
+  await run('setTakeoverActiveLocked(true)');
+  assert.ok(commands.some(c => c.tabId === 4 && c.params?.expression?.includes('setInputShield(true)')));
+  assert.ok(!commands.some(c => c.tabId === 1));
+});
+
+test('Target.getTargets snapshot avoids tabs.get RPCs during burst Target.attachToTarget and replays deferred enables on demand', async () => {
+  const attached = [];
+  const sentCommands = [];
+  let tabsGetCalls = 0;
+  const run = bridge(async (target, method, params) => {
+    sentCommands.push({ tabId: target.tabId, method, params });
+    if (method === 'WebMCP.enable') throw new Error('unsupported domain');
+    return {};
+  });
+  const chrome = run('chrome');
+  const allTabs = Array.from({ length: 50 }, (_, i) => ({
+    id: i + 1,
+    url: `https://page${i + 1}.example/`,
+    title: `Page ${i + 1}`,
+  }));
+  chrome.tabs.query = async () => allTabs;
+  chrome.tabs.get = async (tabId) => {
+    tabsGetCalls++;
+    return { id: tabId, url: `https://page${tabId}.example/`, title: `Page ${tabId}` };
+  };
+  chrome.debugger.attach = async (target) => { attached.push(target.tabId); };
+  run('sendJSON = () => {};');
+
+  const { targetInfos } = await run('handleBrowserLevelCommand("Target.getTargets", {})');
+  assert.equal(targetInfos.length, 50);
+
+  // Attach all 50 tabs in burst: should reuse snapshot with 0 chrome.tabs.get calls and 0 debugger attaches.
+  const sessions = [];
+  for (let i = 1; i <= 50; i++) {
+    const res = await run(`handleBrowserLevelCommand("Target.attachToTarget", { targetId: "tab-${i}" })`);
+    sessions.push(res.sessionId);
+  }
+  assert.equal(tabsGetCalls, 0);
+  assert.deepEqual(attached, []);
+
+  // Buffer enables + cancel one via disable on tab 2 without attaching debugger.
+  const s2 = sessions[1];
+  await run(`handleSessionCommand(${JSON.stringify(s2)}, "Page.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s2)}, "Runtime.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s2)}, "WebMCP.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s2)}, "CSS.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s2)}, "CSS.disable", {})`);
+  assert.deepEqual(attached, []);
+  assert.equal(sentCommands.length, 0);
+
+  // First real operation attaches tab 2 and replays remaining deferred enables before executing the command.
+  await run(`handleSessionCommand(${JSON.stringify(s2)}, "Page.bringToFront", {})`);
+  assert.deepEqual(attached, [2]);
+  const methods = sentCommands.map(c => c.method);
+  assert.deepEqual(methods.slice(0, 3), ['Page.enable', 'Runtime.enable', 'WebMCP.enable']);
+  assert.equal(methods[3], 'Page.bringToFront');
+  assert.ok(!methods.includes('CSS.enable'));
+
+  // Revoking control rejects even liveness probes on unattached sessions.
+  const s5 = sessions[4];
+  run('controlAllowed = false;');
+  await assert.rejects(
+    run(`handleSessionCommand(${JSON.stringify(s5)}, "Runtime.evaluate", { expression: "1", returnByValue: true })`),
+    /撤销/
+  );
 });
