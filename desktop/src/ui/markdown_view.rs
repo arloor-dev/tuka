@@ -6,6 +6,7 @@ use crate::ui::image_viewer::{
     ImagePreviewItem, OnPreviewImage, resolve_markdown_image_source,
 };
 use crate::ui::selectable_text::{SelectableRichText, selectable_text};
+use crate::ui::theme::typography;
 use gpui::{
     AnyElement, App, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
     MouseButton, Orientation, ParentElement as _, RenderOnce, Role, ScrollHandle, SharedString,
@@ -356,30 +357,38 @@ fn render_block(
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
-    let body_size = if compact { px(13.5) } else { px(15.) };
-    let body_line_height = if compact { px(21.5) } else { px(26.5) };
+    let body_size = if compact {
+        typography::COMPACT_BODY
+    } else {
+        typography::BODY
+    };
+    let body_line_height = if compact {
+        typography::COMPACT_LINE_HEIGHT
+    } else {
+        typography::BODY_LINE_HEIGHT
+    };
     match block {
         MdBlock::Heading { level, spans } => {
             let text_size = if compact {
                 match level {
-                    1 => px(16.5),
-                    2 => px(15.),
-                    _ => px(14.),
+                    1 => typography::COMPACT_H1,
+                    2 => typography::COMPACT_H2,
+                    _ => typography::COMPACT_H3,
                 }
             } else {
                 match level {
-                    1 => px(21.5),
-                    2 => px(18.5),
-                    3 => px(16.),
-                    _ => px(15.),
+                    1 => typography::HEADING_1,
+                    2 => typography::HEADING_2,
+                    3 => typography::HEADING_3,
+                    _ => typography::HEADING_4,
                 }
             };
             let top_pad = if compact {
-                px(4.)
+                px(3.5)
             } else if *level <= 2 {
-                px(10.)
+                px(8.)
             } else {
-                px(6.)
+                px(5.)
             };
             let heading_label = inline_spans_plain_text(spans);
             let has_interactive_or_media = spans
@@ -482,9 +491,9 @@ fn render_block(
                         .role(Role::Label)
                         .aria_label(code.clone())
                         .px_3p5()
-                        .py_3()
-                        .text_size(px(13.))
-                        .line_height(px(20.5))
+                        .py_2p5()
+                        .text_size(typography::CODE)
+                        .line_height(typography::CODE_LINE_HEIGHT)
                         .font_family(theme.mono_font_family.clone())
                         .text_color(theme.foreground)
                         .whitespace_nowrap()
@@ -829,10 +838,18 @@ fn render_native_table(
     } else {
         px(96. * col_count as f32)
     };
-    let cell_px = if compact { px(7.) } else { px(10.) };
-    let cell_py = if compact { px(7.) } else { px(9.) };
-    let cell_text_size = if compact { px(12.5) } else { px(13.5) };
-    let cell_line_h = if compact { px(18.5) } else { px(20.5) };
+    let cell_px = if compact { px(7.) } else { px(11.) };
+    let cell_py = if compact { px(6.5) } else { px(8.5) };
+    let cell_text_size = if compact {
+        typography::COMPACT_TABLE_CELL
+    } else {
+        typography::TABLE_CELL
+    };
+    let cell_line_h = if compact {
+        typography::COMPACT_TABLE_LINE_HEIGHT
+    } else {
+        typography::TABLE_LINE_HEIGHT
+    };
 
     let mut table = v_flex()
         .id(named_id(id.clone()))

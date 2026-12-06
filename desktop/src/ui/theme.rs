@@ -1,11 +1,121 @@
-use gpui::{App, Hsla, Window, rgb};
+use gpui::{App, Hsla, SharedString, Window, rgb};
 use gpui_component::{Theme, ThemeMode};
+use std::sync::OnceLock;
+
+/// Antigravity-aligned typography scale (px), calibrated against side-by-side
+/// Windows desktop rendering of Google Antigravity.
+///
+/// Keeps root `Theme::font_size` (`window.rem_size`) at `16px` so Tailwind-style
+/// spacing utilities remain proportional while matching Antigravity's airy `16px`
+/// prose, `14.5px` sidebar/header chrome, `14px` code/compact text, and `12.5px`
+/// metadata.
+pub mod typography {
+    use gpui::{Pixels, px};
+
+    pub const REM_BASE: Pixels = px(16.);
+    pub const MONO_BASE: Pixels = px(14.);
+
+    pub const WELCOME_TITLE: Pixels = px(26.);
+    pub const PAGE_TITLE: Pixels = px(20.);
+    pub const SECTION_TITLE: Pixels = px(16.);
+    pub const CHAT_HEADER_TITLE: Pixels = px(14.5);
+
+    pub const BODY: Pixels = px(16.);
+    pub const BODY_LINE_HEIGHT: Pixels = px(26.);
+    pub const USER_BUBBLE: Pixels = px(16.);
+    pub const USER_BUBBLE_LINE_HEIGHT: Pixels = px(25.);
+    pub const COMPOSER: Pixels = px(15.5);
+
+    pub const HEADING_1: Pixels = px(22.);
+    pub const HEADING_2: Pixels = px(19.);
+    pub const HEADING_3: Pixels = px(17.);
+    pub const HEADING_4: Pixels = px(16.);
+
+    pub const COMPACT_BODY: Pixels = px(14.);
+    pub const COMPACT_LINE_HEIGHT: Pixels = px(22.);
+    pub const COMPACT_H1: Pixels = px(16.5);
+    pub const COMPACT_H2: Pixels = px(15.);
+    pub const COMPACT_H3: Pixels = px(14.);
+
+    pub const CODE: Pixels = px(14.);
+    pub const CODE_LINE_HEIGHT: Pixels = px(21.5);
+    pub const TABLE_CELL: Pixels = px(14.5);
+    pub const TABLE_LINE_HEIGHT: Pixels = px(22.);
+    pub const COMPACT_TABLE_CELL: Pixels = px(13.);
+    pub const COMPACT_TABLE_LINE_HEIGHT: Pixels = px(19.5);
+
+    pub const SIDEBAR_ITEM: Pixels = px(14.5);
+    pub const SIDEBAR_SECTION: Pixels = px(13.);
+    pub const CHROME_LABEL: Pixels = px(13.5);
+    pub const ACTIVITY_LABEL: Pixels = px(14.);
+    pub const CARD_TITLE: Pixels = px(14.5);
+    pub const CARD_BODY: Pixels = px(13.5);
+    pub const CARD_BODY_LINE_HEIGHT: Pixels = px(21.);
+    pub const ASSISTANT_NAME: Pixels = px(14.);
+    pub const SETTINGS_TAB: Pixels = px(14.);
+    pub const SETTINGS_LABEL: Pixels = px(13.5);
+    pub const META: Pixels = px(12.5);
+}
+
+const UI_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
+    &["Google Sans", "Inter", "Segoe UI"]
+} else if cfg!(target_os = "macos") {
+    &["Google Sans"]
+} else {
+    &["Google Sans", "Inter", "Noto Sans"]
+};
+
+const MONO_FONT_CANDIDATES: &[&str] = if cfg!(target_os = "windows") {
+    &[
+        "Google Sans Code",
+        "Cascadia Mono",
+        "JetBrains Mono",
+        "Cascadia Code",
+        "Consolas",
+    ]
+} else if cfg!(target_os = "macos") {
+    &["Google Sans Code", "SF Mono", "Menlo", "Monaco"]
+} else {
+    &[
+        "Google Sans Code",
+        "JetBrains Mono",
+        "Noto Sans Mono",
+        "DejaVu Sans Mono",
+    ]
+};
+
+fn pick_installed_font(candidates: &[&str], installed: &[String]) -> Option<SharedString> {
+    candidates
+        .iter()
+        .find(|candidate| installed.iter().any(|name| name == *candidate))
+        .map(|name| SharedString::from(*name))
+}
+
+fn resolved_font_families(cx: &App) -> (Option<SharedString>, Option<SharedString>) {
+    static RESOLVED: OnceLock<(Option<SharedString>, Option<SharedString>)> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            let installed = cx.text_system().all_font_names();
+            (
+                pick_installed_font(UI_FONT_CANDIDATES, &installed),
+                pick_installed_font(MONO_FONT_CANDIDATES, &installed),
+            )
+        })
+        .clone()
+}
 
 pub fn apply(mode: ThemeMode, window: &mut Window, cx: &mut App) {
+    let (ui_font, mono_font) = resolved_font_families(cx);
     Theme::change(mode, Some(window), cx);
     Theme::update(cx, |theme| {
-        theme.font_size = gpui::px(16.);
-        theme.mono_font_size = gpui::px(13.5);
+        if let Some(family) = ui_font {
+            theme.font_family = family;
+        }
+        if let Some(family) = mono_font {
+            theme.mono_font_family = family;
+        }
+        theme.font_size = typography::REM_BASE;
+        theme.mono_font_size = typography::MONO_BASE;
         let color = |light, dark| -> Hsla { rgb(if mode.is_dark() { dark } else { light }).into() };
         let c = &mut theme.colors;
         // Warm light-first layered studio surface system:
@@ -94,4 +204,44 @@ pub fn inline_code_bg(is_dark: bool) -> Hsla {
 /// Subtle elevated badge fill for micro tags and metadata chips inside cards.
 pub fn subtle_pill_bg(is_dark: bool) -> Hsla {
     rgb(if is_dark { 0x242731 } else { 0xf4f2ec }).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::px;
+
+    #[test]
+    fn pick_installed_font_respects_priority_and_falls_back_cleanly() {
+        let installed = vec![
+            "Segoe UI".to_string(),
+            "Consolas".to_string(),
+            "Cascadia Mono".to_string(),
+        ];
+        assert_eq!(
+            pick_installed_font(&["Google Sans", "Inter", "Segoe UI"], &installed),
+            Some(SharedString::from("Segoe UI"))
+        );
+        assert_eq!(
+            pick_installed_font(&["Google Sans Code", "Cascadia Mono", "Consolas"], &installed),
+            Some(SharedString::from("Cascadia Mono"))
+        );
+        assert_eq!(pick_installed_font(&["Missing Font"], &installed), None);
+    }
+
+    #[test]
+    fn typography_scale_matches_antigravity_hierarchy() {
+        assert_eq!(typography::REM_BASE, px(16.));
+        assert_eq!(typography::BODY, px(16.));
+        assert_eq!(typography::USER_BUBBLE, typography::BODY);
+        assert!(typography::COMPOSER >= px(15.));
+        assert!(typography::META >= px(12.));
+        assert!(typography::HEADING_1 > typography::HEADING_2);
+        assert!(typography::HEADING_2 > typography::HEADING_3);
+        assert!(typography::HEADING_3 > typography::BODY);
+        assert!(typography::BODY > typography::SIDEBAR_ITEM);
+        assert!(typography::SIDEBAR_ITEM >= typography::COMPACT_BODY);
+        assert!(typography::COMPACT_BODY > typography::META);
+        assert!(typography::CODE > typography::META);
+    }
 }

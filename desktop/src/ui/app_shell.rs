@@ -29,6 +29,7 @@ use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
 use crate::ui::selectable_text::{begin_render_frame, selectable_text};
 use crate::ui::settings_view::*;
+use crate::ui::theme::typography;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -4292,14 +4293,10 @@ impl TukaApp {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_sm()
-                                    .font_weight(if expanded {
-                                        gpui::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui::FontWeight::MEDIUM
-                                    })
+                                    .text_size(typography::SIDEBAR_ITEM)
+                                    .font_weight(gpui::FontWeight::NORMAL)
                                     .text_color(if expanded {
-                                        theme.foreground.opacity(0.95)
+                                        theme.foreground.opacity(0.88)
                                     } else {
                                         theme.muted_foreground
                                     })
@@ -4435,8 +4432,8 @@ impl TukaApp {
                     .gap_1()
                     .child(
                         a11y_heading("projects-heading", 2, header_title)
-                            .text_size(px(13.))
-                            .font_medium()
+                            .text_size(typography::SIDEBAR_SECTION)
+                            .font_weight(gpui::FontWeight::NORMAL)
                             .text_color(theme.muted_foreground),
                     )
                     .child(
@@ -4780,7 +4777,7 @@ impl TukaApp {
                             .gap_4()
                             .child(
                                 a11y_heading("project-editor-heading", 1, editor_title)
-                                    .text_2xl()
+                                    .text_size(typography::PAGE_TITLE)
                                     .font_semibold(),
                             )
                             .child(
@@ -5042,7 +5039,7 @@ impl TukaApp {
             .border_1()
             .border_color(if active { card_border } else { transparent_bg })
             .focus_visible(move |s| s.border_color(ring))
-            .text_size(px(13.))
+            .text_size(typography::CHROME_LABEL)
             .font_weight(if active {
                 gpui::FontWeight::SEMIBOLD
             } else {
@@ -6499,16 +6496,12 @@ impl TukaApp {
                     .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
                     .flex_1()
                     .min_w_0()
-                    .text_sm()
-                    .font_weight(if active || item.unread {
-                        gpui::FontWeight::MEDIUM
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(if active {
+                    .text_size(typography::SIDEBAR_ITEM)
+                    .font_weight(gpui::FontWeight::NORMAL)
+                    .text_color(if active || item.unread {
                         theme.foreground
                     } else {
-                        theme.foreground.opacity(0.86)
+                        theme.foreground.opacity(0.84)
                     })
                     .truncate()
                     .child(title.clone()),
@@ -6555,7 +6548,7 @@ impl TukaApp {
                     .py_px()
                     .rounded_full()
                     .bg(theme.warning.opacity(0.16))
-                    .text_size(px(11.5))
+                    .text_size(typography::META)
                     .font_medium()
                     .text_color(theme.warning)
                     .child("待回复")
@@ -6570,7 +6563,7 @@ impl TukaApp {
                 div()
                     .flex_shrink_0()
                     .pr_0p5()
-                    .text_xs()
+                    .text_size(typography::META)
                     .text_color(quiet)
                     .child(rel_time)
                     .into_any_element()
@@ -6776,8 +6769,8 @@ impl TukaApp {
                     .px_2p5()
                     .py_1p5()
                     .rounded(px(8.))
-                    .text_size(px(12.5))
-                    .font_medium()
+                    .text_size(typography::SIDEBAR_SECTION)
+                    .font_weight(gpui::FontWeight::NORMAL)
                     .text_color(quiet)
                     .hover(|s| {
                         s.text_color(theme.foreground)
@@ -6892,8 +6885,8 @@ impl TukaApp {
                         .border_1()
                         .border_color(card_border)
                         .shadow_xs()
-                        .text_sm()
-                        .font_medium()
+                        .text_size(typography::SIDEBAR_ITEM)
+                        .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(theme.foreground)
                         .focus_visible(move |s| s.border_color(ring))
                         .hover(move |s| s.bg(theme.popover).border_color(hover_border))
@@ -6966,7 +6959,7 @@ impl TukaApp {
                     .child(
                         div()
                             .px_1()
-                            .text_size(px(11.5))
+                            .text_size(typography::META)
                             .text_color(quiet)
                             .child(result_hint),
                     ),
@@ -7008,12 +7001,8 @@ impl TukaApp {
                 }
             })
             .cursor_pointer()
-            .text_sm()
-            .font_weight(if on_automations {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::NORMAL
-            })
+            .text_size(typography::SIDEBAR_ITEM)
+            .font_weight(gpui::FontWeight::NORMAL)
             .text_color(if on_automations {
                 theme.foreground
             } else {
@@ -7076,12 +7065,8 @@ impl TukaApp {
                 }
             })
             .cursor_pointer()
-            .text_sm()
-            .font_weight(if on_memory {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::NORMAL
-            })
+            .text_size(typography::SIDEBAR_ITEM)
+            .font_weight(gpui::FontWeight::NORMAL)
             .text_color(if on_memory {
                 theme.foreground
             } else {
@@ -7150,12 +7135,8 @@ impl TukaApp {
                 }
             })
             .cursor_pointer()
-            .text_size(px(13.5))
-            .font_weight(if on_settings {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::MEDIUM
-            })
+            .text_size(typography::SIDEBAR_ITEM)
+            .font_weight(gpui::FontWeight::NORMAL)
             .text_color(if on_settings {
                 theme.foreground
             } else {
@@ -7565,7 +7546,8 @@ impl TukaApp {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
-                    .text_xs()
+                    .text_size(typography::CHAT_HEADER_TITLE)
+                    .font_weight(gpui::FontWeight::NORMAL)
                     .text_color(theme.muted_foreground)
                     .child(Icon::new(IconName::Folder).xsmall())
                     .child(active_proj_name),
@@ -7573,7 +7555,7 @@ impl TukaApp {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_xs()
+                    .text_size(typography::CHAT_HEADER_TITLE)
                     .text_color(crate::ui::theme::quiet_text(self.is_dark))
                     .child("/"),
             )
@@ -7581,8 +7563,8 @@ impl TukaApp {
                 a11y_heading("chat-title", 1, chat_title)
                     .accessibility_id("tuka.chat.title")
                     .min_w_0()
-                    .text_size(px(14.5))
-                    .font_semibold()
+                    .text_size(typography::CHAT_HEADER_TITLE)
+                    .font_weight(gpui::FontWeight::NORMAL)
                     .text_color(theme.foreground)
                     .truncate(),
             );
@@ -8346,10 +8328,11 @@ impl TukaApp {
         let paste_entity = cx.entity().clone();
         inner_card = inner_card
             .child(
-                div().w_full().text_size(px(15.)).child(
+                div().w_full().child(
                     Textarea::new(&self.composer_input)
                         .accessibility_id("tuka.chat.composer.input")
                         .appearance(false)
+                        .text_size(typography::COMPOSER)
                         .aria_label("任务指令")
                         .on_paste(move |clipboard, _window, cx| {
                             paste_entity.update(cx, |this, cx| {
@@ -10271,7 +10254,7 @@ impl TukaApp {
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(typography::CHROME_LABEL)
                             .text_color(theme.muted_foreground)
                             .child("搜索"),
                     )
@@ -10288,7 +10271,7 @@ impl TukaApp {
                 .px_4()
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(typography::CHROME_LABEL)
                         .font_medium()
                         .text_color(theme.muted_foreground)
                         .child("偏好设置"),
@@ -10302,7 +10285,7 @@ impl TukaApp {
                 .px_4()
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(typography::CHROME_LABEL)
                         .font_medium()
                         .text_color(theme.muted_foreground)
                         .child("项目管理"),
@@ -10370,7 +10353,7 @@ impl TukaApp {
                     }
                 })
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(typography::CHROME_LABEL)
                 .font_medium()
                 .text_color(if self.inspector_visible {
                     theme.foreground
@@ -10558,7 +10541,7 @@ impl TukaApp {
                 .border_1()
                 .border_color(if active { card_border } else { transparent_bg })
                 .focus_visible(move |s| s.border_color(ring_color))
-                .text_size(px(13.5))
+                .text_size(typography::SETTINGS_TAB)
                 .font_weight(if active {
                     gpui::FontWeight::SEMIBOLD
                 } else {
@@ -11124,7 +11107,7 @@ impl TukaApp {
                             .child(
                                 a11y_heading("settings-page-title", 1, tab_label)
                                     .accessibility_id("tuka.settings.title")
-                                    .text_xl()
+                                    .text_size(typography::PAGE_TITLE)
                                     .font_semibold(),
                             )
                             .child(body),

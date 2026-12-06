@@ -10,6 +10,7 @@ use crate::ui::markdown_view::{
     build_inline_diff_lines, render_compact_markdown_doc, render_diff_lines, render_markdown_doc,
 };
 use crate::ui::selectable_text::selectable_text;
+use crate::ui::theme::typography;
 use gpui::Window;
 use gpui::{
     AnyElement, App, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Role,
@@ -552,7 +553,7 @@ pub fn render_empty_workbench(
                 .child(img("tuka/logo.svg").size(px(54.)).flex_shrink_0())
                 .child(
                     a11y_heading("empty-workbench-title", 1, "你好，今天想构建什么？")
-                        .text_size(px(28.))
+                        .text_size(typography::WELCOME_TITLE)
                         .font_semibold()
                         .text_color(theme.foreground),
                 )
@@ -683,7 +684,7 @@ pub fn render_empty_workbench(
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_sm()
+                                    .text_size(typography::CARD_TITLE)
                                     .font_semibold()
                                     .text_color(theme.foreground)
                                     .child(title),
@@ -702,8 +703,8 @@ pub fn render_empty_workbench(
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .line_height(px(19.5))
+                            .text_size(typography::CARD_BODY)
+                            .line_height(typography::CARD_BODY_LINE_HEIGHT)
                             .text_color(theme.muted_foreground)
                             .line_clamp(2)
                             .child(desc),
@@ -888,8 +889,8 @@ fn render_turn(
                 div()
                     .id(named_id(format!("{turn_id}:body")))
                     .role(Role::Paragraph)
-                    .text_size(px(15.))
-                    .line_height(px(24.))
+                    .text_size(typography::USER_BUBBLE)
+                    .line_height(typography::USER_BUBBLE_LINE_HEIGHT)
                     .text_color(theme.foreground)
                     .child(
                         div()
@@ -977,7 +978,7 @@ fn render_turn(
                 .child(img("tuka/logo.svg").size(px(22.)).flex_shrink_0())
                 .child(
                     a11y_heading(named_id(format!("{turn_id}:heading")), 3, "Tuka")
-                        .text_size(px(13.5))
+                        .text_size(typography::ASSISTANT_NAME)
                         .font_semibold()
                         .text_color(theme.foreground.opacity(0.8)),
                 ),
@@ -1214,7 +1215,7 @@ fn render_activity_group(
         } else {
             card_border.opacity(0.65)
         })
-        .text_size(px(13.))
+        .text_size(typography::ACTIVITY_LABEL)
         .text_color(theme.muted_foreground)
         .hover(move |s| s.bg(theme.secondary).border_color(hover_border))
         .focus_visible(move |s| s.border_color(ring))
@@ -1665,7 +1666,7 @@ fn render_subagent_card(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_sm()
+                .text_size(typography::CARD_TITLE)
                 .font_semibold()
                 .text_color(theme.foreground)
                 .child(agent_title),
@@ -1762,8 +1763,8 @@ fn render_subagent_card(
             div()
                 .w_full()
                 .min_w_0()
-                .text_size(px(13.5))
-                .line_height(px(20.))
+                .text_size(typography::CARD_BODY)
+                .line_height(typography::CARD_BODY_LINE_HEIGHT)
                 .text_color(theme.foreground.opacity(0.88))
                 .line_clamp(2)
                 .child(body_preview.to_owned()),

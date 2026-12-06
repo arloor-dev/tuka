@@ -4,6 +4,7 @@ use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_label, a11y_status, is_activation_key, named_id,
 };
 use crate::ui::app_shell::copy_button;
+use crate::ui::theme::typography;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
@@ -391,7 +392,7 @@ fn render_section_card_with_badge(
                 2,
                 title.to_string(),
             )
-            .text_base()
+            .text_size(typography::SECTION_TITLE)
             .font_semibold()
             .text_color(theme.foreground),
         );
@@ -424,7 +425,7 @@ fn render_section_card_with_badge(
                         named_id(format!("settings-card:{id}:subtitle")),
                         subtitle.to_string(),
                     )
-                    .text_size(px(13.))
+                    .text_size(typography::SETTINGS_LABEL)
                     .text_color(theme.muted_foreground),
                 ),
         )
@@ -535,7 +536,7 @@ pub fn render_labeled_input(
                 named_id(format!("settings-field:{id}:label")),
                 label.to_string(),
             )
-            .text_size(px(13.))
+            .text_size(typography::SETTINGS_LABEL)
             .font_medium()
             .text_color(theme.muted_foreground),
         )
@@ -623,7 +624,7 @@ pub fn render_models_panel<T: 'static>(
             } else {
                 theme.transparent
             })
-            .text_size(px(13.5))
+            .text_size(typography::SETTINGS_TAB)
             .font_weight(if active {
                 gpui::FontWeight::SEMIBOLD
             } else {
@@ -1205,7 +1206,7 @@ pub fn render_feishu_panel<T: 'static>(
                         .gap_0p5()
                         .child(
                             a11y_heading("settings-card:feishu.status:title", 2, "连接状态")
-                                .text_base()
+                                .text_size(typography::SECTION_TITLE)
                                 .font_semibold()
                                 .text_color(theme.foreground),
                         )
@@ -1386,7 +1387,7 @@ pub fn render_schedules_panel<T: 'static>(
             } else {
                 theme.transparent
             })
-            .text_size(px(13.))
+            .text_size(typography::SETTINGS_TAB)
             .font_weight(if active {
                 gpui::FontWeight::SEMIBOLD
             } else {
