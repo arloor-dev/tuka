@@ -1239,12 +1239,14 @@ private fun AgentChatContent(
             followOutput = savedPosition.followOutput
             listState.requestScrollToItem(
                 index = savedPosition.index.coerceIn(0, lastItemIndex),
-                scrollOffset = savedPosition.offset,
+                // 偏移是单个 item 内部的像素，不可能接近 Int.MAX_VALUE。历史快照若带上
+                // 这个哨兵值，下一次拖动会在 LazyList 测量里溢出成负数并闪退。
+                scrollOffset = savedPosition.offset.coerceIn(0, 1_000_000),
             )
         } else if (uiState.running) {
             followOutput = true
             val anchorIndex = timelineItems.size + if (uiState.events.none { it.partial }) 1 else 0
-            listState.requestScrollToItem(anchorIndex, scrollOffset = Int.MAX_VALUE)
+            listState.requestScrollToItem(anchorIndex)
         } else {
             val lastUserIndex = timelineItems
                 .indexOfLast { it is AgentTimelineItem.UserMessage }
@@ -1254,7 +1256,7 @@ private fun AgentChatContent(
                 listState.requestScrollToItem(lastUserIndex)
             } else {
                 followOutput = true
-                listState.requestScrollToItem(timelineItems.size, scrollOffset = Int.MAX_VALUE)
+                listState.requestScrollToItem(timelineItems.size)
             }
         }
         restoredConversationKey = conversationKey
@@ -1280,12 +1282,15 @@ private fun AgentChatContent(
     }
 
     // 把滚动请求并入下一轮列表重测量,避免先按旧高度滚动、再因新高度二次修正。
-    // 键覆盖末条事件内容,流式文本增长时也能持续跟随;目标是列表末尾的锚点项。
+    // 键覆盖末条事件内容,流式文本增长时也能持续跟随;目标是列表末尾的 1dp 锚点。
+    // offset 必须为 0：LazyList 会在同一次测量里回拉不足一屏的内容，从而停在底部。
+    // 不能传 Int.MAX_VALUE。该值会原样记进 firstVisibleItemScrollOffset，手指再向上
+    // 拖动时 offset - (-delta) 溢出成负数，LazyListMeasure 的 require 直接闪退。
     val showTyping = uiState.running && uiState.events.none { it.partial }
     LaunchedEffect(timelineItems.size, uiState.events.lastOrNull(), followOutput, uiState.conversationLoading, showTyping) {
         if (followOutput && timelineItems.isNotEmpty()) {
             val anchorIndex = timelineItems.size + (if (showTyping) 1 else 0)
-            listState.requestScrollToItem(anchorIndex, scrollOffset = Int.MAX_VALUE)
+            listState.requestScrollToItem(anchorIndex)
         }
     }
 
