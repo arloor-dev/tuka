@@ -77,6 +77,18 @@ impl ApiClient {
         )
     }
 
+    /// Resolves a workspace or subagent screenshot path through `tukad`'s
+    /// `/api/chat/workspace/file` endpoint with daemon-enforced path policy.
+    pub fn authenticated_workspace_file_url(&self, raw_path: &str) -> String {
+        let ep = self.endpoint();
+        format!(
+            "{}/api/chat/workspace/file?path={}&token={}",
+            ep.base_url,
+            url_encode(raw_path.trim()),
+            url_encode(&ep.token)
+        )
+    }
+
     pub async fn download_preview_image(
         &self,
         source: &str,
@@ -87,7 +99,8 @@ impl ApiClient {
         anyhow::ensure!(
             url.origin() == origin.origin()
                 && (url.path().starts_with("/api/chat/media/")
-                    || url.path() == "/api/chat/image_proxy"),
+                    || url.path() == "/api/chat/image_proxy"
+                    || url.path() == "/api/chat/workspace/file"),
             "图片未通过本地媒体服务加载"
         );
         let query = url

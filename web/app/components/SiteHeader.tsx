@@ -33,14 +33,9 @@ export function SiteHeader({
             className="h-9 w-9 shrink-0 rounded-xl ring-1 ring-slate-900/8 shadow-2xs transition-transform duration-150 group-hover:scale-[1.03]"
             aria-hidden="true"
           />
-          <span className="hidden items-baseline gap-1.5 sm:flex">
-            <strong className="text-[17px] font-bold tracking-tight text-slate-900">
-              Tuka
-            </strong>
-            <span className="rounded-md bg-[#f3f1ff] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.1em] text-[#5b49ce]">
-              Stock
-            </span>
-          </span>
+          <strong className="hidden text-[17px] font-bold tracking-tight text-slate-900 sm:inline">
+            Tuka
+          </strong>
         </Link>
         <div className="min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           <TopNavigation variant="pill" />

@@ -45,42 +45,43 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 		resolvedName string
 	)
 
-	roots, ok := s.resolveWorkspaceRoots(w, r, user)
-	if !ok {
-		return
-	}
-	if len(roots) > 0 {
-		if resolved, allowed := resolveSafeWorkspaceFile(roots, s.cfg.WorkspaceLoader.Denied, rawPath); allowed {
-			opened, err := os.Open(resolved)
-			if err != nil {
-				if os.IsNotExist(err) {
-					writeError(w, http.StatusNotFound, "not_found", "文件不存在")
-					return
-				}
-				writeError(w, http.StatusForbidden, "forbidden", "无法读取目标文件")
+	// Narrow exception matching tools.FileService.ReadLocalImage: allow only
+	// <session>/<run>/screenshots/{shot-,crop-}* images inside configured
+	// browser-runs / computer-runs directories via os.OpenInRoot. Checked
+	// before session workspace lookup so subagent screenshots remain readable
+	// even if sessionId is omitted or stale.
+	if opened, name, matched, openErr := openSafeSubagentScreenshot(s.cfg.SubagentRunDirs, rawPath); matched {
+		if openErr != nil {
+			if os.IsNotExist(openErr) {
+				writeError(w, http.StatusNotFound, "not_found", "文件不存在")
 				return
 			}
-			file = opened
-			resolvedName = filepath.Base(resolved)
+			writeError(w, http.StatusForbidden, "forbidden", "无法读取目标文件")
+			return
 		}
+		file = opened
+		resolvedName = name
 	}
 
 	if file == nil {
-		// Narrow exception matching tools.FileService.ReadLocalImage: allow only
-		// <session>/<run>/screenshots/{shot-,crop-}* images inside configured
-		// browser-runs / computer-runs directories via os.OpenInRoot.
-		opened, name, matched, openErr := openSafeSubagentScreenshot(s.cfg.SubagentRunDirs, rawPath)
-		if matched {
-			if openErr != nil {
-				if os.IsNotExist(openErr) {
-					writeError(w, http.StatusNotFound, "not_found", "文件不存在")
+		roots, ok := s.resolveWorkspaceRoots(w, r, user)
+		if !ok {
+			return
+		}
+		if len(roots) > 0 {
+			if resolved, allowed := resolveSafeWorkspaceFile(roots, s.cfg.WorkspaceLoader.Denied, rawPath); allowed {
+				opened, err := os.Open(resolved)
+				if err != nil {
+					if os.IsNotExist(err) {
+						writeError(w, http.StatusNotFound, "not_found", "文件不存在")
+						return
+					}
+					writeError(w, http.StatusForbidden, "forbidden", "无法读取目标文件")
 					return
 				}
-				writeError(w, http.StatusForbidden, "forbidden", "无法读取目标文件")
-				return
+				file = opened
+				resolvedName = filepath.Base(resolved)
 			}
-			file = opened
-			resolvedName = name
 		}
 	}
 

@@ -44,6 +44,16 @@ import {
   TukaAssetImage,
   useResolvedTukaImageSrc,
 } from "~/components/agent/TukaAssetImage";
+import {
+  browserDisplayName,
+  buildSubagentExecutionView,
+  extractUnembeddedSubagentScreenshots,
+  isSubagentToolName,
+  platformDisplayName,
+  subagentProgressKey,
+  type SelectedSubagentRef,
+  type SubagentStep,
+} from "~/components/agent/subagent-utils";
 import { agentImageProxyUrl } from "~/lib/agent-image-proxy";
 import type { ImageProxyUrlBuilder } from "~/lib/agent-image-proxy";
 import {
@@ -297,6 +307,7 @@ export interface ToolExecution {
   result: AgentPart | null;
   callLocation: ToolPartLocation | null;
   resultLocation: ToolPartLocation | null;
+  invocationId?: string;
 }
 
 export interface ToolExecutionIndex {
@@ -822,6 +833,7 @@ export function buildToolExecutionIndex(events: AgentEvent[]): ToolExecutionInde
           result: null,
           callLocation: location,
           resultLocation: null,
+          invocationId: event.invocationId,
         };
         byCallLocation.set(locationKey, execution);
         if (invocationKey) {
@@ -853,6 +865,7 @@ export function buildToolExecutionIndex(events: AgentEvent[]): ToolExecutionInde
           result: part,
           callLocation: null,
           resultLocation: location,
+          invocationId: event.invocationId,
         });
       }
     });
@@ -1940,6 +1953,33 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
   );
 }
 
+function safeMarkdownUrlTransform(url: string, key: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return "";
+  if (key === "src") {
+    if (
+      /^https?:\/\//i.test(trimmed) ||
+      /^tuka-media:\/\//i.test(trimmed) ||
+      /^file:\/\//i.test(trimmed) ||
+      /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+      /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,/i.test(trimmed) ||
+      trimmed.startsWith("/") ||
+      !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+    ) {
+      return trimmed;
+    }
+    return "";
+  }
+  if (
+    /^https?:\/\//i.test(trimmed) ||
+    /^mailto:/i.test(trimmed) ||
+    trimmed.startsWith("#")
+  ) {
+    return trimmed;
+  }
+  return "";
+}
+
 export const MarkdownBlock = memo(function MarkdownBlock({
   content,
   streaming,
@@ -1951,6 +1991,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
     <Markdown
       remarkPlugins={[remarkGfm]}
       skipHtml
+      urlTransform={safeMarkdownUrlTransform}
       components={{
         a: ({ node: _node, href, children, ...props }) => {
           const external =
@@ -2297,6 +2338,10 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
   streaming: boolean;
 }) {
   const blocks = useMemo(() => splitMarkdownBlocks(text), [text]);
+  const fallbackShots = useMemo(
+    () => (streaming ? [] : extractUnembeddedSubagentScreenshots(text)),
+    [text, streaming]
+  );
   return (
     <div className="agent-markdown">
       {blocks.map((block, index) => (
@@ -2306,6 +2351,21 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
           streaming={streaming}
         />
       ))}
+      {fallbackShots.length > 0 && (
+        <div className="agent-fallback-screenshots">
+          {fallbackShots.map((shotPath, idx) => {
+            const fileName =
+              shotPath.replace(/\\/g, "/").split("/").pop() || `截图 ${idx + 1}`;
+            return (
+              <MarkdownImage
+                key={`fallback-shot-${shotPath}-${idx}`}
+                src={shotPath}
+                alt={fileName}
+              />
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 });
@@ -2387,6 +2447,112 @@ export const HostedToolStatusPart = memo(function HostedToolStatusPart({
       <span>{hostedToolStatusLabel(part.name, part.status)}</span>
       {!terminal && <span className="agent-live-dot" aria-hidden="true" />}
     </div>
+  );
+});
+
+export const SubagentCard = memo(function SubagentCard({
+  execution,
+  liveSteps,
+  sessionRunning,
+  selected,
+  onOpen,
+}: {
+  execution: ToolExecution;
+  liveSteps: Map<number, SubagentStep> | undefined;
+  sessionRunning: boolean;
+  selected: boolean;
+  onOpen?: (execution: ToolExecution) => void;
+}) {
+  const view = useMemo(
+    () => buildSubagentExecutionView(execution, liveSteps, sessionRunning),
+    [execution, liveSteps, sessionRunning]
+  );
+  const bodyPreview =
+    view.status === "running"
+      ? view.latestStepLabel ||
+        view.taskPreview ||
+        (view.isComputer ? "正在执行桌面操控…" : "正在执行浏览器操作…")
+      : view.taskPreview ||
+        (view.isComputer ? "桌面应用操控任务" : "浏览器自动化任务");
+
+  const metaPills: { label: string; isShot?: boolean }[] = [];
+  if (view.stepsCount !== null) {
+    metaPills.push({ label: `${view.stepsCount} 步` });
+  }
+  if (view.totalScreenshotCount > 0) {
+    metaPills.push({
+      label: `${view.totalScreenshotCount} 张截图`,
+      isShot: true,
+    });
+  }
+  if (view.isComputer) {
+    if (view.targetApp) metaPills.push({ label: view.targetApp });
+    else if (view.platform)
+      metaPills.push({ label: platformDisplayName(view.platform) });
+    if (view.targetTitle) metaPills.push({ label: view.targetTitle });
+  } else {
+    if (view.browser)
+      metaPills.push({ label: browserDisplayName(view.browser) });
+    if (view.tabGroup) metaPills.push({ label: view.tabGroup });
+    if (view.pageTitle) metaPills.push({ label: view.pageTitle });
+    else if (view.shortUrl) metaPills.push({ label: view.shortUrl });
+  }
+
+  return (
+    <button
+      type="button"
+      className={`agent-subagent-card is-${view.status} ${
+        selected ? "is-selected" : ""
+      }`}
+      onClick={() => onOpen?.(execution)}
+      aria-expanded={selected}
+      data-testid="agent-subagent-card"
+    >
+      <div className="agent-subagent-card-head">
+        <div className="agent-subagent-card-title-wrap">
+          <span
+            className={`agent-subagent-icon-badge is-${view.status}`}
+            aria-hidden="true"
+          >
+            {view.isComputer ? <ComputerDesktopIcon /> : <GlobeAltIcon />}
+          </span>
+          <strong className="agent-subagent-card-title">{view.title}</strong>
+        </div>
+        <div className="agent-subagent-card-right">
+          <span className={`agent-subagent-pill is-${view.status}`}>
+            {view.status === "running" && (
+              <span className="agent-live-dot" aria-hidden="true" />
+            )}
+            {view.status === "completed" && <CheckIcon aria-hidden="true" />}
+            {view.status === "interrupted" && <StopIcon aria-hidden="true" />}
+            {(view.status === "error" || view.status === "partial") && (
+              <ExclamationTriangleIcon aria-hidden="true" />
+            )}
+            <span>{view.statusLabel}</span>
+          </span>
+          <span className="agent-subagent-card-cta">
+            <span>{selected ? "已打开" : "详情"}</span>
+            <ChevronRightIcon aria-hidden="true" />
+          </span>
+        </div>
+      </div>
+      <p className="agent-subagent-card-preview">{bodyPreview}</p>
+      {metaPills.length > 0 && (
+        <div className="agent-subagent-card-meta">
+          {metaPills.map((pill, idx) => (
+            <span
+              key={`${pill.label}-${idx}`}
+              className={`agent-subagent-meta-tag ${
+                pill.isShot ? "is-shot" : ""
+              }`}
+            >
+              {pill.isShot && <PhotoIcon aria-hidden="true" />}
+              <span>{pill.label}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </button>
   );
 });
 
@@ -2814,6 +2980,10 @@ export const EventMessage = memo(function EventMessage({
   isLastUser = false,
   onRollback,
   onImageOpen,
+  subagentSteps,
+  sessionRunning = false,
+  selectedSubagent = null,
+  onOpenSubagent,
 }: {
   event: AgentEvent;
   eventIndex: number;
@@ -2821,6 +2991,10 @@ export const EventMessage = memo(function EventMessage({
   isLastUser?: boolean;
   onRollback?: (event: AgentEvent) => void;
   onImageOpen: (images: ViewedImage[], initialIndex: number) => void;
+  subagentSteps?: Map<string, Map<number, SubagentStep>>;
+  sessionRunning?: boolean;
+  selectedSubagent?: SelectedSubagentRef | null;
+  onOpenSubagent?: (execution: ToolExecution) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
@@ -3013,12 +3187,57 @@ export const EventMessage = memo(function EventMessage({
         partIndex += 1;
       }
       if (executions.length > 0) {
-        renderedParts.push(
-          <ToolExecutionGroup
-            key={`${event.id}-tool-group-${groupStart}`}
-            executions={executions}
-          />
-        );
+        let regularBatch: ToolExecution[] = [];
+        let batchIdx = 0;
+        const flushRegular = () => {
+          if (regularBatch.length === 0) return;
+          renderedParts.push(
+            <ToolExecutionGroup
+              key={`${event.id}-tool-group-${groupStart}-${batchIdx++}`}
+              executions={regularBatch}
+            />
+          );
+          regularBatch = [];
+        };
+        for (const execution of executions) {
+          const toolName = execution.call?.name || execution.result?.name;
+          if (isSubagentToolName(toolName)) {
+            flushRegular();
+            const invId = execution.invocationId || "";
+            const callId = execution.call?.callId || execution.result?.callId || "";
+            const liveSteps =
+              subagentSteps && activeAssetSessionId && invId && callId
+                ? subagentSteps.get(
+                    subagentProgressKey(activeAssetSessionId, invId, callId)
+                  )
+                : undefined;
+            const isSelected = Boolean(
+              selectedSubagent &&
+                ((execution.callLocation &&
+                  selectedSubagent.callLocation &&
+                  execution.callLocation.eventIndex ===
+                    selectedSubagent.callLocation.eventIndex &&
+                  execution.callLocation.partIndex ===
+                    selectedSubagent.callLocation.partIndex) ||
+                  (callId &&
+                    selectedSubagent.callId === callId &&
+                    selectedSubagent.invocationId === execution.invocationId))
+            );
+            renderedParts.push(
+              <SubagentCard
+                key={`${event.id}-subagent-${callId || groupStart}-${batchIdx++}`}
+                execution={execution}
+                liveSteps={liveSteps}
+                sessionRunning={sessionRunning}
+                selected={isSelected}
+                onOpen={onOpenSubagent}
+              />
+            );
+          } else {
+            regularBatch.push(execution);
+          }
+        }
+        flushRegular();
       }
       continue;
     }

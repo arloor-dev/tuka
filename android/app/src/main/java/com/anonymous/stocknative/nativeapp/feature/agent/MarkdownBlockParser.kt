@@ -83,13 +83,18 @@ internal fun markdownNodeBlocks(document: Node): List<MarkdownNodeBlock> = build
         node.unlink()
         if (node !is LinkReferenceDefinition) {
             val fingerprint = markdownNodeFingerprint(node)
-            val images = liftImages(node)
+            val liftedImages = liftImages(node)
+            val images = if (node !is FencedCodeBlock && node !is IndentedCodeBlock) {
+                mergeInlineSubagentScreenshots(node, liftedImages)
+            } else {
+                liftedImages
+            }
             add(
                 MarkdownNodeBlock(
                     node = node,
                     fingerprint = fingerprint,
                     images = images,
-                    hasText = images.isEmpty() || hasRenderableContent(node),
+                    hasText = liftedImages.isEmpty() || hasRenderableContent(node),
                 ),
             )
         }
@@ -138,6 +143,50 @@ private fun StringBuilder.appendPlainText(node: Node) {
         }
         child = child.next
     }
+}
+
+private fun StringBuilder.appendBlockPlainText(node: Node) {
+    var child = node.firstChild
+    while (child != null) {
+        when (child) {
+            is Text -> append(child.literal)
+            is Code -> {
+                append(' ')
+                append(child.literal)
+                append(' ')
+            }
+            is Paragraph, is ListItem, is Heading -> {
+                if (isNotEmpty()) append('\n')
+                appendBlockPlainText(child)
+                append('\n')
+            }
+            else -> appendBlockPlainText(child)
+        }
+        child = child.next
+    }
+}
+
+/**
+ * 兜底识别回复文本或行内代码中明确引用的浏览器/桌面子代理截图路径（如 browser-runs/.../screenshots/shot-4.png），
+ * 若未通过 Markdown 图片语法嵌入，则附加为可预览图片展示，并按规范化路径去重。
+ */
+private fun mergeInlineSubagentScreenshots(
+    root: Node,
+    lifted: List<MarkdownImage>,
+): List<MarkdownImage> {
+    val plain = buildString { appendBlockPlainText(root) }
+    val detected = extractSubagentScreenshotPathsFromText(plain)
+    if (detected.isEmpty()) return lifted
+    val existingKeys = lifted.mapTo(mutableSetOf()) { normalizeScreenshotPathKey(it.source) }
+    val extra = mutableListOf<MarkdownImage>()
+    detected.forEach { path ->
+        val key = normalizeScreenshotPathKey(path)
+        if (existingKeys.add(key)) {
+            val fileName = path.replace('\\', '/').substringAfterLast('/').ifBlank { "截图" }
+            extra += MarkdownImage(source = path, alt = fileName)
+        }
+    }
+    return if (extra.isEmpty()) lifted else lifted + extra
 }
 
 private fun hasRenderableContent(node: Node): Boolean {

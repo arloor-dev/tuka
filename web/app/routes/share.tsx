@@ -13,7 +13,8 @@ import {
   lastUserEventIndex,
   viewedImagesFromEvent,
 } from "~/components/agent/agent-view";
-import type { ViewedImageSelection } from "~/components/agent/agent-view";
+import { SubagentDetailSidebar } from "~/components/agent/SubagentDetailSidebar";
+import type { ToolExecution, ViewedImageSelection } from "~/components/agent/agent-view";
 import { sharedImageProxyUrl } from "~/lib/agent-image-proxy";
 import { fetchSharedSessionFromTuke } from "~/lib/tuke-agent.server";
 import "./agent.css";
@@ -138,6 +139,8 @@ export default function SharePage() {
   const lastUserIndex = lastUserEventIndex(events);
   const [viewedImages, setViewedImages] =
     useState<ViewedImageSelection | null>(null);
+  const [selectedSubagent, setSelectedSubagent] =
+    useState<ToolExecution | null>(null);
   const conversationImageGallery = useMemo(() => {
     const images: ViewedImageSelection["images"] = [];
     const offsets = new Map<string, number>();
@@ -181,6 +184,7 @@ export default function SharePage() {
                   eventIndex={index}
                   toolExecutions={toolExecutions}
                   isLastUser={index === lastUserIndex}
+                  onOpenSubagent={(exec) => setSelectedSubagent(exec)}
                   onImageOpen={(images, initialIndex) => {
                     const offset = conversationImageGallery.offsets.get(event.id);
                     setViewedImages(
@@ -197,6 +201,17 @@ export default function SharePage() {
             )}
           </div>
         </main>
+        {selectedSubagent && (
+          <SubagentDetailSidebar
+            execution={selectedSubagent}
+            liveSteps={undefined}
+            sessionRunning={false}
+            onClose={() => setSelectedSubagent(null)}
+            onOpenGallery={(images, initialIndex) =>
+              setViewedImages({ images, initialIndex })
+            }
+          />
+        )}
         {viewedImages && (
           <ImageViewer
             selection={viewedImages}

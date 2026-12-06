@@ -44,6 +44,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 const val EMPTY_SESSION_TITLE = "新对话"
@@ -105,6 +106,8 @@ data class AgentUiState(
     val imageUploadError: String? = null,
     /** 从其他页面（如人气股票「问 AI」）带入的新对话预填草稿，消费后清空。 */
     val pendingComposerPrompt: String? = null,
+    /** 浏览器/桌面子代理实时执行步骤（来自全局 SSE browser_agent_progress / computer_agent_progress）。 */
+    val subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>> = emptyMap(),
 ) {
     val activeSession: ChatSession? get() = sessions.firstOrNull { it.id == activeSessionId }
 
@@ -378,6 +381,7 @@ class AgentViewModel(
                 pendingFiles = emptyList(),
                 imageUploadsInProgress = 0,
                 imageUploadError = null,
+                subagentSteps = emptyMap(),
             )
         }
         if (!target.isConfigured) return
@@ -445,6 +449,29 @@ class AgentViewModel(
                                         } else {
                                             view
                                         }
+                                    }
+                                }
+                            }
+                            "browser_agent_progress", "computer_agent_progress" -> {
+                                val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val invId = payloadObj?.get("invocationId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val callId = payloadObj?.get("callId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val step = payloadObj?.get("step")?.jsonPrimitive?.intOrNull ?: 0
+                                val action = payloadObj?.get("action")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val shotPath = payloadObj?.get("screenshotPath")?.jsonPrimitive?.contentOrNull
+                                    ?: payloadObj?.get("screenshot_path")?.jsonPrimitive?.contentOrNull
+                                if (sid.isNotEmpty() && invId.isNotEmpty() && callId.isNotEmpty() && step > 0 && action.isNotEmpty()) {
+                                    val progressKey = SubagentProgressKey(sid, invId, callId)
+                                    _uiState.update { current ->
+                                        val updated = recordSubagentProgressStep(
+                                            existing = current.subagentSteps[progressKey].orEmpty(),
+                                            step = step,
+                                            action = action,
+                                            screenshotPath = shotPath,
+                                        )
+                                        current.copy(
+                                            subagentSteps = current.subagentSteps + (progressKey to updated),
+                                        )
                                     }
                                 }
                             }

@@ -189,8 +189,38 @@ impl ImageViewerState {
     }
 }
 
-/// Resolves a Markdown image URL (tuka-media, /api/chat/media, http(s), or workspace file)
-/// into a GPUI [`ImageSource`] and an optional external-open target.
+fn is_subagent_screenshot_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = trimmed
+        .strip_prefix("file:///")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed)
+        .replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 5 {
+        return false;
+    }
+    let file = parts[parts.len() - 1];
+    let screenshots = parts[parts.len() - 2];
+    let run_dir = parts[parts.len() - 5];
+    let lower_file = file.to_ascii_lowercase();
+    let valid_ext = lower_file.ends_with(".png")
+        || lower_file.ends_with(".jpg")
+        || lower_file.ends_with(".jpeg")
+        || lower_file.ends_with(".webp")
+        || lower_file.ends_with(".gif");
+    valid_ext
+        && (lower_file.starts_with("shot-") || lower_file.starts_with("crop-"))
+        && screenshots.eq_ignore_ascii_case("screenshots")
+        && (run_dir.eq_ignore_ascii_case("browser-runs")
+            || run_dir.eq_ignore_ascii_case("computer-runs"))
+}
+
+/// Resolves a Markdown image URL (tuka-media, /api/chat/media, http(s), workspace file,
+/// or durable subagent screenshot) into a GPUI [`ImageSource`] and an optional external-open target.
 pub fn resolve_markdown_image_source(
     url: &str,
     workspace_root: &str,
@@ -204,10 +234,16 @@ pub fn resolve_markdown_image_source(
             api.authenticated_image_proxy_url(url).into(),
             Some(url.to_string()),
         ))
-    } else {
-        let path = workspace_file_url(workspace_root, url)?.to_file_path().ok()?;
+    } else if let Some(path) =
+        workspace_file_url(workspace_root, url).and_then(|u| u.to_file_path().ok())
+    {
         let target = path.to_string_lossy().into_owned();
         Some((path.into(), Some(target)))
+    } else if is_subagent_screenshot_path(url) {
+        let auth = api.authenticated_workspace_file_url(url);
+        Some((auth.into(), Some(url.to_string())))
+    } else {
+        None
     }
 }
 

@@ -1035,6 +1035,12 @@ private fun AgentChatContent(
     var viewedImages by remember(conversationKey) {
         mutableStateOf<ImageViewerSelection?>(null)
     }
+    var selectedSubagent by remember(conversationKey) {
+        mutableStateOf<SelectedSubagentRef?>(null)
+    }
+    val toolExecutions = remember(uiState.events) {
+        buildToolExecutionIndex(uiState.events)
+    }
 
     LaunchedEffect(uiState.queuedMessages) {
         val editingId = editingQueuedMessage?.localId ?: return@LaunchedEffect
@@ -1268,9 +1274,6 @@ private fun AgentChatContent(
                     )
                 }
                 else -> {
-                    val toolExecutions = remember(uiState.events) {
-                        buildToolExecutionIndex(uiState.events)
-                    }
                     val conversationImageGallery = remember(uiState.events) {
                         val images = mutableListOf<ViewerImage>()
                         val offsets = mutableMapOf<String, Int>()
@@ -1306,6 +1309,18 @@ private fun AgentChatContent(
                                 onRollback = if (!rollbackBusy && !event.local && event.id != null) ({ rollbackError = null; rollbackTarget = event }) else null,
                                 eventIndex = eventIndex,
                                 toolExecutions = toolExecutions,
+                                subagentSteps = uiState.subagentSteps,
+                                sessionRunning = uiState.running,
+                                selectedSubagent = selectedSubagent,
+                                onOpenSubagent = { execution ->
+                                    selectedSubagent = SelectedSubagentRef(
+                                        invocationId = execution.invocationId,
+                                        callId = execution.call?.callId ?: execution.result?.callId,
+                                        callLocation = execution.callLocation,
+                                        resultLocation = execution.resultLocation,
+                                        fallbackExecution = execution,
+                                    )
+                                },
                                 markdownRenderer = markdownRenderer,
                                 onImageOpen = { eventImages, initialIndex ->
                                     val offset = conversationImageGallery.offsets[event.stableId]
@@ -1714,6 +1729,38 @@ private fun AgentChatContent(
         )
     }
 
+    val activeSubagentExecution = selectedSubagent?.let { ref ->
+        resolveSelectedSubagentExecution(ref, uiState.events, toolExecutions)
+    }
+    if (activeSubagentExecution != null) {
+        val activeSubagentLiveSteps = remember(
+            activeSubagentExecution,
+            uiState.activeSessionId,
+            uiState.subagentSteps,
+        ) {
+            val sid = uiState.activeSessionId.orEmpty()
+            val inv = activeSubagentExecution.invocationId.orEmpty()
+            val cid = (activeSubagentExecution.call?.callId ?: activeSubagentExecution.result?.callId).orEmpty()
+            if (sid.isNotBlank() && inv.isNotBlank() && cid.isNotBlank()) {
+                uiState.subagentSteps[SubagentProgressKey(sid, inv, cid)]
+            } else {
+                null
+            }
+        }
+        SubagentDetailFullScreen(
+            execution = activeSubagentExecution,
+            liveSteps = activeSubagentLiveSteps,
+            sessionRunning = uiState.running,
+            activeTarget = uiState.activeTarget,
+            sessionId = uiState.activeSessionId,
+            markdownRenderer = markdownRenderer,
+            onDismiss = { selectedSubagent = null },
+            onOpenGallery = { images, initialIndex ->
+                viewedImages = ImageViewerSelection(images, initialIndex)
+            },
+        )
+    }
+
     viewedImages?.let { selection ->
         FullscreenImageViewer(
             images = selection.images,
@@ -2041,7 +2088,7 @@ private data class ConversationScrollPosition(
     val followOutput: Boolean,
 )
 
-private data class ViewerImage(
+internal data class ViewerImage(
     val url: String,
     val contentDescription: String,
 )
@@ -2072,6 +2119,7 @@ internal data class ToolExecution(
     val result: AgentPart?,
     val callLocation: ToolPartLocation?,
     val resultLocation: ToolPartLocation?,
+    val invocationId: String? = null,
 )
 
 internal data class ToolExecutionIndex(
@@ -2083,6 +2131,7 @@ internal data class ToolExecutionIndex(
 private data class MutableToolExecution(
     val call: AgentPart,
     val callLocation: ToolPartLocation,
+    val invocationId: String? = null,
     var result: AgentPart? = null,
     var resultLocation: ToolPartLocation? = null,
 )
@@ -2107,7 +2156,7 @@ internal fun buildToolExecutionIndex(events: List<AgentEvent>): ToolExecutionInd
 
             when {
                 part.isToolCall -> {
-                    val execution = MutableToolExecution(part, location)
+                    val execution = MutableToolExecution(part, location, invocationId = invocationId)
                     calls[location] = execution
                     if (invocationKey != null) {
                         pending.getOrPut(invocationKey) { mutableListOf() } += execution
@@ -2128,6 +2177,7 @@ internal fun buildToolExecutionIndex(events: List<AgentEvent>): ToolExecutionInd
                             result = part,
                             callLocation = null,
                             resultLocation = location,
+                            invocationId = invocationId,
                         )
                     }
                 }
@@ -2142,6 +2192,7 @@ internal fun buildToolExecutionIndex(events: List<AgentEvent>): ToolExecutionInd
                 result = execution.result,
                 callLocation = execution.callLocation,
                 resultLocation = execution.resultLocation,
+                invocationId = execution.invocationId,
             )
         },
         unmatchedResults = unmatchedResults,
@@ -2296,7 +2347,7 @@ private fun PendingFilePreview(
 }
 
 @Composable
-private fun StableUrlImage(
+internal fun StableUrlImage(
     url: String,
     activeTarget: TukaTarget,
     sessionId: String? = null,
@@ -2356,6 +2407,10 @@ private fun EventMessage(
     onRollback: (() -> Unit)? = null,
     eventIndex: Int,
     toolExecutions: ToolExecutionIndex,
+    subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>> = emptyMap(),
+    sessionRunning: Boolean = false,
+    selectedSubagent: SelectedSubagentRef? = null,
+    onOpenSubagent: (ToolExecution) -> Unit = {},
     markdownRenderer: io.noties.markwon.Markwon,
     onImageOpen: (List<ViewerImage>, Int) -> Unit,
     onAnswerImageOpen: (ViewerImage) -> Unit,
@@ -2469,7 +2524,38 @@ private fun EventMessage(
                         partIndex += 1
                     }
                     if (executions.isNotEmpty()) {
-                        ToolExecutionGroup(executions = executions)
+                        val pendingRegular = mutableListOf<ToolExecution>()
+                        executions.forEach { execution ->
+                            val toolName = execution.call?.name ?: execution.result?.name
+                            if (isSubagentToolName(toolName)) {
+                                if (pendingRegular.isNotEmpty()) {
+                                    ToolExecutionGroup(executions = pendingRegular.toList())
+                                    pendingRegular.clear()
+                                }
+                                val invId = execution.invocationId.orEmpty()
+                                val callId = (execution.call?.callId ?: execution.result?.callId).orEmpty()
+                                val liveSteps = if (!sessionId.isNullOrBlank() && invId.isNotBlank() && callId.isNotBlank()) {
+                                    subagentSteps[SubagentProgressKey(sessionId, invId, callId)]
+                                } else {
+                                    null
+                                }
+                                val isSelected = selectedSubagent != null &&
+                                    ((execution.callLocation != null && selectedSubagent.callLocation == execution.callLocation) ||
+                                        (callId.isNotBlank() && selectedSubagent.callId == callId && selectedSubagent.invocationId == execution.invocationId))
+                                SubagentCallCard(
+                                    execution = execution,
+                                    liveSteps = liveSteps,
+                                    sessionRunning = sessionRunning,
+                                    selected = isSelected,
+                                    onClick = { onOpenSubagent(execution) },
+                                )
+                            } else {
+                                pendingRegular += execution
+                            }
+                        }
+                        if (pendingRegular.isNotEmpty()) {
+                            ToolExecutionGroup(executions = pendingRegular)
+                        }
                     }
                     continue
                 }
@@ -3117,7 +3203,7 @@ private const val BOTTOM_ANCHOR_KEY = "agent-chat-bottom-anchor"
 private val prettyJson = Json { prettyPrint = true }
 
 /** 与 Web 端 formatStructured 对齐:结构化参数/结果 pretty-print,纯文本原样返回。 */
-private fun formatStructured(value: JsonElement?): String {
+internal fun formatStructured(value: JsonElement?): String {
     if (value == null || value is JsonPrimitive && value.isString && value.content.isEmpty()) {
         return ""
     }

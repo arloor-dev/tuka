@@ -154,16 +154,13 @@ export default function Login({ loaderData }: Route.ComponentProps) {
             >
               <img
                 src="/logo.png"
-                alt="Tuka Stock"
+                alt="Tuka"
                 className="h-11 w-11 rounded-2xl ring-1 ring-slate-900/8 shadow-sm transition-transform group-hover:scale-[1.03]"
               />
             </Link>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center">
               <span className="text-xl font-bold tracking-tight text-slate-900">
                 Tuka
-              </span>
-              <span className="rounded-md bg-[#f3f1ff] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.1em] text-[#5b49ce]">
-                Stock
               </span>
             </div>
             <h1 className="mt-3 text-lg font-semibold text-slate-900">

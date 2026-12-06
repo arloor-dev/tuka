@@ -40,7 +40,9 @@ import {
   ChatBubbleLeftRightIcon,
   CheckIcon,
   ChevronDownIcon,
+  ChevronUpDownIcon,
   ClipboardDocumentIcon,
+  CloudIcon,
   CodeBracketIcon,
   CommandLineIcon,
   ComputerDesktopIcon,
@@ -69,8 +71,15 @@ import { TopNavigation } from "~/components/TopNavigation";
 import { SiteHeader } from "~/components/SiteHeader";
 import { DeepSeekLogo, GrokLogo, OpenAILogo } from "~/components/AgentModelIcons";
 import { AskUserCard } from "~/components/agent/AskUserCard";
+import { SubagentDetailSidebar } from "~/components/agent/SubagentDetailSidebar";
 import { TukaAssetImage } from "~/components/agent/TukaAssetImage";
 import { TukaTargetManagerModal } from "~/components/agent/TukaTargetManagerModal";
+import {
+  recordSubagentProgressStep,
+  subagentProgressKey,
+  type SelectedSubagentRef,
+  type SubagentStep,
+} from "~/components/agent/subagent-utils";
 import {
   DOCUMENT_ACCEPT,
   DOCUMENT_FORMAT_LABEL,
@@ -91,6 +100,7 @@ import {
   type TukaQuestionAnswer,
 } from "~/lib/tuka-client";
 import {
+  effectiveConnectionMode,
   parseTukaConnectUri,
   useTukaTargets,
 } from "~/lib/tuka-targets";
@@ -314,6 +324,7 @@ export default function AgentPage() {
     closeShareLinkBar();
     setShareState("idle");
     setRevokeState("idle");
+    setSelectedSubagent(null);
   }, [activeSessionId]);
   const [isMobile, setIsMobile] = useState(false);
   const [sessionQuery, setSessionQuery] = useState("");
@@ -332,6 +343,11 @@ export default function AgentPage() {
   const [readingFiles, setReadingFiles] = useState(false);
   const [viewedImages, setViewedImages] =
     useState<ViewedImageSelection | null>(null);
+  const [selectedSubagent, setSelectedSubagent] =
+    useState<SelectedSubagentRef | null>(null);
+  const [subagentSteps, setSubagentSteps] = useState<
+    Map<string, Map<number, SubagentStep>>
+  >(() => new Map());
 
   const detailAbortRef = useRef<AbortController | null>(null);
   const recoveryAbortRefs = useRef(new Map<string, AbortController>());
@@ -904,6 +920,8 @@ export default function AgentPage() {
   // Global SSE subscription for live ask_user prompts and session events.
   useEffect(() => {
     if (!targetsHydrated) return;
+    setSubagentSteps(new Map());
+    setSelectedSubagent(null);
     const controller = new AbortController();
     let backoffMs = 1000;
 
@@ -943,6 +961,45 @@ export default function AgentPage() {
                   }
                   return current;
                 });
+              } else if (
+                event.type === "browser_agent_progress" ||
+                event.type === "computer_agent_progress"
+              ) {
+                const rec = asRecord(event.payload);
+                const sid = firstString(rec, ["sessionId", "session_id"]);
+                const invId = firstString(rec, [
+                  "invocationId",
+                  "invocation_id",
+                ]);
+                const callId = firstString(rec, ["callId", "call_id"]);
+                const action = firstString(rec, ["action"]);
+                const rawStep = rec?.step;
+                const stepNum =
+                  typeof rawStep === "number"
+                    ? rawStep
+                    : typeof rawStep === "string"
+                      ? Number(rawStep)
+                      : 0;
+                const shotPath = firstString(rec, [
+                  "screenshotPath",
+                  "screenshot_path",
+                ]);
+                if (sid && invId && callId && action && stepNum > 0) {
+                  const key = subagentProgressKey(sid, invId, callId);
+                  setSubagentSteps((prev) => {
+                    const next = new Map(prev);
+                    next.set(
+                      key,
+                      recordSubagentProgressStep(
+                        prev.get(key),
+                        stepNum,
+                        action,
+                        shotPath || undefined
+                      )
+                    );
+                    return next;
+                  });
+                }
               }
             },
             controller.signal
@@ -1047,6 +1104,70 @@ export default function AgentPage() {
   const toolExecutions = useMemo(
     () => buildToolExecutionIndex(visibleEvents),
     [visibleEvents]
+  );
+  const activeSubagentExecution = useMemo(() => {
+    if (!selectedSubagent) return null;
+    if (selectedSubagent.callLocation) {
+      const key = `${selectedSubagent.callLocation.eventIndex}:${selectedSubagent.callLocation.partIndex}`;
+      const match = toolExecutions.byCallLocation.get(key);
+      if (match) return match;
+    }
+    if (selectedSubagent.resultLocation) {
+      const key = `${selectedSubagent.resultLocation.eventIndex}:${selectedSubagent.resultLocation.partIndex}`;
+      const match = toolExecutions.unmatchedResults.get(key);
+      if (match) return match;
+    }
+    if (selectedSubagent.callId) {
+      for (const exec of toolExecutions.byCallLocation.values()) {
+        if (
+          exec.call?.callId === selectedSubagent.callId &&
+          (!selectedSubagent.invocationId ||
+            exec.invocationId === selectedSubagent.invocationId)
+        ) {
+          return exec;
+        }
+      }
+    }
+    return selectedSubagent.fallbackExecution as import("~/components/agent/agent-view").ToolExecution;
+  }, [selectedSubagent, toolExecutions]);
+  const activeSubagentLiveSteps = useMemo(() => {
+    if (!activeSubagentExecution || !activeSessionId) return undefined;
+    const inv = activeSubagentExecution.invocationId || "";
+    const cid =
+      activeSubagentExecution.call?.callId ||
+      activeSubagentExecution.result?.callId ||
+      "";
+    if (!inv || !cid) return undefined;
+    return subagentSteps.get(subagentProgressKey(activeSessionId, inv, cid));
+  }, [activeSubagentExecution, activeSessionId, subagentSteps]);
+  const handleToggleSubagent = useCallback(
+    (execution: import("~/components/agent/agent-view").ToolExecution) => {
+      const callId = execution.call?.callId || execution.result?.callId;
+      setSelectedSubagent((current) => {
+        if (
+          current &&
+          ((execution.callLocation &&
+            current.callLocation &&
+            execution.callLocation.eventIndex ===
+              current.callLocation.eventIndex &&
+            execution.callLocation.partIndex ===
+              current.callLocation.partIndex) ||
+            (callId &&
+              current.callId === callId &&
+              current.invocationId === execution.invocationId))
+        ) {
+          return null;
+        }
+        return {
+          invocationId: execution.invocationId,
+          callId,
+          callLocation: execution.callLocation,
+          resultLocation: execution.resultLocation,
+          fallbackExecution: execution,
+        };
+      });
+    },
+    []
   );
   const conversationImageGallery = useMemo(() => {
     const images: ViewedImageSelection["images"] = [];
@@ -2673,7 +2794,11 @@ export default function AgentPage() {
     <div className="agent-page gutter-bleed">
       <SiteHeader inert={dialogOpen || (isMobile && drawerOpen)} />
 
-      <div className="agent-layout">
+      <div
+        className={`agent-layout ${
+          activeSubagentExecution ? "has-subagent-sidebar" : ""
+        }`}
+      >
         {drawerOpen && (
           <button
             type="button"
@@ -2710,6 +2835,58 @@ export default function AgentPage() {
             <TopNavigation variant="pill" />
           </div>
 
+          <div className="agent-sidebar-header">
+            <button
+              type="button"
+              className={`agent-target-switcher ${
+                targetStatus === "offline" ? "is-offline" : ""
+              }`}
+              data-testid="agent.targetSelector"
+              onClick={() => {
+                setInitialImportUri(null);
+                setTargetModalOpen(true);
+              }}
+              title="切换或管理 Tuka 连接目标"
+            >
+              <span className="agent-target-switcher-icon" aria-hidden="true">
+                {activeTarget.isDefault ? <CloudIcon /> : <ComputerDesktopIcon />}
+              </span>
+              <span className="agent-target-switcher-copy">
+                <span className="agent-target-switcher-name">
+                  {activeTarget.name}
+                </span>
+                <span className="agent-target-switcher-meta">
+                  <span
+                    className={`agent-online-dot ${
+                      targetStatus === "offline"
+                        ? "is-offline"
+                        : targetStatus === "checking"
+                          ? "is-checking"
+                          : ""
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {targetStatus === "offline"
+                      ? "连接异常"
+                      : targetStatus === "checking"
+                        ? "正在连接…"
+                        : activeTarget.isDefault
+                          ? "在线 · 云端实例"
+                          : effectiveConnectionMode(activeTarget) === "direct"
+                            ? "在线 · 本地直连"
+                            : "在线 · 远程代理"}
+                  </span>
+                </span>
+              </span>
+              <ChevronUpDownIcon
+                className="agent-target-switcher-chevron"
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+
+          <div className="agent-sidebar-body">
           <button
             ref={newChatRef}
             type="button"
@@ -2953,6 +3130,7 @@ export default function AgentPage() {
               <span>{sidebarError}</span>
             </div>
           )}
+          </div>
         </aside>
 
         <main
@@ -2981,40 +3159,23 @@ export default function AgentPage() {
                 ) : null}
                 <strong>{activeSession?.title || EMPTY_SESSION_TITLE}</strong>
               </span>
-              <div className="agent-chat-status-row">
-                <button
-                  type="button"
-                  className="agent-target-pill"
-                  data-testid="agent.targetSelector"
-                  onClick={() => {
-                    setInitialImportUri(null);
-                    setTargetModalOpen(true);
-                  }}
-                  title="切换或管理 Tuka 连接目标"
-                >
-                  <span
-                    className={`agent-online-dot ${
-                      targetStatus === "offline"
-                        ? "is-offline"
-                        : targetStatus === "checking"
-                          ? "is-checking"
-                          : ""
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className="agent-target-pill-name">
-                    {activeTarget.name}
-                  </span>
-                  <ChevronDownIcon className="agent-target-pill-chevron" aria-hidden="true" />
-                </button>
-                <span className="agent-chat-status">
-                  {targetStatus === "offline"
-                    ? "连接异常"
-                    : running
-                      ? "正在处理你的请求"
-                      : "随时可以开始"}
-                </span>
-              </div>
+              <span className="agent-chat-status">
+                <span
+                  className={`agent-online-dot ${
+                    targetStatus === "offline"
+                      ? "is-offline"
+                      : targetStatus === "checking"
+                        ? "is-checking"
+                        : ""
+                  }`}
+                  aria-hidden="true"
+                />
+                {targetStatus === "offline"
+                  ? "连接异常"
+                  : running
+                    ? "正在处理你的请求"
+                    : "随时可以开始"}
+              </span>
             </div>
             {activeSessionId && capabilities?.features?.share && (
               <button
@@ -3190,6 +3351,10 @@ export default function AgentPage() {
                     eventIndex={index}
                     toolExecutions={toolExecutions}
                     isLastUser={index === lastVisibleUserIndex}
+                    subagentSteps={subagentSteps}
+                    sessionRunning={running}
+                    selectedSubagent={selectedSubagent}
+                    onOpenSubagent={handleToggleSubagent}
                     onImageOpen={(images, initialIndex) => {
                       const offset = conversationImageGallery.offsets.get(
                         event.id
@@ -3638,6 +3803,17 @@ export default function AgentPage() {
             </p>
           </footer>
         </main>
+        {activeSubagentExecution && (
+          <SubagentDetailSidebar
+            execution={activeSubagentExecution}
+            liveSteps={activeSubagentLiveSteps}
+            sessionRunning={running}
+            onClose={() => setSelectedSubagent(null)}
+            onOpenGallery={(images, initialIndex) =>
+              setViewedImages({ images, initialIndex })
+            }
+          />
+        )}
       </div>
 
       {viewedImages && (

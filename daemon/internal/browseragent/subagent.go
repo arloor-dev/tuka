@@ -170,7 +170,8 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 			"Preserve the user's scope and define when to stop. Use verified findings first; continue only for an unmet user requirement with new information or a materially different approach. " +
 			"By default it controls Microsoft Edge using the user's profile, automatically falling back to Google Chrome if Edge is not installed. " +
 			"Always pass a concise intent-based tab_group name (reusing the same tab_group for follow-ups of the same intent, and choosing a distinct tab_group for a different intent) so managed tabs are organized into separate named tab groups rather than mixed into one group. " +
-			"All accessibility snapshots, DOM outputs, and multi-step navigation stay isolated inside the subagent context; only a concise summary and current page metadata are returned.",
+			"All accessibility snapshots, DOM outputs, and multi-step navigation stay isolated inside the subagent context; only a concise summary and current page metadata are returned. " +
+			"When the user asks for a screenshot or visual proof, embed the returned screenshots path directly in your final Markdown response as ![caption](path) using forward slashes (/) on Windows.",
 	}, svc.Run)
 }
 

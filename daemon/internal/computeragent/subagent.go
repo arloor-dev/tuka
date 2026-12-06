@@ -166,7 +166,8 @@ func NewTool(cfg ToolConfig) (adktool.Tool, error) {
 		Description: "Delegate native desktop application control tasks (listing windows, inspecting UI Automation / Accessibility trees, capturing background window screenshots, clicking buttons, scrolling, typing, or verifying desktop app UI) to an isolated computer subagent backed by native win-ctl (Windows) / mac-ctl (macOS). " +
 			"Uses a background-first strategy (L1 UIA/AX semantic actions -> L2 background window events) to avoid stealing foreground focus whenever possible. " +
 			"Preserve the user's scope and define when to stop; do not expand a single-item lookup into an inventory. For partial results, use verified findings first; continue only for an unmet user requirement with new information or a materially different approach. " +
-			"Use browser_agent instead for web browsing tasks. All snapshots, screenshots, and multi-step interactions stay isolated inside the subagent context; only a concise summary is returned.",
+			"Use browser_agent instead for web browsing tasks. All snapshots, screenshots, and multi-step interactions stay isolated inside the subagent context; only a concise summary is returned. " +
+			"When the user asks for a screenshot or visual proof, embed the returned screenshots path directly in your final Markdown response as ![caption](path) using forward slashes (/) on Windows.",
 	}, func(ctx agent.Context, input ComputerAgentInput) (ComputerAgentOutput, error) {
 		return svc.Run(ctx, input)
 	})
