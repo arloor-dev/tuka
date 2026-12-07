@@ -12,6 +12,8 @@
   const WATCHDOG_CHECK_MS = 10000;
   const IDLE_AFTER_MS = 4500;
   const LABEL_RESET_MS = 1400;
+  const TYPING_MODE_MS = 1400;
+  const MAX_ACTION_NOTE_CHARS = 64;
   const HIGHLIGHT_FADE_MS = 460;
   const INPUT_BYPASS_TTL_MS = 1500;
   const INPUT_EVENTS = [
@@ -253,6 +255,26 @@
       filter: drop-shadow(0 3px 6px rgba(15, 23, 42, 0.38));
     }
 
+    .tuka-pointer-keyboard {
+      display: none;
+    }
+
+    .tuka-cursor.is-typing .tuka-pointer {
+      left: -13px;
+      top: -13px;
+      width: 26px;
+      height: 26px;
+      transform-origin: 13px 13px;
+    }
+
+    .tuka-cursor.is-typing .tuka-pointer-arrow {
+      display: none;
+    }
+
+    .tuka-cursor.is-typing .tuka-pointer-keyboard {
+      display: block;
+    }
+
     .tuka-cursor.is-pressing .tuka-pointer {
       transform: scale(0.84);
     }
@@ -265,13 +287,14 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      height: 22px;
-      padding: 0 9px 0 7px;
+      height: 24px;
+      max-width: min(280px, calc(100vw - 36px));
+      padding: 0 10px 0 8px;
       border-radius: 999px;
-      background: rgba(15, 23, 42, 0.88);
+      background: rgba(15, 23, 42, 0.9);
       border: 1px solid rgba(129, 140, 248, 0.5);
       box-shadow:
-        0 4px 14px rgba(15, 23, 42, 0.28),
+        0 4px 14px rgba(15, 23, 42, 0.32),
         0 0 0 1px rgba(255, 255, 255, 0.06) inset;
       backdrop-filter: blur(8px);
       -webkit-backdrop-filter: blur(8px);
@@ -284,13 +307,31 @@
       transition: transform 140ms ease, background-color 160ms ease, border-color 160ms ease;
     }
 
+    .tuka-cursor.is-typing .tuka-pill {
+      left: 18px;
+      top: -12px;
+    }
+
+    .tuka-cursor.is-typing.flip-top .tuka-pill {
+      top: 16px;
+    }
+
     .tuka-cursor.flip-x .tuka-pill {
       left: auto;
       right: 12px;
     }
 
+    .tuka-cursor.is-typing.flip-x .tuka-pill {
+      left: auto;
+      right: 18px;
+    }
+
     .tuka-cursor.flip-y .tuka-pill {
       top: -28px;
+    }
+
+    .tuka-cursor.is-typing.flip-y .tuka-pill {
+      top: -32px;
     }
 
     .tuka-dot {
@@ -315,6 +356,10 @@
 
     .tuka-label {
       color: #f8fafc;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
     }
 
     .tuka-root.is-cursor-hidden :is(.tuka-cursor, .tuka-ripples, .tuka-highlight) {
@@ -394,7 +439,7 @@
   const pointerWrap = document.createElement("div");
   pointerWrap.className = "tuka-pointer";
   pointerWrap.innerHTML = `
-    <svg width="26" height="26" viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <svg class="tuka-pointer-arrow" width="26" height="26" viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <linearGradient id="tuka-cursor-grad" x1="2" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stop-color="#4f46e5" />
@@ -408,6 +453,17 @@
         stroke-width="1.8"
         stroke-linejoin="round"
       />
+    </svg>
+    <svg class="tuka-pointer-keyboard" width="26" height="26" viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="13" cy="13" r="11.5" fill="#ffffff" stroke="#4f46e5" stroke-width="2" />
+      <rect x="6.5" y="9" width="13" height="8" rx="1.8" fill="#1e293b" />
+      <rect x="8.2" y="10.7" width="1.6" height="1.4" rx="0.4" fill="#f8fafc" />
+      <rect x="10.6" y="10.7" width="1.6" height="1.4" rx="0.4" fill="#f8fafc" />
+      <rect x="13" y="10.7" width="1.6" height="1.4" rx="0.4" fill="#f8fafc" />
+      <rect x="15.4" y="10.7" width="2.2" height="1.4" rx="0.4" fill="#f8fafc" />
+      <rect x="8.2" y="13.2" width="2.2" height="1.4" rx="0.4" fill="#f8fafc" />
+      <rect x="11.1" y="13.2" width="4.4" height="1.4" rx="0.4" fill="#a5b4fc" />
+      <rect x="16.2" y="13.2" width="1.4" height="1.4" rx="0.4" fill="#f8fafc" />
     </svg>
   `;
 
@@ -460,7 +516,11 @@
   let lastActivityAt = Date.now();
   let idleTimer = null;
   let labelTimer = null;
+  let typingModeTimer = null;
   let highlightTimer = null;
+  let actionNote = "";
+  let transientLabel = "";
+  let isTypingMode = false;
   let demoTimers = [];
   let destroyed = false;
   let inputShield = false;
@@ -748,26 +808,110 @@
     }, IDLE_AFTER_MS);
   }
 
+  function normalizeActionNote(raw) {
+    if (typeof raw !== "string") return "";
+    const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!cleaned) return "";
+    const chars = Array.from(cleaned);
+    if (chars.length <= MAX_ACTION_NOTE_CHARS) {
+      return cleaned;
+    }
+    return chars.slice(0, MAX_ACTION_NOTE_CHARS - 1).join("").trimEnd() + "…";
+  }
+
+  function renderLabel() {
+    if (actionNote) {
+      labelEl.textContent = actionNote;
+      return;
+    }
+    labelEl.textContent = transientLabel ? `Tuka · ${transientLabel}` : "Tuka";
+  }
+
   function setLabel(text, stickyMs) {
-    labelEl.textContent = text ? `Tuka · ${text}` : "Tuka";
+    transientLabel = typeof text === "string" ? text.trim() : "";
+    renderLabel();
     if (labelTimer !== null) {
       clearTimeout(labelTimer);
       labelTimer = null;
     }
-    if (text && stickyMs !== 0) {
+    if (transientLabel && stickyMs !== 0) {
       labelTimer = setTimeout(() => {
+        labelTimer = null;
         if (!destroyed) {
-          labelEl.textContent = "Tuka";
+          transientLabel = "";
+          renderLabel();
         }
       }, stickyMs || LABEL_RESET_MS);
+    }
+  }
+
+  function setActionNote(text) {
+    if (destroyed) return false;
+    actionNote = normalizeActionNote(text);
+    transientLabel = "";
+    if (labelTimer !== null) {
+      clearTimeout(labelTimer);
+      labelTimer = null;
+    }
+    markActive();
+    renderLabel();
+    if (actionNote && !hasPosition) {
+      const vw = window.innerWidth || 1280;
+      const vh = window.innerHeight || 800;
+      applyPosition(Math.round(vw * 0.5), Math.round(vh * 0.18), 0);
+    } else if (hasPosition) {
+      updatePillFlip(posX, posY);
+    }
+    return true;
+  }
+
+  function setTypingMode(active) {
+    if (typingModeTimer !== null) {
+      clearTimeout(typingModeTimer);
+      typingModeTimer = null;
+    }
+    const on = Boolean(active) && !destroyed;
+    const changed = isTypingMode !== on;
+    isTypingMode = on;
+    cursor.classList.toggle("is-typing", on);
+    if (changed && hasPosition) {
+      updatePillFlip(posX, posY);
+    }
+    if (on) {
+      typingModeTimer = setTimeout(() => {
+        typingModeTimer = null;
+        if (!destroyed) {
+          isTypingMode = false;
+          cursor.classList.remove("is-typing");
+          if (hasPosition) {
+            updatePillFlip(posX, posY);
+          }
+        }
+      }, TYPING_MODE_MS);
     }
   }
 
   function updatePillFlip(x, y) {
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 800;
-    cursor.classList.toggle("flip-x", x > vw - 150);
-    cursor.classList.toggle("flip-y", y > vh - 56);
+    const rightOffset = isTypingMode ? 18 : 16;
+    const leftOffset = isTypingMode ? 18 : 12;
+    const margin = 12;
+    // Clear any previous inline side width cap before measuring natural pill width.
+    pill.style.removeProperty("max-width");
+    pill.style.maxWidth = "";
+    const availRight = Math.max(0, vw - x - rightOffset - margin);
+    const availLeft = Math.max(0, x - leftOffset - margin);
+    const desiredWidth = Math.min(Math.max(Number(pill.offsetWidth) || 150, 110), 280);
+    const flipX = availRight < desiredWidth && availLeft > availRight;
+    const sideAvail = flipX ? availLeft : availRight;
+    const avail = Math.min(280, Math.max(40, Math.floor(sideAvail)));
+    const flipTop = isTypingMode && y < 20;
+    const flipY = !flipTop && y > vh - 56;
+    cursor.classList.toggle("flip-x", flipX);
+    cursor.classList.toggle("flip-top", flipTop);
+    cursor.classList.toggle("flip-y", flipY);
+    pill.style.maxWidth = `${avail}px`;
   }
 
   function applyPosition(x, y, durationMs) {
@@ -872,6 +1016,7 @@
   function move(x, y, opts) {
     if (destroyed) return false;
     markActive();
+    setTypingMode(false);
     const o = opts || {};
     const dist = hasPosition ? Math.hypot(x - posX, y - posY) : 0;
     const duration =
@@ -893,6 +1038,7 @@
   function press(x, y, opts) {
     if (destroyed) return false;
     markActive();
+    setTypingMode(false);
     const o = opts || {};
     const nx = typeof x === "number" ? x : posX;
     const ny = typeof y === "number" ? y : posY;
@@ -934,6 +1080,7 @@
   function wheel(x, y, deltaX, deltaY) {
     if (destroyed) return false;
     markActive();
+    setTypingMode(false);
     if (typeof x === "number" && typeof y === "number") {
       applyPosition(x, y, 90);
     }
@@ -954,6 +1101,7 @@
   function typing(keyLabel) {
     if (destroyed) return false;
     markActive();
+    setTypingMode(true);
     // Glide gently toward the focused element if it's visible and cursor isn't already on it.
     try {
       const active = document.activeElement;
@@ -1065,10 +1213,15 @@
     setInputBypass(false);
     handoverNudge?.cancel();
     window.removeEventListener("pagehide", handlePageHide);
+    window.removeEventListener("resize", handleResize);
     restoreFavicon();
     if (idleTimer !== null) clearTimeout(idleTimer);
     if (labelTimer !== null) clearTimeout(labelTimer);
+    if (typingModeTimer !== null) clearTimeout(typingModeTimer);
     if (highlightTimer !== null) clearTimeout(highlightTimer);
+    actionNote = "";
+    transientLabel = "";
+    isTypingMode = false;
     clearInterval(watchdogTimer);
     demoTimers.forEach((t) => clearTimeout(t));
     demoTimers = [];
@@ -1096,7 +1249,14 @@
     destroy(true);
   }
 
+  function handleResize() {
+    if (!destroyed && hasPosition) {
+      applyPosition(posX, posY, 0);
+    }
+  }
+
   window.addEventListener("pagehide", handlePageHide, { once: true });
+  window.addEventListener("resize", handleResize, { passive: true });
 
   const api = {
     isConnected: () => !destroyed && host.isConnected,
@@ -1107,6 +1267,7 @@
     wheel,
     typing,
     navigate,
+    setActionNote,
     setScreenshotHidden,
     setCursorVisible,
     setInputShield,

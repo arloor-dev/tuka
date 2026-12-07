@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,33 +56,168 @@ type TabGroupPrepareResult struct {
 
 type relayConn struct {
 	ws        *websocket.Conn
-	writeMu   sync.Mutex
+	writeSem  chan struct{}
 	closeOnce sync.Once
 	stateful  atomic.Bool
+
+	reqMu      sync.Mutex
+	pendingReq map[int64]json.RawMessage
+}
+
+func newRelayConn(ws *websocket.Conn) *relayConn {
+	return &relayConn{
+		ws:       ws,
+		writeSem: make(chan struct{}, 1),
+	}
+}
+
+func (c *relayConn) trackPendingReq(wireID int64, origID json.RawMessage) {
+	c.reqMu.Lock()
+	if c.pendingReq == nil {
+		c.pendingReq = make(map[int64]json.RawMessage)
+	}
+	c.pendingReq[wireID] = origID
+	c.reqMu.Unlock()
+}
+
+func (c *relayConn) dropPendingReq(wireID int64) {
+	c.reqMu.Lock()
+	delete(c.pendingReq, wireID)
+	c.reqMu.Unlock()
+}
+
+func (c *relayConn) takePendingReq(wireID int64) (json.RawMessage, bool) {
+	c.reqMu.Lock()
+	origID, ok := c.pendingReq[wireID]
+	if ok {
+		delete(c.pendingReq, wireID)
+	}
+	c.reqMu.Unlock()
+	return origID, ok
+}
+
+func (c *relayConn) acquireWrite(ctx context.Context) error {
+	if ctx == nil {
+		c.writeSem <- struct{}{}
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	select {
+	case c.writeSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *relayConn) releaseWrite() {
+	<-c.writeSem
 }
 
 func (c *relayConn) writeText(data []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	c.writeSem <- struct{}{}
+	defer c.releaseWrite()
 	_ = c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	return c.ws.WriteMessage(websocket.TextMessage, data)
 }
 
+func (c *relayConn) writeTextIf(allow func() bool, data []byte) (bool, error) {
+	c.writeSem <- struct{}{}
+	defer c.releaseWrite()
+	if allow != nil && !allow() {
+		return false, nil
+	}
+	_ = c.ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if err := c.ws.WriteMessage(websocket.TextMessage, data); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func (c *relayConn) writeTextContext(ctx context.Context, data []byte) error {
+	if err := c.acquireWrite(ctx); err != nil {
+		return err
+	}
+	defer c.releaseWrite()
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	if ctx != nil {
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+	}
+	_ = c.ws.SetWriteDeadline(deadline)
+
+	var (
+		stop          func() bool
+		afterDone     chan struct{}
+		writeFinished atomic.Bool
+		interrupted   atomic.Bool
+	)
+	if ctx != nil && ctx.Done() != nil {
+		afterDone = make(chan struct{})
+		stop = context.AfterFunc(ctx, func() {
+			defer close(afterDone)
+			if writeFinished.Load() {
+				return
+			}
+			interrupted.Store(true)
+			// gorilla/websocket.Conn.Close only closes the underlying net.Conn and
+			// is concurrency-safe with an in-flight WriteMessage (unlike
+			// Conn.SetWriteDeadline, which mutates an unsynchronized struct field).
+			// Closing also guarantees no corrupted partial frame can be followed by
+			// subsequent writes on the same socket.
+			c.closeOnce.Do(func() {
+				_ = c.ws.Close()
+			})
+		})
+	}
+
+	err := c.ws.WriteMessage(websocket.TextMessage, data)
+	writeFinished.Store(true)
+	if stop != nil && !stop() {
+		<-afterDone
+	}
+	if err != nil {
+		if interrupted.Load() || (ctx != nil && ctx.Err() != nil) {
+			c.closeOnce.Do(func() {
+				_ = c.ws.Close()
+			})
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+		}
+		return err
+	}
+	return nil
+}
+
 func (c *relayConn) writePing(payload []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	c.writeSem <- struct{}{}
+	defer c.releaseWrite()
 	return c.ws.WriteControl(websocket.PingMessage, payload, time.Now().Add(5*time.Second))
 }
 
 func (c *relayConn) close() {
 	c.closeOnce.Do(func() {
-		c.writeMu.Lock()
-		defer c.writeMu.Unlock()
-		_ = c.ws.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "closing"),
-			time.Now().Add(time.Second),
-		)
+		// Best-effort close frame if the write slot is immediately available;
+		// always close the underlying socket even if a writer is stalled.
+		select {
+		case c.writeSem <- struct{}{}:
+			_ = c.ws.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, "closing"),
+				time.Now().Add(time.Second),
+			)
+			c.releaseWrite()
+		default:
+		}
 		_ = c.ws.Close()
 	})
 }
@@ -91,6 +227,7 @@ func (c *relayConn) close() {
 // loopback CDP WebSocket endpoint consumed by agent-browser.
 type CDPRelay struct {
 	controlMu           sync.Mutex
+	extStateWriteSem    chan struct{}
 	onTakeover          func()
 	addr                string
 	token               string
@@ -103,29 +240,36 @@ type CDPRelay struct {
 	ln     net.Listener
 	server *http.Server
 
-	mu                sync.RWMutex
-	extConn           *relayConn
-	extBrowser        string
-	extVersion        string
-	extServerPing     bool
-	extTakeoverState  bool
-	extNamedTabGroups bool
-	activeTabGroup    TabGroupSpec
-	takeoverCount     int
-	controlRevoked    bool
-	controlReleased   bool
-	controlLeaseID    string
-	extControlLeases  bool
-	pendingControl    map[string]chan string
-	extLastSeen       time.Time
-	everConnected     bool
-	cdpConn           *relayConn
-	connCh            chan struct{}
-	closed            bool
+	mu                 sync.RWMutex
+	extConn            *relayConn
+	extBrowser         string
+	extVersion         string
+	extServerPing      bool
+	extHelloDone       bool
+	extTakeoverState   bool
+	extNamedTabGroups  bool
+	extActionNotes     bool
+	activeTabGroup     TabGroupSpec
+	activeActionNote   string
+	takeoverCount      int
+	controlRevoked     bool
+	controlReleased    bool
+	controlLeaseID     string
+	lastControlLeaseID string
+	leaseRequired      bool
+	extControlLeases   bool
+	extLeaseRecovery   bool
+	pendingControl     map[string]chan string
+	extLastSeen        time.Time
+	everConnected      bool
+	cdpConn            *relayConn
+	connCh             chan struct{}
+	closed             bool
 
 	pingMu       sync.Mutex
 	pendingPings map[string]chan struct{}
 	pingSeq      atomic.Uint64
+	cdpReqSeq    atomic.Int64
 
 	tabGroupMu       sync.Mutex
 	pendingTabGroups map[string]chan TabGroupPrepareResult
@@ -189,6 +333,7 @@ func startCDPRelay(cfg relayConfig) (*CDPRelay, error) {
 	}
 
 	r := &CDPRelay{
+		extStateWriteSem:    make(chan struct{}, 1),
 		onTakeover:          cfg.OnTakeover,
 		addr:                boundAddr,
 		token:               token,
@@ -405,35 +550,125 @@ func (r *CDPRelay) PingExtension(ctx context.Context) error {
 // the connected extension so attached tabs display active takeover indicators
 // (such as the in-use tab favicon and virtual cursor). Calling the returned
 // release function restores the tabs once no active takeovers remain.
+func (r *CDPRelay) lockStateWrite(ctx context.Context) error {
+	if ctx == nil {
+		r.extStateWriteSem <- struct{}{}
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	select {
+	case r.extStateWriteSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *CDPRelay) unlockStateWrite() {
+	<-r.extStateWriteSem
+}
+
+// needsActiveLeaseLocked reports whether this relay has an active control-leased
+// run whose extension connection is missing an acknowledged lease ID (for example
+// after a service-worker reconnect), or a visual takeover waiting for hello replay.
+// Caller must hold r.mu.RLock() or r.mu.Lock().
+func (r *CDPRelay) needsActiveLeaseLocked() bool {
+	if r.leaseRequired && (!r.extHelloDone || r.controlLeaseID == "") {
+		return true
+	}
+	return r.takeoverCount > 0 && !r.extHelloDone
+}
+
 func (r *CDPRelay) BeginTakeover() func() {
 	if r == nil {
 		return func() {}
 	}
+	_ = r.lockStateWrite(nil)
 	r.mu.Lock()
 	r.takeoverCount++
 	becameActive := r.takeoverCount == 1
 	ext := r.extConn
+	canEmit := becameActive && ext != nil && !r.controlRevoked && (!r.leaseRequired || !r.extControlLeases || r.controlLeaseID != "")
 	r.mu.Unlock()
 
-	if becameActive && ext != nil {
+	if canEmit {
 		_ = ext.writeText([]byte(`{"type":"takeover_state","active":true}`))
 	}
+	r.unlockStateWrite()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			_ = r.lockStateWrite(nil)
 			r.mu.Lock()
 			if r.takeoverCount > 0 {
 				r.takeoverCount--
 			}
 			becameInactive := r.takeoverCount == 0
+			if becameInactive {
+				r.activeActionNote = ""
+				r.lastControlLeaseID = ""
+			}
 			extNow := r.extConn
 			r.mu.Unlock()
 
 			if becameInactive && extNow != nil {
 				_ = extNow.writeText([]byte(`{"type":"takeover_state","active":false}`))
 			}
+			r.unlockStateWrite()
 		})
+	}
+}
+
+// SupportsActionNotes reports whether the currently connected extension
+// advertises the "action_note" capability for virtual cursor summaries.
+func (r *CDPRelay) SupportsActionNotes() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return !r.closed && r.extConn != nil && r.extActionNotes
+}
+
+// SetActionNote updates the high-level step summary shown beside the virtual
+// cursor on the active browser tab. Passing an empty string clears the note.
+func (r *CDPRelay) SetActionNote(text string) {
+	r.SetActionNoteContext(context.Background(), text)
+}
+
+// SetActionNoteContext updates the high-level step summary while respecting
+// caller context cancellation for both state-lock acquisition and socket writes.
+func (r *CDPRelay) SetActionNoteContext(ctx context.Context, text string) {
+	if r == nil {
+		return
+	}
+	normalized := normalizeActionNote(text, maxActionNoteRunes)
+	if err := r.lockStateWrite(ctx); err != nil {
+		return
+	}
+	defer r.unlockStateWrite()
+
+	r.mu.Lock()
+	if r.closed || r.controlRevoked {
+		r.mu.Unlock()
+		return
+	}
+	r.activeActionNote = normalized
+	ext := r.extConn
+	canPushNow := ext != nil && r.extActionNotes && (!r.leaseRequired || !r.extControlLeases || r.controlLeaseID != "")
+	r.mu.Unlock()
+
+	if canPushNow {
+		payload, _ := json.Marshal(map[string]string{
+			"type": "action_note",
+			"text": normalized,
+		})
+		_ = ext.writeTextContext(ctx, payload)
 	}
 }
 
@@ -592,8 +827,13 @@ func (r *CDPRelay) dropExtensionConn(target *relayConn, reason string) {
 		r.extBrowser = ""
 		r.extVersion = ""
 		r.extServerPing = false
+		r.extHelloDone = false
 		r.extTakeoverState = false
 		r.extNamedTabGroups = false
+		r.extControlLeases = false
+		r.extLeaseRecovery = false
+		r.extActionNotes = false
+		r.controlLeaseID = ""
 		activeCDP = r.cdpConn
 		r.cdpConn = nil
 		r.notifyConnStateLocked()
@@ -723,7 +963,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 	}
 	ws.SetReadLimit(32 << 20) // 32 MiB for large screenshots/DOM snapshots
 
-	conn := &relayConn{ws: ws}
+	conn := newRelayConn(ws)
 	now := time.Now()
 	_ = ws.SetReadDeadline(now.Add(r.extReadTimeout))
 	ws.SetPongHandler(func(string) error {
@@ -754,8 +994,13 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 	r.extBrowser = ""
 	r.extVersion = ""
 	r.extServerPing = false
+	r.extHelloDone = false
 	r.extTakeoverState = false
 	r.extNamedTabGroups = false
+	r.extControlLeases = false
+	r.extLeaseRecovery = false
+	r.extActionNotes = false
+	r.controlLeaseID = ""
 	r.extLastSeen = now
 	r.everConnected = true
 	r.notifyConnStateLocked()
@@ -810,8 +1055,13 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 			r.extBrowser = ""
 			r.extVersion = ""
 			r.extServerPing = false
+			r.extHelloDone = false
 			r.extTakeoverState = false
 			r.extNamedTabGroups = false
+			r.extControlLeases = false
+			r.extLeaseRecovery = false
+			r.extActionNotes = false
+			r.controlLeaseID = ""
 			activeCDP = r.cdpConn
 			r.cdpConn = nil
 			r.notifyConnStateLocked()
@@ -879,12 +1129,15 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 				}
 			case "human_takeover":
 				r.mu.Lock()
-				if r.extConn != conn || ctrl.ID == "" || ctrl.ID != r.controlLeaseID {
+				matchesCurrent := ctrl.ID != "" && ctrl.ID == r.controlLeaseID
+				matchesRecent := ctrl.ID != "" && ctrl.ID == r.lastControlLeaseID
+				if r.extConn != conn || (!matchesCurrent && !matchesRecent) {
 					r.mu.Unlock()
 					continue
 				}
 				r.controlLeaseID = ""
 				r.controlRevoked = true
+				r.activeActionNote = ""
 				cdp := r.cdpConn
 				r.cdpConn = nil
 				// Publish release only after cancelling the task. Otherwise its
@@ -892,7 +1145,10 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 				if r.onTakeover != nil {
 					r.onTakeover()
 				}
-				r.controlReleased = ctrl.Error == ""
+				// Only mark confirmed release when the notice came from the live
+				// lease on this socket; a delayed notice from a reconnected socket
+				// still requires explicit SetControl(false) release confirmation.
+				r.controlReleased = matchesCurrent && ctrl.Error == ""
 				r.mu.Unlock()
 				if cdp != nil {
 					cdp.close()
@@ -929,6 +1185,8 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 				supportsTakeoverState := false
 				supportsNamedTabGroups := false
 				supportsControlLeases := false
+				supportsLeaseRecovery := false
+				supportsActionNotes := false
 				for _, capName := range ctrl.Capabilities {
 					switch strings.ToLower(strings.TrimSpace(capName)) {
 					case "server_ping":
@@ -937,13 +1195,19 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 						supportsTakeoverState = true
 					case "control_leases":
 						supportsControlLeases = true
+					case "control_lease_recovery":
+						supportsLeaseRecovery = true
 					case "named_tab_groups":
 						supportsNamedTabGroups = true
+					case "action_note":
+						supportsActionNotes = true
 					}
 				}
+				_ = r.lockStateWrite(nil)
 				r.mu.Lock()
 				var syncTakeoverActive *bool
 				var syncTabGroup *TabGroupSpec
+				var syncActionNote string
 				if r.extConn == conn {
 					r.extBrowser = b
 					r.extVersion = strings.TrimSpace(ctrl.Version)
@@ -951,15 +1215,25 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 					r.extTakeoverState = supportsTakeoverState
 					r.extNamedTabGroups = supportsNamedTabGroups
 					r.extControlLeases = supportsControlLeases
+					r.extLeaseRecovery = supportsLeaseRecovery
+					r.extActionNotes = supportsActionNotes
 					if supportsTakeoverState {
-						active := r.takeoverCount > 0
-						syncTakeoverActive = &active
+						active := r.takeoverCount > 0 && !r.controlRevoked
+						// Extensions with control_leases reject active takeover_state until
+						// a fresh control_lease grant is acknowledged (SetControl replays it).
+						if !r.leaseRequired || !supportsControlLeases || !active {
+							syncTakeoverActive = &active
+						}
 					}
 					if supportsNamedTabGroups && r.activeTabGroup.Title != "" {
 						tg := r.activeTabGroup
 						syncTabGroup = &tg
 					}
-					r.notifyConnStateLocked()
+					// Extensions with control_leases reject action_note until a fresh
+					// control_lease grant is acknowledged (SetControl replays it then).
+					if (!r.leaseRequired || !supportsControlLeases) && supportsActionNotes && r.takeoverCount > 0 && !r.controlRevoked && r.activeActionNote != "" {
+						syncActionNote = r.activeActionNote
+					}
 				}
 				r.mu.Unlock()
 				if syncTakeoverActive != nil {
@@ -977,12 +1251,29 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 					})
 					_ = conn.writeText(payload)
 				}
+				if syncActionNote != "" {
+					payload, _ := json.Marshal(map[string]string{
+						"type": "action_note",
+						"text": syncActionNote,
+					})
+					_ = conn.writeText(payload)
+				}
+				// Publish extHelloDone only after replay frames are written so non-lease
+				// CDP clients cannot race ahead of takeover_state / action_note replay.
+				r.mu.Lock()
+				if r.extConn == conn && !r.closed {
+					r.extHelloDone = true
+					r.notifyConnStateLocked()
+				}
+				r.mu.Unlock()
+				r.unlockStateWrite()
 				r.logger.Info("browser extension handshake completed",
 					"browser", b,
 					"version", strings.TrimSpace(ctrl.Version),
 					"server_ping", supportsServerPing,
 					"takeover_state", supportsTakeoverState,
-					"named_tab_groups", supportsNamedTabGroups)
+					"named_tab_groups", supportsNamedTabGroups,
+					"action_note", supportsActionNotes)
 			}
 			continue
 		}
@@ -991,7 +1282,11 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 		client := r.cdpConn
 		r.mu.RUnlock()
 		if client != nil {
-			if writeErr := client.writeText(data); writeErr != nil {
+			outData, ok := rewriteCDPResponseForClient(client, data)
+			if !ok {
+				continue
+			}
+			if writeErr := client.writeText(outData); writeErr != nil {
 				client.close()
 			}
 		}
@@ -1022,7 +1317,7 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 	}
 
 	r.mu.RLock()
-	hasExt := !r.closed && r.extConn != nil && !r.controlRevoked
+	hasExt := !r.closed && r.extConn != nil && !r.controlRevoked && !r.needsActiveLeaseLocked()
 	r.mu.RUnlock()
 	if !hasExt {
 		http.Error(w, "browser extension not connected", http.StatusServiceUnavailable)
@@ -1038,9 +1333,9 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 	}
 	ws.SetReadLimit(32 << 20)
 
-	client := &relayConn{ws: ws}
+	client := newRelayConn(ws)
 	r.mu.Lock()
-	if r.closed || r.extConn == nil || r.controlRevoked {
+	if r.closed || r.extConn == nil || r.controlRevoked || r.needsActiveLeaseLocked() {
 		r.mu.Unlock()
 		client.close()
 		return
@@ -1083,16 +1378,86 @@ func (r *CDPRelay) handleCDPClientWS(w http.ResponseWriter, req *http.Request) {
 		}
 		r.mu.RLock()
 		ext := r.extConn
-		revoked := r.controlRevoked
+		revoked := r.closed || r.cdpConn != client || r.controlRevoked || r.needsActiveLeaseLocked()
 		r.mu.RUnlock()
 		if ext == nil || revoked {
 			return
 		}
-		if writeErr := ext.writeText(data); writeErr != nil {
+		forwardData, wireID, hasWireID := r.rewriteCDPRequestForExtension(client, data)
+		allowed, writeErr := ext.writeTextIf(func() bool {
+			r.mu.RLock()
+			defer r.mu.RUnlock()
+			return !r.closed && r.cdpConn == client && r.extConn == ext && !r.controlRevoked && !r.needsActiveLeaseLocked()
+		}, forwardData)
+		if !allowed {
+			if hasWireID {
+				client.dropPendingReq(wireID)
+			}
+			return
+		}
+		if writeErr != nil {
+			if hasWireID {
+				client.dropPendingReq(wireID)
+			}
 			r.dropExtensionConn(ext, fmt.Sprintf("forward CDP message failed: %v", writeErr))
 			return
 		}
 	}
+}
+
+// rewriteCDPRequestForExtension remaps a CDP client request's JSON "id" to a
+// relay-wide unique integer wire ID tracked on the originating client. This
+// ensures delayed replies (including stateless Browser.getVersion probes) from
+// a closed client can never collide with a replacement client that reuses IDs.
+func (r *CDPRelay) rewriteCDPRequestForExtension(client *relayConn, data []byte) ([]byte, int64, bool) {
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(data, &env); err != nil {
+		return data, 0, false
+	}
+	origID, hasID := env["id"]
+	if !hasID || len(origID) == 0 {
+		return data, 0, false
+	}
+	wireID := r.cdpReqSeq.Add(1)
+	env["id"] = json.RawMessage(strconv.FormatInt(wireID, 10))
+	rewritten, err := json.Marshal(env)
+	if err != nil {
+		return data, 0, false
+	}
+	origCopy := append(json.RawMessage(nil), origID...)
+	client.trackPendingReq(wireID, origCopy)
+	return rewritten, wireID, true
+}
+
+// rewriteCDPResponseForClient restores the original CDP request "id" for replies
+// belonging to client and drops replies whose wire ID belongs to a retired client.
+// Events without an "id" (or messages with a "method") pass through unchanged.
+func rewriteCDPResponseForClient(client *relayConn, data []byte) ([]byte, bool) {
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(data, &env); err != nil {
+		return data, true
+	}
+	if _, hasMethod := env["method"]; hasMethod {
+		return data, true
+	}
+	idRaw, hasID := env["id"]
+	if !hasID || len(idRaw) == 0 {
+		return data, true
+	}
+	var wireID int64
+	if err := json.Unmarshal(idRaw, &wireID); err != nil {
+		return data, true
+	}
+	origID, ok := client.takePendingReq(wireID)
+	if !ok {
+		return nil, false
+	}
+	env["id"] = origID
+	rewritten, err := json.Marshal(env)
+	if err != nil {
+		return data, true
+	}
+	return rewritten, true
 }
 
 func loadOrCreateRelayToken(dataDir string) (string, error) {

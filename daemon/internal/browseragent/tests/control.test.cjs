@@ -143,7 +143,7 @@ function overlayPage() {
   };
   const window = {
     addEventListener(type, callback, options) {
-      if (type !== 'pagehide') {
+      if (type !== 'pagehide' && type !== 'resize') {
         assert.equal(options.capture, true);
         assert.equal(options.passive, false);
       }
@@ -151,7 +151,7 @@ function overlayPage() {
     },
     removeEventListener(type, callback, options) {
       assert.equal(listeners.get(type), callback);
-      if (type !== 'pagehide') assert.equal(options.capture, true);
+      if (type !== 'pagehide' && type !== 'resize') assert.equal(options.capture, true);
       listeners.delete(type);
     },
   };
@@ -173,7 +173,7 @@ function overlayPage() {
   const capsule = root.children.find(el => el.className === 'tuka-handover');
   const button = capsule.children.find(el => el.className === 'tuka-handover-button');
   return {
-    overlay: context.__tukaCursor, host, root, capsule, button, listeners,
+    overlay: context.__tukaCursor, host, root, capsule, button, listeners, window,
     onHandover(callback) { onHandover = callback; },
     advance(ms) {
       clock += ms;
@@ -529,4 +529,305 @@ test('Target.getTargets snapshot avoids tabs.get RPCs during burst Target.attach
     run(`handleSessionCommand(${JSON.stringify(s5)}, "Runtime.evaluate", { expression: "1", returnByValue: true })`),
     /撤销/
   );
+});
+
+test('setActionNote reveals cursor on initial read-only step and stays hidden when empty', () => {
+  const page = overlayPage();
+  const cursor = page.root.children.find(el => el.className === 'tuka-cursor');
+  const pill = cursor.children.find(el => el.className === 'tuka-pill');
+  const label = pill.children.find(el => el.className === 'tuka-label');
+
+  // Empty action note on initial injection must not reveal the cursor prematurely.
+  page.overlay.setActionNote('');
+  assert.equal(cursor.classes.has('is-visible'), false);
+  assert.equal(label.textContent, 'Tuka');
+
+  // Non-empty action note before any pointer/typing event initializes position and reveals cursor.
+  page.overlay.setActionNote('读取页面结构');
+  assert.equal(cursor.classes.has('is-visible'), true);
+  assert.equal(label.textContent, '读取页面结构');
+});
+
+test('narrow viewport re-measures natural width, clamps on resize, and avoids top clipping in typing mode', () => {
+  const page = overlayPage();
+  const cursor = page.root.children.find(el => el.className === 'tuka-cursor');
+  const pill = cursor.children.find(el => el.className === 'tuka-pill');
+
+  // Simulate layout engine clamping offsetWidth by inline pill.style.maxWidth.
+  let naturalWidth = 100;
+  Object.defineProperty(pill, 'offsetWidth', {
+    configurable: true,
+    get() {
+      const cap = parseInt(pill.style.maxWidth, 10);
+      return Number.isFinite(cap) ? Math.min(naturalWidth, cap) : naturalWidth;
+    },
+  });
+
+  // At x=250 in a 400px viewport: availRight=122, availLeft=226.
+  // A short note (100px) fits on the right with cap 122px.
+  page.window.innerWidth = 400;
+  page.window.innerHeight = 600;
+  page.overlay.move(250, 200);
+  assert.equal(cursor.classes.has('flip-x'), false);
+  assert.equal(pill.style.maxWidth, '122px');
+
+  // Switching to a long note (260px) clears the stale 122px cap before measuring,
+  // sees 260 > 122 and 226 > 122, flips left, and gives it 226px instead of keeping 122px.
+  naturalWidth = 260;
+  page.overlay.setActionNote('这是一段很长的动作简述，需要切换到左侧更宽区域');
+  assert.equal(cursor.classes.has('flip-x'), true);
+  assert.equal(pill.style.maxWidth, '226px');
+
+  // Shrinking the viewport re-clamps a stationary cursor and updates pill cap.
+  page.window.innerWidth = 1280;
+  page.window.innerHeight = 800;
+  page.overlay.move(900, 500);
+  page.window.innerWidth = 400;
+  page.window.innerHeight = 300;
+  page.listeners.get('resize')();
+  assert.equal(cursor.style.transform, 'translate3d(400px, 300px, 0)');
+  assert.equal(cursor.classes.has('flip-x'), true);
+
+  // Typing near top edge (y=8) flips pill below the keyboard icon instead of clipping at y=-4.
+  page.overlay.move(120, 8);
+  page.overlay.typing('');
+  assert.equal(cursor.classes.has('is-typing'), true);
+  assert.equal(cursor.classes.has('flip-top'), true);
+  assert.equal(cursor.classes.has('flip-y'), false);
+});
+
+test('cursor overlay keeps semantic actionNote across low-level input and toggles typing icon', () => {
+  const page = overlayPage();
+  const cursor = page.root.children.find(el => el.className === 'tuka-cursor');
+  const pill = cursor.children.find(el => el.className === 'tuka-pill');
+  const label = pill.children.find(el => el.className === 'tuka-label');
+
+  // Default state shows Tuka; low-level press falls back to Tuka · 点击 when no actionNote is set.
+  assert.equal(label.textContent, 'Tuka');
+  page.overlay.press(200, 160, { button: 'left', clickCount: 1 });
+  assert.equal(label.textContent, 'Tuka · 点击');
+
+  // Semantic actionNote overrides transient labels and survives low-level mouse/typing + timer expiry.
+  page.overlay.setActionNote('  切换到\n高写版 (ref=e61) 和单可用区  ');
+  assert.equal(label.textContent, '切换到 高写版 (ref=e61) 和单可用区');
+
+  page.overlay.press(320, 240, { button: 'left', clickCount: 1 });
+  assert.equal(label.textContent, '切换到 高写版 (ref=e61) 和单可用区');
+  assert.equal(cursor.classes.has('is-typing'), false);
+
+  page.overlay.typing('');
+  assert.equal(cursor.classes.has('is-typing'), true);
+  assert.equal(label.textContent, '切换到 高写版 (ref=e61) 和单可用区');
+
+  // Advancing past LABEL_RESET_MS / TYPING_MODE_MS exits typing icon mode but keeps actionNote intact.
+  page.advance(1500);
+  assert.equal(cursor.classes.has('is-typing'), false);
+  assert.equal(label.textContent, '切换到 高写版 (ref=e61) 和单可用区');
+
+  // Typing icon returns on typing() and immediately switches back to pointer on move().
+  page.overlay.typing('Enter');
+  assert.equal(cursor.classes.has('is-typing'), true);
+  page.overlay.move(400, 300);
+  assert.equal(cursor.classes.has('is-typing'), false);
+
+  // Flip-x respects wider pill width near the right viewport edge.
+  pill.offsetWidth = 260;
+  page.overlay.move(1050, 200);
+  assert.equal(cursor.classes.has('flip-x'), true);
+  page.overlay.move(400, 200);
+  assert.equal(cursor.classes.has('flip-x'), false);
+
+  // Clearing actionNote reverts back to the default label.
+  page.overlay.setActionNote('');
+  assert.equal(label.textContent, 'Tuka');
+});
+
+test('background relays action_note, replays on reinjection, and clears on takeover end or revocation', async () => {
+  const commands = [];
+  let contextSeq = 200;
+  const run = bridge(async (target, method, params) => {
+    commands.push({ tabId: target.tabId, method, params });
+    if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: `frame-${target.tabId}` } } };
+    if (method === 'Page.createIsolatedWorld') return { executionContextId: ++contextSeq };
+    return {};
+  });
+  const chrome = run('chrome');
+  chrome.debugger.attach = async () => {};
+  chrome.tabs.get = async (tabId) => ({ id: tabId, url: `https://tab${tabId}.example/` });
+  run('cachedOverlayScript = "true";');
+  run('sendJSON = message => __sent.push(message);');
+  run('var __sent = [];');
+
+  const s1 = (await run('handleBrowserLevelCommand("Target.attachToTarget", { targetId: "tab-1" })')).sessionId;
+  await run('setTakeoverActiveLocked(true)');
+
+  // action_note arriving before a tab is active is cached and replayed when the tab injects overlay.
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '切换到高写版和单可用区' }))})`);
+  await run(`handleSessionCommand(${JSON.stringify(s1)}, "Page.getFrameTree", {})`);
+  await run('tabOverlayInjectPending.get(1)');
+  assert.ok(commands.some(c => c.tabId === 1 && c.params?.expression?.includes('setActionNote("切换到高写版和单可用区")')));
+
+  // Subsequent action_note immediately updates the active tab overlay.
+  commands.length = 0;
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '输入集群存储容量' }))})`);
+  assert.ok(commands.some(c => c.tabId === 1 && c.params?.expression?.includes('["setActionNote"]("输入集群存储容量")')));
+
+  // Ending takeover clears activeActionNote.
+  await run('setTakeoverActiveLocked(false)');
+  assert.equal(run('activeActionNote'), '');
+
+  // Revoking control clears activeActionNote and silently drops late action_note messages without error frames.
+  await run('setTakeoverActiveLocked(true)');
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '操作中' }))})`);
+  assert.equal(run('activeActionNote'), '操作中');
+  await run('changeControlLease(false)');
+  assert.equal(run('activeActionNote'), '');
+
+  const sentBefore = run('__sent.length');
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '撤权后的迟到文案' }))})`);
+  assert.equal(run('activeActionNote'), '');
+  assert.equal(run('__sent.length'), sentBefore);
+
+  // Reconnect + grant sequence: control_lease=true, takeover_state=true, then action_note
+  // restores active takeover and displays the replayed note once the agent tab attaches.
+  commands.length = 0;
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'control_lease', id: 'grant-2', allow: true }))})`);
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'takeover_state', active: true }))})`);
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '重连恢复后的动作' }))})`);
+  assert.equal(run('takeoverActive'), true);
+  assert.equal(run('activeActionNote'), '重连恢复后的动作');
+  const sReconnected = (await run('handleBrowserLevelCommand("Target.attachToTarget", { targetId: "tab-1" })')).sessionId;
+  await run(`handleSessionCommand(${JSON.stringify(sReconnected)}, "Page.getFrameTree", {})`);
+  await run('tabOverlayInjectPending.get(1)');
+  assert.ok(commands.some(c => c.tabId === 1 && c.params?.expression?.includes('setActionNote("重连恢复后的动作")')));
+
+  // Ordering with queued teardown: action_note queued behind takeover_state:false is not wiped by teardown.
+  run('var __hold;');
+  run('enqueueLifecycle(() => new Promise(resolve => { __hold = resolve; }))');
+  await Promise.resolve();
+  const pStop = run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'takeover_state', active: false }))})`);
+  const pStart = run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'takeover_state', active: true }))})`);
+  const pNote = run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '新任务第一步' }))})`);
+  await Promise.resolve();
+  run('__hold()');
+  await Promise.all([pStop, pStart, pNote]);
+  assert.equal(run('takeoverActive'), true);
+  assert.equal(run('activeActionNote'), '新任务第一步');
+
+  // A queued action_note from a lease that gets revoked before the queue drains must not repopulate activeActionNote.
+  run('var __holdRevoke;');
+  run('enqueueLifecycle(() => new Promise(resolve => { __holdRevoke = resolve; }))');
+  await Promise.resolve();
+  const pStaleNote = run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '旧租约排队文案' }))})`);
+  await Promise.resolve();
+  const pRevoke = run('changeControlLease(false)');
+  await Promise.resolve();
+  run('__holdRevoke()');
+  await Promise.all([pStaleNote, pRevoke]);
+  assert.equal(run('activeActionNote'), '');
+
+  // Preview on an already-attached non-active tab must not inherit the live note from the active tab,
+  // and promoting that previewed tab to the active takeover tab must force-refresh it with the live note.
+  commands.length = 0;
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'control_lease', id: 'grant-preview', allow: true }))})`);
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'takeover_state', active: true }))})`);
+  await run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '活跃页任务文案' }))})`);
+  run('attachedTabs.add(1); attachedTabs.add(9); activeTakeoverTabId = 1;');
+  await run('ensureOverlayInjected(9, true, true)');
+  assert.ok(commands.some(c => c.tabId === 9 && c.params?.expression?.includes('setActionNote("")')));
+  assert.ok(!commands.some(c => c.tabId === 9 && c.params?.expression?.includes('活跃页任务文案')));
+  commands.length = 0;
+  run('setActiveTakeoverTab(9)');
+  await run('tabOverlayInjectPending.get(9)');
+  assert.ok(commands.some(c => c.tabId === 9 && c.params?.expression?.includes('setActionNote("活跃页任务文案")')));
+
+  // Browser-level CDP commands wait for queued takeover_state/action_note lifecycle replay before running.
+  run('var __holdReplay; var __order = [];');
+  run('enqueueLifecycle(() => new Promise(resolve => { __holdReplay = () => { __order.push("replay_done"); resolve(); }; }))');
+  await Promise.resolve();
+  run('handleBrowserLevelCommand = async (method) => { __order.push(method); return {}; };');
+  const pReplayNote = run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ type: 'action_note', text: '重放完成后执行' }))})`);
+  const pBrowserCmd = run(`handleRelayMessage(${JSON.stringify(JSON.stringify({ id: 99, method: 'Target.createTarget', params: { url: 'about:blank' } }))})`);
+  await Promise.resolve();
+  assert.deepEqual([...run('__order')], []);
+  run('__holdReplay()');
+  await Promise.all([pReplayNote, pBrowserCmd]);
+  assert.deepEqual([...run('__order')], ['replay_done', 'Target.createTarget']);
+});
+
+test('recovery grants require the same worker and lease, and stop after human takeover', async () => {
+  const run = bridge();
+  run('var socket = { close() {} }; ws = socket; scheduleReconnect = () => {}; sendJSON = () => true;');
+  await run('changeControlLease(true, "lease-1")');
+  run('dropStaleSocket(socket, "disconnected"); ws = { close() {} };');
+
+  await assert.rejects(
+    run('changeControlLease(true, "wrong", { recovery: true, previousLeaseId: "other-lease" })'),
+    /租约/
+  );
+  await run('changeControlLease(true, "lease-2", { recovery: true, previousLeaseId: "lease-1" })');
+  assert.equal(run('activeControlLease'), 'lease-2');
+
+  const freshWorker = bridge();
+  await assert.rejects(
+    freshWorker('changeControlLease(true, "restarted", { recovery: true, previousLeaseId: "lease-2" })'),
+    /租约/
+  );
+  assert.equal(freshWorker('activeControlLease'), '');
+
+  run('attachedTabs.add(7); takeoverActive = true; activeTakeoverTabId = 7; getTabOverlayState(7).handoverContextId = 88;');
+  run('chrome.debugger.onEvent.fire({ tabId: 7 }, "Runtime.bindingCalled", { name: "__tukaRequestHandover", executionContextId: 88, payload: "takeover" })');
+  await run('controlRevocation');
+  await assert.rejects(
+    run('changeControlLease(true, "after-takeover", { recovery: true, previousLeaseId: "lease-2" })'),
+    /接管/
+  );
+  assert.equal(run('controlAllowed'), false);
+  await run('changeControlLease(true, "fresh-grant")');
+  assert.equal(run('activeControlLease'), 'fresh-grant');
+});
+
+test('preview cannot overwrite the active takeover overlay', async () => {
+  const commands = [];
+  const run = bridge((...args) => { commands.push(args); return {}; });
+  run('attachedTabs.add(11); takeoverActive = true; activeTakeoverTabId = 11;');
+  run('Object.assign(getTabOverlayState(11), { injected: true, contextId: 88, isPreview: false });');
+  assert.equal(await run('ensureOverlayInjected(11, false, true, true)'), null);
+  assert.equal(await run('callOverlay(11, "runDemo", [], { allowWhenDisabled: true })'), false);
+  assert.equal(commands.length, 0);
+  assert.equal(run('getTabOverlayState(11).contextId'), 88);
+});
+
+test('client_disconnected cancels queued CDP commands behind lifecycleChain without breaking next client', async () => {
+  const sent = [];
+  let createdTabs = 0;
+  const run = bridge();
+  const chrome = run('chrome');
+  chrome.tabs.create = async () => {
+    createdTabs++;
+    return { id: 99, url: 'about:blank' };
+  };
+  chrome.tabs.query = async () => [{ id: 1, url: 'https://example.com', title: 'Example', active: true }];
+  run('var sock = { close() {} }; ws = sock; controlAllowed = true; scheduleReconnect = () => {};');
+  run('sendJSON = msg => { __sent.push(msg); return true; };');
+  run('var __sent = [];');
+
+  // Block lifecycleChain, queue a retired client's Target.createTarget behind it,
+  // then deliver client_disconnected on the same socket and queue a new client's Target.getTargets.
+  run('var __releaseLifecycle; enqueueLifecycle(() => new Promise(resolve => { __releaseLifecycle = resolve; }));');
+  const pOldCmd = run('handleRelayMessage(JSON.stringify({ id: 101, method: "Target.createTarget", params: { url: "about:blank" } }))');
+  await new Promise(resolve => setImmediate(resolve));
+
+  const pReset = run('handleRelayMessage(JSON.stringify({ type: "client_disconnected" }))');
+  const pNewCmd = run('handleRelayMessage(JSON.stringify({ id: 102, method: "Target.getTargets", params: {} }))');
+
+  run('__releaseLifecycle()');
+  await Promise.all([pOldCmd, pReset, pNewCmd]);
+
+  sent.push(...run('__sent'));
+  assert.equal(createdTabs, 0, 'retired client Target.createTarget must not execute after client_disconnected');
+  const respOld = sent.find(m => m.id === 101);
+  assert.equal(respOld, undefined, 'retired client command must drop reply silently instead of colliding on shared socket');
+  const respNew = sent.find(m => m.id === 102);
+  assert.ok(respNew && respNew.result && Array.isArray(respNew.result.targetInfos), 'next client command after client_disconnected must succeed');
 });

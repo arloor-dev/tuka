@@ -11,6 +11,7 @@ const KEEPALIVE_ALARM = "tuka-relay-keepalive";
 const DEFAULT_TAB_GROUP_TITLE = "Tuka";
 const DEFAULT_TAB_GROUP_COLOR = "purple";
 const MAX_TAB_GROUP_TITLE_CHARS = 18;
+const MAX_ACTION_NOTE_CHARS = 64;
 const TAB_GROUP_PALETTE = [
   "blue",
   "purple",
@@ -70,28 +71,56 @@ let virtualCursorEnabled = true;
 let cachedOverlayScript = null;
 let takeoverActive = false;
 let activeTakeoverTabId = null;
+let activeActionNote = "";
 let controlAllowed = true;
 let activeControlLease = "";
+let controlLeaseSeq = 0;
 let controlRevocation = null;
+// Only the exact worker instance that held the lease being recovered may accept
+// an automatic recovery grant on socket reconnect (checked via previousLeaseId).
+// A freshly restarted worker or a different browser/profile starts with "" and
+// fails closed on recovery grants.
+let workerLastLeaseId = "";
 const controlOperations = new Set();
 const debuggerOperations = new Set();
 const unconfirmedDetachTabs = new Set();
-async function changeControlLease(allow, leaseId = "") {
+
+async function changeControlLease(allow, leaseId = "", opts = {}) {
+  const internalCleanup = Boolean(!allow && opts && opts.internalCleanup);
+  const seq = internalCleanup ? controlLeaseSeq : ++controlLeaseSeq;
   if (allow) {
+    const grantSocket = ws;
     if (controlRevocation) await controlRevocation;
+    if (seq !== controlLeaseSeq || ws !== grantSocket) {
+      throw new Error("浏览器控制权限已撤销");
+    }
+    if (opts && opts.recovery) {
+      const prevLease = typeof opts.previousLeaseId === "string" ? opts.previousLeaseId : "";
+      if (!Boolean(prevLease && workerLastLeaseId === prevLease)) {
+        throw new Error("用户已点击接管或租约不匹配，已阻止自动恢复控制权");
+      }
+    }
     if (!controlAllowed && (attachedTabs.size || unconfirmedDetachTabs.size
         || controlOperations.size || debuggerOperations.size || pendingAttaches.size)) {
-      await changeControlLease(false);
+      await changeControlLease(false, "", { internalCleanup: true });
     }
+    if (seq !== controlLeaseSeq || ws !== grantSocket) {
+      throw new Error("浏览器控制权限已撤销");
+    }
+    workerLastLeaseId = leaseId;
     activeControlLease = leaseId;
     controlAllowed = true;
     return;
+  }
+  if (!internalCleanup) {
+    workerLastLeaseId = "";
   }
   if (controlRevocation) return controlRevocation;
   controlAllowed = false;
   activeControlLease = "";
   takeoverActive = false;
   activeTakeoverTabId = null;
+  activeActionNote = "";
   clientGeneration++;
   controlRevocation = (async () => {
     // Raw debugger promises remain tracked when their timeout wrappers expire.
@@ -116,14 +145,17 @@ async function changeControlLease(allow, leaseId = "") {
 
 async function handoverFromPage() {
   const socket = ws;
-  const leaseId = activeControlLease;
+  const leaseId = activeControlLease || workerLastLeaseId;
+  workerLastLeaseId = "";
   let error;
   try {
     await changeControlLease(false);
   } catch (err) {
     error = String(err.message || err);
   }
-  if (ws === socket) sendJSON({ type: "human_takeover", id: leaseId, error });
+  if (ws === socket) {
+    sendJSON({ type: "human_takeover", id: leaseId, error });
+  }
 }
 
 // Serializes client reset / attach / detach transitions so a transient probe
@@ -875,8 +907,8 @@ function setActiveTakeoverTab(tabId) {
   }
   if (nextTabId !== null && isTakeoverVisualActive(nextTabId)) {
     const st = tabOverlayState.get(nextTabId);
-    if (!st || !st.injected || st.contextId === null) {
-      void ensureOverlayInjected(nextTabId, false);
+    if (!st || !st.injected || st.contextId === null || st.isPreview) {
+      void ensureOverlayInjected(nextTabId);
     }
   }
 }
@@ -894,8 +926,12 @@ async function getTabFallbackFaviconUrl(tabId) {
   }
 }
 
-async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisabled = false) {
+async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisabled = false, preview = false) {
   if (!isTabDebuggerActive(tabId)) {
+    return null;
+  }
+  // Never let a popup preview overwrite an active agent-controlled takeover tab.
+  if (preview && isPageHandoverActive(tabId)) {
     return null;
   }
   if (!allowWhenDisabled && !isTakeoverVisualActive(tabId)) {
@@ -903,11 +939,12 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
   }
 
   const st = getTabOverlayState(tabId);
-  if (!forceReinject && st.contextId !== null && st.injected) {
+  const wantPreview = Boolean(preview || !isPageHandoverActive(tabId));
+  if (!forceReinject && st.contextId !== null && st.injected && (wantPreview || !st.isPreview)) {
     return st.contextId;
   }
 
-  if (!forceReinject && tabOverlayInjectPending.has(tabId)) {
+  if (tabOverlayInjectPending.has(tabId)) {
     return tabOverlayInjectPending.get(tabId);
   }
 
@@ -944,8 +981,7 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
         contextId = world.executionContextId;
       }
 
-      st.contextId = contextId;
-      const shieldsInput = isPageHandoverActive(tabId);
+      const shieldsInput = !preview && isPageHandoverActive(tabId);
       if (shieldsInput) {
         // Binding an existing context by ID delivers bindingCalled even when
         // Runtime is disabled. Leave Runtime.enable/disable to the CDP client.
@@ -953,7 +989,6 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
           name: HANDOVER_BINDING,
           executionContextId: contextId,
         }, OVERLAY_COMMAND_TIMEOUT_MS);
-        st.handoverContextId = contextId;
       }
       const evalRes = await sendDebuggerCommand(
         tabId,
@@ -967,6 +1002,9 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
         OVERLAY_COMMAND_TIMEOUT_MS, isPreview
       );
 
+      if (preview && isPageHandoverActive(tabId)) {
+        return null;
+      }
       if (evalRes && evalRes.exceptionDetails) {
         st.contextId = null;
         st.injected = false;
@@ -980,12 +1018,13 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
       }
 
       const showCursor = Boolean(virtualCursorEnabled || allowWhenDisabled);
+      const noteForTab = shieldsInput ? activeActionNote : "";
       await sendDebuggerCommand(
         tabId,
         "Runtime.evaluate",
         {
           contextId,
-          expression: `if (globalThis.__tukaCursor) { globalThis.__tukaCursor.setCursorVisible(${JSON.stringify(showCursor)}); globalThis.__tukaCursor.applyTakeoverFavicon(${JSON.stringify(fallbackFaviconUrl)}); globalThis.__tukaCursor.setInputShield(${shieldsInput}); }`,
+          expression: `if (globalThis.__tukaCursor) { globalThis.__tukaCursor.setCursorVisible(${JSON.stringify(showCursor)}); globalThis.__tukaCursor.applyTakeoverFavicon(${JSON.stringify(fallbackFaviconUrl)}); globalThis.__tukaCursor.setInputShield(${shieldsInput}); globalThis.__tukaCursor.setActionNote(${JSON.stringify(noteForTab)}); }`,
           silent: true,
           returnByValue: true,
         },
@@ -1013,7 +1052,9 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
       }
 
       st.contextId = contextId;
+      st.handoverContextId = shieldsInput ? contextId : null;
       st.injected = true;
+      st.isPreview = !shieldsInput;
       return contextId;
     } catch (_) {
       st.injected = false;
@@ -1029,7 +1070,15 @@ async function ensureOverlayInjected(tabId, forceReinject = false, allowWhenDisa
 
 async function callOverlay(tabId, methodName, args = [], opts = {}) {
   const allowWhenDisabled = Boolean(opts.allowWhenDisabled);
-  if (!isTabDebuggerActive(tabId) || (!allowWhenDisabled && !isTakeoverVisualActive(tabId))) {
+  const preview = Boolean(opts.preview || methodName === "runDemo");
+  if (!isTabDebuggerActive(tabId)) {
+    return false;
+  }
+  // Abort popup preview calls immediately once the tab becomes the active agent takeover tab.
+  if (preview && isPageHandoverActive(tabId)) {
+    return false;
+  }
+  if (!allowWhenDisabled && !isTakeoverVisualActive(tabId)) {
     return false;
   }
 
@@ -1048,23 +1097,16 @@ async function callOverlay(tabId, methodName, args = [], opts = {}) {
       },
       OVERLAY_COMMAND_TIMEOUT_MS, allowWhenDisabled && demoAttachedTabs.has(tabId)
     );
-    if (res && res.exceptionDetails) {
-      return { ok: false, retryable: true };
-    }
-    if (res && res.result && res.result.value === false) {
-      return { ok: false, retryable: true };
-    }
-    return { ok: true, retryable: false };
+    return !res?.exceptionDetails && res?.result?.value !== false;
   };
 
   try {
-    let contextId = await ensureOverlayInjected(tabId, false, allowWhenDisabled);
+    let contextId = await ensureOverlayInjected(tabId, false, allowWhenDisabled, preview);
     if (contextId === null) {
       return false;
     }
     try {
-      const outcome = await tryInvoke(contextId);
-      if (outcome.ok) {
+      if (await tryInvoke(contextId)) {
         return true;
       }
     } catch (_) {
@@ -1075,12 +1117,11 @@ async function callOverlay(tabId, methodName, args = [], opts = {}) {
       return false;
     }
     invalidateTabOverlayContext(tabId);
-    contextId = await ensureOverlayInjected(tabId, true, allowWhenDisabled);
+    contextId = await ensureOverlayInjected(tabId, true, allowWhenDisabled, preview);
     if (contextId === null) {
       return false;
     }
-    const retryOutcome = await tryInvoke(contextId);
-    return retryOutcome.ok;
+    return await tryInvoke(contextId);
   } catch (_) {
     invalidateTabOverlayContext(tabId);
     return false;
@@ -1251,10 +1292,12 @@ function dropStaleSocket(socket, reason) {
   if (ws !== socket) {
     return;
   }
+  controlLeaseSeq++;
   controlAllowed = false;
   activeControlLease = "";
   takeoverActive = false;
   activeTakeoverTabId = null;
+  activeActionNote = "";
   ws = null;
   wsConnectingSince = 0;
   connected = false;
@@ -1269,6 +1312,36 @@ function dropStaleSocket(socket, reason) {
   scheduleReconnect();
 }
 
+function normalizeActionNote(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) {
+    return "";
+  }
+  const chars = Array.from(cleaned);
+  if (chars.length <= MAX_ACTION_NOTE_CHARS) {
+    return cleaned;
+  }
+  return chars.slice(0, MAX_ACTION_NOTE_CHARS - 1).join("").trimEnd() + "…";
+}
+
+async function handleActionNote(msg, socket = ws, leaseId = activeControlLease) {
+  if (!controlAllowed || ws !== socket || activeControlLease !== leaseId) {
+    return;
+  }
+  activeActionNote = normalizeActionNote(msg && msg.text);
+  if (!takeoverActive || activeTakeoverTabId === null) {
+    return;
+  }
+  const tabId = activeTakeoverTabId;
+  if (!isTakeoverVisualActive(tabId)) {
+    return;
+  }
+  await callOverlay(tabId, "setActionNote", [activeActionNote], { noRetry: true });
+}
+
 async function setTakeoverActiveLocked(active) {
   takeoverActive = Boolean(active);
   if (takeoverActive) {
@@ -1276,6 +1349,7 @@ async function setTakeoverActiveLocked(active) {
       await ensureOverlayInjected(activeTakeoverTabId, false);
     }
   } else {
+    activeActionNote = "";
     const tabs = new Set([...attachedTabs, ...tabOverlayState.keys()]);
     for (const tabId of demoAttachedTabs) {
       tabs.delete(tabId);
@@ -1284,8 +1358,10 @@ async function setTakeoverActiveLocked(active) {
   }
 }
 
-async function detachAllTabsLocked(retryTabs = []) {
-  clientGeneration++;
+async function detachAllTabsLocked(retryTabs = [], opts = {}) {
+  if (opts.bumpGeneration !== false) {
+    clientGeneration++;
+  }
   discoverTargets = false;
   activeTakeoverTabId = null;
   const tabs = new Set([...attachedTabs, ...retryTabs]);
@@ -1300,7 +1376,7 @@ async function detachAllTabsLocked(retryTabs = []) {
     clearTabOverlayTracking(tabId);
     unconfirmedDetachTabs.add(tabId);
     try {
-      const detach = chrome.debugger.detach({ tabId });
+      const detach = Promise.resolve(chrome.debugger.detach({ tabId }));
       debuggerOperations.add(detach);
       const dropPending = () => debuggerOperations.delete(detach);
       detach.then(dropPending, dropPending);
@@ -1545,7 +1621,7 @@ async function runVisualPreviewOnActiveTab() {
     }
   }
 
-  const ok = await callOverlay(tabId, "runDemo", [], { allowWhenDisabled: true });
+  const ok = await callOverlay(tabId, "runDemo", [], { allowWhenDisabled: true, preview: true });
 
   if (!alreadyManagedByTuka) {
     const existingTimer = demoCleanupTimers.get(tabId);
@@ -1925,7 +2001,10 @@ async function dispatchRelayMessage(raw) {
     const socket = ws;
     let error;
     try {
-      await changeControlLease(Boolean(msg.allow), msg.id);
+      await changeControlLease(Boolean(msg.allow), msg.id, {
+        recovery: Boolean(msg.recovery),
+        previousLeaseId: typeof msg.previousLeaseId === "string" ? msg.previousLeaseId : "",
+      });
     } catch (err) {
       error = String(err.message || err);
     }
@@ -1933,11 +2012,20 @@ async function dispatchRelayMessage(raw) {
     return;
   }
   if (msg.type === "client_disconnected") {
-    await enqueueLifecycle(() => detachAllTabsLocked());
+    // Synchronously invalidate the previous CDP client generation so commands
+    // already waiting behind lifecycleChain cannot execute after a reset.
+    clientGeneration++;
+    await enqueueLifecycle(() => detachAllTabsLocked([], { bumpGeneration: false }));
     return;
   }
   if (msg.type === "takeover_state") {
     await enqueueLifecycle(() => setTakeoverActiveLocked(Boolean(msg.active)));
+    return;
+  }
+  if (msg.type === "action_note") {
+    const socket = ws;
+    const leaseId = activeControlLease;
+    await enqueueLifecycle(() => handleActionNote(msg, socket, leaseId));
     return;
   }
   if (msg.type === "tab_group_context") {
@@ -1979,15 +2067,42 @@ async function dispatchRelayMessage(raw) {
     return;
   }
   const id = msg.id;
+  const generation = clientGeneration;
+  const socket = ws;
   let completeControl;
   const controlTask = new Promise(resolve => { completeControl = resolve; });
   controlOperations.add(controlTask);
   try {
+    // Wait for any queued takeover_state / action_note lifecycle updates to apply
+    // before dispatching stateful CDP commands (including Target.createTarget).
+    // Stateless Browser.getVersion probes need not stall behind lifecycle work.
+    if (msg.method !== "Browser.getVersion") {
+      await lifecycleChain;
+    }
+    if (generation !== clientGeneration || ws !== socket) {
+      // The originating CDP client was already disconnected/replaced; drop the
+      // reply silently so it cannot collide with a replacement client's request ID.
+      return;
+    }
+    if (!controlAllowed) {
+      if (id !== undefined) {
+        const resp = {
+          id,
+          error: { code: -32000, message: "浏览器控制权限已撤销" },
+        };
+        if (msg.sessionId) resp.sessionId = msg.sessionId;
+        sendJSON(resp);
+      }
+      return;
+    }
     let result;
     if (msg.sessionId) {
       result = await handleSessionCommand(msg.sessionId, msg.method, msg.params);
     } else {
       result = await handleBrowserLevelCommand(msg.method, msg.params);
+    }
+    if (generation !== clientGeneration || ws !== socket) {
+      return;
     }
     if (id !== undefined) {
       const resp = { id, result: result || {} };
@@ -1997,6 +2112,9 @@ async function dispatchRelayMessage(raw) {
       sendJSON(resp);
     }
   } catch (err) {
+    if (generation !== clientGeneration || ws !== socket) {
+      return;
+    }
     if (id !== undefined) {
       const resp = {
         id,
@@ -2018,10 +2136,11 @@ async function dispatchRelayMessage(raw) {
 // Include setup operations in the drain barrier, not only CDP input commands.
 async function handleRelayMessage(raw) {
   let msg; try { msg=JSON.parse(raw); } catch (_) {return;}
-  const tracked = typeof msg.method === "string" || msg.type === "prepare_tab_group" || (msg.type === "takeover_state" && msg.active);
+  const tracked = typeof msg.method === "string" || msg.type === "prepare_tab_group" || (msg.type === "takeover_state" && msg.active) || msg.type === "action_note";
   if (!tracked) return dispatchRelayMessage(raw);
   if (!controlAllowed) {
     if (msg.type === "prepare_tab_group") sendJSON({type:"tab_group_result",id:msg.id,error:"控制权限已撤销"});
+    else if (msg.type === "action_note") return;
     else sendJSON({id:msg.id,sessionId:msg.sessionId,error:{code:-32000,message:"控制权限已撤销"}});
     return;
   }
@@ -2099,7 +2218,7 @@ async function connectRelay() {
         browser: detectBrowserKind(),
         userAgent: navigator.userAgent || "",
         version: EXTENSION_VERSION,
-        capabilities: ["server_ping", "takeover_state", "tab_groups", "named_tab_groups", "reload_extension", "control_leases"],
+        capabilities: ["server_ping", "takeover_state", "tab_groups", "named_tab_groups", "reload_extension", "control_leases", "control_lease_recovery", "action_note"],
       });
     });
 
@@ -2115,10 +2234,12 @@ async function connectRelay() {
 
     socket.addEventListener("close", (event) => {
       if (ws === socket) {
+        controlLeaseSeq++;
         controlAllowed = false;
         activeControlLease = "";
         takeoverActive = false;
         activeTakeoverTabId = null;
+        activeActionNote = "";
         ws = null;
         wsConnectingSince = 0;
         connected = false;
@@ -2154,10 +2275,12 @@ async function forceReconnect() {
   clearConnectTimer();
   stopHeartbeat();
   const prev = ws;
+  controlLeaseSeq++;
   controlAllowed = false;
   activeControlLease = "";
   takeoverActive = false;
   activeTakeoverTabId = null;
+  activeActionNote = "";
   ws = null;
   wsConnectingSince = 0;
   connected = false;
@@ -2183,8 +2306,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   const tabId = source.tabId;
   if (method === "Runtime.bindingCalled" && params?.name === HANDOVER_BINDING) {
-    if (!source.sessionId && params.payload === "takeover" && activeControlLease && isPageHandoverActive(tabId)
-        && params.executionContextId === tabOverlayState.get(tabId)?.handoverContextId) {
+    const activeLease = activeControlLease || workerLastLeaseId;
+    const activeMatch =
+      Boolean(activeLease) &&
+      (isPageHandoverActive(tabId) || Boolean(workerLastLeaseId && attachedTabs.has(tabId))) &&
+      params.executionContextId === tabOverlayState.get(tabId)?.handoverContextId;
+    if (!source.sessionId && params.payload === "takeover" && activeMatch) {
       void handoverFromPage();
     }
     return;

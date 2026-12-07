@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/arloor/tuka/daemon/internal/subagentrun"
@@ -16,11 +18,12 @@ import (
 )
 
 const (
-	defaultCLITimeout = 45 * time.Second
-	maxCLITimeout     = 180 * time.Second
-	maxCLIOutputBytes = 64 << 10
-	maxCLIArgs        = 64
-	maxCLIStdinBytes  = 64 << 10
+	defaultCLITimeout  = 45 * time.Second
+	maxCLITimeout      = 180 * time.Second
+	maxCLIOutputBytes  = 64 << 10
+	maxCLIArgs         = 64
+	maxCLIStdinBytes   = 64 << 10
+	maxActionNoteRunes = 64
 )
 
 type cliExecResult struct {
@@ -35,6 +38,7 @@ type cliExecResult struct {
 // browser subagent for driving agent-browser within its bound session.
 type SubagentCLIInput struct {
 	Args           []string `json:"args" jsonschema:"Arguments passed to agent-browser (for example ['open', 'https://example.com'], ['snapshot', '-i'], ['click', '@e3'], ['fill', '@e2', 'query'], ['get', 'text', 'body'], ['screenshot', '--annotate']). Do not pass --session, --cdp, --profile, or --executable-path; the session is managed automatically."`
+	Summary        string   `json:"summary,omitempty" jsonschema:"Concise user-facing summary of this step (6-36 chars, e.g. '切换到高写版和单可用区', '输入集群存储容量'). Displayed beside the virtual cursor; never include passwords, tokens, or sensitive input values."`
 	Stdin          string   `json:"stdin,omitempty" jsonschema:"Optional stdin payload (useful for 'eval --stdin' or 'batch')."`
 	TimeoutSeconds *int     `json:"timeout_seconds,omitempty" jsonschema:"Optional command timeout in seconds (1-180, default 45)."`
 }
@@ -515,6 +519,297 @@ func actionLabel(args []string) string {
 	return first
 }
 
+func normalizeActionNote(raw string, maxRunes int) string {
+	return truncateActionNote(cleanActionNote(raw), maxRunes)
+}
+
+func cleanActionNote(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	spacePending := false
+	for _, r := range raw {
+		if r == utf8.RuneError || unicode.IsControl(r) {
+			if r == '\n' || r == '\r' || r == '\t' {
+				spacePending = b.Len() > 0
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			spacePending = b.Len() > 0
+			continue
+		}
+		if spacePending {
+			b.WriteByte(' ')
+			spacePending = false
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func truncateActionNote(cleaned string, maxRunes int) string {
+	if cleaned == "" {
+		return ""
+	}
+	if maxRunes <= 0 {
+		maxRunes = maxActionNoteRunes
+	}
+	runes := []rune(cleaned)
+	if len(runes) <= maxRunes {
+		return cleaned
+	}
+	if maxRunes == 1 {
+		return "…"
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+}
+
+func effectiveCLICommand(args []string) (cmd string, rest []string) {
+	if len(args) > 0 && strings.EqualFold(strings.TrimSpace(args[0]), "agent-browser") {
+		args = args[1:]
+	}
+	for i, arg := range args {
+		cmd := strings.TrimSpace(arg)
+		if cmd != "" && !strings.HasPrefix(cmd, "-") {
+			return strings.ToLower(cmd), args[i+1:]
+		}
+	}
+	return "", nil
+}
+
+func positionalArgs(rest []string, skip int) []string {
+	for len(rest) > 0 {
+		arg := strings.TrimSpace(rest[0])
+		if arg != "" && !strings.HasPrefix(arg, "-") {
+			break
+		}
+		rest = rest[1:]
+		if arg == "--" {
+			break
+		}
+	}
+	if len(rest) < skip {
+		return nil
+	}
+	return rest[skip:]
+}
+
+func firstPositionalArg(rest []string) string {
+	if args := positionalArgs(rest, 0); len(args) > 0 {
+		return strings.TrimSpace(args[0])
+	}
+	return ""
+}
+
+func safeElementRef(raw string) string {
+	t := strings.TrimSpace(raw)
+	if len(t) < 3 || len(t) > 12 || t[0] != '@' || (t[1] != 'e' && t[1] != 'E') {
+		return ""
+	}
+	for i := 2; i < len(t); i++ {
+		if t[i] < '0' || t[i] > '9' {
+			return ""
+		}
+	}
+	return "@" + strings.ToLower(t[1:])
+}
+
+func isUnsafeActionSummary(summary string, args []string) bool {
+	lower := strings.ToLower(summary)
+	for _, marker := range []string{"://", "bearer ", "authorization", "token=", "password=", "secret=", "cookie="} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+
+	cmd, rest := effectiveCLICommand(args)
+	var input []string
+	switch cmd {
+	case "cookies", "storage", "auth":
+		return true
+	case "fill":
+		input = positionalArgs(rest, 1)
+	case "type":
+		input = rest
+	case "keyboard":
+		switch strings.ToLower(firstPositionalArg(rest)) {
+		case "type", "inserttext":
+			input = positionalArgs(rest, 1)
+		}
+	}
+
+	echoesInput := func(value string) bool {
+		if utf8.RuneCountInString(value) < 4 {
+			return false
+		}
+		cleaned := cleanActionNote(value)
+		return cleaned != "" && strings.Contains(summary, cleaned)
+	}
+	for _, value := range input {
+		if echoesInput(value) {
+			return true
+		}
+	}
+	return len(input) > 1 && echoesInput(strings.Join(input, " "))
+}
+
+func stepActionNote(summary string, args []string) string {
+	cleaned := cleanActionNote(summary)
+	if cleaned != "" && !isUnsafeActionSummary(cleaned, args) {
+		return truncateActionNote(cleaned, maxActionNoteRunes)
+	}
+	return normalizeActionNote(fallbackActionNote(args), maxActionNoteRunes)
+}
+
+func fallbackActionNote(args []string) string {
+	cmd, rest := effectiveCLICommand(args)
+	if cmd == "" {
+		return ""
+	}
+	first := firstPositionalArg(rest)
+
+	switch cmd {
+	case "open", "goto", "navigate":
+		rawURL := first
+		if !strings.Contains(rawURL, "://") {
+			rawURL = "https://" + strings.TrimPrefix(rawURL, "//")
+		}
+		if parsed, err := url.Parse(rawURL); err == nil &&
+			(parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" {
+			return "打开 " + parsed.Host
+		}
+		return "打开网页"
+	case "click":
+		if target := safeElementRef(first); target != "" {
+			return "点击 " + target
+		}
+		return "点击元素"
+	case "dblclick":
+		if target := safeElementRef(first); target != "" {
+			return "双击 " + target
+		}
+		return "双击元素"
+	case "hover":
+		if target := safeElementRef(first); target != "" {
+			return "悬停 " + target
+		}
+		return "悬停元素"
+	case "fill", "type":
+		// Never include typed/filled values or raw selectors in the fallback note.
+		if target := safeElementRef(first); target != "" {
+			return "输入 " + target
+		}
+		return "输入文本"
+	case "select":
+		if target := safeElementRef(first); target != "" {
+			return "选择 " + target
+		}
+		return "选择下拉项"
+	case "find":
+		for _, tok := range rest {
+			switch strings.ToLower(strings.TrimSpace(tok)) {
+			case "fill", "type", "input":
+				return "输入文本"
+			case "select":
+				return "选择下拉项"
+			case "click", "dblclick", "check", "uncheck":
+				return "点击元素"
+			}
+		}
+		return "定位并操作元素"
+	case "press":
+		key := first
+		switch key {
+		case "Enter", "Tab", "Escape", "Backspace", "Delete",
+			"ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+			"PageUp", "PageDown", "Home", "End":
+			return "按键 " + key
+		default:
+			return "按键操作"
+		}
+	case "key", "keydown", "keyup", "keyboard", "inserttext":
+		return "按键操作"
+	case "scroll":
+		switch strings.ToLower(first) {
+		case "up":
+			return "向上滚动"
+		case "down":
+			return "向下滚动"
+		case "left":
+			return "向左滚动"
+		case "right":
+			return "向右滚动"
+		default:
+			return "滚动页面"
+		}
+	case "scrollintoview":
+		if target := safeElementRef(first); target != "" {
+			return "滚动到 " + target
+		}
+		return "滚动到目标元素"
+	case "snapshot":
+		return "读取页面结构"
+	case "screenshot":
+		return "截取页面画面"
+	case "wait":
+		return "等待页面加载"
+	case "read":
+		return "读取页面正文"
+	case "get":
+		switch strings.ToLower(first) {
+		case "url":
+			return "读取页面地址"
+		case "title":
+			return "读取页面标题"
+		case "text":
+			return "读取页面文本"
+		default:
+			return "读取页面信息"
+		}
+	case "eval":
+		return "检查页面状态"
+	case "batch":
+		return "执行批量操作"
+	case "upload":
+		return "上传文件"
+	case "cookies", "storage", "auth", "set":
+		return "更新页面状态"
+	case "tab":
+		switch strings.ToLower(first) {
+		case "list":
+			return "查看标签页列表"
+		case "new":
+			return "新建标签页"
+		case "close":
+			return "关闭标签页"
+		default:
+			return "切换标签页"
+		}
+	case "mouse":
+		switch strings.ToLower(first) {
+		case "move":
+			return "移动鼠标"
+		case "wheel":
+			return "滚动页面"
+		case "down", "up", "click":
+			return "鼠标点击"
+		default:
+			return "鼠标操作"
+		}
+	case "reload":
+		return "刷新页面"
+	case "back":
+		return "返回上一页"
+	case "forward":
+		return "前进下一页"
+	default:
+		return "执行浏览器操作"
+	}
+}
+
 func (m *Manager) recoverExtensionConnection(ctx context.Context, sess *ManagedSession, reason string) bool {
 	if m == nil || m.relay == nil || sess == nil || sess.Mode != ModeExtension {
 		return false
@@ -524,16 +819,30 @@ func (m *Manager) recoverExtensionConnection(ctx context.Context, sess *ManagedS
 	probeCtx, probeCancel := context.WithTimeout(ctx, defaultRelayProbeTimeout)
 	probeErr := m.relay.PingExtension(probeCtx)
 	probeCancel()
-	if probeErr == nil && m.relay.Connected() {
-		return true
+	connected := probeErr == nil && m.relay.Connected()
+	if !connected {
+		m.cfg.Logger.Warn("browser extension unhealthy after CLI failure; waiting for auto-reconnect",
+			"reason", reason, "error", probeErr)
+		waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
+		connected = m.relay.WaitConnected(waitCtx)
+		waitCancel()
 	}
-
-	m.cfg.Logger.Warn("browser extension unhealthy after CLI failure; waiting for auto-reconnect",
-		"reason", reason, "error", probeErr)
-	waitCtx, waitCancel := context.WithTimeout(ctx, defaultRelayReconnectGrace)
-	ok := m.relay.WaitConnected(waitCtx)
-	waitCancel()
-	return ok
+	if !connected {
+		return false
+	}
+	// A replacement extension socket clears its control lease; re-acquire an
+	// acknowledged grant before retrying so takeover shield and notes restore.
+	// Allow up to 10s (bounded by ctx) because the extension can spend up to 8s
+	// draining in-flight debugger operations during cleanup.
+	grantCtx, grantCancel := context.WithTimeout(ctx, 10*time.Second)
+	grantErr := m.relay.EnsureControlLease(grantCtx)
+	grantCancel()
+	if grantErr != nil {
+		m.cfg.Logger.Warn("browser extension control re-grant failed after reconnect",
+			"reason", reason, "error", grantErr)
+		return false
+	}
+	return true
 }
 
 func isIdempotentReadCommand(args []string) bool {

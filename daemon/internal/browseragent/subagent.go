@@ -54,7 +54,7 @@ const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，�
 - 只读查看时，不要填表、提交、刷新或切换开关来测试工具是否有效；先核对元素标签、用途和操作副作用。
 
 操作规范：
-1. 宿主已自动启动或附着到目标浏览器（默认用户档案下的 Microsoft Edge，未安装时回退 Google Chrome）并绑定持久化 WebSocket CDP 会话。调用 agent_browser 时只需传子命令与参数，不要传 --session、--cdp、--pin-tab、--no-pin-tab、--profile、--executable-path，也不要执行 close/connect/install。
+1. 宿主已自动启动或附着到目标浏览器（默认用户档案下的 Microsoft Edge，未安装时回退 Google Chrome）并绑定持久化 WebSocket CDP 会话。调用 agent_browser 时只需传子命令与参数，不要传 --session、--cdp、--pin-tab、--no-pin-tab、--profile、--executable-path，也不要执行 close/connect/install。每次调用尽量在 summary 字段提供 6~36 字的动作简述（如“切换到高写版和单可用区”“输入存储容量”），它会实时展示在虚拟鼠标旁，切勿写入密码、Token 或敏感输入值。
 2. 标准交互循环：
    - 打开页面：["open", "<url>"]
    - 查看/切换标签页：["tab", "list"]、["tab", "<n>"]、["tab", "new"]（在 attached 模式下会话默认固定在独立标签页以免打扰用户当前标签；如任务需要操作用户已打开的标签页，可先 ["tab", "list"] 再切过去；如遇到 tab_gone 错误说明绑定标签被手动关闭，执行 ["tab", "new"] 即可恢复）
@@ -495,14 +495,25 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 	)
 
 	visionQueue := subagentvision.NewPendingQueue()
+	var cliExecMu sync.Mutex
 
 	cliTool, err := functiontool.New(functiontool.Config{
 		Name: "agent_browser",
 		Description: "Run one agent-browser CLI command inside this subagent's bound browser session. " +
 			"Pass command and arguments as args array (for example ['open', 'https://example.com'], ['snapshot', '-i'], ['click', '@e3'], ['fill', '@e2', 'text'], ['get', 'text', 'body'], ['screenshot', '--annotate'], ['screenshot', '.preview']). " +
+			"Include a concise summary (6-36 chars, never containing passwords or tokens) describing what this step does; it is shown beside the virtual cursor. " +
 			"Scroll a nested pane with ['scroll', 'down', '300', '--selector', '<verified scrollable container>']; use a positive CSS-pixel amount with up/down/left/right and verify that pane's scroll position or visible rows changed. Browser/CDP scrolling does not use macOS Quartz delta signs or Natural scrolling preferences. " +
 			"Screenshots are attached directly to your next turn (ephemerally) along with viewport coordinate metadata.",
 	}, func(ctx agent.Context, cliInput SubagentCLIInput) (SubagentCLIOutput, error) {
+		if toolCtx.Err() != nil {
+			return SubagentCLIOutput{}, contextErr(ToolName, toolCtx.Err())
+		}
+		if ctx.Err() != nil {
+			return SubagentCLIOutput{}, contextErr("agent_browser", ctx.Err())
+		}
+		cliExecMu.Lock()
+		defer cliExecMu.Unlock()
+
 		if toolCtx.Err() != nil {
 			return SubagentCLIOutput{}, contextErr(ToolName, toolCtx.Err())
 		}
@@ -517,6 +528,13 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		actLabel := truncateUTF8(actionLabel(cliInput.Args), 40)
 		if actLabel == "" && len(cliInput.Args) > 0 {
 			actLabel = truncateUTF8(cliInput.Args[0], 40)
+		}
+		overlayNote := stepActionNote(cliInput.Summary, cliInput.Args)
+		if overlayNote == "" {
+			overlayNote = "执行浏览器操作"
+		}
+		if sess.Mode == ModeExtension && s.manager.relay != nil {
+			s.manager.relay.SetActionNoteContext(ctx, overlayNote)
 		}
 		if lease != nil && actLabel != "" {
 			target := ""

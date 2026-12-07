@@ -2695,6 +2695,257 @@ func TestBrowserSubagentStepRecordsAttachScreenshotPaths(t *testing.T) {
 	}
 }
 
+func TestBrowserSubagentSummaryPreservesActionAndPushesRelayNote(t *testing.T) {
+	home := t.TempDir()
+	edgeUserData := filepath.Join(home, "Library", "Application Support", "Microsoft Edge")
+	if err := os.MkdirAll(filepath.Join(edgeUserData, "Default"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	edgeBin := "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+
+	m := NewManager(ManagerConfig{
+		goos:            "darwin",
+		AgentBrowserBin: "/fake/agent-browser",
+		EnableRelay:     true,
+		RelayAddr:       "127.0.0.1:0",
+		DataDir:         t.TempDir(),
+		homeDir:         func() (string, error) { return home, nil },
+		statFile: func(path string) (os.FileInfo, error) {
+			if path == edgeBin || path == "/fake/agent-browser" {
+				return fakeFileInfo{name: filepath.Base(path)}, nil
+			}
+			return os.Stat(path)
+		},
+		connectSession: func(_ context.Context, _, _, _ string, _ bool, _ []string) error { return nil },
+		closeABSession: func(_ context.Context, _, _ string, _ []string) error { return nil },
+		runCLICommandFn: func(_ context.Context, _ string, args []string, _ string, _ []string) (cliExecResult, error) {
+			subArgs := args[4:]
+			switch subArgs[0] {
+			case "snapshot":
+				return cliExecResult{Stdout: "@e61 [button] 高写版"}, nil
+			case "screenshot":
+				target := subArgs[len(subArgs)-1]
+				if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+					return cliExecResult{ExitCode: 1}, err
+				}
+				img := image.NewRGBA(image.Rect(0, 0, 16, 12))
+				img.Set(0, 0, color.RGBA{R: 20, G: 120, B: 220, A: 255})
+				var buf bytes.Buffer
+				if err := png.Encode(&buf, img); err != nil {
+					return cliExecResult{ExitCode: 1}, err
+				}
+				if err := os.WriteFile(target, buf.Bytes(), 0o600); err != nil {
+					return cliExecResult{ExitCode: 1}, err
+				}
+				return cliExecResult{Stdout: "ok"}, nil
+			case "get":
+				if len(subArgs) >= 2 && subArgs[1] == "url" {
+					return cliExecResult{Stdout: "https://console.volcengine.com/kafka"}, nil
+				}
+				if len(subArgs) >= 2 && subArgs[1] == "title" {
+					return cliExecResult{Stdout: "火山消息队列"}, nil
+				}
+			}
+			return cliExecResult{Stdout: "ok"}, nil
+		},
+	})
+	defer m.Close(context.Background())
+
+	relay := m.Relay()
+	if relay == nil {
+		t.Fatal("expected relay to start")
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
+	extWS, _, err := dialer.Dial("ws://"+relay.Addr()+"/extension?token="+relay.Token(), http.Header{
+		"Origin": {"chrome-extension://ext-subagent-summary-test"},
+	})
+	if err != nil {
+		t.Fatalf("dial /extension: %v", err)
+	}
+	defer extWS.Close()
+
+	notesCh := make(chan string, 8)
+	helloDone := make(chan struct{}, 1)
+	go func() {
+		for {
+			_, data, readErr := extWS.ReadMessage()
+			if readErr != nil {
+				return
+			}
+			var msg struct {
+				Type string `json:"type"`
+				ID   string `json:"id"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch msg.Type {
+			case "ping":
+				_ = extWS.WriteJSON(map[string]any{"type": "pong", "id": msg.ID})
+			case "control_lease":
+				_ = extWS.WriteJSON(map[string]any{"type": "control_result", "id": msg.ID})
+			case "takeover_state":
+				select {
+				case helloDone <- struct{}{}:
+				default:
+				}
+			case "action_note":
+				notesCh <- msg.Text
+			}
+		}
+	}()
+	if err := extWS.WriteJSON(map[string]any{
+		"type":         "hello",
+		"browser":      "edge",
+		"version":      "0.4.0",
+		"capabilities": []string{"server_ping", "takeover_state", "control_leases", "action_note"},
+	}); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	select {
+	case <-helloDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for extension hello sync")
+	}
+
+	var subCalls int
+	subModel := &dynamicBrowserTestModel{
+		onCall: func(_ *adkmodel.LLMRequest) *adkmodel.LLMResponse {
+			subCalls++
+			switch subCalls {
+			case 1:
+				return &adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("agent_browser", map[string]any{
+						"args":    []any{"snapshot", "-i"},
+						"summary": "读取页面控件结构",
+					}),
+				}}}
+			case 2:
+				return &adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("agent_browser", map[string]any{
+						"args":    []any{"fill", "@e8", "1000"},
+						"summary": "输入集群存储容量",
+					}),
+				}}}
+			case 3:
+				return &adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("agent_browser", map[string]any{
+						"args":    []any{"fill", "@e9", "TopSecretPwd!"},
+						"summary": "输入密码 TopSecretPwd!",
+					}),
+				}}}
+			case 4:
+				return &adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("agent_browser", map[string]any{
+						"args":    []any{"screenshot"},
+						"summary": "截屏确认高写版配置",
+					}),
+				}}}
+			default:
+				return &adkmodel.LLMResponse{Content: genai.NewContentFromText("已完成配置截屏。", genai.RoleModel)}
+			}
+		},
+	}
+
+	var progressActions []string
+	var shotActions []string
+	databasePath := filepath.Join(t.TempDir(), "sessions.db")
+	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+
+	browserTool, err := NewTool(ToolConfig{
+		SessionService: persistent.Sessions,
+		ControlRuns:    controlrun.New(),
+		Manager:        m,
+		Model:          subModel,
+		RunLogDir:      t.TempDir(),
+		OnProgress: func(_, _, _ string, _ int, action string) {
+			progressActions = append(progressActions, action)
+		},
+		OnScreenshot: func(_, _, _ string, _ int, action, _ string) {
+			shotActions = append(shotActions, action)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTool: %v", err)
+	}
+
+	parentAgent, err := llmagent.New(llmagent.Config{
+		Name:  "tuka_main_summary_compat_test",
+		Model: &scriptedParentModel{},
+		Tools: []adktool.Tool{browserTool},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+	parentRunner, err := runner.New(runner.Config{
+		AppName:           "tuka_test",
+		Agent:             parentAgent,
+		SessionService:    persistent.Sessions,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	var out BrowserAgentOutput
+	for ev, runErr := range parentRunner.Run(
+		context.Background(),
+		"local",
+		"conv-summary-compat",
+		genai.NewContentFromText("检查高写版配置并截屏", genai.RoleUser),
+		agent.RunConfig{},
+	) {
+		if runErr != nil {
+			t.Fatalf("parent run: %v", runErr)
+		}
+		if ev == nil || ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
+				raw, _ := json.Marshal(p.FunctionResponse.Response)
+				if err := json.Unmarshal(raw, &out); err != nil {
+					t.Fatalf("unmarshal browser_agent output: %v", err)
+				}
+			}
+		}
+	}
+
+	wantActions := []string{"snapshot", "fill", "fill", "screenshot"}
+	if !slices.Equal(progressActions, wantActions) {
+		t.Fatalf("OnProgress actions = %v, want %v", progressActions, wantActions)
+	}
+	if !slices.Equal(shotActions, []string{"screenshot"}) {
+		t.Fatalf("OnScreenshot actions = %v, want [screenshot]", shotActions)
+	}
+	var stepActions []string
+	for _, step := range out.StepRecords {
+		stepActions = append(stepActions, step.Action)
+	}
+	if !slices.Equal(stepActions, wantActions) {
+		t.Fatalf("StepRecords actions = %v, want %v", stepActions, wantActions)
+	}
+
+	wantNotes := []string{"读取页面控件结构", "输入集群存储容量", "输入 @e9", "截屏确认高写版配置"}
+	var receivedNotes []string
+	for len(receivedNotes) < len(wantNotes) {
+		select {
+		case note := <-notesCh:
+			receivedNotes = append(receivedNotes, note)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for action_note pushes; got %v", receivedNotes)
+		}
+	}
+	if !slices.Equal(receivedNotes, wantNotes) {
+		t.Fatalf("received action_notes = %v, want %v", receivedNotes, wantNotes)
+	}
+}
+
 type dynamicBrowserTestModel struct {
 	onCall func(req *adkmodel.LLMRequest) *adkmodel.LLMResponse
 }
