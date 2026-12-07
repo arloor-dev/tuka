@@ -219,6 +219,26 @@ async function resolveUpstreamTarget(
   return { ok: true, baseUrl: normalizedBase, token };
 }
 
+const INTERNAL_PROXY_QUERY_PARAM = "_tuka_target";
+
+/**
+ * Removes proxy-only query parameters (like `_tuka_target`, used to isolate browser cache/connection
+ * keys across Tuka targets) while preserving all other query parameters byte-for-byte.
+ */
+export function stripInternalProxyParams(search: string): string {
+  if (!search || !search.includes(INTERNAL_PROXY_QUERY_PARAM)) {
+    return search;
+  }
+  const raw = search.startsWith("?") ? search.slice(1) : search;
+  const kept = raw.split("&").filter((part) => {
+    if (!part) return false;
+    const eq = part.indexOf("=");
+    const key = eq >= 0 ? part.slice(0, eq) : part;
+    return key !== INTERNAL_PROXY_QUERY_PARAM;
+  });
+  return kept.length > 0 ? `?${kept.join("&")}` : "";
+}
+
 function buildUpstreamUrl(baseUrl: string, splat: string, search: string): string | null {
   const cleaned = splat.replace(/^\/+/, "");
   if (
@@ -280,7 +300,8 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
   if (!resolved.ok) return resolved.response;
 
   const incomingUrl = new URL(request.url);
-  const upstreamUrl = buildUpstreamUrl(resolved.baseUrl, splat, incomingUrl.search);
+  const upstreamSearch = stripInternalProxyParams(incomingUrl.search);
+  const upstreamUrl = buildUpstreamUrl(resolved.baseUrl, splat, upstreamSearch);
   if (!upstreamUrl) {
     return Response.json(
       { ok: false, error: "无效的 Tuka 接口路径。" },
@@ -341,6 +362,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
       splat === "workspace/file";
 
     const responseHeaders = new Headers();
+    responseHeaders.set("Vary", "X-Tuka-Target-URL");
     if (upstreamContentType) {
       responseHeaders.set("Content-Type", upstreamContentType);
     }

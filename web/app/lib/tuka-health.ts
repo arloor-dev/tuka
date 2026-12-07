@@ -321,18 +321,34 @@ export async function probeAndCacheTargetHealth(
   target: TukaTarget,
   options?: { signal?: AbortSignal; timeoutMs?: number; markChecking?: boolean },
 ): Promise<TukaTargetHealthEntry | null> {
+  const prev = getCachedTargetHealth(target);
+  let checkingEntry: TukaTargetHealthEntry | null = null;
   if (options?.markChecking !== false) {
-    recordTargetHealth(target, { status: "checking", error: null });
+    checkingEntry = recordTargetHealth(target, { status: "checking", error: null });
   }
+  const restoreIfStillChecking = () => {
+    if (checkingEntry && healthCache.get(target.id) === checkingEntry) {
+      if (prev) {
+        healthCache.set(target.id, prev);
+      } else {
+        healthCache.delete(target.id);
+      }
+      emitHealthChange();
+    }
+  };
   try {
     const result = await probeTukaTarget(target, {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs ?? DEFAULT_TUKA_PROBE_TIMEOUT_MS,
     });
-    if (options?.signal?.aborted) return null;
+    if (options?.signal?.aborted) {
+      restoreIfStillChecking();
+      return null;
+    }
     return applyProbeResultToCache(target, result);
   } catch (error) {
     if (isAbortError(error) || options?.signal?.aborted) {
+      restoreIfStillChecking();
       return null;
     }
     return recordTargetHealth(target, {

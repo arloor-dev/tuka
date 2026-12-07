@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it, afterEach } from "node:test";
 
 import {
+  TUKA_PROXY_TARGET_QUERY_PARAM,
   TukaTimeoutError,
   probeTukaTarget,
   subscribeTukaGlobalEvents,
@@ -13,10 +14,15 @@ import {
   getCachedTargetHealth,
   isConnectivityFailure,
   nextOnlineHealthCheckDelayMs,
+  probeAndCacheTargetHealth,
   recordTargetHealth,
   shouldRefreshOnlineHealth,
 } from "~/lib/tuka-health";
-import type { TukaTarget } from "~/lib/tuka-targets";
+import {
+  BUILTIN_DEFAULT_TUKA_TARGET,
+  type TukaTarget,
+} from "~/lib/tuka-targets";
+import { stripInternalProxyParams } from "~/routes/api/agent/tuka-proxy";
 
 const originalFetch = globalThis.fetch;
 
@@ -194,5 +200,132 @@ describe("tukaFetch & probeTukaTarget timeouts and classification", () => {
       (err: unknown) => err instanceof TukaTimeoutError,
     );
     assert.equal(opened, true);
+  });
+
+  it("isolates proxy URLs per target and defaults cache to no-store so targets cannot lock each other", async () => {
+    const seen: Array<{ url: string; cache: RequestCache | undefined; headerUrl: string | null }> = [];
+    const macTarget: TukaTarget = {
+      id: "tuka-mac-1",
+      name: "K2DL2LJX3X",
+      baseUrl: "https://tuka-mac.arloor.com",
+      token: "mac-token",
+      isDefault: false,
+      connectionMode: "proxy",
+      createdAt: 2,
+    };
+    const winTarget: TukaTarget = {
+      id: "tuka-win-1",
+      name: "ganghuan-windows",
+      baseUrl: "https://tuka.arloor.com",
+      token: "win-token",
+      isDefault: false,
+      connectionMode: "proxy",
+      createdAt: 3,
+    };
+
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      seen.push({
+        url,
+        cache: init?.cache,
+        headerUrl: headers.get("X-Tuka-Target-URL"),
+      });
+      if (headers.get("X-Tuka-Target-URL") === "https://tuka.arloor.com") {
+        // Simulate unreachable hanging target until timeout abort.
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return new Response(
+        JSON.stringify({ app: "tuka", version: "1.0.0", mode: "desktop", features: {} }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const [defaultEntry, macEntry, winEntry] = await Promise.all([
+      probeAndCacheTargetHealth(BUILTIN_DEFAULT_TUKA_TARGET, { timeoutMs: 60 }),
+      probeAndCacheTargetHealth(macTarget, { timeoutMs: 60 }),
+      probeAndCacheTargetHealth(winTarget, { timeoutMs: 60 }),
+    ]);
+
+    assert.equal(defaultEntry?.status, "online");
+    assert.equal(macEntry?.status, "online");
+    assert.equal(winEntry?.status, "offline");
+    assert.equal(seen.length, 3);
+    assert.equal(new Set(seen.map((item) => item.url)).size, 3);
+    for (const item of seen) {
+      assert.equal(item.cache, "no-store");
+      assert.ok(item.url.includes(`${TUKA_PROXY_TARGET_QUERY_PARAM}=`));
+    }
+  });
+
+  it("preserves existing query params when appending proxy target param and strips it cleanly on proxy", async () => {
+    let capturedUrl = "";
+    globalThis.fetch = (async (input: unknown) => {
+      capturedUrl = String(input);
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+
+    await tukaFetch(BUILTIN_DEFAULT_TUKA_TARGET, "sessions?limit=30&archived=false");
+    assert.equal(
+      capturedUrl,
+      `/api/agent/tuka/sessions?limit=30&archived=false&${TUKA_PROXY_TARGET_QUERY_PARAM}=${encodeURIComponent(BUILTIN_DEFAULT_TUKA_TARGET.id)}`,
+    );
+
+    assert.equal(
+      stripInternalProxyParams(`?${TUKA_PROXY_TARGET_QUERY_PARAM}=default-cloud-tuka`),
+      "",
+    );
+    assert.equal(
+      stripInternalProxyParams(
+        `?limit=30&archived=false&${TUKA_PROXY_TARGET_QUERY_PARAM}=tuka-123`,
+      ),
+      "?limit=30&archived=false",
+    );
+    assert.equal(
+      stripInternalProxyParams(
+        `?path=notes%2Fmy%20note.md&${TUKA_PROXY_TARGET_QUERY_PARAM}=tuka-123&w=960`,
+      ),
+      "?path=notes%2Fmy%20note.md&w=960",
+    );
+  });
+
+  it("restores previous cached health status when an in-flight probe is aborted", async () => {
+    const abortTarget: TukaTarget = {
+      ...sampleDirectTarget,
+      id: "test-abort-restore",
+    };
+    recordTargetHealth(abortTarget, {
+      status: "online",
+      error: null,
+      latencyMs: 18,
+    });
+
+    globalThis.fetch = ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      })) as typeof fetch;
+
+    const controller = new AbortController();
+    const pending = probeAndCacheTargetHealth(abortTarget, {
+      signal: controller.signal,
+      timeoutMs: 5_000,
+      markChecking: true,
+    });
+    assert.equal(getCachedTargetHealth(abortTarget)?.status, "checking");
+    controller.abort();
+    const res = await pending;
+    assert.equal(res, null);
+    assert.equal(getCachedTargetHealth(abortTarget)?.status, "online");
+    assert.equal(getCachedTargetHealth(abortTarget)?.latencyMs, 18);
   });
 });

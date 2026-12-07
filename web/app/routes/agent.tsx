@@ -1128,6 +1128,7 @@ export default function AgentPage() {
           return;
         }
         sessionListAbortRef.current?.abort();
+        modelsAbortRef.current?.abort();
         clearSessionRetryTimer();
         setSessionsLoading(false);
         setSidebarError(null);
@@ -1143,6 +1144,7 @@ export default function AgentPage() {
 
       if (entry.status === "offline") {
         sessionListAbortRef.current?.abort();
+        modelsAbortRef.current?.abort();
         clearSessionRetryTimer();
         clearHealthRetryTimer();
         setSessionsLoading(false);
@@ -1355,16 +1357,19 @@ export default function AgentPage() {
       }
     }
 
-    void refreshModels(activeTarget, epoch, { forceFollow: true });
+    const knownOffline = getCachedTargetHealth(activeTarget)?.status === "offline";
     void runTargetBootstrap(activeTarget, epoch, {
       quiet: false,
       forceReloadSessions: true,
     });
-    void loadSessions(false, sessionQueryRef.current, {
-      retryAttempt: 0,
-      expectedEpoch: epoch,
-      targetOverride: activeTarget,
-    });
+    if (!knownOffline) {
+      void refreshModels(activeTarget, epoch, { forceFollow: true });
+      void loadSessions(false, sessionQueryRef.current, {
+        retryAttempt: 0,
+        expectedEpoch: epoch,
+        targetOverride: activeTarget,
+      });
+    }
 
     return () => {
       clearSessionRetryTimer();

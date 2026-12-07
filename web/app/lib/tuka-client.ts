@@ -132,6 +132,8 @@ const DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i;
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
 
+export const TUKA_PROXY_TARGET_QUERY_PARAM = "_tuka_target";
+
 function cleanTukaPath(path: string): string {
   let cleaned = path.trim().replace(/^\/+/, "");
   if (cleaned.startsWith("api/chat/")) {
@@ -140,15 +142,25 @@ function cleanTukaPath(path: string): string {
   return cleaned;
 }
 
+function appendProxyTargetParam(url: string, targetId: string): string {
+  const trimmedId = targetId.trim();
+  if (!trimmedId) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}${TUKA_PROXY_TARGET_QUERY_PARAM}=${encodeURIComponent(trimmedId)}`;
+}
+
 export async function tukaFetch(
   target: TukaTarget,
   path: string,
   init: TukaFetchInit = {},
 ): Promise<Response> {
-  const { timeoutMs, signal: externalSignal, ...restInit } = init;
+  const { timeoutMs, signal: externalSignal, cache, ...restInit } = init;
   const cleaned = cleanTukaPath(path);
   const mode = effectiveConnectionMode(target);
   const headers = new Headers(restInit.headers);
+  // Default to "no-store" so concurrent GETs (e.g. health probes across targets)
+  // never block behind Chromium's single-writer HTTP cache lock on /api/agent/tuka/*.
+  const effectiveCache: RequestCache = cache ?? "no-store";
 
   let url: string;
   if (mode === "direct") {
@@ -171,11 +183,18 @@ export async function tukaFetch(
         headers.set("X-Tuka-Target-Token", target.token);
       }
     }
-    url = `/api/agent/tuka/${cleaned}`;
+    // Include target id in the proxy URL (stripped by tuka-proxy.ts before upstream forwarding)
+    // so browsers/proxies never coalesce or lock requests belonging to different Tuka targets.
+    url = appendProxyTargetParam(`/api/agent/tuka/${cleaned}`, target.id);
   }
 
   if (!timeoutMs || timeoutMs <= 0) {
-    return fetch(url, { ...restInit, headers, signal: externalSignal });
+    return fetch(url, {
+      ...restInit,
+      cache: effectiveCache,
+      headers,
+      signal: externalSignal,
+    });
   }
 
   const controller = new AbortController();
@@ -196,7 +215,12 @@ export async function tukaFetch(
   }, timeoutMs);
 
   try {
-    return await fetch(url, { ...restInit, headers, signal: controller.signal });
+    return await fetch(url, {
+      ...restInit,
+      cache: effectiveCache,
+      headers,
+      signal: controller.signal,
+    });
   } catch (error) {
     if (timedOut) {
       throw new TukaTimeoutError(timeoutMs);
@@ -221,6 +245,7 @@ export async function probeTukaTarget(
     const capResp = await tukaFetch(target, "capabilities", {
       method: "GET",
       headers: { Accept: "application/json" },
+      cache: "no-store",
       signal,
       timeoutMs,
     });
@@ -312,6 +337,7 @@ export async function testTukaTarget(
   try {
     const healthResp = await tukaFetch(target, "healthz", {
       method: "GET",
+      cache: "no-store",
       signal,
       timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
     });
@@ -325,6 +351,7 @@ export async function testTukaTarget(
     const capResp = await tukaFetch(target, "capabilities", {
       method: "GET",
       headers: { Accept: "application/json" },
+      cache: "no-store",
       signal,
       timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
     });
