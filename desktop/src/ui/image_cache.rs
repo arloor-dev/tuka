@@ -14,8 +14,9 @@
 //! - Concurrency limits wrap both byte reads and decoding (with separate permits for remote HTTP
 //!   vs local/loopback sources) so opening screenshot-heavy sessions cannot spike raw byte buffers.
 //! - A bounded compressed-byte LRU cache (`RawBytesCache`, capped at 24 MiB and cleared on session
-//!   switch) lets the full-resolution lightbox reuse bytes already fetched for thumbnails without
-//!   re-downloading when opening or navigating back/forth.
+//!   switch) for remote (non-loopback) URIs lets the full-resolution lightbox reuse bytes already
+//!   fetched for thumbnails without re-downloading, while local loopback URIs are read on demand
+//!   like disk files without duplicating ~20–24 MiB of raw PNG bytes in RAM.
 //! - Unmounted entries (e.g. collapsed thinking/tool blocks or removed attachments) are evicted
 //!   automatically via per-frame generation tracking without thrashing mounted timeline images.
 //! - Evicting or clearing entries always invokes `cx.drop_image` so both CPU buffers and GPU
@@ -25,8 +26,8 @@ use anyhow::Context as _;
 use futures_util::AsyncReadExt as _;
 use gpui::{
     App, AppContext as _, Context, DevicePixels, Entity, EntityId, ImageCache, ImageCacheError,
-    ImgResourceLoader, RenderImage, Resource, SharedUri, Size, SvgRenderer, SvgSize, Task, Window,
-    http_client::HttpClient,
+    ImageSource, ImgResourceLoader, Pixels, RenderImage, Resource, SharedUri, Size, SvgRenderer,
+    SvgSize, Task, Window, http_client::HttpClient, px, size,
 };
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::imageops::FilterType;
@@ -60,20 +61,34 @@ const THUMBNAIL_SOFT_BUDGET_BYTES: usize = 48 * 1024 * 1024;
 /// [`ADAPTIVE_COMPACT_MAX_EDGE`] rather than thrashing currently-mounted timeline images.
 pub const THUMBNAIL_BUDGET_BYTES: usize = 96 * 1024 * 1024;
 
+/// Warm decoded thumbnail byte budget (16 MiB, ~10–12 960 px thumbnails) retained across session
+/// switches so bouncing between recent conversations renders thumbnails immediately with zero
+/// re-decode delay, while still bounding steady-state memory and freeing everything on tray hide.
+pub const SESSION_WARM_THUMBNAIL_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of `(Resource -> (width, height))` entries remembered in the process-wide
+/// lightweight dimension cache (~64 KiB max, zero GPU memory) so re-entering a session or
+/// reopening from tray reserves exact inline image layout boxes on frame 1 (zero layout shift).
+const MAX_REMEMBERED_IMAGE_DIMENSIONS: usize = 2048;
+
 /// Per-image decoded byte cap for animated GIF/WebP thumbnails so a single long animation cannot
 /// consume the entire session budget.
 const MAX_ANIMATED_THUMBNAIL_BYTES: usize = 16 * 1024 * 1024;
 
-/// Bounded compressed-byte cache shared between thumbnail caches and the full-resolution lightbox
-/// so opening or flipping back to an image avoids redundant HTTP downloads and works offline.
+/// Bounded compressed-byte cache for remote (non-loopback) URIs, shared between thumbnail caches
+/// and the full-resolution lightbox so opening or flipping back to a remote image avoids redundant
+/// network downloads and works offline. Local loopback URIs bypass this cache to avoid duplicating
+/// locally stored screenshots in RAM.
 pub const RAW_URI_BYTES_BUDGET: usize = 24 * 1024 * 1024;
 
 /// Skip caching individual compressed URI payloads larger than 8 MiB to keep the raw cache
 /// effective for many screenshots instead of a single oversized file.
 const MAX_SINGLE_RAW_URI_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum concurrent local/loopback read + decode tasks.
-const MAX_CONCURRENT_LOCAL_LOADS: usize = 4;
+/// Maximum concurrent local/loopback read + decode tasks. Kept at 2 so opening a session with
+/// multiple 4K screenshots (~26 MiB full RGBA intermediate each) caps transient decode spikes
+/// around ~52 MiB and reduces Windows heap commit bloat.
+const MAX_CONCURRENT_LOCAL_LOADS: usize = 2;
 
 /// Maximum concurrent remote HTTP fetches so slow external URLs neither buffer unbounded bytes
 /// nor starve local/loopback screenshots.
@@ -97,6 +112,153 @@ fn local_load_semaphore() -> &'static Arc<Semaphore> {
 fn remote_fetch_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_REMOTE_FETCHES)))
+}
+
+struct ImageDimensionCacheInner {
+    max_entries: usize,
+    entries: HashMap<Resource, (u32, u32)>,
+    order: VecDeque<Resource>,
+}
+
+/// Process-wide bounded LRU mapping [`Resource`] -> decoded pixel dimensions `(width, height)`.
+/// Uses only a few dozen KiB of RAM and zero GPU memory, survives session switches and window
+/// hide/reopen cycles, and lets inline image containers reserve their exact aspect-ratio box
+/// before async decoding completes (eliminating cumulative layout shift).
+pub struct ImageDimensionCache {
+    inner: Mutex<ImageDimensionCacheInner>,
+}
+
+impl ImageDimensionCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(ImageDimensionCacheInner {
+                max_entries: max_entries.max(1),
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    pub fn get(&self, resource: &Resource) -> Option<(u32, u32)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.get(resource).copied()
+    }
+
+    pub fn insert(&self, resource: Resource, dims: (u32, u32)) {
+        if dims.0 == 0 || dims.1 == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = inner.entries.get_mut(&resource) {
+            // Keep the higher-resolution dimensions (more exact aspect ratio when full-res loads).
+            if dims.0.max(dims.1) >= existing.0.max(existing.1) {
+                *existing = dims;
+            }
+            if let Some(pos) = inner.order.iter().position(|r| r == &resource) {
+                inner.order.remove(pos);
+            }
+            inner.order.push_back(resource);
+            return;
+        }
+        inner.entries.insert(resource.clone(), dims);
+        inner.order.push_back(resource);
+        while inner.entries.len() > inner.max_entries {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            inner.entries.remove(&oldest);
+        }
+    }
+}
+
+fn global_dimension_cache() -> &'static ImageDimensionCache {
+    static CACHE: OnceLock<ImageDimensionCache> = OnceLock::new();
+    CACHE.get_or_init(|| ImageDimensionCache::new(MAX_REMEMBERED_IMAGE_DIMENSIONS))
+}
+
+fn canonicalize_dimension_key(resource: &Resource) -> Resource {
+    if let Resource::Uri(uri) = resource {
+        let raw = uri.as_ref();
+        let path_part = raw.split('?').next().unwrap_or(raw);
+        if let Some(idx) = path_part.find("/api/chat/media/")
+            && (idx == 0 || is_loopback_uri(raw))
+        {
+            return Resource::Uri(path_part[idx..].to_owned().into());
+        }
+    }
+    resource.clone()
+}
+
+/// Probes only the file header (and EXIF orientation) of a local raster/SVG image without
+/// decoding pixel buffers, taking tens of microseconds per file.
+pub fn probe_local_image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("svgz"))
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        if meta.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let (w, h) = svg_tree_intrinsic_size(&bytes)?;
+        return Some((w.round().max(1.0) as u32, h.round().max(1.0) as u32));
+    }
+    use image::ImageDecoder as _;
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (mut w, mut h) = decoder.dimensions();
+    if let Ok(orientation) = decoder.orientation() {
+        use image::metadata::Orientation;
+        if matches!(
+            orientation,
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH
+        ) {
+            std::mem::swap(&mut w, &mut h);
+        }
+    }
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Records the decoded dimensions `(width, height)` of `resource` in the global dimension cache.
+pub fn record_image_dimensions(resource: &Resource, dims: (u32, u32)) {
+    global_dimension_cache().insert(canonicalize_dimension_key(resource), dims);
+}
+
+/// Looks up remembered pixel dimensions `(width, height)` for an [`ImageSource`].
+pub fn lookup_image_dimensions(source: &ImageSource) -> Option<(u32, u32)> {
+    match source {
+        ImageSource::Resource(resource) => {
+            global_dimension_cache().get(&canonicalize_dimension_key(resource))
+        }
+        ImageSource::Render(render) if render.frame_count() > 0 => {
+            let sz = render.size(0);
+            let w = sz.width.0.max(0) as u32;
+            let h = sz.height.0.max(0) as u32;
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        _ => None,
+    }
+}
+
+/// Fits a remembered image size `(width, height)` inside `(max_w, max_h)` without upscaling
+/// small images beyond their decoded dimensions, matching GPUI `img` natural layout sizing.
+pub fn fit_inline_box(dims: (u32, u32), max_w: Pixels, max_h: Pixels) -> Size<Pixels> {
+    let (w, h) = (dims.0 as f32, dims.1 as f32);
+    if w <= 0.0 || h <= 0.0 {
+        return size(max_w, max_h);
+    }
+    let scale = (f32::from(max_w) / w)
+        .min(f32::from(max_h) / h)
+        .min(1.0);
+    size(
+        px((w * scale).round().max(1.0)),
+        px((h * scale).round().max(1.0)),
+    )
 }
 
 /// Bounded LRU store of compressed image bytes keyed by URI, shared between inline thumbnail
@@ -188,6 +350,7 @@ struct CacheEntry {
 enum EntryState {
     Loading {
         views: HashSet<EntityId>,
+        waiters: Vec<tokio::sync::oneshot::Sender<()>>,
         estimated_bytes: usize,
     },
     Loaded {
@@ -255,6 +418,17 @@ impl CacheEntry {
             EntryState::Loaded { result, .. } => Some(result.clone()),
         }
     }
+
+    fn subscribe_completion(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        match &mut *self.state.borrow_mut() {
+            EntryState::Loading { waiters, .. } => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                waiters.push(tx);
+                Some(rx)
+            }
+            EntryState::Loaded { .. } => None,
+        }
+    }
 }
 
 /// Scoped GPUI [`ImageCache`] with optional downscaling, byte-budgeted stale eviction, optional
@@ -263,7 +437,7 @@ impl CacheEntry {
 pub struct TukaImageCache {
     max_edge: Option<u32>,
     max_bytes: Option<usize>,
-    single_active: bool,
+    max_entries: Option<usize>,
     frame_gen: u64,
     raw_bytes: RawBytesCache,
     entries: HashMap<Resource, CacheEntry>,
@@ -277,28 +451,33 @@ impl TukaImageCache {
         Self::new_with_options(
             Some(INLINE_THUMBNAIL_MAX_EDGE),
             Some(THUMBNAIL_BUDGET_BYTES),
-            false,
+            None,
             raw_bytes,
             cx,
         )
     }
 
-    /// Creates a full-resolution cache retaining at most one active image (for the lightbox).
-    pub fn new_single_full_res(raw_bytes: RawBytesCache, cx: &mut App) -> Entity<Self> {
-        Self::new_with_options(None, None, true, raw_bytes, cx)
+    /// Creates a full-resolution cache retaining at most `max_entries` active images
+    /// (e.g. a 3-slot `[prev, current, next]` sliding window for the lightbox).
+    pub fn new_windowed_full_res(
+        max_entries: usize,
+        raw_bytes: RawBytesCache,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        Self::new_with_options(None, None, Some(max_entries.max(1)), raw_bytes, cx)
     }
 
     fn new_with_options(
         max_edge: Option<u32>,
         max_bytes: Option<usize>,
-        single_active: bool,
+        max_entries: Option<usize>,
         raw_bytes: RawBytesCache,
         cx: &mut App,
     ) -> Entity<Self> {
         let entity = cx.new(|_| Self {
             max_edge,
             max_bytes,
-            single_active,
+            max_entries,
             frame_gen: 0,
             raw_bytes,
             entries: HashMap::new(),
@@ -370,6 +549,39 @@ impl TukaImageCache {
         for (_, entry) in std::mem::take(&mut self.entries) {
             if let Some(image) = entry.loaded_image() {
                 cx.drop_image(image, Some(window));
+            }
+        }
+    }
+
+    /// Cancels in-flight loads from the previous scope and trims already-decoded thumbnails down
+    /// to `target_bytes` (evicting least-recently-used entries first and explicitly dropping
+    /// evicted GPU textures against `window`).
+    pub fn trim_to_budget(&mut self, target_bytes: usize, window: &mut Window, cx: &mut App) {
+        self.flush_pending_drops(window, cx);
+        // Drop any still-loading or failed entries from the previous session so their background
+        // tasks cancel immediately instead of competing with the newly opened session.
+        self.entries
+            .retain(|_, entry| entry.loaded_image().is_some());
+
+        let mut total = self.total_decoded_bytes();
+        if total <= target_bytes {
+            return;
+        }
+        let mut order: Vec<(u64, Resource)> = self
+            .entries
+            .iter()
+            .map(|(res, entry)| (entry.last_used_gen, res.clone()))
+            .collect();
+        order.sort_by_key(|(used_gen, _)| *used_gen);
+        for (_, res) in order {
+            if total <= target_bytes {
+                break;
+            }
+            if let Some(entry) = self.entries.remove(&res) {
+                total = total.saturating_sub(entry.decoded_bytes());
+                if let Some(image) = entry.loaded_image() {
+                    cx.drop_image(image, Some(window));
+                }
             }
         }
     }
@@ -492,6 +704,114 @@ impl TukaImageCache {
         ))
     }
 
+    /// Retains only entries matching `keep`, cancelling any evicted in-flight loads and
+    /// immediately dropping evicted GPU textures against `window`.
+    pub fn retain_only(&mut self, keep: &[Resource], window: &mut Window, cx: &mut App) {
+        self.flush_pending_drops(window, cx);
+        let to_remove: Vec<Resource> = self
+            .entries
+            .keys()
+            .filter(|res| !keep.iter().any(|k| k == *res))
+            .cloned()
+            .collect();
+        for res in to_remove {
+            if let Some(entry) = self.entries.remove(&res)
+                && let Some(image) = entry.loaded_image()
+            {
+                cx.drop_image(image, Some(window));
+            }
+        }
+    }
+
+    /// Starts decoding `resource` in the background without triggering a view redraw on completion
+    /// (unless a view later attaches via [`Self::load`]), respecting `max_entries`.
+    pub fn prefetch(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) {
+        self.flush_pending_drops(window, cx);
+        if matches!(resource, Resource::Embedded(_)) {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(resource) {
+            entry.last_used_gen = self.frame_gen;
+            return;
+        }
+        self.evict_for_entry_limit(Some(window), cx);
+        let max_edge = self.effective_max_edge();
+        let entry = spawn_cache_entry(
+            resource.clone(),
+            max_edge,
+            self.raw_bytes.clone(),
+            self.frame_gen,
+            None,
+            cx,
+        );
+        self.entries.insert(resource.clone(), entry);
+    }
+
+    /// Prewarms a single resource before the lightbox opens (e.g. on thumbnail `MouseDown`),
+    /// replacing any previous prewarmed entry and deferring GPU texture drops cleanly.
+    pub fn prewarm_single(&mut self, resource: &Resource, cx: &mut Context<Self>) {
+        if matches!(resource, Resource::Embedded(_)) {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(resource) {
+            entry.last_used_gen = self.frame_gen;
+            return;
+        }
+        self.clear_deferred(cx);
+        let max_edge = self.effective_max_edge();
+        let entry = spawn_cache_entry(
+            resource.clone(),
+            max_edge,
+            self.raw_bytes.clone(),
+            self.frame_gen,
+            None,
+            cx,
+        );
+        self.entries.insert(resource.clone(), entry);
+    }
+
+    /// Ensures `resource` is loaded (or loading as the single prewarmed entry) and returns
+    /// `None` if it is already finished (`Ok` or `Err`), or `Some(rx)` that resolves with
+    /// `Ok(())` as soon as decoding completes (or `Err` if the entry is cleared mid-flight).
+    pub fn prewarm_single_and_subscribe(
+        &mut self,
+        resource: &Resource,
+        cx: &mut Context<Self>,
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        if matches!(resource, Resource::Embedded(_)) {
+            return None;
+        }
+        self.prewarm_single(resource, cx);
+        self.entries
+            .get(resource)
+            .and_then(CacheEntry::subscribe_completion)
+    }
+
+    fn evict_for_entry_limit(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        let Some(limit) = self.max_entries else {
+            return;
+        };
+        while self.entries.len() >= limit {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_gen)
+                .map(|(res, _)| res.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest)
+                && let Some(image) = entry.loaded_image()
+            {
+                if let Some(win) = window.as_deref_mut() {
+                    cx.drop_image(image, Some(win));
+                } else {
+                    self.pending_drops.push(image);
+                }
+            }
+        }
+    }
+
     /// Loads `resource` from this cache (or starts an async load on miss).
     pub fn load(
         &mut self,
@@ -513,12 +833,8 @@ impl TukaImageCache {
             return entry.use_by(current_view);
         }
 
-        if self.single_active {
-            for (_, entry) in std::mem::take(&mut self.entries) {
-                if let Some(image) = entry.loaded_image() {
-                    cx.drop_image(image, Some(window));
-                }
-            }
+        if self.max_entries.is_some() {
+            self.evict_for_entry_limit(Some(window), cx);
         } else {
             // Only evict stale unmounted entries on cache misses; mounted compaction is strictly
             // bounded to `MAX_COMPACTIONS_PER_FRAME` once per frame inside `begin_frame`.
@@ -531,7 +847,7 @@ impl TukaImageCache {
             max_edge,
             self.raw_bytes.clone(),
             self.frame_gen,
-            current_view,
+            Some(current_view),
             cx,
         );
         let result = entry.use_by(current_view);
@@ -627,6 +943,13 @@ fn render_image_decoded_bytes(image: &RenderImage) -> usize {
     total
 }
 
+/// Returns whether compressed response bytes for `uri` should be retained in [`RawBytesCache`].
+/// Local loopback (`tukad` sidecar) reads are already backed by local disk, so caching raw bytes
+/// only benefits remote (non-loopback) URIs.
+fn should_cache_raw_uri(uri: &str) -> bool {
+    !is_loopback_uri(uri)
+}
+
 fn is_loopback_uri(uri: &str) -> bool {
     let rest = uri
         .strip_prefix("http://")
@@ -646,19 +969,23 @@ fn spawn_cache_entry(
     max_edge: Option<u32>,
     raw_bytes: RawBytesCache,
     frame_gen: u64,
-    initial_view: EntityId,
+    initial_view: Option<EntityId>,
     cx: &mut App,
 ) -> CacheEntry {
-    let mut views = HashSet::with_capacity(1);
-    views.insert(initial_view);
+    let mut views = HashSet::with_capacity(usize::from(initial_view.is_some()));
+    if let Some(view) = initial_view {
+        views.insert(view);
+    }
     let estimated_bytes = estimated_thumbnail_bytes(max_edge);
     let state = Rc::new(RefCell::new(EntryState::Loading {
         views,
+        waiters: Vec::new(),
         estimated_bytes,
     }));
     let http_client = cx.http_client();
     let svg_renderer = cx.svg_renderer();
 
+    let resource_for_dims = resource.clone();
     let bg_task = cx.background_executor().spawn(async move {
         load_and_decode_resource(resource, http_client, svg_renderer, raw_bytes, max_edge).await
     });
@@ -667,6 +994,16 @@ fn spawn_cache_entry(
         let state = Rc::downgrade(&state);
         async move |cx| {
             let result = bg_task.await;
+            if let Ok(img) = &result
+                && img.frame_count() > 0
+            {
+                let sz = img.size(0);
+                let w = sz.width.0.max(0) as u32;
+                let h = sz.height.0.max(0) as u32;
+                if w > 0 && h > 0 {
+                    record_image_dimensions(&resource_for_dims, (w, h));
+                }
+            }
             let Some(state) = state.upgrade() else {
                 // Entry was cleared/evicted before completion; drop decoded buffer directly.
                 return;
@@ -682,9 +1019,12 @@ fn spawn_cache_entry(
                     decoded_bytes,
                 },
             );
-            let EntryState::Loading { views, .. } = prev else {
+            let EntryState::Loading { views, waiters, .. } = prev else {
                 unreachable!("image cache entry completes only once");
             };
+            for tx in waiters {
+                let _ = tx.send(());
+            }
             let _ = cx.update(|cx| {
                 for view in views {
                     cx.notify(view);
@@ -718,28 +1058,27 @@ async fn load_and_decode_resource(
             decode_bytes_to_render_image(&bytes, &svg_renderer, max_edge)
         }
         Resource::Uri(uri) => {
-            if let Some(cached) = raw_bytes.get(&uri) {
-                let _permit = local_load_semaphore()
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|err| anyhow::anyhow!("image decode semaphore closed: {err}"))?;
-                return decode_bytes_to_render_image(&cached, &svg_renderer, max_edge);
-            }
-
-            if is_loopback_uri(uri.as_ref()) {
-                // Local daemon loopback reads are fast; bound read + decode together so opening a
-                // screenshot-heavy session never buffers dozens of raw payloads simultaneously.
+            if !should_cache_raw_uri(uri.as_ref()) {
+                // Local daemon loopback reads are fast and backed by local disk; skip RawBytesCache
+                // to avoid duplicating ~20–24 MiB of raw PNG bytes in RAM while bounding read +
+                // decode together so opening a screenshot-heavy session cannot spike memory.
                 let _permit = local_load_semaphore()
                     .clone()
                     .acquire_owned()
                     .await
                     .map_err(|err| anyhow::anyhow!("image decode semaphore closed: {err}"))?;
                 let bytes = fetch_uri_bytes(&http_client, &uri).await?;
-                let shared: Arc<[u8]> = Arc::from(bytes);
-                raw_bytes.insert(uri, shared.clone());
-                decode_bytes_to_render_image(&shared, &svg_renderer, max_edge)
+                decode_bytes_to_render_image(&bytes, &svg_renderer, max_edge)
             } else {
+                if let Some(cached) = raw_bytes.get(&uri) {
+                    let _permit = local_load_semaphore()
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|err| anyhow::anyhow!("image decode semaphore closed: {err}"))?;
+                    return decode_bytes_to_render_image(&cached, &svg_renderer, max_edge);
+                }
+
                 // Hold the remote permit from HTTP download all the way through decode completion
                 // so responses cannot pile up in memory waiting for the decode semaphore, while
                 // keeping local/loopback loads unblocked during slow remote network I/O.
@@ -1026,6 +1365,15 @@ mod tests {
     }
 
     #[test]
+    fn raw_bytes_cache_only_caches_remote_uris() {
+        assert!(!should_cache_raw_uri("http://127.0.0.1:51603/api/chat/media/a.png"));
+        assert!(!should_cache_raw_uri("http://localhost:8080/media/a.png"));
+        assert!(!should_cache_raw_uri("http://[::1]:8080/media/a.png"));
+        assert!(should_cache_raw_uri("https://example.com/image.png"));
+        assert!(should_cache_raw_uri("http://192.168.1.10:8080/api/chat/media/a.png"));
+    }
+
+    #[test]
     fn raw_bytes_cache_evicts_lru_within_budget() {
         let cache = RawBytesCache::new(10);
         let a: SharedUri = "http://127.0.0.1/a.png".into();
@@ -1265,5 +1613,140 @@ mod tests {
             frames[0].buffer().get_pixel(10, 10).0,
             [0xF0, 0x20, 0x10, 0xFF]
         );
+    }
+
+    #[test]
+    fn dimension_cache_evicts_lru_and_upgrades_to_higher_res() {
+        let cache = ImageDimensionCache::new(2);
+        let a = Resource::Uri("http://127.0.0.1:8080/a.png".into());
+        let b = Resource::Uri("http://127.0.0.1:8080/b.png".into());
+        let c = Resource::Uri("http://127.0.0.1:8080/c.png".into());
+
+        cache.insert(a.clone(), (960, 541));
+        cache.insert(b.clone(), (640, 480));
+        // Higher-res lightbox decode upgrades `a` and refreshes its recency.
+        cache.insert(a.clone(), (1920, 1081));
+        assert_eq!(cache.get(&a), Some((1920, 1081)));
+        // Lower-res thumbnail decode must not downgrade `a`.
+        cache.insert(a.clone(), (480, 270));
+        assert_eq!(cache.get(&a), Some((1920, 1081)));
+
+        // Inserting `c` evicts `b` (least recently used), keeping `a` and `c`.
+        cache.insert(c.clone(), (800, 600));
+        assert_eq!(cache.get(&b), None);
+        assert_eq!(cache.get(&a), Some((1920, 1081)));
+        assert_eq!(cache.get(&c), Some((800, 600)));
+    }
+
+    #[test]
+    fn fit_inline_box_clamps_without_upscaling_small_images() {
+        // Landscape attachment
+        assert_eq!(
+            fit_inline_box((960, 540), px(220.), px(180.)),
+            size(px(220.), px(124.))
+        );
+        // Portrait attachment
+        assert_eq!(
+            fit_inline_box((540, 960), px(220.), px(180.)),
+            size(px(101.), px(180.))
+        );
+        // Small image stays at natural size (never upscaled)
+        assert_eq!(
+            fit_inline_box((120, 90), px(220.), px(180.)),
+            size(px(120.), px(90.))
+        );
+        // Markdown wide screenshot capped at max_h = 400
+        assert_eq!(
+            fit_inline_box((1920, 1080), px(960.), px(400.)),
+            size(px(711.), px(400.))
+        );
+    }
+
+    #[test]
+    fn canonicalizes_loopback_media_dimension_keys_and_probes_local_png_header() {
+        let with_port_a = Resource::Uri(
+            "http://127.0.0.1:51001/api/chat/media/deadbeef?token=aaa".into(),
+        );
+        let with_port_b = Resource::Uri(
+            "http://127.0.0.1:52002/api/chat/media/deadbeef?token=bbb".into(),
+        );
+        assert_eq!(
+            canonicalize_dimension_key(&with_port_a),
+            canonicalize_dimension_key(&with_port_b)
+        );
+        assert_eq!(
+            canonicalize_dimension_key(&with_port_a),
+            Resource::Uri("/api/chat/media/deadbeef".into())
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "tuka-probe-header-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("header.png");
+        std::fs::write(&path, encode_solid_png(320, 180, [10, 20, 30, 255])).unwrap();
+        assert_eq!(probe_local_image_dimensions(&path), Some((320, 180)));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn entry_completion_waiter_wakes_on_load_and_signals_abort_on_drop() {
+        let state = Rc::new(RefCell::new(EntryState::Loading {
+            views: HashSet::new(),
+            waiters: Vec::new(),
+            estimated_bytes: 0,
+        }));
+        let entry = CacheEntry {
+            state: state.clone(),
+            last_used_gen: 0,
+            _task: Task::ready(()),
+        };
+
+        let mut rx = entry
+            .subscribe_completion()
+            .expect("loading entry should return waiter");
+        assert!(rx.try_recv().is_err());
+
+        // Transition to Loaded and fire waiters (normal decode completion).
+        let prev = std::mem::replace(
+            &mut *state.borrow_mut(),
+            EntryState::Loaded {
+                result: Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                    "simulated"
+                )))),
+                decoded_bytes: 0,
+            },
+        );
+        let EntryState::Loading { waiters, .. } = prev else {
+            panic!("expected loading state");
+        };
+        for tx in waiters {
+            let _ = tx.send(());
+        }
+        assert_eq!(rx.try_recv(), Ok(()));
+        // Already-loaded entries return None so Wait-before-Open presents immediately.
+        assert!(entry.subscribe_completion().is_none());
+
+        // Mid-flight drop signals Err(Closed) so superseded opens abort cleanly.
+        let aborted_state = Rc::new(RefCell::new(EntryState::Loading {
+            views: HashSet::new(),
+            waiters: Vec::new(),
+            estimated_bytes: 0,
+        }));
+        let aborted_entry = CacheEntry {
+            state: aborted_state,
+            last_used_gen: 0,
+            _task: Task::ready(()),
+        };
+        let mut aborted_rx = aborted_entry
+            .subscribe_completion()
+            .expect("loading entry should return waiter");
+        drop(aborted_entry);
+        assert!(matches!(
+            aborted_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
     }
 }

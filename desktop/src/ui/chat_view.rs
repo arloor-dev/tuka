@@ -5,6 +5,7 @@ use crate::ui::a11y::{
     a11y_heading, a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id,
 };
 use crate::ui::app_shell::copy_button;
+use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage};
 use crate::ui::markdown_view::{
     build_inline_diff_lines, render_compact_markdown_doc, render_diff_lines, render_markdown_doc,
@@ -1191,6 +1192,8 @@ fn render_turn(
                         title: preview_title,
                         open_target: None,
                     };
+                    let preview_cb_down = callbacks.on_preview_image.clone();
+                    let preview_source_down = preview_item.source.clone();
                     let preview_cb_click = callbacks.on_preview_image.clone();
                     let preview_key_click = img_key.clone();
                     let preview_item_click = preview_item.clone();
@@ -1199,47 +1202,81 @@ fn render_turn(
                     let preview_item_key = preview_item;
                     let ring = theme.ring;
                     let hover_border = theme.primary.opacity(0.65);
+                    let skeleton_bg = theme.muted.opacity(0.35);
+                    let known_dims = lookup_image_dimensions(&preview_source_down);
+                    let img_el_id = named_id(format!("{img_key}:img"));
 
-                    img_row = img_row.child(
-                        div()
-                            .id(named_id(img_key))
-                            .role(Role::Image)
-                            .aria_label(format!("{img_label}，点击查看大图"))
-                            .aria_position_in_set(img_idx + 1)
-                            .aria_size_of_set(img_count)
-                            .focusable()
-                            .tab_stop(true)
-                            .rounded_md()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(theme.border)
-                            .cursor_pointer()
-                            .focus_visible(move |s| s.border_color(ring))
-                            .hover(move |s| s.border_color(hover_border))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                GlobalState::suppress_text_selection(cx);
-                            })
-                            .on_click(move |_, _, cx| {
-                                preview_cb_click(
-                                    preview_key_click.clone(),
-                                    preview_item_click.clone(),
+                    let mut att_frame = div()
+                        .id(named_id(img_key))
+                        .role(Role::Image)
+                        .aria_label(format!("{img_label}，点击查看大图"))
+                        .aria_position_in_set(img_idx + 1)
+                        .aria_size_of_set(img_count)
+                        .focusable()
+                        .tab_stop(true)
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .cursor_pointer()
+                        .focus_visible(move |s| s.border_color(ring))
+                        .hover(move |s| s.border_color(hover_border))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            GlobalState::suppress_text_selection(cx);
+                            preview_cb_down.prewarm(preview_source_down.clone(), cx);
+                        })
+                        .on_click(move |_, _, cx| {
+                            preview_cb_click.open(
+                                preview_key_click.clone(),
+                                preview_item_click.clone(),
+                                cx,
+                            );
+                        })
+                        .on_key_down(move |event, _, cx| {
+                            if is_activation_key(event) {
+                                cx.stop_propagation();
+                                preview_cb_key.open(
+                                    preview_key_key.clone(),
+                                    preview_item_key.clone(),
                                     cx,
                                 );
-                            })
-                            .on_key_down(move |event, _, cx| {
-                                if is_activation_key(event) {
-                                    cx.stop_propagation();
-                                    preview_cb_key(
-                                        preview_key_key.clone(),
-                                        preview_item_key.clone(),
-                                        cx,
-                                    );
-                                }
-                            })
-                            .child(img(full_url).max_w(px(220.)).max_h(px(180.)).with_fallback(
-                                move || div().child(fallback.clone()).into_any_element(),
-                            )),
-                    );
+                            }
+                        });
+
+                    if let Some(dims) = known_dims {
+                        let target = fit_inline_box(dims, px(220.), px(180.));
+                        att_frame = att_frame.w(target.width).h(target.height).child(
+                            img(full_url)
+                                .id(img_el_id)
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Contain)
+                                .with_loading(move || {
+                                    div().size_full().bg(skeleton_bg).into_any_element()
+                                })
+                                .with_fallback(move || {
+                                    div().child(fallback.clone()).into_any_element()
+                                }),
+                        );
+                    } else {
+                        // Reserve a gentle default skeleton box for unseen user photo attachments
+                        // so they never pop in from 0x0 height; exact dimensions take over as soon
+                        // as the first decode populates ImageDimensionCache.
+                        att_frame = att_frame
+                            .w(px(160.))
+                            .h(px(120.))
+                            .bg(skeleton_bg)
+                            .child(
+                                img(full_url)
+                                    .id(img_el_id)
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Contain)
+                                    .with_fallback(move || {
+                                        div().child(fallback.clone()).into_any_element()
+                                    }),
+                            );
+                    }
+
+                    img_row = img_row.child(att_frame);
                 } else {
                     img_row = img_row.child(
                         h_flex()

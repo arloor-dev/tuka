@@ -8,7 +8,6 @@ pub struct ImageAttachmentView {
     pub name: String,
     pub mime_type: String,
     pub url: String,
-    pub data_base64: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -501,7 +500,6 @@ impl SessionViewModel {
                     name: part.name.clone(),
                     mime_type: part.mime_type.clone(),
                     url: part.url.clone(),
-                    data_base64: part.data.clone(),
                 }),
                 "file" => canonical.files.push(FileAttachmentView {
                     name: part.name.clone(),
@@ -953,6 +951,8 @@ mod tests {
             data: String::new(),
             url: String::new(),
             mime_type: String::new(),
+            width: 0,
+            height: 0,
         }
     }
 

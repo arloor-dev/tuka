@@ -18,7 +18,10 @@ use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
     resolve_clipboard_paste,
 };
-use crate::ui::image_cache::{RAW_URI_BYTES_BUDGET, RawBytesCache, TukaImageCache};
+use crate::ui::image_cache::{
+    RAW_URI_BYTES_BUDGET, RawBytesCache, SESSION_WARM_THUMBNAIL_BUDGET_BYTES, TukaImageCache,
+    lookup_image_dimensions, probe_local_image_dimensions, record_image_dimensions,
+};
 use crate::ui::image_viewer::{
     ImageGallerySource, ImagePreviewItem, ImageViewerCallbacks, ImageViewerState, OnPreviewImage,
     collect_conversation_images, collect_subagent_images_with_steps, render_image_viewer_overlay,
@@ -283,6 +286,10 @@ pub struct TukaApp {
     subagent_image_cache: Entity<TukaImageCache>,
     subagent_image_cache_scope: Option<(String, String, String)>,
     viewer_image_cache: Entity<TukaImageCache>,
+    viewer_prewarm_until: Option<std::time::Instant>,
+    viewer_prewarm_cleanup: Option<gpui::Task<()>>,
+    pending_viewer_open: Option<gpui::Task<()>>,
+    pending_viewer_open_seq: u64,
     bg_tokio_tasks: Vec<tokio::task::JoinHandle<()>>,
     _bg_tasks: Vec<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -395,7 +402,7 @@ impl TukaApp {
         let image_raw_bytes = RawBytesCache::new(RAW_URI_BYTES_BUDGET);
         let session_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
         let subagent_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
-        let viewer_image_cache = TukaImageCache::new_single_full_res(image_raw_bytes.clone(), cx);
+        let viewer_image_cache = TukaImageCache::new_windowed_full_res(3, image_raw_bytes.clone(), cx);
         subs.push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
         let mut app = Self {
             rt,
@@ -526,6 +533,10 @@ impl TukaApp {
             subagent_image_cache,
             subagent_image_cache_scope: None,
             viewer_image_cache,
+            viewer_prewarm_until: None,
+            viewer_prewarm_cleanup: None,
+            pending_viewer_open: None,
+            pending_viewer_open_seq: 0,
             preferences,
             preferences_path,
             preferences_save: None,
@@ -595,6 +606,7 @@ impl TukaApp {
     /// Releases decoded image caches and raw URI bytes when the window is hidden or dismissed to
     /// the system tray/menu bar so background memory stays minimal.
     pub fn release_background_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_viewer_open();
         self.image_viewer = None;
         self.image_viewer_focus_pending = false;
         self.viewer_image_cache
@@ -713,6 +725,51 @@ impl TukaApp {
         .detach();
     }
 
+    fn prewarm_preview_image(&mut self, source: gpui::ImageSource, cx: &mut Context<Self>) {
+        if self.image_viewer.is_some() {
+            return;
+        }
+        let gpui::ImageSource::Resource(resource) = source else {
+            return;
+        };
+        let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+        self.viewer_prewarm_until = Some(deadline);
+        self.viewer_image_cache
+            .update(cx, |cache, cx| cache.prewarm_single(&resource, cx));
+        // If the user cancels the click (drags off thumbnail without opening the lightbox),
+        // release the prewarmed full-resolution image promptly after the grace window expires.
+        self.viewer_prewarm_cleanup = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1300))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.image_viewer.is_none()
+                    && this
+                        .viewer_prewarm_until
+                        .is_some_and(|until| std::time::Instant::now() >= until)
+                {
+                    this.viewer_prewarm_until = None;
+                    this.viewer_image_cache
+                        .update(cx, |cache, cx| cache.clear_deferred(cx));
+                }
+            });
+        }));
+    }
+
+    fn cancel_pending_viewer_open(&mut self) {
+        self.pending_viewer_open = None;
+        self.pending_viewer_open_seq = self.pending_viewer_open_seq.wrapping_add(1);
+    }
+
+    fn present_image_viewer(&mut self, state: ImageViewerState, cx: &mut Context<Self>) {
+        self.viewer_prewarm_until = None;
+        self.viewer_prewarm_cleanup = None;
+        self.image_viewer = Some(state);
+        self.image_feedback = None;
+        self.image_viewer_focus_pending = true;
+        cx.notify();
+    }
+
     fn open_image_viewer(
         &mut self,
         items: Vec<ImagePreviewItem>,
@@ -720,12 +777,65 @@ impl TukaApp {
         gallery_source: ImageGallerySource,
         cx: &mut Context<Self>,
     ) {
-        if let Some(state) = ImageViewerState::open(items, index) {
-            self.image_viewer = Some(state.with_gallery_source(gallery_source));
-            self.image_feedback = None;
-            self.image_viewer_focus_pending = true;
-            cx.notify();
+        const LIGHTBOX_WAIT_BEFORE_OPEN_MS: u64 = 120;
+
+        let Some(state) = ImageViewerState::open(items, index) else {
+            return;
+        };
+        let state = state.with_gallery_source(gallery_source);
+        self.cancel_pending_viewer_open();
+
+        // Open immediately if a lightbox is already mounted or the image is already in memory.
+        if self.image_viewer.is_some() {
+            self.present_image_viewer(state, cx);
+            return;
         }
+        let Some(gpui::ImageSource::Resource(resource)) = state.current().map(|c| &c.source) else {
+            self.present_image_viewer(state, cx);
+            return;
+        };
+
+        // Ensure full-res decode is in flight (reusing any MouseDown prewarm) and subscribe to
+        // its completion. If already decoded, present immediately with zero delay.
+        let wait_rx = self
+            .viewer_image_cache
+            .update(cx, |cache, cx| cache.prewarm_single_and_subscribe(resource, cx));
+        let Some(rx) = wait_rx else {
+            self.present_image_viewer(state, cx);
+            return;
+        };
+
+        // Wait-before-Open: hold on the conversation view for up to ~120ms so large local/4K
+        // images finish decoding before the dark backdrop appears; if still loading at the cap,
+        // open the lightbox anyway so slow remote images stay responsive with a Spinner.
+        self.viewer_prewarm_until = None;
+        self.viewer_prewarm_cleanup = None;
+        let seq = self.pending_viewer_open_seq;
+        let expected_epoch = self.view_epoch;
+        let expected_session_id = self.current_vm.session_id.clone();
+        self.pending_viewer_open = Some(cx.spawn(async move |this, cx| {
+            let timer = std::pin::pin!(
+                cx.background_executor()
+                    .timer(Duration::from_millis(LIGHTBOX_WAIT_BEFORE_OPEN_MS))
+            );
+            let superseded = matches!(
+                futures_util::future::select(rx, timer).await,
+                futures_util::future::Either::Left((Err(_), _))
+            );
+            let _ = this.update(cx, |this, cx| {
+                if this.pending_viewer_open_seq != seq {
+                    return;
+                }
+                this.pending_viewer_open = None;
+                if superseded
+                    || this.view_epoch != expected_epoch
+                    || this.current_vm.session_id != expected_session_id
+                {
+                    return;
+                }
+                this.present_image_viewer(state, cx);
+            });
+        }));
     }
 
     fn open_conversation_image(
@@ -770,8 +880,11 @@ impl TukaApp {
     }
 
     fn close_image_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_viewer_open();
         if self.image_viewer.take().is_some() {
             self.image_viewer_focus_pending = false;
+            self.viewer_prewarm_until = None;
+            self.viewer_prewarm_cleanup = None;
             self.viewer_image_cache
                 .update(cx, |cache, cx| cache.clear(window, cx));
             self.image_viewer_return_focus
@@ -788,7 +901,7 @@ impl TukaApp {
         self.subagent_image_cache
             .update(cx, |cache, cx| cache.begin_frame(window, cx));
         self.viewer_image_cache
-            .update(cx, |cache, cx| cache.flush_pending_drops(window, cx));
+            .update(cx, |cache, cx| cache.begin_frame(window, cx));
 
         let current_sid = self.current_vm.session_id.as_str();
         if self.session_image_cache_scope != current_sid {
@@ -796,8 +909,9 @@ impl TukaApp {
                 && !current_sid.is_empty()
                 && self.current_vm.running;
             if !promoted_draft_to_running {
-                self.session_image_cache
-                    .update(cx, |cache, cx| cache.clear(window, cx));
+                self.session_image_cache.update(cx, |cache, cx| {
+                    cache.trim_to_budget(SESSION_WARM_THUMBNAIL_BUDGET_BYTES, window, cx)
+                });
                 self.image_raw_bytes.clear();
             }
             self.session_image_cache_scope = current_sid.to_owned();
@@ -821,9 +935,43 @@ impl TukaApp {
             self.subagent_image_cache_scope = subagent_scope;
         }
 
-        if self.image_viewer.is_none() && !self.viewer_image_cache.read(cx).is_empty() {
-            self.viewer_image_cache
-                .update(cx, |cache, cx| cache.clear(window, cx));
+        if let Some(viewer) = &mut self.image_viewer {
+            let current_ready = match viewer.current().map(|c| &c.source) {
+                Some(gpui::ImageSource::Resource(res)) => {
+                    matches!(self.viewer_image_cache.read(cx).peek_result(res), Some(Ok(_)))
+                }
+                Some(_) => true,
+                None => false,
+            };
+            if current_ready
+                && let Some(cur) = viewer.current()
+            {
+                viewer.last_displayed_source = Some(cur.source.clone());
+            }
+            let keep = viewer.retained_resources(current_ready);
+            let neighbors = if current_ready {
+                viewer.prefetch_neighbors()
+            } else {
+                Vec::new()
+            };
+            self.viewer_image_cache.update(cx, |cache, cx| {
+                cache.retain_only(&keep, window, cx);
+                for neighbor in &neighbors {
+                    cache.prefetch(neighbor, window, cx);
+                }
+            });
+        } else {
+            let prewarm_active = self.pending_viewer_open.is_some()
+                || self
+                    .viewer_prewarm_until
+                    .is_some_and(|until| std::time::Instant::now() < until);
+            if !prewarm_active {
+                self.viewer_prewarm_until = None;
+                if !self.viewer_image_cache.read(cx).is_empty() {
+                    self.viewer_image_cache
+                        .update(cx, |cache, cx| cache.clear(window, cx));
+                }
+            }
         }
     }
 
@@ -1938,6 +2086,7 @@ impl TukaApp {
         self.selected_diff_path.clear();
         self.selected_diff = None;
         self.diff_fullscreen = false;
+        self.cancel_pending_viewer_open();
         self.image_viewer = None;
         self.image_viewer_focus_pending = false;
         self.session_image_cache
@@ -1970,6 +2119,7 @@ impl TukaApp {
         }
         self.active_page = ActivePage::Chat;
         self.diff_fullscreen = false;
+        self.cancel_pending_viewer_open();
         self.image_viewer = None;
         self.image_viewer_focus_pending = false;
         self.viewer_image_cache
@@ -1989,10 +2139,29 @@ impl TukaApp {
         let requested_id = session_id.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { api.get_session(&session_id).await })
+                .spawn(async move {
+                    let detail = api.get_session(&session_id).await?;
+                    let primary_root = detail
+                        .session
+                        .workspace_roots
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let mut vm = SessionViewModel::from_replay(
+                        detail.session.id.clone(),
+                        detail.session.title.clone(),
+                        detail.session.model.clone(),
+                        detail.session.source.clone(),
+                        detail.running,
+                        &detail.events,
+                    );
+                    vm.workspace_roots = detail.session.workspace_roots.clone();
+                    seed_session_image_dimensions(&detail.events, &vm, primary_root, &api);
+                    Ok::<_, anyhow::Error>((detail, vm))
+                })
                 .await;
             match res {
-                Ok(Ok(detail)) => {
+                Ok(Ok((detail, vm))) => {
                     let sid = detail.session.id.clone();
                     let is_running = detail.running;
                     let _ = this.update(cx, |this, cx| {
@@ -2008,15 +2177,7 @@ impl TukaApp {
                         this.selected_model = detail.session.model.clone();
                         this.selected_project = detail.session.project_id.clone();
                         this.pending_read = Some(detail.session.updated_at);
-                        this.current_vm = SessionViewModel::from_replay(
-                            detail.session.id,
-                            detail.session.title,
-                            detail.session.model,
-                            detail.session.source,
-                            detail.running,
-                            &detail.events,
-                        );
-                        this.current_vm.workspace_roots = detail.session.workspace_roots;
+                        this.current_vm = vm;
                         if let Some(pq) = detail.pending_question {
                             this.pending_questions.insert(sid.clone(), pq);
                         } else if let Some(old) = this.pending_questions.remove(&sid) {
@@ -2140,6 +2301,7 @@ impl TukaApp {
                             this.current_vm.drop_partial_previews();
                         }
                         for ev in &page.events {
+                            seed_event_image_dimensions(ev, &this.api);
                             this.current_vm.apply_event(ev);
                         }
                         this.current_vm.running = still_running;
@@ -2681,6 +2843,7 @@ impl TukaApp {
                             }
                         }
                         RunStreamMessage::Event(ev) => {
+                            seed_event_image_dimensions(&ev, &this.api);
                             this.current_vm.apply_event(&ev);
                         }
                         RunStreamMessage::Done => {
@@ -2897,6 +3060,14 @@ impl TukaApp {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_none() && self.pending_viewer_open.is_some() {
+            self.cancel_pending_viewer_open();
+            self.viewer_image_cache
+                .update(cx, |cache, cx| cache.clear(window, cx));
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let action = escape_action(
             self.image_viewer.is_some() || window.has_active_dialog(cx),
             self.diff_fullscreen || self.search_visible || self.active_page != ActivePage::Chat,
@@ -7931,11 +8102,21 @@ impl TukaApp {
                     cx.notify();
                 });
             }),
-            on_preview_image: Rc::new(move |key, fallback, cx| {
-                e10.update(cx, |this, cx| {
-                    this.open_conversation_image(key, fallback, cx);
-                });
-            }),
+            on_preview_image: {
+                let e10_prewarm = e10.clone();
+                OnPreviewImage::new(
+                    move |key, fallback, cx| {
+                        e10.update(cx, |this, cx| {
+                            this.open_conversation_image(key, fallback, cx);
+                        });
+                    },
+                    move |source, cx| {
+                        e10_prewarm.update(cx, |this, cx| {
+                            this.prewarm_preview_image(source, cx);
+                        });
+                    },
+                )
+            },
         };
 
         let primary_root = self
@@ -8427,9 +8608,16 @@ impl TukaApp {
                                 .size_full()
                                 .cursor_pointer()
                                 .focus_visible(move |s| s.border_1().border_color(ring))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    GlobalState::suppress_text_selection(cx);
-                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    {
+                                        let prewarm_source = fallback.source.clone();
+                                        cx.listener(move |this, _, _, cx| {
+                                            GlobalState::suppress_text_selection(cx);
+                                            this.prewarm_preview_image(prewarm_source.clone(), cx);
+                                        })
+                                    },
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_gallery_image(
                                         gallery.clone(),
@@ -10110,19 +10298,27 @@ impl TukaApp {
             &self.api,
         );
         let subagent_preview_entity = cx.entity().clone();
+        let subagent_prewarm_entity = cx.entity().clone();
         let subagent_gallery_for_cb = subagent_gallery.clone();
-        let on_preview_subagent_image: OnPreviewImage = Rc::new(move |key, fallback, cx| {
-            let gallery = subagent_gallery_for_cb.clone();
-            subagent_preview_entity.update(cx, |this, cx| {
-                this.open_gallery_image(
-                    gallery,
-                    key,
-                    fallback,
-                    ImageGallerySource::Subagent,
-                    cx,
-                );
-            });
-        });
+        let on_preview_subagent_image = OnPreviewImage::new(
+            move |key, fallback, cx| {
+                let gallery = subagent_gallery_for_cb.clone();
+                subagent_preview_entity.update(cx, |this, cx| {
+                    this.open_gallery_image(
+                        gallery,
+                        key,
+                        fallback,
+                        ImageGallerySource::Subagent,
+                        cx,
+                    );
+                });
+            },
+            move |source, cx| {
+                subagent_prewarm_entity.update(cx, |this, cx| {
+                    this.prewarm_preview_image(source, cx);
+                });
+            },
+        );
 
         // 3. Live / Recorded Step Timeline
         if !resolved_steps.is_empty() {
@@ -10187,6 +10383,8 @@ impl TukaApp {
                         title: shot_title.clone(),
                         open_target,
                     };
+                    let cb_down = on_preview_subagent_image.clone();
+                    let source_down = fallback_item.source.clone();
                     let cb_click = on_preview_subagent_image.clone();
                     let key_click = shot_key.clone();
                     let item_click = fallback_item.clone();
@@ -10194,41 +10392,53 @@ impl TukaApp {
                     let key_key = shot_key.clone();
                     let item_key = fallback_item;
 
-                    step_content = step_content.child(
-                        div()
-                            .id(named_id(shot_key))
-                            .role(Role::Image)
-                            .aria_label(format!("{shot_title}，点击查看大图"))
-                            .focusable()
-                            .tab_stop(true)
-                            .w_full()
-                            .rounded_md()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.muted.opacity(0.35))
-                            .cursor_pointer()
-                            .focus_visible(move |s| s.border_color(ring))
-                            .hover(move |s| s.border_color(hover_border))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                GlobalState::suppress_text_selection(cx);
-                            })
-                            .on_click(move |_, _, cx| {
-                                cb_click(key_click.clone(), item_click.clone(), cx);
-                            })
-                            .on_key_down(move |event, _, cx| {
-                                if is_activation_key(event) {
-                                    cx.stop_propagation();
-                                    cb_key(key_key.clone(), item_key.clone(), cx);
-                                }
-                            })
-                            .child(
-                                img(path.clone())
-                                    .image_cache(&self.subagent_image_cache)
-                                    .w_full()
-                                    .max_h(px(180.)),
-                            ),
-                    );
+                    let known_dims = lookup_image_dimensions(&source_down);
+                    let mut shot_card = div()
+                        .id(named_id(shot_key))
+                        .role(Role::Image)
+                        .aria_label(format!("{shot_title}，点击查看大图"))
+                        .focusable()
+                        .tab_stop(true)
+                        .w_full()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted.opacity(0.35))
+                        .cursor_pointer()
+                        .focus_visible(move |s| s.border_color(ring))
+                        .hover(move |s| s.border_color(hover_border))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            GlobalState::suppress_text_selection(cx);
+                            cb_down.prewarm(source_down.clone(), cx);
+                        })
+                        .on_click(move |_, _, cx| {
+                            cb_click.open(key_click.clone(), item_click.clone(), cx);
+                        })
+                        .on_key_down(move |event, _, cx| {
+                            if is_activation_key(event) {
+                                cx.stop_propagation();
+                                cb_key.open(key_key.clone(), item_key.clone(), cx);
+                            }
+                        });
+                    if let Some((w, h)) = known_dims {
+                        shot_card = shot_card.max_h(px(180.));
+                        shot_card.style().aspect_ratio = Some((w as f32) / (h as f32).max(1.0));
+                        shot_card = shot_card.child(
+                            img(path.clone())
+                                .image_cache(&self.subagent_image_cache)
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Contain),
+                        );
+                    } else {
+                        shot_card = shot_card.child(
+                            img(path.clone())
+                                .image_cache(&self.subagent_image_cache)
+                                .w_full()
+                                .max_h(px(180.)),
+                        );
+                    }
+                    step_content = step_content.child(shot_card);
                 }
                 rows = rows.child(
                     h_flex()
@@ -10411,6 +10621,8 @@ impl TukaApp {
                         title: shot_title.clone(),
                         open_target,
                     };
+                    let cb_down = on_preview_subagent_image.clone();
+                    let source_down = fallback_item.source.clone();
                     let cb_click = on_preview_subagent_image.clone();
                     let key_click = shot_key.clone();
                     let item_click = fallback_item.clone();
@@ -10418,40 +10630,53 @@ impl TukaApp {
                     let key_key = shot_key.clone();
                     let item_key = fallback_item;
 
-                    gallery = gallery.child(
-                        div()
-                            .id(named_id(shot_key))
-                            .role(Role::Image)
-                            .aria_label(format!("{shot_title}，点击查看大图"))
-                            .focusable()
-                            .tab_stop(true)
-                            .w_full()
-                            .rounded_md()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(theme.border)
-                            .cursor_pointer()
-                            .focus_visible(move |s| s.border_color(ring))
-                            .hover(move |s| s.border_color(hover_border))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                GlobalState::suppress_text_selection(cx);
-                            })
-                            .on_click(move |_, _, cx| {
-                                cb_click(key_click.clone(), item_click.clone(), cx);
-                            })
-                            .on_key_down(move |event, _, cx| {
-                                if is_activation_key(event) {
-                                    cx.stop_propagation();
-                                    cb_key(key_key.clone(), item_key.clone(), cx);
-                                }
-                            })
-                            .child(
-                                img(path)
-                                    .image_cache(&self.subagent_image_cache)
-                                    .w_full()
-                                    .max_h(px(220.)),
-                            ),
-                    );
+                    let known_dims = lookup_image_dimensions(&source_down);
+                    let mut gallery_card = div()
+                        .id(named_id(shot_key))
+                        .role(Role::Image)
+                        .aria_label(format!("{shot_title}，点击查看大图"))
+                        .focusable()
+                        .tab_stop(true)
+                        .w_full()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted.opacity(0.35))
+                        .cursor_pointer()
+                        .focus_visible(move |s| s.border_color(ring))
+                        .hover(move |s| s.border_color(hover_border))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            GlobalState::suppress_text_selection(cx);
+                            cb_down.prewarm(source_down.clone(), cx);
+                        })
+                        .on_click(move |_, _, cx| {
+                            cb_click.open(key_click.clone(), item_click.clone(), cx);
+                        })
+                        .on_key_down(move |event, _, cx| {
+                            if is_activation_key(event) {
+                                cx.stop_propagation();
+                                cb_key.open(key_key.clone(), item_key.clone(), cx);
+                            }
+                        });
+                    if let Some((w, h)) = known_dims {
+                        gallery_card = gallery_card.max_h(px(220.));
+                        gallery_card.style().aspect_ratio = Some((w as f32) / (h as f32).max(1.0));
+                        gallery_card = gallery_card.child(
+                            img(path)
+                                .image_cache(&self.subagent_image_cache)
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Contain),
+                        );
+                    } else {
+                        gallery_card = gallery_card.child(
+                            img(path)
+                                .image_cache(&self.subagent_image_cache)
+                                .w_full()
+                                .max_h(px(220.)),
+                        );
+                    }
+                    gallery = gallery.child(gallery_card);
                 }
                 body = body.child(gallery);
             }
@@ -12292,18 +12517,20 @@ impl Render for TukaApp {
                         }
                     });
                 }),
-                on_zoom_in: Rc::new(move |cx| {
+                on_zoom_in: Rc::new(move |stage_bounds, fit_size, cx| {
                     e_zin.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer {
-                            v.zoom_in();
+                        if let Some(v) = &mut this.image_viewer
+                            && v.zoom_in_in_stage(stage_bounds, fit_size)
+                        {
                             cx.notify();
                         }
                     });
                 }),
-                on_zoom_out: Rc::new(move |cx| {
+                on_zoom_out: Rc::new(move |stage_bounds, fit_size, cx| {
                     e_zout.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer {
-                            v.zoom_out();
+                        if let Some(v) = &mut this.image_viewer
+                            && v.zoom_out_in_stage(stage_bounds, fit_size)
+                        {
                             cx.notify();
                         }
                     });
@@ -12316,18 +12543,19 @@ impl Render for TukaApp {
                         }
                     });
                 }),
-                on_toggle_zoom: Rc::new(move |cx| {
+                on_toggle_zoom: Rc::new(move |cursor_pos, stage_bounds, fit_size, cx| {
                     e_toggle.update(cx, |this, cx| {
                         if let Some(v) = &mut this.image_viewer {
-                            v.toggle_zoom_fit();
+                            v.toggle_zoom_fit_at(cursor_pos, stage_bounds, fit_size);
                             cx.notify();
                         }
                     });
                 }),
-                on_wheel_zoom: Rc::new(move |delta_y, cx| {
+                on_wheel_zoom: Rc::new(move |delta_y, cursor_pos, stage_bounds, fit_size, cx| {
                     e_wheel.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer {
-                            v.zoom_by_wheel(delta_y);
+                        if let Some(v) = &mut this.image_viewer
+                            && v.zoom_by_wheel_at(delta_y, cursor_pos, stage_bounds, fit_size)
+                        {
                             cx.notify();
                         }
                     });
@@ -12340,22 +12568,30 @@ impl Render for TukaApp {
                         }
                     });
                 }),
-                on_drag_move: Rc::new(move |pos, bw, bh, cx| {
+                on_drag_move: Rc::new(move |pos, stage_size, fit_size, cx| {
                     e_dmove.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer
-                            && v.update_drag(pos, bw, bh)
-                        {
+                        let Some(v) = &mut this.image_viewer else {
+                            return false;
+                        };
+                        if v.drag_origin.is_none() {
+                            return false;
+                        }
+                        if v.update_drag(pos, stage_size, fit_size) {
                             cx.notify();
                         }
-                    });
+                        true
+                    })
                 }),
                 on_drag_end: Rc::new(move |cx| {
                     e_dend.update(cx, |this, cx| {
-                        if let Some(v) = &mut this.image_viewer {
-                            v.end_drag();
+                        if let Some(v) = &mut this.image_viewer
+                            && v.end_drag()
+                        {
                             cx.notify();
+                            return true;
                         }
-                    });
+                        false
+                    })
                 }),
                 on_transfer: Rc::new(move |item, save, cx| {
                     e_transfer.update(cx, |this, cx| this.transfer_preview_image(item, save, cx));
@@ -12384,6 +12620,88 @@ impl Render for TukaApp {
         }
 
         shell
+    }
+}
+
+fn seed_event_image_dimensions(event: &crate::api::types::EventView, api: &ApiClient) {
+    for part in &event.parts {
+        if part.part_type == "image" && part.width > 0 && part.height > 0 && !part.url.is_empty() {
+            let full_url = api.authenticated_media_url(&part.url);
+            record_image_dimensions(
+                &gpui::Resource::Uri(full_url.into()),
+                (part.width, part.height),
+            );
+        }
+    }
+}
+
+fn seed_session_image_dimensions(
+    events: &[crate::api::types::EventView],
+    vm: &SessionViewModel,
+    workspace_root: &str,
+    api: &ApiClient,
+) {
+    for ev in events {
+        seed_event_image_dimensions(ev, api);
+    }
+
+    let items = collect_conversation_images(vm, workspace_root, api, &HashSet::new());
+    for item in items {
+        if lookup_image_dimensions(&item.source).is_some() {
+            continue;
+        }
+        let gpui::ImageSource::Resource(res) = item.source else {
+            continue;
+        };
+        let probed = match &res {
+            gpui::Resource::Path(path) => probe_local_image_dimensions(path.as_ref()),
+            gpui::Resource::Uri(_) => item
+                .open_target
+                .as_deref()
+                .filter(|t| !t.starts_with("http://") && !t.starts_with("https://"))
+                .and_then(|local| probe_local_image_dimensions(std::path::Path::new(local))),
+            _ => None,
+        };
+        if let Some(dims) = probed {
+            record_image_dimensions(&res, dims);
+        }
+    }
+
+    for turn in &vm.turns {
+        for tc in &turn.tool_calls {
+            let Some(result) = &tc.result else {
+                continue;
+            };
+            if let Some(shots) = result.get("screenshots").and_then(|v| v.as_array()) {
+                for raw in shots.iter().filter_map(|v| v.as_str()) {
+                    let path = PathBuf::from(raw);
+                    let src: gpui::ImageSource = path.clone().into();
+                    if lookup_image_dimensions(&src).is_none()
+                        && let Some(dims) = probe_local_image_dimensions(&path)
+                    {
+                        record_image_dimensions(&gpui::Resource::Path(path.into()), dims);
+                    }
+                }
+            }
+            if let Some(steps) = result.get("steps").and_then(|v| v.as_array()) {
+                for step in steps {
+                    let Some(raw) = step
+                        .get("screenshotPath")
+                        .or_else(|| step.get("screenshot_path"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    let path = PathBuf::from(raw);
+                    let src: gpui::ImageSource = path.clone().into();
+                    if lookup_image_dimensions(&src).is_none()
+                        && let Some(dims) = probe_local_image_dimensions(&path)
+                    {
+                        record_image_dimensions(&gpui::Resource::Path(path.into()), dims);
+                    }
+                }
+            }
+        }
     }
 }
 

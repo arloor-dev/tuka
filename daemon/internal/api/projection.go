@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
 	"net/url"
 	"regexp"
 	"slices"
@@ -64,6 +67,8 @@ type EventPart struct {
 	Data     string `json:"data,omitempty"`
 	URL      string `json:"url,omitempty"`
 	MIMEType string `json:"mimeType,omitempty"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
 }
 
 type UsageView struct {
@@ -91,6 +96,8 @@ type EventView struct {
 type projector struct {
 	sequences             map[string]int
 	restoreHostedSearches bool
+	media                 *localmedia.Store
+	mediaDims             map[string][2]int
 }
 
 func newProjector() *projector {
@@ -98,7 +105,35 @@ func newProjector() *projector {
 }
 
 func (s *Server) projector() *projector {
-	return &projector{sequences: make(map[string]int)}
+	var media *localmedia.Store
+	if s != nil {
+		media = s.cfg.Media
+	}
+	return &projector{
+		sequences: make(map[string]int),
+		media:     media,
+	}
+}
+
+func (p *projector) lookupMediaDimensions(ref string) (int, int) {
+	if p == nil || p.media == nil || strings.TrimSpace(ref) == "" {
+		return 0, 0
+	}
+	if p.mediaDims != nil {
+		if dims, ok := p.mediaDims[ref]; ok {
+			return dims[0], dims[1]
+		}
+	}
+	w, h, ok := p.media.Dimensions(context.Background(), ref)
+	if p.mediaDims == nil {
+		p.mediaDims = make(map[string][2]int)
+	}
+	if ok {
+		p.mediaDims[ref] = [2]int{w, h}
+		return w, h
+	}
+	p.mediaDims[ref] = [2]int{0, 0}
+	return 0, 0
 }
 
 func isCompactionEvent(event *session.Event) bool {
@@ -188,15 +223,22 @@ func (p *projector) project(event *session.Event) EventView {
 			switch {
 			case part.InlineData != nil && strings.HasPrefix(part.InlineData.MIMEType, "image/"):
 				hasResponsePart = true
+				w, h := 0, 0
+				if cfg, _, err := image.DecodeConfig(bytes.NewReader(part.InlineData.Data)); err == nil && cfg.Width > 0 && cfg.Height > 0 {
+					w, h = cfg.Width, cfg.Height
+				}
 				view.Parts = append(view.Parts, EventPart{
 					Type: "image", Data: base64.StdEncoding.EncodeToString(part.InlineData.Data),
 					Name: part.InlineData.DisplayName, MIMEType: part.InlineData.MIMEType,
+					Width: w, Height: h,
 				})
 			case part.FileData != nil && strings.HasPrefix(part.FileData.MIMEType, "image/"):
 				hasResponsePart = true
+				w, h := p.lookupMediaDimensions(part.FileData.FileURI)
 				view.Parts = append(view.Parts, EventPart{
 					Type: "image", URL: localmedia.ToDisplayURL(part.FileData.FileURI),
 					Name: part.FileData.DisplayName, MIMEType: part.FileData.MIMEType,
+					Width: w, Height: h,
 				})
 			case part.FileData != nil:
 				hasResponsePart = true

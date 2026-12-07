@@ -209,6 +209,10 @@ pub struct EventPart {
     pub url: String,
     #[serde(default)]
     pub mime_type: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

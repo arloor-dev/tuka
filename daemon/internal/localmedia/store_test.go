@@ -77,3 +77,36 @@ func TestSaveStatAndReadRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected rewrite of external URL: %q", got)
 	}
 }
+
+func TestDimensionsAndLegacyBackfill(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t)
+	store, err := New(ctx, filepath.Join(t.TempDir(), "media"), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := store.Save(ctx, samplePNG(t, 24, 16), "image/png", "sample.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, h, ok := store.Dimensions(ctx, saved.URI)
+	if !ok || w != 24 || h != 16 {
+		t.Fatalf("Dimensions fast path = (%d,%d,%v), want (24,16,true)", w, h, ok)
+	}
+
+	// Simulate legacy row with zero dimensions; Dimensions should probe header and backfill SQLite.
+	if _, err := db.ExecContext(ctx, `UPDATE tuka_media_objects SET width = 0, height = 0 WHERE sha256 = ?`, saved.ID); err != nil {
+		t.Fatal(err)
+	}
+	w, h, ok = store.Dimensions(ctx, saved.URL)
+	if !ok || w != 24 || h != 16 {
+		t.Fatalf("Dimensions backfill = (%d,%d,%v), want (24,16,true)", w, h, ok)
+	}
+	st, err := store.Stat(ctx, saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Width != 24 || st.Height != 16 {
+		t.Fatalf("backfilled SQLite row = %dx%d, want 24x16", st.Width, st.Height)
+	}
+}

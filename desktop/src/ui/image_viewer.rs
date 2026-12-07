@@ -5,10 +5,11 @@ use crate::ui::a11y::{a11y_label, named_id};
 use crate::ui::image_cache::TukaImageCache;
 use crate::ui::markdown_view::workspace_file_url;
 use gpui::{
-    AnyElement, App, CursorStyle, Entity, FocusHandle, Hsla, ImageSource, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement as _, Pixels, Point, Role, ScrollDelta, ScrollEvent,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img, point, px, rgba,
+    AnyElement, App, Bounds, CursorStyle, DispatchPhase, Entity, FocusHandle, Hsla, ImageSource,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Pixels, Point, Role, ScrollDelta,
+    ScrollEvent, Size, StatefulInteractiveElement as _, Styled, StyledImage as _, Window, canvas,
+    div, img, point, px, rgba, size,
 };
 use gpui_base::FocusTrapElement as _;
 use gpui_base::GlobalState;
@@ -16,6 +17,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -23,6 +25,61 @@ use std::rc::Rc;
 pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 5.0;
 const ZOOM_STEP_FACTOR: f32 = 1.25;
+const TOP_BAR_HEIGHT: Pixels = px(52.);
+const THUMB_STRIP_HEIGHT: Pixels = px(68.);
+const MIN_VISIBLE_IMAGE_EDGE: Pixels = px(96.);
+
+/// Computes the base (100% zoom) rendered size of an image fitted inside `(max_w, max_h)`
+/// while preserving its exact natural aspect ratio.
+pub fn compute_fit_size(
+    max_w: Pixels,
+    max_h: Pixels,
+    natural_size: Option<(f32, f32)>,
+) -> Size<Pixels> {
+    let Some((nw, nh)) = natural_size else {
+        return size(max_w, max_h);
+    };
+    if !nw.is_finite() || !nh.is_finite() || nw <= 0.0 || nh <= 0.0 {
+        return size(max_w, max_h);
+    }
+    let scale = (f32::from(max_w) / nw).min(f32::from(max_h) / nh);
+    size(px((nw * scale).max(1.0)), px((nh * scale).max(1.0)))
+}
+
+/// Returns whether a cached thumbnail already has enough pixel resolution for the target
+/// lightbox display size on this display scale factor, so showing it as a loading placeholder
+/// will not produce noticeable upscaling blur or aspect-ratio swap jump.
+pub fn thumb_is_sharp_for_display(
+    thumb_size: (f32, f32),
+    display_size: Size<Pixels>,
+    scale_factor: f32,
+) -> bool {
+    let (tw, th) = thumb_size;
+    if !tw.is_finite() || !th.is_finite() || tw <= 0.0 || th <= 0.0 {
+        return false;
+    }
+    let scale = scale_factor.max(1.0);
+    let need_w = f32::from(display_size.width) * scale;
+    let need_h = f32::from(display_size.height) * scale;
+    tw >= need_w * 0.95 && th >= need_h * 0.95
+}
+
+/// Clamps pan offset so the image can be freely dragged and cursor-zoomed across the stage
+/// while always keeping a grabbable portion visible inside the stage bounds.
+pub fn clamp_pan(
+    pan: Point<Pixels>,
+    stage_size: Size<Pixels>,
+    fit_size: Size<Pixels>,
+    zoom: f32,
+) -> Point<Pixels> {
+    let display_w = fit_size.width * zoom;
+    let display_h = fit_size.height * zoom;
+    let keep_x = display_w.min(stage_size.width).min(MIN_VISIBLE_IMAGE_EDGE);
+    let keep_y = display_h.min(stage_size.height).min(MIN_VISIBLE_IMAGE_EDGE);
+    let max_x = ((stage_size.width + display_w) * 0.5 - keep_x).max(px(0.));
+    let max_y = ((stage_size.height + display_h) * 0.5 - keep_y).max(px(0.));
+    point(pan.x.max(-max_x).min(max_x), pan.y.max(-max_y).min(max_y))
+}
 
 /// A single viewable image item inside the lightbox gallery.
 #[derive(Clone)]
@@ -33,9 +90,33 @@ pub struct ImagePreviewItem {
     pub open_target: Option<String>,
 }
 
-/// Callback invoked when the user clicks an inline image or thumbnail to open the lightbox.
-/// Receives `(clicked_key, fallback_single_item, cx)`.
-pub type OnPreviewImage = Rc<dyn Fn(String, ImagePreviewItem, &mut App)>;
+/// Callbacks invoked when the user presses (`prewarm`) or activates (`open`) an inline image
+/// or thumbnail to preview it in the lightbox.
+#[derive(Clone)]
+pub struct OnPreviewImage {
+    on_open: Rc<dyn Fn(String, ImagePreviewItem, &mut App)>,
+    on_prewarm: Rc<dyn Fn(ImageSource, &mut App)>,
+}
+
+impl OnPreviewImage {
+    pub fn new(
+        on_open: impl Fn(String, ImagePreviewItem, &mut App) + 'static,
+        on_prewarm: impl Fn(ImageSource, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            on_open: Rc::new(on_open),
+            on_prewarm: Rc::new(on_prewarm),
+        }
+    }
+
+    pub fn open(&self, key: String, fallback: ImagePreviewItem, cx: &mut App) {
+        (self.on_open)(key, fallback, cx);
+    }
+
+    pub fn prewarm(&self, source: ImageSource, cx: &mut App) {
+        (self.on_prewarm)(source, cx);
+    }
+}
 
 /// Which thumbnail cache owns the gallery items currently open in the lightbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -51,6 +132,9 @@ pub struct ImageViewerState {
     pub items: Vec<ImagePreviewItem>,
     pub current_index: usize,
     pub gallery_source: ImageGallerySource,
+    /// Last full-resolution image source rendered in this lightbox session, held on screen
+    /// during cache-miss transitions to prevent dark-backdrop strobing while switching images.
+    pub last_displayed_source: Option<ImageSource>,
     pub zoom: f32,
     pub pan: Point<Pixels>,
     pub drag_origin: Option<(Point<Pixels>, Point<Pixels>)>,
@@ -67,6 +151,7 @@ impl ImageViewerState {
             items,
             current_index: clamped,
             gallery_source: ImageGallerySource::Session,
+            last_displayed_source: None,
             zoom: 1.0,
             pan: Point::default(),
             drag_origin: None,
@@ -81,6 +166,55 @@ impl ImageViewerState {
 
     pub fn current(&self) -> Option<&ImagePreviewItem> {
         self.items.get(self.current_index)
+    }
+
+    /// Returns the `Resource` backing the currently selected gallery item, if any.
+    pub fn current_resource(&self) -> Option<gpui::Resource> {
+        match &self.current()?.source {
+            ImageSource::Resource(res) => Some(res.clone()),
+            _ => None,
+        }
+    }
+
+    /// Returns adjacent neighbor resources `[next, prev]` to prefetch once `current` finishes
+    /// decoding (`next` first since forward navigation is most common).
+    pub fn prefetch_neighbors(&self) -> Vec<gpui::Resource> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(item) = self.items.get(self.current_index + 1)
+            && let ImageSource::Resource(res) = &item.source
+        {
+            out.push(res.clone());
+        }
+        if self.current_index > 0
+            && let Some(item) = self.items.get(self.current_index - 1)
+            && let ImageSource::Resource(res) = &item.source
+            && !out.iter().any(|existing| existing == res)
+        {
+            out.push(res.clone());
+        }
+        out
+    }
+
+    /// Returns the set of resources `viewer_image_cache` should keep alive right now:
+    /// `[current, next, prev]`, plus `last_displayed_source` while `current` is still decoding
+    /// so switching images can hold the last crisp frame without flashing black.
+    pub fn retained_resources(&self, current_ready: bool) -> Vec<gpui::Resource> {
+        let mut keep = Vec::with_capacity(4);
+        if let Some(res) = self.current_resource() {
+            keep.push(res);
+        }
+        for neighbor in self.prefetch_neighbors() {
+            if !keep.iter().any(|existing| existing == &neighbor) {
+                keep.push(neighbor);
+            }
+        }
+        if !current_ready
+            && let Some(ImageSource::Resource(res)) = &self.last_displayed_source
+            && !keep.iter().any(|existing| existing == res)
+        {
+            keep.push(res.clone());
+        }
+        keep
     }
 
     pub fn len(&self) -> usize {
@@ -125,24 +259,43 @@ impl ImageViewerState {
         }
     }
 
+    #[cfg(test)]
     pub fn zoom_in(&mut self) {
         self.set_zoom(self.zoom * ZOOM_STEP_FACTOR);
     }
 
+    #[cfg(test)]
     pub fn zoom_out(&mut self) {
         self.set_zoom(self.zoom / ZOOM_STEP_FACTOR);
     }
 
-    pub fn zoom_by_wheel(&mut self, delta_y: f32) {
-        if delta_y.abs() < f32::EPSILON {
-            return;
-        }
-        self.zoom = (self.zoom * 1.15_f32.powf(delta_y.clamp(-8.0, 8.0))).clamp(MIN_ZOOM, MAX_ZOOM);
-        if self.zoom <= 1.0 {
-            self.pan = Point::default();
-        }
+    pub fn zoom_in_in_stage(&mut self, stage_bounds: Bounds<Pixels>, fit_size: Size<Pixels>) -> bool {
+        self.zoom_to_at(self.zoom * ZOOM_STEP_FACTOR, None, stage_bounds, fit_size)
     }
 
+    pub fn zoom_out_in_stage(
+        &mut self,
+        stage_bounds: Bounds<Pixels>,
+        fit_size: Size<Pixels>,
+    ) -> bool {
+        self.zoom_to_at(self.zoom / ZOOM_STEP_FACTOR, None, stage_bounds, fit_size)
+    }
+
+    pub fn zoom_by_wheel_at(
+        &mut self,
+        delta_y: f32,
+        cursor_pos: Point<Pixels>,
+        stage_bounds: Bounds<Pixels>,
+        fit_size: Size<Pixels>,
+    ) -> bool {
+        if delta_y.abs() < f32::EPSILON {
+            return false;
+        }
+        let next_zoom = self.zoom * 1.15_f32.powf(delta_y.clamp(-8.0, 8.0));
+        self.zoom_to_at(next_zoom, Some(cursor_pos), stage_bounds, fit_size)
+    }
+
+    #[cfg(test)]
     pub fn toggle_zoom_fit(&mut self) {
         if (self.zoom - 1.0).abs() < 0.05 {
             self.set_zoom(2.0);
@@ -151,7 +304,68 @@ impl ImageViewerState {
         }
     }
 
+    pub fn toggle_zoom_fit_at(
+        &mut self,
+        cursor_pos: Point<Pixels>,
+        stage_bounds: Bounds<Pixels>,
+        fit_size: Size<Pixels>,
+    ) {
+        if (self.zoom - 1.0).abs() < 0.05 {
+            self.zoom_to_at(2.0, Some(cursor_pos), stage_bounds, fit_size);
+        } else {
+            self.reset_transform();
+        }
+    }
+
+    /// Zooms to `next_zoom`, keeping the image point under `anchor` (in window coordinates)
+    /// stationary on screen. When `anchor` is `None`, zooms around the center of `stage_bounds`.
+    pub fn zoom_to_at(
+        &mut self,
+        next_zoom: f32,
+        anchor: Option<Point<Pixels>>,
+        stage_bounds: Bounds<Pixels>,
+        fit_size: Size<Pixels>,
+    ) -> bool {
+        let old_zoom = self.zoom;
+        let clamped = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        // Snap near 100% for crisp fit experience.
+        let new_zoom = if (clamped - 1.0).abs() < 0.03 {
+            1.0
+        } else {
+            clamped
+        };
+        if (new_zoom - old_zoom).abs() < 1e-5 {
+            return false;
+        }
+
+        let ratio = new_zoom / old_zoom;
+        let next_pan = if let Some(cursor_pos) = anchor {
+            let stage_center = point(
+                stage_bounds.origin.x + stage_bounds.size.width * 0.5,
+                stage_bounds.origin.y + stage_bounds.size.height * 0.5,
+            );
+            let focus = point(cursor_pos.x - stage_center.x, cursor_pos.y - stage_center.y);
+            point(
+                self.pan.x * ratio + focus.x * (1.0 - ratio),
+                self.pan.y * ratio + focus.y * (1.0 - ratio),
+            )
+        } else if new_zoom <= 1.0 {
+            Point::default()
+        } else {
+            point(self.pan.x * ratio, self.pan.y * ratio)
+        };
+
+        self.zoom = new_zoom;
+        self.pan = clamp_pan(next_pan, stage_bounds.size, fit_size, new_zoom);
+        if let Some((start_mouse, _)) = self.drag_origin {
+            self.drag_origin = Some((anchor.unwrap_or(start_mouse), self.pan));
+        }
+        true
+    }
+
+    #[cfg(test)]
     pub fn set_zoom(&mut self, next_zoom: f32) {
+        let old_zoom = self.zoom;
         let clamped = next_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         // Snap near 100% for crisp fit experience.
         self.zoom = if (clamped - 1.0).abs() < 0.03 {
@@ -161,6 +375,9 @@ impl ImageViewerState {
         };
         if self.zoom <= 1.0 {
             self.pan = Point::default();
+        } else if old_zoom > 0.0 {
+            let ratio = self.zoom / old_zoom;
+            self.pan = point(self.pan.x * ratio, self.pan.y * ratio);
         }
     }
 
@@ -180,28 +397,39 @@ impl ImageViewerState {
         self.did_drag = false;
     }
 
-    pub fn update_drag(&mut self, mouse_pos: Point<Pixels>, base_w: Pixels, base_h: Pixels) -> bool {
+    pub fn update_drag(
+        &mut self,
+        mouse_pos: Point<Pixels>,
+        stage_size: Size<Pixels>,
+        fit_size: Size<Pixels>,
+    ) -> bool {
         let Some((start_mouse, start_pan)) = self.drag_origin else {
             return false;
         };
         let dx = mouse_pos.x - start_mouse.x;
         let dy = mouse_pos.y - start_mouse.y;
-        if !self.did_drag && (dx.abs() > px(3.) || dy.abs() > px(3.)) {
+        if !self.did_drag && (dx.abs() > px(2.) || dy.abs() > px(2.)) {
             self.did_drag = true;
         }
         if !self.did_drag {
             return false;
         }
-        let max_x = base_w * (self.zoom * 0.65).max(0.5);
-        let max_y = base_h * (self.zoom * 0.65).max(0.5);
-        let next_x = (start_pan.x + dx).max(-max_x).min(max_x);
-        let next_y = (start_pan.y + dy).max(-max_y).min(max_y);
-        self.pan = point(next_x, next_y);
+        let next_pan = clamp_pan(
+            point(start_pan.x + dx, start_pan.y + dy),
+            stage_size,
+            fit_size,
+            self.zoom,
+        );
+        if next_pan == self.pan {
+            return false;
+        }
+        self.pan = next_pan;
         true
     }
 
-    pub fn end_drag(&mut self) {
-        self.drag_origin = None;
+    pub fn end_drag(&mut self) -> bool {
+        self.did_drag = false;
+        self.drag_origin.take().is_some()
     }
 }
 
@@ -542,14 +770,14 @@ pub struct ImageViewerCallbacks {
     pub on_prev: Rc<dyn Fn(&mut App)>,
     pub on_next: Rc<dyn Fn(&mut App)>,
     pub on_select: Rc<dyn Fn(usize, &mut App)>,
-    pub on_zoom_in: Rc<dyn Fn(&mut App)>,
-    pub on_zoom_out: Rc<dyn Fn(&mut App)>,
+    pub on_zoom_in: Rc<dyn Fn(Bounds<Pixels>, Size<Pixels>, &mut App)>,
+    pub on_zoom_out: Rc<dyn Fn(Bounds<Pixels>, Size<Pixels>, &mut App)>,
     pub on_reset: Rc<dyn Fn(&mut App)>,
-    pub on_toggle_zoom: Rc<dyn Fn(&mut App)>,
-    pub on_wheel_zoom: Rc<dyn Fn(f32, &mut App)>,
+    pub on_toggle_zoom: Rc<dyn Fn(Point<Pixels>, Bounds<Pixels>, Size<Pixels>, &mut App)>,
+    pub on_wheel_zoom: Rc<dyn Fn(f32, Point<Pixels>, Bounds<Pixels>, Size<Pixels>, &mut App)>,
     pub on_drag_start: Rc<dyn Fn(Point<Pixels>, &mut App)>,
-    pub on_drag_move: Rc<dyn Fn(Point<Pixels>, Pixels, Pixels, &mut App)>,
-    pub on_drag_end: Rc<dyn Fn(&mut App)>,
+    pub on_drag_move: Rc<dyn Fn(Point<Pixels>, Size<Pixels>, Size<Pixels>, &mut App) -> bool>,
+    pub on_drag_end: Rc<dyn Fn(&mut App) -> bool>,
     pub on_open_external: Rc<dyn Fn(String, &mut App)>,
 }
 
@@ -572,10 +800,87 @@ pub fn render_image_viewer_overlay(
     let theme = cx.theme();
     let multi = viewer.len() > 1;
     let vp = window.viewport_size();
-    let base_w = (vp.width - px(148.)).max(px(320.));
-    let base_h = (vp.height - px(if multi { 176. } else { 108. })).max(px(240.));
-    let display_w = base_w * viewer.zoom;
-    let display_h = base_h * viewer.zoom;
+    let stage_w = vp.width.max(px(1.));
+    let stage_h = (vp.height
+        - TOP_BAR_HEIGHT
+        - if multi {
+            THUMB_STRIP_HEIGHT
+        } else {
+            px(0.)
+        })
+    .max(px(1.));
+    let fallback_stage_bounds = Bounds::new(point(px(0.), TOP_BAR_HEIGHT), size(stage_w, stage_h));
+    let stage_bounds_cell = Rc::new(Cell::new(fallback_stage_bounds));
+
+    let max_fit_w = (stage_w - px(if multi { 148. } else { 80. })).max(px(240.).min(stage_w));
+    let max_fit_h = (stage_h - px(56.)).max(px(180.).min(stage_h));
+
+    let cached_thumb = match &current.source {
+        ImageSource::Resource(resource) => thumb_cache.read(cx).peek_loaded(resource),
+        _ => None,
+    };
+    let viewer_result = match &current.source {
+        ImageSource::Resource(resource) => viewer_cache.read(cx).peek_result(resource),
+        ImageSource::Render(render) => Some(Ok(render.clone())),
+        _ => None,
+    };
+    let viewer_image = match &viewer_result {
+        Some(Ok(img_data)) => Some(img_data.clone()),
+        _ => None,
+    };
+    let viewer_ready = match &current.source {
+        ImageSource::Resource(_) => matches!(viewer_result, Some(Ok(_))),
+        _ => true,
+    };
+    let viewer_failed = matches!(viewer_result, Some(Err(_)));
+    let thumb_dim = cached_thumb
+        .as_ref()
+        .map(|img_data| {
+            let dim = img_data.size(0);
+            (dim.width.0 as f32, dim.height.0 as f32)
+        })
+        .filter(|(w, h)| *w > 0.0 && *h > 0.0);
+    let thumb_fit = compute_fit_size(max_fit_w, max_fit_h, thumb_dim);
+    let thumb_display = size(thumb_fit.width * viewer.zoom, thumb_fit.height * viewer.zoom);
+    let thumb_is_sharp = thumb_dim.is_some_and(|dim| {
+        thumb_is_sharp_for_display(dim, thumb_display, window.scale_factor())
+    });
+    let hold_image = if !viewer_ready && !viewer_failed {
+        match &viewer.last_displayed_source {
+            Some(ImageSource::Resource(resource)) => viewer_cache.read(cx).peek_loaded(resource),
+            Some(ImageSource::Render(render)) => Some(render.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // Only display the cached thumbnail while full-res is in flight if it is already sharp
+    // enough for the lightbox display size (no upscaling blur on text) or as an offline
+    // fallback after full-res loading fails. When switching images on a cache miss, hold the
+    // last crisp full-res frame instead of flashing an empty black backdrop.
+    let show_thumb = cached_thumb.is_some() && !viewer_ready && (viewer_failed || thumb_is_sharp);
+    let show_hold = !viewer_ready && !show_thumb && hold_image.is_some();
+    let placeholder_render = if show_thumb {
+        cached_thumb.clone()
+    } else if show_hold {
+        hold_image
+    } else {
+        None
+    };
+    let has_placeholder = placeholder_render.is_some();
+    let natural_size = viewer_image
+        .as_ref()
+        .or(placeholder_render.as_ref())
+        .map(|img_data| {
+            let dim = img_data.size(0);
+            (dim.width.0 as f32, dim.height.0 as f32)
+        })
+        .filter(|(w, h)| *w > 0.0 && *h > 0.0);
+    let has_visual_image = viewer_ready || has_placeholder;
+
+    let fit_size = compute_fit_size(max_fit_w, max_fit_h, natural_size);
+    let display_w = fit_size.width * viewer.zoom;
+    let display_h = fit_size.height * viewer.zoom;
 
     let overlay_bg = rgba(0x090b10e6);
     let chrome_bg = rgba(0x161922dd);
@@ -590,6 +895,7 @@ pub fn render_image_viewer_overlay(
     let key_zoom_in = callbacks.on_zoom_in.clone();
     let key_zoom_out = callbacks.on_zoom_out.clone();
     let key_reset = callbacks.on_reset.clone();
+    let key_stage_bounds = stage_bounds_cell.clone();
 
     // Top control bar
     let title = if current.title.trim().is_empty() {
@@ -601,7 +907,9 @@ pub fn render_image_viewer_overlay(
     let zoom_label = format!("{}%", viewer.zoom_percent());
 
     let zoom_out_cb = callbacks.on_zoom_out.clone();
+    let zoom_out_bounds = stage_bounds_cell.clone();
     let zoom_in_cb = callbacks.on_zoom_in.clone();
+    let zoom_in_bounds = stage_bounds_cell.clone();
     let reset_cb = callbacks.on_reset.clone();
     let reset_btn_cb = callbacks.on_reset.clone();
     let close_btn_cb = callbacks.on_close.clone();
@@ -617,7 +925,7 @@ pub fn render_image_viewer_overlay(
                 .xsmall()
                 .disabled(viewer.zoom <= MIN_ZOOM + 0.01)
                 .icon(Icon::new(IconName::Minus).xsmall().text_color(fg_bright))
-                .on_click(move |_, _, cx| zoom_out_cb(cx)),
+                .on_click(move |_, _, cx| zoom_out_cb(zoom_out_bounds.get(), fit_size, cx)),
         )
         .child(
             Button::new("img-viewer-zoom-pct")
@@ -637,7 +945,7 @@ pub fn render_image_viewer_overlay(
                 .xsmall()
                 .disabled(viewer.zoom >= MAX_ZOOM - 0.01)
                 .icon(Icon::new(IconName::Plus).xsmall().text_color(fg_bright))
-                .on_click(move |_, _, cx| zoom_in_cb(cx)),
+                .on_click(move |_, _, cx| zoom_in_cb(zoom_in_bounds.get(), fit_size, cx)),
         )
         .child(
             Button::new("img-viewer-reset")
@@ -706,7 +1014,7 @@ pub fn render_image_viewer_overlay(
     let top_bar = h_flex()
         .id("img-viewer-topbar")
         .w_full()
-        .h(px(52.))
+        .h(TOP_BAR_HEIGHT)
         .flex_shrink_0()
         .px_4()
         .items_center()
@@ -747,126 +1055,202 @@ pub fn render_image_viewer_overlay(
         )
         .child(top_actions);
 
-    // Center image canvas with wheel zoom, double-click zoom toggle, drag-to-pan, and side nav buttons.
+    // Center image canvas with cursor-anchored wheel zoom, double-click zoom toggle,
+    // window-level drag-to-pan, tight image hit-testing, and side nav buttons.
     let wheel_cb = callbacks.on_wheel_zoom.clone();
+    let wheel_stage_bounds = stage_bounds_cell.clone();
     let drag_start_cb = callbacks.on_drag_start.clone();
     let toggle_zoom_cb = callbacks.on_toggle_zoom.clone();
+    let toggle_stage_bounds = stage_bounds_cell.clone();
     let drag_move_cb = callbacks.on_drag_move.clone();
     let drag_end_cb = callbacks.on_drag_end.clone();
-    let drag_out_cb = callbacks.on_drag_end.clone();
-    let drag_released_cb = callbacks.on_drag_end.clone();
+    let drag_up_cb = callbacks.on_drag_end.clone();
     let backdrop_close_cb = callbacks.on_close.clone();
 
-    let is_zoomed = viewer.zoom > 1.01;
     let is_dragging = viewer.drag_origin.is_some();
     let img_cursor = if is_dragging {
         CursorStyle::ClosedHand
-    } else if is_zoomed {
-        CursorStyle::OpenHand
     } else {
-        CursorStyle::PointingHand
+        CursorStyle::OpenHand
     };
 
     let fallback_text = format!("图片加载失败：{}", current.title);
-    let cached_thumb = match &current.source {
-        ImageSource::Resource(resource) => thumb_cache.read(cx).peek_loaded(resource),
-        _ => None,
-    };
-    let viewer_ready = match &current.source {
-        ImageSource::Resource(resource) => {
-            matches!(viewer_cache.read(cx).peek_result(resource), Some(Ok(_)))
-        }
-        _ => true,
-    };
-    let has_thumb_placeholder = cached_thumb.is_some();
 
-    let mut image_surface = div()
-        .id(named_id(format!(
-            "img-viewer-canvas:{}:{}",
-            viewer.current_index, current.key
-        )))
-        .relative()
-        .left(viewer.pan.x)
-        .top(viewer.pan.y)
-        .flex_shrink_0()
-        .cursor(img_cursor)
-        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
-            GlobalState::suppress_text_selection(cx);
-            cx.stop_propagation();
-            if event.click_count >= 2 {
-                toggle_zoom_cb(cx);
-            } else if is_zoomed {
-                drag_start_cb(event.position, cx);
-            }
-        });
+    let effective_pan = clamp_pan(viewer.pan, fallback_stage_bounds.size, fit_size, viewer.zoom);
+    let img_left = (stage_w - display_w) * 0.5 + effective_pan.x;
+    let img_top = (stage_h - display_h) * 0.5 + effective_pan.y;
 
-    if !viewer_ready
-        && let Some(thumb) = cached_thumb
-    {
-        image_surface = image_surface.child(
-            div().absolute().inset_0().child(
-                img(ImageSource::Render(thumb))
-                    .w(display_w)
-                    .h(display_h)
-                    .object_fit(ObjectFit::Contain),
-            ),
-        );
-    }
+    let img_el_id = named_id(format!(
+        "img-viewer-img:{}:{}",
+        viewer.current_index, current.key
+    ));
 
-    let image_surface = image_surface.child(
-        img(current.source.clone())
-            .image_cache(viewer_cache)
+    let image_surface = if has_visual_image {
+        let mut surface = div()
+            .id(named_id(format!(
+                "img-viewer-canvas:{}:{}",
+                viewer.current_index, current.key
+            )))
+            .absolute()
+            .left(img_left)
+            .top(img_top)
             .w(display_w)
             .h(display_h)
-            .object_fit(ObjectFit::Contain)
-            .with_loading(move || {
-                if has_thumb_placeholder {
-                    div()
-                        .w(display_w)
-                        .h(display_h)
-                        .flex()
-                        .items_end()
-                        .justify_end()
-                        .p_3()
-                        .child(
+            .cursor(img_cursor)
+            .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
+                GlobalState::suppress_text_selection(cx);
+                cx.stop_propagation();
+                if event.click_count >= 2 {
+                    toggle_zoom_cb(event.position, toggle_stage_bounds.get(), fit_size, cx);
+                } else {
+                    drag_start_cb(event.position, cx);
+                }
+            });
+
+        if let Some(placeholder) = placeholder_render {
+            surface = surface.child(
+                div().absolute().inset_0().child(
+                    img(ImageSource::Render(placeholder))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+            );
+        }
+
+        surface
+            .child(
+                img(current.source.clone())
+                    .image_cache(viewer_cache)
+                    .id(img_el_id)
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .with_loading(move || {
+                        if has_placeholder {
                             div()
-                                .rounded_full()
+                                .size_full()
+                                .flex()
+                                .items_end()
+                                .justify_end()
+                                .p_3()
+                                .child(
+                                    div()
+                                        .rounded_full()
+                                        .bg(chrome_bg)
+                                        .border_1()
+                                        .border_color(chrome_border)
+                                        .p_1p5()
+                                        .child(Spinner::new().xsmall().color(fg_bright.into())),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Spinner::new().small().color(fg_bright.into()))
+                                .into_any_element()
+                        }
+                    })
+                    .with_fallback(move || {
+                        if show_thumb {
+                            div().size_full().into_any_element()
+                        } else {
+                            div()
+                                .px_4()
+                                .py_3()
+                                .rounded_lg()
                                 .bg(chrome_bg)
                                 .border_1()
                                 .border_color(chrome_border)
-                                .p_1p5()
-                                .child(Spinner::new().xsmall().color(fg_bright.into())),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(display_w)
-                        .h(display_h)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Spinner::new().small().color(fg_bright.into()))
-                        .into_any_element()
+                                .text_sm()
+                                .text_color(fg_muted)
+                                .child(fallback_text.clone())
+                                .into_any_element()
+                        }
+                    }),
+            )
+            .into_any_element()
+    } else {
+        // While the full-resolution image is decoding (and no sharp-enough thumbnail is
+        // available), keep the stage clean without flashing a blurry upscaled thumbnail
+        // and without blocking backdrop click-to-close.
+        div()
+            .id(named_id(format!(
+                "img-viewer-placeholder:{}:{}",
+                viewer.current_index, current.key
+            )))
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(current.source.clone())
+                    .image_cache(viewer_cache)
+                    .id(img_el_id)
+                    .max_w(max_fit_w)
+                    .max_h(max_fit_h)
+                    .object_fit(ObjectFit::Contain)
+                    .with_loading(move || {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Spinner::new().small().color(fg_bright.into()))
+                            .into_any_element()
+                    })
+                    .with_fallback(move || {
+                        div()
+                            .px_4()
+                            .py_3()
+                            .rounded_lg()
+                            .bg(chrome_bg)
+                            .border_1()
+                            .border_color(chrome_border)
+                            .text_sm()
+                            .text_color(fg_muted)
+                            .child(fallback_text.clone())
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    };
+
+    // Measure actual stage bounds during prepaint and register window-level capture listeners
+    // so dragging starts on the very first move event and never breaks when the pointer leaves
+    // the image or stage bounds.
+    let bounds_for_prepaint = stage_bounds_cell.clone();
+    let stage_tracker = canvas(
+        move |bounds, _, _| {
+            bounds_for_prepaint.set(bounds);
+        },
+        move |bounds, _, window, _| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
                 }
-            })
-            .with_fallback(move || {
-                if has_thumb_placeholder {
-                    div().w(display_w).h(display_h).into_any_element()
+                if event.pressed_button == Some(MouseButton::Left) {
+                    if drag_move_cb(event.position, bounds.size, fit_size, cx) {
+                        cx.stop_propagation();
+                    }
                 } else {
-                    div()
-                        .px_4()
-                        .py_3()
-                        .rounded_lg()
-                        .bg(chrome_bg)
-                        .border_1()
-                        .border_color(chrome_border)
-                        .text_sm()
-                        .text_color(fg_muted)
-                        .child(fallback_text.clone())
-                        .into_any_element()
+                    drag_end_cb(cx);
                 }
-            }),
-    );
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture
+                    && event.button == MouseButton::Left
+                    && drag_up_cb(cx)
+                {
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full();
 
     let mut stage = div()
         .id("img-viewer-stage")
@@ -875,44 +1259,25 @@ pub fn render_image_viewer_overlay(
         .min_h_0()
         .relative()
         .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center()
         .on_scroll(move |event: &ScrollEvent, _, cx| {
             cx.stop_propagation();
             let delta_y = match event.delta {
                 ScrollDelta::Lines(d) => d.y,
                 ScrollDelta::Pixels(d) => d.y / px(16.),
             };
-            wheel_cb(delta_y, cx);
+            wheel_cb(delta_y, event.position, wheel_stage_bounds.get(), fit_size, cx);
         })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             GlobalState::suppress_text_selection(cx);
             cx.stop_propagation();
             backdrop_close_cb(window, cx);
         })
-        .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
-            if is_dragging {
-                cx.stop_propagation();
-                if event.pressed_button == Some(MouseButton::Left) {
-                    drag_move_cb(event.position, base_w, base_h, cx);
-                } else {
-                    drag_released_cb(cx);
-                }
-            }
-        })
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            if is_dragging {
-                cx.stop_propagation();
-                drag_end_cb(cx);
-            }
-        })
-        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-            if is_dragging {
-                drag_out_cb(cx);
-            }
-        })
+        .child(stage_tracker)
         .child(image_surface);
+
+    if is_dragging {
+        stage = stage.cursor(CursorStyle::ClosedHand);
+    }
 
     if multi {
         let prev_cb = callbacks.on_prev.clone();
@@ -929,10 +1294,6 @@ pub fn render_image_viewer_overlay(
                     .bottom_0()
                     .flex()
                     .items_center()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        GlobalState::suppress_text_selection(cx);
-                        cx.stop_propagation();
-                    })
                     .child(
                         div()
                             .rounded_full()
@@ -941,6 +1302,10 @@ pub fn render_image_viewer_overlay(
                             .border_color(chrome_border)
                             .p_1()
                             .opacity(if has_prev { 1.0 } else { 0.35 })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                GlobalState::suppress_text_selection(cx);
+                                cx.stop_propagation();
+                            })
                             .child(
                                 Button::new("img-viewer-prev")
                                     .accessibility_id("tuka.image-viewer.prev")
@@ -966,10 +1331,6 @@ pub fn render_image_viewer_overlay(
                     .bottom_0()
                     .flex()
                     .items_center()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        GlobalState::suppress_text_selection(cx);
-                        cx.stop_propagation();
-                    })
                     .child(
                         div()
                             .rounded_full()
@@ -978,6 +1339,10 @@ pub fn render_image_viewer_overlay(
                             .border_color(chrome_border)
                             .p_1()
                             .opacity(if has_next { 1.0 } else { 0.35 })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                GlobalState::suppress_text_selection(cx);
+                                cx.stop_propagation();
+                            })
                             .child(
                                 Button::new("img-viewer-next")
                                     .accessibility_id("tuka.image-viewer.next")
@@ -1026,11 +1391,11 @@ pub fn render_image_viewer_overlay(
                 }
                 "=" | "+" => {
                     cx.stop_propagation();
-                    key_zoom_in(cx);
+                    key_zoom_in(key_stage_bounds.get(), fit_size, cx);
                 }
                 "-" | "_" => {
                     cx.stop_propagation();
-                    key_zoom_out(cx);
+                    key_zoom_out(key_stage_bounds.get(), fit_size, cx);
                 }
                 "0" => {
                     cx.stop_propagation();
@@ -1039,11 +1404,11 @@ pub fn render_image_viewer_overlay(
                 _ => match key_char {
                     Some("+") | Some("=") => {
                         cx.stop_propagation();
-                        key_zoom_in(cx);
+                        key_zoom_in(key_stage_bounds.get(), fit_size, cx);
                     }
                     Some("-") => {
                         cx.stop_propagation();
-                        key_zoom_out(cx);
+                        key_zoom_out(key_stage_bounds.get(), fit_size, cx);
                     }
                     Some("0") => {
                         cx.stop_propagation();
@@ -1061,7 +1426,7 @@ pub fn render_image_viewer_overlay(
         let mut strip = h_flex()
             .id("img-viewer-thumbs")
             .w_full()
-            .h(px(68.))
+            .h(THUMB_STRIP_HEIGHT)
             .flex_shrink_0()
             .px_4()
             .py_2()
@@ -1150,6 +1515,8 @@ mod tests {
             data: String::new(),
             url: String::new(),
             mime_type: String::new(),
+            width: 0,
+            height: 0,
         }
     }
 
@@ -1190,6 +1557,171 @@ mod tests {
         assert_eq!(viewer.zoom, 1.0);
         viewer.toggle_zoom_fit();
         assert_eq!(viewer.zoom, 2.0);
+    }
+
+    #[test]
+    fn compute_fit_size_tightly_matches_aspect_ratio_without_letterbox_slack() {
+        // Portrait image inside wide stage should shrink width tightly so side backdrop closes.
+        let portrait = compute_fit_size(px(1200.), px(800.), Some((400.0, 1000.0)));
+        assert!((f32::from(portrait.width) - 320.0).abs() < 0.01);
+        assert!((f32::from(portrait.height) - 800.0).abs() < 0.01);
+
+        // Wide landscape image should shrink height tightly so top/bottom backdrop closes.
+        let landscape = compute_fit_size(px(1200.), px(800.), Some((2400.0, 600.0)));
+        assert!((f32::from(landscape.width) - 1200.0).abs() < 0.01);
+        assert!((f32::from(landscape.height) - 300.0).abs() < 0.01);
+
+        // Unknown natural size falls back to max fit bounds.
+        let fallback = compute_fit_size(px(1200.), px(800.), None);
+        assert_eq!(fallback, size(px(1200.), px(800.)));
+    }
+
+    #[test]
+    fn thumb_placeholder_is_skipped_when_upscaling_would_blur_text() {
+        // 960x540 thumbnail displayed at 1100x619 on a 1.5x HiDPI screen (1650x928 physical)
+        // would blur text heavily — wait for full-res instead.
+        assert!(!thumb_is_sharp_for_display(
+            (960.0, 540.0),
+            size(px(1100.), px(619.)),
+            1.5
+        ));
+        // Even on 1.0x screen, stretching 960px to 1200px should wait for full-res.
+        assert!(!thumb_is_sharp_for_display(
+            (960.0, 540.0),
+            size(px(1200.), px(675.)),
+            1.0
+        ));
+        // When thumbnail already covers the physical display size, it is sharp immediately.
+        assert!(thumb_is_sharp_for_display(
+            (960.0, 540.0),
+            size(px(640.), px(360.)),
+            1.5
+        ));
+        assert!(thumb_is_sharp_for_display(
+            (960.0, 540.0),
+            size(px(960.), px(540.)),
+            1.0
+        ));
+    }
+
+    #[test]
+    fn lightbox_retained_resources_tracks_sliding_window_and_hold_last_frame() {
+        let mut viewer = ImageViewerState::open(sample_items(5), 1).unwrap();
+        // Neighbors prioritize next (2), then prev (0).
+        let neighbors = viewer.prefetch_neighbors();
+        assert_eq!(neighbors.len(), 2);
+        assert_eq!(
+            neighbors[0],
+            gpui::Resource::Uri("https://example.com/2.png".into())
+        );
+        assert_eq!(
+            neighbors[1],
+            gpui::Resource::Uri("https://example.com/0.png".into())
+        );
+
+        // Simulate having displayed image 1, then jumping straight to image 4.
+        viewer.last_displayed_source = Some(viewer.current().unwrap().source.clone());
+        assert!(viewer.select_index(4));
+
+        // While image 4 is still decoding, keep [4, 3, 1] so image 1 holds the screen without black flash.
+        let while_loading = viewer.retained_resources(false);
+        assert_eq!(
+            while_loading,
+            vec![
+                gpui::Resource::Uri("https://example.com/4.png".into()),
+                gpui::Resource::Uri("https://example.com/3.png".into()),
+                gpui::Resource::Uri("https://example.com/1.png".into()),
+            ]
+        );
+
+        // Once image 4 finishes decoding, image 1 is dropped from the retained set.
+        let after_ready = viewer.retained_resources(true);
+        assert_eq!(
+            after_ready,
+            vec![
+                gpui::Resource::Uri("https://example.com/4.png".into()),
+                gpui::Resource::Uri("https://example.com/3.png".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn wheel_and_double_click_zoom_keep_cursor_focal_point_fixed() {
+        let mut viewer = ImageViewerState::open(sample_items(1), 0).unwrap();
+        let stage = Bounds::new(point(px(0.), px(52.)), size(px(1000.), px(800.)));
+        let fit = size(px(800.), px(600.));
+        let stage_center = point(px(500.), px(452.));
+        let cursor = point(px(700.), px(352.)); // (+200, -100) from stage center
+
+        // Normalized image coordinate under cursor before zoom (at 1.0x, pan = 0).
+        let img_u_before = point(
+            (cursor.x - stage_center.x - viewer.pan.x) / viewer.zoom,
+            (cursor.y - stage_center.y - viewer.pan.y) / viewer.zoom,
+        );
+
+        assert!(viewer.zoom_by_wheel_at(2.0, cursor, stage, fit));
+        assert!(viewer.zoom > 1.0);
+        let img_u_after = point(
+            (cursor.x - stage_center.x - viewer.pan.x) / viewer.zoom,
+            (cursor.y - stage_center.y - viewer.pan.y) / viewer.zoom,
+        );
+        assert!((f32::from(img_u_after.x) - f32::from(img_u_before.x)).abs() < 0.01);
+        assert!((f32::from(img_u_after.y) - f32::from(img_u_before.y)).abs() < 0.01);
+
+        // Zooming back by the opposite wheel delta returns smoothly to original zoom and pan.
+        assert!(viewer.zoom_by_wheel_at(-2.0, cursor, stage, fit));
+        assert!((viewer.zoom - 1.0).abs() < 0.01);
+        assert!(f32::from(viewer.pan.x).abs() < 0.01);
+        assert!(f32::from(viewer.pan.y).abs() < 0.01);
+
+        // Double-click at cursor zooms to 2.0x keeping that exact pixel under cursor.
+        viewer.toggle_zoom_fit_at(cursor, stage, fit);
+        assert!((viewer.zoom - 2.0).abs() < 0.01);
+        assert!((f32::from(viewer.pan.x) - (-200.0)).abs() < 0.01);
+        assert!((f32::from(viewer.pan.y) - 100.0).abs() < 0.01);
+
+        // Second double-click resets cleanly back to 1.0x centered.
+        viewer.toggle_zoom_fit_at(cursor, stage, fit);
+        assert_eq!(viewer.zoom, 1.0);
+        assert_eq!(viewer.pan, Point::default());
+
+        // Scrolling past MAX_ZOOM is a no-op and does not drift pan.
+        for _ in 0..30 {
+            viewer.zoom_by_wheel_at(4.0, cursor, stage, fit);
+        }
+        assert!((viewer.zoom - MAX_ZOOM).abs() < 0.001);
+        let pan_at_max = viewer.pan;
+        assert!(!viewer.zoom_by_wheel_at(4.0, cursor, stage, fit));
+        assert_eq!(viewer.pan, pan_at_max);
+    }
+
+    #[test]
+    fn drag_pans_at_any_zoom_and_reaches_zoomed_edges_without_losing_image() {
+        let mut viewer = ImageViewerState::open(sample_items(1), 0).unwrap();
+        let stage_size = size(px(1000.), px(800.));
+        let fit = size(px(800.), px(600.));
+
+        // Dragging works even at 100% zoom.
+        assert!(!viewer.end_drag());
+        viewer.start_drag(point(px(500.), px(400.)));
+        assert!(!viewer.update_drag(point(px(501.), px(401.)), stage_size, fit));
+        assert!(viewer.update_drag(point(px(560.), px(430.)), stage_size, fit));
+        assert_eq!(viewer.pan, point(px(60.), px(30.)));
+        assert!(viewer.end_drag());
+        assert!(!viewer.end_drag());
+
+        // At 3x zoom (2400x1800 in 1000x800 stage), far edges (+/-700, +/-500) are easily reachable.
+        viewer.reset_transform();
+        viewer.set_zoom(3.0);
+        viewer.start_drag(point(px(500.), px(400.)));
+        assert!(viewer.update_drag(point(px(1200.), px(900.)), stage_size, fit));
+        assert_eq!(viewer.pan, point(px(700.), px(500.)));
+
+        // Extreme drag is clamped so at least MIN_VISIBLE_IMAGE_EDGE stays on screen.
+        assert!(viewer.update_drag(point(px(9000.), px(9000.)), stage_size, fit));
+        assert!(viewer.pan.x < px(1700.));
+        assert!(viewer.pan.y < px(1300.));
+        assert!(viewer.end_drag());
     }
 
     #[test]

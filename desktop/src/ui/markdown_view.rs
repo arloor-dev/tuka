@@ -2,6 +2,7 @@ use crate::api::client::ApiClient;
 use crate::markdown::incremental::{CellAlign, IncrementalMarkdownDoc, InlineSpan, MdBlock};
 use crate::ui::a11y::{a11y_label_with, a11y_status, is_activation_key, named_id};
 use crate::ui::app_shell::copy_button;
+use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{
     ImagePreviewItem, OnPreviewImage, resolve_markdown_image_source,
 };
@@ -1217,12 +1218,8 @@ fn render_inline_image(
 
     match resolved {
         Some((source, open_target)) => {
-            let preview_el = img(source.clone())
-                .max_w_full()
-                .max_h(px(400.))
-                .with_fallback(move || div().child(fallback.clone()).into_any_element())
-                .into_any_element();
-
+            let known_dims = lookup_image_dimensions(&source);
+            let skeleton_bg = theme.muted.opacity(0.35);
             let mut frame = div()
                 .id(named_id(img_key.clone()))
                 .role(Role::Image)
@@ -1232,6 +1229,26 @@ fn render_inline_image(
                 .overflow_hidden()
                 .border_1()
                 .border_color(theme.border.opacity(0.55));
+
+            let preview_el = if let Some(dims) = known_dims {
+                let target = fit_inline_box(dims, px(960.), px(400.));
+                frame = frame.w(target.width).max_h(px(400.));
+                frame.style().aspect_ratio =
+                    Some(f32::from(target.width) / f32::from(target.height).max(1.0));
+                img(source.clone())
+                    .id(named_id(format!("{img_key}:img")))
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .with_loading(move || div().size_full().bg(skeleton_bg).into_any_element())
+                    .with_fallback(move || div().child(fallback.clone()).into_any_element())
+                    .into_any_element()
+            } else {
+                img(source.clone())
+                    .max_w_full()
+                    .max_h(px(400.))
+                    .with_fallback(move || div().child(fallback.clone()).into_any_element())
+                    .into_any_element()
+            };
 
             if let Some(cb) = on_preview_image {
                 let item = ImagePreviewItem {
@@ -1244,6 +1261,8 @@ fn render_inline_image(
                     },
                     open_target,
                 };
+                let cb_down = cb.clone();
+                let source_down = item.source.clone();
                 let cb_click = cb.clone();
                 let key_click = img_key.clone();
                 let item_click = item.clone();
@@ -1258,16 +1277,17 @@ fn render_inline_image(
                     .cursor_pointer()
                     .focus_visible(move |s| s.border_color(ring))
                     .hover(move |s| s.border_color(hover_border))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                         GlobalState::suppress_text_selection(cx);
+                        cb_down.prewarm(source_down.clone(), cx);
                     })
                     .on_click(move |_, _, cx| {
-                        cb_click(key_click.clone(), item_click.clone(), cx);
+                        cb_click.open(key_click.clone(), item_click.clone(), cx);
                     })
                     .on_key_down(move |event, _, cx| {
                         if is_activation_key(event) {
                             cx.stop_propagation();
-                            cb_key(key_key.clone(), item_key.clone(), cx);
+                            cb_key.open(key_key.clone(), item_key.clone(), cx);
                         }
                     });
             }

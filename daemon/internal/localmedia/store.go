@@ -248,6 +248,47 @@ func (s *Store) Stat(ctx context.Context, ref string) (Object, error) {
 	return obj, nil
 }
 
+// Dimensions returns the pixel width and height for a stored image object.
+// Fast path reads the indexed SQLite row; if a legacy row has zero dimensions,
+// it probes only the image header on disk and backfills SQLite.
+func (s *Store) Dimensions(ctx context.Context, ref string) (int, int, bool) {
+	if s == nil || s.db == nil {
+		return 0, 0, false
+	}
+	id, ok := ParseReference(ref)
+	if !ok {
+		return 0, 0, false
+	}
+	var width, height int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT width, height
+		FROM tuka_media_objects
+		WHERE sha256 = ?`, id,
+	).Scan(&width, &height)
+	if err != nil {
+		return 0, 0, false
+	}
+	if width > 0 && height > 0 {
+		return width, height, true
+	}
+	f, err := os.Open(s.blobPath(id))
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		UPDATE tuka_media_objects
+		SET width = ?, height = ?
+		WHERE sha256 = ? AND (width = 0 OR height = 0)`,
+		cfg.Width, cfg.Height, id,
+	)
+	return cfg.Width, cfg.Height, true
+}
+
 // Open opens a stored media blob for streaming along with its metadata.
 func (s *Store) Open(ctx context.Context, ref string) (io.ReadCloser, Object, error) {
 	obj, err := s.Stat(ctx, ref)
