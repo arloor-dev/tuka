@@ -3338,6 +3338,11 @@ impl TukaApp {
         });
     }
 
+    fn copy_session_id(&mut self, session_id: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(session_id.clone()));
+        self.set_banner(format!("已复制会话 ID：{session_id}"), false, cx);
+    }
+
     fn export_session(&mut self, session_id: String, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let rt = self.rt.clone();
@@ -6894,20 +6899,24 @@ impl TukaApp {
                 );
             }
             let edit_sid = item.id.clone();
+            let copy_sid = item.id.clone();
             let export_sid = item.id.clone();
             let delete_sid = item.id.clone();
             let app = cx.weak_entity();
             let edit_app = app.clone();
+            let copy_app = app.clone();
             let export_app = app.clone();
             let session_title = item.title.clone();
             let context_menu = move |menu: PopupMenu,
                                      _: &mut Window,
                                      _: &mut Context<PopupMenu>| {
                 let rename = edit_app.clone();
+                let copy = copy_app.clone();
                 let export = export_app.clone();
                 let delete = app.clone();
                 let rename_sid = edit_sid.clone();
                 let rename_title = session_title.clone();
+                let copy_sid = copy_sid.clone();
                 let export_sid = export_sid.clone();
                 let delete_sid = delete_sid.clone();
                 menu.item(
@@ -6921,6 +6930,15 @@ impl TukaApp {
                                     window,
                                     cx,
                                 )
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("复制会话 ID")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            let _ = copy.update(cx, |this, cx| {
+                                this.copy_session_id(copy_sid.clone(), cx)
                             });
                         }),
                 )
