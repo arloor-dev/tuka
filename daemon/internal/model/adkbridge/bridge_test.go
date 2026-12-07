@@ -155,10 +155,11 @@ func TestBridgeRetractsFailedAttemptBeforeRetry(t *testing.T) {
 func TestBridgeProjectsHostedToolStatusAsTransientPartial(t *testing.T) {
 	backend := &recordingBackend{events: []tukemodel.StreamEvent{
 		{Type: tukemodel.EventResponseStart, ResponseID: "resp-search", Model: "gpt-test"},
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: ""},
 		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
 			Name: "web_search", CallID: "ws-1", Status: "searching",
 		}},
-		{Type: tukemodel.EventTextStart},
 		{Type: tukemodel.EventTextDelta, Delta: "answer"},
 		{Type: tukemodel.EventTextEnd},
 		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
@@ -182,6 +183,101 @@ func TestBridgeProjectsHostedToolStatusAsTransientPartial(t *testing.T) {
 	}
 	if responses[2].Partial || len(responses[2].Content.Parts) != 1 || responses[2].Content.Parts[0].Text != "answer" {
 		t.Fatalf("final response = %#v", responses[2])
+	}
+	stored, ok := responses[2].CustomMetadata[contracts.HostedToolStatusesMetadataKey].([]map[string]any)
+	if !ok || len(stored) != 1 || stored[0]["call_id"] != "ws-1" || stored[0]["part_index"] != 0 {
+		t.Fatalf("stored hosted tool statuses = %#v", responses[2].CustomMetadata[contracts.HostedToolStatusesMetadataKey])
+	}
+}
+
+func TestBridgePreservesOpenTextAcrossHostedToolStatuses(t *testing.T) {
+	const first = "See [the "
+	const second = "source](https://example.com/source).\n\n```go\nfmt."
+	const third = "Println(42)\n```\n"
+	const citationEnd = int64(len("See [the source](https://example.com/source)"))
+	backend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventResponseStart, ResponseID: "resp-grounded"},
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: first},
+		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+			Name: "web_search", CallID: "ws-link", Status: "completed",
+		}},
+		{Type: tukemodel.EventTextDelta, Delta: second},
+		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+			Name: "web_search", CallID: "ws-code", Status: "completed",
+		}},
+		{Type: tukemodel.EventTextDelta, Delta: third},
+		{Type: tukemodel.EventTextEnd},
+		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}, Citations: []tukemodel.Citation{{
+			StartIndex: 0, EndIndex: citationEnd, URL: "https://example.com/source",
+		}}},
+	}}
+	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
+	var final *adkmodel.LLMResponse
+	for response, err := range bridge.GenerateContent(context.Background(), &adkmodel.LLMRequest{}, true) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !response.Partial {
+			final = response
+		}
+	}
+	if final == nil || len(final.Content.Parts) != 1 || final.Content.Parts[0].Text != first+second+third {
+		t.Fatalf("final response = %#v", final)
+	}
+	if final.CitationMetadata == nil || len(final.CitationMetadata.Citations) != 1 ||
+		final.CitationMetadata.Citations[0].StartIndex != 0 || final.CitationMetadata.Citations[0].EndIndex != int32(citationEnd) {
+		t.Fatalf("citation metadata = %#v", final.CitationMetadata)
+	}
+	stored, ok := final.CustomMetadata[contracts.HostedToolStatusesMetadataKey].([]map[string]any)
+	if !ok || len(stored) != 2 ||
+		stored[0]["call_id"] != "ws-link" || stored[0]["part_index"] != 1 ||
+		stored[1]["call_id"] != "ws-code" || stored[1]["part_index"] != 1 {
+		t.Fatalf("stored hosted tool statuses = %#v", stored)
+	}
+}
+
+func TestBridgePersistsOrderedHostedToolStatusesRelativeToProse(t *testing.T) {
+	backend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventResponseStart, ResponseID: "resp-interleaved", Model: "gpt-test"},
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: "先联网查询。"},
+		{Type: tukemodel.EventTextEnd},
+		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+			Name: "web_search", CallID: "ws-mid", Status: "searching",
+		}},
+		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+			Name: "web_search", CallID: "ws-mid", Status: "completed",
+		}},
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: "结果如下。"},
+		{Type: tukemodel.EventTextEnd},
+		{Type: tukemodel.EventHostedToolStatus, HostedTool: &tukemodel.HostedToolStatus{
+			Name: "web_search", CallID: "ws-tail", Status: "completed",
+		}},
+		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	}}
+	bridge := &Bridge{Backend: backend, DefaultModel: "gpt-test"}
+
+	var final *adkmodel.LLMResponse
+	for response, err := range bridge.GenerateContent(context.Background(), &adkmodel.LLMRequest{}, true) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !response.Partial {
+			final = response
+		}
+	}
+	if final == nil || len(final.Content.Parts) != 2 ||
+		final.Content.Parts[0].Text != "先联网查询。" ||
+		final.Content.Parts[1].Text != "结果如下。" {
+		t.Fatalf("final parts = %#v", final)
+	}
+	stored, ok := final.CustomMetadata[contracts.HostedToolStatusesMetadataKey].([]map[string]any)
+	if !ok || len(stored) != 2 ||
+		stored[0]["call_id"] != "ws-mid" || stored[0]["status"] != "completed" || stored[0]["part_index"] != 1 ||
+		stored[1]["call_id"] != "ws-tail" || stored[1]["status"] != "completed" || stored[1]["part_index"] != 2 {
+		t.Fatalf("stored hosted tool statuses = %#v", final.CustomMetadata[contracts.HostedToolStatusesMetadataKey])
 	}
 }
 

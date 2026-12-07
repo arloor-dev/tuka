@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -130,6 +131,7 @@ func (p *projector) project(event *session.Event) EventView {
 	if event.ErrorCode != "" || event.ErrorMessage != "" {
 		view.Error = &ErrorView{Code: event.ErrorCode, Message: event.ErrorMessage}
 	}
+	var orderedHosted []positionedHostedToolStatus
 	if event.CustomMetadata != nil {
 		view.Reset, _ = event.CustomMetadata[contracts.StreamResetMetadataKey].(bool)
 		if raw, ok := event.CustomMetadata[contracts.HostedToolStatusMetadataKey].(map[string]any); ok {
@@ -142,13 +144,27 @@ func (p *projector) project(event *session.Event) EventView {
 				})
 			}
 		}
+		orderedHosted = extractOrderedHostedToolStatuses(event.CustomMetadata[contracts.HostedToolStatusesMetadataKey])
 	}
 	if p.restoreHostedSearches && !event.Partial {
-		explicitParts := view.Parts
 		for _, search := range adkbridge.StoredWebSearchStatuses(event.Content) {
-			if slices.ContainsFunc(explicitParts, func(part EventPart) bool {
+			var existing *EventPart
+			if index := slices.IndexFunc(view.Parts, func(part EventPart) bool {
 				return part.Type == "hosted_tool_status" && part.Name == search.Name && part.CallID == search.CallID
-			}) {
+			}); index >= 0 {
+				existing = &view.Parts[index]
+			} else if index := slices.IndexFunc(orderedHosted, func(item positionedHostedToolStatus) bool {
+				return item.part.Name == search.Name && item.part.CallID == search.CallID
+			}); index >= 0 {
+				existing = &orderedHosted[index].part
+			}
+			if existing != nil {
+				if existing.Status == "searching" || existing.Status == "in_progress" {
+					switch search.Status {
+					case "completed", "succeeded", "success", "failed", "error", "incomplete", "expired", "cancelled", "canceled":
+						existing.Status = search.Status
+					}
+				}
 				continue
 			}
 			view.Parts = append(view.Parts, EventPart{
@@ -156,11 +172,16 @@ func (p *projector) project(event *session.Event) EventView {
 			})
 		}
 	}
-	hasResponsePart := len(view.Parts) > 0
+	hasResponsePart := len(view.Parts) > 0 || len(orderedHosted) > 0
 	citationRenderer := newCitationMarkdownRenderer(event.CitationMetadata, event.Content)
 	var visibleTextOffset int32
 	if event.Content != nil {
-		for _, part := range event.Content.Parts {
+		for partIdx, part := range event.Content.Parts {
+			for _, item := range orderedHosted {
+				if item.partIndex == partIdx {
+					view.Parts = append(view.Parts, item.part)
+				}
+			}
 			if part == nil {
 				continue
 			}
@@ -207,6 +228,15 @@ func (p *projector) project(event *session.Event) EventView {
 			}
 		}
 	}
+	contentLen := 0
+	if event.Content != nil {
+		contentLen = len(event.Content.Parts)
+	}
+	for _, item := range orderedHosted {
+		if item.partIndex >= contentLen {
+			view.Parts = append(view.Parts, item.part)
+		}
+	}
 	if usage := event.UsageMetadata; usage != nil {
 		view.Usage = &UsageView{
 			InputTokens: usage.PromptTokenCount, OutputTokens: usage.CandidatesTokenCount,
@@ -224,6 +254,69 @@ func (p *projector) project(event *session.Event) EventView {
 		}
 	}
 	return view
+}
+
+type positionedHostedToolStatus struct {
+	part      EventPart
+	partIndex int
+}
+
+func extractOrderedHostedToolStatuses(raw any) []positionedHostedToolStatus {
+	if raw == nil {
+		return nil
+	}
+	var entries []map[string]any
+	switch typed := raw.(type) {
+	case []map[string]any:
+		entries = typed
+	case []any:
+		entries = make([]map[string]any, 0, len(typed))
+		for _, item := range typed {
+			if m, ok := item.(map[string]any); ok {
+				entries = append(entries, m)
+			}
+		}
+	default:
+		return nil
+	}
+	out := make([]positionedHostedToolStatus, 0, len(entries))
+	for _, entry := range entries {
+		name, _ := entry["name"].(string)
+		callID, _ := entry["call_id"].(string)
+		status, _ := entry["status"].(string)
+		if name == "" || callID == "" || status == "" {
+			continue
+		}
+		partIndex := parseMetadataInt(entry["part_index"])
+		if partIndex < 0 {
+			partIndex = 0
+		}
+		out = append(out, positionedHostedToolStatus{
+			part: EventPart{
+				Type: "hosted_tool_status", Name: name, CallID: callID, Status: status,
+			},
+			partIndex: partIndex,
+		})
+	}
+	return out
+}
+
+func parseMetadataInt(raw any) int {
+	switch v := raw.(type) {
+	case int:
+		return v
+	case int32:
+		return int(v)
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+	}
+	return 0
 }
 
 type citationMarkdownItem struct {

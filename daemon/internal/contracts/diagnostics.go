@@ -18,6 +18,11 @@ const StreamResetMetadataKey = "tuke.stream.reset"
 // reconnects.
 const HostedToolStatusMetadataKey = "tuke.hosted_tool.status"
 
+// HostedToolStatusesMetadataKey carries ordered display-only hosted-tool
+// lifecycle records persisted on canonical model responses, each anchored to
+// the Content.Parts index (`part_index`) at which it first occurred.
+const HostedToolStatusesMetadataKey = "tuke.hosted_tool.statuses"
+
 // LLMCallDiagnostics carries non-fatal provider protocol anomalies observed
 // while decoding one model call. Keys are stable, low-cardinality anomaly
 // codes suitable for logs, spans, and metrics.

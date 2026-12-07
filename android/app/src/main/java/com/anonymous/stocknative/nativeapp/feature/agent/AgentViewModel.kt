@@ -2281,6 +2281,14 @@ private fun sameResponse(current: AgentEvent, incoming: AgentEvent): Boolean {
     return true
 }
 
+private fun matchesHostedToolStatus(part: AgentPart, status: AgentPart): Boolean {
+    if (!part.isHostedToolStatus) return false
+    if (!part.callId.isNullOrEmpty() || !status.callId.isNullOrEmpty()) {
+        return part.callId == status.callId
+    }
+    return part.name == status.name
+}
+
 private fun mergeParts(current: List<AgentPart>, incoming: List<AgentPart>): List<AgentPart> {
     val parts = current.toMutableList()
 
@@ -2324,7 +2332,7 @@ private fun mergeParts(current: List<AgentPart>, incoming: List<AgentPart>): Lis
         }
         if (part.isHostedToolStatus) {
             val hostedToolIndex = parts.indexOfLast {
-                it.isHostedToolStatus && it.name == part.name
+                matchesHostedToolStatus(it, part)
             }
             if (hostedToolIndex >= 0) {
                 parts[hostedToolIndex] = part
@@ -2364,7 +2372,7 @@ private fun aggregateTurnParts(parts: List<AgentPart>): List<AgentPart> {
         when {
             part.isThinking -> thinkingText.append(part.text.orEmpty())
             part.isHostedToolStatus -> {
-                val index = hostedStatuses.indexOfFirst { it.name == part.name }
+                val index = hostedStatuses.indexOfFirst { matchesHostedToolStatus(it, part) }
                 if (index >= 0) hostedStatuses[index] = part else hostedStatuses += part
             }
             part.isToolCall -> toolCalls += part
@@ -2392,9 +2400,9 @@ private fun normalizeCompletedEvent(event: AgentEvent): AgentEvent {
 private fun completeResponseEvent(current: AgentEvent, incoming: AgentEvent): AgentEvent {
     val parts = incoming.parts.toMutableList()
     current.parts.filter { it.isHostedToolStatus }.forEach { status ->
-        val completed = status.copy(status = "completed")
-        val index = parts.indexOfFirst { it.isHostedToolStatus && it.name == status.name }
-        if (index >= 0) parts[index] = completed else parts += completed
+        if (parts.none { matchesHostedToolStatus(it, status) }) {
+            parts += status.copy(status = "completed")
+        }
     }
     return normalizeCompletedEvent(incoming.copy(id = current.id, parts = parts))
 }

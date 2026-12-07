@@ -311,18 +311,17 @@ class AgentEventMergeTest {
             ),
         )
 
-        val collapsed = mergeIncomingEvent(listOf(inProgress), searching)
-        val events = listOf(separator, nextActivity).fold(collapsed) { current, incoming ->
+        val started = mergeIncomingEvent(listOf(inProgress), searching)
+        val events = listOf(separator, nextActivity).fold(started) { current, incoming ->
             mergeIncomingEvent(current, incoming)
         }
 
         assertEquals(1, events.size)
-        assertEquals(3, events.single().parts.size)
-        assertEquals("第一次思考，第二次思考第三次思考", events.single().parts[0].text)
-        assertTrue(events.single().parts[1].isHostedToolStatus)
-        assertEquals("ws-3", events.single().parts[1].callId)
-        assertEquals("in_progress", events.single().parts[1].status)
-        assertEquals("正文", events.single().parts[2].text)
+        val parts = events.single().parts
+        assertEquals(5, parts.size)
+        assertEquals("第一次思考，第二次思考第三次思考", parts.first().text)
+        assertEquals(listOf("ws-1", "ws-2", "ws-3"), parts.filter { it.isHostedToolStatus }.map { it.callId })
+        assertEquals("正文", parts.last().text)
     }
 
     @Test
@@ -446,6 +445,40 @@ class AgentEventMergeTest {
         assertEquals("completed", event.parts[1].status)
         assertEquals("call-1", event.parts[2].callId)
         assertEquals("第一段正文。第二段正文。", event.parts[3].text)
+    }
+
+    @Test
+    fun `completed response preserves canonical failures and completes only missing calls`() {
+        val failed = AgentPart(type = "hosted_tool_status", name = "web_search", callId = "ws-1", status = "failed")
+        val cancelled = failed.copy(callId = "ws-2", status = "cancelled")
+        val missing = failed.copy(callId = "ws-3", status = "in_progress")
+        val preview = assistantEvent(
+            id = "preview",
+            responseId = "r-1",
+            partial = true,
+            parts = listOf(failed.copy(status = "searching"), cancelled.copy(status = "searching"), missing),
+        )
+        val canonical = assistantEvent(id = "canonical", responseId = "r-1", parts = listOf(failed, cancelled))
+
+        val completed = mergeIncomingEvent(listOf(preview), canonical).single()
+
+        assertEquals(listOf(failed, cancelled, missing.copy(status = "completed")), completed.parts)
+    }
+
+    @Test
+    fun `completed response matches legacy statuses without call ids by name`() {
+        val failed = AgentPart(type = "hosted_tool_status", name = "web_search", status = "failed")
+        val preview = assistantEvent(
+            id = "preview",
+            responseId = "r-1",
+            partial = true,
+            parts = listOf(failed.copy(status = "searching")),
+        )
+        val canonical = assistantEvent(id = "canonical", responseId = "r-1", parts = listOf(failed))
+
+        val completed = mergeIncomingEvent(listOf(preview), canonical).single()
+
+        assertEquals(listOf(failed), completed.parts)
     }
 
     @Test

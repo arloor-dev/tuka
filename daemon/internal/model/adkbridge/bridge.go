@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -215,6 +216,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "hosted_tool_status omitted required fields", nil))
 					return
 				}
+				content.addHostedTool(*event.HostedTool)
 				if stream {
 					partialEmitted = true
 					metadata := responseMetadata(stableResponseID, responseModel)
@@ -318,6 +320,12 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 						anomalies[code] = count
 					}
 					metadata[contracts.ProtocolAnomaliesMetadataKey] = anomalies
+				}
+				if hostedStatuses := content.hostedToolMetadata(); len(hostedStatuses) > 0 {
+					if metadata == nil {
+						metadata = make(map[string]any, 1)
+					}
+					metadata[contracts.HostedToolStatusesMetadataKey] = hostedStatuses
 				}
 				finalResponse := &model.LLMResponse{
 					Content:          &genai.Content{Role: genai.RoleModel, Parts: content.parts()},
@@ -505,25 +513,28 @@ const (
 	responsePartThinking responsePartKind = iota
 	responsePartText
 	responsePartToolCall
+	responsePartHostedTool
 )
 
 type responsePart struct {
-	kind      responsePartKind
-	text      strings.Builder
-	call      *genai.FunctionCall
-	safe      bool
-	signature []byte
+	kind       responsePartKind
+	text       strings.Builder
+	call       *genai.FunctionCall
+	hostedTool *tukemodel.HostedToolStatus
+	safe       bool
+	signature  []byte
 }
 
 type responseContentAccumulator struct {
-	segments  []responsePart
+	// Hosted tool insertions can move segments while a text builder is still open.
+	segments  []*responsePart
 	openIndex int
 	hasOpen   bool
 }
 
 func (a *responseContentAccumulator) start(kind responsePartKind, safe bool) {
 	a.closeOpen()
-	a.segments = append(a.segments, responsePart{kind: kind, safe: safe})
+	a.segments = append(a.segments, &responsePart{kind: kind, safe: safe})
 	a.openIndex = len(a.segments) - 1
 	a.hasOpen = true
 }
@@ -556,11 +567,68 @@ func (a *responseContentAccumulator) addToolCall(call tukemodel.ToolCall) error 
 		return fmt.Errorf("tool %q: arguments must be a JSON object", call.ID)
 	}
 	a.closeOpen()
-	a.segments = append(a.segments, responsePart{
+	a.segments = append(a.segments, &responsePart{
 		kind: responsePartToolCall,
 		call: &genai.FunctionCall{ID: call.ID, Name: call.Name, Args: arguments},
 	})
 	return nil
+}
+
+func (a *responseContentAccumulator) addHostedTool(status tukemodel.HostedToolStatus) {
+	for _, segment := range a.segments {
+		if segment.kind == responsePartHostedTool && segment.hostedTool != nil &&
+			segment.hostedTool.CallID == status.CallID && segment.hostedTool.Name == status.Name {
+			segment.hostedTool.Status = status.Status
+			return
+		}
+	}
+	segment := &responsePart{
+		kind:       responsePartHostedTool,
+		hostedTool: &status,
+	}
+	if a.hasOpen && a.segments[a.openIndex].kind == responsePartText {
+		// Keep Markdown and citation spans together across hosted tool updates.
+		if a.segments[a.openIndex].text.Len() == 0 {
+			a.segments = slices.Insert(a.segments, a.openIndex, segment)
+			a.openIndex++
+			return
+		}
+	} else {
+		a.closeOpen()
+	}
+	a.segments = append(a.segments, segment)
+}
+
+func (a *responseContentAccumulator) hostedToolMetadata() []map[string]any {
+	var out []map[string]any
+	partIdx := 0
+	for _, segment := range a.segments {
+		switch segment.kind {
+		case responsePartThinking:
+			if segment.text.Len() == 0 && len(segment.signature) == 0 {
+				continue
+			}
+			partIdx++
+		case responsePartText:
+			if segment.text.Len() > 0 {
+				partIdx++
+			}
+		case responsePartToolCall:
+			if segment.call != nil {
+				partIdx++
+			}
+		case responsePartHostedTool:
+			if segment.hostedTool != nil {
+				out = append(out, map[string]any{
+					"name":       segment.hostedTool.Name,
+					"call_id":    segment.hostedTool.CallID,
+					"status":     segment.hostedTool.Status,
+					"part_index": partIdx,
+				})
+			}
+		}
+	}
+	return out
 }
 
 func (a *responseContentAccumulator) attachSignature(signature []byte) {
@@ -570,25 +638,24 @@ func (a *responseContentAccumulator) attachSignature(signature []byte) {
 	// ADK deliberately carries ThoughtSignature on function calls through the
 	// tool loop, so prefer the first call. Text-only responses retain it on the
 	// first persisted part for the next user turn.
-	for index := range a.segments {
-		if a.segments[index].kind == responsePartToolCall {
-			a.segments[index].signature = append([]byte(nil), signature...)
+	for _, segment := range a.segments {
+		if segment.kind == responsePartToolCall {
+			segment.signature = append([]byte(nil), signature...)
 			return
 		}
 	}
-	for index := range a.segments {
-		if a.segments[index].text.Len() > 0 {
-			a.segments[index].signature = append([]byte(nil), signature...)
+	for _, segment := range a.segments {
+		if segment.text.Len() > 0 {
+			segment.signature = append([]byte(nil), signature...)
 			return
 		}
 	}
-	a.segments = append(a.segments, responsePart{kind: responsePartThinking, signature: append([]byte(nil), signature...)})
+	a.segments = append(a.segments, &responsePart{kind: responsePartThinking, signature: append([]byte(nil), signature...)})
 }
 
 func (a *responseContentAccumulator) parts() []*genai.Part {
 	parts := make([]*genai.Part, 0, len(a.segments))
-	for index := range a.segments {
-		segment := &a.segments[index]
+	for _, segment := range a.segments {
 		switch segment.kind {
 		case responsePartThinking:
 			if segment.text.Len() == 0 && len(segment.signature) == 0 {

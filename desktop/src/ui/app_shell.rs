@@ -2400,7 +2400,7 @@ impl TukaApp {
             project_id: None,
             session_id: Some(sid),
             model: None,
-            message: turn.markdown.raw_text().to_string(),
+            message: turn.user_text.clone(),
             images,
             files,
         };

@@ -937,6 +937,12 @@ export function assertToolExecutionFixtures(): void {
   }
 }
 
+function matchesHostedToolStatus(part: AgentPart, status: AgentPart): boolean {
+  if (part.type !== "hosted_tool_status") return false;
+  if (part.callId || status.callId) return part.callId === status.callId;
+  return part.name === status.name;
+}
+
 // responseId identifies one model call in the agent loop. Coalesce each call's
 // semantic lanes while keeping different response IDs as independent events.
 export function aggregateTurnParts(parts: AgentPart[]): AgentPart[] {
@@ -949,7 +955,9 @@ export function aggregateTurnParts(parts: AgentPart[]): AgentPart[] {
     if (part.type === "thinking") {
       thinkingText += part.text || "";
     } else if (part.type === "hosted_tool_status") {
-      const index = hostedStatuses.findIndex((item) => item.name === part.name);
+      const index = hostedStatuses.findIndex((item) =>
+        matchesHostedToolStatus(item, part)
+      );
       if (index >= 0) hostedStatuses[index] = part;
       else hostedStatuses.push(part);
     } else if (part.type === "tool_call") {
@@ -986,12 +994,9 @@ export function completeResponseEvent(
   for (const status of current.parts.filter(
     (part) => part.type === "hosted_tool_status"
   )) {
-    const existingIndex = parts.findIndex(
-      (part) => part.type === "hosted_tool_status" && part.name === status.name
-    );
-    const completedStatus = { ...status, status: "completed" };
-    if (existingIndex >= 0) parts[existingIndex] = completedStatus;
-    else parts.push(completedStatus);
+    if (!parts.some((part) => matchesHostedToolStatus(part, status))) {
+      parts.push({ ...status, status: "completed" });
+    }
   }
   return normalizeCompletedEvent({
     ...incoming,
@@ -1065,8 +1070,7 @@ export function mergePartialEvent(current: AgentEvent, delta: AgentEvent): Agent
 
     if (incoming.type === "hosted_tool_status") {
       const hostedToolIndex = lastPartIndex(
-        (part) =>
-          part.type === "hosted_tool_status" && part.name === incoming.name
+        (part) => matchesHostedToolStatus(part, incoming)
       );
       if (hostedToolIndex >= 0) {
         parts[hostedToolIndex] = { ...parts[hostedToolIndex], ...incoming };
@@ -1169,20 +1173,21 @@ export function assertHostedToolStatusFixtures(): void {
     ],
   });
   if (
-    merged.parts.length !== 2 ||
+    merged.parts.length !== 3 ||
     merged.parts[0]?.type !== "thinking" ||
     merged.parts[0]?.text !== "first thought second thought" ||
     merged.parts[1]?.type !== "hosted_tool_status" ||
-    merged.parts[1]?.callId !== "ws-2" ||
-    merged.parts[1]?.status !== "searching" ||
-    nextActivity.parts.length !== 3 ||
+    merged.parts[1]?.callId !== "ws-1" ||
+    merged.parts[2]?.callId !== "ws-2" ||
+    merged.parts[2]?.status !== "searching" ||
+    nextActivity.parts.length !== 5 ||
     nextActivity.parts[0]?.type !== "thinking" ||
     nextActivity.parts[0]?.text !==
       "first thought second thoughtthird thought" ||
     nextActivity.parts[1]?.type !== "hosted_tool_status" ||
-    nextActivity.parts[1]?.callId !== "ws-3" ||
-    nextActivity.parts[2]?.type !== "text" ||
-    nextActivity.parts[2]?.text !== "visible answer"
+    nextActivity.parts[3]?.callId !== "ws-3" ||
+    nextActivity.parts[4]?.type !== "text" ||
+    nextActivity.parts[4]?.text !== "visible answer"
   ) {
     throw new Error("Hosted tool status reconciliation invariant failed");
   }
@@ -1287,10 +1292,10 @@ export function assertHostedToolStatusFixtures(): void {
   });
   if (
     completed.parts.map((part) => part.type).join(",") !==
-      "thinking,hosted_tool_status,tool_call,text" ||
+      "thinking,hosted_tool_status,hosted_tool_status,hosted_tool_status,tool_call,text" ||
     completed.parts[0]?.text !== "canonical thought" ||
     completed.parts[1]?.status !== "completed" ||
-    completed.parts[3]?.text !== "first body second body"
+    completed.parts[5]?.text !== "first body second body"
   ) {
     throw new Error("Completed response type aggregation invariant failed");
   }

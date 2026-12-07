@@ -68,6 +68,17 @@ pub struct HostedToolStatusItem {
     pub status: String,
 }
 
+/// Ordered content segment within a single model response (`DisplayTurn`),
+/// preserving interleaved `thinking` / `hosted_tool_status` / `tool_call` / `text`
+/// ordering emitted by the provider and daemon projector.
+#[derive(Debug, Clone)]
+pub enum TurnSegment {
+    HostedTools(std::ops::Range<usize>),
+    Thinking(IncrementalMarkdownDoc),
+    ToolCalls(std::ops::Range<usize>),
+    Text(IncrementalMarkdownDoc),
+}
+
 #[derive(Debug, Clone)]
 pub struct DisplayTurn {
     pub key: String,
@@ -77,12 +88,14 @@ pub struct DisplayTurn {
     pub author: String,
     pub partial: bool,
     pub timestamp: String,
-    pub thinking: IncrementalMarkdownDoc,
-    pub markdown: IncrementalMarkdownDoc,
+    /// Plain text for user turns (user bubbles are rendered as selectable text, not Markdown).
+    pub user_text: String,
     pub images: Vec<ImageAttachmentView>,
     pub files: Vec<FileAttachmentView>,
     pub tool_calls: Vec<ToolCallItem>,
     pub hosted_tools: Vec<HostedToolStatusItem>,
+    /// Ordered segments within an assistant turn (single parsed representation for Markdown/thinking).
+    pub segments: Vec<TurnSegment>,
     pub usage: Option<UsageView>,
     pub error: Option<ErrorView>,
 }
@@ -97,12 +110,12 @@ impl DisplayTurn {
             author: event.author.clone(),
             partial: event.partial,
             timestamp: event.timestamp.clone(),
-            thinking: IncrementalMarkdownDoc::new(),
-            markdown: IncrementalMarkdownDoc::new(),
+            user_text: String::new(),
             images: Vec::new(),
             files: Vec::new(),
             tool_calls: Vec::new(),
             hosted_tools: Vec::new(),
+            segments: Vec::new(),
             usage: event.usage.clone(),
             error: event.error.clone(),
         }
@@ -110,6 +123,84 @@ impl DisplayTurn {
 
     pub fn thinking_key(&self, index: usize) -> String {
         format!("think:{}:{index}", self.invocation_id)
+    }
+
+    pub fn segment_thinking_key(&self, turn_idx: usize, seg_idx: usize) -> String {
+        if seg_idx == 0 {
+            self.thinking_key(turn_idx)
+        } else {
+            format!("think:{}:{turn_idx}:seg{seg_idx}", self.invocation_id)
+        }
+    }
+
+    pub fn segment_element_id(&self, turn_idx: usize, seg_idx: usize) -> String {
+        if seg_idx == 0 {
+            format!("turn:{turn_idx}:{}", self.key)
+        } else {
+            format!("turn:{turn_idx}:{}:seg{seg_idx}", self.key)
+        }
+    }
+
+    pub fn has_text(&self) -> bool {
+        if self.is_user() {
+            !self.user_text.is_empty()
+        } else {
+            self.segments
+                .iter()
+                .any(|seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().is_empty()))
+        }
+    }
+
+    pub fn has_thinking(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|seg| matches!(seg, TurnSegment::Thinking(doc) if !doc.raw_text().is_empty()))
+    }
+
+    #[cfg(test)]
+    pub fn raw_text(&self) -> String {
+        if self.is_user() {
+            return self.user_text.clone();
+        }
+        let mut out = String::new();
+        for seg in &self.segments {
+            if let TurnSegment::Text(doc) = seg {
+                out.push_str(doc.raw_text());
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub fn raw_thinking(&self) -> String {
+        let mut out = String::new();
+        for seg in &self.segments {
+            if let TurnSegment::Thinking(doc) = seg {
+                out.push_str(doc.raw_text());
+            }
+        }
+        out
+    }
+
+    /// Returns all visible prose across this turn's text segments for response-level copy.
+    pub fn full_response_text(&self) -> String {
+        if self.is_user() {
+            return self.user_text.clone();
+        }
+        let mut out = String::new();
+        for seg in &self.segments {
+            if let TurnSegment::Text(doc) = seg {
+                let text = doc.raw_text();
+                if text.is_empty() {
+                    continue;
+                }
+                if !out.is_empty() && !out.ends_with('\n') && !text.starts_with('\n') {
+                    out.push_str("\n\n");
+                }
+                out.push_str(text);
+            }
+        }
+        out
     }
 
     pub fn is_user(&self) -> bool {
@@ -285,10 +376,10 @@ impl SessionViewModel {
                 };
             }
             if turn.partial {
-                if !turn.markdown.raw_text().is_empty() {
+                if turn.has_text() {
                     return "正在撰写结论与代码说明…".into();
                 }
-                if !turn.thinking.raw_text().is_empty() {
+                if turn.has_thinking() {
                     return "正在推理与规划改动…".into();
                 }
             }
@@ -374,13 +465,38 @@ impl SessionViewModel {
         );
         canonical.partial = false;
 
-        let mut full_text = String::new();
-        let mut full_thinking = String::new();
+        enum PendingSegment {
+            HostedTools(std::ops::Range<usize>),
+            Thinking(String),
+            ToolCalls(std::ops::Range<usize>),
+            Text(String),
+        }
+
         let mut tool_results_inline = Vec::new();
+        let mut raw_segments: Vec<PendingSegment> = Vec::new();
+        let is_user = canonical.is_user();
         for part in &event.parts {
             match part.part_type.as_str() {
-                "thinking" => full_thinking.push_str(&part.text),
-                "text" => full_text.push_str(&part.text),
+                "thinking" => {
+                    if !is_user && !part.text.is_empty() {
+                        if let Some(PendingSegment::Thinking(buf)) = raw_segments.last_mut() {
+                            buf.push_str(&part.text);
+                        } else {
+                            raw_segments.push(PendingSegment::Thinking(part.text.clone()));
+                        }
+                    }
+                }
+                "text" => {
+                    if !part.text.is_empty() {
+                        if is_user {
+                            canonical.user_text.push_str(&part.text);
+                        } else if let Some(PendingSegment::Text(buf)) = raw_segments.last_mut() {
+                            buf.push_str(&part.text);
+                        } else {
+                            raw_segments.push(PendingSegment::Text(part.text.clone()));
+                        }
+                    }
+                }
                 "image" => canonical.images.push(ImageAttachmentView {
                     name: part.name.clone(),
                     mime_type: part.mime_type.clone(),
@@ -392,34 +508,66 @@ impl SessionViewModel {
                     mime_type: part.mime_type.clone(),
                     url: part.url.clone(),
                 }),
-                "tool_call" => canonical.tool_calls.push(ToolCallItem {
-                    invocation_id: event.invocation_id.clone(),
-                    call_id: part.call_id.clone(),
-                    name: part.name.clone(),
-                    args: part.args.clone(),
-                    result: None,
-                    completed: false,
-                }),
+                "tool_call" => {
+                    let tool_idx = canonical.tool_calls.len();
+                    canonical.tool_calls.push(ToolCallItem {
+                        invocation_id: event.invocation_id.clone(),
+                        call_id: part.call_id.clone(),
+                        name: part.name.clone(),
+                        args: part.args.clone(),
+                        result: None,
+                        completed: false,
+                    });
+                    if let Some(PendingSegment::ToolCalls(range)) = raw_segments.last_mut() {
+                        if range.end == tool_idx {
+                            range.end += 1;
+                        } else {
+                            raw_segments.push(PendingSegment::ToolCalls(tool_idx..tool_idx + 1));
+                        }
+                    } else {
+                        raw_segments.push(PendingSegment::ToolCalls(tool_idx..tool_idx + 1));
+                    }
+                }
                 "tool_result" => tool_results_inline.push(part.clone()),
-                "hosted_tool_status" => upsert_hosted_tool(&mut canonical.hosted_tools, part),
+                "hosted_tool_status" => {
+                    let prev_len = canonical.hosted_tools.len();
+                    upsert_hosted_tool(&mut canonical.hosted_tools, part);
+                    if canonical.hosted_tools.len() > prev_len {
+                        if let Some(PendingSegment::HostedTools(range)) = raw_segments.last_mut() {
+                            if range.end == prev_len {
+                                range.end += 1;
+                            } else {
+                                raw_segments
+                                    .push(PendingSegment::HostedTools(prev_len..prev_len + 1));
+                            }
+                        } else {
+                            raw_segments.push(PendingSegment::HostedTools(prev_len..prev_len + 1));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
-        if !full_text.is_empty() {
-            canonical.markdown.replace_all(&full_text);
-        }
-
-        canonical.thinking.replace_all(&full_thinking);
+        canonical.segments = raw_segments
+            .into_iter()
+            .map(|seg| match seg {
+                PendingSegment::HostedTools(range) => TurnSegment::HostedTools(range),
+                PendingSegment::Thinking(text) => {
+                    TurnSegment::Thinking(IncrementalMarkdownDoc::from_complete(&text))
+                }
+                PendingSegment::ToolCalls(range) => TurnSegment::ToolCalls(range),
+                PendingSegment::Text(text) => {
+                    TurnSegment::Text(IncrementalMarkdownDoc::from_complete(&text))
+                }
+            })
+            .collect();
 
         // Replace matching partial preview in place if present.
         if let Some(prev_idx) = self.partial_by_response.remove(&resp_key) {
             if prev_idx < self.turns.len() && self.turns[prev_idx].partial {
-                // Preserve hosted tool completion indicators from live stream if canonical omitted them.
-                if canonical.hosted_tools.is_empty()
-                    && !self.turns[prev_idx].hosted_tools.is_empty()
-                {
-                    canonical.hosted_tools = self.turns[prev_idx].hosted_tools.clone();
-                }
+                // Preserve hosted tool completion indicators and their streamed
+                // position relative to prose when canonical omits them.
+                reconcile_hosted_tool_segments(&mut canonical, &self.turns[prev_idx]);
                 self.turns[prev_idx] = canonical;
                 self.register_turn_tools(prev_idx);
                 if !tool_results_inline.is_empty() {
@@ -429,8 +577,8 @@ impl SessionViewModel {
             }
         }
 
-        let has_visible = !canonical.thinking.raw_text().is_empty()
-            || !canonical.markdown.raw_text().is_empty()
+        let has_visible = canonical.has_thinking()
+            || canonical.has_text()
             || !canonical.images.is_empty()
             || !canonical.files.is_empty()
             || !canonical.tool_calls.is_empty()
@@ -573,21 +721,180 @@ fn response_identity(event: &EventView) -> String {
 }
 
 fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
+    let is_user = turn.is_user();
     for part in parts {
         match part.part_type.as_str() {
-            "thinking" => turn.thinking.push_delta(&part.text),
-            "text" => turn.markdown.push_delta(&part.text),
-            "hosted_tool_status" => upsert_hosted_tool(&mut turn.hosted_tools, part),
-            "tool_call" => turn.tool_calls.push(ToolCallItem {
-                invocation_id: turn.invocation_id.clone(),
-                call_id: part.call_id.clone(),
-                name: part.name.clone(),
-                args: part.args.clone(),
-                result: None,
-                completed: false,
-            }),
+            "thinking" => {
+                if !is_user && !part.text.is_empty() {
+                    if let Some(TurnSegment::Thinking(doc)) = turn.segments.last_mut() {
+                        doc.push_delta(&part.text);
+                    } else {
+                        let mut doc = IncrementalMarkdownDoc::new();
+                        doc.push_delta(&part.text);
+                        turn.segments.push(TurnSegment::Thinking(doc));
+                    }
+                }
+            }
+            "text" => {
+                if !part.text.is_empty() {
+                    if is_user {
+                        turn.user_text.push_str(&part.text);
+                    } else if let Some(doc) = open_streaming_text_segment(&mut turn.segments) {
+                        doc.push_delta(&part.text);
+                    } else {
+                        let mut doc = IncrementalMarkdownDoc::new();
+                        doc.push_delta(&part.text);
+                        turn.segments.push(TurnSegment::Text(doc));
+                    }
+                }
+            }
+            "hosted_tool_status" => {
+                let prev_len = turn.hosted_tools.len();
+                upsert_hosted_tool(&mut turn.hosted_tools, part);
+                if turn.hosted_tools.len() > prev_len {
+                    if let Some(TurnSegment::HostedTools(range)) = turn.segments.last_mut() {
+                        if range.end == prev_len {
+                            range.end += 1;
+                        } else {
+                            turn.segments
+                                .push(TurnSegment::HostedTools(prev_len..prev_len + 1));
+                        }
+                    } else {
+                        turn.segments
+                            .push(TurnSegment::HostedTools(prev_len..prev_len + 1));
+                    }
+                }
+            }
+            "tool_call" => {
+                let tool_idx = turn.tool_calls.len();
+                turn.tool_calls.push(ToolCallItem {
+                    invocation_id: turn.invocation_id.clone(),
+                    call_id: part.call_id.clone(),
+                    name: part.name.clone(),
+                    args: part.args.clone(),
+                    result: None,
+                    completed: false,
+                });
+                if let Some(TurnSegment::ToolCalls(range)) = turn.segments.last_mut() {
+                    if range.end == tool_idx {
+                        range.end += 1;
+                    } else {
+                        turn.segments
+                            .push(TurnSegment::ToolCalls(tool_idx..tool_idx + 1));
+                    }
+                } else {
+                    turn.segments
+                        .push(TurnSegment::ToolCalls(tool_idx..tool_idx + 1));
+                }
+            }
             _ => {}
         }
+    }
+}
+
+/// Returns the currently open trailing `TurnSegment::Text`, ignoring any
+/// trailing `TurnSegment::HostedTools` updates so a hosted-tool status arriving
+/// mid-stream does not split an in-flight Markdown link or fenced code block
+/// (matching `adkbridge::responseContentAccumulator::addHostedTool`).
+fn open_streaming_text_segment(
+    segments: &mut [TurnSegment],
+) -> Option<&mut IncrementalMarkdownDoc> {
+    let idx = segments
+        .iter()
+        .rposition(|seg| !matches!(seg, TurnSegment::HostedTools(_)))?;
+    match &mut segments[idx] {
+        TurnSegment::Text(doc) => Some(doc),
+        _ => None,
+    }
+}
+
+fn reconcile_hosted_tool_segments(canonical: &mut DisplayTurn, prev: &DisplayTurn) {
+    if !canonical.hosted_tools.is_empty() || prev.hosted_tools.is_empty() {
+        return;
+    }
+    canonical.hosted_tools = prev.hosted_tools.clone();
+
+    let mut prev_hosted_positions = Vec::new();
+    let mut thinking_before = 0usize;
+    let mut tools_before = 0usize;
+    let mut text_bytes_before = 0usize;
+    let mut saw_non_hosted = false;
+    for seg in &prev.segments {
+        match seg {
+            TurnSegment::HostedTools(range) if !range.is_empty() => {
+                prev_hosted_positions.push((
+                    range.clone(),
+                    saw_non_hosted,
+                    thinking_before,
+                    tools_before,
+                    text_bytes_before,
+                ));
+            }
+            TurnSegment::Thinking(doc) if !doc.raw_text().is_empty() => {
+                thinking_before += 1;
+                saw_non_hosted = true;
+            }
+            TurnSegment::ToolCalls(range) if !range.is_empty() => {
+                tools_before += range.len();
+                saw_non_hosted = true;
+            }
+            TurnSegment::Text(doc) if !doc.raw_text().is_empty() => {
+                text_bytes_before += doc.raw_text().len();
+                saw_non_hosted = true;
+            }
+            _ => {}
+        }
+    }
+
+    if prev_hosted_positions.is_empty() {
+        canonical
+            .segments
+            .insert(0, TurnSegment::HostedTools(0..canonical.hosted_tools.len()));
+        return;
+    }
+
+    let mut leading_inserted = 0usize;
+    for (range, saw_non_hosted, want_thinking, want_tools, want_text_bytes) in prev_hosted_positions
+    {
+        if !saw_non_hosted {
+            canonical
+                .segments
+                .insert(leading_inserted, TurnSegment::HostedTools(range));
+            leading_inserted += 1;
+            continue;
+        }
+        // Insert only at whole segment boundaries so we never split inside a Markdown
+        // link, fenced code block, or citation-rewritten paragraph.
+        let mut cur_thinking = 0usize;
+        let mut cur_tools = 0usize;
+        let mut cur_text_bytes = 0usize;
+        let mut insert_at = canonical.segments.len();
+
+        for (idx, seg) in canonical.segments.iter().enumerate() {
+            if cur_thinking >= want_thinking
+                && cur_tools >= want_tools
+                && cur_text_bytes >= want_text_bytes
+            {
+                insert_at = idx;
+                break;
+            }
+            match seg {
+                TurnSegment::Thinking(doc) if !doc.raw_text().is_empty() => {
+                    cur_thinking += 1;
+                }
+                TurnSegment::ToolCalls(r) => {
+                    cur_tools += r.len();
+                }
+                TurnSegment::Text(doc) if !doc.raw_text().is_empty() => {
+                    cur_text_bytes += doc.raw_text().len();
+                }
+                _ => {}
+            }
+        }
+
+        canonical
+            .segments
+            .insert(insert_at, TurnSegment::HostedTools(range));
     }
 }
 
@@ -677,8 +984,8 @@ mod tests {
             ));
         }
         assert_eq!(vm.turns.len(), 1);
-        assert_eq!(vm.turns[0].thinking.raw_text(), "The user");
-        assert_eq!(vm.turns[0].markdown.raw_text(), "你好");
+        assert_eq!(vm.turns[0].raw_thinking(), "The user");
+        assert_eq!(vm.turns[0].raw_text(), "你好");
 
         vm.apply_event(&make_event(
             "e1",
@@ -701,7 +1008,7 @@ mod tests {
                 vec![text_part(text)],
             ));
         }
-        assert_eq!(vm.turns[0].markdown.raw_text(), "哈哈");
+        assert_eq!(vm.turns[0].raw_text(), "哈哈");
 
         let canonical = make_event(
             "e1",
@@ -725,8 +1032,8 @@ mod tests {
         ));
         assert_eq!(vm.turns.len(), 1);
         assert!(!vm.turns[0].partial);
-        assert_eq!(vm.turns[0].thinking.raw_text(), "完整思考");
-        assert_eq!(vm.turns[0].markdown.raw_text(), "完整回答");
+        assert_eq!(vm.turns[0].raw_thinking(), "完整思考");
+        assert_eq!(vm.turns[0].raw_text(), "完整回答");
     }
 
     #[test]
@@ -757,7 +1064,7 @@ mod tests {
             vec![text_part("失败草稿")],
         ));
         assert_eq!(live.turns.len(), 2);
-        assert_eq!(live.turns[1].markdown.raw_text(), "失败草稿");
+        assert_eq!(live.turns[1].raw_text(), "失败草稿");
 
         live.apply_event(&make_event(
             "r1",
@@ -832,8 +1139,8 @@ mod tests {
 
         assert_eq!(live.turns.len(), 2);
         assert!(!live.turns[1].partial);
-        assert_eq!(live.turns[1].thinking.raw_text(), "分析中");
-        assert_eq!(live.turns[1].markdown.raw_text(), "重新生成成功");
+        assert_eq!(live.turns[1].raw_thinking(), "分析中");
+        assert_eq!(live.turns[1].raw_text(), "重新生成成功");
         assert_eq!(live.turns[1].hosted_tools.len(), 1);
         assert_eq!(live.turns[1].hosted_tools[0].status, "completed");
 
@@ -847,14 +1154,8 @@ mod tests {
             &[user_ev, canonical],
         );
         assert_eq!(replay.turns.len(), live.turns.len());
-        assert_eq!(
-            replay.turns[1].markdown.raw_text(),
-            live.turns[1].markdown.raw_text()
-        );
-        assert_eq!(
-            replay.turns[1].thinking.raw_text(),
-            live.turns[1].thinking.raw_text()
-        );
+        assert_eq!(replay.turns[1].raw_text(), live.turns[1].raw_text());
+        assert_eq!(replay.turns[1].raw_thinking(), live.turns[1].raw_thinking());
     }
 
     #[test]
@@ -1140,5 +1441,314 @@ mod tests {
             vm.turns[0].tool_calls[1].result,
             Some(json!({"summary": "checked"}))
         );
+    }
+
+    #[test]
+    fn preserves_interleaved_text_thinking_and_tool_segments_for_streaming_and_canonical() {
+        let mut live = SessionViewModel::new("order-live");
+        live.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part("第一段上半"), text_part("部分。")],
+        ));
+        live.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "tool_call".into(),
+                name: "ask_user".into(),
+                call_id: "c-mid".into(),
+                ..text_part("")
+            }],
+        ));
+        live.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part("第二段正文。")],
+        ));
+        assert_eq!(live.turns[0].segments.len(), 3);
+        assert!(
+            matches!(&live.turns[0].segments[0], TurnSegment::Text(doc) if doc.raw_text() == "第一段上半部分。")
+        );
+        assert!(matches!(
+            &live.turns[0].segments[1],
+            TurnSegment::ToolCalls(range) if *range == (0..1)
+        ));
+        assert!(
+            matches!(&live.turns[0].segments[2], TurnSegment::Text(doc) if doc.raw_text() == "第二段正文。")
+        );
+
+        let canonical = make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            false,
+            false,
+            vec![
+                thinking_part("先核对来源。"),
+                text_part("第一段上半部分。"),
+                EventPart {
+                    part_type: "tool_call".into(),
+                    name: "ask_user".into(),
+                    call_id: "c-mid".into(),
+                    ..text_part("")
+                },
+                thinking_part("继续分析。"),
+                text_part("第二段正文。"),
+            ],
+        );
+        live.apply_event(&canonical);
+        assert_eq!(live.turns[0].segments.len(), 5);
+        assert!(
+            matches!(&live.turns[0].segments[0], TurnSegment::Thinking(doc) if doc.raw_text() == "先核对来源。")
+        );
+        assert!(
+            matches!(&live.turns[0].segments[1], TurnSegment::Text(doc) if doc.raw_text() == "第一段上半部分。")
+        );
+        assert!(matches!(
+            &live.turns[0].segments[2],
+            TurnSegment::ToolCalls(range) if *range == (0..1)
+        ));
+        assert!(
+            matches!(&live.turns[0].segments[3], TurnSegment::Thinking(doc) if doc.raw_text() == "继续分析。")
+        );
+        assert!(
+            matches!(&live.turns[0].segments[4], TurnSegment::Text(doc) if doc.raw_text() == "第二段正文。")
+        );
+        assert_eq!(
+            live.turns[0].full_response_text(),
+            "第一段上半部分。\n\n第二段正文。"
+        );
+    }
+
+    #[test]
+    fn preserves_streamed_hosted_tool_position_when_canonical_omits_it() {
+        // Case 1: hosted tool arrived AFTER streamed prose, final event omits hosted_tool_status.
+        let mut after_prose = SessionViewModel::new("hosted-after-prose");
+        after_prose.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part("我先联网核对一下。")],
+        ));
+        after_prose.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "hosted_tool_status".into(),
+                name: "web_search".into(),
+                call_id: "ws1".into(),
+                status: "completed".into(),
+                ..text_part("")
+            }],
+        ));
+        after_prose.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            false,
+            false,
+            vec![text_part("我先联网核对一下。")],
+        ));
+        assert_eq!(after_prose.turns[0].segments.len(), 2);
+        assert!(
+            matches!(&after_prose.turns[0].segments[0], TurnSegment::Text(doc) if doc.raw_text() == "我先联网核对一下。")
+        );
+        assert!(matches!(
+            &after_prose.turns[0].segments[1],
+            TurnSegment::HostedTools(range) if *range == (0..1)
+        ));
+
+        // Case 2: when canonical omits hosted_tool_status and merges text into one Markdown block
+        // (e.g., an older daemon), reconciliation inserts at a whole segment boundary instead of
+        // splitting inside a Markdown link or fenced code block.
+        let mut mid_markdown = SessionViewModel::new("hosted-mid-markdown");
+        mid_markdown.apply_event(&make_event(
+            "e2",
+            "R2",
+            "inv2",
+            "assistant",
+            true,
+            false,
+            vec![text_part("请查看 [文档")],
+        ));
+        mid_markdown.apply_event(&make_event(
+            "e2",
+            "R2",
+            "inv2",
+            "assistant",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "hosted_tool_status".into(),
+                name: "web_search".into(),
+                call_id: "ws2".into(),
+                status: "completed".into(),
+                ..text_part("")
+            }],
+        ));
+        mid_markdown.apply_event(&make_event(
+            "e2",
+            "R2",
+            "inv2",
+            "assistant",
+            true,
+            false,
+            vec![text_part("](https://example.com) 说明。")],
+        ));
+        mid_markdown.apply_event(&make_event(
+            "e2",
+            "R2",
+            "inv2",
+            "assistant",
+            false,
+            false,
+            vec![text_part("请查看 [文档](https://example.com) 说明。")],
+        ));
+        assert_eq!(mid_markdown.turns[0].segments.len(), 2);
+        assert!(
+            matches!(&mid_markdown.turns[0].segments[0], TurnSegment::Text(doc) if doc.raw_text() == "请查看 [文档](https://example.com) 说明。")
+        );
+        assert!(matches!(
+            &mid_markdown.turns[0].segments[1],
+            TurnSegment::HostedTools(range) if *range == (0..1)
+        ));
+
+        // Case 3: when canonical carries ordered hosted_tool_status parts (from updated daemon),
+        // both live completion and session reload preserve the exact segment sequence.
+        let canonical_ordered = make_event(
+            "e3",
+            "R3",
+            "inv3",
+            "assistant",
+            false,
+            false,
+            vec![
+                text_part("先搜索。"),
+                EventPart {
+                    part_type: "hosted_tool_status".into(),
+                    name: "web_search".into(),
+                    call_id: "ws3".into(),
+                    status: "completed".into(),
+                    ..text_part("")
+                },
+                text_part("搜索结果如下。"),
+            ],
+        );
+        let replayed = SessionViewModel::from_replay(
+            "hosted-ordered-replay".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            &[canonical_ordered],
+        );
+        assert_eq!(replayed.turns[0].segments.len(), 3);
+        assert!(
+            matches!(&replayed.turns[0].segments[0], TurnSegment::Text(doc) if doc.raw_text() == "先搜索。")
+        );
+        assert!(matches!(
+            &replayed.turns[0].segments[1],
+            TurnSegment::HostedTools(range) if *range == (0..1)
+        ));
+        assert!(
+            matches!(&replayed.turns[0].segments[2], TurnSegment::Text(doc) if doc.raw_text() == "搜索结果如下。")
+        );
+    }
+
+    #[test]
+    fn streaming_hosted_tool_status_does_not_split_open_text_segment() {
+        let mut vm = SessionViewModel::new("stream-hosted-mid-text");
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part("请查看 [文档")],
+        ));
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "hosted_tool_status".into(),
+                name: "web_search".into(),
+                call_id: "ws-mid".into(),
+                status: "searching".into(),
+                ..text_part("")
+            }],
+        ));
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part("](https://example.com)\n\n```rust\nfn main()")],
+        ));
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "hosted_tool_status".into(),
+                name: "web_search".into(),
+                call_id: "ws-mid".into(),
+                status: "completed".into(),
+                ..text_part("")
+            }],
+        ));
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part(" {}\n```")],
+        ));
+
+        assert_eq!(vm.turns.len(), 1);
+        assert_eq!(vm.turns[0].segments.len(), 2);
+        assert!(matches!(
+            &vm.turns[0].segments[0],
+            TurnSegment::Text(doc)
+                if doc.raw_text() == "请查看 [文档](https://example.com)\n\n```rust\nfn main() {}\n```"
+        ));
+        assert!(matches!(
+            &vm.turns[0].segments[1],
+            TurnSegment::HostedTools(range) if *range == (0..1)
+        ));
+        assert_eq!(vm.turns[0].hosted_tools[0].status, "completed");
     }
 }

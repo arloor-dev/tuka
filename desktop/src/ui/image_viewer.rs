@@ -1,6 +1,6 @@
 use crate::api::client::ApiClient;
 use crate::markdown::incremental::{IncrementalMarkdownDoc, InlineSpan, MdBlock};
-use crate::state::session_vm::SessionViewModel;
+use crate::state::session_vm::{SessionViewModel, TurnSegment};
 use crate::ui::a11y::{a11y_label, named_id};
 use crate::ui::markdown_view::workspace_file_url;
 use gpui::{
@@ -429,24 +429,29 @@ pub fn collect_conversation_images(
             continue;
         }
 
-        if !turn.thinking.raw_text().is_empty()
-            && expanded_thinking.contains(&turn.thinking_key(turn_idx))
-        {
-            out.extend(collect_markdown_images(
-                &format!("{turn_id}:thinkmd"),
-                &turn.thinking,
-                workspace_root,
-                api,
-            ));
-        }
-
-        if !turn.markdown.raw_text().is_empty() {
-            out.extend(collect_markdown_images(
-                &turn_id,
-                &turn.markdown,
-                workspace_root,
-                api,
-            ));
+        for (seg_idx, seg) in turn.segments.iter().enumerate() {
+            let seg_id = turn.segment_element_id(turn_idx, seg_idx);
+            match seg {
+                TurnSegment::Thinking(doc) => {
+                    if !doc.raw_text().is_empty()
+                        && expanded_thinking
+                            .contains(&turn.segment_thinking_key(turn_idx, seg_idx))
+                    {
+                        out.extend(collect_markdown_images(
+                            &format!("{seg_id}:thinkmd"),
+                            doc,
+                            workspace_root,
+                            api,
+                        ));
+                    }
+                }
+                TurnSegment::Text(doc) => {
+                    if !doc.raw_text().is_empty() {
+                        out.extend(collect_markdown_images(&seg_id, doc, workspace_root, api));
+                    }
+                }
+                TurnSegment::HostedTools(_) | TurnSegment::ToolCalls(_) => {}
+            }
         }
     }
     out
@@ -1260,5 +1265,57 @@ mod tests {
         assert_eq!(items[0].open_target.as_deref(), Some(raw_path));
         assert_eq!(items[1].title, "滚动后的会话列表");
         assert_eq!(items[1].open_target.as_deref(), Some(raw_path));
+    }
+
+    #[test]
+    fn conversation_gallery_keys_match_segmented_assistant_rendering() {
+        use serde_json::json;
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:18080".into(),
+            token: "tok".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let events = serde_json::from_value::<Vec<crate::api::types::EventView>>(json!([
+            {"id":"a1","invocationId":"run","author":"assistant","parts":[
+                {"type":"thinking","text":"先看第一张图 ![Think1](https://example.com/t1.png)"},
+                {"type":"text","text":"![Body1](https://example.com/b1.png)"},
+                {"type":"tool_call","callId":"c1","name":"Read"},
+                {"type":"thinking","text":"再看第二张图 ![Think2](https://example.com/t2.png)"},
+                {"type":"text","text":"![Body2](https://example.com/b2.png)"}
+            ]}
+        ]))
+        .unwrap();
+        let vm = SessionViewModel::from_replay(
+            "gallery-seg".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            &events,
+        );
+        let turn = &vm.turns[0];
+        let mut expanded = HashSet::new();
+        expanded.insert(turn.segment_thinking_key(0, 0));
+        expanded.insert(turn.segment_thinking_key(0, 3));
+
+        let items = collect_conversation_images(&vm, "", &api, &expanded);
+        assert_eq!(items.len(), 4);
+        assert!(items[0].key.starts_with(&format!(
+            "{}:thinkmd:",
+            turn.segment_element_id(0, 0)
+        )));
+        assert!(items[1].key.starts_with(&format!(
+            "{}:",
+            turn.segment_element_id(0, 1)
+        )));
+        assert!(items[2].key.starts_with(&format!(
+            "{}:thinkmd:",
+            turn.segment_element_id(0, 3)
+        )));
+        assert!(items[3].key.starts_with(&format!(
+            "{}:",
+            turn.segment_element_id(0, 4)
+        )));
     }
 }

@@ -1102,6 +1102,51 @@ func TestProjectorExposesHostedToolStatusWithResponseIdentity(t *testing.T) {
 	}
 }
 
+func TestProjectorUpgradesStoredSearchStatusesInPlace(t *testing.T) {
+	event := session.NewEvent(context.Background(), "invocation-search")
+	event.Author = "test_agent"
+	event.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+		{Text: "Checking sources."},
+		{
+			Text: "Here are the results.",
+			ThoughtSignature: []byte(`tuke-provider-continuation-v1:{"version":1,"provider":"grok","items":[
+				{"type":"web_search_call","id":"ws-new","status":"completed"},
+				{"type":"web_search_call","id":"ws-explicit","status":"completed"},
+				{"type":"web_search_call","id":"ws-mid","status":"failed"},
+				{"type":"web_search_call","id":"ws-tail","status":"searching"}
+			]}`),
+		},
+	}}
+	event.CustomMetadata = map[string]any{
+		contracts.HostedToolStatusMetadataKey: map[string]any{
+			"name": "web_search", "call_id": "ws-explicit", "status": "in_progress",
+		},
+		contracts.HostedToolStatusesMetadataKey: []map[string]any{
+			{"name": "web_search", "call_id": "ws-mid", "status": "searching", "part_index": 1},
+			{"name": "web_search", "call_id": "ws-tail", "status": "in_progress", "part_index": 2},
+		},
+	}
+	projection := newProjector()
+	projection.restoreHostedSearches = true
+	parts := projection.project(event).Parts
+	want := []EventPart{
+		{Type: "hosted_tool_status", Name: "web_search", CallID: "ws-explicit", Status: "completed"},
+		{Type: "hosted_tool_status", Name: "web_search", CallID: "ws-new", Status: "completed"},
+		{Type: "text", Text: "Checking sources."},
+		{Type: "hosted_tool_status", Name: "web_search", CallID: "ws-mid", Status: "failed"},
+		{Type: "text", Text: "Here are the results."},
+		{Type: "hosted_tool_status", Name: "web_search", CallID: "ws-tail", Status: "in_progress"},
+	}
+	if len(parts) != len(want) {
+		t.Fatalf("projected parts = %#v", parts)
+	}
+	for i, part := range parts {
+		if part != want[i] {
+			t.Errorf("part %d = %#v, want %#v", i, part, want[i])
+		}
+	}
+}
+
 func TestSessionHistoryRestoresStoredWebSearches(t *testing.T) {
 	server, sessions := testServer(t)
 	ctx := context.Background()
@@ -1160,6 +1205,60 @@ func TestSessionHistoryRestoresStoredWebSearches(t *testing.T) {
 	}
 	if parts[6].Type != "text" || parts[7].Name != "web_fetch" || parts[8].Name != "web_fetch" {
 		t.Fatalf("original parts = %#v", parts[6:])
+	}
+}
+
+func TestSessionHistoryPreservesOrderedHostedToolStatusesAcrossReload(t *testing.T) {
+	server, sessions := testServer(t)
+	ctx := context.Background()
+	created, err := sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuke", UserID: "test-user", SessionID: "ordered-hosted-searches",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := session.NewEvent(ctx, "invocation-ordered-search")
+	event.Author = "test_agent"
+	event.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+		{Text: "先核对来源。"},
+		{
+			Text: "核对完毕。",
+			ThoughtSignature: []byte(`tuke-provider-continuation-v1:{"version":1,"provider":"grok","items":[
+				{"type":"web_search_call","id":"ws-mid","status":"completed"}
+			]}`),
+		},
+	}}
+	event.CustomMetadata = map[string]any{
+		contracts.ResponseIDMetadataKey: "resp-ordered-search",
+		contracts.HostedToolStatusesMetadataKey: []map[string]any{
+			{"name": "web_search", "call_id": "ws-mid", "status": "completed", "part_index": 1},
+			{"name": "web_search", "call_id": "ws-tail", "status": "completed", "part_index": 2},
+		},
+	}
+	if err := sessions.AppendEvent(ctx, created.Session, event); err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/ordered-hosted-searches", nil)
+	setTestIdentity(request, "test-user")
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("history status = %d, body = %s", response.Code, response.Body)
+	}
+	var history struct{ Events []EventView }
+	if err := json.Unmarshal(response.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if len(history.Events) != 1 {
+		t.Fatalf("history events = %#v", history.Events)
+	}
+	parts := history.Events[0].Parts
+	if len(parts) != 4 ||
+		parts[0].Type != "text" || parts[0].Text != "先核对来源。" ||
+		parts[1].Type != "hosted_tool_status" || parts[1].CallID != "ws-mid" ||
+		parts[2].Type != "text" || parts[2].Text != "核对完毕。" ||
+		parts[3].Type != "hosted_tool_status" || parts[3].CallID != "ws-tail" {
+		t.Fatalf("reloaded ordered parts = %#v", parts)
 	}
 }
 

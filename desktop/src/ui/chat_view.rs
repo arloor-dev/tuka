@@ -1,6 +1,6 @@
 use crate::api::client::ApiClient;
 use crate::api::types::UsageView;
-use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem};
+use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem, TurnSegment};
 use crate::ui::a11y::{
     a11y_heading, a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id,
 };
@@ -146,68 +146,186 @@ pub fn clean_shell_preview(cmd: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActivitySegmentRef {
+    turn_idx: usize,
+    seg_idx: usize,
+}
+
 /// Activity can span model turns, but never crosses visible prose or a user message.
 #[derive(Debug, PartialEq, Eq)]
 enum TimelineItem {
-    Activity(std::ops::Range<usize>),
-    Thinking(std::ops::Range<usize>),
-    Turn(usize),
+    Activity(Vec<ActivitySegmentRef>),
+    Thinking(Vec<ActivitySegmentRef>),
+    UserTurn(usize),
+    AssistantBody {
+        turn_idx: usize,
+        seg_idx: usize,
+        is_last_text_in_turn: bool,
+        attach_error: bool,
+        attach_usage: bool,
+    },
+    AssistantError {
+        turn_idx: usize,
+        attach_usage: bool,
+    },
+    UsageFooter(usize),
+}
+
+fn flush_activity_segments(
+    items: &mut Vec<TimelineItem>,
+    pending: &mut Vec<ActivitySegmentRef>,
+    turns: &[DisplayTurn],
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let segments = std::mem::take(pending);
+    let has_tools = segments.iter().any(|seg_ref| {
+        matches!(
+            turns[seg_ref.turn_idx].segments.get(seg_ref.seg_idx),
+            Some(TurnSegment::ToolCalls(range)) if !range.is_empty()
+        ) || matches!(
+            turns[seg_ref.turn_idx].segments.get(seg_ref.seg_idx),
+            Some(TurnSegment::HostedTools(range)) if !range.is_empty()
+        )
+    });
+    if has_tools {
+        items.push(TimelineItem::Activity(segments));
+    } else {
+        items.push(TimelineItem::Thinking(segments));
+    }
 }
 
 fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
     let mut items = Vec::new();
-    let mut activity_start = None;
+    let mut pending = Vec::new();
     let mut has_usage = false;
     for (idx, turn) in turns.iter().enumerate() {
         if turn.is_user() {
-            items.push(TimelineItem::Turn(idx));
+            flush_activity_segments(&mut items, &mut pending, turns);
+            items.push(TimelineItem::UserTurn(idx));
             has_usage = false;
             continue;
         }
         has_usage |= turn.usage.as_ref().is_some_and(|u| u.total_tokens > 0);
-        if !turn.thinking.raw_text().is_empty()
-            || !turn.tool_calls.is_empty()
-            || !turn.hosted_tools.is_empty()
-        {
-            activity_start.get_or_insert(idx);
-        }
         let group_end = turns.get(idx + 1).is_none_or(DisplayTurn::is_user);
-        let has_body = !turn.markdown.raw_text().is_empty() || turn.error.is_some();
-        if has_body || group_end {
-            if let Some(start) = activity_start.take() {
-                let range = start..idx + 1;
-                if turns[range.clone()]
-                    .iter()
-                    .any(|turn| !turn.tool_calls.is_empty() || !turn.hosted_tools.is_empty())
-                {
-                    items.push(TimelineItem::Activity(range));
-                } else {
-                    items.push(TimelineItem::Thinking(range));
+        let last_seg_idx = turn.segments.len().checked_sub(1);
+        let last_text_seg_idx = turn.segments.iter().rposition(
+            |seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().is_empty()),
+        );
+        let mut emitted_body_at_tail = false;
+
+        for (seg_idx, seg) in turn.segments.iter().enumerate() {
+            match seg {
+                TurnSegment::HostedTools(range) if !range.is_empty() => {
+                    pending.push(ActivitySegmentRef {
+                        turn_idx: idx,
+                        seg_idx,
+                    });
+                    emitted_body_at_tail = false;
                 }
+                TurnSegment::Thinking(doc) if !doc.raw_text().is_empty() => {
+                    pending.push(ActivitySegmentRef {
+                        turn_idx: idx,
+                        seg_idx,
+                    });
+                    emitted_body_at_tail = false;
+                }
+                TurnSegment::ToolCalls(range) if !range.is_empty() => {
+                    pending.push(ActivitySegmentRef {
+                        turn_idx: idx,
+                        seg_idx,
+                    });
+                    emitted_body_at_tail = false;
+                }
+                TurnSegment::Text(doc) if !doc.raw_text().is_empty() => {
+                    flush_activity_segments(&mut items, &mut pending, turns);
+                    let is_last_seg = Some(seg_idx) == last_seg_idx;
+                    let is_last_text_in_turn = Some(seg_idx) == last_text_seg_idx;
+                    let attach_error = is_last_seg && turn.error.is_some();
+                    let attach_usage = group_end && is_last_seg && has_usage;
+                    items.push(TimelineItem::AssistantBody {
+                        turn_idx: idx,
+                        seg_idx,
+                        is_last_text_in_turn,
+                        attach_error,
+                        attach_usage,
+                    });
+                    emitted_body_at_tail = true;
+                }
+                _ => {}
             }
         }
-        if has_body || (group_end && has_usage) {
-            items.push(TimelineItem::Turn(idx));
+
+        let error_attached = emitted_body_at_tail && turn.error.is_some();
+        if turn.error.is_some() && !error_attached {
+            flush_activity_segments(&mut items, &mut pending, turns);
+            items.push(TimelineItem::AssistantError {
+                turn_idx: idx,
+                attach_usage: group_end && has_usage,
+            });
+            emitted_body_at_tail = true;
+        }
+
+        if group_end {
+            flush_activity_segments(&mut items, &mut pending, turns);
+            if has_usage && !emitted_body_at_tail {
+                items.push(TimelineItem::UsageFooter(idx));
+            }
         }
     }
     items
 }
 
-fn activity_range_running(
-    range: &std::ops::Range<usize>,
-    total_turns: usize,
+fn timeline_assistant_headers(items: &[TimelineItem]) -> Vec<bool> {
+    let mut flags = Vec::with_capacity(items.len());
+    let mut show_header = true;
+    for item in items {
+        match item {
+            TimelineItem::UserTurn(_) => {
+                flags.push(false);
+                show_header = true;
+            }
+            TimelineItem::UsageFooter(_) => {
+                flags.push(false);
+            }
+            _ => {
+                flags.push(show_header);
+                show_header = false;
+            }
+        }
+    }
+    flags
+}
+
+fn activity_segments_running(
+    segments: &[ActivitySegmentRef],
+    is_tail_timeline_item: bool,
     last_user_idx: Option<usize>,
     session_running: bool,
 ) -> (bool, bool) {
+    let first_turn_idx = segments.first().map_or(0, |s| s.turn_idx);
     let in_tail_assistant_turn =
-        session_running && last_user_idx.is_none_or(|user_idx| range.start > user_idx);
-    let is_tail_range = session_running && range.end == total_turns;
+        session_running && last_user_idx.is_none_or(|user_idx| first_turn_idx > user_idx);
+    let is_tail_range = session_running && is_tail_timeline_item && in_tail_assistant_turn;
     (in_tail_assistant_turn, is_tail_range)
 }
 
-fn activity_group_key(session_id: &str, first_idx: usize, turn: &DisplayTurn) -> String {
-    // Unlike DisplayTurn.key, the index and invocation survive partial -> canonical replacement.
-    format!("activity:{session_id}:{}:{first_idx}", turn.invocation_id)
+fn activity_group_key(session_id: &str, first: ActivitySegmentRef, turn: &DisplayTurn) -> String {
+    // Unlike DisplayTurn.key, the index, segment position, and invocation survive
+    // partial -> canonical replacement.
+    if first.seg_idx == 0 {
+        format!(
+            "activity:{session_id}:{}:{}",
+            turn.invocation_id, first.turn_idx
+        )
+    } else {
+        format!(
+            "activity:{session_id}:{}:{}:seg{}",
+            turn.invocation_id, first.turn_idx, first.seg_idx
+        )
+    }
 }
 
 fn activity_tool_label(name: &str) -> &str {
@@ -246,68 +364,90 @@ struct ActivitySummary {
 }
 
 impl ActivitySummary {
-    fn new(turns: &[DisplayTurn], running: bool) -> Self {
+    fn from_segments(
+        turns: &[DisplayTurn],
+        segments: &[ActivitySegmentRef],
+        running: bool,
+    ) -> Self {
         let mut summary = Self::default();
-        for turn in turns {
-            if !turn.thinking.raw_text().is_empty() {
-                summary.thinking += 1;
-                if running && turn.partial && summary.active.as_deref() != Some("等待你的回复")
-                {
-                    summary.active = Some("正在思考".into());
-                }
-            }
-            for tc in &turn.tool_calls {
-                let label = activity_tool_label(&tc.name);
-                if let Some((_, count)) = summary.counts.iter_mut().find(|(name, _)| name == label)
-                {
-                    *count += 1;
-                } else {
-                    summary.counts.push((label.into(), 1));
-                }
-                summary.failures += usize::from(tool_result_has_error(tc));
-                summary.stopped +=
-                    usize::from(tc.is_interrupted_result() || (!tc.completed && !running));
-                if !tc.completed && running {
-                    if tc.name == "ask_user" {
-                        summary.active = Some("等待你的回复".into());
-                    } else if summary.active.as_deref() != Some("等待你的回复") {
-                        let target = ["command", "path", "pattern", "name", "query"]
-                            .into_iter()
-                            .map(|key| arg_str(tc, key))
-                            .find(|target| !target.is_empty())
-                            .unwrap_or("");
-                        let preview: String = clean_shell_preview(target)
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .chars()
-                            .take(72)
-                            .collect();
-                        summary.active = Some(if preview.is_empty() {
-                            format!("正在{label}")
-                        } else {
-                            format!("正在{label} · {preview}")
-                        });
+        for &seg_ref in segments {
+            let turn = &turns[seg_ref.turn_idx];
+            let Some(seg) = turn.segments.get(seg_ref.seg_idx) else {
+                continue;
+            };
+            match seg {
+                TurnSegment::Thinking(doc) => {
+                    if !doc.raw_text().is_empty() {
+                        summary.thinking += 1;
+                        let is_streaming_tail =
+                            running && turn.partial && seg_ref.seg_idx + 1 == turn.segments.len();
+                        if is_streaming_tail && summary.active.as_deref() != Some("等待你的回复") {
+                            summary.active = Some("正在思考".into());
+                        }
                     }
                 }
-            }
-            for ht in &turn.hosted_tools {
-                let label = activity_tool_label(&ht.name);
-                if let Some((_, count)) = summary.counts.iter_mut().find(|(name, _)| name == label)
-                {
-                    *count += 1;
-                } else {
-                    summary.counts.push((label.into(), 1));
+                TurnSegment::ToolCalls(range) => {
+                    for tc in &turn.tool_calls[range.clone()] {
+                        let label = activity_tool_label(&tc.name);
+                        if let Some((_, count)) =
+                            summary.counts.iter_mut().find(|(name, _)| name == label)
+                        {
+                            *count += 1;
+                        } else {
+                            summary.counts.push((label.into(), 1));
+                        }
+                        summary.failures += usize::from(tool_result_has_error(tc));
+                        summary.stopped +=
+                            usize::from(tc.is_interrupted_result() || (!tc.completed && !running));
+                        if !tc.completed && running {
+                            if tc.name == "ask_user" {
+                                summary.active = Some("等待你的回复".into());
+                            } else if summary.active.as_deref() != Some("等待你的回复") {
+                                let target = ["command", "path", "pattern", "name", "query"]
+                                    .into_iter()
+                                    .map(|key| arg_str(tc, key))
+                                    .find(|target| !target.is_empty())
+                                    .unwrap_or("");
+                                let preview: String = clean_shell_preview(target)
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(72)
+                                    .collect();
+                                summary.active = Some(if preview.is_empty() {
+                                    format!("正在{label}")
+                                } else {
+                                    format!("正在{label} · {preview}")
+                                });
+                            }
+                        }
+                    }
                 }
-                let pending = matches!(ht.status.as_str(), "searching" | "in_progress");
-                if pending && running && summary.active.as_deref() != Some("等待你的回复") {
-                    summary.active = Some(format!("正在{label}"));
+                TurnSegment::HostedTools(range) => {
+                    for ht in &turn.hosted_tools[range.clone()] {
+                        let label = activity_tool_label(&ht.name);
+                        if let Some((_, count)) =
+                            summary.counts.iter_mut().find(|(name, _)| name == label)
+                        {
+                            *count += 1;
+                        } else {
+                            summary.counts.push((label.into(), 1));
+                        }
+                        let pending = matches!(ht.status.as_str(), "searching" | "in_progress");
+                        if pending && running && summary.active.as_deref() != Some("等待你的回复")
+                        {
+                            summary.active = Some(format!("正在{label}"));
+                        }
+                        summary.failures +=
+                            usize::from(matches!(ht.status.as_str(), "failed" | "error"));
+                        summary.stopped += usize::from(
+                            matches!(ht.status.as_str(), "cancelled" | "interrupted")
+                                || (pending && !running),
+                        );
+                    }
                 }
-                summary.failures += usize::from(matches!(ht.status.as_str(), "failed" | "error"));
-                summary.stopped += usize::from(
-                    matches!(ht.status.as_str(), "cancelled" | "interrupted")
-                        || (pending && !running),
-                );
+                TurnSegment::Text(_) => {}
             }
         }
         summary
@@ -375,18 +515,27 @@ pub fn render_chat_timeline(
         }
     }
     let last_user_idx = vm.turns.iter().rposition(DisplayTurn::is_user);
-    let mut show_header = true;
-    for item in timeline_items(&vm.turns) {
+    let items = timeline_items(&vm.turns);
+    let show_headers = timeline_assistant_headers(&items);
+    for (item_idx, item) in items.iter().enumerate() {
+        let show_header = show_headers[item_idx];
+        let is_tail_timeline_item = !items[item_idx + 1..]
+            .iter()
+            .any(|next| !matches!(next, TimelineItem::UsageFooter(_)));
         match item {
-            TimelineItem::Activity(range) => {
-                // Session-scoped and anchored to the first turn, so streaming new calls
+            TimelineItem::Activity(segments) => {
+                // Session-scoped and anchored to the first segment, so streaming new calls
                 // does not change the disclosure state or collide with another chat.
-                let (in_tail_assistant_turn, is_tail_range) =
-                    activity_range_running(&range, total_turns, last_user_idx, callbacks.running);
-                list = list.child(render_activity_group(
+                let (in_tail_assistant_turn, is_tail_range) = activity_segments_running(
+                    segments,
+                    is_tail_timeline_item,
+                    last_user_idx,
+                    callbacks.running,
+                );
+                let activity = render_activity_group(
                     &vm.session_id,
-                    range.start,
-                    &vm.turns[range.clone()],
+                    segments,
+                    &vm.turns,
                     in_tail_assistant_turn,
                     is_tail_range,
                     workspace_root,
@@ -395,18 +544,46 @@ pub fn render_chat_timeline(
                     expanded_tools,
                     callbacks,
                     cx,
-                ));
+                );
+                if show_header {
+                    let first_idx = segments[0].turn_idx;
+                    let header_id = format!("turn:{first_idx}:{}:heading", vm.turns[first_idx].key);
+                    list = list.child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .child(render_assistant_header(header_id, cx))
+                            .child(activity),
+                    );
+                } else {
+                    list = list.child(activity);
+                }
             }
-            TimelineItem::Thinking(range) => {
-                let running = callbacks.running && range.end == total_turns;
-                for idx in range {
-                    let turn = &vm.turns[idx];
-                    if !turn.thinking.raw_text().is_empty() {
-                        list = list.child(render_turn_activity(
-                            idx,
+            TimelineItem::Thinking(segments) => {
+                let (in_tail_assistant_turn, _) = activity_segments_running(
+                    segments,
+                    is_tail_timeline_item,
+                    last_user_idx,
+                    callbacks.running,
+                );
+                let mut group = v_flex().w_full().min_w_0().gap_2();
+                if show_header {
+                    let first_idx = segments[0].turn_idx;
+                    let header_id = format!("turn:{first_idx}:{}:heading", vm.turns[first_idx].key);
+                    group = group.child(render_assistant_header(header_id, cx));
+                }
+                for &seg_ref in segments {
+                    let turn = &vm.turns[seg_ref.turn_idx];
+                    if matches!(
+                        turn.segments.get(seg_ref.seg_idx),
+                        Some(TurnSegment::Thinking(doc)) if !doc.raw_text().is_empty()
+                    ) {
+                        group = group.child(render_turn_activity(
+                            seg_ref,
                             turn,
                             true,
-                            running,
+                            in_tail_assistant_turn,
                             workspace_root,
                             api,
                             expanded_thinking,
@@ -416,21 +593,87 @@ pub fn render_chat_timeline(
                         ));
                     }
                 }
+                list = list.child(group);
             }
-            TimelineItem::Turn(idx) => {
+            TimelineItem::UserTurn(idx) => {
+                let idx = *idx;
                 let turn = &vm.turns[idx];
                 list = list.child(render_turn(
                     idx,
                     total_turns,
                     turn,
-                    !turn.is_user() && show_header,
-                    usage_by_turn[idx].as_ref(),
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
                     workspace_root,
                     api,
                     callbacks,
                     cx,
                 ));
-                show_header = turn.is_user();
+            }
+            TimelineItem::AssistantBody {
+                turn_idx,
+                seg_idx,
+                is_last_text_in_turn,
+                attach_error,
+                attach_usage,
+            } => {
+                let turn_idx = *turn_idx;
+                let turn = &vm.turns[turn_idx];
+                let turn_usage = attach_usage
+                    .then(|| usage_by_turn[turn_idx].as_ref())
+                    .flatten();
+                list = list.child(render_turn(
+                    turn_idx,
+                    total_turns,
+                    turn,
+                    Some(*seg_idx),
+                    *is_last_text_in_turn,
+                    *attach_error,
+                    show_header,
+                    turn_usage,
+                    workspace_root,
+                    api,
+                    callbacks,
+                    cx,
+                ));
+            }
+            TimelineItem::AssistantError {
+                turn_idx,
+                attach_usage,
+            } => {
+                let turn_idx = *turn_idx;
+                let turn = &vm.turns[turn_idx];
+                let turn_usage = attach_usage
+                    .then(|| usage_by_turn[turn_idx].as_ref())
+                    .flatten();
+                list = list.child(render_turn(
+                    turn_idx,
+                    total_turns,
+                    turn,
+                    None,
+                    false,
+                    true,
+                    show_header,
+                    turn_usage,
+                    workspace_root,
+                    api,
+                    callbacks,
+                    cx,
+                ));
+            }
+            TimelineItem::UsageFooter(idx) => {
+                let idx = *idx;
+                let turn = &vm.turns[idx];
+                if let Some(usage) = usage_by_turn[idx]
+                    .as_ref()
+                    .filter(|u| u.total_tokens > 0 && !turn.partial)
+                {
+                    let turn_id = format!("turn:{idx}:{}", turn.key);
+                    list = list.child(render_usage_only_footer(&turn_id, usage, cx));
+                }
             }
         }
     }
@@ -822,11 +1065,79 @@ pub fn render_empty_workbench(
         .into_any_element()
 }
 
+fn render_assistant_header(header_id: String, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .items_center()
+        .gap_2()
+        .pt_1()
+        .child(img("tuka/logo.svg").size(px(22.)).flex_shrink_0())
+        .child(
+            a11y_heading(named_id(header_id), 3, "Tuka")
+                .text_size(typography::ASSISTANT_NAME)
+                .font_semibold()
+                .text_color(theme.foreground.opacity(0.8)),
+        )
+        .into_any_element()
+}
+
+fn render_usage_status(turn_id: &str, usage: &UsageView, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let cache_pct = if usage.input_tokens > 0 && usage.cached_tokens > 0 {
+        let pct = ((usage.cached_tokens as f64 / usage.input_tokens as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as i64;
+        format!(" · 缓存 {pct}%")
+    } else {
+        String::new()
+    };
+    let usage_visible = format!(
+        "{} tok · 输入 {} · 输出 {}{}",
+        format_compact_tokens(usage.total_tokens),
+        format_compact_tokens(usage.input_tokens),
+        format_compact_tokens(usage.output_tokens),
+        cache_pct,
+    );
+    let usage_spoken = format!(
+        "Token 用量：总计 {}，输入 {}，输出 {}，缓存 {}",
+        usage.total_tokens, usage.input_tokens, usage.output_tokens, usage.cached_tokens
+    );
+    a11y_status(
+        named_id(format!("{turn_id}:usage")),
+        usage_spoken,
+        usage_visible,
+    )
+    .min_w_0()
+    .truncate()
+    .text_xs()
+    .font_family(theme.mono_font_family.clone())
+    .text_color(crate::ui::theme::quiet_text(theme.mode.is_dark()))
+    .into_any_element()
+}
+
+fn render_usage_only_footer(turn_id: &str, usage: &UsageView, cx: &App) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .pt_1p5()
+        .child(
+            h_flex()
+                .min_w_0()
+                .ml_auto()
+                .child(render_usage_status(turn_id, usage, cx)),
+        )
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_turn(
     turn_idx: usize,
     total_turns: usize,
     turn: &DisplayTurn,
+    body_seg_idx: Option<usize>,
+    show_response_actions: bool,
+    show_error: bool,
     show_assistant_header: bool,
     group_usage: Option<&UsageView>,
     workspace_root: &str,
@@ -835,7 +1146,10 @@ fn render_turn(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let turn_id = format!("turn:{turn_idx}:{}", turn.key);
+    let turn_id = match body_seg_idx {
+        Some(seg_idx) => turn.segment_element_id(turn_idx, seg_idx),
+        None => format!("turn:{turn_idx}:{}", turn.key),
+    };
     if turn.is_user() {
         let is_dark = theme.mode.is_dark();
         let mut bubble = v_flex()
@@ -980,8 +1294,8 @@ fn render_turn(
             bubble = bubble.child(file_row);
         }
 
-        if !turn.markdown.raw_text().is_empty() {
-            let user_text = turn.markdown.raw_text().to_string();
+        if !turn.user_text.is_empty() {
+            let user_text = turn.user_text.clone();
             bubble = bubble.child(
                 div()
                     .id(named_id(format!("{turn_id}:body")))
@@ -1018,10 +1332,10 @@ fn render_turn(
             .gap_1()
             .child(bubble);
 
-        if !turn.markdown.raw_text().is_empty() {
+        if !turn.user_text.is_empty() {
             wrap = wrap.child(h_flex().justify_end().child(copy_button(
                 format!("{turn_id}:copy-user"),
-                turn.markdown.raw_text().to_owned(),
+                turn.user_text.clone(),
                 "复制消息",
                 None,
                 cx,
@@ -1056,9 +1370,21 @@ fn render_turn(
     }
 
     // Assistant turn: grouped cleanly without repeating headers on multi-step tool chains.
+    let body_doc = body_seg_idx.and_then(|seg_idx| match turn.segments.get(seg_idx) {
+        Some(TurnSegment::Text(doc)) if !doc.raw_text().is_empty() => Some(doc),
+        _ => None,
+    });
+    let a11y_turn_id = match body_seg_idx {
+        Some(seg_idx) if seg_idx > 0 => format!("tuka.chat.turn.{turn_idx}.seg{seg_idx}"),
+        _ => format!("tuka.chat.turn.{turn_idx}"),
+    };
+    let a11y_copy_id = match body_seg_idx {
+        Some(seg_idx) if seg_idx > 0 => format!("tuka.chat.turn.{turn_idx}.seg{seg_idx}.copy"),
+        _ => format!("tuka.chat.turn.{turn_idx}.copy"),
+    };
     let mut card = v_flex()
         .id(named_id(turn_id.clone()))
-        .accessibility_id(format!("tuka.chat.turn.{turn_idx}"))
+        .accessibility_id(a11y_turn_id)
         .role(Role::Article)
         .aria_label(format!("第 {} 条，Tuka 执行记录", turn_idx + 1))
         .aria_position_in_set(turn_idx + 1)
@@ -1067,26 +1393,14 @@ fn render_turn(
         .min_w_0()
         .gap_2();
     if show_assistant_header {
-        card = card.child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .pt_1()
-                .child(img("tuka/logo.svg").size(px(22.)).flex_shrink_0())
-                .child(
-                    a11y_heading(named_id(format!("{turn_id}:heading")), 3, "Tuka")
-                        .text_size(typography::ASSISTANT_NAME)
-                        .font_semibold()
-                        .text_color(theme.foreground.opacity(0.8)),
-                ),
-        );
+        card = card.child(render_assistant_header(format!("{turn_id}:heading"), cx));
     }
 
     // 4. Incremental Markdown formal output
-    if !turn.markdown.raw_text().is_empty() {
+    if let Some(doc) = body_doc {
         card = card.child(div().w_full().min_w_0().py_0p5().child(render_markdown_doc(
             &turn_id,
-            &turn.markdown,
+            doc,
             workspace_root,
             api,
             Some(&callbacks.on_preview_image),
@@ -1095,11 +1409,11 @@ fn render_turn(
     }
 
     // 5. Error banner
-    if let Some(err) = &turn.error {
-        let retry = callbacks.on_retry.clone();
-        let err_msg = format!("错误 [{}]: {}", err.code, err.message);
-        card =
-            card.child(
+    if show_error {
+        if let Some(err) = &turn.error {
+            let retry = callbacks.on_retry.clone();
+            let err_msg = format!("错误 [{}]: {}", err.code, err.message);
+            card = card.child(
                 h_flex()
                     .id(named_id(format!("{turn_id}:error")))
                     .role(Role::Alert)
@@ -1129,10 +1443,17 @@ fn render_turn(
                             .on_click(move |_, _, cx| retry(turn_idx, cx))
                     })),
             );
+        }
     }
 
-    // 6. Footer: copy response, group token summary, and retry
-    let has_text = !turn.markdown.raw_text().is_empty() && !turn.partial;
+    // 6. Footer: response-level copy (full turn prose), group token summary, and retry
+    let full_response_text = if show_response_actions && !turn.partial {
+        let text = turn.full_response_text();
+        (!text.is_empty()).then_some(text)
+    } else {
+        None
+    };
+    let has_text = full_response_text.is_some();
     let show_usage = group_usage.filter(|u| u.total_tokens > 0 && !turn.partial);
     let show_retry = has_text && !callbacks.running;
     if has_text || show_usage.is_some() {
@@ -1144,8 +1465,7 @@ fn render_turn(
             .gap_x_3()
             .gap_y_1()
             .pt_1p5();
-        if has_text {
-            let copy_text = turn.markdown.raw_text().to_string();
+        if let Some(copy_text) = full_response_text {
             let copy_key = format!("copy-turn:{turn_id}");
             let is_copied = callbacks.copied_key.as_deref() == Some(copy_key.as_str());
             let on_copy = callbacks.on_copy_text.clone();
@@ -1155,7 +1475,7 @@ fn render_turn(
                     .hover(|s| s.opacity(1.0))
                     .child(
                         Button::new(named_id(SharedString::from(copy_key.clone())))
-                            .accessibility_id(format!("tuka.chat.turn.{turn_idx}.copy"))
+                            .accessibility_id(a11y_copy_id)
                             .accessibility_label(if is_copied {
                                 "已复制本轮回答"
                             } else {
@@ -1189,37 +1509,7 @@ fn render_turn(
         }
         let mut trailing = h_flex().min_w_0().ml_auto().gap_2();
         if let Some(usage) = show_usage {
-            let cache_pct = if usage.input_tokens > 0 && usage.cached_tokens > 0 {
-                let pct = ((usage.cached_tokens as f64 / usage.input_tokens as f64) * 100.0)
-                    .round()
-                    .clamp(0.0, 100.0) as i64;
-                format!(" · 缓存 {pct}%")
-            } else {
-                String::new()
-            };
-            let usage_visible = format!(
-                "{} tok · 输入 {} · 输出 {}{}",
-                format_compact_tokens(usage.total_tokens),
-                format_compact_tokens(usage.input_tokens),
-                format_compact_tokens(usage.output_tokens),
-                cache_pct,
-            );
-            let usage_spoken = format!(
-                "Token 用量：总计 {}，输入 {}，输出 {}，缓存 {}",
-                usage.total_tokens, usage.input_tokens, usage.output_tokens, usage.cached_tokens
-            );
-            trailing = trailing.child(
-                a11y_status(
-                    named_id(format!("{turn_id}:usage")),
-                    usage_spoken,
-                    usage_visible,
-                )
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .font_family(theme.mono_font_family.clone())
-                .text_color(crate::ui::theme::quiet_text(theme.mode.is_dark())),
-            );
+            trailing = trailing.child(render_usage_status(&turn_id, usage, cx));
         }
         if show_retry {
             let retry = callbacks.on_retry.clone();
@@ -1253,7 +1543,7 @@ fn render_turn(
 #[allow(clippy::too_many_arguments)]
 fn render_activity_group(
     session_id: &str,
-    first_idx: usize,
+    segments: &[ActivitySegmentRef],
     turns: &[DisplayTurn],
     running: bool,
     is_tail_range: bool,
@@ -1265,21 +1555,17 @@ fn render_activity_group(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let key = activity_group_key(session_id, first_idx, &turns[0]);
+    let first_ref = segments[0];
+    let first_idx = first_ref.turn_idx;
+    let key = activity_group_key(session_id, first_ref, &turns[first_idx]);
     let expanded = expanded_tools.contains(&key);
-    let summary = ActivitySummary::new(turns, running);
+    let summary = ActivitySummary::from_segments(turns, segments, running);
     let description = summary.description();
-    let title = summary.active.as_deref().unwrap_or(
-        if is_tail_range
-            && turns
-                .last()
-                .is_some_and(|t| t.partial || t.markdown.raw_text().is_empty())
-        {
-            "正在处理"
-        } else {
-            "执行过程"
-        },
-    );
+    let title = summary.active.as_deref().unwrap_or(if is_tail_range {
+        "正在处理"
+    } else {
+        "执行过程"
+    });
     let toggle = callbacks.on_toggle_tool.clone();
     let click_key = key.clone();
     let key_toggle = toggle.clone();
@@ -1288,9 +1574,17 @@ fn render_activity_group(
     let is_dark = theme.mode.is_dark();
     let card_border = crate::ui::theme::subtle_card_border(is_dark);
     let hover_border = crate::ui::theme::focused_card_border(is_dark);
+    let a11y_toggle_id = if first_ref.seg_idx == 0 {
+        format!("tuka.chat.activity.{first_idx}.toggle")
+    } else {
+        format!(
+            "tuka.chat.activity.{first_idx}.seg{}.toggle",
+            first_ref.seg_idx
+        )
+    };
     let mut header = h_flex()
         .id(named_id(format!("{key}:toggle")))
-        .accessibility_id(format!("tuka.chat.activity.{first_idx}.toggle"))
+        .accessibility_id(a11y_toggle_id)
         .role(Role::Button)
         .aria_label(format!(
             "{title}，{description}，{} 项失败，{} 项已停止",
@@ -1371,16 +1665,19 @@ fn render_activity_group(
         .border_l_1()
         .border_color(theme.border.opacity(0.7));
     let mut has_details = false;
-    for (offset, turn) in turns.iter().enumerate() {
-        if expanded
-            || turn
-                .tool_calls
-                .iter()
-                .any(activity_tool_visible_when_collapsed)
-        {
+    for &seg_ref in segments {
+        let turn = &turns[seg_ref.turn_idx];
+        let visible_when_collapsed = matches!(
+            turn.segments.get(seg_ref.seg_idx),
+            Some(TurnSegment::ToolCalls(range))
+                if turn.tool_calls[range.clone()]
+                    .iter()
+                    .any(activity_tool_visible_when_collapsed)
+        );
+        if expanded || visible_when_collapsed {
             has_details = true;
             details = details.child(render_turn_activity(
-                first_idx + offset,
+                seg_ref,
                 turn,
                 expanded,
                 running,
@@ -1401,7 +1698,7 @@ fn render_activity_group(
 
 #[allow(clippy::too_many_arguments)]
 fn render_turn_activity(
-    turn_idx: usize,
+    seg_ref: ActivitySegmentRef,
     turn: &DisplayTurn,
     expanded: bool,
     running: bool,
@@ -1413,145 +1710,172 @@ fn render_turn_activity(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let turn_idx = seg_ref.turn_idx;
+    let seg_idx = seg_ref.seg_idx;
     let turn_id = format!("turn:{turn_idx}:{}", turn.key);
+    let seg_id = turn.segment_element_id(turn_idx, seg_idx);
     let mut card = v_flex().w_full().min_w_0().gap_0p5();
-    // 1. Hosted tool status pills (web_search / x_search / code_interpreter)
-    if expanded && !turn.hosted_tools.is_empty() {
-        let mut pills = h_flex()
-            .id(named_id(format!("{turn_id}:hosted-tools")))
-            .role(Role::Group)
-            .aria_label("托管工具状态")
-            .flex_wrap()
-            .gap_1p5();
-        for (ht_idx, ht) in turn.hosted_tools.iter().enumerate() {
-            let in_progress = running && matches!(ht.status.as_str(), "searching" | "in_progress");
-            let status_label = match ht.status.as_str() {
-                "searching" | "in_progress" if running => "执行中…",
-                "searching" | "in_progress" | "cancelled" | "interrupted" => "已停止",
-                "failed" | "error" => "失败",
-                "completed" => "已完成",
-                other => other,
-            };
-            pills = pills.child(
-                h_flex()
-                    .id(named_id(format!("{turn_id}:ht:{ht_idx}")))
-                    .role(Role::Status)
-                    .aria_label(format!("{}，{status_label}", ht.name))
-                    .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if in_progress {
-                        Spinner::new().xsmall().into_any_element()
-                    } else {
-                        Icon::new(IconName::Search).xsmall().into_any_element()
-                    })
-                    .child(format!("{} · {status_label}", ht.name)),
-            );
-        }
-        card = card.child(pills);
-    }
+    let Some(seg) = turn.segments.get(seg_idx) else {
+        return card.into_any_element();
+    };
 
-    // 2. Collapsible Thinking panel
-    if expanded && !turn.thinking.raw_text().is_empty() {
-        let think_key = turn.thinking_key(turn_idx);
-        let is_open = expanded_thinking.contains(&think_key);
-        let toggle_key = think_key.clone();
-        let cb = callbacks.on_toggle_thinking.clone();
-        let char_count = turn.thinking.raw_text().chars().count();
-        let label = if turn.partial && running {
-            "思考分析中…".to_string()
-        } else {
-            format!("思考过程 · {char_count} 字")
-        };
-
-        let mut panel = v_flex()
-            .id(named_id(format!("{turn_id}:thinking")))
-            .role(Role::Region)
-            .aria_label("思考过程")
-            .w_full()
-            .rounded_md()
-            .overflow_hidden()
-            .child(
-                h_flex().items_center().px_2().py_1().gap_1().child(
-                    Button::new(named_id(SharedString::from(format!("btn:{turn_id}:think"))))
-                        .accessibility_id(format!("tuka.chat.turn.{turn_idx}.thinking.toggle"))
-                        .accessibility_label(label.clone())
-                        .aria_expanded(is_open)
-                        .ghost()
-                        .xsmall()
-                        .icon(if turn.partial && running {
-                            Icon::new(IconName::LoaderCircle).xsmall()
-                        } else if is_open {
-                            Icon::new(IconName::ChevronDown).xsmall()
-                        } else {
-                            Icon::new(IconName::ChevronRight).xsmall()
-                        })
-                        .label(label)
-                        .on_click(move |_, _, cx| cb(toggle_key.clone(), cx)),
-                ),
-            );
-        if is_open {
-            panel = panel.child(
-                div()
-                    .id(named_id(format!("{turn_id}:thinking:body")))
-                    .w_full()
-                    .max_h(px(280.))
-                    .restrict_scroll_to_axis()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.border.opacity(0.6))
-                    .bg(theme.background.opacity(0.45))
-                    .child(
-                        div()
-                            .pl_2p5()
-                            .border_l_2()
-                            .border_color(theme.primary.opacity(0.35))
-                            .child(render_compact_markdown_doc(
-                                &format!("{turn_id}:thinkmd"),
-                                &turn.thinking,
-                                workspace_root,
-                                api,
-                                Some(&callbacks.on_preview_image),
-                                cx,
-                            )),
-                    )
-                    .overflow_y_scrollbar(),
-            );
-        }
-        card = card.child(panel);
-    }
-
-    // 3. Semantic Coding Agent Tool Cards
-    if !turn.tool_calls.is_empty() {
-        let mut tools_stack = v_flex().w_full().min_w_0().gap_0p5();
-        for (idx, tc) in turn.tool_calls.iter().enumerate() {
-            if !expanded && !activity_tool_visible_when_collapsed(tc) {
-                continue;
-            }
-            let tool_key = format!(
-                "tool:{}:{}",
-                tc.invocation_id,
-                if tc.call_id.is_empty() {
-                    format!("{turn_idx}:{idx}")
-                } else {
-                    tc.call_id.clone()
+    match seg {
+        // 1. Hosted tool status pills (web_search / x_search / code_interpreter)
+        TurnSegment::HostedTools(range) => {
+            if expanded && !range.is_empty() {
+                let mut pills = h_flex()
+                    .id(named_id(format!("{seg_id}:hosted-tools")))
+                    .role(Role::Group)
+                    .aria_label("托管工具状态")
+                    .flex_wrap()
+                    .gap_1p5();
+                for (offset, ht) in turn.hosted_tools[range.clone()].iter().enumerate() {
+                    let ht_idx = range.start + offset;
+                    let in_progress =
+                        running && matches!(ht.status.as_str(), "searching" | "in_progress");
+                    let status_label = match ht.status.as_str() {
+                        "searching" | "in_progress" if running => "执行中…",
+                        "searching" | "in_progress" | "cancelled" | "interrupted" => "已停止",
+                        "failed" | "error" => "失败",
+                        "completed" => "已完成",
+                        other => other,
+                    };
+                    pills = pills.child(
+                        h_flex()
+                            .id(named_id(format!("{turn_id}:ht:{ht_idx}")))
+                            .role(Role::Status)
+                            .aria_label(format!("{}，{status_label}", ht.name))
+                            .items_center()
+                            .gap_1p5()
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(theme.secondary)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(if in_progress {
+                                Spinner::new().xsmall().into_any_element()
+                            } else {
+                                Icon::new(IconName::Search).xsmall().into_any_element()
+                            })
+                            .child(format!("{} · {status_label}", ht.name)),
+                    );
                 }
-            );
-            let a11y_key = format!("{turn_id}:tool:{idx}");
-            let is_open = expanded_tools.contains(&tool_key);
-            tools_stack = tools_stack.child(render_semantic_tool_card(
-                &tool_key, &a11y_key, tc, is_open, running, callbacks, cx,
-            ));
+                card = card.child(pills);
+            }
         }
-        card = card.child(tools_stack);
+
+        // 2. Collapsible Thinking panel
+        TurnSegment::Thinking(doc) => {
+            if expanded && !doc.raw_text().is_empty() {
+                let think_key = turn.segment_thinking_key(turn_idx, seg_idx);
+                let is_open = expanded_thinking.contains(&think_key);
+                let toggle_key = think_key.clone();
+                let cb = callbacks.on_toggle_thinking.clone();
+                let char_count = doc.raw_text().chars().count();
+                let is_streaming_thinking =
+                    turn.partial && running && seg_idx + 1 == turn.segments.len();
+                let label = if is_streaming_thinking {
+                    "思考分析中…".to_string()
+                } else {
+                    format!("思考过程 · {char_count} 字")
+                };
+                let a11y_think_id = if seg_idx == 0 {
+                    format!("tuka.chat.turn.{turn_idx}.thinking.toggle")
+                } else {
+                    format!("tuka.chat.turn.{turn_idx}.seg{seg_idx}.thinking.toggle")
+                };
+
+                let mut panel = v_flex()
+                    .id(named_id(format!("{seg_id}:thinking")))
+                    .role(Role::Region)
+                    .aria_label("思考过程")
+                    .w_full()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .child(
+                        h_flex().items_center().px_2().py_1().gap_1().child(
+                            Button::new(named_id(SharedString::from(format!("btn:{seg_id}:think"))))
+                                .accessibility_id(a11y_think_id)
+                                .accessibility_label(label.clone())
+                                .aria_expanded(is_open)
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_streaming_thinking {
+                                    Icon::new(IconName::LoaderCircle).xsmall()
+                                } else if is_open {
+                                    Icon::new(IconName::ChevronDown).xsmall()
+                                } else {
+                                    Icon::new(IconName::ChevronRight).xsmall()
+                                })
+                                .label(label)
+                                .on_click(move |_, _, cx| cb(toggle_key.clone(), cx)),
+                        ),
+                    );
+                if is_open {
+                    panel = panel.child(
+                        div()
+                            .id(named_id(format!("{seg_id}:thinking:body")))
+                            .w_full()
+                            .max_h(px(280.))
+                            .restrict_scroll_to_axis()
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(theme.border.opacity(0.6))
+                            .bg(theme.background.opacity(0.45))
+                            .child(
+                                div()
+                                    .pl_2p5()
+                                    .border_l_2()
+                                    .border_color(theme.primary.opacity(0.35))
+                                    .child(render_compact_markdown_doc(
+                                        &format!("{seg_id}:thinkmd"),
+                                        doc,
+                                        workspace_root,
+                                        api,
+                                        Some(&callbacks.on_preview_image),
+                                        cx,
+                                    )),
+                            )
+                            .overflow_y_scrollbar(),
+                    );
+                }
+                card = card.child(panel);
+            }
+        }
+
+        // 3. Semantic Coding Agent Tool Cards
+        TurnSegment::ToolCalls(range) => {
+            if !range.is_empty() {
+                let mut tools_stack = v_flex().w_full().min_w_0().gap_0p5();
+                for (offset, tc) in turn.tool_calls[range.clone()].iter().enumerate() {
+                    let idx = range.start + offset;
+                    if !expanded && !activity_tool_visible_when_collapsed(tc) {
+                        continue;
+                    }
+                    let tool_key = format!(
+                        "tool:{}:{}",
+                        tc.invocation_id,
+                        if tc.call_id.is_empty() {
+                            format!("{turn_idx}:{idx}")
+                        } else {
+                            tc.call_id.clone()
+                        }
+                    );
+                    let a11y_key = format!("{turn_id}:tool:{idx}");
+                    let is_open = expanded_tools.contains(&tool_key);
+                    tools_stack = tools_stack.child(render_semantic_tool_card(
+                        &tool_key, &a11y_key, tc, is_open, running, callbacks, cx,
+                    ));
+                }
+                card = card.child(tools_stack);
+            }
+        }
+
+        TurnSegment::Text(_) => {}
     }
 
     card.into_any_element()
@@ -3873,6 +4197,26 @@ mod tests {
         )
     }
 
+    fn seg(turn_idx: usize, seg_idx: usize) -> ActivitySegmentRef {
+        ActivitySegmentRef { turn_idx, seg_idx }
+    }
+
+    fn body(
+        turn_idx: usize,
+        seg_idx: usize,
+        is_last_text_in_turn: bool,
+        attach_error: bool,
+        attach_usage: bool,
+    ) -> TimelineItem {
+        TimelineItem::AssistantBody {
+            turn_idx,
+            seg_idx,
+            is_last_text_in_turn,
+            attach_error,
+            attach_usage,
+        }
+    }
+
     #[test]
     fn collapses_screenshot_sized_tool_chain_across_model_turns() {
         use serde_json::json;
@@ -3894,15 +4238,20 @@ mod tests {
             json!({"id":"answer","author":"assistant","parts":[{"type":"text","text":"检查完成"}]}),
         );
         let vm = replay(json!(events));
+        let expected_segments: Vec<ActivitySegmentRef> = (1..11)
+            .flat_map(|turn_idx| [seg(turn_idx, 0), seg(turn_idx, 1)])
+            .collect();
+        let items = timeline_items(&vm.turns);
         assert_eq!(
-            timeline_items(&vm.turns),
+            items,
             vec![
-                TimelineItem::Turn(0),
-                TimelineItem::Activity(1..12),
-                TimelineItem::Turn(11)
+                TimelineItem::UserTurn(0),
+                TimelineItem::Activity(expected_segments.clone()),
+                body(11, 0, true, false, false),
             ]
         );
-        let summary = ActivitySummary::new(&vm.turns[1..], false);
+        assert_eq!(timeline_assistant_headers(&items), vec![false, true, false]);
+        let summary = ActivitySummary::from_segments(&vm.turns, &expected_segments, false);
         assert_eq!(
             summary.description(),
             "查看图片 6 次 · 执行命令 4 次 · 思考 10 段"
@@ -3921,16 +4270,154 @@ mod tests {
             {"id":"u","author":"user","parts":[{"type":"text","text":"继续"}]},
             {"id":"d","author":"assistant","parts":[{"type":"thinking","text":"继续检查"}]}
         ]));
+        let items = timeline_items(&vm.turns);
         assert_eq!(
-            timeline_items(&vm.turns),
+            items,
             vec![
-                TimelineItem::Thinking(0..2),
-                TimelineItem::Turn(1),
-                TimelineItem::Activity(2..3),
-                TimelineItem::Turn(2),
-                TimelineItem::Turn(3),
-                TimelineItem::Thinking(4..5),
+                TimelineItem::Thinking(vec![seg(0, 0), seg(1, 0)]),
+                body(1, 1, true, false, false),
+                TimelineItem::Activity(vec![seg(2, 0)]),
+                TimelineItem::AssistantError {
+                    turn_idx: 2,
+                    attach_usage: false,
+                },
+                TimelineItem::UserTurn(3),
+                TimelineItem::Thinking(vec![seg(4, 0)]),
             ]
+        );
+        assert_eq!(
+            timeline_assistant_headers(&items),
+            vec![true, false, false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn keeps_prose_before_post_text_tool_calls_like_ask_user() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u","author":"user","parts":[{"type":"text","text":"用 ask user 问我一个问题"}]},
+            {"id":"a1","invocationId":"run","author":"assistant","parts":[
+                {"type":"thinking","text":"先确认提问方向"},
+                {"type":"text","text":"我来用提问确认你想看什么。"},
+                {"type":"tool_call","callId":"ask1","name":"ask_user","args":{"questions":[{"question":"你希望我接下来问你哪一类问题？"}]}}
+            ]},
+            {"id":"r1","invocationId":"run","parts":[
+                {"type":"tool_result","callId":"ask1","result":{"status":"answered"}}
+            ]},
+            {"id":"a2","invocationId":"run","author":"assistant","parts":[
+                {"type":"thinking","text":"整理用户回答并回复"},
+                {"type":"text","text":"ask_user 已正常返回。"}
+            ],"usage":{"totalTokens":41200}}
+        ]));
+        let items = timeline_items(&vm.turns);
+        assert_eq!(
+            items,
+            vec![
+                TimelineItem::UserTurn(0),
+                TimelineItem::Thinking(vec![seg(1, 0)]),
+                body(1, 1, true, false, false),
+                TimelineItem::Activity(vec![seg(1, 2), seg(2, 0)]),
+                body(2, 1, true, false, true),
+            ]
+        );
+        // Header appears once at the top of the assistant response (on Turn 1's thinking),
+        // never below the activity block.
+        assert_eq!(
+            timeline_assistant_headers(&items),
+            vec![false, true, false, false, false]
+        );
+        let summary = ActivitySummary::from_segments(&vm.turns, &[seg(1, 2), seg(2, 0)], false);
+        assert_eq!(summary.description(), "询问用户 1 次 · 思考 1 段");
+    }
+
+    #[test]
+    fn keeps_interleaved_tool_calls_ahead_of_following_prose_in_same_response() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u","author":"user","parts":[{"type":"text","text":"分步执行"}]},
+            {"id":"a1","invocationId":"run","author":"assistant","parts":[
+                {"type":"thinking","text":"先核对官方来源。"},
+                {"type":"text","text":"接下来读取原文。"},
+                {"type":"tool_call","callId":"call-1","name":"ask_user","args":{"questions":[{"question":"确认继续？"}]}},
+                {"type":"thinking","text":"继续分析。"},
+                {"type":"text","text":"然后汇总。"}
+            ],"usage":{"totalTokens":900}}
+        ]));
+        let items = timeline_items(&vm.turns);
+        assert_eq!(
+            items,
+            vec![
+                TimelineItem::UserTurn(0),
+                TimelineItem::Thinking(vec![seg(1, 0)]),
+                body(1, 1, false, false, false),
+                TimelineItem::Activity(vec![seg(1, 2), seg(1, 3)]),
+                body(1, 4, true, false, true),
+            ]
+        );
+        assert_eq!(
+            timeline_assistant_headers(&items),
+            vec![false, true, false, false, false]
+        );
+        let summary = ActivitySummary::from_segments(&vm.turns, &[seg(1, 2), seg(1, 3)], false);
+        assert_eq!(summary.description(), "询问用户 1 次 · 思考 1 段");
+    }
+
+    #[test]
+    fn merges_post_text_tool_calls_with_following_tool_turns_and_places_trailing_usage_last() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u","author":"user","parts":[{"type":"text","text":"检查文件"}]},
+            {"id":"a1","invocationId":"run","author":"assistant","parts":[
+                {"type":"text","text":"我先读取配置。"},
+                {"type":"tool_call","callId":"c1","name":"Read"}
+            ],"usage":{"totalTokens":20}},
+            {"id":"a2","invocationId":"run","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c2","name":"Edit"}
+            ],"usage":{"totalTokens":30}}
+        ]));
+        let items = timeline_items(&vm.turns);
+        assert_eq!(
+            items,
+            vec![
+                TimelineItem::UserTurn(0),
+                body(1, 0, true, false, false),
+                TimelineItem::Activity(vec![seg(1, 1), seg(2, 0)]),
+                TimelineItem::UsageFooter(2),
+            ]
+        );
+        assert_eq!(
+            timeline_assistant_headers(&items),
+            vec![false, true, false, false]
+        );
+
+        let single_turn_vm = replay(json!([
+            {"id":"u","author":"user","parts":[{"type":"text","text":"提问"}]},
+            {"id":"a1","invocationId":"run","author":"assistant","parts":[
+                {"type":"text","text":"我来问你一个问题。"},
+                {"type":"tool_call","callId":"ask1","name":"ask_user"}
+            ],"usage":{"totalTokens":55}}
+        ]));
+        let single_items = timeline_items(&single_turn_vm.turns);
+        assert_eq!(
+            single_items,
+            vec![
+                TimelineItem::UserTurn(0),
+                body(1, 0, true, false, false),
+                TimelineItem::Activity(vec![seg(1, 1)]),
+                TimelineItem::UsageFooter(1),
+            ]
+        );
+        assert_ne!(
+            activity_group_key(
+                &single_turn_vm.session_id,
+                seg(1, 0),
+                &single_turn_vm.turns[1]
+            ),
+            activity_group_key(
+                &single_turn_vm.session_id,
+                seg(1, 1),
+                &single_turn_vm.turns[1]
+            )
         );
     }
 
@@ -3941,10 +4428,15 @@ mod tests {
             {"id":"a","author":"assistant","parts":[{"type":"thinking","text":"检查"}],"usage":{"totalTokens":42}},
             {"id":"b","author":"assistant","parts":[{"type":"tool_call","name":"Read","callId":"c"}]}
         ]));
+        let items = timeline_items(&vm.turns);
         assert_eq!(
-            timeline_items(&vm.turns),
-            vec![TimelineItem::Activity(0..2), TimelineItem::Turn(1)]
+            items,
+            vec![
+                TimelineItem::Activity(vec![seg(0, 0), seg(1, 0)]),
+                TimelineItem::UsageFooter(1)
+            ]
         );
+        assert_eq!(timeline_assistant_headers(&items), vec![true, false]);
     }
 
     #[test]
@@ -3975,10 +4467,10 @@ mod tests {
         assert!(activity_tool_visible_when_collapsed(&calls[4]));
         assert!(!activity_tool_visible_when_collapsed(&calls[5]));
         assert!(!activity_tool_visible_when_collapsed(&calls[6]));
-        let active = ActivitySummary::new(&vm.turns, true);
+        let active = ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], true);
         assert_eq!((active.failures, active.stopped), (3, 1));
         assert_eq!(active.active.as_deref(), Some("等待你的回复"));
-        let stopped = ActivitySummary::new(&vm.turns, false);
+        let stopped = ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], false);
         assert_eq!((stopped.failures, stopped.stopped), (3, 4));
         assert!(stopped.active.is_none());
     }
@@ -3989,13 +4481,15 @@ mod tests {
         let mut vm = replay(json!([
             {"id":"chunk","responseId":"response","invocationId":"run","partial":true,"parts":[{"type":"thinking","text":"分析"}]}
         ]));
-        let key = activity_group_key(&vm.session_id, 0, &vm.turns[0]);
+        let key = activity_group_key(&vm.session_id, seg(0, 0), &vm.turns[0]);
         assert_eq!(
             timeline_items(&vm.turns),
-            vec![TimelineItem::Thinking(0..1)]
+            vec![TimelineItem::Thinking(vec![seg(0, 0)])]
         );
         assert_eq!(
-            ActivitySummary::new(&vm.turns, true).active.as_deref(),
+            ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], true)
+                .active
+                .as_deref(),
             Some("正在思考")
         );
         let event = serde_json::from_value(json!({
@@ -4006,16 +4500,24 @@ mod tests {
         }))
         .unwrap();
         vm.apply_event(&event);
-        assert_eq!(key, activity_group_key(&vm.session_id, 0, &vm.turns[0]));
+        assert_eq!(
+            key,
+            activity_group_key(&vm.session_id, seg(0, 0), &vm.turns[0])
+        );
         assert_eq!(
             timeline_items(&vm.turns),
-            vec![TimelineItem::Activity(0..1)]
+            vec![TimelineItem::Activity(vec![seg(0, 0), seg(0, 1)])]
         );
         assert_eq!(
-            ActivitySummary::new(&vm.turns, true).active.as_deref(),
+            ActivitySummary::from_segments(&vm.turns, &[seg(0, 0), seg(0, 1)], true)
+                .active
+                .as_deref(),
             Some("正在查看图片")
         );
-        assert_ne!(key, activity_group_key("other-session", 0, &vm.turns[0]));
+        assert_ne!(
+            key,
+            activity_group_key("other-session", seg(0, 0), &vm.turns[0])
+        );
     }
 
     #[test]
@@ -4033,13 +4535,28 @@ mod tests {
     }
 
     #[test]
-    fn activity_range_running_distinguishes_tail_turn_and_historical_turns() {
+    fn activity_segments_running_distinguishes_tail_turn_and_historical_turns() {
         // Turns: [0: user1, 1: old assistant tool, 2: user2, 3: tail tool+prose, 4: tail partial]
-        assert_eq!(activity_range_running(&(1..2), 5, Some(2), true), (false, false));
-        assert_eq!(activity_range_running(&(3..4), 5, Some(2), true), (true, false));
-        assert_eq!(activity_range_running(&(4..5), 5, Some(2), true), (true, true));
-        assert_eq!(activity_range_running(&(3..4), 5, Some(2), false), (false, false));
-        assert_eq!(activity_range_running(&(0..1), 2, None, true), (true, false));
+        assert_eq!(
+            activity_segments_running(&[seg(1, 0)], false, Some(2), true),
+            (false, false)
+        );
+        assert_eq!(
+            activity_segments_running(&[seg(3, 0)], false, Some(2), true),
+            (true, false)
+        );
+        assert_eq!(
+            activity_segments_running(&[seg(3, 2)], true, Some(2), true),
+            (true, true)
+        );
+        assert_eq!(
+            activity_segments_running(&[seg(3, 0)], false, Some(2), false),
+            (false, false)
+        );
+        assert_eq!(
+            activity_segments_running(&[seg(0, 0)], false, None, true),
+            (true, false)
+        );
     }
 
     #[test]
