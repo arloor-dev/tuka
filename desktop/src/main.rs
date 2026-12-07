@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
-gpui::actions!(tuka, [QuitTuka]);
+gpui::actions!(tuka, [HideToTray, CloseToTray, QuitTuka]);
 
 struct TukaAssets;
 
@@ -84,6 +84,14 @@ mod mac_icon {
             app.setApplicationIconImage(Some(&image));
         }
         app.dockTile().display();
+    }
+
+    /// Explicitly unhides the macOS application before activating its main window
+    /// (pairing cleanly with `cx.hide()` / `NSApplication::hide`).
+    pub fn unhide_app() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).unhide(None);
+        }
     }
 
     #[cfg(test)]
@@ -141,6 +149,100 @@ mod win_window {
             }
         }
     }
+}
+
+enum WindowCloseDisposition {
+    Cancel,
+    Hide { show_hint: bool },
+    Quit,
+}
+
+fn prepare_close_or_hide_window(
+    window: &mut gpui::Window,
+    app_view: &Entity<TukaApp>,
+    has_tray: bool,
+    cx: &mut gpui::App,
+) -> WindowCloseDisposition {
+    if !has_tray && app_view.update(cx, |app, cx| app.confirm_close(cx)) {
+        return WindowCloseDisposition::Cancel;
+    }
+    let show_hint = app_view.update(cx, |app, _| app.save_window_preferences(window, has_tray));
+    if !has_tray {
+        WindowCloseDisposition::Quit
+    } else {
+        WindowCloseDisposition::Hide { show_hint }
+    }
+}
+
+fn apply_hide_to_tray(show_hint: bool, cx: &mut gpui::App) {
+    #[cfg(target_os = "windows")]
+    win_window::hide_main_window();
+    #[cfg(not(target_os = "windows"))]
+    cx.hide();
+    if show_hint {
+        cx.spawn(async move |_| {
+            let description = if cfg!(target_os = "macos") {
+                "点击顶部菜单栏中的 Tuka 图标可重新打开窗口（⌘M），或在托盘菜单中按 ⌘Q 完全退出。"
+            } else {
+                "点击系统托盘中的 Tuka 图标可重新打开窗口。"
+            };
+            rfd::AsyncMessageDialog::new()
+                .set_title("Tuka 已最小化到托盘")
+                .set_description(description)
+                .show()
+                .await;
+        })
+        .detach();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hide_or_quit_main_window(
+    main_window: Option<gpui::WindowHandle<Root>>,
+    app_view: Option<&Entity<TukaApp>>,
+    has_tray: bool,
+    cx: &mut gpui::App,
+) {
+    if let (Some(win), Some(view)) = (main_window, app_view) {
+        let disposition = match win.update(cx, |_, window, cx| {
+            prepare_close_or_hide_window(window, view, has_tray, cx)
+        }) {
+            Ok(disposition) => disposition,
+            Err(err) => {
+                tracing::warn!(error = %err, "main window unavailable during hide/quit");
+                if !has_tray && view.update(cx, |app, cx| app.confirm_close(cx)) {
+                    WindowCloseDisposition::Cancel
+                } else if has_tray {
+                    WindowCloseDisposition::Hide { show_hint: false }
+                } else {
+                    WindowCloseDisposition::Quit
+                }
+            }
+        };
+        match disposition {
+            WindowCloseDisposition::Cancel => {}
+            WindowCloseDisposition::Hide { show_hint } => apply_hide_to_tray(show_hint, cx),
+            WindowCloseDisposition::Quit => cx.quit(),
+        }
+    } else if has_tray {
+        cx.hide();
+    } else {
+        cx.quit();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn defer_hide_or_quit_main_window(
+    main_window: Option<gpui::WindowHandle<Root>>,
+    app_view: Option<Entity<TukaApp>>,
+    has_tray: bool,
+    cx: &mut gpui::App,
+) {
+    // Global actions triggered via shortcuts or menu items can fire while GPUI is
+    // actively updating the focused window; defer until the window handle is returned.
+    cx.defer(move |cx| {
+        hide_or_quit_main_window(main_window, app_view.as_ref(), has_tray, cx);
+    });
 }
 
 fn show_fatal_startup_error(msg: &str) {
@@ -232,6 +334,8 @@ fn main() {
     let sidecar_for_run = sidecar.clone();
 
     app.on_reopen(|cx| {
+        #[cfg(target_os = "macos")]
+        mac_icon::unhide_app();
         for window in cx.windows() {
             let _ = window.update(cx, |_, window, _| window.activate_window());
         }
@@ -255,9 +359,13 @@ fn main() {
                 Menu::new("Tuka").items([
                     MenuItem::action("设置…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("退出 Tuka", QuitTuka),
+                    MenuItem::action("收起到菜单栏", HideToTray),
+                    MenuItem::action("完全退出 Tuka", QuitTuka),
                 ]),
-                Menu::new("文件").items([MenuItem::action("新建对话", NewTask)]),
+                Menu::new("文件").items([
+                    MenuItem::action("新建对话", NewTask),
+                    MenuItem::action("关闭窗口", CloseToTray),
+                ]),
                 Menu::new("视图").items([
                     MenuItem::action("切换侧栏", ToggleSidebar),
                     MenuItem::action("切换检视器", ToggleInspector),
@@ -339,30 +447,24 @@ fn main() {
                 });
                 let app_for_close = view.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
-                    let hide_to_tray = has_tray;
-                    if !hide_to_tray && app_for_close.update(cx, |app, cx| app.confirm_close(cx)).unwrap_or(false) {
-                        return false;
+                    let disposition = if let Some(app_view) = app_for_close.upgrade() {
+                        prepare_close_or_hide_window(window, &app_view, has_tray, cx)
+                    } else if has_tray {
+                        WindowCloseDisposition::Hide { show_hint: false }
+                    } else {
+                        WindowCloseDisposition::Quit
+                    };
+                    match disposition {
+                        WindowCloseDisposition::Cancel => false,
+                        WindowCloseDisposition::Quit => {
+                            cx.quit();
+                            true
+                        }
+                        WindowCloseDisposition::Hide { show_hint } => {
+                            apply_hide_to_tray(show_hint, cx);
+                            false
+                        }
                     }
-                    let show_hint = app_for_close.update(cx, |app, _| {
-                        app.save_window_preferences(window, hide_to_tray)
-                    }).unwrap_or(false);
-                    if !hide_to_tray {
-                        cx.quit();
-                        return true;
-                    }
-                    #[cfg(target_os = "windows")]
-                    win_window::hide_main_window();
-                    #[cfg(not(target_os = "windows"))]
-                    cx.hide();
-                    if show_hint {
-                        cx.spawn(async move |_| {
-                            rfd::AsyncMessageDialog::new()
-                                .set_title("Tuka 已最小化到托盘")
-                                .set_description("点击系统托盘中的 Tuka 图标可重新打开窗口。")
-                                .show().await;
-                        }).detach();
-                    }
-                    false
                 });
                 app_entity = Some(view.clone());
                 cx.new(|cx| Root::new(view, window, cx))
@@ -371,13 +473,33 @@ fn main() {
 
         #[cfg(target_os = "macos")]
         {
+            let hide_view = app_entity.clone();
+            cx.on_action(move |_: &HideToTray, cx| {
+                defer_hide_or_quit_main_window(main_window, hide_view.clone(), has_tray, cx);
+            });
+
+            let close_view = app_entity.clone();
+            cx.on_action(move |_: &CloseToTray, cx| {
+                defer_hide_or_quit_main_window(main_window, close_view.clone(), has_tray, cx);
+            });
+
             let quit_view = app_entity.clone();
             cx.on_action(move |_: &QuitTuka, cx| {
-                if let (Some(win), Some(view)) = (main_window, &quit_view) {
-                    let _ = win.update(cx, |_, window, cx| view.update(cx, |app, cx| app.request_quit(window, cx)));
-                } else {
-                    cx.quit();
-                }
+                let view = quit_view.clone();
+                cx.defer(move |cx| {
+                    if let (Some(win), Some(view)) = (main_window, view.as_ref()) {
+                        if let Err(err) = win.update(cx, |_, window, cx| {
+                            view.update(cx, |app, cx| app.request_quit(window, cx))
+                        }) {
+                            tracing::warn!(error = %err, "main window unavailable during quit");
+                            if !view.update(cx, |app, cx| app.confirm_close(cx)) {
+                                cx.quit();
+                            }
+                        }
+                    } else {
+                        cx.quit();
+                    }
+                });
             });
         }
         cx.spawn(async move |cx| {
@@ -385,6 +507,8 @@ fn main() {
                 match cmd {
                     TrayCommand::ShowWindow => {
                         let _ = cx.update(|cx| {
+                            #[cfg(target_os = "macos")]
+                            mac_icon::unhide_app();
                             if let Some(win) = main_window {
                                 let _ = win.update(cx, |_, window, _| window.activate_window());
                             }
@@ -456,7 +580,9 @@ fn app_key_bindings() -> Vec<KeyBinding> {
 fn macos_key_bindings() -> Vec<KeyBinding> {
     vec![
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-q", QuitTuka, None),
+        KeyBinding::new("cmd-q", HideToTray, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-w", CloseToTray, None),
         KeyBinding::new("cmd-n", NewTask, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-k", FocusTaskSearch, None),
@@ -492,8 +618,25 @@ mod keybinding_tests {
     fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
         let mac = macos_key_bindings();
         let win = non_macos_key_bindings();
-        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 10 } else { 9 });
+        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 11 } else { 9 });
         assert_eq!(win.len(), 9);
+        #[cfg(target_os = "macos")]
+        {
+            use gpui::Action as _;
+            assert!(mac.iter().any(|b| {
+                b.action().name() == HideToTray.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "q"
+                    && b.keystrokes()[0].modifiers().platform
+            }));
+            assert!(mac.iter().any(|b| {
+                b.action().name() == CloseToTray.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "w"
+                    && b.keystrokes()[0].modifiers().platform
+            }));
+            assert!(!mac.iter().any(|b| b.action().name() == QuitTuka.name()));
+        }
     }
 
     #[test]

@@ -1,5 +1,10 @@
+use tray_icon::menu::accelerator::Accelerator;
+#[cfg(target_os = "macos")]
+use tray_icon::menu::accelerator::{Code, Modifiers};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+#[cfg(not(target_os = "macos"))]
+use tray_icon::{MouseButton, MouseButtonState};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -21,6 +26,28 @@ impl TrayHandle {
 
 impl gpui::Global for TrayHandle {}
 
+fn show_window_accelerator() -> Option<Accelerator> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accelerator::new(Modifiers::META, Code::KeyM))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn quit_app_accelerator() -> Option<Accelerator> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(Accelerator::new(Modifiers::META, Code::KeyQ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Creates the system tray icon (macOS menu bar / Windows notification area)
 /// and forwards menu/click actions over `tx`.
 pub fn setup_tray(
@@ -29,7 +56,12 @@ pub fn setup_tray(
     autostart_enabled: bool,
 ) -> Option<TrayHandle> {
     let menu = Menu::new();
-    let show_item = MenuItem::with_id("tuka.show", "显示 Tuka 主窗口", true, None);
+    let show_item = MenuItem::with_id(
+        "tuka.show",
+        "显示 Tuka 主窗口",
+        true,
+        show_window_accelerator(),
+    );
     let autostart_item = CheckMenuItem::with_id(
         "tuka.autostart",
         "开机自启动",
@@ -38,7 +70,7 @@ pub fn setup_tray(
         None,
     );
     let sep = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::with_id("tuka.quit", "完全退出 Tuka", true, None);
+    let quit_item = MenuItem::with_id("tuka.quit", "完全退出 Tuka", true, quit_app_accelerator());
     let _ = menu.append(&show_item);
     let _ = menu.append(&autostart_item);
     let _ = menu.append(&sep);
@@ -102,4 +134,29 @@ pub fn setup_tray(
         _tray: tray,
         autostart_item,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_menu_accelerators_match_platform() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                show_window_accelerator(),
+                Some(Accelerator::new(Modifiers::META, Code::KeyM))
+            );
+            assert_eq!(
+                quit_app_accelerator(),
+                Some(Accelerator::new(Modifiers::META, Code::KeyQ))
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(show_window_accelerator(), None);
+            assert_eq!(quit_app_accelerator(), None);
+        }
+    }
 }
