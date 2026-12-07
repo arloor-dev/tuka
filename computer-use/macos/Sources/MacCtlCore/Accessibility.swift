@@ -261,7 +261,7 @@ public enum Accessibility {
 
         let appEl = AXUIElementCreateApplication(window.pid)
         _ = enableManualAccessibility(appEl: appEl)
-        guard let winEl = findAXWindow(appEl: appEl, target: window) else {
+        guard let winEl = findAXWindow(appEl: appEl, target: window, requireMatchingFrame: window.isOtherSpace) else {
             throw MacCtlError("ax_window_not_found", "无法定位窗口的 AXUIElement 根节点。")
         }
 
@@ -269,7 +269,8 @@ public enum Accessibility {
         if let direct = elementAtPath(winEl, path: node.axPath) {
             let liveRole = stringAttr(direct, kAXRoleAttribute) ?? ""
             let liveTitle = cleanText(stringAttr(direct, kAXTitleAttribute))
-            if liveRole == node.role && (node.title == nil || liveTitle == node.title) {
+            if liveRole == node.role && (node.title == nil || liveTitle == node.title)
+                && (!window.isOtherSpace || matchesCrossSpaceReference(direct, node: node, window: window)) {
                 return (node, direct)
             }
         }
@@ -304,6 +305,11 @@ public enum Accessibility {
     }
 
     static func selectRow(containing element: AXUIElement) -> Bool {
+        selectTableRow(containing: element) == true
+    }
+
+    /// nil means this reference did not address a table or outline row.
+    private static func selectTableRow(containing element: AXUIElement) -> Bool? {
         var current: AXUIElement? = element
         for _ in 0..<8 {
             guard let row = current else { break }
@@ -319,12 +325,86 @@ public enum Accessibility {
                     }
                     ancestor = parentElement(container)
                 }
-                return false
+                return nil
             }
             if role == "AXWindow" { break }
             current = parentElement(row)
         }
+        return nil
+    }
+
+    static let crossSpacePressRoles: Set<String> = [
+        "AXCheckBox", "AXSwitch", "AXRadioButton", "AXDisclosureTriangle", "AXTab", "AXRow", "AXToggleButton",
+    ]
+
+    static func performCrossSpaceClick(element: AXUIElement) async throws -> Bool {
+        if let selected = selectTableRow(containing: element) { return selected }
+        let role = stringAttr(element, kAXRoleAttribute) ?? ""
+        guard crossSpacePressRoles.contains(role),
+              boolAttr(element, kAXEnabledAttribute) != false,
+              actionNames(element).contains(kAXPressAction) else { return false }
+        let observed = [kAXValueAttribute, kAXSelectedAttribute].compactMap { attribute in
+            scalarValue(element, attribute).map { (attribute, $0) }
+        }
+        guard !observed.isEmpty else { return false }
+        let result = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        guard result == .success || result == .cannotComplete else { return false }
+        // AppKit can commit a press before AX returns cannotComplete. Observe only.
+        for _ in 0..<3 {
+            try await Task.sleep(nanoseconds: 60_000_000)
+            if observed.contains(where: { verifiedPress(result, before: $0.1, after: scalarValue(element, $0.0)) }) { return true }
+        }
         return false
+    }
+
+    static func verifiedPress(_ result: AXError, before: NSNumber?, after: NSNumber?) -> Bool {
+        guard result == .success || result == .cannotComplete, let before, let after else { return false }
+        return before != after
+    }
+
+    static func scrollBar(at point: CGPoint, in window: WindowInfo, direction: ScrollDirection) -> AXUIElement? {
+        guard point.x >= 0, point.y >= 0, point.x < window.bounds.w, point.y < window.bounds.h else { return nil }
+        let app = AXUIElementCreateApplication(window.pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        guard let root = findAXWindow(appEl: app, target: window, requireMatchingFrame: true) else { return nil }
+        let absolute = CGPoint(x: point.x + window.bounds.x, y: point.y + window.bounds.y)
+        // Global hit-testing would hit the foreground Space. Walk only the verified
+        // target window and choose the innermost scroll area at the requested point.
+        var pending: [(AXUIElement, [Int])] = [(root, [])]
+        var visited = Set<AXUIElement>()
+        var areas: [(AXUIElement, [Int])] = []
+        while let (element, path) = pending.popLast() {
+            guard visited.insert(element).inserted else { continue }
+            guard visited.count <= 600, path.count <= 16 else { return nil }
+            let role = stringAttr(element, kAXRoleAttribute)
+            if role == kAXScrollAreaRole {
+                guard let frame = elementFrame(element), frame.contains(absolute) else { continue }
+                areas.append((element, path))
+            }
+            if role != kAXScrollBarRole {
+                pending.append(contentsOf: childElements(element).enumerated().reversed().map { ($0.element, path + [$0.offset]) })
+            }
+        }
+        guard let (area, path) = areas.max(by: { $0.1.count < $1.1.count }),
+              areas.allSatisfy({ path.starts(with: $0.1) }) else { return nil }
+        let attribute = direction == .up || direction == .down ? kAXVerticalScrollBarAttribute : kAXHorizontalScrollBarAttribute
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(area, attribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let bar = value as! AXUIElement
+        guard stringAttr(bar, kAXRoleAttribute) == kAXScrollBarRole,
+              boolAttr(bar, kAXEnabledAttribute) != false,
+              isSettable(bar, kAXValueAttribute) else { return nil }
+        return bar
+    }
+
+    static func scrollBarValue(_ bar: AXUIElement) -> Double? {
+        guard let number = scalarValue(bar, kAXValueAttribute), CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let value = number.doubleValue
+        guard (0...1).contains(value),
+              (scalarValue(bar, kAXMinValueAttribute)?.doubleValue ?? 0) == 0,
+              (scalarValue(bar, kAXMaxValueAttribute)?.doubleValue ?? 1) == 1 else { return nil }
+        return value
     }
 
     /// L1.5 background upgrade for raw coordinate clicks: resolves the AX element at `(rx, ry)` inside
@@ -403,11 +483,22 @@ public enum Accessibility {
         return nil
     }
 
-    /// Performs true background text fill via `kAXValueAttribute` (falls back to `AXSelectedText` if supported).
-    public static func performFill(element: AXUIElement, text: String) -> Bool {
-        var settable: DarwinBoolean = false
-        let err = AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
-        if err == .success && settable.boolValue {
+    /// Performs true background text fill via `kAXValueAttribute`.
+    public static func performFill(element: AXUIElement, text: String, verifyValue: Bool = false) -> Bool {
+        if verifyValue {
+            guard [kAXTextFieldRole, kAXTextAreaRole].contains(stringAttr(element, kAXRoleAttribute) ?? ""),
+                  boolAttr(element, kAXEnabledAttribute) != false,
+                  stringAttr(element, kAXValueAttribute) != nil,
+                  isSettable(element, kAXValueAttribute) else { return false }
+            let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFTypeRef)
+            guard result == .success || result == .cannotComplete else { return false }
+            for _ in 0..<3 {
+                if stringAttr(element, kAXValueAttribute) == text { return true }
+                usleep(40_000)
+            }
+            return false
+        }
+        if isSettable(element, kAXValueAttribute) {
             if AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
                 return true
             }
@@ -453,7 +544,7 @@ public enum Accessibility {
 
     // MARK: - Private AX Helpers
 
-    public static func findAXWindow(appEl: AXUIElement, target: WindowInfo) -> AXUIElement? {
+    public static func findAXWindow(appEl: AXUIElement, target: WindowInfo, requireMatchingFrame: Bool = false) -> AXUIElement? {
         var value: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value)
         guard err == .success, let rawList = value as? [AXUIElement], !rawList.isEmpty else {
@@ -463,14 +554,23 @@ public enum Accessibility {
                let f = focused
             {
                 let element = f as! AXUIElement
-                return stringAttr(element, kAXRoleAttribute) == "AXWindow" ? element : nil
+                guard stringAttr(element, kAXRoleAttribute) == "AXWindow",
+                      !requireMatchingFrame || matchesWindowFrame(element, target: target) else { return nil }
+                return element
             }
             return nil
         }
         // Some AX providers return application-root aliases in AXWindows. They
         // are not windows; traversing them can cycle through the whole app.
-        let list = rawList.filter { stringAttr($0, kAXRoleAttribute) == "AXWindow" }
+        let list = rawList.filter {
+            stringAttr($0, kAXRoleAttribute) == "AXWindow"
+                && (!requireMatchingFrame || matchesWindowFrame($0, target: target))
+        }
         guard !list.isEmpty else { return nil }
+        if requireMatchingFrame, list.count > 1 {
+            let named = list.filter { stringAttr($0, kAXTitleAttribute) == target.title }
+            return !target.title.isEmpty && named.count == 1 ? named.first : nil
+        }
 
         // 1. Best match by frame proximity + title.
         var best: (el: AXUIElement, score: Double)?
@@ -497,6 +597,20 @@ public enum Accessibility {
             }
         }
         return best?.el ?? list.first
+    }
+
+    private static func matchesWindowFrame(_ element: AXUIElement, target: WindowInfo) -> Bool {
+        guard let f = elementFrame(element) else { return false }
+        let b = target.bounds
+        let originDelta = abs(Double(f.minX) - b.x) + abs(Double(f.minY) - b.y)
+        let sizeDelta = abs(Double(f.width) - b.w) + abs(Double(f.height) - b.h)
+        return originDelta + sizeDelta <= 8
+    }
+
+    private static func matchesCrossSpaceReference(_ element: AXUIElement, node: AxNode, window: WindowInfo) -> Bool {
+        guard let frame = elementFrame(element) else { return false }
+        let origin = window.bounds
+        return abs(frame.minX - origin.x - node.frame.x) + abs(frame.minY - origin.y - node.frame.y) <= 8
     }
 
     private static func elementAtPath(_ root: AXUIElement, path: [Int]) -> AXUIElement? {
@@ -526,7 +640,7 @@ public enum Accessibility {
                 let desc = cleanText(stringAttr(el, kAXDescriptionAttribute))
                 let titleMatch = targetNode.title == nil || title == targetNode.title
                 let descMatch = targetNode.description == nil || desc == targetNode.description
-                if titleMatch && descMatch {
+                if titleMatch && descMatch && (!window.isOtherSpace || matchesCrossSpaceReference(el, node: targetNode, window: window)) {
                     var dist = 0.0
                     if let f = elementFrame(el) {
                         let rx = f.origin.x - window.bounds.x
@@ -596,6 +710,17 @@ public enum Accessibility {
         if let b = value as? Bool { return b }
         if let n = value as? NSNumber { return n.boolValue }
         return nil
+    }
+
+    private static func isSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
+        var value: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(element, attribute as CFString, &value) == .success && value.boolValue
+    }
+
+    private static func scalarValue(_ element: AXUIElement, _ attribute: String) -> NSNumber? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? NSNumber
     }
 
     private static func actionNames(_ el: AXUIElement) -> [String] {

@@ -246,3 +246,15 @@ func TestParseActionPreviousPIDRequiresTrailingMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptVerifiesOtherSpaceBackgroundInputBeforeSwitching(t *testing.T) {
+	for _, required := range []string{
+		"可回读的 fill @eN", "单次左键 click @eN", "AXScrollArea", "AXScrollBar",
+		"GPUI 虚拟列表滚动", "无状态按钮", "坐标点击", "key / type",
+		"cannotComplete", "禁止自动重发点击",
+	} {
+		if !strings.Contains(computerSubagentInstruction, required) {
+			t.Errorf("missing verified other-Space input guidance %q", required)
+		}
+	}
+}

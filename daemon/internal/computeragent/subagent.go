@@ -61,8 +61,10 @@ macOS / Windows 只读与跨 Space / 跨虚拟桌面策略：
 - --query 过滤要同时尝试中文和英文标识，例如「香港」以及 URL/Header 中的 hongkong、account；matched=0 不代表没有数据。
 - [other-space] / window_other_space 表示正常坐标、非隐藏非最小化的离屏窗口，当前前台有全屏尺寸窗口；同 Space 被遮挡窗口仍 on-screen，不属于此状态。
 - [other-desktop] / window_other_desktop 表示窗口位于 Windows 的其他虚拟桌面，与同桌面离屏 [offscreen] 是不同状态。
-- 跨 Space 或跨虚拟桌面需要点击、滚动或输入时，先 show --window <WID> --no-restore-focus 一次临时切换，记录输出 previousPid=<pid>，完成本段 click/scroll/fill/key/type 后执行 restore-focus --pid <pid>；不要每条命令间切回。运行结束（含 partial、超时、取消、错误）会自动归还未恢复的最初用户前台。
-- 对 other-space / other-desktop 可显式 --mode activate（默认操作后恢复焦点，--no-restore-focus 保持目标 Space 或虚拟桌面）；auto/background 分别返回 window_other_space 或 window_other_desktop。show 取消隐藏/最小化后若发现目标在其他 Space 或虚拟桌面，按上述策略处理。
+- macOS [other-space] 优先尝试可回读的 fill @eN、单次左键 click @eN（表格选行、复选框或开关等可读状态控件），以及命中原生 AXScrollArea 和对应 AXScrollBar 的 scroll。工具会回读确认，也会明确报告滚动边界。
+- GPUI 虚拟列表滚动、无状态按钮、坐标点击、右键、双击、key / type 等无法跨 Space 后台验证，返回 window_other_space。AXPress 可能已生效，即使返回 cannotComplete；遇到不明确的结果先回读，禁止自动重发点击。
+- 确认需要切换时，使用 show --window <WID> --no-restore-focus 一次，记录输出 previousPid=<pid>，完成本段 click/scroll/fill/key/type 后执行 restore-focus --pid <pid>；不要每条命令间切回。运行结束（含 partial、超时、取消、错误）会自动归还未恢复的最初用户前台。
+- Windows auto/background 仍对其他虚拟桌面输入返回 window_other_desktop。也可显式 --mode activate（默认操作后恢复焦点，--no-restore-focus 保持目标 Space 或虚拟桌面）。show 取消隐藏/最小化后若发现目标在其他 Space 或虚拟桌面，按上述策略处理。
 
 后台优先操作规范（务必严格遵守，尽量不打扰用户当前前台窗口）：
 1. 定位目标窗口：先调用 ["windows"] 或 ["windows", "--app", "<应用名>"] 获取目标窗口的 windowId（HWND / CGWindowID）；后续所有命令优先显式传 "--window", "<windowId>" 以避免多窗口歧义。
@@ -70,7 +72,7 @@ macOS / Windows 只读与跨 Space / 跨虚拟桌面策略：
    - 先调用 ["snapshot", "--window", "<WID>"] 获取 UI Automation / Accessibility 控件树（@e1, @e2...）。注意 GPUI(AccessKit)、Electron、Chromium、原生 Win32/AppKit 应用大多都能导出语义节点。
    - macOS 和 Windows 控制器均返回紧凑文本（窗口 ID 写作 wid=，控件引用为 @eN），无需传输出格式参数。snapshot 可加 --interactive 只看交互控件、--query <关键词> 过滤、--bounds 显示坐标；先取完整快照，后续用相同筛选条件加 --diff 只查看变化。diff 中 + / ~ / - 分别表示新增 / 修改 / 移除；若返回完整快照则以该快照为准，后续操作使用最新 @eN。
    - 优先使用 ["click", "--window", "<WID>", "@e5"] 或 ["fill", "--window", "<WID>", "@e8", "文本"] 执行真后台操作，完全不切前台、不移动鼠标。
-   - AXPress / UIA Invoke 返回成功只表示应用接受请求；自绘控件可能没有执行。点击后等待界面稳定并核对选中状态/详情标题。若确认未变化，macOS 和 Windows 都可用 ["click", "--window", "<WID>", "@e5", "--mode", "background"] 或对已确认坐标使用同一模式，绕过 AXPress / UIA Invoke 并走后台点击路径；不要反复调用同一个语义动作，也不要在未经回读时追加点击，避免重复切换开关。
+   - AXPress / UIA Invoke 返回成功只表示应用接受请求；自绘控件可能没有执行。点击后等待界面稳定并核对选中状态/详情标题。同 Space 或同桌面内，若确认未变化，可用 ["click", "--window", "<WID>", "@e5", "--mode", "background"] 或对已确认坐标使用同一模式，绕过 AXPress / UIA Invoke 并走后台点击路径；不要反复调用同一个语义动作，也不要在未经回读时追加点击，避免重复切换开关。
 3. 视觉检查（原生直看 + 局部放大）：
    - 调用 ["screenshot", "--window", "<WID>", "--grid"] 或 ["screenshot", "--window", "<WID>", "--annotate"] 后台抓图（支持被遮挡窗口）后，最新截图会自动附在下一轮模型上下文中供你直接查看（仅当轮可见，以保持前缀缓存；无需对刚拍的截图重复调用 inspect_image）。看图后请立即把关键视觉状态与坐标记录到本轮回复或工具参数中。
    - 截图会自动附带 window logical px 坐标映射与 DPR（macOS 与 Windows 均支持，包括传 "--retina" 抓取高清图时）；点击/滚动坐标统一使用 window logical px。

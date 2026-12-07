@@ -160,6 +160,7 @@ macOS 15 AppKit 的普通 PID 鼠标点击仍可能抬升窗口，默认拒绝 f
 - 遇到 `show_failed`、`window_other_space` 或 `window_other_desktop`，但 `snapshot` 已有节点时，禁止连打 `show`，直接读树。
 - `--query` 同时尝试中文和英文标识：例如「香港」以及 URL/Header 中的 `hongkong`、`account`，不能仅凭中文 `matched=0` 判断不存在。
 - macOS 通过 `[other-space]` / `window_other_space` 标记其他 Space，判定基于前台窗口匹配整个活跃显示器矩形及目标正常坐标。Windows 通过 `[other-desktop]` / `window_other_desktop` 标记其他虚拟桌面。两平台均将当前 Space 或桌面上被遮挡的窗口视为 on-screen。
-- 跨 Space 或跨虚拟桌面需交互时，用 `show --window <WID> --no-restore-focus` 切换一次，记录 `previousPid`，完成本段 `click` / `scroll` / `fill` / `key` / `type` 后执行 `restore-focus --pid <previousPid>`。daemon 在运行正常结束、partial、超时、取消或错误时自动归还尚未恢复的最初前台。
-- `auto` / `background` 对其他 Space 或虚拟桌面上的输入返回相应的可见性错误。显式 `--mode activate` 会切换并等待目标可用，默认在单次操作后恢复焦点。`--no-restore-focus` 保持目标 Space 或虚拟桌面。窗口取消隐藏或最小化后若被识别为其他 Space 或虚拟桌面，按上述跨桌面流程处理。
+- macOS `[other-space]` 可后台执行并回读核验 `fill @eN`、单次左键 `click @eN`（表格选行及复选框、开关等有可读状态的控件），以及命中原生 `AXScrollArea` 和对应 `AXScrollBar` 的滚动。
+- GPUI 虚拟列表滚动、无状态按钮、坐标点击、右键、双击以及 `key` / `type` 仍返回 `window_other_space`。遇到无法核实的 AX 动作，先回读状态再决定是否重试。Windows 其他虚拟桌面的后台输入仍返回 `window_other_desktop`。
+- 确认需切换时，用 `show --window <WID> --no-restore-focus` 一次，记录 `previousPid`，完成本段操作后用 `restore-focus --pid <previousPid>` 归还。daemon 在完成、partial、超时、取消或错误时归还尚未恢复的原前台。显式 `--mode activate` 默认在单次操作后归还焦点；`--no-restore-focus` 保留目标前台。隐藏、最小化、同 Space 或同桌面离屏及托盘目标须先 `show`；恢复后可能发现目标仍在其他 Space 或虚拟桌面。
 - 底层 MCP 对应 macOS 的 `mac_show` / `mac_restore_focus` 和 Windows 的 `win_show` / `win_restore_focus`。显示时传 `restoreFocus: false`，归还焦点时将 `previousPid` 传给 `pid`。直接使用底层 CLI/MCP 时，调用方负责最后归还焦点。

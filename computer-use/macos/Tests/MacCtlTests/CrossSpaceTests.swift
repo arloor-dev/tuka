@@ -39,14 +39,24 @@ import Testing
 
 @Test func fullScreenDetectionUsesUnfilteredFrontPidLayerZeroWindows() {
     let displays = [RectDTO(x: 0, y: 0, w: 1920, h: 1080)]
-    let front: [String: Any] = [kCGWindowOwnerPID as String: Int32(10), kCGWindowLayer as String: 0,
-        kCGWindowIsOnscreen as String: true,
+    let front: [String: Any] = [kCGWindowOwnerPID as String: Int32(10), kCGWindowOwnerName as String: "Antigravity",
+        kCGWindowLayer as String: 0, kCGWindowIsOnscreen as String: true,
         kCGWindowBounds as String: ["X": 0.0, "Y": 0.0, "Width": 1920.0, "Height": 1080.0]]
-    let target: [String: Any] = [kCGWindowOwnerPID as String: Int32(20), kCGWindowLayer as String: 0,
-        kCGWindowIsOnscreen as String: false,
+    let target: [String: Any] = [kCGWindowOwnerPID as String: Int32(20), kCGWindowOwnerName as String: "MITM Desktop",
+        kCGWindowLayer as String: 0, kCGWindowIsOnscreen as String: false,
         kCGWindowBounds as String: ["X": 96.0, "Y": 60.0, "Width": 1728.0, "Height": 929.0]]
+    let desktopFront: [String: Any] = [kCGWindowOwnerPID as String: Int32(20), kCGWindowOwnerName as String: "MITM Desktop",
+        kCGWindowLayer as String: 0, kCGWindowIsOnscreen as String: true,
+        kCGWindowBounds as String: ["X": 96.0, "Y": 60.0, "Width": 1728.0, "Height": 929.0]]
+    let dock: [String: Any] = [kCGWindowOwnerPID as String: Int32(30), kCGWindowOwnerName as String: "Dock",
+        kCGWindowLayer as String: 0, kCGWindowIsOnscreen as String: true,
+        kCGWindowBounds as String: ["X": 0.0, "Y": 0.0, "Width": 1920.0, "Height": 1080.0]]
     #expect(WindowManager.frontHasFullScreenWindow(rawList: [target, front], frontPid: 10, displays: displays))
-    #expect(!WindowManager.frontHasFullScreenWindow(rawList: [target, front], frontPid: 20, displays: displays))
+    // Transient focus on an offscreen app (e.g. right after unhide) does not leave the visible full-screen Space.
+    #expect(WindowManager.frontHasFullScreenWindow(rawList: [target, front], frontPid: 20, displays: displays))
+    // On a normal desktop Space, a visible non-fullscreen frontmost app or Dock backdrop is not full-screen.
+    #expect(!WindowManager.frontHasFullScreenWindow(rawList: [desktopFront, dock], frontPid: 20, displays: displays))
+    #expect(!WindowManager.frontHasFullScreenWindow(rawList: [target, dock], frontPid: 20, displays: displays))
     for (key, value) in [(kCGWindowLayer as String, 25 as Any), (kCGWindowIsOnscreen as String, false as Any)] {
         var invalid = front
         invalid[key] = value
@@ -118,4 +128,64 @@ import Testing
         #expect(result?["isError"] as? Bool == true)
         #expect(text.contains("[invalid_argument]"))
     }
+}
+
+@Test func windowReadinessRequiresConvergedOnScreenGeometry() {
+    let normal = WindowInfo(windowId: 7, pid: 8, appName: "App", bundleId: "", title: "",
+        bounds: RectDTO(x: 150, y: 237, w: 725, h: 533), isOnScreen: true, isFrontmost: true)
+    var thumbnail = normal
+    thumbnail.bounds = RectDTO(x: 1457, y: 863, w: 319, h: 284)
+    #expect(!WindowManager.stableVisibleWindow(nil, normal))
+    #expect(!WindowManager.stableVisibleWindow(thumbnail, normal))
+    #expect(!WindowManager.stableVisibleWindow(thumbnail, thumbnail, expectedSize: normal.bounds))
+    #expect(WindowManager.stableVisibleWindow(normal, normal, expectedSize: normal.bounds))
+
+    for key in [\WindowInfo.isMinimized, \WindowInfo.isHidden, \WindowInfo.isOtherSpace] {
+        var invisible = normal
+        invisible[keyPath: key] = true
+        #expect(!WindowManager.stableVisibleWindow(invisible, normal))
+        #expect(!WindowManager.stableVisibleWindow(normal, invisible))
+    }
+    var offscreen = normal
+    offscreen.isOnScreen = false
+    #expect(!WindowManager.stableVisibleWindow(offscreen, normal))
+
+    var fullscreen = normal
+    fullscreen.bounds = RectDTO(x: 0, y: 0, w: 1920, h: 1080)
+    var sliding = fullscreen
+    sliding.bounds.x = 1430
+    #expect(!WindowManager.stableVisibleWindow(sliding, sliding, expectedFrame: fullscreen.bounds))
+    #expect(!WindowManager.stableVisibleWindow(sliding, fullscreen))
+    #expect(WindowManager.stableVisibleWindow(fullscreen, fullscreen, expectedFrame: fullscreen.bounds))
+}
+
+@Test func crossSpacePressNeedsReadableChangedStateEvenWhenAXCannotComplete() {
+    let off = NSNumber(value: false), on = NSNumber(value: true)
+    #expect(!Accessibility.crossSpacePressRoles.contains("AXButton"))
+    #expect(Accessibility.crossSpacePressRoles.contains("AXCheckBox"))
+    #expect(Accessibility.verifiedPress(.cannotComplete, before: off, after: on))
+    #expect(Accessibility.verifiedPress(.success, before: on, after: off))
+    #expect(!Accessibility.verifiedPress(.cannotComplete, before: off, after: off))
+    #expect(!Accessibility.verifiedPress(.success, before: nil, after: on))
+    #expect(!Accessibility.verifiedPress(.success, before: off, after: nil))
+    #expect(!Accessibility.verifiedPress(.actionUnsupported, before: off, after: on))
+}
+
+@Test func crossSpaceScrollRequiresVerifiedDirectionalMovementOrAnExactBoundary() {
+    for direction in [ScrollDirection.down, .right] {
+        #expect(Engine.scrollAtBoundary(1, direction: direction))
+        #expect(!Engine.scrollAtBoundary(0, direction: direction))
+        #expect(Engine.verifiedScroll(from: 0.5, to: 0.6, direction: direction))
+        #expect(!Engine.verifiedScroll(from: 0.5, to: 0.4, direction: direction))
+    }
+    for direction in [ScrollDirection.up, .left] {
+        #expect(Engine.scrollAtBoundary(0, direction: direction))
+        #expect(!Engine.scrollAtBoundary(1, direction: direction))
+        #expect(Engine.verifiedScroll(from: 0.5, to: 0.4, direction: direction))
+        #expect(!Engine.verifiedScroll(from: 0.5, to: 0.6, direction: direction))
+    }
+    #expect(!Engine.scrollAtBoundary(0.999, direction: .down))
+    #expect(!Engine.verifiedScroll(from: 0.5, to: 0.5, direction: .down))
+    #expect(!Engine.verifiedScroll(from: 0.5, to: 1.01, direction: .down))
+    #expect(!Engine.verifiedScroll(from: 0.5, to: .nan, direction: .up))
 }

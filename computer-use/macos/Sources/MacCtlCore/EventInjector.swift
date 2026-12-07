@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Darwin
 import Dispatch
@@ -437,7 +438,7 @@ public enum EventInjector {
         restoreFocus: Bool,
         body: () -> Void
     ) throws -> Bool {
-        let prevFront = NSWorkspace.shared.frontmostApplication
+        let prevFront = currentFrontmostApplication()
         let prevCursor = CGEvent(source: privateEventSource)?.location
         let wasDifferent = prevFront != nil && prevFront?.processIdentifier != window.pid
 
@@ -463,42 +464,69 @@ public enum EventInjector {
         return false
     }
 
+    /// Live active check that does not rely on NSWorkspace's main-RunLoop KVO cache (which stays stale under dispatchMain).
+    static func isFrontmost(pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        return NSRunningApplication(processIdentifier: pid)?.isActive == true
+    }
+
+    /// Live frontmost application query safe under `dispatchMain()` without an AppKit RunLoop pump.
+    static func currentFrontmostApplication() -> NSRunningApplication? {
+        let systemWide = AXUIElementCreateSystemWide()
+        var appRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
+           let appRef {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(appRef as! AXUIElement, &pid) == .success, pid > 0,
+               let running = NSRunningApplication(processIdentifier: pid), running.isActive {
+                return running
+            }
+        }
+        for app in NSWorkspace.shared.runningApplications {
+            let pid = app.processIdentifier
+            if let fresh = NSRunningApplication(processIdentifier: pid), fresh.isActive {
+                return fresh
+            }
+        }
+        return nil
+    }
+
     static func bringFrontmost(pid: Int32, window: WindowInfo) -> Bool {
         if let app = NSRunningApplication(processIdentifier: pid) {
             app.activate(options: [.activateAllWindows])
         }
         Accessibility.raiseWindow(window: window)
-        if waitForFrontmost(pid: pid, timeoutMs: 150) {
+        if waitForFrontmost(pid: pid, timeoutMs: 350) {
             usleep(20_000)
             return true
         }
         // Use System Events fallback if macOS 14+ cooperative activation kept the previous app active.
         activateViaSystemEvents(pid: pid)
         Accessibility.raiseWindow(window: window)
-        return waitForFrontmost(pid: pid, timeoutMs: 120)
+        return waitForFrontmost(pid: pid, timeoutMs: 350)
     }
 
     static func restoreFrontmost(app: NSRunningApplication) -> Bool {
         let pid = app.processIdentifier
         app.activate(options: [.activateAllWindows])
-        if waitForFrontmost(pid: pid, timeoutMs: 150) {
+        if waitForFrontmost(pid: pid, timeoutMs: 350) {
             return true
         }
         // macOS 14+ cooperative activation often ignores NSRunningApplication.activate from a background CLI.
         activateViaSystemEvents(pid: pid)
-        return waitForFrontmost(pid: pid, timeoutMs: 150)
+        return waitForFrontmost(pid: pid, timeoutMs: 350)
     }
 
     private static func waitForFrontmost(pid: Int32, timeoutMs: Int) -> Bool {
         let stepUs: useconds_t = 10_000
         let maxSteps = max(1, timeoutMs / 10)
         for _ in 0..<maxSteps {
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            if isFrontmost(pid: pid) {
                 return true
             }
             usleep(stepUs)
         }
-        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        return isFrontmost(pid: pid)
     }
 
     private static func activateViaSystemEvents(pid: Int32) {

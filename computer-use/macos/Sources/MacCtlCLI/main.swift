@@ -122,8 +122,9 @@ func printUsage() {
     OUTPUT: compact text for agents (including errors).
 
     VISIBILITY: Read-only snapshot/screenshot work directly on hidden/minimized/offscreen/other-Space windows without show or Space switching. After show_failed/window_other_space with snapshot nodes, never repeat show; read the tree. Try Chinese and English --query identifiers (香港, hongkong, account from URL/Header).
-    [other-space]/window_other_space differs from same-Space offscreen and occluded on-screen windows. For interaction: show --window <WID> --no-restore-focus once, keep previousPid, complete the segment, then restore-focus --pid <previousPid>. The daemon returns outstanding focus at run end, including partial/timeout/cancellation/error; direct CLI/MCP callers must restore it themselves.
-    Explicit --mode activate can cross Spaces, wait for refreshed coordinates, then restore focus by default; --no-restore-focus keeps the target Space. Auto/background reject other-Space input. Hidden/minimized/same-Space offscreen/tray input still requires show first; never bypass with activate. Unhide/unminimize may reveal other-Space state.
+    [other-space] auto/background can verify fill @eN, single left click @eN on table rows or readable state controls, and scroll when the native AXScrollArea has an axis-matching AXScrollBar.
+    GPUI virtual-list scroll, stateless buttons, coordinate clicks, right/double clicks, key and type return window_other_space. Read back uncertain AX results before retrying. To switch, run show --window <WID> --no-restore-focus once, keep previousPid, finish the segment, then run restore-focus --pid <previousPid>. The daemon returns outstanding focus at run end, including partial/timeout/cancellation/error; direct CLI/MCP callers restore it themselves.
+    Explicit --mode activate can cross Spaces, wait for stable geometry and active focus, then restore focus by default. Hidden/minimized/same-Space offscreen/tray input still requires show first. Unhide/unminimize may reveal other-Space state.
       show restores the user's focus by default. A successful PID dispatch does not prove the control acted.
       Some AppKit views reject first mouse; pointer delivery may reorder background windows.
 
@@ -199,7 +200,7 @@ struct MacCtlMain {
                 guard let rawPid = parsed.string("--pid"), let pid = Int32(rawPid), pid > 0 else {
                     throw MacCtlError("invalid_argument", "restore-focus 需要 --pid <正整数>。")
                 }
-                print(try Engine.restoreFocus(pid: pid))
+                print(try await Engine.restoreFocus(pid: pid))
 
             case "show":
                 let result = try await Engine.show(selector: parsed.selector(), restoreFocus: !parsed.has("--no-restore-focus"), allowSensitive: parsed.has("--allow-sensitive"))

@@ -42,6 +42,35 @@ public enum WindowManager {
         }
     }
 
+    static func stableVisibleWindow(_ previous: WindowInfo?, _ current: WindowInfo?,
+                                    expectedFrame: RectDTO? = nil, expectedSize: RectDTO? = nil) -> Bool {
+        guard let previous, let current, previous.pid == current.pid, previous.windowId == current.windowId,
+              previous.isOnScreen, !previous.isHidden, !previous.isMinimized, !previous.isOtherSpace,
+              current.isOnScreen, !current.isHidden, !current.isMinimized, !current.isOtherSpace else { return false }
+        let a = previous.bounds, b = current.bounds
+        guard [b.x, b.y, b.w, b.h].allSatisfy(\.isFinite), b.w > 0, b.h > 0,
+              abs(a.x - b.x) <= 1, abs(a.y - b.y) <= 1,
+              abs(a.w - b.w) <= 1, abs(a.h - b.h) <= 1 else { return false }
+        if let expected = expectedFrame, (abs(expected.x - b.x) > 1 || abs(expected.y - b.y) > 1) { return false }
+        guard let expected = expectedFrame ?? expectedSize else { return true }
+        return abs(expected.w - b.w) <= 1 && abs(expected.h - b.h) <= 1
+    }
+
+    static func waitForStableWindow(pid: Int32, windowId: UInt32? = nil, title: String? = nil,
+                                    expectedFrame: RectDTO? = nil, expectedSize: RectDTO? = nil,
+                                    requireActive: Bool = false, timeout: Double) async throws -> WindowInfo? {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        var previous: WindowInfo?
+        repeat {
+            let visible = listWindows(titleFilter: title, pidFilter: pid, includeOffScreen: false, windowIdFilter: windowId)
+            let current = !requireActive || EventInjector.isFrontmost(pid: pid) ? visible.first : nil
+            if stableVisibleWindow(previous, current, expectedFrame: expectedFrame, expectedSize: expectedSize) { return current }
+            previous = current
+            try await Task.sleep(nanoseconds: 140_000_000)
+        } while ProcessInfo.processInfo.systemUptime <= deadline
+        return nil
+    }
+
     static func isOtherSpace(window: WindowInfo, frontIsFullScreen: Bool, displays: [RectDTO]) -> Bool {
         let b = window.bounds
         guard frontIsFullScreen, !window.isOnScreen, !window.isHidden, !window.isMinimized,
@@ -52,15 +81,30 @@ public enum WindowManager {
     }
 
     static func frontHasFullScreenWindow(rawList: [[String: Any]], frontPid: Int32, displays: [RectDTO]) -> Bool {
-        rawList.contains { entry in
-            guard entry[kCGWindowOwnerPID as String] as? Int32 == frontPid,
-                  entry[kCGWindowLayer as String] as? Int == 0,
+        var frontHasOnScreenNormalWindow = false
+        var nonDockFullScreenVisible = false
+        for entry in rawList {
+            guard entry[kCGWindowLayer as String] as? Int == 0,
                   entry[kCGWindowIsOnscreen as String] as? Bool == true,
+                  let ownerPid = entry[kCGWindowOwnerPID as String] as? Int32,
                   let b = entry[kCGWindowBounds as String] as? [String: Any],
                   let x = b["X"] as? Double, let y = b["Y"] as? Double,
-                  let w = b["Width"] as? Double, let h = b["Height"] as? Double else { return false }
-            return isFullScreen(bounds: RectDTO(x: x, y: y, w: w, h: h), displays: displays)
+                  let w = b["Width"] as? Double, let h = b["Height"] as? Double else { continue }
+            let rect = RectDTO(x: x, y: y, w: w, h: h)
+            let full = isFullScreen(bounds: rect, displays: displays)
+            if ownerPid == frontPid {
+                frontHasOnScreenNormalWindow = true
+                if full { return true }
+            } else if full {
+                let owner = entry[kCGWindowOwnerName as String] as? String ?? ""
+                let bundle = NSRunningApplication(processIdentifier: ownerPid)?.bundleIdentifier ?? ""
+                if bundle != "com.apple.dock" && owner != "Dock" && owner != "程序坞" {
+                    nonDockFullScreenVisible = true
+                }
+            }
         }
+        // During transient focus loss (e.g. unhiding an offscreen app), the visible full-screen Space window still fills the display.
+        return !frontHasOnScreenNormalWindow && nonDockFullScreenVisible
     }
 
     /// Input is the normal layer-0 list, including hidden/minimized/offscreen windows.
@@ -108,7 +152,7 @@ public enum WindowManager {
             return []
         }
 
-        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let frontPid = EventInjector.currentFrontmostApplication()?.processIdentifier ?? -1
         let displays = activeDisplayBounds()
         let frontIsFullScreen = frontHasFullScreenWindow(rawList: rawList, frontPid: frontPid, displays: displays)
         var appBundleCache: [Int32: (name: String, bundleId: String)] = [:]

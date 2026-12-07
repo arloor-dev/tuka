@@ -122,18 +122,27 @@ public enum Engine {
         try Permissions.requireUnlockedSession()
         var win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
-        let previous = options.mode == .activate ? NSWorkspace.shared.frontmostApplication : nil
+        let previous = options.mode == .activate ? EventInjector.currentFrontmostApplication() : nil
         var completed = false
         defer {
             // Failed operations must not strand the user in a different Space, even with no-restore-focus.
             if (!completed || options.restoreFocus), let previous,
                focusReturnPid(mode: options.mode, previousPid: previous.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil {
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil {
                 _ = EventInjector.restoreFrontmost(app: previous)
             }
         }
         if win.isOtherSpace && options.mode == .activate && !win.isHidden && !win.isMinimized {
             win = try await activateOtherSpace(win)
+        } else if win.isOtherSpace && !win.isHidden && !win.isMinimized {
+            try Permissions.requireAccessibility()
+            if let ref, !ref.isEmpty, !rightButton, !doubleClick, rx == nil, ry == nil,
+               let (node, element) = try? Accessibility.resolveRef(ref, window: win),
+               try await Accessibility.performCrossSpaceClick(element: element) {
+                let shot = try await postActionWaitAndCapture(window: win, options: options)
+                return ActionResult(ok: true, action: "click", mode: .ax, window: win,
+                    detail: "AX state verified \(node.ref)", restoredFocus: false, screenshotPath: shot)
+            }
         }
         try requireVisible(win)
 
@@ -227,7 +236,7 @@ public enum Engine {
         let shotPath = try await postActionWaitAndCapture(window: win, options: options)
         let focusRestored = options.restoreFocus
             && focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil
             && previous.map { EventInjector.restoreFrontmost(app: $0) } == true
         completed = true
         return ActionResult(
@@ -239,7 +248,7 @@ public enum Engine {
             restoredFocus: focusRestored || restored,
             screenshotPath: shotPath,
             previousPid: focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                                        currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                                        currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier)
         )
     }
 
@@ -253,18 +262,26 @@ public enum Engine {
         try Permissions.requireUnlockedSession()
         var win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
-        let previous = options.mode == .activate ? NSWorkspace.shared.frontmostApplication : nil
+        let previous = options.mode == .activate ? EventInjector.currentFrontmostApplication() : nil
         var completed = false
         defer {
             // Failed operations must not strand the user in a different Space, even with no-restore-focus.
             if (!completed || options.restoreFocus), let previous,
                focusReturnPid(mode: options.mode, previousPid: previous.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil {
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil {
                 _ = EventInjector.restoreFrontmost(app: previous)
             }
         }
         if win.isOtherSpace && options.mode == .activate && !win.isHidden && !win.isMinimized {
             win = try await activateOtherSpace(win)
+        } else if win.isOtherSpace && !win.isHidden && !win.isMinimized {
+            try Permissions.requireAccessibility()
+            if let (node, element) = try? Accessibility.resolveRef(ref, window: win),
+               Accessibility.performFill(element: element, text: text, verifyValue: true) {
+                let shot = try await postActionWaitAndCapture(window: win, options: options)
+                return ActionResult(ok: true, action: "fill", mode: .ax, window: win,
+                    detail: "AXSetValue \(node.ref) (\(text.count) chars)", restoredFocus: false, screenshotPath: shot)
+            }
         }
         try requireVisible(win)
         let (node, element) = try Accessibility.resolveRef(ref, window: win)
@@ -302,7 +319,7 @@ public enum Engine {
         let shotPath = try await postActionWaitAndCapture(window: win, options: options)
         let focusRestored = options.restoreFocus
             && focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil
             && previous.map { EventInjector.restoreFrontmost(app: $0) } == true
         completed = true
         return ActionResult(
@@ -314,7 +331,7 @@ public enum Engine {
             restoredFocus: focusRestored || restored,
             screenshotPath: shotPath,
             previousPid: focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                                        currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                                        currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier)
         )
     }
 
@@ -326,13 +343,13 @@ public enum Engine {
         try Permissions.requireUnlockedSession()
         var win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
-        let previous = options.mode == .activate ? NSWorkspace.shared.frontmostApplication : nil
+        let previous = options.mode == .activate ? EventInjector.currentFrontmostApplication() : nil
         var completed = false
         defer {
             // Failed operations must not strand the user in a different Space, even with no-restore-focus.
             if (!completed || options.restoreFocus), let previous,
                focusReturnPid(mode: options.mode, previousPid: previous.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil {
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil {
                 _ = EventInjector.restoreFrontmost(app: previous)
             }
         }
@@ -350,7 +367,7 @@ public enum Engine {
         let shotPath = try await postActionWaitAndCapture(window: win, options: options)
         let focusRestored = options.restoreFocus
             && focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil
             && previous.map { EventInjector.restoreFrontmost(app: $0) } == true
         completed = true
         return ActionResult(
@@ -362,7 +379,7 @@ public enum Engine {
             restoredFocus: focusRestored || r,
             screenshotPath: shotPath,
             previousPid: focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                                        currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                                        currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier)
         )
     }
 
@@ -374,13 +391,13 @@ public enum Engine {
         try Permissions.requireUnlockedSession()
         var win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
-        let previous = options.mode == .activate ? NSWorkspace.shared.frontmostApplication : nil
+        let previous = options.mode == .activate ? EventInjector.currentFrontmostApplication() : nil
         var completed = false
         defer {
             // Failed operations must not strand the user in a different Space, even with no-restore-focus.
             if (!completed || options.restoreFocus), let previous,
                focusReturnPid(mode: options.mode, previousPid: previous.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil {
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil {
                 _ = EventInjector.restoreFrontmost(app: previous)
             }
         }
@@ -398,7 +415,7 @@ public enum Engine {
         let shotPath = try await postActionWaitAndCapture(window: win, options: options)
         let focusRestored = options.restoreFocus
             && focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil
             && previous.map { EventInjector.restoreFrontmost(app: $0) } == true
         completed = true
         return ActionResult(
@@ -410,7 +427,7 @@ public enum Engine {
             restoredFocus: focusRestored || r,
             screenshotPath: shotPath,
             previousPid: focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                                        currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                                        currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier)
         )
     }
 
@@ -425,18 +442,21 @@ public enum Engine {
         let dx = input.dx, dy = input.dy
         var win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: options.allowSensitive)
-        let previous = options.mode == .activate ? NSWorkspace.shared.frontmostApplication : nil
+        let previous = options.mode == .activate ? EventInjector.currentFrontmostApplication() : nil
         var completed = false
         defer {
             // Failed operations must not strand the user in a different Space, even with no-restore-focus.
             if (!completed || options.restoreFocus), let previous,
                focusReturnPid(mode: options.mode, previousPid: previous.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil {
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil {
                 _ = EventInjector.restoreFrontmost(app: previous)
             }
         }
         if win.isOtherSpace && options.mode == .activate && !win.isHidden && !win.isMinimized {
             win = try await activateOtherSpace(win)
+        } else if win.isOtherSpace && !win.isHidden && !win.isMinimized {
+            try Permissions.requireAccessibility()
+            return try await scrollOtherSpace(window: win, rx: rx, ry: ry, input: input, options: options)
         }
         try requireVisible(win)
         CursorOverlayClient.notifyScroll(window: win, rx: rx, ry: ry, dx: dx, dy: dy)
@@ -451,7 +471,7 @@ public enum Engine {
         let shotPath = try await postActionWaitAndCapture(window: win, options: options)
         let focusRestored = options.restoreFocus
             && focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                              currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier) != nil
+                              currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier) != nil
             && previous.map { EventInjector.restoreFrontmost(app: $0) } == true
         completed = true
         return ActionResult(
@@ -463,7 +483,7 @@ public enum Engine {
             restoredFocus: focusRestored || r,
             screenshotPath: shotPath,
             previousPid: focusReturnPid(mode: options.mode, previousPid: previous?.processIdentifier, targetPid: win.pid,
-                                        currentPid: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                                        currentPid: EventInjector.currentFrontmostApplication()?.processIdentifier)
         )
     }
 
@@ -482,40 +502,95 @@ public enum Engine {
             throw MacCtlError("window_minimized", "窗口已最小化；请先运行 show --window \(window.windowId)。")
         }
         if window.isOtherSpace {
-            throw MacCtlError("window_other_space", "窗口位于其他 Space；只读可直接 snapshot/screenshot，不需要 show。需要点击、滚动或输入时，使用 show --window \(window.windowId) --no-restore-focus 临时切换 Space，完成本段操作后用 restore-focus --pid <previousPid> 恢复原前台。")
+            throw otherSpaceError(window)
         }
         if !window.isOnScreen {
             throw MacCtlError("window_offscreen", "窗口离屏；请先运行 show --window \(window.windowId) 或 show --app \"\(window.appName)\"。")
         }
     }
 
+    private static func otherSpaceError(_ window: WindowInfo) -> MacCtlError {
+        MacCtlError("window_other_space", "窗口位于其他 Space，此操作无法在后台核验。可直接 snapshot/screenshot，不需要 show。若操作可能已经生效，先回读结果；确认仍需交互后用 show --window \(window.windowId) --no-restore-focus 切换一次，结束时用 restore-focus --pid <previousPid> 恢复原前台。")
+    }
+
+    static func scrollAtBoundary(_ value: Double, direction: ScrollDirection) -> Bool {
+        switch direction {
+        case .up, .left: value == 0
+        case .down, .right: value == 1
+        }
+    }
+
+    static func verifiedScroll(from before: Double, to after: Double, direction: ScrollDirection) -> Bool {
+        guard (0...1).contains(before), (0...1).contains(after) else { return false }
+        switch direction {
+        case .up, .left: return after < before
+        case .down, .right: return after > before
+        }
+    }
+
+    private static func scrollOtherSpace(window: WindowInfo, rx: Double, ry: Double,
+                                         input: ScrollInput, options: ActionOptions) async throws -> ActionResult {
+        guard let bar = Accessibility.scrollBar(at: CGPoint(x: rx, y: ry), in: window, direction: input.direction),
+              let before = Accessibility.scrollBarValue(bar) else { throw otherSpaceError(window) }
+        let boundary = scrollAtBoundary(before, direction: input.direction)
+        if !boundary {
+            _ = try EventInjector.sendScroll(window: window, rx: rx, ry: ry, input: input, mode: .background, restoreFocus: false)
+            var moved = false
+            for _ in 0..<4 {
+                try await Task.sleep(nanoseconds: 70_000_000)
+                if let after = Accessibility.scrollBarValue(bar), verifiedScroll(from: before, to: after, direction: input.direction) {
+                    moved = true
+                    break
+                }
+            }
+            guard moved else { throw otherSpaceError(window) }
+        }
+        let shot = try await postActionWaitAndCapture(window: window, options: options)
+        return ActionResult(ok: true, action: "scroll", mode: boundary ? .ax : .pidEvent, window: window,
+            detail: "direction=\(input.direction.rawValue) amount=\(input.amount) \(boundary ? "at boundary" : "gesture=phased AXScrollBar verified")",
+            restoredFocus: false, screenshotPath: shot)
+    }
+
     /// Activation and Space animations are separate: wait for the window, then use refreshed bounds.
     static func activateOtherSpace(_ window: WindowInfo) async throws -> WindowInfo {
         try Permissions.requireAccessibility()
-        guard EventInjector.bringFrontmost(pid: window.pid, window: window) else {
-            throw MacCtlError("activation_failed", "未能激活其他 Space 的目标应用；未发送输入事件。")
-        }
-        let deadline = ProcessInfo.processInfo.systemUptime + 3.0
-        repeat {
-            try await Task.sleep(nanoseconds: 80_000_000)
-            if let current = try? WindowManager.resolveWindow(WindowSelector(windowId: window.windowId)),
-               current.isOnScreen && !current.isHidden && !current.isMinimized {
-                // Leave time for the Space transition to settle before resolving coordinates again.
-                try await Task.sleep(nanoseconds: 200_000_000)
-                let settled = try WindowManager.resolveWindow(WindowSelector(windowId: window.windowId))
-                if settled.isOnScreen && !settled.isHidden && !settled.isMinimized { return settled }
+        let previousPid = EventInjector.currentFrontmostApplication()?.processIdentifier
+        if !EventInjector.bringFrontmost(pid: window.pid, window: window) {
+            // A cold activation can be ignored with no focus or Space change.
+            // Retry once only while the original app still owns the foreground.
+            guard let previousPid, previousPid != window.pid,
+                  EventInjector.isFrontmost(pid: previousPid),
+                  let current = try? WindowManager.resolveWindow(WindowSelector(windowId: window.windowId)),
+                  current.pid == window.pid, current.isOtherSpace,
+                  EventInjector.isFrontmost(pid: previousPid),
+                  EventInjector.bringFrontmost(pid: window.pid, window: current) else {
+                throw MacCtlError("activation_failed", "未能激活其他 Space 的目标应用；未发送输入事件。")
             }
-        } while ProcessInfo.processInfo.systemUptime < deadline
+        }
+        if let settled = try await WindowManager.waitForStableWindow(pid: window.pid, windowId: window.windowId,
+            expectedSize: window.isOtherSpace ? window.bounds : nil, requireActive: true, timeout: 3) {
+            return settled
+        }
         throw MacCtlError("window_other_space", "切换 Space 后目标窗口仍不可见；未发送输入。只读可直接 snapshot/screenshot。")
     }
 
-    public static func restoreFocus(pid: Int32) throws -> String {
+    public static func restoreFocus(pid: Int32) async throws -> String {
         try Permissions.requireUnlockedSession()
         guard pid > 0, let app = NSRunningApplication(processIdentifier: pid) else {
             throw MacCtlError("app_not_found", "未找到要恢复焦点的进程 pid=\(pid)。")
         }
+        let windows = WindowManager.listWindows(pidFilter: pid, includeOffScreen: true)
+        let displays = WindowManager.activeDisplayBounds()
+        // Prefer the fullscreen window when the recorded app is in another Space.
+        let fullscreen = windows.first { WindowManager.isFullScreen(bounds: $0.bounds, displays: displays) }
         guard EventInjector.restoreFrontmost(app: app) else {
             throw MacCtlError("restore_focus_failed", "未能在时限内归还焦点给 pid=\(pid)。")
+        }
+        if !windows.isEmpty {
+            guard try await WindowManager.waitForStableWindow(pid: pid, windowId: fullscreen?.windowId,
+                expectedFrame: fullscreen?.bounds, requireActive: true, timeout: 3) != nil else {
+                throw MacCtlError("restore_focus_failed", "pid=\(pid) 的窗口未稳定回到可见 Space。")
+            }
         }
         return "ok restore-focus pid=\(pid)"
     }
