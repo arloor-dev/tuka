@@ -189,16 +189,59 @@ impl ImageViewerState {
     }
 }
 
+fn percent_decode_path(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_subagent_screenshot_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        let b = rest.as_bytes();
+        // Strip leading slash before Windows drive letters like `/C:/...`.
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            &rest[1..]
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    };
+    percent_decode_path(stripped)
+}
+
 fn is_subagent_screenshot_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let normalized = trimmed
-        .strip_prefix("file:///")
-        .or_else(|| trimmed.strip_prefix("file://"))
-        .unwrap_or(trimmed)
-        .replace('\\', "/");
+    let normalized = normalize_subagent_screenshot_path(trimmed).replace('\\', "/");
     let parts: Vec<&str> = normalized.split('/').filter(|p| !p.is_empty()).collect();
     if parts.len() < 5 {
         return false;
@@ -240,8 +283,9 @@ pub fn resolve_markdown_image_source(
         let target = path.to_string_lossy().into_owned();
         Some((path.into(), Some(target)))
     } else if is_subagent_screenshot_path(url) {
-        let auth = api.authenticated_workspace_file_url(url);
-        Some((auth.into(), Some(url.to_string())))
+        let normalized = normalize_subagent_screenshot_path(url);
+        let auth = api.authenticated_workspace_file_url(&normalized);
+        Some((auth.into(), Some(normalized)))
     } else {
         None
     }
@@ -1175,5 +1219,46 @@ mod tests {
         assert_eq!(items[0].title, "第 02 步 · screenshot");
         assert_eq!(items[1].title, "SummaryShot");
         assert_eq!(items[2].title, "crop-2.png");
+    }
+
+    #[test]
+    fn resolves_macos_subagent_screenshot_paths_with_spaces_without_double_encoding() {
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:18080".into(),
+            token: "tok".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let raw_path = "/Users/bytedance/Library/Application Support/tuka/computer-runs/ef0f/db3b/screenshots/shot-3.png";
+        let encoded_path = "/Users/bytedance/Library/Application%20Support/tuka/computer-runs/ef0f/db3b/screenshots/shot-3.png";
+        let file_uri = "file:///Users/bytedance/Library/Application%20Support/tuka/computer-runs/ef0f/db3b/screenshots/shot-3.png";
+
+        for candidate in [raw_path, encoded_path, file_uri] {
+            let (source, open_target) =
+                resolve_markdown_image_source(candidate, "", &api).expect("should resolve");
+            assert_eq!(open_target.as_deref(), Some(raw_path));
+            let rendered_uri = match source {
+                ImageSource::Resource(gpui::Resource::Uri(uri)) => uri.to_string(),
+                _ => panic!("expected uri resource"),
+            };
+            assert!(
+                rendered_uri.contains("Application%20Support"),
+                "expected single percent-encoded space in {rendered_uri}"
+            );
+            assert!(
+                !rendered_uri.contains("Application%2520Support"),
+                "must not double-encode spaces in {rendered_uri}"
+            );
+        }
+
+        let doc = IncrementalMarkdownDoc::from_complete(&format!(
+            "滚动前：\n\n![滚动前的会话列表]({raw_path})\n\n滚动后：\n\n![滚动后的会话列表]({encoded_path})"
+        ));
+        let items = collect_markdown_images("turn:1", &doc, "", &api);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "滚动前的会话列表");
+        assert_eq!(items[0].open_target.as_deref(), Some(raw_path));
+        assert_eq!(items[1].title, "滚动后的会话列表");
+        assert_eq!(items[1].open_target.as_deref(), Some(raw_path));
     }
 }

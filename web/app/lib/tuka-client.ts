@@ -489,16 +489,24 @@ export function resolveTukaAsset(
     return null;
   }
 
+  let localPath = trimmed;
+  if (!/^file:/i.test(localPath) && localPath.includes("%")) {
+    try {
+      localPath = decodeURIComponent(localPath);
+    } catch {
+      // Keep original literal path when `%` is not valid percent-encoding.
+    }
+  }
   const sessionQuery = options?.sessionId?.trim()
     ? `sessionId=${encodeURIComponent(options.sessionId.trim())}&`
     : "";
-  const orig = `workspace/file?${sessionQuery}path=${encodeURIComponent(trimmed)}`;
+  const orig = `workspace/file?${sessionQuery}path=${encodeURIComponent(localPath)}`;
   const scaled = w > 0 ? `${orig}&w=${w}` : orig;
   return makeAsset(
     "workspace_file",
     orig,
     scaled,
-    `${target.id}:ws:${options?.sessionId || ""}:${trimmed}:w${w}`,
+    `${target.id}:ws:${options?.sessionId || ""}:${localPath}:w${w}`,
   );
 }
 

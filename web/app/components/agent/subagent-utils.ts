@@ -228,21 +228,34 @@ export function extractSubagentScreenshots(result: unknown): string[] {
   return out;
 }
 
-export function normalizeScreenshotPathKey(raw: string): string {
+function tryDecodeLocalPath(raw: string): string {
+  if (!raw.includes("%")) return raw;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function stripFileScheme(raw: string): string {
   const trimmed = raw.trim();
-  const withoutFile = trimmed
-    .replace(/^file:\/\/\//i, "")
-    .replace(/^file:\/\//i, "");
+  if (/^file:\/\//i.test(trimmed)) {
+    const rest = trimmed.slice(7);
+    if (/^\/[A-Za-z]:/.test(rest)) return rest.slice(1);
+    return rest;
+  }
+  return trimmed;
+}
+
+export function normalizeScreenshotPathKey(raw: string): string {
+  const withoutFile = tryDecodeLocalPath(stripFileScheme(raw));
   return withoutFile.replace(/\\/g, "/").toLowerCase();
 }
 
 export function isSubagentScreenshotPath(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  const normalized = trimmed
-    .replace(/^file:\/\/\//i, "")
-    .replace(/^file:\/\//i, "")
-    .replace(/\\/g, "/");
+  const normalized = tryDecodeLocalPath(stripFileScheme(trimmed)).replace(/\\/g, "/");
   const parts = normalized.split("/").filter(Boolean);
   if (parts.length < 5) return false;
   const file = parts[parts.length - 1].toLowerCase();
@@ -254,10 +267,180 @@ export function isSubagentScreenshotPath(raw: string): boolean {
   return validExt && validPrefix && screenshotsDir === "screenshots" && validRunDir;
 }
 
-const SUBAGENT_SCREENSHOT_PATH_RE =
-  /(?:file:\/\/\/|[A-Za-z]:[\\/]|(?<![A-Za-z0-9_:/\\])\/)[^\s`"'()<>:：，。；！？（）【】]+?[\\/](?:browser-runs|computer-runs)[\\/][^\\/\s`"'()<>:：，。；！？（）【】]+[\\/][^\\/\s`"'()<>:：，。；！？（）【】]+[\\/]screenshots[\\/](?:shot|crop)-[^\\/\s`"'()<>:：，。；！？（）【】]+\.(?:png|jpe?g|webp|gif)/gi;
+function looksLikeSpacedImageDestination(dest: string): boolean {
+  const lower = dest.toLowerCase();
+  if (
+    dest.startsWith("/") ||
+    dest.startsWith("./") ||
+    dest.startsWith("../") ||
+    dest.startsWith("~/") ||
+    /^[A-Za-z]:[\\/]/.test(dest) ||
+    lower.startsWith("file://") ||
+    lower.startsWith("tuka-media://") ||
+    lower.startsWith("http://") ||
+    lower.startsWith("https://")
+  ) {
+    return true;
+  }
+  return /\.(?:png|jpe?g|webp|gif|svg|bmp|avif)$/i.test(lower);
+}
 
-const MARKDOWN_IMAGE_SRC_RE = /!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+function splitOptionalMarkdownTitle(trimmed: string): [string, string] {
+  for (const quote of ['"', "'"]) {
+    if (trimmed.endsWith(quote)) {
+      const openIdx = trimmed.lastIndexOf(quote, trimmed.length - 2);
+      if (openIdx > 0) {
+        const before = trimmed.slice(0, openIdx);
+        if (/\s$/.test(before) && before.trim().length > 0) {
+          const dest = before.trimEnd();
+          return [dest, trimmed.slice(dest.length)];
+        }
+      }
+    }
+  }
+  return [trimmed, ""];
+}
+
+function normalizeLineImageDestinations(line: string): string {
+  if (!line.includes("![")) return line;
+  const len = line.length;
+  let i = 0;
+  let lastCopied = 0;
+  let out = "";
+
+  while (i < len) {
+    if (line[i] === "`") {
+      let ticks = 0;
+      while (i + ticks < len && line[i + ticks] === "`") ticks++;
+      let j = i + ticks;
+      let closed = -1;
+      while (j < len) {
+        if (line[j] === "`") {
+          let run = 0;
+          while (j + run < len && line[j + run] === "`") run++;
+          if (run === ticks) {
+            closed = j + run;
+            break;
+          }
+          j += run;
+        } else {
+          j++;
+        }
+      }
+      i = closed >= 0 ? closed : i + ticks;
+      continue;
+    }
+
+    if (line[i] === "\\" && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+
+    if (line[i] === "!" && i + 1 < len && line[i + 1] === "[") {
+      let j = i + 2;
+      let bracketDepth = 1;
+      while (j < len && bracketDepth > 0) {
+        const ch = line[j];
+        if (ch === "\\" && j + 1 < len) {
+          j += 2;
+        } else if (ch === "[") {
+          bracketDepth++;
+          j++;
+        } else if (ch === "]") {
+          bracketDepth--;
+          j++;
+        } else if (ch === "\n" || ch === "\r") {
+          break;
+        } else {
+          j++;
+        }
+      }
+      if (bracketDepth === 0 && j < len && line[j] === "(") {
+        const openParen = j;
+        let k = openParen + 1;
+        let parenDepth = 1;
+        while (k < len && parenDepth > 0) {
+          const ch = line[k];
+          if (ch === "\\" && k + 1 < len) {
+            k += 2;
+          } else if (ch === "(") {
+            parenDepth++;
+            k++;
+          } else if (ch === ")") {
+            parenDepth--;
+            if (parenDepth === 0) break;
+            k++;
+          } else if (ch === "\n" || ch === "\r") {
+            break;
+          } else {
+            k++;
+          }
+        }
+        if (parenDepth === 0) {
+          const rawInner = line.slice(openParen + 1, k).trim();
+          if (rawInner && !rawInner.startsWith("<") && rawInner.includes(" ")) {
+            const [dest, titleSuffix] = splitOptionalMarkdownTitle(rawInner);
+            if (
+              dest.includes(" ") &&
+              !dest.includes("<") &&
+              !dest.includes(">") &&
+              looksLikeSpacedImageDestination(dest)
+            ) {
+              out += line.slice(lastCopied, openParen + 1) + `<${dest}>${titleSuffix}`;
+              lastCopied = k;
+            }
+          }
+          i = k + 1;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+
+  return lastCopied === 0 ? line : out + line.slice(lastCopied);
+}
+
+/**
+ * Wraps bare Markdown image destinations that contain spaces (such as macOS
+ * `/Users/.../Application Support/tuka/.../shot-3.png`) in `<...>` outside
+ * code fences and inline code spans so CommonMark parsers render them as images.
+ */
+export function normalizeMarkdownImageDestinations(markdown: string): string {
+  if (!markdown || !markdown.includes("![")) return markdown;
+  const lines = markdown.match(/[^\n]*\n|[^\n]+$/g);
+  if (!lines) return markdown;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let changed = false;
+  const out = lines.map((line) => {
+    const trimmed = line.trim();
+    if (fenceLen > 0) {
+      const closeMatch = trimmed.match(/^(`{3,}|~{3,})\s*$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      return line;
+    }
+    const openMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (openMatch) {
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      return line;
+    }
+    const next = normalizeLineImageDestinations(line);
+    if (next !== line) changed = true;
+    return next;
+  });
+  return changed ? out.join("") : markdown;
+}
+
+const SUBAGENT_SCREENSHOT_PATH_RE =
+  /(?:file:\/\/\/|[A-Za-z]:[\\/]|(?<![A-Za-z0-9_:/\\])\/)[^\r\n`"'()<>:：，。；！？（）【】]+?[\\/](?:browser-runs|computer-runs)[\\/][^\\/\s`"'()<>:：，。；！？（）【】]+[\\/][^\\/\s`"'()<>:：，。；！？（）【】]+[\\/]screenshots[\\/](?:shot|crop)-[^\\/\s`"'()<>:：，。；！？（）【】]+\.(?:png|jpe?g|webp|gif)/gi;
+
+const MARKDOWN_IMAGE_SRC_RE =
+  /!\[[^\]]*\]\((?:<([^>\r\n]+)>|([^)\r\n]+?))(?:\s+"[^"]*")?\)/g;
 
 export function extractUnembeddedSubagentScreenshots(markdown: string): string[] {
   if (!markdown) return [];
@@ -265,14 +448,15 @@ export function extractUnembeddedSubagentScreenshots(markdown: string): string[]
   if (!lower.includes("browser-runs") && !lower.includes("computer-runs")) {
     return [];
   }
+  const normalizedMarkdown = normalizeMarkdownImageDestinations(markdown);
   const embeddedKeys = new Set<string>();
-  for (const match of markdown.matchAll(MARKDOWN_IMAGE_SRC_RE)) {
-    const src = match[1]?.trim();
+  for (const match of normalizedMarkdown.matchAll(MARKDOWN_IMAGE_SRC_RE)) {
+    const src = (match[1] ?? match[2])?.trim();
     if (src) embeddedKeys.add(normalizeScreenshotPathKey(src));
   }
   const seen = new Set<string>(embeddedKeys);
   const results: string[] = [];
-  for (const match of markdown.matchAll(SUBAGENT_SCREENSHOT_PATH_RE)) {
+  for (const match of normalizedMarkdown.matchAll(SUBAGENT_SCREENSHOT_PATH_RE)) {
     const candidate = match[0].replace(/[.,;)\]。，；]+$/, "");
     if (!isSubagentScreenshotPath(candidate)) continue;
     const key = normalizeScreenshotPathKey(candidate);

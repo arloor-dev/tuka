@@ -65,6 +65,7 @@ import {
   browserDisplayName,
   buildSubagentExecutionView,
   extractUnembeddedSubagentScreenshots,
+  normalizeMarkdownImageDestinations,
   isSubagentToolName,
   platformDisplayName,
   subagentProgressKey,
@@ -2012,6 +2013,10 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   content: string;
   streaming: boolean;
 }) {
+  const normalizedContent = useMemo(
+    () => normalizeMarkdownImageDestinations(content),
+    [content]
+  );
   return (
     <Markdown
       remarkPlugins={[remarkGfm]}
@@ -2054,7 +2059,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
         table: ({ node: _node, ...props }) => <CopyableTable {...props} />,
       }}
     >
-      {content}
+      {normalizedContent}
     </Markdown>
   );
 });

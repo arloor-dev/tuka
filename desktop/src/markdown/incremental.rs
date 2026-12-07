@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -234,7 +236,209 @@ fn flush_paragraph(spans: &mut Vec<InlineSpan>, blocks: &mut Vec<MdBlock>) {
     }
 }
 
+fn normalize_markdown_image_destinations(markdown: &str) -> Cow<'_, str> {
+    if !markdown.contains("![") {
+        return Cow::Borrowed(markdown);
+    }
+
+    let mut out = String::with_capacity(markdown.len() + 16);
+    let mut changed = false;
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for raw_line in markdown.split_inclusive('\n') {
+        let trimmed = raw_line.trim();
+        if let Some((fence_char, fence_len)) = in_fence {
+            if is_closing_fence(trimmed, fence_char, fence_len) {
+                in_fence = None;
+            }
+            out.push_str(raw_line);
+            continue;
+        }
+        if let Some(opened) = parse_opening_fence(trimmed) {
+            in_fence = Some(opened);
+            out.push_str(raw_line);
+            continue;
+        }
+
+        if !raw_line.contains("![") {
+            out.push_str(raw_line);
+            continue;
+        }
+
+        let normalized = normalize_line_image_destinations(raw_line, &mut changed);
+        out.push_str(&normalized);
+    }
+
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(markdown)
+    }
+}
+
+fn normalize_line_image_destinations<'a>(line: &'a str, changed: &mut bool) -> Cow<'a, str> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+    let mut out = String::new();
+
+    while i < len {
+        // Skip inline code spans (`...`).
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let mut j = i + ticks;
+            let mut closed = None;
+            while j < len {
+                if bytes[j] == b'`' {
+                    let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
+                    if run == ticks {
+                        closed = Some(j + run);
+                        break;
+                    }
+                    j += run;
+                } else {
+                    j += 1;
+                }
+            }
+            i = closed.unwrap_or(i + ticks);
+            continue;
+        }
+
+        if bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+
+        if bytes[i] == b'!' && i + 1 < len && bytes[i + 1] == b'[' {
+            // Find closing `]` for alt text.
+            let mut j = i + 2;
+            let mut bracket_depth = 1usize;
+            while j < len && bracket_depth > 0 {
+                match bytes[j] {
+                    b'\\' if j + 1 < len => j += 2,
+                    b'[' => {
+                        bracket_depth += 1;
+                        j += 1;
+                    }
+                    b']' => {
+                        bracket_depth -= 1;
+                        j += 1;
+                    }
+                    b'\n' | b'\r' => break,
+                    _ => j += 1,
+                }
+            }
+            if bracket_depth == 0 && j < len && bytes[j] == b'(' {
+                let open_paren = j;
+                let mut k = open_paren + 1;
+                let mut paren_depth = 1usize;
+                while k < len && paren_depth > 0 {
+                    match bytes[k] {
+                        b'\\' if k + 1 < len => k += 2,
+                        b'(' => {
+                            paren_depth += 1;
+                            k += 1;
+                        }
+                        b')' => {
+                            paren_depth -= 1;
+                            if paren_depth == 0 {
+                                break;
+                            }
+                            k += 1;
+                        }
+                        b'\n' | b'\r' => break,
+                        _ => k += 1,
+                    }
+                }
+                if paren_depth == 0 {
+                    let raw_inner = &line[open_paren + 1..k];
+                    if let Some(wrapped) = wrap_spaced_image_destination(raw_inner) {
+                        out.push_str(&line[last_copied..=open_paren]);
+                        out.push_str(&wrapped);
+                        last_copied = k;
+                        *changed = true;
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    if last_copied == 0 {
+        Cow::Borrowed(line)
+    } else {
+        out.push_str(&line[last_copied..]);
+        Cow::Owned(out)
+    }
+}
+
+fn wrap_spaced_image_destination(raw_inner: &str) -> Option<String> {
+    let trimmed = raw_inner.trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') || !trimmed.contains(' ') {
+        return None;
+    }
+
+    let (dest, title_suffix) = split_optional_title(trimmed);
+    let dest = dest.trim();
+    if !dest.contains(' ')
+        || dest.contains('<')
+        || dest.contains('>')
+        || !looks_like_spaced_image_destination(dest)
+    {
+        return None;
+    }
+
+    Some(format!("<{dest}>{title_suffix}"))
+}
+
+fn split_optional_title(trimmed: &str) -> (&str, &str) {
+    for quote in ['"', '\''] {
+        if let Some(without_end) = trimmed.strip_suffix(quote) {
+            if let Some(open_idx) = without_end.rfind(quote) {
+                let before = &trimmed[..open_idx];
+                if before.ends_with(char::is_whitespace) && !before.trim().is_empty() {
+                    let dest = before.trim_end();
+                    let suffix = &trimmed[dest.len()..];
+                    return (dest, suffix);
+                }
+            }
+        }
+    }
+    (trimmed, "")
+}
+
+fn looks_like_spaced_image_destination(dest: &str) -> bool {
+    let lower = dest.to_ascii_lowercase();
+    let is_windows_drive = dest.len() >= 3
+        && dest.as_bytes()[0].is_ascii_alphabetic()
+        && dest.as_bytes()[1] == b':'
+        && matches!(dest.as_bytes()[2], b'\\' | b'/');
+    if dest.starts_with('/')
+        || dest.starts_with("./")
+        || dest.starts_with("../")
+        || dest.starts_with("~/")
+        || is_windows_drive
+        || lower.starts_with("file://")
+        || lower.starts_with("tuka-media://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
+        return true;
+    }
+    [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".avif",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
+    let normalized = normalize_markdown_image_destinations(markdown);
+    let markdown = normalized.as_ref();
     // Each item and quote owns its blocks. A child container can therefore
     // finish without replacing its parent's text or changing its order.
     let mut parents = Vec::new();
@@ -488,5 +692,53 @@ mod tests {
             b,
             MdBlock::Table { headers, rows, .. } if headers == &vec![vec![InlineSpan::Text("指标".into())], vec![InlineSpan::Text("数值".into())]] && rows.len() == 2
         )));
+    }
+
+    #[test]
+    fn parses_local_image_paths_with_spaces_and_leaves_code_untouched() {
+        let path = "/Users/bytedance/Library/Application Support/tuka/computer-runs/ef0f/db3b/screenshots/shot-3.png";
+        let md = format!(
+            "滚动前：\n\n![滚动前的会话列表]({path})\n\n![带标题]({path} \"预览\")\n\n`![行内代码]({path})`\n\n```md\n![代码块]({path})\n```"
+        );
+        let blocks = parse_blocks(&md);
+        assert_eq!(
+            blocks[1],
+            MdBlock::Paragraph {
+                spans: vec![InlineSpan::Image {
+                    alt: "滚动前的会话列表".into(),
+                    url: path.into(),
+                }]
+            }
+        );
+        assert_eq!(
+            blocks[2],
+            MdBlock::Paragraph {
+                spans: vec![InlineSpan::Image {
+                    alt: "带标题".into(),
+                    url: path.into(),
+                }]
+            }
+        );
+        assert_eq!(
+            blocks[3],
+            MdBlock::Paragraph {
+                spans: vec![InlineSpan::Code(format!("![行内代码]({path})"))]
+            }
+        );
+        assert_eq!(
+            blocks[4],
+            MdBlock::CodeBlock {
+                language: "md".into(),
+                code: format!("![代码块]({path})\n"),
+            }
+        );
+
+        // Streaming must match oneshot parsing identically.
+        let mut doc = IncrementalMarkdownDoc::new();
+        for ch in md.chars() {
+            doc.push_delta(ch.encode_utf8(&mut [0; 4]));
+        }
+        doc.finalize();
+        assert_eq!(doc.all_blocks().cloned().collect::<Vec<_>>(), blocks);
     }
 }
