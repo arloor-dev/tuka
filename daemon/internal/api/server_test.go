@@ -2015,3 +2015,46 @@ doneDrain:
 		t.Fatalf("expected run_started and run_finished hub events, got %v", eventTypes)
 	}
 }
+
+func TestDeleteSessionPublishesDeletedEvent(t *testing.T) {
+	hub := NewEventHub()
+	subID, sub := hub.subscribe()
+	defer hub.unsubscribe(subID)
+
+	server, sessions := testServer(t, func(cfg *Config) {
+		cfg.Events = hub
+	})
+	if _, err := sessions.Create(context.Background(), &session.CreateRequest{
+		AppName: "tuke", UserID: "alice", SessionID: "sess-del-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/chat/sessions/sess-del-1", nil)
+	setTestIdentity(req, "alice")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete status = %d, want 204, body = %s", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case evt := <-sub:
+		if evt.Type != "session_deleted" {
+			t.Fatalf("event type = %q, want session_deleted", evt.Type)
+		}
+		if evt.Payload["sessionId"] != "sess-del-1" {
+			t.Fatalf("event payload = %#v, want sessionId=sess-del-1", evt.Payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected session_deleted event on hub")
+	}
+
+	secondReq := httptest.NewRequest(http.MethodDelete, "/api/chat/sessions/sess-del-1", nil)
+	setTestIdentity(secondReq, "alice")
+	secondRec := httptest.NewRecorder()
+	server.ServeHTTP(secondRec, secondReq)
+	if secondRec.Code != http.StatusNotFound {
+		t.Fatalf("second delete status = %d, want 404, body = %s", secondRec.Code, secondRec.Body.String())
+	}
+}

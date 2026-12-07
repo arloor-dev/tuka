@@ -130,6 +130,7 @@ struct TaskList {
     page: SessionListResponse,
     show_all: bool,
     loading: Option<gpui::Task<()>>,
+    generation: u64,
 }
 
 pub struct TukaApp {
@@ -168,6 +169,7 @@ pub struct TukaApp {
     default_model_draft: Option<String>,
     selected_model: String,
     task_lists: HashMap<Option<String>, TaskList>,
+    deleting_sessions: HashSet<String>,
     running_sessions: HashSet<String>,
     cancelling_sessions: HashSet<String>,
     browser_bridge_connected: Option<bool>,
@@ -185,6 +187,7 @@ pub struct TukaApp {
     view_epoch: u64,
     run_stream_gen: u64,
     session_loading: bool,
+    loading_session_id: Option<String>,
     settings_saving: bool,
     gemini_mode_draft: Option<bool>,
     current_vm: SessionViewModel,
@@ -398,6 +401,7 @@ impl TukaApp {
             default_model_draft: None,
             selected_model: String::new(),
             task_lists: HashMap::new(),
+            deleting_sessions: HashSet::new(),
             running_sessions: HashSet::new(),
             cancelling_sessions: HashSet::new(),
             browser_bridge_connected: None,
@@ -415,6 +419,7 @@ impl TukaApp {
             view_epoch: 0,
             run_stream_gen: 0,
             session_loading: false,
+            loading_session_id: None,
             settings_saving: false,
             gemini_mode_draft: None,
             current_vm: SessionViewModel::default(),
@@ -552,6 +557,8 @@ impl TukaApp {
 
     fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         if is_error {
+            self.toast = None;
+            self.toast_timer = None;
             self.banner_message = Some(msg.into());
         } else {
             self.toast = Some(msg.into());
@@ -938,6 +945,52 @@ impl TukaApp {
         }
     }
 
+    fn remove_session_locally(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        prune_session_from_task_lists(&mut self.task_lists, session_id);
+        self.running_sessions.remove(session_id);
+        self.cancelling_sessions.remove(session_id);
+        self.pending_steers.remove(session_id);
+        self.message_queue.clear_session(session_id);
+        if let Some(old) = self.pending_questions.remove(session_id) {
+            self.question_drafts.remove(&old.request_id);
+        }
+        self.run_notices.remove(session_id);
+        self.drafts.remove(session_id);
+        self.action_banners.retain(|(_, action)| {
+            !matches!(action, BannerAction::Reply(session) if session == session_id)
+        });
+        self.agent_steps.retain(|(sid, _, _), _| sid != session_id);
+        if self
+            .selected_agent
+            .as_ref()
+            .is_some_and(|(sid, _, _)| sid == session_id)
+        {
+            self.selected_agent = None;
+        }
+        let fallback_project = self.selected_project.clone();
+        prune_nav_history_for_session(
+            &mut self.nav_history,
+            &mut self.nav_index,
+            session_id,
+            &fallback_project,
+        );
+
+        let affects_current = self.current_vm.session_id == session_id
+            || self.loading_session_id.as_deref() == Some(session_id);
+        if affects_current {
+            if self.active_page == ActivePage::Chat {
+                self.start_new_chat(cx);
+                return;
+            }
+            self.view_epoch += 1;
+            self.session_loading = false;
+            self.loading_session_id = None;
+            self.current_vm = SessionViewModel::default();
+            self.pending_read = None;
+        }
+        cx.notify();
+    }
+
     fn refresh_task_list(
         &mut self,
         project: Option<String>,
@@ -949,6 +1002,8 @@ impl TukaApp {
         let filter = self.task_filter;
         let list = self.task_lists.entry(project.clone()).or_default();
         let expanded = list.show_all;
+        list.generation = list.generation.wrapping_add(1);
+        let generation = list.generation;
         list.loading = Some(cx.spawn(async move |this, cx| {
             if !query.is_empty() {
                 cx.background_executor()
@@ -969,12 +1024,21 @@ impl TukaApp {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                let deleting = this.deleting_sessions.clone();
                 let Some(list) = this.task_lists.get_mut(&project) else {
                     return;
                 };
+                if list.generation != generation {
+                    return;
+                }
                 list.loading = None;
                 match res {
-                    Ok(Ok(page)) => list.page = page,
+                    Ok(Ok(mut page)) => {
+                        if !deleting.is_empty() {
+                            page.sessions.retain(|item| !deleting.contains(&item.id));
+                        }
+                        list.page = page;
+                    }
                     Ok(Err(err)) => this.set_banner(format!("加载任务列表失败：{err}"), true, cx),
                     Err(err) => this.set_banner(format!("加载任务列表失败：{err}"), true, cx),
                 }
@@ -1016,6 +1080,7 @@ impl TukaApp {
     }
 
     fn update_navigation(&mut self, id: String, patch: serde_json::Value, cx: &mut Context<Self>) {
+        cx.notify();
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
@@ -1298,6 +1363,14 @@ impl TukaApp {
                                     }
                                     this.apply_session_title_locally(sid, title);
                                 }
+                            }
+                            this.refresh_sessions(cx);
+                        }
+                        "session_deleted" => {
+                            if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
+                            {
+                                this.deleting_sessions.remove(sid);
+                                this.remove_session_locally(sid, cx);
                             }
                             this.refresh_sessions(cx);
                         }
@@ -1714,6 +1787,7 @@ impl TukaApp {
         }
         self.view_epoch += 1;
         self.session_loading = false;
+        self.loading_session_id = None;
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
         self.active_page = ActivePage::Chat;
@@ -1737,6 +1811,9 @@ impl TukaApp {
     }
 
     fn load_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if self.deleting_sessions.contains(&session_id) {
+            return;
+        }
         let target = session_id.clone();
         if self.confirm_discard(move |this, _, cx| this.load_session(target.clone(), cx), cx) {
             return;
@@ -1753,9 +1830,11 @@ impl TukaApp {
         self.view_epoch += 1;
         let epoch = self.view_epoch;
         self.session_loading = true;
+        self.loading_session_id = Some(session_id.clone());
         cx.notify();
         let api = self.api.clone();
         let rt = self.rt.clone();
+        let requested_id = session_id.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { api.get_session(&session_id).await })
@@ -1769,6 +1848,8 @@ impl TukaApp {
                             return;
                         }
                         this.session_loading = false;
+                        this.loading_session_id = None;
+                        this.banner_message = None;
                         if this.current_vm.session_id != sid {
                             this.follow_output = true;
                         }
@@ -1809,11 +1890,17 @@ impl TukaApp {
                     });
                 }
                 Ok(Err(err)) => {
+                    let missing = err.to_string().contains("会话不存在");
                     let _ = this.update(cx, |this, cx| {
                         if this.view_epoch != epoch {
                             return;
                         }
                         this.session_loading = false;
+                        this.loading_session_id = None;
+                        if missing {
+                            this.remove_session_locally(&requested_id, cx);
+                            this.refresh_sessions(cx);
+                        }
                         this.set_banner(format!("加载会话失败：{err}"), true, cx);
                     });
                 }
@@ -1823,6 +1910,7 @@ impl TukaApp {
                             return;
                         }
                         this.session_loading = false;
+                        this.loading_session_id = None;
                         this.set_banner(format!("加载会话失败：{err}"), true, cx);
                     });
                 }
@@ -3190,52 +3278,63 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        if self.deleting_sessions.contains(&sid) {
+            return;
+        }
+        cx.notify();
         let entity = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let field = input.clone();
-            let entity = entity.clone();
-            let sid = sid.clone();
-            alert
-                .title("重命名对话")
-                .child(Input::new(&input).aria_label("对话名称"))
-                .confirm()
-                .ok_text("保存")
-                .cancel_text("取消")
-                .on_ok(move |_, _, cx| {
-                    let name = field.read(cx).value().trim().to_owned();
-                    if name.is_empty() {
-                        return false;
-                    }
-                    let sid = sid.clone();
-                    let _ = entity.update(cx, |this, cx| {
-                        let api = this.api.clone();
-                        let rt = this.rt.clone();
-                        cx.spawn(async move |this, cx| {
-                            let updated_name = name.clone();
-                            let result =
-                                rt.spawn(async move {
-                                    api.rename_session(&sid, &name).await.map(|_| sid)
-                                })
-                                .await;
-                            let _ = this.update(cx, |this, cx| match result {
-                                Ok(Ok(sid)) => {
-                                    if this.current_vm.session_id == sid {
-                                        this.current_vm.title = updated_name;
+        window.defer(cx, move |window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let field = input.clone();
+                let entity = entity.clone();
+                let sid = sid.clone();
+                alert
+                    .title("重命名对话")
+                    .child(Input::new(&input).aria_label("对话名称"))
+                    .confirm()
+                    .ok_text("保存")
+                    .cancel_text("取消")
+                    .on_ok(move |_, _, cx| {
+                        let name = field.read(cx).value().trim().to_owned();
+                        if name.is_empty() {
+                            return false;
+                        }
+                        let sid = sid.clone();
+                        let _ = entity.update(cx, |this, cx| {
+                            let api = this.api.clone();
+                            let rt = this.rt.clone();
+                            cx.spawn(async move |this, cx| {
+                                let updated_name = name.clone();
+                                let result = rt
+                                    .spawn(async move {
+                                        api.rename_session(&sid, &name).await.map(|_| sid)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |this, cx| match result {
+                                    Ok(Ok(sid)) => {
+                                        if this.current_vm.session_id == sid {
+                                            this.current_vm.title = updated_name;
+                                        }
+                                        this.refresh_sessions(cx);
+                                        this.set_banner("对话已重命名", false, cx);
                                     }
-                                    this.refresh_sessions(cx);
-                                    this.set_banner("对话已重命名", false, cx);
-                                }
-                                Ok(Err(err)) => {
-                                    this.set_banner(format!("重命名失败：{err}"), true, cx)
-                                }
-                                Err(err) => this.set_banner(format!("重命名失败：{err}"), true, cx),
-                            });
-                        })
-                        .detach();
-                    });
-                    true
-                })
+                                    Ok(Err(err)) => {
+                                        this.set_banner(format!("重命名失败：{err}"), true, cx)
+                                    }
+                                    Err(err) => {
+                                        this.set_banner(format!("重命名失败：{err}"), true, cx)
+                                    }
+                                });
+                            })
+                            .detach();
+                        });
+                        true
+                    })
+            });
         });
     }
 
@@ -3646,6 +3745,11 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let DeleteTarget::Session(ref id) = target
+            && self.deleting_sessions.contains(id)
+        {
+            return;
+        }
         let project_name_for_dialog = match &target {
             DeleteTarget::Project(id) => self
                 .projects
@@ -3669,108 +3773,156 @@ impl TukaApp {
             DeleteTarget::Schedule(_) => "任务将停止调度，已有对话结果会保留。",
             DeleteTarget::Memory(_) => "此记忆文件将被删除，无法恢复。",
         };
+        // Trigger a re-render and defer dialog creation until after the invoking
+        // DropdownMenu/ContextMenu has finished dismissing in the current event pass.
+        cx.notify();
         let entity = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let target = target.clone();
-            let entity = entity.clone();
-            let project_name_done = project_name_for_dialog.clone();
-            alert
-                .title(title.clone())
-                .description(description)
-                .confirm()
-                .ok_text("删除")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    let target = target.clone();
-                    let project_name_done = project_name_done.clone();
-                    let _ = entity.update(cx, |this, cx| {
-                        let api = this.api.clone();
-                        let rt = this.rt.clone();
-                        let request = target.clone();
-                        cx.spawn_in(window, async move |this, cx| {
-                            let result = rt
-                                .spawn(async move {
-                                    match request {
-                                        DeleteTarget::Session(id) => api.delete_session(&id).await,
-                                        DeleteTarget::Project(id) => api.delete_project(&id).await,
-                                        DeleteTarget::Schedule(id) => api.delete_schedule(id).await,
-                                        DeleteTarget::Memory(path) => {
-                                            api.delete_memory_file(&path).await
-                                        }
+        window.defer(cx, move |window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let target = target.clone();
+                let entity = entity.clone();
+                let project_name_done = project_name_for_dialog.clone();
+                alert
+                    .title(title.clone())
+                    .description(description)
+                    .confirm()
+                    .ok_text("删除")
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text("取消")
+                    .on_ok(move |_, window, cx| {
+                        let target = target.clone();
+                        let project_name_done = project_name_done.clone();
+                        let _ = entity.update(cx, |this, cx| {
+                            if let DeleteTarget::Session(ref id) = target {
+                                if !this.deleting_sessions.insert(id.clone()) {
+                                    return;
+                                }
+                                prune_session_from_task_lists(&mut this.task_lists, id);
+                                let affects_current = this.current_vm.session_id == *id
+                                    || this.loading_session_id.as_deref() == Some(id.as_str());
+                                if affects_current {
+                                    if this.active_page == ActivePage::Chat {
+                                        this.start_new_chat(cx);
+                                    } else {
+                                        this.view_epoch += 1;
+                                        this.session_loading = false;
+                                        this.loading_session_id = None;
+                                        this.current_vm = SessionViewModel::default();
+                                        this.pending_read = None;
                                     }
-                                })
-                                .await;
-                            let _ = this.update_in(cx, |this, window, cx| match result {
-                                Ok(Ok(())) => {
-                                    let mut banner = "已删除".to_string();
-                                    match target {
-                                        DeleteTarget::Session(id)
-                                            if this.current_vm.session_id == id =>
-                                        {
-                                            this.start_new_chat(cx)
+                                }
+                                cx.notify();
+                            }
+                            let api = this.api.clone();
+                            let rt = this.rt.clone();
+                            let request = target.clone();
+                            cx.spawn_in(window, async move |this, cx| {
+                                let result = rt
+                                    .spawn(async move {
+                                        match request {
+                                            DeleteTarget::Session(id) => {
+                                                api.delete_session(&id).await.map(|_| ())
+                                            }
+                                            DeleteTarget::Project(id) => {
+                                                api.delete_project(&id).await
+                                            }
+                                            DeleteTarget::Schedule(id) => {
+                                                api.delete_schedule(id).await
+                                            }
+                                            DeleteTarget::Memory(path) => {
+                                                api.delete_memory_file(&path).await
+                                            }
                                         }
-                                        DeleteTarget::Project(id) => {
-                                            this.projects.retain(|p| p.id != id);
-                                            for entry in &mut this.nav_history {
-                                                if let NavEntry::Home { project_id } = entry
-                                                    && project_id == &id
+                                    })
+                                    .await;
+                                let _ = this.update_in(cx, |this, window, cx| {
+                                    if let DeleteTarget::Session(ref id) = target {
+                                        this.deleting_sessions.remove(id);
+                                    }
+                                    match result {
+                                        Ok(Ok(())) => {
+                                            let mut banner = "已删除".to_string();
+                                            match target {
+                                                DeleteTarget::Session(id) => {
+                                                    this.remove_session_locally(&id, cx);
+                                                    this.banner_message = None;
+                                                }
+                                                DeleteTarget::Project(id) => {
+                                                    this.projects.retain(|p| p.id != id);
+                                                    for entry in &mut this.nav_history {
+                                                        if let NavEntry::Home { project_id } = entry
+                                                            && project_id == &id
+                                                        {
+                                                            project_id.clear();
+                                                        }
+                                                    }
+                                                    let was_selected = this.selected_project == id;
+                                                    if was_selected {
+                                                        this.selected_project.clear();
+                                                    }
+                                                    this.collapsed_projects.remove(&id);
+                                                    this.task_lists.remove(&Some(id.clone()));
+                                                    if this.active_page == ActivePage::Projects
+                                                        && this.project_edit_id == id
+                                                    {
+                                                        this.project_edit_id.clear();
+                                                        this.project_roots.clear();
+                                                        this.return_to_chat(window, cx);
+                                                    }
+                                                    this.refresh_projects(cx);
+                                                    if was_selected {
+                                                        if !this.current_vm.running {
+                                                            this.start_new_chat(cx);
+                                                        } else {
+                                                            this.refresh_workspace(cx);
+                                                        }
+                                                    }
+                                                    if let Some(name) = project_name_done.as_deref()
+                                                        && !name.is_empty()
+                                                    {
+                                                        banner = format!("已删除项目「{name}」");
+                                                    }
+                                                }
+                                                DeleteTarget::Memory(path)
+                                                    if this.selected_memory_path == path =>
                                                 {
-                                                    project_id.clear();
+                                                    this.selected_memory_path.clear();
+                                                    this.memory_saved = None;
+                                                    this.settings_inputs
+                                                        .memory_editor
+                                                        .update(cx, |s, cx| {
+                                                            s.set_value("", window, cx)
+                                                        });
                                                 }
+                                                _ => {}
                                             }
-                                            let was_selected = this.selected_project == id;
-                                            if was_selected {
-                                                this.selected_project.clear();
-                                            }
-                                            this.collapsed_projects.remove(&id);
-                                            this.task_lists.remove(&Some(id.clone()));
-                                            if this.active_page == ActivePage::Projects
-                                                && this.project_edit_id == id
-                                            {
-                                                this.project_edit_id.clear();
-                                                this.project_roots.clear();
-                                                this.return_to_chat(window, cx);
-                                            }
-                                            this.refresh_projects(cx);
-                                            if was_selected {
-                                                if !this.current_vm.running {
-                                                    this.start_new_chat(cx);
-                                                } else {
-                                                    this.refresh_workspace(cx);
-                                                }
-                                            }
-                                            if let Some(name) = project_name_done.as_deref()
-                                                && !name.is_empty()
-                                            {
-                                                banner = format!("已删除项目「{name}」");
-                                            }
+                                            this.refresh_sessions(cx);
+                                            this.refresh_management_tabs(cx);
+                                            this.set_banner(banner, false, cx);
                                         }
-                                        DeleteTarget::Memory(path)
-                                            if this.selected_memory_path == path =>
-                                        {
-                                            this.selected_memory_path.clear();
-                                            this.memory_saved = None;
-                                            this.settings_inputs
-                                                .memory_editor
-                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                        Ok(Err(err)) => {
+                                            if matches!(target, DeleteTarget::Session(_)) {
+                                                this.refresh_sessions(cx);
+                                            }
+                                            this.set_banner(format!("删除失败：{err}"), true, cx)
                                         }
-                                        _ => {}
+                                        Err(err) => {
+                                            if matches!(target, DeleteTarget::Session(_)) {
+                                                this.refresh_sessions(cx);
+                                            }
+                                            this.set_banner(format!("删除未完成：{err}"), true, cx)
+                                        }
                                     }
-                                    this.refresh_sessions(cx);
-                                    this.refresh_management_tabs(cx);
-                                    this.set_banner(banner, false, cx);
-                                }
-                                Ok(Err(err)) => {
-                                    this.set_banner(format!("删除失败：{err}"), true, cx)
-                                }
-                                Err(err) => this.set_banner(format!("删除未完成：{err}"), true, cx),
-                            });
-                        })
-                        .detach();
-                    });
-                    true
-                })
+                                });
+                            })
+                            .detach();
+                        });
+                        true
+                    })
+            });
         });
     }
 
@@ -6387,7 +6539,11 @@ impl TukaApp {
         let card_border = crate::ui::theme::subtle_card_border(is_dark);
         let scope = project.map(str::to_owned);
         let tasks = self.task_lists.get(&scope);
-        let sessions = tasks.map_or(&[][..], |tasks| tasks.page.sessions.as_slice());
+        let sessions: Vec<_> = tasks
+            .map_or(&[][..], |tasks| tasks.page.sessions.as_slice())
+            .iter()
+            .filter(|item| !self.deleting_sessions.contains(&item.id))
+            .collect();
         let show_all = tasks.is_some_and(|tasks| tasks.show_all);
         let preview_limit = if project.is_some() {
             PROJECT_TASK_PREVIEW_LIMIT
@@ -6409,9 +6565,12 @@ impl TukaApp {
             .flex_1()
             .gap_0p5();
 
-        for (idx, item) in sessions.iter().take(total_sessions).enumerate() {
-            let active =
-                self.active_page == ActivePage::Chat && self.current_vm.session_id == item.id;
+        let active_session_id = self
+            .loading_session_id
+            .as_deref()
+            .unwrap_or(self.current_vm.session_id.as_str());
+        for (idx, item) in sessions.iter().copied().take(total_sessions).enumerate() {
+            let active = self.active_page == ActivePage::Chat && active_session_id == item.id;
             let is_running = self.running_sessions.contains(&item.id);
             let waiting_answer = self.pending_questions.contains_key(&item.id);
             let sid_open_click = item.id.clone();
@@ -12385,6 +12544,52 @@ fn push_nav_entry(history: &mut Vec<NavEntry>, index: &mut usize, entry: NavEntr
     *index = history.len().saturating_sub(1);
 }
 
+fn prune_session_from_task_lists(
+    task_lists: &mut HashMap<Option<String>, TaskList>,
+    session_id: &str,
+) -> bool {
+    let mut removed = false;
+    for list in task_lists.values_mut() {
+        let before = list.page.sessions.len();
+        list.page.sessions.retain(|item| item.id != session_id);
+        if list.page.sessions.len() != before {
+            removed = true;
+        }
+    }
+    removed
+}
+
+fn prune_nav_history_for_session(
+    history: &mut Vec<NavEntry>,
+    index: &mut usize,
+    session_id: &str,
+    fallback_project: &str,
+) {
+    let mut next: Vec<NavEntry> = Vec::with_capacity(history.len());
+    let mut next_index = 0usize;
+    let current = (*index).min(history.len().saturating_sub(1));
+
+    for (pos, entry) in history.drain(..).enumerate() {
+        let is_deleted = matches!(&entry, NavEntry::Session(id) if id == session_id);
+        if !is_deleted && next.last() != Some(&entry) {
+            next.push(entry);
+        }
+        if pos <= current {
+            next_index = next.len().saturating_sub(1);
+        }
+    }
+
+    if next.is_empty() {
+        next.push(NavEntry::Home {
+            project_id: fallback_project.to_owned(),
+        });
+        next_index = 0;
+    }
+
+    *history = next;
+    *index = next_index.min(history.len().saturating_sub(1));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12437,6 +12642,91 @@ mod tests {
         assert_eq!(history.len(), 3);
         assert_eq!(idx, 2);
         assert_eq!(history[2], NavEntry::Session("s2".into()));
+    }
+
+    #[test]
+    fn prune_session_from_task_lists_removes_across_all_scopes() {
+        let make_item = |id: &str| SessionListItem {
+            project_id: String::new(),
+            id: id.into(),
+            title: id.into(),
+            source: String::new(),
+            model: String::new(),
+            updated_at: String::new(),
+            unread: false,
+            pinned: false,
+            archived: false,
+        };
+        let mut lists = HashMap::new();
+        lists.insert(
+            None,
+            TaskList {
+                page: SessionListResponse {
+                    sessions: vec![make_item("s1"), make_item("s2")],
+                    next_cursor: String::new(),
+                },
+                ..TaskList::default()
+            },
+        );
+        lists.insert(
+            Some(String::new()),
+            TaskList {
+                page: SessionListResponse {
+                    sessions: vec![make_item("s1")],
+                    next_cursor: String::new(),
+                },
+                ..TaskList::default()
+            },
+        );
+
+        assert!(prune_session_from_task_lists(&mut lists, "s1"));
+        assert!(!prune_session_from_task_lists(&mut lists, "s1"));
+        assert_eq!(
+            lists[&None]
+                .page
+                .sessions
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s2"]
+        );
+        assert!(lists[&Some(String::new())].page.sessions.is_empty());
+    }
+
+    #[test]
+    fn prune_nav_history_removes_deleted_session_and_preserves_index() {
+        let mut history = vec![
+            NavEntry::Home {
+                project_id: String::new(),
+            },
+            NavEntry::Session("s1".into()),
+            NavEntry::Session("s2".into()),
+            NavEntry::Session("s1".into()),
+        ];
+        let mut idx = 2; // currently on s2
+        prune_nav_history_for_session(&mut history, &mut idx, "s1", "proj-a");
+        assert_eq!(
+            history,
+            vec![
+                NavEntry::Home {
+                    project_id: String::new()
+                },
+                NavEntry::Session("s2".into()),
+            ]
+        );
+        assert_eq!(idx, 1);
+
+        // Deleting the only remaining session falls back cleanly without duplicates.
+        let mut only = vec![NavEntry::Session("s2".into())];
+        let mut only_idx = 0;
+        prune_nav_history_for_session(&mut only, &mut only_idx, "s2", "proj-a");
+        assert_eq!(
+            only,
+            vec![NavEntry::Home {
+                project_id: "proj-a".into()
+            }]
+        );
+        assert_eq!(only_idx, 0);
     }
 
     #[test]

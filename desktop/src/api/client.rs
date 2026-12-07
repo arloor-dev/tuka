@@ -10,6 +10,7 @@ use std::sync::{Arc, RwLock};
 
 // Keep preview transfers within the same object limit as daemon/internal/localmedia.
 pub(crate) const MAX_MEDIA_BYTES: usize = 50 << 20;
+const SESSION_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Clone)]
 pub struct ApiClient {
@@ -289,7 +290,11 @@ impl ApiClient {
         if !query.trim().is_empty() {
             path.push_str(&format!("&q={}", url_encode(query.trim())));
         }
-        let resp = self.request(Method::GET, &path).send().await?;
+        let resp = self
+            .request(Method::GET, &path)
+            .timeout(SESSION_RPC_TIMEOUT)
+            .send()
+            .await?;
         let mut result: SessionListResponse = Self::check_json(resp).await?;
         let mut seen: std::collections::HashSet<_> =
             result.sessions.iter().map(|i| i.id.clone()).collect();
@@ -299,6 +304,7 @@ impl ApiClient {
                     Method::GET,
                     &format!("{path}&cursor={}", url_encode(&result.next_cursor)),
                 )
+                .timeout(SESSION_RPC_TIMEOUT)
                 .send()
                 .await?;
             let page: SessionListResponse = Self::check_json(resp).await?;
@@ -317,7 +323,11 @@ impl ApiClient {
 
     pub async fn get_session(&self, session_id: &str) -> Result<SessionDetailResponse> {
         let resp = self
-            .request(Method::GET, &format!("/api/chat/sessions/{session_id}"))
+            .request(
+                Method::GET,
+                &format!("/api/chat/sessions/{}", url_encode(session_id)),
+            )
+            .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
         Self::check_json(resp).await
@@ -392,8 +402,9 @@ impl ApiClient {
     pub async fn update_navigation(&self, id: &str, patch: Value) -> Result<()> {
         self.request(
             Method::PATCH,
-            &format!("/api/chat/sessions/{id}/navigation"),
+            &format!("/api/chat/sessions/{}/navigation", url_encode(id)),
         )
+        .timeout(SESSION_RPC_TIMEOUT)
         .json(&patch)
         .send()
         .await?
@@ -401,18 +412,29 @@ impl ApiClient {
         Ok(())
     }
 
-    pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+    pub async fn delete_session(&self, session_id: &str) -> Result<DeleteSessionOutcome> {
         let resp = self
-            .request(Method::DELETE, &format!("/api/chat/sessions/{session_id}"))
+            .request(
+                Method::DELETE,
+                &format!("/api/chat/sessions/{}", url_encode(session_id)),
+            )
+            .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "delete session failed: {}",
-                resp.text().await.unwrap_or_default()
-            ));
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(DeleteSessionOutcome::Deleted);
         }
-        Ok(())
+        let text = resp.text().await.unwrap_or_default();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(DeleteSessionOutcome::NotFound);
+        }
+        if let Ok(err) = serde_json::from_str::<ErrorView>(&text)
+            && !err.message.is_empty()
+        {
+            return Err(anyhow!("{}", err.message));
+        }
+        Err(anyhow!("delete session failed ({status}): {text}"))
     }
 
     pub async fn steer_run(&self, session_id: &str, message: &str) -> Result<SteerRunOutcome> {
@@ -1056,6 +1078,61 @@ mod tests {
             SteerRunOutcome::NotRunning => {}
             SteerRunOutcome::Queued(_) => panic!("expected not_running outcome"),
         }
+
+        server_thread.join().expect("server thread");
+    }
+
+    #[tokio::test]
+    async fn delete_session_handles_deleted_not_found_and_error_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = match idx {
+                    0 => "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                    1 => {
+                        let body = r#"{"code":"not_found","message":"会话不存在"}"#;
+                        format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => {
+                        let body = r#"{"code":"session_busy","message":"会话正在处理另一项请求"}"#;
+                        format!(
+                            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                stream.write_all(resp.as_bytes()).expect("write response");
+            }
+        });
+
+        let client = ApiClient::new(DaemonEndpoint {
+            base_url: format!("http://{addr}"),
+            token: "secret-token".into(),
+            data_dir: String::new(),
+            managed: false,
+        });
+
+        assert_eq!(
+            client.delete_session("sess-1").await.unwrap(),
+            DeleteSessionOutcome::Deleted
+        );
+        assert_eq!(
+            client.delete_session("sess-1").await.unwrap(),
+            DeleteSessionOutcome::NotFound
+        );
+        let err = client.delete_session("sess-busy").await.unwrap_err();
+        assert_eq!(err.to_string(), "会话正在处理另一项请求");
 
         server_thread.join().expect("server thread");
     }

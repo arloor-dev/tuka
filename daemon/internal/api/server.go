@@ -945,6 +945,9 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 	if s.cfg.BrowserSessions != nil {
 		s.cfg.BrowserSessions.CloseSession(userID, sessionID)
 	}
+	if s.cfg.Events != nil {
+		s.cfg.Events.Publish("session_deleted", map[string]any{"sessionId": sessionID})
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

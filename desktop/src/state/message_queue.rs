@@ -120,6 +120,12 @@ impl MessageQueue {
             }
         }
     }
+
+    pub fn clear_session(&mut self, sid: &str) {
+        self.messages.remove(sid);
+        self.active.remove(sid);
+        self.paused.remove(sid);
+    }
 }
 
 #[cfg(test)]
@@ -211,5 +217,20 @@ mod tests {
         assert_eq!(q.next("a"), None);
         q.resume("a");
         assert_eq!(q.next("a"), Some(id));
+    }
+
+    #[test]
+    fn clear_session_drops_queued_active_and_paused_state() {
+        let mut q = MessageQueue::default();
+        let other = q.push(request("b", "keep")).unwrap();
+        q.push(request("a", "drop")).unwrap();
+        q.start_run("a");
+        q.pause("a");
+
+        q.clear_session("a");
+        assert!(q.messages("a").is_empty());
+        assert!(!q.is_paused("a"));
+        assert_eq!(q.next("a"), None);
+        assert_eq!(q.next("b"), Some(other));
     }
 }

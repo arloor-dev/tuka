@@ -361,6 +361,16 @@ func TestPersistentServicesRestoreActivityIndexAfterMigration(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("activity index count after restart = %d, want 1", count)
 	}
+	var eventsIdxCount int
+	if err := restarted.db.QueryRow(
+		`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?`,
+		EventsSessionIndexName,
+	).Scan(&eventsIdxCount); err != nil {
+		t.Fatal(err)
+	}
+	if eventsIdxCount != 1 {
+		t.Fatalf("events session lookup index count after restart = %d, want 1", eventsIdxCount)
+	}
 }
 
 func TestPersistentServicesRestoreFeishuSessionSelection(t *testing.T) {

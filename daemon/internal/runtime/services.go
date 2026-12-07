@@ -23,6 +23,11 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
+// EventsSessionIndexName indexes ADK's events table by session and timestamp order
+// so session loads (Get), deletions (Delete), and Feishu non-empty session checks
+// avoid full table scans under the single SQLite connection.
+const EventsSessionIndexName = "idx_events_session_lookup_v1"
+
 // Services groups the official ADK persistence services and local SQLite stores.
 type Services struct {
 	Sessions         session.Service
@@ -77,6 +82,11 @@ func NewPersistentServices(ctx context.Context, databasePath string) (Services, 
 	if err := database.AutoMigrate(service); err != nil {
 		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("migrate ADK session service: %w", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+EventsSessionIndexName+`
+		ON events (app_name, user_id, session_id, timestamp DESC, id DESC)`); err != nil {
+		_ = rawDB.Close()
+		return Services{}, fmt.Errorf("create events session lookup index: %w", err)
 	}
 	if err := sessioncatalog.Migrate(ctx, rawDB); err != nil {
 		_ = rawDB.Close()
