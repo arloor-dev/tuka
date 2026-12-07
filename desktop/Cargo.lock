@@ -6890,6 +6890,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -6900,10 +6901,12 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "smallvec",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "usvg",
  "windows-sys 0.61.2",
 ]
 

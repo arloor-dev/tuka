@@ -2,6 +2,7 @@ pub mod a11y;
 pub mod app_shell;
 pub mod chat_view;
 pub mod clipboard_image;
+pub mod image_cache;
 pub mod image_viewer;
 pub mod markdown_view;
 pub mod model_icons;

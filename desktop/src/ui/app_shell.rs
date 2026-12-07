@@ -18,15 +18,16 @@ use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
     resolve_clipboard_paste,
 };
+use crate::ui::image_cache::{RAW_URI_BYTES_BUDGET, RawBytesCache, TukaImageCache};
 use crate::ui::image_viewer::{
-    ImagePreviewItem, ImageViewerCallbacks, ImageViewerState, OnPreviewImage,
+    ImageGallerySource, ImagePreviewItem, ImageViewerCallbacks, ImageViewerState, OnPreviewImage,
     collect_conversation_images, collect_subagent_images_with_steps, render_image_viewer_overlay,
     subagent_step_shot_key,
 };
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
 use crate::ui::model_icons::{model_display_name, model_logo_icon};
 use crate::ui::preferences::{
-    DesktopPreferences, UI_SCALE_PRESETS, UiFontPreset, UiTextSmoothing, normalize_ui_scale_pct,
+    DesktopPreferences, UI_SCALE_PRESETS, UiTextSmoothing, normalize_ui_scale_pct,
 };
 use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
@@ -106,9 +107,20 @@ enum TaskFilter {
 }
 
 #[derive(Debug, Clone)]
-struct PendingAttachment {
+pub(crate) struct PendingAttachment {
     media: MediaObject,
     is_image: bool,
+}
+
+/// Lightweight UI state preserved across macOS window close-to-tray destruction and reopen.
+#[derive(Clone, Default)]
+pub struct WindowReopenState {
+    pub(crate) session_id: String,
+    pub(crate) selected_project: String,
+    pub(crate) composer_key: String,
+    pub(crate) composer_text: String,
+    pub(crate) pending_attachments: Vec<PendingAttachment>,
+    pub(crate) drafts: HashMap<String, (String, Vec<PendingAttachment>)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -148,7 +160,6 @@ pub struct TukaApp {
     settings_tab_focus: Vec<FocusHandle>,
     is_dark: bool,
     ui_scale_pct: u16,
-    ui_font_preset: UiFontPreset,
     ui_text_smoothing: UiTextSmoothing,
     sidebar_visible: bool,
     search_visible: bool,
@@ -266,7 +277,23 @@ pub struct TukaApp {
     image_viewer_focus: FocusHandle,
     image_viewer_focus_pending: bool,
     image_viewer_return_focus: Option<FocusHandle>,
+    image_raw_bytes: RawBytesCache,
+    session_image_cache: Entity<TukaImageCache>,
+    session_image_cache_scope: String,
+    subagent_image_cache: Entity<TukaImageCache>,
+    subagent_image_cache_scope: Option<(String, String, String)>,
+    viewer_image_cache: Entity<TukaImageCache>,
+    bg_tokio_tasks: Vec<tokio::task::JoinHandle<()>>,
+    _bg_tasks: Vec<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+impl Drop for TukaApp {
+    fn drop(&mut self) {
+        for handle in self.bg_tokio_tasks.drain(..) {
+            handle.abort();
+        }
+    }
 }
 
 impl TukaApp {
@@ -365,6 +392,10 @@ impl TukaApp {
 
         let focus_handle = cx.focus_handle();
         let image_viewer_focus = cx.focus_handle();
+        let image_raw_bytes = RawBytesCache::new(RAW_URI_BYTES_BUDGET);
+        let session_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
+        let subagent_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
+        let viewer_image_cache = TukaImageCache::new_single_full_res(image_raw_bytes.clone(), cx);
         subs.push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
         let mut app = Self {
             rt,
@@ -380,7 +411,6 @@ impl TukaApp {
                 .collect(),
             is_dark: cx.theme().mode.is_dark(),
             ui_scale_pct: normalize_ui_scale_pct(preferences.ui_scale_pct),
-            ui_font_preset: preferences.ui_font_preset,
             ui_text_smoothing: preferences.ui_text_smoothing,
             sidebar_visible: preferences.sidebar_visible,
             search_visible: false,
@@ -490,9 +520,17 @@ impl TukaApp {
             image_viewer_focus,
             image_viewer_focus_pending: false,
             image_viewer_return_focus: None,
+            image_raw_bytes,
+            session_image_cache,
+            session_image_cache_scope: String::new(),
+            subagent_image_cache,
+            subagent_image_cache_scope: None,
+            viewer_image_cache,
             preferences,
             preferences_path,
             preferences_save: None,
+            bg_tokio_tasks: Vec::new(),
+            _bg_tasks: Vec::new(),
             _subscriptions: subs,
         };
 
@@ -504,7 +542,7 @@ impl TukaApp {
         app.composer_input.focus_handle(cx).focus(window, cx);
         app.bootstrap_data(window, cx);
         app.start_global_event_listener(cx);
-        cx.spawn(async move |this, cx| {
+        let clock_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
@@ -513,8 +551,8 @@ impl TukaApp {
                     break;
                 }
             }
-        })
-        .detach();
+        });
+        app._bg_tasks.push(clock_task);
         app
     }
 
@@ -522,7 +560,6 @@ impl TukaApp {
         let mut next = self.preferences.clone();
         next.dark = self.is_dark;
         next.ui_scale_pct = self.ui_scale_pct;
-        next.ui_font_preset = self.ui_font_preset;
         next.ui_text_smoothing = self.ui_text_smoothing;
         next.sidebar_visible = self.sidebar_visible;
         next.inspector_visible = self.inspector_visible;
@@ -553,6 +590,56 @@ impl TukaApp {
             tracing::warn!(%error, "saving desktop UI preferences failed");
         }
         show_hint
+    }
+
+    /// Releases decoded image caches and raw URI bytes when the window is hidden or dismissed to
+    /// the system tray/menu bar so background memory stays minimal.
+    pub fn release_background_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.image_viewer = None;
+        self.image_viewer_focus_pending = false;
+        self.viewer_image_cache
+            .update(cx, |cache, cx| cache.clear(window, cx));
+        self.subagent_image_cache
+            .update(cx, |cache, cx| cache.clear(window, cx));
+        self.session_image_cache
+            .update(cx, |cache, cx| cache.clear(window, cx));
+        self.image_raw_bytes.clear();
+        self.subagent_image_cache_scope = None;
+        cx.notify();
+    }
+
+    /// Captures lightweight session & draft state before destroying the macOS window on hide.
+    #[cfg(target_os = "macos")]
+    pub fn capture_reopen_state(&self, cx: &App) -> WindowReopenState {
+        WindowReopenState {
+            session_id: self.current_vm.session_id.clone(),
+            selected_project: self.selected_project.clone(),
+            composer_key: self.current_composer_key(),
+            composer_text: self.composer_input.read(cx).value().to_string(),
+            pending_attachments: self.pending_attachments.clone(),
+            drafts: self.drafts.clone(),
+        }
+    }
+
+    /// Restores session & draft state when reopening the macOS window from the Dock or menu bar.
+    #[cfg(target_os = "macos")]
+    pub fn restore_reopen_state(
+        &mut self,
+        state: WindowReopenState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_project = state.selected_project;
+        self.drafts = state.drafts;
+        self.composer_session = state.composer_key;
+        self.pending_attachments = state.pending_attachments;
+        if !state.composer_text.is_empty() {
+            self.composer_input
+                .update(cx, |s, cx| s.set_value(state.composer_text, window, cx));
+        }
+        if !state.session_id.is_empty() {
+            self.reload_session(state.session_id, cx);
+        }
     }
 
     fn set_banner(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -632,10 +719,11 @@ impl TukaApp {
         &mut self,
         items: Vec<ImagePreviewItem>,
         index: usize,
+        gallery_source: ImageGallerySource,
         cx: &mut Context<Self>,
     ) {
         if let Some(state) = ImageViewerState::open(items, index) {
-            self.image_viewer = Some(state);
+            self.image_viewer = Some(state.with_gallery_source(gallery_source));
             self.image_feedback = None;
             self.image_viewer_focus_pending = true;
             cx.notify();
@@ -662,9 +750,9 @@ impl TukaApp {
             &self.expanded_thinking,
         );
         if let Some(idx) = items.iter().position(|it| it.key == clicked_key) {
-            self.open_image_viewer(items, idx, cx);
+            self.open_image_viewer(items, idx, ImageGallerySource::Session, cx);
         } else {
-            self.open_image_viewer(vec![fallback], 0, cx);
+            self.open_image_viewer(vec![fallback], 0, ImageGallerySource::Session, cx);
         }
     }
 
@@ -673,23 +761,71 @@ impl TukaApp {
         items: Vec<ImagePreviewItem>,
         clicked_key: String,
         fallback: ImagePreviewItem,
+        gallery_source: ImageGallerySource,
         cx: &mut Context<Self>,
     ) {
         if let Some(idx) = items.iter().position(|it| it.key == clicked_key) {
-            self.open_image_viewer(items, idx, cx);
+            self.open_image_viewer(items, idx, gallery_source, cx);
         } else {
-            self.open_image_viewer(vec![fallback], 0, cx);
+            self.open_image_viewer(vec![fallback], 0, gallery_source, cx);
         }
     }
 
     fn close_image_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.image_viewer.take().is_some() {
             self.image_viewer_focus_pending = false;
+            self.viewer_image_cache
+                .update(cx, |cache, cx| cache.clear(window, cx));
             self.image_viewer_return_focus
                 .take()
                 .unwrap_or_else(|| self.focus_handle.clone())
                 .focus(window, cx);
             cx.notify();
+        }
+    }
+
+    fn sync_image_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.session_image_cache
+            .update(cx, |cache, cx| cache.begin_frame(window, cx));
+        self.subagent_image_cache
+            .update(cx, |cache, cx| cache.begin_frame(window, cx));
+        self.viewer_image_cache
+            .update(cx, |cache, cx| cache.flush_pending_drops(window, cx));
+
+        let current_sid = self.current_vm.session_id.as_str();
+        if self.session_image_cache_scope != current_sid {
+            let promoted_draft_to_running = self.session_image_cache_scope.is_empty()
+                && !current_sid.is_empty()
+                && self.current_vm.running;
+            if !promoted_draft_to_running {
+                self.session_image_cache
+                    .update(cx, |cache, cx| cache.clear(window, cx));
+                self.image_raw_bytes.clear();
+            }
+            self.session_image_cache_scope = current_sid.to_owned();
+        }
+
+        let viewer_uses_subagent = self
+            .image_viewer
+            .as_ref()
+            .is_some_and(|v| v.gallery_source == ImageGallerySource::Subagent);
+        let subagent_scope = if self.inspector_visible {
+            self.selected_agent
+                .as_ref()
+                .filter(|(sid, _, _)| sid == &self.current_vm.session_id)
+                .cloned()
+        } else {
+            None
+        };
+        if !viewer_uses_subagent && self.subagent_image_cache_scope != subagent_scope {
+            self.subagent_image_cache
+                .update(cx, |cache, cx| cache.clear(window, cx));
+            self.subagent_image_cache_scope = subagent_scope;
+        }
+
+        if self.image_viewer.is_none() && !self.viewer_image_cache.read(cx).is_empty() {
+            self.viewer_image_cache
+                .update(cx, |cache, cx| cache.clear(window, cx));
         }
     }
 
@@ -1173,7 +1309,7 @@ impl TukaApp {
 
         let control_api = api.clone();
         let control_tx = tx.clone();
-        rt.spawn(async move {
+        let bridge_handle = rt.spawn(async move {
             let mut previous = None;
             loop {
                 let (kind, payload) = match control_api.browser_bridge_connected().await {
@@ -1194,7 +1330,7 @@ impl TukaApp {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         });
-        rt.spawn(async move {
+        let events_handle = rt.spawn(async move {
             loop {
                 let _ = api.subscribe_global_events(tx.clone()).await;
                 if tx
@@ -1223,10 +1359,13 @@ impl TukaApp {
                 }
             }
         });
+        self.bg_tokio_tasks.push(bridge_handle);
+        self.bg_tokio_tasks.push(events_handle);
 
-        cx.spawn(async move |this, cx| {
+        let listener_task = cx.spawn(async move |this, cx| {
             while let Ok(evt) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| {
+                if this
+                    .update(cx, |this, cx| {
                     if !matches!(
                         evt.event_type.as_str(),
                         "browser_bridge_status" | "browser_bridge_status_unavailable" | "global_disconnected"
@@ -1517,10 +1656,14 @@ impl TukaApp {
                         _ => {}
                     }
                     cx.notify();
-                });
+                })
+                .is_err()
+                {
+                    break;
+                }
             }
-        })
-        .detach();
+        });
+        self._bg_tasks.push(listener_task);
     }
 
     fn record_nav(&mut self, entry: NavEntry) {
@@ -1799,6 +1942,15 @@ impl TukaApp {
         self.diff_fullscreen = false;
         self.image_viewer = None;
         self.image_viewer_focus_pending = false;
+        self.session_image_cache
+            .update(cx, |cache, cx| cache.clear_deferred(cx));
+        self.subagent_image_cache
+            .update(cx, |cache, cx| cache.clear_deferred(cx));
+        self.viewer_image_cache
+            .update(cx, |cache, cx| cache.clear_deferred(cx));
+        self.image_raw_bytes.clear();
+        self.session_image_cache_scope.clear();
+        self.subagent_image_cache_scope = None;
         if self.composer_session.is_empty() {
             self.reset_composer = true;
         }
@@ -1822,6 +1974,8 @@ impl TukaApp {
         self.diff_fullscreen = false;
         self.image_viewer = None;
         self.image_viewer_focus_pending = false;
+        self.viewer_image_cache
+            .update(cx, |cache, cx| cache.clear_deferred(cx));
         self.record_nav(NavEntry::Session(session_id.clone()));
         self.reload_session(session_id, cx);
     }
@@ -3657,7 +3811,6 @@ impl TukaApp {
                 ThemeMode::Light
             },
             self.ui_scale_pct,
-            self.ui_font_preset,
             self.ui_text_smoothing,
             window,
             cx,
@@ -3672,17 +3825,6 @@ impl TukaApp {
 
     fn set_ui_scale(&mut self, ui_scale_pct: u16, window: &mut Window, cx: &mut Context<Self>) {
         self.ui_scale_pct = normalize_ui_scale_pct(ui_scale_pct);
-        self.apply_appearance(window, cx);
-        cx.notify();
-    }
-
-    fn set_ui_font_preset(
-        &mut self,
-        preset: UiFontPreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ui_font_preset = preset;
         self.apply_appearance(window, cx);
         cx.notify();
     }
@@ -8295,6 +8437,7 @@ impl TukaApp {
                                         gallery.clone(),
                                         key.clone(),
                                         fallback.clone(),
+                                        ImageGallerySource::Session,
                                         cx,
                                     );
                                 }))
@@ -8305,12 +8448,14 @@ impl TukaApp {
                                             gallery_key.clone(),
                                             key_key.clone(),
                                             fallback_key.clone(),
+                                            ImageGallerySource::Session,
                                             cx,
                                         );
                                     }
                                 }))
                                 .child(
                                     img(full_url)
+                                        .image_cache(&self.session_image_cache)
                                         .size_full()
                                         .object_fit(ObjectFit::Cover)
                                         .with_fallback(move || {
@@ -8888,15 +9033,20 @@ impl TukaApp {
                             ))
                             .child(
                                 v_flex()
-                                    .child(render_chat_timeline(
-                                        &self.current_vm,
-                                        &self.api,
-                                        &empty_ctx,
-                                        &self.expanded_thinking,
-                                        &self.expanded_tools,
-                                        &callbacks,
-                                        cx,
-                                    ))
+                                    .child(
+                                        gpui::image_cache(self.session_image_cache.clone())
+                                            .w_full()
+                                            .min_w_0()
+                                            .child(render_chat_timeline(
+                                                &self.current_vm,
+                                                &self.api,
+                                                &empty_ctx,
+                                                &self.expanded_thinking,
+                                                &self.expanded_tools,
+                                                &callbacks,
+                                                cx,
+                                            )),
+                                    )
                                     .children(run_notice.map(|(message, stopped)| {
                                         h_flex()
                                             .id("run-termination")
@@ -9966,7 +10116,13 @@ impl TukaApp {
         let on_preview_subagent_image: OnPreviewImage = Rc::new(move |key, fallback, cx| {
             let gallery = subagent_gallery_for_cb.clone();
             subagent_preview_entity.update(cx, |this, cx| {
-                this.open_gallery_image(gallery, key, fallback, cx);
+                this.open_gallery_image(
+                    gallery,
+                    key,
+                    fallback,
+                    ImageGallerySource::Subagent,
+                    cx,
+                );
             });
         });
 
@@ -10068,7 +10224,12 @@ impl TukaApp {
                                     cb_key(key_key.clone(), item_key.clone(), cx);
                                 }
                             })
-                            .child(img(path.clone()).w_full().max_h(px(180.))),
+                            .child(
+                                img(path.clone())
+                                    .image_cache(&self.subagent_image_cache)
+                                    .w_full()
+                                    .max_h(px(180.)),
+                            ),
                     );
                 }
                 rows = rows.child(
@@ -10200,16 +10361,21 @@ impl TukaApp {
                                     cx,
                                 )),
                         )
-                        .child(div().w_full().min_w_0().px_3().py_2p5().child(
-                            render_compact_markdown_doc(
-                                &agent_prefix,
-                                summary_doc,
-                                workspace_root,
-                                &self.api,
-                                Some(&on_preview_subagent_image),
-                                cx,
-                            ),
-                        )),
+                        .child(
+                            gpui::image_cache(self.subagent_image_cache.clone())
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2p5()
+                                .child(render_compact_markdown_doc(
+                                    &agent_prefix,
+                                    summary_doc,
+                                    workspace_root,
+                                    &self.api,
+                                    Some(&on_preview_subagent_image),
+                                    cx,
+                                )),
+                        ),
                 );
             }
 
@@ -10281,7 +10447,12 @@ impl TukaApp {
                                     cb_key(key_key.clone(), item_key.clone(), cx);
                                 }
                             })
-                            .child(img(path).w_full().max_h(px(220.))),
+                            .child(
+                                img(path)
+                                    .image_cache(&self.subagent_image_cache)
+                                    .w_full()
+                                    .max_h(px(220.)),
+                            ),
                     );
                 }
                 body = body.child(gallery);
@@ -11418,92 +11589,6 @@ impl TukaApp {
                                             .text_size(typography::SETTINGS_LABEL)
                                             .font_medium()
                                             .text_color(cx.theme().foreground)
-                                            .child("界面字体"),
-                                    )
-                                    .child(
-                                        h_flex().gap_2().flex_wrap().children(
-                                            if cfg!(target_os = "macos") {
-                                                [UiFontPreset::Auto, UiFontPreset::Harmony]
-                                                    .into_iter()
-                                                    .filter(|preset| {
-                                                        crate::ui::theme::ui_font_preset_available(
-                                                            *preset, cx,
-                                                        ) || self.ui_font_preset == *preset
-                                                    })
-                                                    .map(|preset| {
-                                                        let label = match preset {
-                                                            UiFontPreset::Auto => "macOS 原生",
-                                                            UiFontPreset::Harmony => {
-                                                                "Windows 默认（Inter + 鸿蒙黑体）"
-                                                            }
-                                                            other => other.label(),
-                                                        };
-                                                        Button::new(SharedString::from(format!(
-                                                            "settings-ui-font-{}",
-                                                            preset.key()
-                                                        )))
-                                                        .secondary()
-                                                        .small()
-                                                        .label(label)
-                                                        .selected(self.ui_font_preset == preset)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.set_ui_font_preset(
-                                                                    preset, window, cx,
-                                                                )
-                                                            },
-                                                        ))
-                                                    })
-                                                    .collect::<Vec<_>>()
-                                            } else {
-                                                UiFontPreset::ALL
-                                                    .iter()
-                                                    .copied()
-                                                    .filter(|preset| {
-                                                        crate::ui::theme::ui_font_preset_available(
-                                                            *preset, cx,
-                                                        ) || self.ui_font_preset == *preset
-                                                    })
-                                                    .map(|preset| {
-                                                        Button::new(SharedString::from(format!(
-                                                            "settings-ui-font-{}",
-                                                            preset.key()
-                                                        )))
-                                                        .secondary()
-                                                        .small()
-                                                        .label(preset.label())
-                                                        .selected(self.ui_font_preset == preset)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.set_ui_font_preset(
-                                                                    preset, window, cx,
-                                                                )
-                                                            },
-                                                        ))
-                                                    })
-                                                    .collect::<Vec<_>>()
-                                            },
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(if cfg!(target_os = "macos") {
-                                                "默认使用 macOS 原生字体（SF Pro + 苹方）；可一键切换至 Windows 默认方案（Inter + 鸿蒙黑体 + JetBrains Mono）实时对比。"
-                                            } else {
-                                                "实时切换中文字体风格（西文自动搭配 Inter / Segoe UI，代码优先 JetBrains Mono）。"
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_size(typography::SETTINGS_LABEL)
-                                            .font_medium()
-                                            .text_color(cx.theme().foreground)
                                             .child("界面缩放"),
                                     )
                                     .child(
@@ -11844,6 +11929,7 @@ impl Render for TukaApp {
             self.project_name
                 .update(cx, |s, cx| s.set_value(name, window, cx));
         }
+        self.sync_image_caches(window, cx);
         self.sync_question_draft(window, cx);
         if self.image_viewer_focus_pending && self.image_viewer.is_some() {
             self.image_viewer_focus_pending = false;
@@ -12156,7 +12242,7 @@ impl Render for TukaApp {
                 )
             })
             .child(main_area);
-        if let Some(fallbacks) = crate::ui::theme::ui_font_fallbacks(self.ui_font_preset, cx) {
+        if let Some(fallbacks) = crate::ui::theme::ui_font_fallbacks(cx) {
             shell.style().text.font_fallbacks = Some(fallbacks);
         }
 
@@ -12283,10 +12369,16 @@ impl Render for TukaApp {
                 }),
             };
 
+            let thumb_cache = match viewer.gallery_source {
+                ImageGallerySource::Session => &self.session_image_cache,
+                ImageGallerySource::Subagent => &self.subagent_image_cache,
+            };
             shell = shell.child(render_image_viewer_overlay(
                 viewer,
                 &self.image_viewer_focus,
                 self.image_feedback.as_deref(),
+                &self.viewer_image_cache,
+                thumb_cache,
                 viewer_callbacks,
                 window,
                 cx,

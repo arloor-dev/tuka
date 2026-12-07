@@ -110,7 +110,7 @@ jobs:
         with:
           workspaces: desktop
 
-      - name: Cache bundled tools (ripgrep, agent-browser, fonts)
+      - name: Cache bundled tools (ripgrep, agent-browser)
         uses: actions/cache@v4
         with:
           path: desktop/target/bundle-tools

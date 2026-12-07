@@ -6,9 +6,27 @@ use gpui::http_client::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Aborts the underlying Tokio task if the caller drops the bridged GPUI HTTP future.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
 
 /// Bridges GPUI's `HttpClient` trait onto `reqwest` running on Tuka's Tokio runtime.
 ///
@@ -88,7 +106,7 @@ impl HttpClient for ReqwestHttpClient {
                 .await
                 .context("read GPUI HTTP request body")?;
 
-            let join = rt.spawn(async move {
+            let join = AbortOnDrop(rt.spawn(async move {
                 let client = match redirect_policy {
                     Some(RedirectPolicy::NoFollow) => {
                         let mut b = reqwest::Client::builder()
@@ -156,7 +174,7 @@ impl HttpClient for ReqwestHttpClient {
                 }
                 out.body(AsyncBody::from_bytes(resp_bytes))
                     .context("construct GPUI HTTP response")
-            });
+            }));
 
             join.await.context("join HTTP client task")?
         })
@@ -227,5 +245,47 @@ mod tests {
                 .contains("x-tuke-user-id: local"),
             "expected X-Tuke-User-ID header, got: {received_req}"
         );
+    }
+
+    #[test]
+    fn dropping_http_future_aborts_underlying_request() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = ReqwestHttpClient::new(rt.handle().clone());
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = accepted_tx.send(());
+                // Wait for client disconnect without sending a response.
+                let mut drain = [0u8; 64];
+                let n = socket.read(&mut drain).await.unwrap_or(0);
+                let _ = closed_tx.send(n == 0);
+            });
+
+            let url = format!("http://{addr}/slow-image.png");
+            let mut req_fut = client.get(&url, AsyncBody::empty(), true);
+            tokio::select! {
+                _ = &mut req_fut => panic!("request should not complete without server response"),
+                _ = accepted_rx => {}
+            }
+            drop(req_fut);
+
+            let eof = tokio::time::timeout(Duration::from_secs(2), closed_rx)
+                .await
+                .expect("dropping GPUI HTTP future should close underlying TCP connection")
+                .unwrap();
+            assert!(eof, "expected EOF on server socket after abort");
+            server.await.unwrap();
+        });
     }
 }

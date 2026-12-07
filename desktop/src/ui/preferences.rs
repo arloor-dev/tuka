@@ -7,63 +7,11 @@ pub const MIN_UI_SCALE_PCT: u16 = 85;
 pub const MAX_UI_SCALE_PCT: u16 = 130;
 pub const UI_SCALE_PRESETS: &[u16] = &[95, 100, 105, 110, 115];
 
-pub const DEFAULT_UI_FONT_PRESET: UiFontPreset = if cfg!(target_os = "windows") {
-    UiFontPreset::Harmony
-} else {
-    UiFontPreset::Auto
-};
-
 pub const DEFAULT_UI_TEXT_SMOOTHING: UiTextSmoothing = if cfg!(target_os = "windows") {
     UiTextSmoothing::Grayscale
 } else {
     UiTextSmoothing::Auto
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UiFontPreset {
-    Auto,
-    MiSans,
-    Harmony,
-    Noto,
-    System,
-}
-
-impl Default for UiFontPreset {
-    fn default() -> Self {
-        DEFAULT_UI_FONT_PRESET
-    }
-}
-
-impl UiFontPreset {
-    pub const ALL: &'static [Self] = &[
-        Self::Harmony,
-        Self::Auto,
-        Self::MiSans,
-        Self::Noto,
-        Self::System,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "自动推荐",
-            Self::MiSans => "MiSans",
-            Self::Harmony => "鸿蒙黑体",
-            Self::Noto => "思源黑体",
-            Self::System => "系统默认",
-        }
-    }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::MiSans => "mi_sans",
-            Self::Harmony => "harmony",
-            Self::Noto => "noto",
-            Self::System => "system",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,7 +60,6 @@ pub fn normalize_ui_scale_pct(pct: u16) -> u16 {
 pub struct DesktopPreferences {
     pub dark: bool,
     pub ui_scale_pct: u16,
-    pub ui_font_preset: UiFontPreset,
     pub ui_text_smoothing: UiTextSmoothing,
     pub sidebar_visible: bool,
     pub inspector_visible: bool,
@@ -135,7 +82,6 @@ impl Default for DesktopPreferences {
         Self {
             dark: false,
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
-            ui_font_preset: DEFAULT_UI_FONT_PRESET,
             ui_text_smoothing: DEFAULT_UI_TEXT_SMOOTHING,
             sidebar_visible: true,
             inspector_visible: false,
@@ -225,7 +171,6 @@ mod tests {
         let mut prefs = DesktopPreferences {
             dark: true,
             ui_scale_pct: 110,
-            ui_font_preset: UiFontPreset::Harmony,
             ui_text_smoothing: UiTextSmoothing::Grayscale,
             inspector_visible: true,
             browser_bridge_hint_dismissed: true,

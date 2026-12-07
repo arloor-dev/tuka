@@ -1,6 +1,7 @@
 """Regenerate Tuka icons for desktop, web, and android from desktop/assets/tuka.svg."""
 from io import BytesIO
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -32,6 +33,51 @@ ANDROID_ROUND_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="256" heigh
 """
 
 
+# macOS Big Sur+ HIG icon template: 824x824 continuous squircle centered in a
+# 1024x1024 canvas (100px transparent padding per side) with subtle drop shadow.
+MACOS_SQUIRCLE_PATH = (
+    "M 337 100 H 687 "
+    "C 838.6 100 924 185.4 924 337 V 687 "
+    "C 924 838.6 838.6 924 687 924 H 337 "
+    "C 185.4 924 100 838.6 100 687 V 337 "
+    "C 100 185.4 185.4 100 337 100 Z"
+)
+
+
+def build_macos_icon_svg(source: str) -> str:
+    """Wrap tuka.svg inside the standard macOS 1024x1024 squircle grid."""
+    inner = re.sub(r"^<svg[^>]*>\s*|\s*</svg>\s*$", "", source.strip(), flags=re.DOTALL)
+    bg_match = re.search(r'<rect[^>]*fill="([^"]+)"', inner)
+    bg_fill = bg_match.group(1) if bg_match else "#123f43"
+
+    # tuka.svg places its tile rect at (1, 1) with size 62x62 inside viewBox 0..64.
+    # Map [1, 63] onto [100, 924] (824x824) inside the 1024x1024 macOS canvas.
+    scale = 824.0 / 62.0
+    offset = 100.0 - scale * 1.0
+
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="macos-squircle">
+      <path d="{MACOS_SQUIRCLE_PATH}"/>
+    </clipPath>
+    <filter id="macos-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <path d="{MACOS_SQUIRCLE_PATH}" fill="{bg_fill}" filter="url(#macos-shadow)"/>
+  <g clip-path="url(#macos-squircle)">
+    <rect x="100" y="100" width="824" height="824" fill="{bg_fill}"/>
+    <g transform="translate({offset:.4f} {offset:.4f}) scale({scale:.6f})">
+      {inner}
+    </g>
+  </g>
+</svg>
+"""
+
+
+MACOS_SVG_SOURCE = build_macos_icon_svg(SVG_SOURCE)
+
+
 def render(source: str, size: int) -> Image.Image:
     png = svg_to_bytes(svg_string=source, width=size, height=size)
     return Image.open(BytesIO(png)).convert("RGBA")
@@ -56,7 +102,7 @@ def save_icns(dest: Path) -> None:
                 (512, 2),
             ):
                 suffix = f"@{scale}x" if scale > 1 else ""
-                render(SVG_SOURCE, base * scale).save(
+                render(MACOS_SVG_SOURCE, base * scale).save(
                     iconset / f"icon_{base}x{base}{suffix}.png"
                 )
             subprocess.run(
@@ -66,7 +112,7 @@ def save_icns(dest: Path) -> None:
         return
     # Avoid replacing an existing macOS iconutil-built .icns on non-macOS hosts.
     if not dest.exists():
-        render(SVG_SOURCE, 1024).save(dest)
+        render(MACOS_SVG_SOURCE, 1024).save(dest)
 
 
 def generate_desktop() -> None:

@@ -2,9 +2,10 @@ use crate::api::client::ApiClient;
 use crate::markdown::incremental::{IncrementalMarkdownDoc, InlineSpan, MdBlock};
 use crate::state::session_vm::{SessionViewModel, TurnSegment};
 use crate::ui::a11y::{a11y_label, named_id};
+use crate::ui::image_cache::TukaImageCache;
 use crate::ui::markdown_view::workspace_file_url;
 use gpui::{
-    AnyElement, App, CursorStyle, FocusHandle, Hsla, ImageSource, InteractiveElement as _,
+    AnyElement, App, CursorStyle, Entity, FocusHandle, Hsla, ImageSource, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     ParentElement as _, Pixels, Point, Role, ScrollDelta, ScrollEvent,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Window, div, img, point, px, rgba,
@@ -36,11 +37,20 @@ pub struct ImagePreviewItem {
 /// Receives `(clicked_key, fallback_single_item, cx)`.
 pub type OnPreviewImage = Rc<dyn Fn(String, ImagePreviewItem, &mut App)>;
 
+/// Which thumbnail cache owns the gallery items currently open in the lightbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ImageGallerySource {
+    #[default]
+    Session,
+    Subagent,
+}
+
 /// Interactive state for the full-window image lightbox viewer.
 #[derive(Clone)]
 pub struct ImageViewerState {
     pub items: Vec<ImagePreviewItem>,
     pub current_index: usize,
+    pub gallery_source: ImageGallerySource,
     pub zoom: f32,
     pub pan: Point<Pixels>,
     pub drag_origin: Option<(Point<Pixels>, Point<Pixels>)>,
@@ -56,11 +66,17 @@ impl ImageViewerState {
         Some(Self {
             items,
             current_index: clamped,
+            gallery_source: ImageGallerySource::Session,
             zoom: 1.0,
             pan: Point::default(),
             drag_origin: None,
             did_drag: false,
         })
+    }
+
+    pub fn with_gallery_source(mut self, source: ImageGallerySource) -> Self {
+        self.gallery_source = source;
+        self
     }
 
     pub fn current(&self) -> Option<&ImagePreviewItem> {
@@ -543,6 +559,8 @@ pub fn render_image_viewer_overlay(
     viewer: &ImageViewerState,
     focus_handle: &FocusHandle,
     feedback: Option<&str>,
+    viewer_cache: &Entity<TukaImageCache>,
+    thumb_cache: &Entity<TukaImageCache>,
     callbacks: ImageViewerCallbacks,
     window: &Window,
     cx: &App,
@@ -750,7 +768,19 @@ pub fn render_image_viewer_overlay(
     };
 
     let fallback_text = format!("图片加载失败：{}", current.title);
-    let image_surface = div()
+    let cached_thumb = match &current.source {
+        ImageSource::Resource(resource) => thumb_cache.read(cx).peek_loaded(resource),
+        _ => None,
+    };
+    let viewer_ready = match &current.source {
+        ImageSource::Resource(resource) => {
+            matches!(viewer_cache.read(cx).peek_result(resource), Some(Ok(_)))
+        }
+        _ => true,
+    };
+    let has_thumb_placeholder = cached_thumb.is_some();
+
+    let mut image_surface = div()
         .id(named_id(format!(
             "img-viewer-canvas:{}:{}",
             viewer.current_index, current.key
@@ -768,13 +798,47 @@ pub fn render_image_viewer_overlay(
             } else if is_zoomed {
                 drag_start_cb(event.position, cx);
             }
-        })
-        .child(
-            img(current.source.clone())
-                .w(display_w)
-                .h(display_h)
-                .object_fit(ObjectFit::Contain)
-                .with_loading(move || {
+        });
+
+    if !viewer_ready
+        && let Some(thumb) = cached_thumb
+    {
+        image_surface = image_surface.child(
+            div().absolute().inset_0().child(
+                img(ImageSource::Render(thumb))
+                    .w(display_w)
+                    .h(display_h)
+                    .object_fit(ObjectFit::Contain),
+            ),
+        );
+    }
+
+    let image_surface = image_surface.child(
+        img(current.source.clone())
+            .image_cache(viewer_cache)
+            .w(display_w)
+            .h(display_h)
+            .object_fit(ObjectFit::Contain)
+            .with_loading(move || {
+                if has_thumb_placeholder {
+                    div()
+                        .w(display_w)
+                        .h(display_h)
+                        .flex()
+                        .items_end()
+                        .justify_end()
+                        .p_3()
+                        .child(
+                            div()
+                                .rounded_full()
+                                .bg(chrome_bg)
+                                .border_1()
+                                .border_color(chrome_border)
+                                .p_1p5()
+                                .child(Spinner::new().xsmall().color(fg_bright.into())),
+                        )
+                        .into_any_element()
+                } else {
                     div()
                         .w(display_w)
                         .h(display_h)
@@ -783,8 +847,12 @@ pub fn render_image_viewer_overlay(
                         .justify_center()
                         .child(Spinner::new().small().color(fg_bright.into()))
                         .into_any_element()
-                })
-                .with_fallback(move || {
+                }
+            })
+            .with_fallback(move || {
+                if has_thumb_placeholder {
+                    div().w(display_w).h(display_h).into_any_element()
+                } else {
                     div()
                         .px_4()
                         .py_3()
@@ -796,8 +864,9 @@ pub fn render_image_viewer_overlay(
                         .text_color(fg_muted)
                         .child(fallback_text.clone())
                         .into_any_element()
-                }),
-        );
+                }
+            }),
+    );
 
     let mut stage = div()
         .id("img-viewer-stage")
@@ -1036,6 +1105,7 @@ pub fn render_image_viewer_overlay(
                     .on_click(move |_, _, cx| select_cb(idx, cx))
                     .child(
                         img(item.source.clone())
+                            .image_cache(thumb_cache)
                             .size_full()
                             .object_fit(ObjectFit::Cover),
                     ),
