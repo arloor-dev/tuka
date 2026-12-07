@@ -159,6 +159,55 @@ impl SidecarManager {
         Ok(Some(ep))
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner.lock().unwrap().shutting_down
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_managed_for_test(data_dir: &Path) -> Option<Self> {
+        let bin = resolve_daemon_binary().ok()?;
+        let skills = resolve_builtin_skills_dir(&bin);
+        let (ep, child) = spawn_daemon(&bin, Some(data_dir), skills.as_deref()).ok()?;
+        Some(Self {
+            inner: Arc::new(Mutex::new(ManagedState {
+                spawn: Some(SpawnConfig {
+                    daemon_bin: bin,
+                    data_dir: Some(data_dir.to_path_buf()),
+                    builtin_skills_dir: skills,
+                }),
+                running: Some(child),
+                shutting_down: false,
+            })),
+            endpoint: Arc::new(Mutex::new(ep)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_unmanaged_for_test(base_url: &str) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ManagedState {
+                spawn: None,
+                running: None,
+                shutting_down: false,
+            })),
+            endpoint: Arc::new(Mutex::new(DaemonEndpoint {
+                base_url: base_url.to_string(),
+                token: String::new(),
+                data_dir: String::new(),
+                managed: false,
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kill_running_for_test(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(running) = guard.running.as_mut() {
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+    }
+
     /// Gracefully terminates the managed `tukad` process on full app exit.
     pub fn shutdown(&self) {
         let mut guard = self.inner.lock().unwrap();

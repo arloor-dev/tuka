@@ -119,6 +119,219 @@ fn read_pid_from_lock(file: &mut File) -> Option<u32> {
     buf.trim().parse::<u32>().ok()
 }
 
+/// Normalizes a `data_dir` path and derives a session-local Windows named event identifier
+/// (`Local\TukaActivate-<fnv1a64>`) so separate `TUKA_DATA_DIR` instances remain isolated.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn activation_event_name(data_dir: &Path) -> String {
+    let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let raw = canonical.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let normalized = stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("Local\\TukaActivate-{hash:016x}")
+}
+
+/// Keeps an OS-level wake-up listener active while this process holds the single-instance lock
+/// so a second launch can ask the primary instance to open or restore its window even when no
+/// top-level window currently exists (e.g. minimized/closed to tray or `--autostart`).
+pub struct InstanceActivationListener {
+    #[cfg(target_os = "windows")]
+    inner: Option<windows_activation::ListenerState>,
+}
+
+impl Drop for InstanceActivationListener {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(state) = self.inner.take() {
+            state.shutdown();
+        }
+    }
+}
+
+/// Starts listening for activation signals from secondary launches targeting the same `data_dir`.
+pub fn start_activation_listener<F>(
+    data_dir: &Path,
+    on_activate: F,
+) -> Option<InstanceActivationListener>
+where
+    F: Fn() + Send + 'static,
+{
+    #[cfg(target_os = "windows")]
+    {
+        windows_activation::start_listener(data_dir, on_activate)
+            .map(|state| InstanceActivationListener { inner: Some(state) })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (data_dir, on_activate);
+        None
+    }
+}
+
+/// Best-effort wakes an already-running Tuka instance for `data_dir` and brings it to the
+/// foreground, even if its main window was destroyed while parked in the system tray.
+pub fn activate_existing_instance_for_data_dir(
+    data_dir: &Path,
+    existing_pid: Option<u32>,
+) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(pid) = existing_pid {
+            windows_activation::allow_foreground(pid);
+        }
+        if windows_activation::signal_listener(data_dir) {
+            return true;
+        }
+        existing_pid.map(activate_existing_instance).unwrap_or(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = data_dir;
+        existing_pid.map(activate_existing_instance).unwrap_or(false)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_activation {
+    use super::activation_event_name;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::thread::JoinHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForMultipleObjects,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub struct ListenerState {
+        wake_handle: usize,
+        stop_handle: usize,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl ListenerState {
+        pub fn shutdown(mut self) {
+            unsafe {
+                let _ = SetEvent(self.stop_handle as HANDLE);
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            unsafe {
+                let _ = CloseHandle(self.wake_handle as HANDLE);
+                let _ = CloseHandle(self.stop_handle as HANDLE);
+            }
+        }
+    }
+
+    pub fn start_listener<F>(data_dir: &Path, on_activate: F) -> Option<ListenerState>
+    where
+        F: Fn() + Send + 'static,
+    {
+        let event_name = activation_event_name(data_dir);
+        let wide_name = to_wide_null(&event_name);
+        let wake_handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide_name.as_ptr()) };
+        if wake_handle.is_null() {
+            tracing::warn!(
+                event_name = %event_name,
+                "failed to create Windows single-instance activation event"
+            );
+            return None;
+        }
+        let stop_handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if stop_handle.is_null() {
+            unsafe {
+                let _ = CloseHandle(wake_handle);
+            }
+            tracing::warn!("failed to create Windows activation listener stop event");
+            return None;
+        }
+
+        let wake_raw = wake_handle as usize;
+        let stop_raw = stop_handle as usize;
+        let thread = match std::thread::Builder::new()
+            .name("tuka-instance-activate".into())
+            .spawn(move || {
+                let handles = [stop_raw as HANDLE, wake_raw as HANDLE];
+                loop {
+                    let wait = unsafe {
+                        WaitForMultipleObjects(
+                            handles.len() as u32,
+                            handles.as_ptr(),
+                            0,
+                            INFINITE,
+                        )
+                    };
+                    if wait == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if wait == WAIT_OBJECT_0 + 1 {
+                        on_activate();
+                        continue;
+                    }
+                    break;
+                }
+            }) {
+            Ok(thread) => thread,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to spawn Windows activation listener thread");
+                unsafe {
+                    let _ = CloseHandle(wake_handle);
+                    let _ = CloseHandle(stop_handle);
+                }
+                return None;
+            }
+        };
+
+        Some(ListenerState {
+            wake_handle: wake_raw,
+            stop_handle: stop_raw,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn allow_foreground(pid: u32) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+    }
+
+    pub fn signal_listener(data_dir: &Path) -> bool {
+        let event_name = activation_event_name(data_dir);
+        let wide_name = to_wide_null(&event_name);
+        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide_name.as_ptr()) };
+        if handle.is_null() {
+            return false;
+        }
+        let signaled = unsafe { SetEvent(handle) != 0 };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        signaled
+    }
+}
+
 /// Best-effort brings an already-running Tuka instance to the foreground on macOS.
 #[cfg(target_os = "macos")]
 pub fn activate_existing_instance(pid: u32) -> bool {
@@ -247,6 +460,45 @@ mod tests {
             }
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activation_event_name_is_stable_across_path_variants() {
+        let dir = unique_temp_dir("tuka-activate-name");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let with_sep = PathBuf::from(format!("{}\\", dir.display()));
+        assert_eq!(activation_event_name(&dir), activation_event_name(&with_sep));
+        assert!(activation_event_name(&dir).starts_with("Local\\TukaActivate-"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_activation_listener_receives_cross_handle_signal_and_shuts_down_cleanly() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = unique_temp_dir("tuka-activate-ipc");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (tx, rx) = mpsc::channel();
+        let listener = start_activation_listener(&dir, move || {
+            let _ = tx.send(());
+        })
+        .expect("start Windows activation listener");
+
+        assert!(
+            activate_existing_instance_for_data_dir(&dir, Some(std::process::id())),
+            "signaling active listener should succeed"
+        );
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("listener should receive wake signal");
+
+        drop(listener);
+        assert!(
+            !windows_activation::signal_listener(&dir),
+            "closed activation event should no longer be signalable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

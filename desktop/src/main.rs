@@ -13,15 +13,13 @@ mod ui;
 use crate::api::client::ApiClient;
 use crate::sidecar::SidecarManager;
 use crate::tray::{TrayCommand, TrayHandle, setup_tray};
-#[cfg(target_os = "macos")]
-use crate::ui::app_shell::WindowReopenState;
 use crate::ui::app_shell::{
     CancelRun, CloseInspector, FocusTaskSearch, NavigateBack, NavigateForward, NewTask,
-    OpenSettings, ToggleInspector, ToggleSidebar, TukaApp,
+    OpenSettings, ToggleInspector, ToggleSidebar, TukaApp, WindowReopenState,
 };
 use gpui::{
-    AppContext as _, AssetSource, BorrowAppContext as _, Entity, KeyBinding, Result, SharedString,
-    TitlebarOptions, WindowOptions, px, size,
+    AppContext as _, AssetSource, BorrowAppContext as _, Entity, KeyBinding, QuitMode, Result,
+    SharedString, TitlebarOptions, WindowOptions, px, size,
 };
 use gpui_component::{Root, ThemeMode};
 use std::borrow::Cow;
@@ -30,6 +28,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Platforms where closing/hiding to the tray destroys the GPUI window (releasing GPU
+/// framebuffers / swapchains and UI entities) and `--autostart` defers initial window creation.
+const DESTROY_WINDOW_ON_HIDE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+
+const SIDECAR_WATCHDOG_BASE_INTERVAL: Duration = Duration::from_secs(5);
+const SIDECAR_WATCHDOG_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
 gpui::actions!(tuka, [HideToTray, CloseToTray, QuitTuka]);
@@ -116,10 +121,10 @@ mod win_window {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSize;
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
     };
 
     pub static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -132,20 +137,16 @@ mod win_window {
         }
     }
 
-    pub fn hide_main_window() {
-        let raw = MAIN_HWND.load(Ordering::SeqCst);
-        if raw != 0 {
-            unsafe {
-                ShowWindow(raw as HWND, SW_HIDE);
-            }
-        }
+    pub fn clear_hwnd() {
+        MAIN_HWND.store(0, Ordering::SeqCst);
     }
 
     /// Gently asks Windows to move cold working-set pages to the standby list once the app is
     /// parked in the system tray, without losing any application state.
     pub fn trim_working_set() {
         unsafe {
-            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+            // windows-sys 0.61 dropped SetProcessWorkingSetSize; flags=0 matches the old call.
+            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
         }
     }
 
@@ -172,7 +173,6 @@ struct MainWindowHost {
     has_tray: bool,
     main_window: Option<gpui::WindowHandle<Root>>,
     app_entity: Option<Entity<TukaApp>>,
-    #[cfg(target_os = "macos")]
     reopen_state: Option<WindowReopenState>,
 }
 
@@ -219,19 +219,20 @@ fn spawn_tray_hint_dialog(cx: &mut gpui::App) {
 
 /// Handles hiding or destroying the main window when the user dismisses it to the tray/menu bar.
 ///
-/// - **macOS**: captures lightweight session/draft state, clears caches, and returns `true` so
-///   GPUI destroys the `MacWindow`, `CAMetalLayer`, and ~84–96 MB of `IOSurface` framebuffers
-///   while keeping `tukad` and the menu bar icon running.
-/// - **Windows / Linux**: clears decoded image caches, hides the HWND, gently trims the Windows
-///   working set, and returns `false` to keep the hidden window ready for instant restore.
+/// - **macOS / Windows**: captures lightweight session/draft state, clears caches, and returns
+///   `true` so GPUI destroys the native window (`MacWindow` / `WindowsWindow`), its GPU
+///   framebuffer/swapchain (`IOSurface` / `IDXGISwapChain1`), and all UI entities while keeping
+///   `tukad` and the tray/menu bar icon running. On Windows, a short deferred pass also trims the
+///   process working set once destruction completes.
+/// - **Linux**: clears decoded image caches, hides the app, and returns `false` to keep the
+///   hidden window ready for restore.
 fn finish_hide_to_tray(
     window: &mut gpui::Window,
     app_view: Option<&Entity<TukaApp>>,
     show_hint: bool,
     cx: &mut gpui::App,
 ) -> bool {
-    #[cfg(target_os = "macos")]
-    {
+    if DESTROY_WINDOW_ON_HIDE {
         let reopen_state = app_view.map(|view| view.read(cx).capture_reopen_state(cx));
         if let Some(view) = app_view {
             view.update(cx, |app, cx| app.release_background_caches(window, cx));
@@ -243,29 +244,40 @@ fn finish_hide_to_tray(
                 host.app_entity = None;
             });
         }
+        #[cfg(target_os = "windows")]
+        win_window::clear_hwnd();
+
         if show_hint {
             spawn_tray_hint_dialog(cx);
         } else {
+            #[cfg(target_os = "macos")]
             cx.defer(|cx| {
                 if cx.windows().is_empty() {
                     cx.hide();
                 }
             });
         }
-        true
-    }
 
-    #[cfg(not(target_os = "macos"))]
-    {
+        #[cfg(target_os = "windows")]
+        cx.spawn(async move |cx| {
+            // Wait briefly for DestroyWindow + Window::remove_window + DirectXRenderer::drop
+            // to release swapchain and UI allocations before trimming cold pages.
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _ = cx.update(|cx| {
+                if cx.windows().is_empty() {
+                    win_window::trim_working_set();
+                }
+            });
+        })
+        .detach();
+
+        true
+    } else {
         if let Some(view) = app_view {
             view.update(cx, |app, cx| app.release_background_caches(window, cx));
         }
-        #[cfg(target_os = "windows")]
-        {
-            win_window::hide_main_window();
-            win_window::trim_working_set();
-        }
-        #[cfg(not(target_os = "windows"))]
         cx.hide();
         if show_hint {
             spawn_tray_hint_dialog(cx);
@@ -283,23 +295,13 @@ fn open_main_window(start_hidden: bool, cx: &mut gpui::App) {
                 host.api.clone(),
                 host.preferences_path.clone(),
                 host.has_tray,
-                {
-                    #[cfg(target_os = "macos")]
-                    {
-                        host.reopen_state.clone()
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        ()
-                    }
-                },
+                host.reopen_state.clone(),
             )
         })
     else {
         return;
     };
 
-    #[cfg(target_os = "macos")]
     cx.update_global::<MainWindowHost, _>(|host, _| {
         host.reopen_state = None;
     });
@@ -349,12 +351,9 @@ fn open_main_window(start_hidden: bool, cx: &mut gpui::App) {
                 )
             });
 
-            #[cfg(target_os = "macos")]
             if let Some(state) = reopen_state {
                 view.update(cx, |app, cx| app.restore_reopen_state(state, window, cx));
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = reopen_state;
 
             let app_for_close = view.downgrade();
             window.on_window_should_close(cx, move |window, cx| {
@@ -477,6 +476,58 @@ fn show_fatal_startup_error(msg: &str) {
     }
 }
 
+/// Process-level watchdog that keeps the managed `tukad` sidecar alive even while the main
+/// window is destroyed/parked in the tray (when `TukaApp`'s SSE reconnect loop is not running).
+fn spawn_sidecar_watchdog(
+    rt: &tokio::runtime::Handle,
+    sidecar: SidecarManager,
+    api: ApiClient,
+    base_interval: Duration,
+    max_backoff: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !sidecar.endpoint().managed {
+        return None;
+    }
+    Some(rt.spawn(async move {
+        let mut delay = base_interval;
+        loop {
+            tokio::time::sleep(delay).await;
+            if sidecar.is_shutting_down() {
+                break;
+            }
+            let sidecar_check = sidecar.clone();
+            match tokio::task::spawn_blocking(move || sidecar_check.ensure_running()).await {
+                Ok(Ok(Some(new_ep))) => {
+                    tracing::warn!(
+                        base_url = %new_ep.base_url,
+                        "sidecar watchdog respawned exited tukad and updated desktop API endpoint"
+                    );
+                    api.update_endpoint(new_ep);
+                    delay = base_interval;
+                }
+                Ok(Ok(None)) => {
+                    delay = base_interval;
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        retry_secs = delay.as_secs(),
+                        "sidecar watchdog failed to respawn tukad"
+                    );
+                    delay = delay.saturating_mul(2).min(max_backoff);
+                }
+                Err(err) => {
+                    if err.is_cancelled() {
+                        break;
+                    }
+                    tracing::warn!(error = %err, "sidecar watchdog task join failed");
+                    delay = delay.saturating_mul(2).min(max_backoff);
+                }
+            }
+        }
+    }))
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -485,17 +536,21 @@ fn main() {
         )
         .init();
 
-    let _instance_guard = if instance::should_enforce_single_instance() {
-        let data_dir = instance::resolve_data_dir();
-        match instance::acquire_for_data_dir(&data_dir) {
+    let start_hidden = autostart::is_autostart_launch();
+    let single_instance_dir =
+        instance::should_enforce_single_instance().then(instance::resolve_data_dir);
+    let _instance_guard = if let Some(data_dir) = single_instance_dir.as_deref() {
+        match instance::acquire_for_data_dir(data_dir) {
             Ok(instance::InstanceLockOutcome::Acquired(guard)) => Some(guard),
             Ok(instance::InstanceLockOutcome::AlreadyRunning {
                 existing_pid,
                 lock_path,
             }) => {
-                let activated = existing_pid
-                    .map(instance::activate_existing_instance)
-                    .unwrap_or(false);
+                let activated = if start_hidden {
+                    false
+                } else {
+                    instance::activate_existing_instance_for_data_dir(data_dir, existing_pid)
+                };
                 match existing_pid {
                     Some(pid) if activated => eprintln!(
                         "Tuka 已在运行（PID {pid}，锁文件 {}），已激活现有窗口；如需重新启动请先从托盘选择「完全退出 Tuka」。",
@@ -541,9 +596,22 @@ fn main() {
     let preferences_path = std::path::Path::new(&endpoint.data_dir).join("desktop-ui.json");
     let api = ApiClient::new(endpoint);
 
-    let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
+    let mut sidecar_watchdog = spawn_sidecar_watchdog(
+        &rt_handle,
+        sidecar.clone(),
+        api.clone(),
+        SIDECAR_WATCHDOG_BASE_INTERVAL,
+        SIDECAR_WATCHDOG_MAX_BACKOFF,
+    );
 
-    let start_hidden = autostart::is_autostart_launch();
+    let (tray_tx, tray_rx) = async_channel::unbounded::<TrayCommand>();
+    let _activation_listener = single_instance_dir.as_deref().and_then(|dir| {
+        let tx = tray_tx.clone();
+        instance::start_activation_listener(dir, move || {
+            let _ = tx.send_blocking(TrayCommand::ShowWindow);
+        })
+    });
+
     let autostart_status = autostart::status();
 
     let gpui_http = Arc::new(crate::http::ReqwestHttpClient::new(rt_handle.clone()));
@@ -616,6 +684,9 @@ fn main() {
         }
 
         let has_tray = cx.try_global::<TrayHandle>().is_some();
+        if has_tray && DESTROY_WINDOW_ON_HIDE {
+            cx.set_quit_mode(QuitMode::Explicit);
+        }
         let start_hidden = start_hidden && has_tray;
         cx.set_global(MainWindowHost {
             rt: rt_handle.clone(),
@@ -625,14 +696,19 @@ fn main() {
             has_tray,
             main_window: None,
             app_entity: None,
-            #[cfg(target_os = "macos")]
             reopen_state: None,
         });
 
-        // On macOS autostart (`--autostart`), defer window creation until the user clicks the
-        // menu bar or Dock icon so zero window `IOSurface`/Metal buffers are allocated while idle.
-        if !(cfg!(target_os = "macos") && start_hidden) {
+        // On macOS and Windows autostart (`--autostart`), defer window creation until the user
+        // clicks the tray/menu bar/Dock icon or launches a second instance so zero GPU swapchain /
+        // framebuffer or UI entity resources are allocated while idle.
+        let defer_initial_window = start_hidden && DESTROY_WINDOW_ON_HIDE;
+        if !defer_initial_window {
             open_main_window(start_hidden, cx);
+        }
+        #[cfg(target_os = "windows")]
+        if defer_initial_window {
+            win_window::trim_working_set();
         }
 
         #[cfg(target_os = "macos")]
@@ -729,6 +805,9 @@ fn main() {
         }
     });
 
+    if let Some(handle) = sidecar_watchdog.take() {
+        handle.abort();
+    }
     if let Some(runtime) = tokio_rt.take() {
         runtime.shutdown_timeout(Duration::from_millis(200));
     }
@@ -820,5 +899,75 @@ mod keybinding_tests {
                 .unwrap_or_else(|| panic!("asset {path} should load from TukaAssets"));
             assert!(!data.is_empty(), "asset {path} should not be empty");
         }
+    }
+
+    #[test]
+    fn sidecar_watchdog_skips_unmanaged_endpoint() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let sidecar = SidecarManager::new_unmanaged_for_test("http://127.0.0.1:9999");
+        let api = ApiClient::new(sidecar.endpoint());
+        assert!(
+            spawn_sidecar_watchdog(
+                rt.handle(),
+                sidecar,
+                api,
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            )
+            .is_none(),
+            "unmanaged external daemon should not spawn a local watchdog"
+        );
+    }
+
+    #[test]
+    fn sidecar_watchdog_respawns_crashed_tukad_and_updates_api_endpoint() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let suffix: u64 = rand::random();
+        let temp = std::env::temp_dir().join(format!("tuka-watchdog-test-{suffix:016x}"));
+        std::fs::create_dir_all(&temp).expect("create temp dir");
+
+        let Some(sidecar) = SidecarManager::start_managed_for_test(&temp) else {
+            let _ = std::fs::remove_dir_all(&temp);
+            return;
+        };
+        let initial_ep = sidecar.endpoint();
+        let api = ApiClient::new(initial_ep.clone());
+
+        let handle = spawn_sidecar_watchdog(
+            rt.handle(),
+            sidecar.clone(),
+            api.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        )
+        .expect("managed sidecar should spawn watchdog");
+
+        sidecar.kill_running_for_test();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let current = api.endpoint();
+            if current.token != initial_ep.token {
+                assert!(current.base_url.starts_with("http://127.0.0.1:"));
+                assert_eq!(current.base_url, sidecar.endpoint().base_url);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watchdog should respawn crashed tukad and update ApiClient endpoint"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        sidecar.shutdown();
+        handle.abort();
+        rt.shutdown_timeout(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

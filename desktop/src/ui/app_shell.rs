@@ -112,7 +112,7 @@ pub(crate) struct PendingAttachment {
     is_image: bool,
 }
 
-/// Lightweight UI state preserved across macOS window close-to-tray destruction and reopen.
+/// Lightweight UI state preserved across window close-to-tray destruction and reopen.
 #[derive(Clone, Default)]
 pub struct WindowReopenState {
     pub(crate) session_id: String,
@@ -608,8 +608,7 @@ impl TukaApp {
         cx.notify();
     }
 
-    /// Captures lightweight session & draft state before destroying the macOS window on hide.
-    #[cfg(target_os = "macos")]
+    /// Captures lightweight session & draft state before destroying the window on close-to-tray.
     pub fn capture_reopen_state(&self, cx: &App) -> WindowReopenState {
         WindowReopenState {
             session_id: self.current_vm.session_id.clone(),
@@ -621,8 +620,7 @@ impl TukaApp {
         }
     }
 
-    /// Restores session & draft state when reopening the macOS window from the Dock or menu bar.
-    #[cfg(target_os = "macos")]
+    /// Restores session & draft state when reopening the window from the tray/menu bar/Dock.
     pub fn restore_reopen_state(
         &mut self,
         state: WindowReopenState,
