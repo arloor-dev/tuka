@@ -11,6 +11,21 @@ IDENTITY_PIN="$HOME/Library/Application Support/Tuka/codesign-identity"
 AGENT_BROWSER_VERSION="0.45.0"
 INSTALL_APP=0
 INSTALL_DIR="/Applications"
+SKIP_IDENTITY_PIN="${TUKA_SKIP_IDENTITY_PIN:-0}"
+CODESIGN_KEYCHAIN="${TUKA_CODESIGN_KEYCHAIN:-}"
+HARDENED_RUNTIME="${TUKA_CODESIGN_HARDENED_RUNTIME:-0}"
+APP_VERSION=""
+APP_BUILD_NUMBER="1"
+OUTPUT_DMG=""
+OUTPUT_ZIP=""
+
+read_cargo_version() {
+  awk -F'"' '
+    /^\[package\]/ { in_pkg = 1; next }
+    /^\[/ { in_pkg = 0 }
+    in_pkg && /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
+  ' "$ROOT_DIR/desktop/Cargo.toml"
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -25,14 +40,61 @@ while [ "$#" -gt 0 ]; do
       fi
       INSTALL_DIR="$1"
       ;;
+    --version)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "Missing argument for --version" >&2
+        exit 1
+      fi
+      APP_VERSION="$1"
+      ;;
+    --build-number)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "Missing argument for --build-number" >&2
+        exit 1
+      fi
+      APP_BUILD_NUMBER="$1"
+      ;;
+    --output-dmg)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "Missing argument for --output-dmg" >&2
+        exit 1
+      fi
+      OUTPUT_DMG="$1"
+      ;;
+    --output-zip)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "Missing argument for --output-zip" >&2
+        exit 1
+      fi
+      OUTPUT_ZIP="$1"
+      ;;
+    --no-identity-pin)
+      SKIP_IDENTITY_PIN=1
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--install] [--install-dir <dir>] [--version <X.Y.Z>] [--build-number <N>] [--output-dmg <path>] [--output-zip <path>] [--no-identity-pin]"
+      exit 0
+      ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--install] [--install-dir <dir>]" >&2
+      echo "Usage: $0 [--install] [--install-dir <dir>] [--version <X.Y.Z>] [--build-number <N>] [--output-dmg <path>] [--output-zip <path>] [--no-identity-pin]" >&2
       exit 1
       ;;
   esac
   shift
 done
+
+if [ -z "$APP_VERSION" ]; then
+  APP_VERSION="$(read_cargo_version)"
+fi
+if [ -z "$APP_VERSION" ]; then
+  APP_VERSION="0.1.0"
+fi
+APP_VERSION="${APP_VERSION#v}"
 
 find_codesign_sha1() {
   local name="$1"
@@ -124,7 +186,7 @@ resolve_codesign_identity() {
     return 0
   fi
 
-  if [ -f "$IDENTITY_PIN" ]; then
+  if [ "$SKIP_IDENTITY_PIN" -ne 1 ] && [ -f "$IDENTITY_PIN" ]; then
     local pinned_sha1
     pinned_sha1="$(cat "$IDENTITY_PIN")"
     if ! security find-identity -p codesigning 2>/dev/null | grep -Fq "$pinned_sha1"; then
@@ -147,19 +209,29 @@ resolve_codesign_identity() {
 
 SIGN_IDENTITY="$(resolve_codesign_identity)"
 # Pin the resolved certificate hash, not a name which may match a replacement.
-RESOLVED_IDENTITY="$(security find-identity -p codesigning 2>/dev/null | awk -v identity="$SIGN_IDENTITY" '$2 == identity || index($0, "\"" identity "\"") {print $2; exit}')"
+if [ -n "$CODESIGN_KEYCHAIN" ]; then
+  IDENTITY_LIST="$(security find-identity -p codesigning "$CODESIGN_KEYCHAIN" 2>/dev/null || true)"
+else
+  IDENTITY_LIST="$(security find-identity -p codesigning 2>/dev/null || true)"
+fi
+RESOLVED_IDENTITY="$(printf '%s\n' "$IDENTITY_LIST" | awk -v identity="$SIGN_IDENTITY" '$2 == identity || index($0, "\"" identity "\"") {print $2; exit}')"
 if [ -z "$RESOLVED_IDENTITY" ]; then
   echo "Error: code signing identity could not be resolved to a certificate hash." >&2
   exit 1
 fi
-if [ -f "$IDENTITY_PIN" ] && [ "$(cat "$IDENTITY_PIN")" != "$RESOLVED_IDENTITY" ]; then
-  echo "Error: signing identity differs from $IDENTITY_PIN; restore the original identity to preserve TCC grants." >&2
-  exit 1
+if [ "$SKIP_IDENTITY_PIN" -ne 1 ]; then
+  if [ -f "$IDENTITY_PIN" ] && [ "$(cat "$IDENTITY_PIN")" != "$RESOLVED_IDENTITY" ]; then
+    echo "Error: signing identity differs from $IDENTITY_PIN; restore the original identity to preserve TCC grants." >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$IDENTITY_PIN")"
+  printf '%s\n' "$RESOLVED_IDENTITY" > "$IDENTITY_PIN"
+  chmod 600 "$IDENTITY_PIN"
 fi
-mkdir -p "$(dirname "$IDENTITY_PIN")"
-printf '%s\n' "$RESOLVED_IDENTITY" > "$IDENTITY_PIN"
-chmod 600 "$IDENTITY_PIN"
 SIGN_IDENTITY="$RESOLVED_IDENTITY"
+if [ "$HARDENED_RUNTIME" -ne 1 ] && printf '%s\n' "$IDENTITY_LIST" | grep -F "$SIGN_IDENTITY" | grep -q "Developer ID Application:"; then
+  HARDENED_RUNTIME=1
+fi
 
 ensure_bundled_agent_browser() {
   local dest="$1"
@@ -329,7 +401,7 @@ if [ -d "$TOOLS_DIR/fonts" ]; then
 fi
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -351,9 +423,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${APP_BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -362,11 +434,19 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "Signing $APP_DIR with identity: $SIGN_IDENTITY"
+CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+if [ -n "$CODESIGN_KEYCHAIN" ]; then
+  CODESIGN_ARGS+=(--keychain "$CODESIGN_KEYCHAIN")
+fi
+if [ "$HARDENED_RUNTIME" -eq 1 ]; then
+  CODESIGN_ARGS+=(--options runtime --timestamp)
+fi
+
+echo "Signing $APP_DIR (version $APP_VERSION / build $APP_BUILD_NUMBER) with identity: $SIGN_IDENTITY"
 for binary in tukad mac-ctl rg agent-browser; do
-  codesign --force --sign "$SIGN_IDENTITY" --identifier "com.arloor.tuka.$binary" "$APP_DIR/Contents/MacOS/$binary"
+  codesign "${CODESIGN_ARGS[@]}" --identifier "com.arloor.tuka.$binary" "$APP_DIR/Contents/MacOS/$binary"
 done
-codesign --force --sign "$SIGN_IDENTITY" "$APP_DIR"
+codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 # Validate every TCC-relevant executable, including the worker (tukad).
@@ -386,6 +466,32 @@ touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Done! Bundle created at: $APP_DIR"
+
+if [ -n "$OUTPUT_ZIP" ]; then
+  mkdir -p "$(dirname "$OUTPUT_ZIP")"
+  rm -f "$OUTPUT_ZIP"
+  echo "Creating ZIP archive: $OUTPUT_ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$OUTPUT_ZIP"
+fi
+
+if [ -n "$OUTPUT_DMG" ]; then
+  mkdir -p "$(dirname "$OUTPUT_DMG")"
+  rm -f "$OUTPUT_DMG"
+  echo "Creating DMG image: $OUTPUT_DMG"
+  DMG_STAGE="$(mktemp -d)"
+  ditto "$APP_DIR" "$DMG_STAGE/$APP_NAME"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  hdiutil create \
+    -volname "Tuka $APP_VERSION" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    "$OUTPUT_DMG"
+  rm -rf "$DMG_STAGE"
+  if [ "$HARDENED_RUNTIME" -eq 1 ]; then
+    codesign "${CODESIGN_ARGS[@]}" "$OUTPUT_DMG"
+  fi
+fi
 
 if [ "$INSTALL_APP" -eq 1 ]; then
   TARGET_APP="$INSTALL_DIR/$APP_NAME"

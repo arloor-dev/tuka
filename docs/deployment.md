@@ -121,19 +121,45 @@ npm run release:apk -- --bump-version patch   # 或 minor / major
 4. 提交 `chore(android): release vX.Y.Z+code.N`、打 Tag 并推送到 `origin`；
 5. 调用 `gh release create` 在 `arloor/tuka` 创建 GitHub Release 并上传 `release.apk`。
 
-### 3.5 Desktop 桌面端打包（`desktop/`）
+### 3.5 Desktop 桌面端打包与 macOS GitHub Actions 发布（`desktop/`）
 
-详见 [`docs/architecture.md#4-打包内置工具与平台签名`](architecture.md#4-打包内置工具与平台签名)：
+本地打包详见 [`docs/architecture.md#4-打包内置工具与平台签名`](architecture.md#4-打包内置工具与平台签名)：
 
 ```bash
-# macOS
+# macOS 本地打包并安装
 ./scripts/bundle-macos.sh --install
+
+# macOS 本地顺带输出 .dmg 与 .zip
+./scripts/bundle-macos.sh --version 0.1.0 --output-dmg dist/Tuka-v0.1.0-macos-arm64.dmg --output-zip dist/Tuka-v0.1.0-macos-arm64.zip
 ```
 
 ```powershell
 # Windows
 .\scripts\bundle-windows.ps1 -Install
 ```
+
+#### macOS GitHub Actions 自动发布
+
+macOS 客户端由 [`.github/workflows/release-macos.yml`](../.github/workflows/release-macos.yml) 自动构建并发布到 GitHub Releases，版本标签采用独立的 `macos-v<X.Y.Z>` 命名空间（从 `macos-v0.1.0` 起步），与 Android 的 `vX.Y.Z+code.N` 互不干扰（`android-bff` 不会受到影响）。
+
+在仓库根目录执行：
+
+```bash
+# 首次发布（直接基于 desktop/Cargo.toml 当前 0.1.0 打 macos-v0.1.0 并推送触发 CI）
+npm run release:macos
+
+# 后续迭代递增版本号并推送触发 CI
+npm run release:macos -- --bump patch   # 或 minor / major
+
+# 演练检查，不修改文件或推送
+npm run release:macos -- --dry-run
+```
+
+也可直接在 GitHub Actions 页面手动触发 `Release macOS`（`workflow_dispatch`），默认仅构建并上传 Actions Artifact，勾选 `publish_release` 才会创建/更新 GitHub Release。
+
+可选 GitHub Repository Secrets（未配置时 CI 会使用临时自签证书完成构建）：
+- `MACOS_SIGN_P12_BASE64` / `MACOS_SIGN_P12_PASSWORD`（及可选 `MACOS_SIGN_IDENTITY`）：持久化签名证书（可导出本机 `Tuka Local Code Signing` `.p12` 以跨版本保留 TCC 权限，或配置 Apple `Developer ID Application` 证书）。
+- `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD`：仅在使用 `Developer ID Application` 证书时自动执行 Apple Notarization 与 `stapler`。
 
 ---
 
