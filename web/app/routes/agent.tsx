@@ -2287,7 +2287,7 @@ export default function AgentPage() {
     setDrawerOpen(false);
     setSessionQuery("");
     setRenamingId(null);
-    setSelectedModel(defaultModel);
+    setSelectedModel(defaultModelRef.current);
     setPendingImages([]);
     setPendingFiles([]);
     setImageError(null);
@@ -2301,7 +2301,7 @@ export default function AgentPage() {
       if (messageListRef.current) messageListRef.current.scrollTop = 0;
       textareaRef.current?.focus();
     });
-  }, [applyActiveView, defaultModel, persistActiveConversationScroll]);
+  }, [applyActiveView, persistActiveConversationScroll]);
 
   const startNewConversation = useCallback(() => {
     resetConversation();
@@ -2414,9 +2414,11 @@ export default function AgentPage() {
       }
       setConversationLoading(true);
 
+      const target = activeTargetRef.current;
+      const epoch = targetEpochRef.current;
       try {
         const response = await tukaFetch(
-          activeTargetRef.current,
+          target,
           `sessions/${encodeURIComponent(sessionId)}`,
           {
             headers: { Accept: "application/json" },
@@ -2425,7 +2427,12 @@ export default function AgentPage() {
         );
         if (!response.ok) throw new Error(await responseError(response));
         const payload: unknown = await response.json();
-        if (detailAbortRef.current !== controller) return;
+        if (
+          detailAbortRef.current !== controller ||
+          targetEpochRef.current !== epoch
+        ) {
+          return;
+        }
         const detail = extractSessionDetail(payload);
         if (activeSessionIdRef.current === sessionId) {
           setPendingQuestion(detail.pendingQuestion);
@@ -2464,7 +2471,12 @@ export default function AgentPage() {
           drainQueuedMessagesRef.current(key);
         }
       } catch (error) {
-        if ((error as { name?: string }).name !== "AbortError") {
+        if (
+          !isAbortError(error) &&
+          !controller.signal.aborted &&
+          detailAbortRef.current === controller &&
+          targetEpochRef.current === epoch
+        ) {
           queueConversationScroll(key, cached, cached.events, cached.running);
           updateConversationView(key, (current) => ({
             ...current,
@@ -2489,12 +2501,13 @@ export default function AgentPage() {
   );
 
   useEffect(() => {
+    if (!targetsHydrated) return;
     if (routeSessionId) {
       void selectSession(routeSessionId);
     } else if (activeSessionIdRef.current) {
       resetConversation();
     }
-  }, [resetConversation, routeSessionId, selectSession]);
+  }, [resetConversation, routeSessionId, selectSession, targetsHydrated]);
 
   const handleStreamPacket = useCallback(
     (run: SessionRun, packet: StreamPacket) => {
