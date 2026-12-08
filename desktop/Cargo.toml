@@ -1,6 +1,6 @@
 [package]
 name = "tuka-desktop"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "Tuka Desktop - Rust GPUI client for the local Google ADK Go v2 agent daemon"
 
