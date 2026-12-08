@@ -40,6 +40,7 @@ pub struct ChatEmptyStateContext {
 
 pub struct ChatTimelineCallbacks {
     pub latest_steps: std::collections::HashMap<(String, String), String>,
+    pub subagent_usage: std::collections::HashMap<(String, String), ReplyUsage>,
     pub selected_agent: Option<(String, String)>,
     pub running: bool,
     pub copied_key: Option<String>,
@@ -602,42 +603,101 @@ impl ReplyUsage {
             .find_map(Self::for_request)
     }
 
-    pub fn for_session(turns: &[DisplayTurn]) -> Option<Self> {
+    pub fn from_subagent_usage_json(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let read_i64 = |key: &str| {
+            obj.get(key)
+                .and_then(|v| v.as_i64())
+                .filter(|&n| n >= 0)
+        };
+        let input = read_i64("inputTokens").unwrap_or(0);
+        let output = read_i64("outputTokens").unwrap_or(0);
+        let thinking = read_i64("thinkingTokens").unwrap_or(0);
+        let cached = read_i64("cachedTokens").unwrap_or(0);
+        let total = read_i64("totalTokens")
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| input.saturating_add(output));
+        if total <= 0 && input <= 0 && output <= 0 && thinking <= 0 && cached <= 0 {
+            return None;
+        }
+        let cache_hit_input = read_i64("cacheHitInputTokens").unwrap_or(input);
+        let cache_hit_cached = read_i64("cacheHitCachedTokens").unwrap_or(cached);
+        let cache_hit_estimated = obj
+            .get("cacheHitEstimated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let clamp_i32 = |n: i64| n.clamp(0, i64::from(i32::MAX)) as i32;
+        Some(Self {
+            reported: UsageView {
+                input_tokens: clamp_i32(input),
+                output_tokens: clamp_i32(output),
+                thinking_tokens: clamp_i32(thinking),
+                cached_tokens: clamp_i32(cached),
+                total_tokens: clamp_i32(total),
+                ..UsageView::default()
+            },
+            cache_hit_input,
+            cache_hit_cached,
+            cache_hit_estimated,
+        })
+    }
+
+    fn add_reply_usage(&mut self, other: &Self) {
+        self.reported.input_tokens = self
+            .reported
+            .input_tokens
+            .saturating_add(other.reported.input_tokens);
+        self.reported.output_tokens = self
+            .reported
+            .output_tokens
+            .saturating_add(other.reported.output_tokens);
+        self.reported.thinking_tokens = self
+            .reported
+            .thinking_tokens
+            .saturating_add(other.reported.thinking_tokens);
+        self.reported.cached_tokens = self
+            .reported
+            .cached_tokens
+            .saturating_add(other.reported.cached_tokens);
+        self.reported.cache_write_tokens = self
+            .reported
+            .cache_write_tokens
+            .saturating_add(other.reported.cache_write_tokens);
+        self.reported.total_tokens = self
+            .reported
+            .total_tokens
+            .saturating_add(other.effective_total_tokens());
+        self.cache_hit_input = self.cache_hit_input.saturating_add(other.cache_hit_input);
+        self.cache_hit_cached = self.cache_hit_cached.saturating_add(other.cache_hit_cached);
+        self.cache_hit_estimated |= other.cache_hit_estimated;
+    }
+
+    pub fn for_session(
+        turns: &[DisplayTurn],
+        live_subagent_usage: &HashMap<(String, String), Self>,
+    ) -> Option<Self> {
         let mut total = Self::default();
         let mut count = 0usize;
+        let mut seen_subagents: HashSet<(String, String)> = HashSet::new();
         for turn in turns {
-            let Some(usage) = completed_usage(turn) else {
-                continue;
-            };
-            let step = Self::from_usage(usage, !turn.hosted_tools.is_empty());
-            total.reported.input_tokens = total
-                .reported
-                .input_tokens
-                .saturating_add(step.reported.input_tokens);
-            total.reported.output_tokens = total
-                .reported
-                .output_tokens
-                .saturating_add(step.reported.output_tokens);
-            total.reported.thinking_tokens = total
-                .reported
-                .thinking_tokens
-                .saturating_add(step.reported.thinking_tokens);
-            total.reported.cached_tokens = total
-                .reported
-                .cached_tokens
-                .saturating_add(step.reported.cached_tokens);
-            total.reported.cache_write_tokens = total
-                .reported
-                .cache_write_tokens
-                .saturating_add(step.reported.cache_write_tokens);
-            total.reported.total_tokens = total
-                .reported
-                .total_tokens
-                .saturating_add(step.effective_total_tokens());
-            total.cache_hit_input = total.cache_hit_input.saturating_add(step.cache_hit_input);
-            total.cache_hit_cached = total.cache_hit_cached.saturating_add(step.cache_hit_cached);
-            total.cache_hit_estimated |= step.cache_hit_estimated;
-            count += 1;
+            if let Some(usage) = completed_usage(turn) {
+                let step = Self::from_usage(usage, !turn.hosted_tools.is_empty());
+                total.add_reply_usage(&step);
+                count += 1;
+            }
+            for tc in &turn.tool_calls {
+                if !matches!(tc.name.as_str(), "browser_agent" | "computer_agent") {
+                    continue;
+                }
+                let key = (tc.invocation_id.clone(), tc.call_id.clone());
+                if !seen_subagents.insert(key) {
+                    continue;
+                }
+                if let Some(sub_usage) = resolve_subagent_usage(tc, live_subagent_usage) {
+                    total.add_reply_usage(&sub_usage);
+                    count += 1;
+                }
+            }
         }
         (count > 0 && total.effective_total_tokens() > 0).then_some(total)
     }
@@ -667,6 +727,17 @@ impl ReplyUsage {
         let suffix = if estimated { "（预估）" } else { "" };
         Some(format!("缓存 {pct}%{suffix}"))
     }
+}
+
+fn resolve_subagent_usage(
+    tc: &ToolCallItem,
+    live: &HashMap<(String, String), ReplyUsage>,
+) -> Option<ReplyUsage> {
+    tc.result
+        .as_ref()
+        .and_then(|r| r.get("usage"))
+        .and_then(ReplyUsage::from_subagent_usage_json)
+        .or_else(|| live.get(&(tc.invocation_id.clone(), tc.call_id.clone())).cloned())
 }
 
 struct ReplyFooterData {
@@ -2806,10 +2877,19 @@ fn render_subagent_card(
                 .child(agent_title),
         );
 
+    let subagent_usage = resolve_subagent_usage(tc, &callbacks.subagent_usage);
     let mut header_right = h_flex()
+        .flex_wrap()
         .items_center()
-        .gap_1p5()
+        .justify_end()
+        .gap_x_1p5()
+        .gap_y_1()
         .flex_shrink_0();
+    if let Some(usage) = subagent_usage.as_ref() {
+        header_right = header_right.child(div().mr_1().flex_shrink_0().child(
+            render_usage_inline(format!("{a11y_key}:usage"), usage, false, cx),
+        ));
+    }
     if let Some(count) = steps_count {
         header_right = header_right.child(
             div()
@@ -4966,7 +5046,7 @@ mod tests {
                 {"type":"text","text":"流式中"}
             ],"usage":{"inputTokens":99999,"outputTokens":1,"totalTokens":100000}}
         ]));
-        let session = ReplyUsage::for_session(&vm.turns).unwrap();
+        let session = ReplyUsage::for_session(&vm.turns, &HashMap::new()).unwrap();
         assert_eq!(session.effective_total_tokens(), 65_500);
         assert_eq!(session.reported.input_tokens, 65_000);
         assert_eq!(session.reported.output_tokens, 500);
@@ -4974,6 +5054,69 @@ mod tests {
         assert_eq!(session.reported.cached_tokens, 12_000);
         // Hosted call contributes 5_000/5_000 (estimated), plain call contributes 4_000/15_000 => 9_000/20_000 = 45% (预估)
         assert_eq!(session.cache_hit_pct(), Some((45, true)));
+    }
+
+    #[test]
+    fn session_usage_includes_persisted_and_live_subagent_usage_without_double_counting() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"操作桌面并查网页"}]},
+            {"id":"a1","invocationId":"inv1","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c1","name":"computer_agent","args":{"task":"查窗口"}},
+                {"type":"tool_call","callId":"c2","name":"browser_agent","args":{"task":"查网页"}}
+            ],"usage":{"inputTokens":10000,"outputTokens":200,"cachedTokens":8000,"totalTokens":10200}},
+            {"id":"r1","invocationId":"inv1","author":"assistant","parts":[
+                {"type":"tool_result","callId":"c1","name":"computer_agent","result":{
+                    "steps":3,
+                    "usage":{
+                        "inputTokens":40000,
+                        "outputTokens":500,
+                        "thinkingTokens":120,
+                        "cachedTokens":30000,
+                        "totalTokens":40500,
+                        "cacheHitInputTokens":40000,
+                        "cacheHitCachedTokens":30000,
+                        "cacheHitEstimated":false
+                    }
+                }}
+            ]}
+        ]));
+
+        let mut live = HashMap::new();
+        // c1 already has persisted usage; stale live entry must NOT be double counted.
+        live.insert(
+            ("inv1".to_string(), "c1".to_string()),
+            ReplyUsage::from_subagent_usage_json(&json!({
+                "inputTokens": 99999,
+                "outputTokens": 1,
+                "totalTokens": 100000
+            }))
+            .unwrap(),
+        );
+        // c2 is still running, so live usage with hosted-tool estimate should be included.
+        live.insert(
+            ("inv1".to_string(), "c2".to_string()),
+            ReplyUsage::from_subagent_usage_json(&json!({
+                "inputTokens": 50000,
+                "outputTokens": 300,
+                "thinkingTokens": 80,
+                "cachedTokens": 8000,
+                "totalTokens": 50300,
+                "cacheHitInputTokens": 5000,
+                "cacheHitCachedTokens": 5000,
+                "cacheHitEstimated": true
+            }))
+            .unwrap(),
+        );
+
+        let session = ReplyUsage::for_session(&vm.turns, &live).unwrap();
+        assert_eq!(session.effective_total_tokens(), 101_000);
+        assert_eq!(session.reported.input_tokens, 100_000);
+        assert_eq!(session.reported.output_tokens, 1_000);
+        assert_eq!(session.reported.thinking_tokens, 200);
+        assert_eq!(session.reported.cached_tokens, 46_000);
+        // (8_000 + 30_000 + 5_000) / (10_000 + 40_000 + 5_000) = 43_000 / 55_000 = 78% (预估)
+        assert_eq!(session.cache_hit_pct(), Some((78, true)));
     }
 
     fn replay(events: serde_json::Value) -> SessionViewModel {

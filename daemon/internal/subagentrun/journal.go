@@ -13,12 +13,27 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	adktool "google.golang.org/adk/v2/tool"
+	"google.golang.org/genai"
 )
+
+// UsageSummary aggregates completed LLM call token usage for one subagent run,
+// matching the main-agent desktop usage metrics and hosted-tool cache-rate estimation.
+type UsageSummary struct {
+	InputTokens          int64 `json:"inputTokens"`
+	OutputTokens         int64 `json:"outputTokens"`
+	ThinkingTokens       int64 `json:"thinkingTokens,omitempty"`
+	CachedTokens         int64 `json:"cachedTokens,omitempty"`
+	TotalTokens          int64 `json:"totalTokens"`
+	CacheHitInputTokens  int64 `json:"cacheHitInputTokens,omitempty"`
+	CacheHitCachedTokens int64 `json:"cacheHitCachedTokens,omitempty"`
+	CacheHitEstimated    bool  `json:"cacheHitEstimated,omitempty"`
+}
 
 // ContextKey carries run-local artifacts through ADK contexts without
 // mutating the reusable ManagedSession or changing the browser connection.
@@ -60,6 +75,9 @@ type Run struct {
 	err                     error
 	sequence, commands      int
 	toolCalls, modelCalls   int
+	usage                   UsageSummary
+	usageCount              int
+	onUsage                 func(UsageSummary)
 	pending                 map[string]pendingRunTool
 }
 
@@ -92,6 +110,7 @@ func (m *Model) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, s
 			}
 			if response != nil && !response.Partial && response.UsageMetadata != nil {
 				m.Run.Record("model_usage", map[string]any{"model_call": call, "phase": m.Phase, "usage": response.UsageMetadata})
+				m.Run.RecordUsage(response.UsageMetadata, response.CustomMetadata)
 			}
 			if !yield(response, err) {
 				if status == "completed" {
@@ -312,6 +331,82 @@ func (r *Run) NextCommand() int {
 	defer r.mu.Unlock()
 	r.commands++
 	return r.commands
+}
+
+func (r *Run) SetOnUsage(fn func(UsageSummary)) {
+	r.mu.Lock()
+	r.onUsage = fn
+	r.mu.Unlock()
+}
+
+func (r *Run) RecordUsage(meta *genai.GenerateContentResponseUsageMetadata, customMetadata map[string]any) {
+	if meta == nil {
+		return
+	}
+	input := max(int64(meta.PromptTokenCount), 0)
+	output := max(int64(meta.CandidatesTokenCount), 0)
+	thinking := max(int64(meta.ThoughtsTokenCount), 0)
+	cached := max(int64(meta.CachedContentTokenCount), 0)
+	total := max(int64(meta.TotalTokenCount), 0)
+	if total == 0 {
+		total = input + output
+	}
+	if total == 0 && input == 0 && output == 0 && thinking == 0 && cached == 0 {
+		return
+	}
+	estimatedInput, _ := contracts.MetadataTokenCount(customMetadata, contracts.EstimatedInputTokensMetadataKey)
+	hasHostedTool := hasHostedToolStatuses(customMetadata)
+	estimated := hasHostedTool && estimatedInput > 0
+	cacheInput := input
+	cacheCached := cached
+	if estimated {
+		cacheInput = estimatedInput
+		if cacheCached > estimatedInput {
+			cacheCached = estimatedInput
+		}
+	}
+
+	r.mu.Lock()
+	r.usage.InputTokens += input
+	r.usage.OutputTokens += output
+	r.usage.ThinkingTokens += thinking
+	r.usage.CachedTokens += cached
+	r.usage.TotalTokens += total
+	r.usage.CacheHitInputTokens += cacheInput
+	r.usage.CacheHitCachedTokens += cacheCached
+	r.usage.CacheHitEstimated = r.usage.CacheHitEstimated || estimated
+	r.usageCount++
+	snapshot := r.usage
+	cb := r.onUsage
+	r.mu.Unlock()
+
+	if cb != nil {
+		cb(snapshot)
+	}
+}
+
+func (r *Run) Usage() *UsageSummary {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.usageCount == 0 {
+		return nil
+	}
+	snapshot := r.usage
+	return &snapshot
+}
+
+func hasHostedToolStatuses(metadata map[string]any) bool {
+	if metadata == nil {
+		return false
+	}
+	switch v := metadata[contracts.HostedToolStatusesMetadataKey].(type) {
+	case []map[string]any:
+		return len(v) > 0
+	case []any:
+		return len(v) > 0
+	default:
+		return false
+	}
 }
 
 func (r *Run) Counts() map[string]any {

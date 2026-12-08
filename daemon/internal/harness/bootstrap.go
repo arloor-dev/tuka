@@ -31,6 +31,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
@@ -460,6 +461,14 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 						"screenshotPath": screenshotPath,
 					})
 				},
+				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
+					eventHub.Publish("browser_agent_usage", map[string]any{
+						"sessionId":    sessionID,
+						"invocationId": invocationID,
+						"callId":       callID,
+						"usage":        usage,
+					})
+				},
 				Model:            subLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
@@ -500,6 +509,14 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 						"step":           step,
 						"action":         action,
 						"screenshotPath": screenshotPath,
+					})
+				},
+				OnUsage: func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary) {
+					eventHub.Publish("computer_agent_usage", map[string]any{
+						"sessionId":    sessionID,
+						"invocationId": invocationID,
+						"callId":       callID,
+						"usage":        usage,
 					})
 				},
 				Model:            subLLM,

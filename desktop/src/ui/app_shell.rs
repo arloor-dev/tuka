@@ -243,6 +243,7 @@ pub struct TukaApp {
     selected_project: String,
     collapsed_projects: HashSet<String>,
     agent_steps: HashMap<(String, String, String), BTreeMap<u64, AgentStepEntry>>,
+    agent_usage: HashMap<(String, String, String), ReplyUsage>,
     selected_agent: Option<(String, String, String)>,
     workspace_context: WorkspaceContext,
     workspace_loading: bool,
@@ -501,6 +502,7 @@ impl TukaApp {
             selected_project: String::new(),
             collapsed_projects: HashSet::new(),
             agent_steps: HashMap::new(),
+            agent_usage: HashMap::new(),
             selected_agent: None,
             workspace_context: WorkspaceContext::default(),
             workspace_loading: false,
@@ -1295,6 +1297,7 @@ impl TukaApp {
             !matches!(action, BannerAction::Reply(session) if session == session_id)
         });
         self.agent_steps.retain(|(sid, _, _), _| sid != session_id);
+        self.agent_usage.retain(|(sid, _, _), _| sid != session_id);
         if self
             .selected_agent
             .as_ref()
@@ -1670,6 +1673,22 @@ impl TukaApp {
                                     .entry((sid.into(), inv.into(), call.into()))
                                     .or_default();
                                 record_agent_progress_step(entry_map, step, action, screenshot_path);
+                            }
+                        }
+                        "browser_agent_usage" | "computer_agent_usage" => {
+                            let field = |key: &str| {
+                                evt.payload.get(key).and_then(serde_json::Value::as_str)
+                            };
+                            if let (Some(sid), Some(inv), Some(call), Some(usage)) = (
+                                field("sessionId"),
+                                field("invocationId"),
+                                field("callId"),
+                                evt.payload
+                                    .get("usage")
+                                    .and_then(ReplyUsage::from_subagent_usage_json),
+                            ) {
+                                this.agent_usage
+                                    .insert((sid.into(), inv.into(), call.into()), usage);
                             }
                         }
                         "tool_completed" => {
@@ -8439,6 +8458,12 @@ impl TukaApp {
                     })
                 })
                 .collect(),
+            subagent_usage: self
+                .agent_usage
+                .iter()
+                .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
+                .map(|((_, inv, call), usage)| ((inv.clone(), call.clone()), usage.clone()))
+                .collect(),
             selected_agent,
             running: self.current_vm.running,
             copied_key: cx.global::<CopyFeedback>().copied_key.clone(),
@@ -11319,9 +11344,17 @@ impl TukaApp {
             self.active_page == ActivePage::Chat && !self.current_vm.session_id.is_empty();
         let export_sid = self.current_vm.session_id.clone();
         let inspector_open = self.inspector_visible;
-        let session_usage = in_session
-            .then(|| ReplyUsage::for_session(&self.current_vm.turns))
-            .flatten();
+        let session_usage = if in_session {
+            let live_subagent_usage: HashMap<(String, String), ReplyUsage> = self
+                .agent_usage
+                .iter()
+                .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
+                .map(|((_, inv, call), usage)| ((inv.clone(), call.clone()), usage.clone()))
+                .collect();
+            ReplyUsage::for_session(&self.current_vm.turns, &live_subagent_usage)
+        } else {
+            None
+        };
         let search_shortcut = if cfg!(target_os = "macos") {
             "⌘K"
         } else {

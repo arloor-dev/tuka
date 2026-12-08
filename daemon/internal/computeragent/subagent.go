@@ -100,6 +100,7 @@ type ToolConfig struct {
 	SessionService   session.Service
 	OnProgress       func(sessionID, invocationID, callID string, step int, action string)
 	OnScreenshot     func(sessionID, invocationID, callID string, step int, action, screenshotPath string)
+	OnUsage          func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary)
 	Manager          *Manager
 	Model            adkmodel.LLM
 	ModelName        string
@@ -137,6 +138,7 @@ type ComputerAgentOutput struct {
 	ScreenshotDetails []subagentvision.ScreenshotRecord `json:"screenshot_details,omitempty"`
 	Partial           bool                              `json:"partial,omitempty"`
 	StopReason        string                            `json:"stop_reason,omitempty"`
+	Usage             *subagentrun.UsageSummary         `json:"usage,omitempty"`
 }
 
 type subagentService struct {
@@ -145,6 +147,7 @@ type subagentService struct {
 	sessions         session.Service
 	onProgress       func(sessionID, invocationID, callID string, step int, action string)
 	onScreenshot     func(sessionID, invocationID, callID string, step int, action, screenshotPath string)
+	onUsage          func(sessionID, invocationID, callID string, usage subagentrun.UsageSummary)
 	manager          *Manager
 	model            adkmodel.LLM
 	modelName        string
@@ -219,6 +222,7 @@ func newService(cfg ToolConfig) (*subagentService, error) {
 		sessions:         cfg.SessionService,
 		onProgress:       cfg.OnProgress,
 		onScreenshot:     cfg.OnScreenshot,
+		onUsage:          cfg.OnUsage,
 		manager:          cfg.Manager,
 		model:            cfg.Model,
 		modelName:        strings.TrimSpace(cfg.ModelName),
@@ -340,11 +344,18 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		return output, &tools.ToolError{Code: tools.ErrorUnavailable, Operation: ToolName, Detail: fmt.Sprintf("create computer run journal: %v", logErr)}
 	}
 	runCtx = context.WithValue(runCtx, subagentrun.ContextKey{}, journal)
+	if s.onUsage != nil {
+		invID, callID := toolCtx.InvocationID(), toolCtx.FunctionCallID()
+		journal.SetOnUsage(func(usage subagentrun.UsageSummary) {
+			s.onUsage(parentSessionID, invID, callID, usage)
+		})
+	}
 	journal.Record("run_start", map[string]any{"run_id": journal.ID, "user_id": userID, "session_id": parentSessionID, "invocation_id": toolCtx.InvocationID(), "call_id": toolCtx.FunctionCallID(), "task": task, "model": s.modelName, "platform": s.manager.Platform(), "max_llm_calls": s.maxLLMCalls, "timeout_ms": s.timeout.Milliseconds()})
 	s.logger.Info("computer run journal started", "session_id", parentSessionID, "run_id", journal.ID, "trace_path", journal.Path)
 	defer func() {
 		output.RunID, output.TracePath = journal.ID, journal.Path
 		output.SubagentAppName, output.SubagentSessionID = SubagentName, journal.ID
+		output.Usage = journal.Usage()
 		// Early cancellation/error returns must retain the evidence accumulated
 		// before interruption, even when ADK discards the parent tool response.
 		stepMu.Lock()
