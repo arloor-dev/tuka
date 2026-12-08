@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -247,15 +246,9 @@ func TestDynamicRegistrationAndReauthReuse(t *testing.T) {
 		t.Fatalf("unexpected account info: %+v", st)
 	}
 
-	// Verify 0600 file permissions and persisted client_id.
+	// Verify the persisted credential is private on this platform.
 	storePath := DefaultStorePath(dataDir)
-	info, err := os.Stat(storePath)
-	if err != nil {
-		t.Fatalf("stat store: %v", err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("store mode = %o, want 0600", info.Mode().Perm())
-	}
+	assertPrivateStore(t, storePath)
 	rec, err := LoadRecord(storePath)
 	if err != nil {
 		t.Fatalf("LoadRecord: %v", err)

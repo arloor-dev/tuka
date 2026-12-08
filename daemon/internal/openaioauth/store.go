@@ -31,7 +31,7 @@ type Account struct {
 	PlanType string `json:"planType,omitempty"`
 }
 
-// Record is the local-only persistent credential state stored in <data_dir>/openai-oauth.json (0600).
+// Record is the local-only persistent credential state stored in <data_dir>/openai-oauth.json.
 // Per OpenAI's Sign in with ChatGPT Terms, this file must remain strictly local under user control.
 type Record struct {
 	HostID            string    `json:"hostId"`
@@ -92,7 +92,8 @@ func LoadRecord(path string) (Record, error) {
 	return rec, nil
 }
 
-// SaveRecord atomically writes the local OAuth record with 0600 permissions.
+// SaveRecord atomically writes the local OAuth record with 0600 permissions on
+// Unix and a current-user-only ACL on Windows.
 func SaveRecord(path string, rec Record) error {
 	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("openai oauth store path is empty")
@@ -106,9 +107,9 @@ func SaveRecord(path string, rec Record) error {
 		return fmt.Errorf("encode openai oauth record: %w", err)
 	}
 	encoded = append(encoded, '\n')
-	tmp, err := os.CreateTemp(dir, ".tuka-openai-oauth-*")
+	tmp, err := createPrivateStoreTemp(dir)
 	if err != nil {
-		return fmt.Errorf("create temp openai oauth file: %w", err)
+		return fmt.Errorf("create private temp openai oauth file: %w", err)
 	}
 	tmpPath := tmp.Name()
 	if _, err := tmp.Write(encoded); err != nil {
@@ -119,10 +120,6 @@ func SaveRecord(path string, rec Record) error {
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("close temp openai oauth file: %w", err)
-	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("chmod temp openai oauth file: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
