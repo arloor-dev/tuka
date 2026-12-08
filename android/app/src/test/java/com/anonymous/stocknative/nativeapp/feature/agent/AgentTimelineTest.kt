@@ -322,7 +322,7 @@ class AgentTimelineTest {
         assertEquals(7_000, usage?.reported?.estimatedInputTokens)
         assertEquals(9_000, usage?.reported?.providerWindowTokens)
         assertEquals(
-            "81.2k tok · ↑ 80k · ↓ 1.2k · 思考 300 · 缓存 40k (50%)",
+            "↑ 80k · ↓ 1.2k · 思考 300 · 缓存 40k (50%)",
             formatUsageTokens(usage),
         )
     }
@@ -347,7 +347,7 @@ class AgentTimelineTest {
         assertEquals(15_000, plainUsage?.reported?.inputTokens)
         assertEquals(4_000, plainUsage?.reported?.cachedTokens)
         assertEquals(10_000, plainUsage?.reported?.estimatedInputTokens)
-        assertEquals("15k tok · ↑ 15k · ↓ 0 · 缓存 4k (27%)", formatUsageTokens(plainUsage))
+        assertEquals("↑ 15k · ↓ 0 · 缓存 4k (27%)", formatUsageTokens(plainUsage))
 
         val hostedLast = listOf(plain, hosted)
         val hostedTimeline = buildAgentTimeline(hostedLast, buildToolExecutionIndex(hostedLast), running = false)
@@ -355,7 +355,7 @@ class AgentTimelineTest {
         assertEquals(50_000, hostedUsage?.reported?.inputTokens)
         assertEquals(8_000, hostedUsage?.reported?.cachedTokens)
         assertEquals(5_000, hostedUsage?.reported?.estimatedInputTokens)
-        assertEquals("50k tok · ↑ 50k · ↓ 0 · 缓存 8k (100% 预估)", formatUsageTokens(hostedUsage))
+        assertEquals("↑ 50k · ↓ 0 · 缓存 8k (100% 预估)", formatUsageTokens(hostedUsage))
     }
 
     @Test
@@ -381,7 +381,7 @@ class AgentTimelineTest {
                 ),
             ),
         )
-        assertEquals("25.01M tok · ↑ 25M · ↓ 12.5k · 思考 3k · 缓存 23.75M (95%)", formatted)
+        assertEquals("↑ 25M · ↓ 12.5k · 思考 3k · 缓存 23.75M (95%)", formatted)
     }
 
     @Test
@@ -398,14 +398,13 @@ class AgentTimelineTest {
             ),
         )
         assertNotNull(metrics)
-        assertEquals("37.9k tok", metrics?.totalLabel)
         assertEquals("↑ 37.6k", metrics?.inputLabel)
         assertEquals("↓ 283", metrics?.outputLabel)
         assertEquals("思考 60", metrics?.thinkingLabel)
         assertEquals("缓存 31.6k", metrics?.cacheTokensLabel)
         assertEquals(84, metrics?.cacheHitPercent)
         assertEquals("84%", metrics?.cacheHitBadge)
-        assertEquals("37.9k tok · ↑ 37.6k · ↓ 283 · 思考 60 · 缓存 31.6k (84%)", metrics?.summaryText)
+        assertEquals("↑ 37.6k · ↓ 283 · 思考 60 · 缓存 31.6k (84%)", metrics?.summaryText)
 
         val estimated = buildFormattedUsageMetrics(
             replyUsageFor(
@@ -422,6 +421,7 @@ class AgentTimelineTest {
         assertNull(estimated?.thinkingLabel)
 
         assertNull(buildFormattedUsageMetrics(replyUsageFor(AgentUsage(estimatedInputTokens = 5_000))))
+        assertNull(buildFormattedUsageMetrics(replyUsageFor(AgentUsage(totalTokens = 500))))
     }
 
     @Test
