@@ -391,6 +391,10 @@ export default function AgentPage() {
   );
   const runsRef = useRef(new Map<string, SessionRun>());
   const drainQueuedMessagesRef = useRef<(key: string) => void>(() => {});
+  const recoverConversationRef = useRef<
+    (sessionId: string, key?: string) => Promise<void>
+  >(async () => {});
+  const pendingExternalRunSessionIdRef = useRef<string | null>(null);
   const editingQueuedMessageIdRef = useRef<string | null>(null);
   const sessionListRequestRef = useRef(0);
   const sessionListAbortRef = useRef<AbortController | null>(null);
@@ -1327,6 +1331,7 @@ export default function AgentPage() {
         controller.abort();
       }
       recoveryAbortRefs.current.clear();
+      pendingExternalRunSessionIdRef.current = null;
       conversationViewsRef.current.clear();
       const draftKey = makeDraftKey();
       const emptyView = emptyConversationView();
@@ -1666,10 +1671,26 @@ export default function AgentPage() {
                     forceFollow: next !== defaultModelRef.current,
                   });
                 }
-              } else if (
-                event.type === "run_started" ||
-                event.type === "run_finished"
-              ) {
+              } else if (event.type === "run_started") {
+                void loadSessions(true);
+                const rec = asRecord(event.payload);
+                const sid = firstString(rec, ["sessionId"]);
+                if (sid && activeSessionIdRef.current === sid) {
+                  const key = sessionKey(sid);
+                  if (
+                    !runsRef.current.has(key) &&
+                    !recoveryAbortRefs.current.has(key) &&
+                    rollbackKeyRef.current !== key
+                  ) {
+                    if (detailAbortRef.current) {
+                      pendingExternalRunSessionIdRef.current = sid;
+                    } else {
+                      pendingExternalRunSessionIdRef.current = null;
+                      void recoverConversationRef.current(sid, key);
+                    }
+                  }
+                }
+              } else if (event.type === "run_finished") {
                 void loadSessions(true);
               }
             },
@@ -2216,6 +2237,7 @@ export default function AgentPage() {
     },
     [setSessionRunning, updateConversationView]
   );
+  recoverConversationRef.current = recoverConversation;
 
   const stopGeneration = useCallback(
     (showNotice = true) => {
@@ -2274,6 +2296,7 @@ export default function AgentPage() {
     persistActiveConversationScroll();
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
+    pendingExternalRunSessionIdRef.current = null;
     const key = makeDraftKey();
     const view = emptyConversationView();
     conversationViewsRef.current.set(key, view);
@@ -2394,6 +2417,7 @@ export default function AgentPage() {
       const key = sessionKey(sessionId);
       activeConversationKeyRef.current = key;
       activeSessionIdRef.current = sessionId;
+      pendingExternalRunSessionIdRef.current = null;
       setActiveSessionId(sessionId);
       const cached =
         conversationViewsRef.current.get(key) || emptyConversationView();
@@ -2465,7 +2489,12 @@ export default function AgentPage() {
             )
           );
         }
-        if (detail.running) {
+        const deferredRun =
+          pendingExternalRunSessionIdRef.current === sessionId;
+        if (deferredRun) {
+          pendingExternalRunSessionIdRef.current = null;
+        }
+        if (detail.running || deferredRun) {
           void recoverConversation(sessionId, key);
         } else {
           drainQueuedMessagesRef.current(key);

@@ -1798,6 +1798,82 @@ func TestRunEventsReturnsActivePartialStreamWithCursor(t *testing.T) {
 	}
 }
 
+func TestObserveExternalRunFeedsRunEvents(t *testing.T) {
+	service := session.InMemoryService()
+	if _, err := service.Create(context.Background(), &session.CreateRequest{
+		AppName: "tuke", UserID: "owner", SessionID: "feishu-live",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := serverWithAgent(t, blockingAgent(t, "events_agent", nil, nil, func(func(*session.Event, error) bool, agent.InvocationContext) {}), service)
+	canceled := false
+	appendEvent, release := server.ObserveExternalRun("owner", "feishu-live", func() { canceled = true })
+	partial := session.NewEvent(context.Background(), "feishu-invocation")
+	partial.Author = "events_agent"
+	partial.LLMResponse = model.LLMResponse{
+		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "飞书实时进度"}}},
+		Partial: true,
+	}
+	appendEvent(partial)
+	appendEvent(nil)
+
+	request := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/feishu-live/run_events", nil)
+	setTestIdentity(request, "owner")
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("run events status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var response struct {
+		Events     []EventView `json:"events"`
+		NextCursor uint64      `json:"nextCursor"`
+		Running    bool        `json:"running"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Running || response.NextCursor != 1 || len(response.Events) != 1 ||
+		!response.Events[0].Partial || len(response.Events[0].Parts) != 1 ||
+		response.Events[0].Parts[0].Text != "飞书实时进度" {
+		t.Fatalf("external run snapshot = %#v", response)
+	}
+	if !server.runs.cancel("owner", "feishu-live") || !canceled {
+		t.Fatal("external run cancel was not installed")
+	}
+	release()
+	settled := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/feishu-live/run_events", nil)
+	setTestIdentity(settled, "owner")
+	settledRecorder := httptest.NewRecorder()
+	server.ServeHTTP(settledRecorder, settled)
+	if settledRecorder.Code != http.StatusOK {
+		t.Fatalf("settled status=%d body=%s", settledRecorder.Code, settledRecorder.Body.String())
+	}
+	if err := json.Unmarshal(settledRecorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Running || len(response.Events) != 0 {
+		t.Fatalf("settled external run = %#v", response)
+	}
+
+	// A stale appendEvent from the released run must never leak into a new run.
+	_, releaseNext := server.ObserveExternalRun("owner", "feishu-live", func() {})
+	defer releaseNext()
+	appendEvent(partial)
+	nextReq := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/feishu-live/run_events", nil)
+	setTestIdentity(nextReq, "owner")
+	nextRecorder := httptest.NewRecorder()
+	server.ServeHTTP(nextRecorder, nextReq)
+	if nextRecorder.Code != http.StatusOK {
+		t.Fatalf("next run status=%d body=%s", nextRecorder.Code, nextRecorder.Body.String())
+	}
+	if err := json.Unmarshal(nextRecorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Running || len(response.Events) != 0 {
+		t.Fatalf("stale append leaked into next run = %#v", response)
+	}
+}
+
 func TestRunRegistryKeepsPartialAndNonPartialEvents(t *testing.T) {
 	var registry runRegistry
 	unregister := registry.register("owner", "session", func() {})

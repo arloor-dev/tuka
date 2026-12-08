@@ -53,8 +53,8 @@ const (
 	titleApplyWait          = 5 * time.Second
 	// Image limits mirror the product HTTP API so both channels present the
 	// same attachment contract to the agent.
-	maxImagesPerMessage = 4
-	maxImageBytes       = 10 << 20
+	maxImagesPerMessage        = 4
+	maxImageBytes              = 10 << 20
 	maxImageTotalBytes         = 20 << 20
 	maxDeepSeekImageDim        = 8192
 	defaultMainTurnMaxLLMCalls = 300
@@ -167,6 +167,10 @@ type Config struct {
 	OnBindRequest func(openID, code string)
 	// OnRunEvent notifies the desktop UI when a Feishu or scheduled run starts or finishes.
 	OnRunEvent func(kind, sessionID, source string)
+	// ObserveRun mirrors the live ADK event stream into the product run buffer so
+	// clients that open the session can follow partial progress through run_events.
+	// cancel is the same function that stops this run. append may be nil.
+	ObserveRun RunObserver
 	// OnTitleUpdated notifies connected clients when an async title rewrite persists.
 	OnTitleUpdated func(sessionID, title string)
 	// Questions coordinates in-turn Human-in-the-Loop user questions.
@@ -235,6 +239,35 @@ type Plugin struct {
 	statusState     string
 	statusError     string
 	allowedGroups   map[string]struct{}
+	observeMu       sync.RWMutex
+	observeRun      RunObserver
+}
+
+// RunObserver records one channel-owned run into the product live-event buffer.
+// release must be called when the run ends, including on error or cancellation.
+type RunObserver func(userID, sessionID string, cancel context.CancelFunc) (append func(event *session.Event), release func())
+
+// SetRunObserver installs the live-event mirror after the HTTP server exists.
+// It is safe to call before Start.
+func (p *Plugin) SetRunObserver(observer RunObserver) {
+	if p == nil {
+		return
+	}
+	p.observeMu.Lock()
+	p.observeRun = observer
+	p.observeMu.Unlock()
+}
+
+func (p *Plugin) runObserver() RunObserver {
+	if p == nil {
+		return nil
+	}
+	p.observeMu.RLock()
+	defer p.observeMu.RUnlock()
+	if p.observeRun != nil {
+		return p.observeRun
+	}
+	return p.cfg.ObserveRun
 }
 
 // New constructs a Feishu bot plugin. Start establishes the long-lived
@@ -1109,6 +1142,12 @@ func (p *Plugin) closeInterruptedToolCalls(ctx context.Context, userID, sessionI
 }
 
 func (p *Plugin) streamAgent(ctx context.Context, runtime ModelRuntime, modelName, userID, sessionID, prompt string, imageParts []*genai.Part, responses *responseCardSet, options ...runner.RunOption) (runErr error) {
+	publishedRunStart := false
+	defer func() {
+		if publishedRunStart && p.cfg.OnRunEvent != nil {
+			p.cfg.OnRunEvent("run_finished", sessionID, sessionSourceFeishu)
+		}
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if guard, ok := p.cfg.Sessions.(interface {
@@ -1120,9 +1159,17 @@ func (p *Plugin) streamAgent(ctx context.Context, runtime ModelRuntime, modelNam
 		}
 		defer release()
 	}
+	var appendLive func(*session.Event)
+	if observer := p.runObserver(); observer != nil {
+		appendEvent, releaseObserver := observer(userID, sessionID, cancel)
+		if releaseObserver != nil {
+			defer releaseObserver()
+		}
+		appendLive = appendEvent
+	}
 	if p.cfg.OnRunEvent != nil {
+		publishedRunStart = true
 		p.cfg.OnRunEvent("run_started", sessionID, sessionSourceFeishu)
-		defer p.cfg.OnRunEvent("run_finished", sessionID, sessionSourceFeishu)
 	}
 	p.closeInterruptedToolCalls(ctx, userID, sessionID)
 	defer func() {
@@ -1145,9 +1192,10 @@ func (p *Plugin) streamAgent(ctx context.Context, runtime ModelRuntime, modelNam
 
 	input := genai.NewContentFromText(prompt, genai.RoleUser)
 	input.Parts = append(input.Parts, imageParts...)
+	runOptions := append([]runner.RunOption{runner.WithYieldUserMessage()}, options...)
 	events := runtime.Runner.Run(ctx, userID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
-	}, options...)
+	}, runOptions...)
 	var delivered bool
 	streamedResponses := make(map[string]bool)
 	var streamErr error
@@ -1157,6 +1205,9 @@ func (p *Plugin) streamAgent(ctx context.Context, runtime ModelRuntime, modelNam
 		}
 		if event == nil {
 			continue
+		}
+		if appendLive != nil {
+			appendLive(event)
 		}
 		if event.UsageMetadata != nil {
 			runTokens += int64(event.UsageMetadata.TotalTokenCount)

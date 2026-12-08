@@ -293,6 +293,9 @@ class AgentViewModel(
     /** 未收到 Done 的 session；切换会话后仍保留，以便切回来时继续对账。 */
     private val interruptedSessionIds = mutableSetOf<String>()
 
+    /** 正在加载会话详情期间收到的外部 run_started；详情加载完成后再挂载同步，避免覆盖事件列表。 */
+    private var pendingExternalRunSessionId: String? = null
+
     init {
         viewModelScope.launch {
             agentRepository.targetHealth.collect { healthMap ->
@@ -476,6 +479,7 @@ class AgentViewModel(
         lastAppliedHealthState = null
         lastAppliedHealthCheckedAtMs = null
         interruptedSessionIds.clear()
+        pendingExternalRunSessionId = null
         conversationStore.clear()
         imageUploadGeneration++
         modelSettingsGeneration++
@@ -873,8 +877,16 @@ class AgentViewModel(
                                     }
                                 }
                             }
-                            "run_started", "run_finished" -> {
+                            "run_started" -> {
                                 loadSessions(quiet = true)
+                                val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                followExternalRun(sid)
+                            }
+                            "run_finished" -> {
+                                loadSessions(quiet = true)
+                                val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val source = payloadObj?.get("source")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                refreshSettledExternalRun(sid, source)
                             }
                         }
                     }
@@ -1323,6 +1335,7 @@ class AgentViewModel(
         detailJob?.cancel()
         detailJob = null
         val hadSearch = _uiState.value.sessionQuery.isNotEmpty()
+        pendingExternalRunSessionId = null
         val key = newDraftKey()
         conversationStore.put(key, ConversationView())
         activateConversation(key, sessionId = null, loading = false)
@@ -1353,6 +1366,7 @@ class AgentViewModel(
         val current = _uiState.value
         if (sessionId == current.activeSessionId && !current.conversationLoading) return
         detailJob?.cancel()
+        pendingExternalRunSessionId = null
         val key = sessionKey(sessionId)
         val hasLiveState = sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
         activateConversation(key, sessionId, loading = !hasLiveState)
@@ -1369,9 +1383,13 @@ class AgentViewModel(
                 .onSuccess { detail ->
                     if (lastTargetSignature != expectedSig) return@onSuccess
                     applySessionDetail(sessionId, detail)
-                    if (detail.running) {
+                    val deferredRun = pendingExternalRunSessionId == sessionId
+                    if (deferredRun) {
+                        pendingExternalRunSessionId = null
+                    }
+                    if (detail.running || deferredRun) {
                         interruptedSessionIds += sessionId
-                        startSessionSync(sessionId)
+                        startSessionSync(sessionId, pollImmediately = true)
                     } else {
                         interruptedSessionIds -= sessionId
                     }
@@ -1847,6 +1865,9 @@ class AgentViewModel(
         val key = sessionKey(sessionId)
         stopSessionSync(key)
         interruptedSessionIds -= sessionId
+        if (pendingExternalRunSessionId == sessionId) {
+            pendingExternalRunSessionId = null
+        }
         val oldStream = sessionStreams.remove(key)
         oldStream?.suppressRecovery = true
         oldStream?.job?.cancel()
@@ -2051,8 +2072,77 @@ class AgentViewModel(
     }
 
     /**
-     * 原 SSE 无法重连时，按 cursor 拉取活动 run 的临时 event 流（含 partial、non-partial 与 pendingQuestion）。
-     * 临时流结束后再读取一次持久 Session，完成最终权威对账。
+     * 当前打开的会话收到外部 run_started（飞书、定时任务）时，按状态机决定是否立即跟上 run_events。
+     * 本端已有 SSE、回滚中或已在同步时不污染 interruptedSessionIds；详情加载中则延后到加载完成再挂载。
+     */
+    private fun followExternalRun(sessionId: String) {
+        val state = _uiState.value
+        val key = sessionKey(sessionId)
+        when (
+            decideExternalRunFollow(
+                sessionId = sessionId,
+                activeSessionId = state.activeSessionId,
+                conversationLoading = state.conversationLoading,
+                rollbackSessionId = rollbackSessionId,
+                hasLocalStream = sessionStreams.containsKey(key),
+                hasActiveSync = syncJobs[key]?.isActive == true,
+            )
+        ) {
+            ExternalRunFollowAction.IGNORE -> return
+            ExternalRunFollowAction.DEFER_UNTIL_LOADED -> {
+                pendingExternalRunSessionId = sessionId
+            }
+            ExternalRunFollowAction.START_SYNC -> {
+                pendingExternalRunSessionId = null
+                interruptedSessionIds += sessionId
+                startSessionSync(sessionId, pollImmediately = true)
+            }
+        }
+    }
+
+    /**
+     * 仅当外部渠道（飞书、定时任务）结束且当前会话未挂同步（如重连期间错过 run_started）时，
+     * 补拉一次持久会话详情完成对账；不干扰本端 SSE 正常结束流程。
+     */
+    private fun refreshSettledExternalRun(sessionId: String, source: String) {
+        if (source != "feishu" && source != "schedule") return
+        val state = _uiState.value
+        val key = sessionKey(sessionId)
+        if (sessionId.isBlank() ||
+            state.activeSessionId != sessionId ||
+            state.conversationLoading ||
+            rollbackSessionId == sessionId ||
+            sessionStreams.containsKey(key) ||
+            syncJobs[key]?.isActive == true
+        ) {
+            return
+        }
+        val expectedSig = lastTargetSignature
+        viewModelScope.launch {
+            runCatching { agentRepository.getSession(sessionId) }
+                .onSuccess { detail ->
+                    if (lastTargetSignature != expectedSig) return@onSuccess
+                    if (_uiState.value.activeSessionId != sessionId) return@onSuccess
+                    if (rollbackSessionId == sessionId ||
+                        sessionStreams.containsKey(key) ||
+                        syncJobs[key]?.isActive == true
+                    ) {
+                        return@onSuccess
+                    }
+                    applySessionDetail(sessionId, detail)
+                    if (detail.running) {
+                        interruptedSessionIds += sessionId
+                        startSessionSync(sessionId, pollImmediately = true)
+                    } else {
+                        interruptedSessionIds -= sessionId
+                    }
+                }
+        }
+    }
+
+    /**
+     * 原 SSE 无法重连，或飞书/定时任务在其他端发起 run 时，按 cursor 拉取活动 run 的临时 event 流
+     * （含 partial、non-partial 与 pendingQuestion）。临时流结束后再读取一次持久 Session，完成最终权威对账。
      */
     private fun startSessionSync(sessionId: String, pollImmediately: Boolean = false) {
         if (rollbackSessionId == sessionId) return
@@ -2265,6 +2355,26 @@ internal suspend fun runSessionRecoveryLoop(
         cursor = 0
         immediate = true
     }
+}
+
+internal enum class ExternalRunFollowAction {
+    IGNORE,
+    DEFER_UNTIL_LOADED,
+    START_SYNC,
+}
+
+internal fun decideExternalRunFollow(
+    sessionId: String,
+    activeSessionId: String?,
+    conversationLoading: Boolean,
+    rollbackSessionId: String?,
+    hasLocalStream: Boolean,
+    hasActiveSync: Boolean,
+): ExternalRunFollowAction {
+    if (sessionId.isBlank() || activeSessionId != sessionId) return ExternalRunFollowAction.IGNORE
+    if (rollbackSessionId == sessionId || hasLocalStream || hasActiveSync) return ExternalRunFollowAction.IGNORE
+    if (conversationLoading) return ExternalRunFollowAction.DEFER_UNTIL_LOADED
+    return ExternalRunFollowAction.START_SYNC
 }
 
 private fun sameResponse(current: AgentEvent, incoming: AgentEvent): Boolean {

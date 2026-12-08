@@ -1,0 +1,138 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"iter"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/api"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
+)
+
+func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T) {
+	service := session.InMemoryService()
+	partialSent := make(chan struct{})
+	releaseRun := make(chan struct{})
+	fakeAgent, err := agent.New(agent.Config{
+		Name: "schedule_agent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				partial := session.NewEvent(ctx, ctx.InvocationID())
+				partial.Author = "schedule_agent"
+				partial.LLMResponse = model.LLMResponse{
+					Content: genai.NewContentFromText("正在生成早报", genai.RoleModel),
+					Partial: true,
+				}
+				if !yield(partial, nil) {
+					return
+				}
+				close(partialSent)
+				<-releaseRun
+				final := session.NewEvent(ctx, ctx.InvocationID())
+				final.Author = "schedule_agent"
+				final.LLMResponse = model.LLMResponse{
+					Content:      genai.NewContentFromText("今日早报完成", genai.RoleModel),
+					TurnComplete: true,
+				}
+				yield(final, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adkRunner, err := runner.New(runner.Config{
+		AppName: "tuka", Agent: fakeAgent, SessionService: service, AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	internalKey := strings.Repeat("k", api.MinimumInternalAPIKeyBytes)
+	server, err := api.NewServer(api.Config{
+		AppName:        "tuka",
+		Sessions:       service,
+		Runtimes:       map[string]api.ModelRuntime{"grok": {Runner: adkRunner}},
+		DefaultModel:   "grok",
+		InternalAPIKey: internalKey,
+		DefaultUserID:  "local",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	schedRunner := &hybridScheduleRunner{
+		appName:      "tuka",
+		sessions:     service,
+		runtimes:     map[string]api.ModelRuntime{"grok": {Runner: adkRunner}},
+		defaultModel: "grok",
+	}
+	schedRunner.SetRunObserver(server.ObserveExternalRun)
+
+	type runResult struct {
+		sessionID string
+		err       error
+	}
+	done := make(chan runResult, 1)
+	go func() {
+		sid, runErr := schedRunner.RunScheduled(context.Background(), "local", "", "早报", "总结今天行情")
+		done <- runResult{sessionID: sid, err: runErr}
+	}()
+
+	select {
+	case <-partialSent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduled run did not emit partial event")
+	}
+
+	listResp, err := service.List(context.Background(), &session.ListRequest{AppName: "tuka", UserID: "local"})
+	if err != nil || len(listResp.Sessions) != 1 {
+		t.Fatalf("sessions = %v err = %v", listResp, err)
+	}
+	sid := listResp.Sessions[0].ID()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+sid+"/run_events", nil)
+	req.Header.Set("Authorization", "Bearer "+internalKey)
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("run_events status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var snapshot struct {
+		Events     []api.EventView `json:"events"`
+		NextCursor uint64          `json:"nextCursor"`
+		Running    bool            `json:"running"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if !snapshot.Running || len(snapshot.Events) != 2 {
+		t.Fatalf("live snapshot = %#v", snapshot)
+	}
+	if snapshot.Events[0].Author != "user" || snapshot.Events[0].ID == "" ||
+		len(snapshot.Events[0].Parts) == 0 || !strings.Contains(snapshot.Events[0].Parts[0].Text, "早报") {
+		t.Fatalf("expected backfilled user prompt event first, got %#v", snapshot.Events[0])
+	}
+	if !snapshot.Events[1].Partial || len(snapshot.Events[1].Parts) == 0 || snapshot.Events[1].Parts[0].Text != "正在生成早报" {
+		t.Fatalf("expected live partial event second, got %#v", snapshot.Events[1])
+	}
+
+	close(releaseRun)
+	select {
+	case res := <-done:
+		if res.err != nil || res.sessionID != sid {
+			t.Fatalf("run result = %#v want sid=%q", res, sid)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduled run did not finish")
+	}
+}

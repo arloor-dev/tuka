@@ -101,7 +101,7 @@ type Config struct {
 	// SubagentRunDirs lists durable automation run directories (browser-runs,
 	// computer-runs) whose <session>/<run>/screenshots/{shot-,crop-}* images may
 	// be read via /api/chat/workspace/file using os.OpenInRoot.
-	SubagentRunDirs      []string
+	SubagentRunDirs []string
 	// Media stores locally uploaded images and documents content-addressed on disk.
 	Media *localmedia.Store
 	// Settings manages local config.json and dynamic preferences (default_model).
@@ -248,6 +248,11 @@ type activeRun struct {
 }
 
 func (r *runRegistry) register(userID, sessionID string, cancel context.CancelFunc) (unregister func()) {
+	unregister, _ = r.registerStream(userID, sessionID, cancel)
+	return unregister
+}
+
+func (r *runRegistry) registerStream(userID, sessionID string, cancel context.CancelFunc) (unregister func(), appendEvent func(EventView)) {
 	key := userID + "\x00" + sessionID
 	run := &activeRun{cancel: cancel}
 	r.mu.Lock()
@@ -256,13 +261,21 @@ func (r *runRegistry) register(userID, sessionID string, cancel context.CancelFu
 	}
 	r.runs[key] = run
 	r.mu.Unlock()
-	return func() {
+	unregister = func() {
 		r.mu.Lock()
 		if r.runs[key] == run {
 			delete(r.runs, key)
 		}
 		r.mu.Unlock()
 	}
+	appendEvent = func(event EventView) {
+		r.mu.Lock()
+		if r.runs[key] == run {
+			run.events = append(run.events, event)
+		}
+		r.mu.Unlock()
+	}
+	return unregister, appendEvent
 }
 
 func (r *runRegistry) cancel(userID, sessionID string) bool {
@@ -959,6 +972,83 @@ func (s *Server) sessionRunning(userID, sessionID string) bool {
 		return guard.RunActive(s.cfg.AppName, userID, sessionID)
 	}
 	return s.runs.running(userID, sessionID)
+}
+
+// ObserveExternalRun records a channel-owned run (Feishu or a scheduled task)
+// into the same cursor buffer that GET /run_events serves. HTTP runs already
+// append through runSSE; channel runs otherwise only reserve the session lock,
+// leaving /run_events with running=true and an empty event list.
+// ADK's Agent runner path persists the user message before invoking the agent
+// without yielding it; ObserveExternalRun backfills that real persisted user
+// event (matching InvocationID, preserving its durable ID for client dedup) on
+// the first model event so clients already viewing the session see the prompt.
+// release drops the buffer when the run ends; subsequent append calls become
+// no-ops and cannot pollute a later run on the same session.
+func (s *Server) ObserveExternalRun(userID, sessionID string, cancel context.CancelFunc) (func(*session.Event), func()) {
+	if s == nil {
+		return func(*session.Event) {}, func() {}
+	}
+	if cancel == nil {
+		cancel = func() {}
+	}
+	unregister, appendView := s.runs.registerStream(userID, sessionID, cancel)
+	projection := s.projector()
+	var projectMu sync.Mutex
+	seenUserInvocations := make(map[string]struct{})
+	appendProjected := func(event *session.Event) {
+		if event == nil || isInternalEvent(event) {
+			return
+		}
+		view := projection.project(event)
+		if len(view.Parts) == 0 && view.Error == nil && view.Usage == nil && !view.Reset {
+			return
+		}
+		appendView(view)
+	}
+	appendEvent := func(event *session.Event) {
+		if event == nil || isInternalEvent(event) {
+			return
+		}
+		projectMu.Lock()
+		defer projectMu.Unlock()
+		if invID := event.InvocationID; invID != "" {
+			if event.Author == "user" {
+				seenUserInvocations[invID] = struct{}{}
+			} else if _, seen := seenUserInvocations[invID]; !seen {
+				seenUserInvocations[invID] = struct{}{}
+				if userEvent := s.findInvocationUserEvent(userID, sessionID, invID); userEvent != nil {
+					appendProjected(userEvent)
+				}
+			}
+		}
+		appendProjected(event)
+	}
+	return appendEvent, unregister
+}
+
+func (s *Server) findInvocationUserEvent(userID, sessionID, invocationID string) *session.Event {
+	if s == nil || s.cfg.Sessions == nil || invocationID == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := s.cfg.Sessions.Get(ctx, &session.GetRequest{
+		AppName:         s.cfg.AppName,
+		UserID:          userID,
+		SessionID:       sessionID,
+		NumRecentEvents: 4,
+	})
+	if err != nil || resp == nil || resp.Session == nil {
+		return nil
+	}
+	events := resp.Session.Events()
+	for i := events.Len() - 1; i >= 0; i-- {
+		ev := events.At(i)
+		if ev != nil && ev.Author == "user" && ev.InvocationID == invocationID {
+			return ev
+		}
+	}
+	return nil
 }
 
 // steerRun queues a live mid-run guidance message for an active session.

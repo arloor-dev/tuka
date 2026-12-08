@@ -136,6 +136,53 @@ func newAnswerRunner(t *testing.T, service session.Service, provider, answer str
 	return adkRunner
 }
 
+func TestStreamAgentMirrorsEventsToRunObserver(t *testing.T) {
+	service := session.InMemoryService()
+	var calls int
+	adkRunner := newAnswerRunner(t, service, "grok", "最终答案", &calls)
+	var seenAnswer int
+	var lifecycle []string
+	plugin := &Plugin{
+		cfg: Config{
+			AppName:  "tuke",
+			Sessions: service,
+			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			OnRunEvent: func(kind, sessionID, _ string) {
+				if sessionID != "feishu-live" {
+					t.Errorf("event sessionID = %q", sessionID)
+				}
+				lifecycle = append(lifecycle, kind)
+			},
+		},
+	}
+	plugin.SetRunObserver(func(userID, sessionID string, cancel context.CancelFunc) (func(*session.Event), func()) {
+		if userID != "owner" || sessionID != "feishu-live" || cancel == nil {
+			t.Errorf("observer args = %q %q cancel=%v", userID, sessionID, cancel != nil)
+		}
+		lifecycle = append(lifecycle, "observer_registered")
+		return func(event *session.Event) {
+			if event == nil || event.Content == nil {
+				return
+			}
+			for _, part := range event.Content.Parts {
+				if part != nil && part.Text == "最终答案" {
+					seenAnswer++
+				}
+			}
+		}, func() { lifecycle = append(lifecycle, "observer_released") }
+	})
+	if err := plugin.streamAgent(context.Background(), ModelRuntime{Runner: adkRunner}, "grok", "owner", "feishu-live", "你好", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if seenAnswer != 1 {
+		t.Fatalf("mirrored answer=%d", seenAnswer)
+	}
+	wantLifecycle := []string{"observer_registered", "run_started", "observer_released", "run_finished"}
+	if strings.Join(lifecycle, ",") != strings.Join(wantLifecycle, ",") {
+		t.Fatalf("lifecycle = %v, want %v", lifecycle, wantLifecycle)
+	}
+}
+
 func (g *fixedTitleGenerator) Generate(_ context.Context, _ string) (string, error) {
 	g.calls++
 	return g.title, nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/api"
@@ -12,6 +13,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/platform"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
@@ -27,6 +29,26 @@ type hybridScheduleRunner struct {
 	settings     *localsettings.Store
 	feishu       *feishu.Plugin
 	events       *api.EventHub
+	observeMu    sync.RWMutex
+	observeRun   feishu.RunObserver
+}
+
+func (r *hybridScheduleRunner) SetRunObserver(observer feishu.RunObserver) {
+	if r == nil {
+		return
+	}
+	r.observeMu.Lock()
+	r.observeRun = observer
+	r.observeMu.Unlock()
+}
+
+func (r *hybridScheduleRunner) runObserver() feishu.RunObserver {
+	if r == nil {
+		return nil
+	}
+	r.observeMu.RLock()
+	defer r.observeMu.RUnlock()
+	return r.observeRun
 }
 
 func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, openID, taskName, prompt string) (string, error) {
@@ -68,19 +90,46 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	if err != nil {
 		return "", fmt.Errorf("create local scheduled session: %w", err)
 	}
+	publishedRunStart := false
+	defer func() {
+		if publishedRunStart && r.events != nil {
+			r.events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "schedule"})
+		}
+	}()
+	runCtx, cancel := context.WithCancel(hitl.WithMode(ctx, hitl.ModeNonInteractive))
+	defer cancel()
+	if guard, ok := r.sessions.(interface {
+		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
+	}); ok {
+		release, acquired := guard.AcquireRun(r.appName, ownerUserID, sessionID, cancel)
+		if !acquired {
+			return sessionID, fmt.Errorf("会话正在处理另一条消息，请稍后再试")
+		}
+		defer release()
+	}
+	var appendLive func(*session.Event)
+	if observer := r.runObserver(); observer != nil {
+		appendEvent, releaseObserver := observer(ownerUserID, sessionID, cancel)
+		if releaseObserver != nil {
+			defer releaseObserver()
+		}
+		appendLive = appendEvent
+	}
 	if r.events != nil {
+		publishedRunStart = true
 		r.events.Publish("run_started", map[string]any{"sessionId": sessionID, "source": "schedule"})
-		defer r.events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "schedule"})
 	}
 	runPrompt := fmt.Sprintf("这是定时任务「%s」的自动执行。请按下面的指令完成，并把结果整理成清晰易读的 Markdown。\n\n%s", taskName, prompt)
 	input := genai.NewContentFromText(runPrompt, genai.RoleUser)
-	runCtx := hitl.WithMode(ctx, hitl.ModeNonInteractive)
-	for _, runErr := range rt.Runner.Run(runCtx, ownerUserID, sessionID, input, agent.RunConfig{
+	for event, runErr := range rt.Runner.Run(runCtx, ownerUserID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
 		MaxLLMCalls:   300,
-	}) {
+	}, runner.WithYieldUserMessage()) {
 		if runErr != nil {
 			return sessionID, runErr
+		}
+		if event != nil && appendLive != nil {
+			appendLive(event)
 		}
 	}
 	return sessionID, nil

@@ -696,6 +696,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if err != nil {
 		return app, err
 	}
+	if app.feishu != nil {
+		app.feishu.SetRunObserver(productAPI.ObserveExternalRun)
+	}
+	schedRunner.SetRunObserver(productAPI.ObserveExternalRun)
 	app.headless = cfg.Headless
 	app.remoteInitCfg = cfg.HTTP.RemoteAccess
 	if !cfg.Headless {

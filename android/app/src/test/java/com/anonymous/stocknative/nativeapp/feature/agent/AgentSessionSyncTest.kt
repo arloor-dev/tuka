@@ -118,4 +118,63 @@ class AgentSessionSyncTest {
         assertEquals(listOf(true, false), reconciledRunningStates)
         assertEquals(2, sessionFetchCount)
     }
+
+    @Test
+    fun externalRunFollowGuardsLocalStreamLoadingAndRollback() {
+        assertEquals(
+            ExternalRunFollowAction.START_SYNC,
+            decideExternalRunFollow(
+                sessionId = "feishu-1",
+                activeSessionId = "feishu-1",
+                conversationLoading = false,
+                rollbackSessionId = null,
+                hasLocalStream = false,
+                hasActiveSync = false,
+            ),
+        )
+        assertEquals(
+            ExternalRunFollowAction.IGNORE,
+            decideExternalRunFollow(
+                sessionId = "feishu-1",
+                activeSessionId = "feishu-1",
+                conversationLoading = false,
+                rollbackSessionId = null,
+                hasLocalStream = true,
+                hasActiveSync = false,
+            ),
+        )
+        assertEquals(
+            ExternalRunFollowAction.IGNORE,
+            decideExternalRunFollow(
+                sessionId = "feishu-1",
+                activeSessionId = "feishu-1",
+                conversationLoading = false,
+                rollbackSessionId = "feishu-1",
+                hasLocalStream = false,
+                hasActiveSync = false,
+            ),
+        )
+        assertEquals(
+            ExternalRunFollowAction.DEFER_UNTIL_LOADED,
+            decideExternalRunFollow(
+                sessionId = "feishu-1",
+                activeSessionId = "feishu-1",
+                conversationLoading = true,
+                rollbackSessionId = null,
+                hasLocalStream = false,
+                hasActiveSync = false,
+            ),
+        )
+        assertEquals(
+            ExternalRunFollowAction.IGNORE,
+            decideExternalRunFollow(
+                sessionId = "feishu-2",
+                activeSessionId = "feishu-1",
+                conversationLoading = false,
+                rollbackSessionId = null,
+                hasLocalStream = false,
+                hasActiveSync = false,
+            ),
+        )
+    }
 }
