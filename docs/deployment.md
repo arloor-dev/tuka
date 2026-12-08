@@ -138,11 +138,11 @@ npm run release:apk -- --bump-version patch   # 或 minor / major
 .\scripts\bundle-windows.ps1 -Install
 ```
 
-#### macOS GitHub Actions 自动发布
+#### macOS GitHub Actions 自动发布（已禁用）
 
-macOS 客户端由 [`.github/workflows/release-macos.yml`](../.github/workflows/release-macos.yml) 自动构建并发布到 GitHub Releases，版本标签采用独立的 `macos-v<X.Y.Z>` 命名空间（从 `macos-v0.1.0` 起步），与 Android 的 `vX.Y.Z+code.N` 互不干扰（`android-bff` 不会受到影响）。
+发布工作流保存在 [`.github/workflows/release-macos.yml.disabled`](../.github/workflows/release-macos.yml.disabled)。禁用期间，推送 `macos-v*` 标签不会触发该工作流，也不能在 Actions 页面手动运行。请使用上面的本地打包命令，不要运行 `npm run release:macos` 推送发布标签。
 
-在仓库根目录执行：
+如需恢复自动发布，先将文件名改回 `release-macos.yml` 并将变更合入默认分支，再在仓库根目录执行：
 
 ```bash
 # 首次发布（直接基于 desktop/Cargo.toml 当前 0.1.0 打 macos-v0.1.0 并推送触发 CI）
