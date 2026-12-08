@@ -215,6 +215,10 @@ pub struct TukaApp {
     loading_session_id: Option<String>,
     settings_saving: bool,
     gemini_mode_draft: Option<bool>,
+    openai_oauth_mode_draft: Option<bool>,
+    openai_oauth_busy: bool,
+    openai_oauth_authorize_url: Option<String>,
+    openai_server_compaction_draft: Option<bool>,
     current_vm: SessionViewModel,
     run_notices: HashMap<String, (String, bool)>,
     expanded_thinking: HashSet<String>,
@@ -471,6 +475,10 @@ impl TukaApp {
             loading_session_id: None,
             settings_saving: false,
             gemini_mode_draft: None,
+            openai_oauth_mode_draft: None,
+            openai_oauth_busy: false,
+            openai_oauth_authorize_url: None,
+            openai_server_compaction_draft: None,
             current_vm: SessionViewModel::default(),
             run_notices: HashMap::new(),
             expanded_thinking: HashSet::new(),
@@ -1691,6 +1699,43 @@ impl TukaApp {
                                 this.remote_status = status;
                             }
                         }
+                        "openai_oauth_updated" => {
+                            let status_val = evt
+                                .payload
+                                .get("status")
+                                .cloned()
+                                .unwrap_or_else(|| evt.payload.clone());
+                            if let Ok(status) =
+                                serde_json::from_value::<OpenAiOAuthStatus>(status_val)
+                            {
+                                let restart_required = evt
+                                    .payload
+                                    .get("restartRequired")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(status.restart_required);
+                                this.openai_oauth_busy = false;
+                                if !status.pending {
+                                    this.openai_oauth_authorize_url = None;
+                                }
+                                let ready = status.connected
+                                    && status.plan_usage_granted
+                                    && !status.needs_reauth;
+                                let last_err = status.last_error.clone();
+                                this.settings.open_ai_oauth = Some(status);
+                                if ready {
+                                    this.settings.openai.auth_mode = "chatgpt_oauth".to_string();
+                                    this.openai_oauth_mode_draft = None;
+                                    if restart_required {
+                                        this.restart_sidecar_for_openai_oauth(cx);
+                                    } else {
+                                        this.refresh_models(cx);
+                                        this.set_banner("ChatGPT 订阅授权已更新并就绪", false, cx);
+                                    }
+                                } else if !last_err.is_empty() {
+                                    this.set_banner(last_err, true, cx);
+                                }
+                            }
+                        }
                         "feishu_bind_request" => {
                             let code = evt
                                 .payload
@@ -1916,6 +1961,8 @@ impl TukaApp {
                 self.settings_inputs.models_dirty(&self.settings, cx)
                     || self.default_model_draft.is_some()
                     || self.gemini_mode_draft.is_some()
+                    || self.openai_oauth_mode_draft.is_some()
+                    || self.openai_server_compaction_draft.is_some()
                     || !self.keys_to_clear.is_empty()
             }
             SettingsTab::RemoteAccess => {
@@ -1990,6 +2037,8 @@ impl TukaApp {
             SettingsTab::Models => {
                 self.default_model_draft = None;
                 self.gemini_mode_draft = None;
+                self.openai_oauth_mode_draft = None;
+                self.openai_server_compaction_draft = None;
                 self.keys_to_clear.clear();
                 self.settings_inputs
                     .hydrate_models(&self.settings, window, cx);
@@ -3865,11 +3914,196 @@ impl TukaApp {
         .detach();
     }
 
+    fn default_use_openai_oauth(&self) -> bool {
+        default_use_openai_oauth(&self.settings)
+    }
+
+    fn default_use_google_ai_studio(&self) -> bool {
+        default_use_google_ai_studio(&self.settings)
+    }
+
+    fn restart_sidecar_for_openai_oauth(&mut self, cx: &mut Context<Self>) {
+        if self.settings_saving {
+            return;
+        }
+        let sidecar = self.sidecar.clone();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let handle = self.window_handle;
+        self.set_banner("ChatGPT 订阅授权成功，正在重启本地引擎启用 OpenAI…", false, cx);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let new_ep =
+                        tokio::task::spawn_blocking(move || sidecar.restart()).await??;
+                    api.update_endpoint(new_ep);
+                    let updated = api.get_settings().await.ok();
+                    Ok::<_, anyhow::Error>(updated)
+                })
+                .await;
+            let mut should_refresh_window = false;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(Ok(updated)) => {
+                    if let Some(settings) = updated {
+                        this.settings = settings;
+                    }
+                    this.refresh_models(cx);
+                    should_refresh_window = true;
+                    this.set_banner("ChatGPT 订阅授权成功，OpenAI 已就绪", false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.set_banner(format!("重启本地引擎失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.set_banner(format!("重启本地引擎失败：{err}"), true, cx);
+                }
+            });
+            if should_refresh_window {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.refresh_settings_and_feishu(window, cx);
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn start_openai_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.openai_oauth_busy {
+            return;
+        }
+        self.openai_oauth_busy = true;
+        cx.notify();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt.spawn(async move { api.start_openai_oauth().await }).await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.openai_oauth_busy = false;
+                match res {
+                    Ok(Ok(started)) => {
+                        this.settings.open_ai_oauth = Some(started.status);
+                        this.openai_oauth_authorize_url = Some(started.authorize_url.clone());
+                        if !started.authorize_url.is_empty() {
+                            cx.open_url(&started.authorize_url);
+                        }
+                        this.set_banner(
+                            "已在系统浏览器打开 ChatGPT 登录页，请在浏览器中完成授权",
+                            false,
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        this.set_banner(format!("发起 ChatGPT 登录失败：{err}"), true, cx);
+                    }
+                    Err(err) => {
+                        this.set_banner(format!("发起 ChatGPT 登录失败：{err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_openai_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.openai_oauth_busy {
+            return;
+        }
+        self.openai_oauth_busy = true;
+        cx.notify();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt.spawn(async move { api.cancel_openai_oauth().await }).await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.openai_oauth_busy = false;
+                this.openai_oauth_authorize_url = None;
+                match res {
+                    Ok(Ok(status)) => {
+                        this.settings.open_ai_oauth = Some(status);
+                        this.set_banner("已取消 ChatGPT 登录授权", false, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.set_banner(format!("取消登录失败：{err}"), true, cx);
+                    }
+                    Err(err) => {
+                        this.set_banner(format!("取消登录失败：{err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn logout_openai_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.openai_oauth_busy {
+            return;
+        }
+        self.openai_oauth_busy = true;
+        cx.notify();
+        let api = self.api.clone();
+        let sidecar = self.sidecar.clone();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let (status, restart_required) = api.logout_openai_oauth(false).await?;
+                    if restart_required {
+                        let new_ep =
+                            tokio::task::spawn_blocking(move || sidecar.restart()).await??;
+                        api.update_endpoint(new_ep);
+                    }
+                    Ok::<_, anyhow::Error>((status, restart_required))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.openai_oauth_busy = false;
+                this.openai_oauth_authorize_url = None;
+                match res {
+                    Ok(Ok((status, restarted))) => {
+                        this.settings.open_ai_oauth = Some(status);
+                        this.refresh_models(cx);
+                        this.refresh_settings_and_feishu(window, cx);
+                        this.set_banner(
+                            if restarted {
+                                "已退出 ChatGPT 订阅登录，本地引擎已重启"
+                            } else {
+                                "已退出 ChatGPT 订阅登录"
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        this.set_banner(format!("退出 ChatGPT 登录失败：{err}"), true, cx);
+                    }
+                    Err(err) => {
+                        this.set_banner(format!("退出 ChatGPT 登录失败：{err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn save_models_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let use_google_ai_studio = self
             .gemini_mode_draft
-            .unwrap_or(self.settings.use_google_ai_studio);
+            .unwrap_or_else(|| self.default_use_google_ai_studio());
+        let use_openai_oauth = self
+            .openai_oauth_mode_draft
+            .unwrap_or_else(|| self.default_use_openai_oauth());
+        let openai_server_compaction = self
+            .openai_server_compaction_draft
+            .unwrap_or(self.settings.openai.server_compaction);
         let google_ai_studio_key = self.settings_inputs.google_ai_studio_key.read(cx).value();
+        let openai_key = self.settings_inputs.openai_key.read(cx).value();
+        let openai_base = self.settings_inputs.openai_base.read(cx).value();
         if self.gemini_mode_draft == Some(true)
             && !self.settings.google_ai_studio.has_api_key
             && google_ai_studio_key.trim().is_empty()
@@ -3877,6 +4111,31 @@ impl TukaApp {
             self.set_banner("请先填写 Google AI Studio API Key", true, cx);
             return;
         }
+        let openai_auth_mode_payload: Option<&str> = if self.openai_oauth_mode_draft.is_some()
+            || !self.settings.openai.auth_mode.trim().is_empty()
+        {
+            Some(if use_openai_oauth {
+                "chatgpt_oauth"
+            } else {
+                "api_key"
+            })
+        } else if !use_openai_oauth
+            && (!openai_key.trim().is_empty() || !openai_base.trim().is_empty())
+        {
+            Some("api_key")
+        } else {
+            None
+        };
+        let use_google_ai_studio_payload = if self.gemini_mode_draft.is_some() {
+            self.gemini_mode_draft
+        } else if use_google_ai_studio
+            && (!google_ai_studio_key.trim().is_empty()
+                || self.settings.google_ai_studio.has_api_key)
+        {
+            Some(true)
+        } else {
+            None
+        };
         let payload = json!({
             "defaultModel": self.default_model_draft.as_ref().unwrap_or(&self.default_model),
             "deepseek": {
@@ -3886,10 +4145,12 @@ impl TukaApp {
                 "model": self.settings_inputs.deepseek_model.read(cx).value().to_string(),
             },
             "openai": {
-                "clearApiKey": self.keys_to_clear.contains("openai"),
-                "apiKey": if self.keys_to_clear.contains("openai") { String::new() } else { self.settings_inputs.openai_key.read(cx).value().to_string() },
-                "baseUrl": self.settings_inputs.openai_base.read(cx).value().to_string(),
+                "authMode": openai_auth_mode_payload,
+                "clearApiKey": !use_openai_oauth && self.keys_to_clear.contains("openai"),
+                "apiKey": if use_openai_oauth || self.keys_to_clear.contains("openai") { String::new() } else { openai_key.to_string() },
+                "baseUrl": if use_openai_oauth { self.settings.openai.base_url.clone() } else { openai_base.to_string() },
                 "model": self.settings_inputs.openai_model.read(cx).value().to_string(),
+                "serverCompaction": openai_server_compaction,
             },
             "grok": {
                 "clearApiKey": self.keys_to_clear.contains("grok"),
@@ -3897,7 +4158,7 @@ impl TukaApp {
                 "baseUrl": self.settings_inputs.grok_base.read(cx).value().to_string(),
                 "model": self.settings_inputs.grok_model.read(cx).value().to_string(),
             },
-            "useGoogleAiStudio": self.gemini_mode_draft,
+            "useGoogleAiStudio": use_google_ai_studio_payload,
             "gemini": (!use_google_ai_studio).then(|| json!({
                 "clearApiKey": self.keys_to_clear.contains("gemini"),
                 "apiKey": if self.keys_to_clear.contains("gemini") { String::new() } else { self.settings_inputs.gemini_key.read(cx).value().to_string() },
@@ -4085,6 +4346,8 @@ impl TukaApp {
                         if saved_models {
                             this.default_model_draft = None;
                             this.gemini_mode_draft = None;
+                            this.openai_oauth_mode_draft = None;
+                            this.openai_server_compaction_draft = None;
                             this.keys_to_clear.clear();
                             this.settings_inputs.hydrate_models(&updated, window, cx);
                         }
@@ -11571,7 +11834,13 @@ impl TukaApp {
                     .as_ref()
                     .unwrap_or(&self.default_model),
                 self.gemini_mode_draft
-                    .unwrap_or(self.settings.use_google_ai_studio),
+                    .unwrap_or_else(|| self.default_use_google_ai_studio()),
+                self.openai_oauth_mode_draft
+                    .unwrap_or_else(|| self.default_use_openai_oauth()),
+                self.openai_oauth_busy,
+                self.openai_oauth_authorize_url.as_deref(),
+                self.openai_server_compaction_draft
+                    .unwrap_or(self.settings.openai.server_compaction),
                 &self.keys_to_clear,
                 cx,
                 |this, dm, _, cx| {
@@ -11580,9 +11849,33 @@ impl TukaApp {
                 },
                 |this, use_google_ai_studio, _, cx| {
                     if !this.settings_saving {
-                        this.gemini_mode_draft = (use_google_ai_studio
-                            != this.settings.use_google_ai_studio)
-                            .then_some(use_google_ai_studio);
+                        let default_mode = this.default_use_google_ai_studio();
+                        this.gemini_mode_draft =
+                            (use_google_ai_studio != default_mode).then_some(use_google_ai_studio);
+                        cx.notify();
+                    }
+                },
+                |this, use_openai_oauth, _, cx| {
+                    if !this.settings_saving {
+                        let default_mode = this.default_use_openai_oauth();
+                        this.openai_oauth_mode_draft =
+                            (use_openai_oauth != default_mode).then_some(use_openai_oauth);
+                        cx.notify();
+                    }
+                },
+                |this, window, cx| {
+                    this.start_openai_oauth(window, cx);
+                },
+                |this, window, cx| {
+                    this.cancel_openai_oauth(window, cx);
+                },
+                |this, window, cx| {
+                    this.logout_openai_oauth(window, cx);
+                },
+                |this, enabled, _, cx| {
+                    if !this.settings_saving {
+                        this.openai_server_compaction_draft =
+                            (enabled != this.settings.openai.server_compaction).then_some(enabled);
                         cx.notify();
                     }
                 },
@@ -12197,6 +12490,28 @@ struct CopyFeedback {
 }
 
 impl gpui::Global for CopyFeedback {}
+
+fn default_use_openai_oauth(settings: &PublicSettings) -> bool {
+    let mode = settings.openai.auth_mode.trim();
+    if mode.eq_ignore_ascii_case("chatgpt_oauth") {
+        return true;
+    }
+    if mode.eq_ignore_ascii_case("api_key") {
+        return false;
+    }
+    !settings.openai.has_api_key && settings.openai.base_url.trim().is_empty()
+}
+
+fn default_use_google_ai_studio(settings: &PublicSettings) -> bool {
+    if settings.use_google_ai_studio {
+        return true;
+    }
+    let vertex_configured = settings.gemini.has_api_key
+        || !settings.gemini.project.trim().is_empty()
+        || !settings.gemini.credentials_file.trim().is_empty()
+        || !settings.gemini.base_url.trim().is_empty();
+    !vertex_configured
+}
 
 pub(crate) fn copy_button(
     key: impl Into<SharedString>,

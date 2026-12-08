@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 )
@@ -163,6 +164,8 @@ type Request struct {
 	Store           bool                   `json:"store"`
 	RequestID       string                 `json:"request_id"`
 	PromptCacheKey  string                 `json:"prompt_cache_key,omitempty"`
+	// RequestTimeout overrides the backend's default when positive.
+	RequestTimeout time.Duration `json:"-"`
 }
 
 type EventType string

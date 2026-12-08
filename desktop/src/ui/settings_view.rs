@@ -138,7 +138,9 @@ impl SettingsInputs {
             }),
             openai_base: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://api.openai.com/v1")),
-            openai_model: cx.new(|cx| InputState::new(window, cx).placeholder("gpt-5.6-terra")),
+            openai_model: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("留空按认证模式自动使用默认模型")
+            }),
             grok_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -562,10 +564,19 @@ pub fn render_models_panel<T: 'static>(
     inputs: &SettingsInputs,
     selected_default_model: &str,
     use_google_ai_studio: bool,
+    use_openai_oauth: bool,
+    openai_oauth_busy: bool,
+    openai_oauth_authorize_url: Option<&str>,
+    openai_server_compaction: bool,
     keys_to_clear: &std::collections::HashSet<String>,
     cx: &mut Context<T>,
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_select_gemini_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_select_openai_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_start_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_cancel_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_logout_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_openai_server_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_clear_key: impl Fn(&mut T, &str, &mut Window, &mut Context<T>) + Copy + 'static,
     on_pick_gemini_file: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
@@ -574,6 +585,14 @@ pub fn render_models_panel<T: 'static>(
     let card_border = crate::ui::theme::subtle_card_border(is_dark);
     let ring = theme.ring;
     let quiet = crate::ui::theme::quiet_text(is_dark);
+    let openai_oauth = settings.open_ai_oauth.clone().unwrap_or_default();
+    let openai_oauth_ready =
+        openai_oauth.connected && openai_oauth.plan_usage_granted && !openai_oauth.needs_reauth;
+    let openai_configured = if use_openai_oauth {
+        openai_oauth_ready
+    } else {
+        settings.openai.has_api_key
+    };
     let gemini_configured = if use_google_ai_studio {
         settings.google_ai_studio.has_api_key
     } else {
@@ -585,7 +604,7 @@ pub fn render_models_panel<T: 'static>(
 
     let providers = [
         ("deepseek", "DeepSeek", settings.deepseek.has_api_key),
-        ("openai", "OpenAI", settings.openai.has_api_key),
+        ("openai", "OpenAI", openai_configured),
         ("grok", "Grok", settings.grok.has_api_key),
         ("gemini", "Gemini", gemini_configured),
     ];
@@ -695,7 +714,30 @@ pub fn render_models_panel<T: 'static>(
     } else {
         "尚未填写 API Key · 密钥仅保存在本机".into()
     };
-    let oa_hint = if settings.openai.has_api_key {
+    let oa_hint = if use_openai_oauth {
+        if openai_oauth_ready {
+            let acct = if !openai_oauth.email.is_empty() {
+                openai_oauth.email.clone()
+            } else if !openai_oauth.name.is_empty() {
+                openai_oauth.name.clone()
+            } else {
+                "已连接 ChatGPT 账号".to_string()
+            };
+            if !openai_oauth.plan_type.is_empty() {
+                format!("已授权 ChatGPT 订阅额度（{acct} · {}）· 令牌仅保存在本机", openai_oauth.plan_type)
+            } else {
+                format!("已授权 ChatGPT 订阅额度（{acct}）· 令牌仅保存在本机")
+            }
+        } else if openai_oauth.needs_reauth {
+            "ChatGPT 登录授权已失效，请重新登录".into()
+        } else if openai_oauth.connected && !openai_oauth.plan_usage_granted {
+            "已完成登录，但未授予订阅额度权限，请重新授权".into()
+        } else if openai_oauth.pending {
+            "正在等待浏览器完成 ChatGPT 授权…".into()
+        } else {
+            "通过官方 Sign in with ChatGPT 使用您的 ChatGPT / Codex 订阅额度（默认模型 gpt-6.2-sol）".into()
+        }
+    } else if settings.openai.has_api_key {
         format!("密钥已保存在本机 ({})", settings.openai.api_key_masked)
     } else {
         "尚未填写 API Key".into()
@@ -804,9 +846,11 @@ pub fn render_models_panel<T: 'static>(
                 &oa_hint,
                 Some(model_logo_badge("openai", cx)),
                 Some(render_config_badge(
-                    settings.openai.has_api_key,
-                    if settings.openai.has_api_key {
+                    openai_configured,
+                    if openai_configured {
                         "已配置"
+                    } else if use_openai_oauth && openai_oauth.needs_reauth {
+                        "需重登"
                     } else {
                         "未配置"
                     },
@@ -815,34 +859,283 @@ pub fn render_models_panel<T: 'static>(
                 cx,
             )
             .child(
-                h_flex()
-                    .gap_3()
-                    .child(render_labeled_input(
-                        "models.openai.key",
-                        "API Key",
-                        "OpenAI API Key",
-                        &inputs.openai_key,
-                        Some(InputContentType::Password),
-                        cx,
-                    ))
-                    .child(clear_key("openai", settings.openai.has_api_key))
-                    .child(render_labeled_input(
-                        "models.openai.model",
-                        "模型名",
-                        "OpenAI 模型名",
-                        &inputs.openai_model,
-                        None,
-                        cx,
-                    )),
+                RadioGroup::horizontal("tuka.settings.models.openai.mode")
+                    .child("Sign in with ChatGPT（订阅额度）")
+                    .child("API Key")
+                    .selected_index(Some(usize::from(!use_openai_oauth)))
+                    .on_change(cx.listener(move |this, index: &usize, window, cx| {
+                        on_select_openai_mode(this, *index == 0, window, cx);
+                    })),
             )
-            .child(render_labeled_input(
-                "models.openai.base",
-                "Base URL",
-                "OpenAI Base URL",
-                &inputs.openai_base,
-                Some(InputContentType::Url),
-                cx,
-            )),
+            .when(use_openai_oauth, |card| {
+                let auth_url_copy = openai_oauth_authorize_url.map(str::to_string);
+                let status_text = if openai_oauth_ready {
+                    let who = if !openai_oauth.email.is_empty() {
+                        openai_oauth.email.as_str()
+                    } else if !openai_oauth.name.is_empty() {
+                        openai_oauth.name.as_str()
+                    } else {
+                        "ChatGPT 账号"
+                    };
+                    format!("已连接：{who}（直连官方 https://api.openai.com/v1）")
+                } else if openai_oauth.pending {
+                    "正在等待系统浏览器完成授权回调…".to_string()
+                } else if openai_oauth.needs_reauth {
+                    "授权令牌已失效，请重新点击下方按钮完成登录".to_string()
+                } else if openai_oauth.connected && !openai_oauth.plan_usage_granted {
+                    "已登录但缺少 chatgpt.tokens.use.direct 权限，请重新授权并允许使用订阅额度".to_string()
+                } else {
+                    "未登录 ChatGPT 账号。点击登录后将在本机默认浏览器打开 OpenAI 官方授权页。".to_string()
+                };
+                let status_dot = if openai_oauth_ready {
+                    theme.success
+                } else if openai_oauth.needs_reauth
+                    || (openai_oauth.connected && !openai_oauth.plan_usage_granted)
+                {
+                    theme.warning
+                } else {
+                    quiet
+                };
+                let last_err = openai_oauth.last_error.clone();
+                let is_pending = openai_oauth.pending;
+                let is_connected = openai_oauth.connected;
+                card.child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(theme.muted.opacity(if is_dark { 0.45 } else { 0.65 }))
+                        .border_1()
+                        .border_color(card_border)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().size(px(8.)).rounded_full().bg(status_dot))
+                                        .child(
+                                            a11y_status(
+                                                "openai-oauth-status-text",
+                                                status_text.clone(),
+                                                status_text,
+                                            )
+                                            .text_sm()
+                                            .text_color(theme.foreground),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(is_pending, |row| {
+                                            row.when_some(auth_url_copy.clone(), |r, url| {
+                                                r.child(copy_button(
+                                                    "openai-oauth-copy-url",
+                                                    url,
+                                                    "复制授权链接",
+                                                    Some("复制链接"),
+                                                    cx,
+                                                ))
+                                            })
+                                            .child(
+                                                Button::new("openai-oauth-cancel")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("取消")
+                                                    .disabled(openai_oauth_busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            on_cancel_openai_oauth(
+                                                                this, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(!is_pending && is_connected, |row| {
+                                            row.child(
+                                                Button::new("openai-oauth-reauth")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .label("重新授权")
+                                                    .disabled(openai_oauth_busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            on_start_openai_oauth(
+                                                                this, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("openai-oauth-logout")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("退出登录")
+                                                    .disabled(openai_oauth_busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            on_logout_openai_oauth(
+                                                                this, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(!is_pending && !is_connected, |row| {
+                                            row.child(
+                                                Button::new("openai-oauth-login")
+                                                    .primary()
+                                                    .small()
+                                                    .label("使用 ChatGPT 登录")
+                                                    .disabled(openai_oauth_busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            on_start_openai_oauth(
+                                                                this, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .when(!last_err.is_empty(), |box_el| {
+                            box_el.child(
+                                a11y_alert("openai-oauth-error", last_err)
+                                    .text_xs()
+                                    .text_color(theme.danger),
+                            )
+                        })
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    a11y_label(
+                                        "openai-oauth-policy-note",
+                                        "OpenAI 官方政策说明：Sign in with ChatGPT 允许开源本地应用经您授权直接使用 Plus / Pro / Business 套餐内的 ChatGPT / Codex 订阅额度（不会访问您的聊天记录与 Memory）。令牌仅保存在本机 0600 文件中，直连官方接口并自动使用本地上下文压缩；您可随时在 ChatGPT 设置中限制每周用量或撤销授权。",
+                                    )
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(
+                                            Button::new("openai-oauth-terms-link")
+                                                .link()
+                                                .xsmall()
+                                                .label("Sign in with ChatGPT 官方条款 ↗")
+                                                .on_click(|_, _, cx| {
+                                                    cx.open_url("https://openai.com/policies/sign-in-with-chatgpt-terms/");
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("openai-oauth-docs-link")
+                                                .link()
+                                                .xsmall()
+                                                .label("OpenAI 官方 DevKit ↗")
+                                                .on_click(|_, _, cx| {
+                                                    cx.open_url("https://github.com/openai/sign-in-with-chatgpt-devkit");
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("openai-oauth-usage-link")
+                                                .link()
+                                                .xsmall()
+                                                .label("管理 ChatGPT 用量上限 ↗")
+                                                .on_click(|_, _, cx| {
+                                                    cx.open_url("https://chatgpt.com/settings/usage");
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(render_labeled_input(
+                    "models.openai.model",
+                    "模型名（留空默认 gpt-6.2-sol）",
+                    "OpenAI 模型名",
+                    &inputs.openai_model,
+                    None,
+                    cx,
+                ))
+            })
+            .when(!use_openai_oauth, |card| {
+                card.child(
+                    h_flex()
+                        .gap_3()
+                        .child(render_labeled_input(
+                            "models.openai.key",
+                            "API Key",
+                            "OpenAI API Key",
+                            &inputs.openai_key,
+                            Some(InputContentType::Password),
+                            cx,
+                        ))
+                        .child(clear_key("openai", settings.openai.has_api_key))
+                        .child(render_labeled_input(
+                            "models.openai.model",
+                            "模型名（留空默认 gpt-5.6-terra）",
+                            "OpenAI 模型名",
+                            &inputs.openai_model,
+                            None,
+                            cx,
+                        )),
+                )
+                .child(render_labeled_input(
+                    "models.openai.base",
+                    "Base URL",
+                    "OpenAI Base URL",
+                    &inputs.openai_base,
+                    Some(InputContentType::Url),
+                    cx,
+                ))
+            })
+            .when(!use_openai_oauth, |card| {
+                card.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    a11y_label(
+                                        "openai-server-compaction-label",
+                                        "启用服务端压缩（Responses API）",
+                                    )
+                                    .text_sm()
+                                    .font_medium(),
+                                )
+                                .child(
+                                    a11y_label(
+                                        "openai-server-compaction-hint",
+                                        "开启后关闭本地压缩，由 OpenAI 服务端按上下文阈值自动压缩；仅官方 API Key 或支持 context_management.compaction 的兼容网关可用，保存后需重启引擎。",
+                                    )
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground),
+                                ),
+                        )
+                        .child(
+                            Switch::new("openai-server-compaction-switch")
+                                .accessibility_label("启用服务端压缩（Responses API）")
+                                .checked(openai_server_compaction)
+                                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                    on_toggle_openai_server_compaction(this, *checked, window, cx);
+                                })),
+                        ),
+                )
+            }),
         )
         .child(
             render_section_card_with_header(
@@ -910,11 +1203,11 @@ pub fn render_models_panel<T: 'static>(
             )
             .child(
                 RadioGroup::horizontal("tuka.settings.models.gemini.mode")
-                    .child("Vertex AI")
                     .child("Google AI Studio")
-                    .selected_index(Some(usize::from(use_google_ai_studio)))
+                    .child("Vertex AI")
+                    .selected_index(Some(usize::from(!use_google_ai_studio)))
                     .on_change(cx.listener(move |this, index: &usize, window, cx| {
-                        on_select_gemini_mode(this, *index == 1, window, cx);
+                        on_select_gemini_mode(this, *index == 0, window, cx);
                     })),
             )
             .when(use_google_ai_studio, |card| {

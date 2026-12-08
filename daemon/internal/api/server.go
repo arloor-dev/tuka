@@ -130,9 +130,11 @@ type Config struct {
 	FeishuBind *feishubind.Service
 	Schedules  scheduleAPI
 	Images     ImageFetcher
-	Version    string
-	Headless   bool
-	Remote     RemoteController
+	Version           string
+	Headless          bool
+	Remote            RemoteController
+	OpenAIOAuth       OpenAIOAuthController
+	OpenAIOAuthActive bool
 }
 
 type scheduleAPI interface {
@@ -430,6 +432,10 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/workspace/diff", server.workspaceGitDiff)
 	mux.HandleFunc("GET /api/chat/settings", server.getSettings)
 	mux.HandleFunc("PUT /api/chat/settings", server.updateSettings)
+	mux.HandleFunc("GET /api/chat/auth/openai/status", server.getOpenAIOAuthStatus)
+	mux.HandleFunc("POST /api/chat/auth/openai/start", server.startOpenAIOAuth)
+	mux.HandleFunc("POST /api/chat/auth/openai/cancel", server.cancelOpenAIOAuth)
+	mux.HandleFunc("POST /api/chat/auth/openai/logout", server.logoutOpenAIOAuth)
 	mux.HandleFunc("POST /api/chat/media", server.uploadMedia)
 	mux.HandleFunc("GET /api/chat/media/{id}", server.serveMedia)
 	mux.HandleFunc("HEAD /api/chat/media/{id}", server.serveMedia)

@@ -26,6 +26,8 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
+	"github.com/arloor/tuka/daemon/internal/openaioauth"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
@@ -232,10 +234,57 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
+	var (
+		openAIOAuthMgr    *openaioauth.Manager
+		openAIOAuthActive bool
+	)
+	for _, m := range cfg.Models {
+		if m.Provider == ProviderOpenAI && m.OpenAIOAuth {
+			openAIOAuthActive = true
+			break
+		}
+	}
+	if !cfg.Headless {
+		mgr, oauthErr := openaioauth.NewManager(openaioauth.Config{
+			DataDir: dataDir,
+			AppName: "Tuka",
+			Logger:  logger,
+			OnChange: func(st openaioauth.Status) {
+				if st.Connected && st.PlanUsageGranted {
+					if _, setErr := settingsStore.SetOpenAIAuthMode(context.Background(), localsettings.OpenAIAuthModeChatGPTOAuth); setErr != nil {
+						logger.Warn("persist openai chatgpt_oauth mode failed", "error", setErr)
+					}
+					if !openAIOAuthActive {
+						st.RestartRequired = true
+					}
+				} else if !st.Connected && openAIOAuthActive {
+					st.RestartRequired = true
+				}
+				eventHub.Publish("openai_oauth_updated", map[string]any{
+					"status":          st,
+					"restartRequired": st.RestartRequired,
+				})
+			},
+		})
+		if oauthErr != nil {
+			return app, fmt.Errorf("configure openai oauth manager: %w", oauthErr)
+		}
+		openAIOAuthMgr = mgr
+		app.addCloser(func(context.Context) { mgr.Close() })
+	}
+
 	modelStacks := make(map[string]configuredModelStack, len(cfg.Models))
 	providers := make([]string, 0, len(cfg.Models))
 	for _, modelCfg := range cfg.Models {
 		modelCfg.MediaReader = mediaStore.ReadByURI
+		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
+			if openAIOAuthMgr == nil {
+				return app, fmt.Errorf("openai oauth is unavailable in headless mode")
+			}
+			modelCfg.BaseURL = openairesponses.DefaultBaseURL
+			modelCfg.APIKeyResolver = openAIOAuthMgr.Token
+			modelCfg.OnAuthRejected = openAIOAuthMgr.ForceRefresh
+		}
 		stack, stackErr := buildModelStack(ctx, modelCfg, modelClient, cfg.Telemetry, logger)
 		if stackErr != nil {
 			return app, stackErr
@@ -686,8 +735,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		FeishuBind:         feishuBinder,
 		Schedules:          scheduleService,
 		Images:             imageFetcher,
-		Version:            cfg.Version,
-		Headless:           cfg.Headless,
+		Version:           cfg.Version,
+		Headless:          cfg.Headless,
+		OpenAIOAuth:       openAIOAuthMgr,
+		OpenAIOAuthActive: openAIOAuthActive,
 	}
 	if app.browserSessions != nil {
 		apiConfig.BrowserSessions = app.browserSessions
@@ -813,7 +864,7 @@ func assembleTools(
 	}
 
 	if cfg.Tools.Shell {
-		shellConfig := webtools.ShellServiceConfig{WorkingDirectory: workspaceDir, LocalEnvironment: true}
+		shellConfig := webtools.ShellServiceConfig{WorkingDirectory: workspaceDir, LocalEnvironment: !cfg.Headless}
 		if shellSandboxExecutable != "" {
 			shellConfig.SandboxExecutable = shellSandboxExecutable
 			shellConfig.DeniedDirectories = toolDeniedDirectories
@@ -854,7 +905,13 @@ func validateConfig(cfg Config) error {
 			return fmt.Errorf("duplicate model id %q", id)
 		}
 		seen[id] = struct{}{}
-		if modelCfg.Provider == ProviderGemini && !modelCfg.GeminiAIStudio {
+		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
+			if cfg.Headless {
+				return fmt.Errorf("model %q ChatGPT OAuth is forbidden in headless mode", id)
+			}
+		} else if modelCfg.Provider == ProviderOpenAI && modelCfg.APIKeyResolver != nil {
+			// Dynamic credential resolver supplied explicitly.
+		} else if modelCfg.Provider == ProviderGemini && !modelCfg.GeminiAIStudio {
 			if strings.TrimSpace(modelCfg.APIKey) == "" &&
 				strings.TrimSpace(modelCfg.Project) == "" &&
 				strings.TrimSpace(modelCfg.CredentialsFile) == "" &&

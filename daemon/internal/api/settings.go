@@ -21,6 +21,10 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "load local settings", err)
 		return
 	}
+	if !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
+		st := s.cfg.OpenAIOAuth.Status()
+		view.OpenAIOAuth = &st
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
 }
 
@@ -111,6 +115,10 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 	if err != nil {
 		s.internalError(w, "reload local settings", err)
 		return
+	}
+	if !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
+		st := s.cfg.OpenAIOAuth.Status()
+		view.OpenAIOAuth = &st
 	}
 	payload := map[string]any{
 		"settings":        view,

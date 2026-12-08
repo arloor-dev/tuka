@@ -67,9 +67,9 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 | **Grok (xAI)** | Responses API | 内置原生 Hosted Web Search，支持高上下文预算 |
 | **Google Gemini** | Vertex AI（API Key / GCP ADC / 服务账号 JSON）或 Google AI Studio | 支持 Thought Signatures 保留、原生 Web Search、超大上下文窗口 |
 
-- **专用桥接通道**：同一 Provider 自动派生 5 条专用 LLM 通道——主对话（`ThinkingHigh`）、辅助标题/压缩（`ThinkingOff`）、长期记忆提炼（`ThinkingMedium`）、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。
+- **专用桥接通道**包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、长期记忆提炼（`ThinkingMedium`）、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。上下文压缩使用独立派生通道，继承主模型及其思考强度，`HostedTools` 为空，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成、图像检查等辅助任务。
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
-- **上下文压缩（Compaction）**：基于 ADK 尾留压缩策略（默认 `triggerRatio = 0.80`、`eventRetentionSize = 10`），在长开发任务中自动压缩早期上下文并保留最近关键事件。
+- **本地上下文压缩（Compaction）**采用 ADK 尾留压缩策略（默认 `triggerRatio = 0.80`、`eventRetentionSize = 10`），自动压缩早期上下文并保留最近事件。用于工程交接的自定义 `Summarizer` 跳过 `Thought`，完整保留前序压缩摘要（`seed`），并从中间截断超长工具字段以保留首尾。OpenAI 可通过 `openai.serverCompaction` 或环境变量 `OPENAI_SERVER_COMPACTION` 切换到 Responses API 原生服务端压缩。环境变量优先于配置文件，开启后停用本地压缩，服务端阈值按输入 Token 预算乘以 `triggerRatio` 计算。
 - **可选可观测性（Telemetry）**：支持通过环境变量或 `config.json` 的 `telemetry` 字段开启 OpenTelemetry / APMPlus OTLP 上报，记录 LLM Span 与 Token 指标。
 
 ---

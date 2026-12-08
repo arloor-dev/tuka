@@ -39,6 +39,8 @@ type Bridge struct {
 	Backend      tukemodel.LLMBackend
 	DefaultModel string
 	Thinking     tukemodel.ThinkingRequest
+	// RequestTimeout overrides the backend's default when positive.
+	RequestTimeout time.Duration
 	// HostedTools are provider-executed tools made available on every request
 	// through this bridge. They are intentionally separate from ADK functions.
 	HostedTools []tukemodel.HostedToolDefinition
@@ -96,6 +98,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			return
 		}
 		canonical.HostedTools = append([]tukemodel.HostedToolDefinition(nil), b.HostedTools...)
+		canonical.RequestTimeout = b.RequestTimeout
 		canonical.PromptCacheKey = promptCacheKey(ctx, canonical.Model)
 		callStart := time.Now()
 		var callErr error

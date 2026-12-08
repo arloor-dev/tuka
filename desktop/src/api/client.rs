@@ -757,6 +757,45 @@ impl ApiClient {
         Ok((wrapped.settings, wrapped.restart_required))
     }
 
+    pub async fn start_openai_oauth(&self) -> Result<StartOpenAiOAuthResponse> {
+        let resp = self
+            .request(Method::POST, "/api/chat/auth/openai/start")
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn cancel_openai_oauth(&self) -> Result<OpenAiOAuthStatus> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            status: OpenAiOAuthStatus,
+        }
+        let resp = self
+            .request(Method::POST, "/api/chat/auth/openai/cancel")
+            .send()
+            .await?;
+        Ok(Self::check_json::<Wrap>(resp, None).await?.status)
+    }
+
+    pub async fn logout_openai_oauth(&self, reset_client: bool) -> Result<(OpenAiOAuthStatus, bool)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wrap {
+            #[serde(default)]
+            status: OpenAiOAuthStatus,
+            #[serde(default)]
+            restart_required: bool,
+        }
+        let resp = self
+            .request(Method::POST, "/api/chat/auth/openai/logout")
+            .json(&json!({ "resetClient": reset_client }))
+            .send()
+            .await?;
+        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        Ok((wrapped.status, wrapped.restart_required))
+    }
+
     pub async fn get_feishu_status(&self) -> Result<FeishuRuntimeStatus> {
         let resp = self
             .request(Method::GET, "/api/chat/feishu/status")

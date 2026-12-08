@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
@@ -24,6 +25,7 @@ import (
 type configuredModelStack struct {
 	ModelName       string
 	LLM             adkmodel.LLM
+	CompactionLLM   adkmodel.LLM
 	AuxiliaryLLM    adkmodel.LLM
 	MemoryLLM       adkmodel.LLM
 	SearchLLM       adkmodel.LLM
@@ -59,15 +61,24 @@ func buildModelStack(
 
 	switch modelCfg.Provider {
 	case ProviderOpenAI:
+		apiKeyFn := modelCfg.APIKeyResolver
+		if apiKeyFn == nil {
+			staticKey := modelCfg.APIKey
+			apiKeyFn = func(context.Context) (string, error) { return staticKey, nil }
+		}
 		openAICfg := openairesponses.Config{
 			BaseURL: modelCfg.BaseURL, Model: modelName,
 			MaxContextTokens: hardInputTokens, Logger: logger,
-			APIKey:          func(context.Context) (string, error) { return modelCfg.APIKey, nil },
+			APIKey:          apiKeyFn,
+			OnAuthRejected:  modelCfg.OnAuthRejected,
 			HTTPClient:      modelClient,
 			MaxOutputTokens: int64(maxOutputTokens),
 			MediaReader:     modelCfg.MediaReader,
 		}
-		if !modelCfg.EnableLocalCompaction {
+		if modelCfg.OpenAIOAuth {
+			profile := openairesponses.OpenAIOAuthProfile()
+			openAICfg.Profile = &profile
+		} else if !modelCfg.EnableLocalCompaction {
 			openAICfg.CompactThreshold = modelCfg.CompactThreshold
 		}
 		value, err := openairesponses.New(openAICfg)
@@ -187,6 +198,10 @@ func buildModelStack(
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: mainThinking, HostedTools: modelCfg.HostedTools,
 	}
+	compactionLLM := &adkbridge.Bridge{
+		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		Thinking: mainThinking, RequestTimeout: defaultCompactionTimeout,
+	}
 	auxiliaryLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff, AllowEnable: true},
@@ -205,20 +220,23 @@ func buildModelStack(
 		// Gemini validates thought signatures on function calls during tool replay.
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: providerID == ProviderGemini},
 	}
-	compactionCfg, err := nativeCompactionConfig(modelCfg)
+	compactionCfg, err := nativeCompactionConfig(modelCfg, compactionLLM, logger)
 	if err != nil {
 		return configuredModelStack{}, err
 	}
 	return configuredModelStack{
 		ModelName: modelName, LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
 		SearchLLM: searchLLM, SubagentLLM: subagentLLM, WebSearchModel: modelCfg.WebSearchModel,
-		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg,
+		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg, CompactionLLM: compactionLLM,
 	}, nil
 }
 
-const defaultEventRetentionSize = 10
+const (
+	defaultEventRetentionSize = 10
+	defaultCompactionTimeout  = contextcompact.DefaultTimeout
+)
 
-func nativeCompactionConfig(modelCfg ModelConfig) (*compaction.Config, error) {
+func nativeCompactionConfig(modelCfg ModelConfig, compactionLLM adkmodel.LLM, logger *slog.Logger) (*compaction.Config, error) {
 	if !modelCfg.EnableLocalCompaction {
 		return nil, nil
 	}
@@ -240,9 +258,18 @@ func nativeCompactionConfig(modelCfg ModelConfig) (*compaction.Config, error) {
 	if retention <= 0 {
 		return nil, fmt.Errorf("context compaction EventRetentionSize must be at least 1")
 	}
+	// Clamp before multiplying so a large configured token budget cannot overflow.
+	maxTranscriptChars := int(min(max(modelCfg.MaxInputTokens, 100_000), 600_000)) * 2
+	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{
+		Model: compactionLLM, MaxTranscriptChars: maxTranscriptChars, Timeout: defaultCompactionTimeout, Logger: logger,
+	})
+	if err != nil {
+		return nil, err
+	}
 	return &compaction.Config{
 		TokenThreshold:     threshold,
 		EventRetentionSize: retention,
+		Summarizer:         summarizer,
 	}, nil
 }
 
@@ -254,7 +281,7 @@ func newModelHTTPClient() (*http.Client, error) {
 	modelTransport := transport.Clone()
 	modelTransport.MaxIdleConns = 32
 	modelTransport.MaxIdleConnsPerHost = 16
-	modelTransport.ResponseHeaderTimeout = 45 * time.Second
+	modelTransport.ResponseHeaderTimeout = 2 * time.Minute
 	modelTransport.TLSHandshakeTimeout = 10 * time.Second
-	return &http.Client{Transport: modelTransport, Timeout: 5 * time.Minute}, nil
+	return &http.Client{Transport: modelTransport, Timeout: 10 * time.Minute}, nil
 }

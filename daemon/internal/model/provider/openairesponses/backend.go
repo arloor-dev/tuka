@@ -48,6 +48,7 @@ var errResponseTooLarge = errors.New("provider response exceeds configured limit
 type Config struct {
 	BaseURL          string
 	APIKey           func(context.Context) (string, error)
+	OnAuthRejected   func(ctx context.Context, rejectedKey string) (string, error)
 	HTTPClient       *http.Client
 	Model            string
 	VisionModel      string
@@ -81,6 +82,10 @@ type ProviderProfile struct {
 	ReasoningSummary          shared.ReasoningSummary
 	ExposeReasoningText       bool
 	SupportsStore             bool
+	ForceStoreFalse           bool
+	OmitMaxOutputTokens       bool
+	OmitTemperature           bool
+	SystemAsInstructions      bool
 	OmitReasoningWhenOff      bool
 	OmitReasoningStatusReplay bool
 	SupportsXSearch           bool
@@ -99,6 +104,20 @@ func openAIProfile() ProviderProfile {
 		SupportsPromptCacheKey: true, SupportsEncryptedItems: true,
 		SupportsReasoningSummary: true, SupportsStore: true,
 	}
+}
+
+// OpenAIOAuthProfile configures OpenAI Responses API requests authenticated via
+// "Sign in with ChatGPT" (chatgpt.tokens.use.direct), which enforces store=false,
+// local compaction (no context_management), top-level instructions/developer roles
+// instead of system input messages, and omits max_output_tokens and temperature.
+func OpenAIOAuthProfile() ProviderProfile {
+	p := openAIProfile()
+	p.SupportsContextManagement = false
+	p.ForceStoreFalse = true
+	p.OmitMaxOutputTokens = true
+	p.OmitTemperature = true
+	p.SystemAsInstructions = true
+	return p
 }
 
 // DeepSeekProfile configures the shared transport for DeepSeek's native
@@ -298,7 +317,11 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	if ctx == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "nil request context", nil)
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, b.cfg.RequestTimeout)
+	timeout := b.cfg.RequestTimeout
+	if req.RequestTimeout > 0 {
+		timeout = req.RequestTimeout
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	if err := requestCtx.Err(); err != nil {
 		cancel()
 		return nil, contracts.ContextError(provider+" request", err)
@@ -324,6 +347,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			req.Thinking.Level = level.(tukemodel.ThinkingLevel)
 		}
 	}
+	authRetried := false
 	for {
 		wire, err := b.toWireRequestContext(requestCtx, req)
 		if err != nil {
@@ -364,6 +388,23 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
 			response.Body.Close()
+			if response.StatusCode == http.StatusUnauthorized && !authRetried && b.cfg.OnAuthRejected != nil {
+				authRetried = true
+				refreshedKey, refreshErr := b.cfg.OnAuthRejected(requestCtx, key)
+				if refreshErr == nil && strings.TrimSpace(refreshedKey) != "" {
+					key = strings.TrimSpace(refreshedKey)
+					b.cfg.Logger.Info("refreshed OAuth token after 401; retrying OpenAI Responses request", "model", req.Model)
+					continue
+				}
+				if refreshErr != nil {
+					cancel()
+					var contractErr *contracts.Error
+					if errors.As(refreshErr, &contractErr) {
+						return nil, contractErr
+					}
+					return nil, contracts.E(contracts.ErrAuthRequired, "ChatGPT 登录授权刷新失败，请在设置中重新登录", refreshErr)
+				}
+			}
 			if response.StatusCode == http.StatusBadRequest && b.profile.ThinkingProvider == "openai" &&
 				req.Thinking.Level == tukemodel.ThinkingOff && req.Thinking.AllowEnable {
 				if level := minimumEffortFromRejection(raw); level != "" {
@@ -381,6 +422,10 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			if isContextOverflowMessage(string(code), message) {
 				code = contracts.ErrBudgetExceeded
 				retryable = false
+			} else if siwcCode, siwcMsg, siwcRetryable, matched := classifySIWCError(raw); matched {
+				code = siwcCode
+				retryable = siwcRetryable
+				message = siwcMsg
 			}
 			return nil, &contracts.Error{
 				Code:       code,
@@ -433,14 +478,51 @@ func minimumEffortFromRejection(raw []byte) tukemodel.ThinkingLevel {
 	return ""
 }
 
+// classifySIWCError maps Sign in with ChatGPT subscription-sharing error codes
+// into actionable, non-retryable errors so sharing/quota limits fail fast instead
+// of burning retry backoff loops.
+func classifySIWCError(raw []byte) (contracts.ErrorCode, string, bool, bool) {
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		return "", "", false, false
+	}
+	code := strings.ToLower(strings.TrimSpace(body.Error.Code))
+	if code == "" {
+		code = strings.ToLower(strings.TrimSpace(body.Code))
+	}
+	switch code {
+	case "subscription_sharing_usage_limit_exceeded":
+		return contracts.ErrRateLimited, "已达到 ChatGPT 订阅共享用量上限，请前往 ChatGPT 设置（chatgpt.com/settings/usage）查看或调整每周限额", false, true
+	case "subscription_sharing_user_not_eligible", "subscription_sharing_v2_user_not_eligible":
+		return contracts.ErrPermissionDenied, "当前 ChatGPT 账号或工作区暂不支持订阅额度共享", false, true
+	case "subscription_sharing_unsupported_capability":
+		return contracts.ErrUnsupportedCapability, "当前请求包含 ChatGPT 订阅共享模式不支持的能力", false, true
+	case "subscription_sharing_route_not_supported", "subscription_sharing_v2_route_not_supported":
+		return contracts.ErrUnsupportedCapability, "当前接口路由不支持 ChatGPT 订阅共享模式", false, true
+	case "chatpass_v2_scope_not_authorized", "chatpass_v2_invalid_authorization_context",
+		"subscription_sharing_invalid_user", "subscription_sharing_v2_invalid_user":
+		return contracts.ErrAuthRequired, "ChatGPT 订阅共享授权上下文无效或未授予权限，请在设置中重新授权", false, true
+	case "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable", "subscription_sharing_v2_user_unavailable":
+		return contracts.ErrUnavailable, "ChatGPT 订阅额度校验服务暂时不可用，请稍后重试", true, true
+	default:
+		return "", "", false, false
+	}
+}
+
 func (b *Backend) toWireRequest(req tukemodel.Request) (responses.ResponseNewParams, error) {
 	return b.toWireRequestContext(context.Background(), req)
 }
 
 func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Request) (responses.ResponseNewParams, error) {
 	wire := responses.ResponseNewParams{Model: shared.ResponsesModel(req.Model)}
+	effectiveStore := req.Store && !b.profile.ForceStoreFalse
 	if b.profile.SupportsStore {
-		wire.Store = openai.Bool(req.Store)
+		wire.Store = openai.Bool(effectiveStore)
 	}
 	// CompactThreshold <= 0 leaves ContextManagement unset. The SDK tag is
 	// omitzero, so the request omits context_management entirely; it is not
@@ -454,7 +536,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	if req.PromptCacheKey != "" && b.profile.SupportsPromptCacheKey {
 		wire.PromptCacheKey = openai.String(req.PromptCacheKey)
 	}
-	if req.MaxOutputTokens > 0 {
+	if req.MaxOutputTokens > 0 && !b.profile.OmitMaxOutputTokens {
 		wire.MaxOutputTokens = openai.Int(req.MaxOutputTokens)
 	}
 	messages := req.Messages
@@ -464,6 +546,24 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 		if err != nil {
 			return responses.ResponseNewParams{}, err
 		}
+	}
+	if b.profile.SystemAsInstructions {
+		var instructionParts []string
+		leading := 0
+		for leading < len(messages) && messages[leading].Role == "system" {
+			msg := messages[leading]
+			if len(msg.Images) > 0 || len(msg.Files) > 0 {
+				return responses.ResponseNewParams{}, contracts.E(contracts.ErrInvalidArgument, b.profile.DisplayName+" system messages cannot contain attachments", nil)
+			}
+			if trimmed := strings.TrimSpace(msg.Content); trimmed != "" {
+				instructionParts = append(instructionParts, trimmed)
+			}
+			leading++
+		}
+		if len(instructionParts) > 0 {
+			wire.Instructions = openai.String(strings.Join(instructionParts, "\n\n"))
+		}
+		messages = messages[leading:]
 	}
 	for _, message := range messages {
 		items, err := b.responseInputItems(ctx, message)
@@ -579,10 +679,10 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 			temperatureAllowed = false
 		}
 	}
-	if req.Temperature != nil && temperatureAllowed {
+	if req.Temperature != nil && temperatureAllowed && !b.profile.OmitTemperature {
 		wire.Temperature = openai.Float(float64(*req.Temperature))
 	}
-	if b.profile.SupportsEncryptedItems && !req.Store && req.Thinking.PreserveItems {
+	if b.profile.SupportsEncryptedItems && !effectiveStore && req.Thinking.PreserveItems {
 		wire.Include = []responses.ResponseIncludable{responses.ResponseIncludableReasoningEncryptedContent}
 	}
 	return wire, nil
@@ -764,7 +864,11 @@ func (b *Backend) responseInputItems(ctx context.Context, message tukemodel.Mess
 			}
 			content = append(content, responses.ResponseInputContentUnionParam{OfInputFile: inputFile})
 		}
-		item := responses.ResponseInputItemParamOfInputMessage(content, message.Role)
+		wireRole := message.Role
+		if wireRole == "system" && b.profile.SystemAsInstructions {
+			wireRole = "developer"
+		}
+		item := responses.ResponseInputItemParamOfInputMessage(content, wireRole)
 		item.OfInputMessage.Type = "message"
 		items = append(items, item)
 	case "assistant":

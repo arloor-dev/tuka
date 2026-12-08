@@ -225,8 +225,14 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		return nil, err
 	}
 
+	timeout := req.RequestTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
 	return func(yield func(tukemodel.StreamEvent, error) bool) {
-		b.runStream(ctx, client, modelName, contents, genCfg, req, yield)
+		requestCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		b.runStream(requestCtx, client, modelName, contents, genCfg, req, yield)
 	}, nil
 }
 
@@ -431,9 +437,9 @@ func cloneHTTPClient(base *http.Client) *http.Client {
 	if base == nil {
 		transport, ok := http.DefaultTransport.(*http.Transport)
 		if ok {
-			return &http.Client{Transport: transport.Clone(), Timeout: 5 * time.Minute}
+			return &http.Client{Transport: transport.Clone()}
 		}
-		return &http.Client{Timeout: 5 * time.Minute}
+		return &http.Client{}
 	}
 	cloned := *base
 	if transport, ok := base.Transport.(*http.Transport); ok && transport != nil {

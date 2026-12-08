@@ -564,15 +564,111 @@ func TestLocalShellPreservesDeveloperEnvironmentAndAllProxy(t *testing.T) {
 	}
 	t.Setenv("HOME", "/local-developer-home")
 	t.Setenv("GOPATH", "/local-go")
+	t.Setenv("JAVA_HOME", "/opt/homebrew/opt/openjdk@17")
 	t.Setenv("ALL_PROXY", "socks5://127.0.0.1:9999")
 	t.Setenv("all_proxy", "socks5://127.0.0.1:9999")
 	t.Setenv("OPENAI_API_KEY", "must-not-leak")
+	t.Setenv("TUKA_DAEMON_TOKEN", "must-not-leak")
 	service := newTestShellService(t, ShellServiceConfig{LocalEnvironment: true})
-	output, err := service.Run(context.Background(), ShellInput{Command: `printf '%s|%s|%s|%s' "$HOME" "$GOPATH" "$ALL_PROXY" "${OPENAI_API_KEY-unset}"`})
+	output, err := service.Run(context.Background(), ShellInput{Command: `printf '%s|%s|%s|%s|%s|%s' "$HOME" "$GOPATH" "$JAVA_HOME" "$ALL_PROXY" "${OPENAI_API_KEY-unset}" "${TUKA_DAEMON_TOKEN-unset}"`})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if output.Stdout != "/local-developer-home|/local-go|socks5://127.0.0.1:9999|unset" {
+	if output.Stdout != "/local-developer-home|/local-go|/opt/homebrew/opt/openjdk@17|socks5://127.0.0.1:9999|unset|unset" {
 		t.Fatalf("local environment: %q", output.Stdout)
+	}
+}
+
+func TestLocalShellEnvironmentWindowsPreservesDevVarsAndAvoidsBogusHome(t *testing.T) {
+	base := []string{
+		`USERPROFILE=C:\Users\alice`,
+		`ProgramData=C:\ProgramData`,
+		`JAVA_HOME=C:\Program Files\Java\jdk-21`,
+		`NVM_SYMLINK=C:\Program Files\nodejs`,
+		`Path=C:\Program Files\nodejs;C:\Users\alice\AppData\Roaming\npm;C:\Windows\System32`,
+		`HTTP_PROXY=http://127.0.0.1:7890`,
+		`OPENAI_API_KEY=must-not-leak`,
+		`DEEPSEEK_API_KEY=must-not-leak`,
+		`TUKA_DAEMON_TOKEN=must-not-leak`,
+		`FEISHU_APP_SECRET=must-not-leak`,
+	}
+	env := localShellEnvironmentForOS("windows", `C:\Users\alice\tuka-workspace`, base)
+
+	envByUpper := make(map[string]string, len(env))
+	counts := make(map[string]int, len(env))
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("malformed env entry: %q", entry)
+		}
+		upper := strings.ToUpper(k)
+		counts[upper]++
+		envByUpper[upper] = v
+	}
+
+	for key, count := range counts {
+		if count > 1 {
+			t.Fatalf("duplicate Windows env key %q (%d times): %#v", key, count, env)
+		}
+	}
+	if _, hasHome := envByUpper["HOME"]; hasHome {
+		t.Fatalf("Windows local shell must not synthesize HOME=workingDirectory when unset: %q", envByUpper["HOME"])
+	}
+	if envByUpper["USERPROFILE"] != `C:\Users\alice` {
+		t.Fatalf("USERPROFILE = %q", envByUpper["USERPROFILE"])
+	}
+	if envByUpper["ProgramData"] != "" || envByUpper["PROGRAMDATA"] != `C:\ProgramData` {
+		t.Fatalf("ProgramData missing: %#v", envByUpper)
+	}
+	if envByUpper["JAVA_HOME"] != `C:\Program Files\Java\jdk-21` {
+		t.Fatalf("JAVA_HOME = %q", envByUpper["JAVA_HOME"])
+	}
+	if envByUpper["NVM_SYMLINK"] != `C:\Program Files\nodejs` {
+		t.Fatalf("NVM_SYMLINK = %q", envByUpper["NVM_SYMLINK"])
+	}
+	for _, secret := range []string{"OPENAI_API_KEY", "DEEPSEEK_API_KEY", "TUKA_DAEMON_TOKEN", "FEISHU_APP_SECRET"} {
+		if _, leaked := envByUpper[secret]; leaked {
+			t.Fatalf("secret %s leaked into local Windows shell env", secret)
+		}
+	}
+}
+
+func TestLocalShellEnvironmentUnixPreservesPathOrderAndNormalizesProxies(t *testing.T) {
+	base := []string{
+		"HOME=/Users/dev",
+		"PATH=/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin",
+		"HOMEBREW_PREFIX=/opt/homebrew",
+		"HTTP_PROXY=http://127.0.0.1:7890",
+		"GROK_API_KEY=must-not-leak",
+		"AGENT_BROWSER_EXECUTABLE_PATH=/opt/chromium",
+		"AGENT_BROWSER_SECRET_TOKEN=must-not-leak",
+	}
+	env := localShellEnvironmentForOS("darwin", "/Users/dev/tuka-workspace", base)
+	got := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			got[k] = v
+		}
+	}
+	if !strings.HasPrefix(got["PATH"], "/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:") {
+		t.Fatalf("PATH lost Homebrew/node priority: %q", got["PATH"])
+	}
+	if !strings.Contains(got["PATH"], "/usr/local/bin") {
+		t.Fatalf("PATH missing standard /usr/local/bin fallback: %q", got["PATH"])
+	}
+	if got["HOMEBREW_PREFIX"] != "/opt/homebrew" {
+		t.Fatalf("HOMEBREW_PREFIX = %q", got["HOMEBREW_PREFIX"])
+	}
+	if got["http_proxy"] != "http://127.0.0.1:7890" {
+		t.Fatalf("http_proxy not mirrored: %q", got["http_proxy"])
+	}
+	if got["AGENT_BROWSER_EXECUTABLE_PATH"] != "/opt/chromium" {
+		t.Fatalf("AGENT_BROWSER_EXECUTABLE_PATH = %q", got["AGENT_BROWSER_EXECUTABLE_PATH"])
+	}
+	if _, leaked := got["GROK_API_KEY"]; leaked {
+		t.Fatal("GROK_API_KEY leaked")
+	}
+	if _, leaked := got["AGENT_BROWSER_SECRET_TOKEN"]; leaked {
+		t.Fatal("AGENT_BROWSER_SECRET_TOKEN leaked")
 	}
 }

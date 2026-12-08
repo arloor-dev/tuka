@@ -16,25 +16,39 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
 var ErrNotFound = errors.New("setting not found")
 
 const (
-	KeyDefaultModel = "default_model"
+	KeyDefaultModel            = "default_model"
+	OpenAIAuthModeAPIKey       = "api_key"
+	OpenAIAuthModeChatGPTOAuth = "chatgpt_oauth"
 )
+
+// NormalizeOpenAIAuthMode normalizes persisted/request OpenAI authMode values.
+func NormalizeOpenAIAuthMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), OpenAIAuthModeChatGPTOAuth) {
+		return OpenAIAuthModeChatGPTOAuth
+	}
+	return OpenAIAuthModeAPIKey
+}
 
 // ProviderConfig holds credentials and tuning for one LLM provider.
 type ProviderConfig struct {
-	APIKey          string `json:"apiKey,omitempty"`
-	BaseURL         string `json:"baseUrl,omitempty"`
-	Model           string `json:"model,omitempty"`
-	VisionModel     string `json:"visionModel,omitempty"`
-	Project         string `json:"project,omitempty"`
-	Location        string `json:"location,omitempty"`
-	CredentialsFile string `json:"credentialsFile,omitempty"`
-	MaxInputTokens  int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
+	AuthMode         string `json:"authMode,omitempty"`
+	APIKey           string `json:"apiKey,omitempty"`
+	BaseURL          string `json:"baseUrl,omitempty"`
+	Model            string `json:"model,omitempty"`
+	VisionModel      string `json:"visionModel,omitempty"`
+	Project          string `json:"project,omitempty"`
+	Location         string `json:"location,omitempty"`
+	CredentialsFile  string `json:"credentialsFile,omitempty"`
+	MaxInputTokens   int64  `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens  int32  `json:"maxOutputTokens,omitempty"`
+	ServerCompaction bool   `json:"serverCompaction,omitempty"`
 }
 
 // FeishuConfig holds local Feishu WebSocket channel settings and access controls.
@@ -115,16 +129,18 @@ type FileConfig struct {
 
 // ProviderView is the redacted view of ProviderConfig returned to desktop UI.
 type ProviderView struct {
-	HasAPIKey       bool   `json:"hasApiKey"`
-	APIKeyMasked    string `json:"apiKeyMasked,omitempty"`
-	BaseURL         string `json:"baseUrl,omitempty"`
-	Model           string `json:"model,omitempty"`
-	VisionModel     string `json:"visionModel,omitempty"`
-	Project         string `json:"project,omitempty"`
-	Location        string `json:"location,omitempty"`
-	CredentialsFile string `json:"credentialsFile,omitempty"`
-	MaxInputTokens  int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
+	AuthMode         string `json:"authMode,omitempty"`
+	HasAPIKey        bool   `json:"hasApiKey"`
+	APIKeyMasked     string `json:"apiKeyMasked,omitempty"`
+	BaseURL          string `json:"baseUrl,omitempty"`
+	Model            string `json:"model,omitempty"`
+	VisionModel      string `json:"visionModel,omitempty"`
+	Project          string `json:"project,omitempty"`
+	Location         string `json:"location,omitempty"`
+	CredentialsFile  string `json:"credentialsFile,omitempty"`
+	MaxInputTokens   int64  `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens  int32  `json:"maxOutputTokens,omitempty"`
+	ServerCompaction bool   `json:"serverCompaction,omitempty"`
 }
 
 // FeishuView is the redacted view of FeishuConfig returned to desktop UI.
@@ -151,8 +167,9 @@ type PublicView struct {
 	Telemetry    TelemetryConfig  `json:"telemetry"`
 	RemoteAccess RemoteAccessView `json:"remoteAccess"`
 
-	GoogleAIStudio    ProviderView `json:"googleAiStudio"`
-	UseGoogleAIStudio bool         `json:"useGoogleAiStudio"`
+	GoogleAIStudio    ProviderView        `json:"googleAiStudio"`
+	UseGoogleAIStudio bool                `json:"useGoogleAiStudio"`
+	OpenAIOAuth       *openaioauth.Status `json:"openAiOAuth,omitempty"`
 }
 
 // UpdateRequest is the partial/full settings update sent by PUT /api/chat/settings.
@@ -191,16 +208,18 @@ func (r UpdateRequest) HasNonDefaultModelFields() bool {
 }
 
 type ProviderUpdateRequest struct {
-	APIKey          *string `json:"apiKey,omitempty"`
-	ClearAPIKey     bool    `json:"clearApiKey,omitempty"`
-	BaseURL         *string `json:"baseUrl,omitempty"`
-	Model           *string `json:"model,omitempty"`
-	VisionModel     *string `json:"visionModel,omitempty"`
-	Project         *string `json:"project,omitempty"`
-	Location        *string `json:"location,omitempty"`
-	CredentialsFile *string `json:"credentialsFile,omitempty"`
-	MaxInputTokens  *int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens *int32  `json:"maxOutputTokens,omitempty"`
+	AuthMode         *string `json:"authMode,omitempty"`
+	APIKey           *string `json:"apiKey,omitempty"`
+	ClearAPIKey      bool    `json:"clearApiKey,omitempty"`
+	BaseURL          *string `json:"baseUrl,omitempty"`
+	Model            *string `json:"model,omitempty"`
+	VisionModel      *string `json:"visionModel,omitempty"`
+	Project          *string `json:"project,omitempty"`
+	Location         *string `json:"location,omitempty"`
+	CredentialsFile  *string `json:"credentialsFile,omitempty"`
+	MaxInputTokens   *int64  `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens  *int32  `json:"maxOutputTokens,omitempty"`
+	ServerCompaction *bool   `json:"serverCompaction,omitempty"`
 }
 
 type FeishuUpdateRequest struct {
@@ -563,6 +582,26 @@ func generateRandomTokenHex(numBytes int) string {
 	return hex.EncodeToString(b)
 }
 
+// SetOpenAIAuthMode persists OpenAI's authMode in config.json without touching other fields.
+func (s *Store) SetOpenAIAuthMode(ctx context.Context, mode string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := LoadFile(s.configPath)
+	if err != nil {
+		return false, err
+	}
+	next := NormalizeOpenAIAuthMode(mode)
+	prev := NormalizeOpenAIAuthMode(cfg.OpenAI.AuthMode)
+	if prev == next && strings.TrimSpace(cfg.OpenAI.AuthMode) == next {
+		return false, nil
+	}
+	cfg.OpenAI.AuthMode = next
+	if err := SaveFile(s.configPath, cfg); err != nil {
+		return false, err
+	}
+	return prev != next, nil
+}
+
 // DefaultModel implements feishu.DefaultModelResolver.
 func (s *Store) DefaultModel(ctx context.Context, _ string) (string, error) {
 	s.mu.RLock()
@@ -634,6 +673,13 @@ func (s *Store) setKV(ctx context.Context, key, val string) error {
 
 func applyProviderUpdate(dst *ProviderConfig, patch ProviderUpdateRequest) bool {
 	changed := false
+	if patch.AuthMode != nil {
+		val := NormalizeOpenAIAuthMode(*patch.AuthMode)
+		if val != NormalizeOpenAIAuthMode(dst.AuthMode) || strings.TrimSpace(dst.AuthMode) != val {
+			dst.AuthMode = val
+			changed = true
+		}
+	}
 	if patch.ClearAPIKey && dst.APIKey != "" {
 		dst.APIKey = ""
 		changed = true
@@ -694,6 +740,10 @@ func applyProviderUpdate(dst *ProviderConfig, patch ProviderUpdateRequest) bool 
 		dst.MaxOutputTokens = *patch.MaxOutputTokens
 		changed = true
 	}
+	if patch.ServerCompaction != nil && *patch.ServerCompaction != dst.ServerCompaction {
+		dst.ServerCompaction = *patch.ServerCompaction
+		changed = true
+	}
 	return changed
 }
 
@@ -735,16 +785,18 @@ func applyFeishuUpdate(dst *FeishuConfig, patch FeishuUpdateRequest) bool {
 
 func redactProvider(p ProviderConfig) ProviderView {
 	return ProviderView{
-		HasAPIKey:       strings.TrimSpace(p.APIKey) != "",
-		APIKeyMasked:    maskSecret(p.APIKey),
-		BaseURL:         p.BaseURL,
-		Model:           p.Model,
-		VisionModel:     p.VisionModel,
-		Project:         p.Project,
-		Location:        p.Location,
-		CredentialsFile: p.CredentialsFile,
-		MaxInputTokens:  p.MaxInputTokens,
-		MaxOutputTokens: p.MaxOutputTokens,
+		AuthMode:         p.AuthMode,
+		HasAPIKey:        strings.TrimSpace(p.APIKey) != "",
+		APIKeyMasked:     maskSecret(p.APIKey),
+		BaseURL:          p.BaseURL,
+		Model:            p.Model,
+		VisionModel:      p.VisionModel,
+		Project:          p.Project,
+		Location:         p.Location,
+		CredentialsFile:  p.CredentialsFile,
+		MaxInputTokens:   p.MaxInputTokens,
+		MaxOutputTokens:  p.MaxOutputTokens,
+		ServerCompaction: p.ServerCompaction,
 	}
 }
 

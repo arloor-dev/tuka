@@ -467,7 +467,7 @@ mod tests {
     fn activation_event_name_is_stable_across_path_variants() {
         let dir = unique_temp_dir("tuka-activate-name");
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        let with_sep = PathBuf::from(format!("{}\\", dir.display()));
+        let with_sep = PathBuf::from(format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR));
         assert_eq!(activation_event_name(&dir), activation_event_name(&with_sep));
         assert!(activation_event_name(&dir).starts_with("Local\\TukaActivate-"));
         let _ = std::fs::remove_dir_all(&dir);

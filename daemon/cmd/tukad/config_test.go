@@ -8,7 +8,66 @@ import (
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
+	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
+	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
+
+func TestLoadConfigOpenAIServerCompaction(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		file     bool
+		env      string
+		maxInput int64
+		ratio    float64
+		want     bool
+	}{
+		{name: "defaults to local"},
+		{name: "enabled in file", file: true, want: true},
+		{name: "environment enables", env: "1", maxInput: 500_000, ratio: 0.75, want: true},
+		{name: "environment disables", file: true, env: "false"},
+		{name: "invalid environment follows file", file: true, env: "invalid", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+				OpenAI:  localsettings.ProviderConfig{APIKey: "fixture", ServerCompaction: tc.file, MaxInputTokens: tc.maxInput},
+				Context: localsettings.ContextConfig{TriggerRatio: tc.ratio},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			env := map[string]string{"OPENAI_SERVER_COMPACTION": tc.env}
+			cfg, file, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"},
+				func(key string) string { return env[key] }, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Models) != 1 || cfg.Models[0].Provider != harness.ProviderOpenAI {
+				t.Fatalf("unexpected provider configuration: %+v", cfg.Models)
+			}
+			m := cfg.Models[0]
+			wantRatio, wantInput := tc.ratio, tc.maxInput
+			if wantRatio == 0 {
+				wantRatio = 0.80
+			}
+			if wantInput == 0 {
+				wantInput = openairesponses.DefaultMaxContextTokens
+			}
+			var wantThreshold int64
+			if tc.want {
+				wantThreshold = int64(float64(wantInput) * wantRatio)
+			}
+			if m.EnableLocalCompaction != !tc.want || m.CompactThreshold != wantThreshold ||
+				m.TriggerRatio != wantRatio || m.MaxInputTokens != wantInput {
+				t.Fatalf("local=%t threshold=%d ratio=%v input=%d, want local=%t threshold=%d ratio=%v input=%d",
+					m.EnableLocalCompaction, m.CompactThreshold, m.TriggerRatio, m.MaxInputTokens,
+					!tc.want, wantThreshold, wantRatio, wantInput)
+			}
+			if file.OpenAI.ServerCompaction != tc.file {
+				t.Fatal("effective environment override changed the file configuration")
+			}
+		})
+	}
+}
 
 func TestLoadConfigGeminiFromEnvAndFile(t *testing.T) {
 	dir := t.TempDir()
@@ -183,6 +242,78 @@ func TestLoadConfigDefaultModelPrecedence(t *testing.T) {
 		}
 		if cfg.HTTP.DefaultModel != harness.ProviderDeepSeek {
 			t.Fatalf("DefaultModel = %q, want deepseek", cfg.HTTP.DefaultModel)
+		}
+	})
+}
+
+func TestLoadConfigOpenAIChatGPTOAuthIsolationAndDefaults(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "ws")
+	configPath := filepath.Join(dir, "config.json")
+	if err := localsettings.SaveFile(configPath, localsettings.FileConfig{
+		OpenAI: localsettings.ProviderConfig{
+			AuthMode:         localsettings.OpenAIAuthModeChatGPTOAuth,
+			APIKey:           "sk-should-not-be-used",
+			BaseURL:          "https://evil-proxy.example/v1",
+			ServerCompaction: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := openaioauth.SaveRecord(openaioauth.DefaultStorePath(dir), openaioauth.Record{
+		HostID:        "urn:uuid:test-host",
+		ClientID:      "oaiapp_test",
+		AccessToken:   "at_test",
+		RefreshToken:  "rt_test",
+		GrantedScopes: []string{"openid", "offline_access", openaioauth.ScopeDirectPlanUsage},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"OPENAI_API_KEY":           "sk-env-ignored",
+		"OPENAI_BASE_URL":          "https://env-proxy.example/v1",
+		"OPENAI_MODEL":             "env-model-ignored",
+		"OPENAI_SERVER_COMPACTION": "true",
+	}
+
+	t.Run("local desktop mode uses gpt-6.2-sol and locks official BaseURL", func(t *testing.T) {
+		cfg, _, err := loadConfig(
+			launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"},
+			func(k string) string { return env[k] },
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if len(cfg.Models) != 1 {
+			t.Fatalf("models = %d, want 1", len(cfg.Models))
+		}
+		m := cfg.Models[0]
+		if !m.OpenAIOAuth || m.APIKey != "" {
+			t.Fatalf("expected OpenAIOAuth=true and empty static APIKey, got %+v", m)
+		}
+		if m.Model != "gpt-6.2-sol" {
+			t.Fatalf("model = %q, want gpt-6.2-sol", m.Model)
+		}
+		if m.BaseURL != openairesponses.DefaultBaseURL {
+			t.Fatalf("BaseURL = %q, want %q", m.BaseURL, openairesponses.DefaultBaseURL)
+		}
+		if !m.EnableLocalCompaction || m.CompactThreshold != 0 {
+			t.Fatalf("SIWC must force local compaction and zero CompactThreshold, got local=%t threshold=%d", m.EnableLocalCompaction, m.CompactThreshold)
+		}
+	})
+
+	t.Run("headless mode disables ChatGPT OAuth completely", func(t *testing.T) {
+		cfg, _, err := loadConfig(
+			launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok", Headless: true},
+			func(k string) string { return env[k] },
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatalf("loadConfig: %v", err)
+		}
+		if len(cfg.Models) != 0 {
+			t.Fatalf("expected no OpenAI model in headless OAuth mode, got %+v", cfg.Models)
 		}
 	})
 }

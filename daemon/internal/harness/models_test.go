@@ -7,11 +7,17 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
+	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
 
@@ -121,15 +127,32 @@ func TestGeminiSubagentReplaysToolSignatures(t *testing.T) {
 
 func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 	retention := 10
-	cfg, err := nativeCompactionConfig(ModelConfig{
+	thinking := tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true}
+	stack, err := buildModelStack(t.Context(), ModelConfig{
+		Provider:              ProviderOpenAI,
+		Model:                 "gpt-test",
+		APIKey:                "fixture",
 		EnableLocalCompaction: true,
 		MaxInputTokens:        500_000,
-		TriggerRatio:          0.80,
 		EventRetentionSize:    &retention,
-	})
+		Thinking:              thinking,
+		HostedTools:           []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+	}, http.DefaultClient, nil, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
+	mainLLM := stack.LLM.(*adkbridge.Bridge)
+	compactionLLM := stack.CompactionLLM.(*adkbridge.Bridge)
+	if compactionLLM.Backend != mainLLM.Backend || compactionLLM.DefaultModel != mainLLM.DefaultModel {
+		t.Fatal("compaction model does not reuse the main backend and model name")
+	}
+	if compactionLLM.Thinking != thinking || compactionLLM.HostedTools != nil || compactionLLM.RequestTimeout != 8*time.Minute {
+		t.Fatalf("unexpected compaction bridge settings: %+v", compactionLLM)
+	}
+	if mainLLM.RequestTimeout != 0 || len(mainLLM.HostedTools) != 1 {
+		t.Fatalf("unexpected main bridge settings: %+v", mainLLM)
+	}
+	cfg := stack.Compaction
 	if cfg == nil {
 		t.Fatal("compaction config is nil")
 	}
@@ -142,13 +165,13 @@ func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 	if cfg.CompactionInterval != 0 || cfg.OverlapSize != 0 {
 		t.Fatalf("sliding window unexpectedly enabled: interval=%d overlap=%d", cfg.CompactionInterval, cfg.OverlapSize)
 	}
-	if cfg.Summarizer != nil {
-		t.Fatal("Summarizer should be nil so the runner installs the official LLMSummarizer")
+	if cfg.Summarizer == nil {
+		t.Fatal("expected the Tuka summarizer")
 	}
 }
 
 func TestNativeCompactionConfigDisabled(t *testing.T) {
-	cfg, err := nativeCompactionConfig(ModelConfig{MaxInputTokens: 500_000, EnableLocalCompaction: false})
+	cfg, err := nativeCompactionConfig(ModelConfig{MaxInputTokens: 500_000, EnableLocalCompaction: false}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +186,119 @@ func TestNativeCompactionConfigRejectsZeroRetention(t *testing.T) {
 		EnableLocalCompaction: true,
 		MaxInputTokens:        270_000,
 		EventRetentionSize:    &retention,
-	}); err == nil {
+	}, nil, nil); err == nil {
 		t.Fatal("zero EventRetentionSize unexpectedly accepted")
+	}
+}
+
+func TestOpenAICompactionSelectionOnWire(t *testing.T) {
+	for _, local := range []bool{true, false} {
+		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {
+			const threshold = 400_000
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					ContextManagement []struct {
+						Type             string `json:"type"`
+						CompactThreshold int64  `json:"compact_threshold"`
+					} `json:"context_management"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode OpenAI request: %v", err)
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				if local {
+					if req.ContextManagement != nil {
+						t.Errorf("local compaction sent context_management: %+v", req.ContextManagement)
+					}
+				} else if got := req.ContextManagement; len(got) != 1 || got[0].Type != "compaction" || got[0].CompactThreshold != threshold {
+					t.Errorf("expected server compaction with threshold %d, got %+v", threshold, got)
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"model\":\"gpt-test\",\"output\":[]}}\n\n")
+			}))
+			defer server.Close()
+			stack, err := buildModelStack(t.Context(), ModelConfig{
+				Provider: ProviderOpenAI, Model: "gpt-test", BaseURL: server.URL, APIKey: "fixture",
+				MaxInputTokens: 500_000, EnableLocalCompaction: local, CompactThreshold: threshold,
+			}, server.Client(), nil, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (stack.Compaction != nil) != local {
+				t.Fatalf("local compaction config = %+v, enabled=%t", stack.Compaction, local)
+			}
+			request := &adkmodel.LLMRequest{
+				Contents: []*genai.Content{genai.NewContentFromText("Hello", genai.RoleUser)},
+			}
+			for _, err := range stack.LLM.GenerateContent(t.Context(), request, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestModelHTTPClientCompactionTimeouts(t *testing.T) {
+	client, err := newModelHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.Timeout != 10*time.Minute || client.Transport.(*http.Transport).ResponseHeaderTimeout != 2*time.Minute {
+		t.Fatalf("unexpected model client timeouts: total=%v headers=%v",
+			client.Timeout, client.Transport.(*http.Transport).ResponseHeaderTimeout)
+	}
+}
+
+func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Contents []*genai.Content `json:"contents"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode Gemini request: %v", err)
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if len(req.Contents) != 1 || len(req.Contents[0].Parts) != 1 {
+			t.Errorf("unexpected Gemini request contents: %+v", req.Contents)
+			http.Error(w, "unexpected contents", http.StatusBadRequest)
+			return
+		}
+		want := 300
+		if strings.Contains(req.Contents[0].Parts[0].Text, "<recent_events>") {
+			want = 480
+		}
+		timeout, err := strconv.Atoi(r.Header.Get("X-Server-Timeout"))
+		if err != nil || timeout < want-1 || timeout > want {
+			t.Errorf("Gemini X-Server-Timeout = %d, err = %v, want about %d seconds", timeout, err, want)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+	}))
+	defer server.Close()
+	client, err := newModelHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stack, err := buildModelStack(t.Context(), ModelConfig{
+		Provider: ProviderGemini, Model: gemini.DefaultModel, GeminiAIStudio: true,
+		BaseURL: server.URL, APIKey: "fixture", EnableLocalCompaction: true, MaxInputTokens: 200_000,
+	}, client, nil, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := genai.NewContentFromText("Hello", genai.RoleUser)
+	for _, err := range stack.LLM.GenerateContent(t.Context(), &adkmodel.LLMRequest{Contents: []*genai.Content{content}}, false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := stack.Compaction.Summarizer.SummarizeEvents(t.Context(), []*session.Event{
+		{Author: "user", LLMResponse: adkmodel.LLMResponse{Content: content}},
+	})
+	if err != nil || result.Content == nil {
+		t.Fatalf("compaction result = %+v, err = %v", result, err)
 	}
 }

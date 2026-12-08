@@ -23,11 +23,15 @@ import (
 	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/computerclient"
 	"github.com/arloor/tuka/daemon/internal/harness"
+	"github.com/arloor/tuka/daemon/internal/hostenv"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 )
 
 func main() {
+	if hostenv.HandlePrintEnv(os.Args) {
+		return
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "browser" {
 		if err := browserCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -128,6 +132,9 @@ func main() {
 	if err != nil {
 		logger.Error("load tukad configuration failed", "error", err)
 		os.Exit(1)
+	}
+	if !cfg.Headless {
+		hostenv.Start(ctx, logger)
 	}
 
 	// Optional APMPlus telemetry if configured.

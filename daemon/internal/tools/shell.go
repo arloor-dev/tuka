@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/hostenv"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	"google.golang.org/adk/v2/agent"
 	adktool "google.golang.org/adk/v2/tool"
@@ -358,7 +359,7 @@ func (s *ShellService) run(ctx context.Context, input ShellInput, additionalEnvi
 
 	stdout := newCappedBuffer(s.maxOutputBytes)
 	stderr := newCappedBuffer(s.maxOutputBytes)
-	cmd := s.command(command, workingDirectory, additionalEnvironment, allowedDirectories)
+	cmd := s.commandContext(runCtx, command, workingDirectory, additionalEnvironment, allowedDirectories)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
@@ -382,6 +383,10 @@ func (s *ShellService) run(ctx context.Context, input ShellInput, additionalEnvi
 }
 
 func (s *ShellService) command(command, workingDirectory string, additionalEnvironment, allowedDirectories []string) *exec.Cmd {
+	return s.commandContext(context.Background(), command, workingDirectory, additionalEnvironment, allowedDirectories)
+}
+
+func (s *ShellService) commandContext(ctx context.Context, command, workingDirectory string, additionalEnvironment, allowedDirectories []string) *exec.Cmd {
 	arguments := shellArguments(s.shellKind, command)
 	commandExecutable := s.executable
 	if s.sandboxExecutable != "" {
@@ -390,8 +395,12 @@ func (s *ShellService) command(command, workingDirectory string, additionalEnvir
 	}
 	cmd := exec.Command(commandExecutable, arguments...)
 	cmd.Dir = workingDirectory
-	cmd.Env = shellEnvironmentForOS(runtime.GOOS, s.workingDirectory, s.localEnvironment, os.LookupEnv)
-	cmd.Env = append(cmd.Env, additionalEnvironment...)
+	if s.localEnvironment {
+		cmd.Env = localShellEnvironmentForOS(runtime.GOOS, s.workingDirectory, hostenv.LocalEnviron(ctx))
+	} else {
+		cmd.Env = shellEnvironmentForOS(runtime.GOOS, s.workingDirectory, false, os.LookupEnv)
+	}
+	cmd.Env = mergeEnvEntries(runtime.GOOS, cmd.Env, additionalEnvironment)
 	// WaitDelay bounds os/exec's wait for inherited stdout/stderr descriptors
 	// held open by detached descendants after the direct child has exited.
 	cmd.WaitDelay = s.processWaitDelay
@@ -509,13 +518,162 @@ func shellEnvironmentForOS(goos, workingDirectory string, localEnvironment bool,
 				"CARGO_HOME", "RUSTUP_HOME", "SSH_AUTH_SOCK", "SDKROOT", "DEVELOPER_DIR",
 			}
 		}
+		var extras []string
 		for _, name := range localVars {
 			if value, ok := lookupEnv(name); ok {
-				environment = append(environment, name+"="+value)
+				if strings.EqualFold(name, "PATH") && goos != "windows" {
+					value = hostenv.MergePath(goos, value, "", []string{
+						"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin",
+					})
+				}
+				extras = append(extras, name+"="+value)
+			}
+		}
+		environment = mergeEnvEntries(goos, environment, extras)
+	}
+	return environment
+}
+
+// localShellEnvironmentForOS constructs the environment for local desktop
+// shell executions (LocalEnvironment == true). It preserves the developer's
+// full hydrated host environment (PATH, toolchains, CA certs, custom vars)
+// while scrubbing Tuka's own daemon, Feishu, telemetry, and LLM API keys.
+func localShellEnvironmentForOS(goos, workingDirectory string, baseEntries []string) []string {
+	caseInsensitive := goos == "windows"
+	canon := func(key string) string {
+		if caseInsensitive {
+			return strings.ToUpper(key)
+		}
+		return key
+	}
+
+	type kv struct {
+		key string
+		val string
+	}
+	order := make([]string, 0, len(baseEntries)+8)
+	entries := make(map[string]kv, len(baseEntries)+8)
+	set := func(key, val string) {
+		ck := canon(key)
+		if _, exists := entries[ck]; !exists {
+			order = append(order, ck)
+		}
+		entries[ck] = kv{key: key, val: val}
+	}
+	get := func(key string) (string, bool) {
+		e, ok := entries[canon(key)]
+		return e.val, ok
+	}
+
+	for _, raw := range baseEntries {
+		eq := strings.IndexByte(raw, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := raw[:eq]
+		val := raw[eq+1:]
+		if hostenv.IsSensitiveKey(key) {
+			continue
+		}
+		set(key, val)
+	}
+
+	if goos == "windows" {
+		if pathEntry, ok := entries["PATH"]; ok {
+			mergedPath := hostenv.MergePath(goos, pathEntry.val, "", nil)
+			set(pathEntry.key, mergedPath)
+		}
+		if up, ok := get("USERPROFILE"); !ok || strings.TrimSpace(up) == "" {
+			set("USERPROFILE", workingDirectory)
+		}
+	} else {
+		curPath, _ := get("PATH")
+		mergedPath := hostenv.MergePath(goos, curPath, "", []string{
+			"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin",
+		})
+		set("PATH", mergedPath)
+		if home, ok := get("HOME"); !ok || strings.TrimSpace(home) == "" {
+			set("HOME", workingDirectory)
+		}
+		lang, langSet := get("LANG")
+		if !langSet || strings.TrimSpace(lang) == "" {
+			set("LANG", "C.UTF-8")
+			if lcAll, lcSet := get("LC_ALL"); !lcSet || strings.TrimSpace(lcAll) == "" {
+				set("LC_ALL", "C.UTF-8")
 			}
 		}
 	}
-	return environment
+
+	// Normalize proxy variables consistently with headless mode.
+	for _, names := range [][2]string{
+		{"HTTP_PROXY", "http_proxy"},
+		{"HTTPS_PROXY", "https_proxy"},
+		{"ALL_PROXY", "all_proxy"},
+		{"NO_PROXY", "no_proxy"},
+	} {
+		if goos == "windows" {
+			// Case-insensitive map already deduplicates upper/lower spellings.
+			continue
+		}
+		upperVal, upperSet := get(names[0])
+		lowerVal, lowerSet := get(names[1])
+		if upperSet && !lowerSet {
+			set(names[1], upperVal)
+		} else if lowerSet && !upperSet {
+			set(names[0], lowerVal)
+		}
+	}
+
+	result := make([]string, 0, len(order))
+	for _, ck := range order {
+		e := entries[ck]
+		result = append(result, e.key+"="+e.val)
+	}
+	return result
+}
+
+func mergeEnvEntries(goos string, base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	caseInsensitive := goos == "windows"
+	canon := func(key string) string {
+		if caseInsensitive {
+			return strings.ToUpper(key)
+		}
+		return key
+	}
+	type kv struct {
+		key string
+		val string
+	}
+	order := make([]string, 0, len(base)+len(overrides))
+	entries := make(map[string]kv, len(base)+len(overrides))
+	put := func(raw string) {
+		eq := strings.IndexByte(raw, '=')
+		if eq <= 0 {
+			return
+		}
+		key := raw[:eq]
+		val := raw[eq+1:]
+		ck := canon(key)
+		if _, exists := entries[ck]; !exists {
+			order = append(order, ck)
+		}
+		entries[ck] = kv{key: key, val: val}
+	}
+	for _, raw := range base {
+		put(raw)
+	}
+	for _, raw := range overrides {
+		put(raw)
+	}
+	result := make([]string, 0, len(order))
+	for _, ck := range order {
+		e := entries[ck]
+		result = append(result, e.key+"="+e.val)
+	}
+	return result
 }
 
 func browserSessionName(userID, sessionID string) string {

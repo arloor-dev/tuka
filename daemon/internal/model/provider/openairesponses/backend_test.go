@@ -20,6 +20,49 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
 )
 
+func TestResponsesRequestTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured time.Duration
+		override   time.Duration
+		want       time.Duration
+	}{
+		{name: "default", want: 5 * time.Minute},
+		{name: "configured default", configured: 3 * time.Minute, want: 3 * time.Minute},
+		{name: "request override", configured: 5 * time.Minute, override: 8 * time.Minute, want: 8 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := mustBackend(t, Config{
+				APIKey:         func(context.Context) (string, error) { return "fixture", nil },
+				RequestTimeout: tc.configured,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					deadline, ok := req.Context().Deadline()
+					remaining := time.Until(deadline)
+					if !ok || remaining <= tc.want-time.Second || remaining > tc.want {
+						t.Errorf("HTTP request deadline remaining = %v (set=%t), want %v", remaining, ok, tc.want)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"output\":[]}}\n\n")),
+					}, nil
+				})},
+			})
+			stream, err := backend.Stream(context.Background(), tukemodel.Request{
+				RequestTimeout: tc.override,
+				Messages:       []tukemodel.Message{{Role: "user", Content: "hello"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range stream {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestResponsesTemporaryStatusCarriesRetryPolicy(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Retry-After", "3")

@@ -17,6 +17,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
+	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
 const appName = "tuka"
@@ -63,9 +64,31 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		retention = 10
 	}
 
+	headless := opts.Headless
+	if !headless {
+		if raw := strings.TrimSpace(getenv("TUKA_HEADLESS")); raw != "" {
+			if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
+				headless = parsed
+			}
+		}
+	}
+
 	// Merge model provider credentials (env overrides config.json for dev convenience).
 	dsKey := firstNonEmpty(getenv("DEEPSEEK_API_KEY"), fileCfg.DeepSeek.APIKey)
+	oaAuthMode := localsettings.NormalizeOpenAIAuthMode(fileCfg.OpenAI.AuthMode)
 	oaKey := firstNonEmpty(getenv("OPENAI_API_KEY"), fileCfg.OpenAI.APIKey)
+	oaOAuthEnabled := false
+	if oaAuthMode == localsettings.OpenAIAuthModeChatGPTOAuth {
+		oaKey = ""
+		if !headless {
+			if oauthRec, oauthErr := openaioauth.LoadRecord(openaioauth.DefaultStorePath(absDataDir)); oauthErr == nil {
+				if openaioauth.HasPlanUsageScope(oauthRec.GrantedScopes) &&
+					(strings.TrimSpace(oauthRec.AccessToken) != "" || strings.TrimSpace(oauthRec.RefreshToken) != "") {
+					oaOAuthEnabled = true
+				}
+			}
+		}
+	}
 	grKey := firstNonEmpty(getenv("GROK_API_KEY"), fileCfg.Grok.APIKey)
 	gmKey := firstNonEmpty(getenv("VERTEX_API_KEY"), getenv("GEMINI_API_KEY"), getenv("GOOGLE_API_KEY"), fileCfg.Gemini.APIKey)
 	gmProject := firstNonEmpty(getenv("GOOGLE_CLOUD_PROJECT"), getenv("GCP_PROJECT"), fileCfg.Gemini.Project)
@@ -110,22 +133,43 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		}
 		models = append(models, dsCfg)
 	}
-	if oaKey != "" {
+	if oaOAuthEnabled || oaKey != "" {
 		maxInput := fileCfg.OpenAI.MaxInputTokens
 		if maxInput <= 0 {
 			maxInput = openairesponses.DefaultMaxContextTokens
 		}
+		openaiServerCompaction := fileCfg.OpenAI.ServerCompaction
+		if override, err := strconv.ParseBool(getenv("OPENAI_SERVER_COMPACTION")); err == nil {
+			openaiServerCompaction = override
+		}
+		var compactThreshold int64
+		if openaiServerCompaction {
+			compactThreshold = int64(float64(maxInput) * triggerRatio)
+		}
+		oaModel := firstNonEmpty(getenv("OPENAI_MODEL"), fileCfg.OpenAI.Model, openairesponses.DefaultModel)
+		oaBaseURL := firstNonEmpty(getenv("OPENAI_BASE_URL"), fileCfg.OpenAI.BaseURL, openairesponses.DefaultBaseURL)
+		if oaOAuthEnabled {
+			oaModel = firstNonEmpty(fileCfg.OpenAI.Model, openaioauth.DefaultModel)
+			// Never send ChatGPT OAuth tokens to a third-party proxy BaseURL.
+			oaBaseURL = openairesponses.DefaultBaseURL
+			// Sign in with ChatGPT direct plan route does not support server-side
+			// compaction; always use Tuka's local context compaction instead.
+			openaiServerCompaction = false
+			compactThreshold = 0
+		}
 		models = append(models, harness.ModelConfig{
 			ID:                    harness.ProviderOpenAI,
 			Provider:              harness.ProviderOpenAI,
-			Model:                 firstNonEmpty(getenv("OPENAI_MODEL"), fileCfg.OpenAI.Model, openairesponses.DefaultModel),
+			Model:                 oaModel,
 			APIKey:                oaKey,
-			BaseURL:               firstNonEmpty(getenv("OPENAI_BASE_URL"), fileCfg.OpenAI.BaseURL, openairesponses.DefaultBaseURL),
+			OpenAIOAuth:           oaOAuthEnabled,
+			BaseURL:               oaBaseURL,
 			MaxOutputTokens:       positiveOrDefault32(fileCfg.OpenAI.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
 			MaxInputTokens:        maxInput,
 			TriggerRatio:          triggerRatio,
 			EventRetentionSize:    &retention,
-			EnableLocalCompaction: true,
+			EnableLocalCompaction: !openaiServerCompaction,
+			CompactThreshold:      compactThreshold,
 			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
 			HostedTools:           []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
 		})
@@ -220,14 +264,6 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		}
 	}
 
-	headless := opts.Headless
-	if !headless {
-		if raw := strings.TrimSpace(getenv("TUKA_HEADLESS")); raw != "" {
-			if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
-				headless = parsed
-			}
-		}
-	}
 	var allowedOrigins []string
 	if raw := strings.TrimSpace(getenv("TUKA_ALLOWED_ORIGINS")); raw != "" {
 		for _, item := range strings.Split(raw, ",") {

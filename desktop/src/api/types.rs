@@ -344,6 +344,8 @@ pub struct GlobalEvent {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderView {
     #[serde(default)]
+    pub auth_mode: String,
+    #[serde(default)]
     pub has_api_key: bool,
     #[serde(default)]
     pub api_key_masked: String,
@@ -363,6 +365,8 @@ pub struct ProviderView {
     pub max_input_tokens: i64,
     #[serde(default)]
     pub max_output_tokens: i32,
+    #[serde(default)]
+    pub server_compaction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -438,6 +442,49 @@ pub struct RemoteTokenReveal {
     pub connect_url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAiOAuthStatus {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub plan_usage_granted: bool,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub plan_type: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub needs_reauth: bool,
+    #[serde(default)]
+    pub pending: bool,
+    #[serde(default)]
+    pub flow_id: String,
+    #[serde(default)]
+    pub flow_expires_at: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub restart_required: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StartOpenAiOAuthResponse {
+    #[serde(default)]
+    pub flow_id: String,
+    #[serde(default)]
+    pub authorize_url: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub status: OpenAiOAuthStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicSettings {
@@ -459,6 +506,8 @@ pub struct PublicSettings {
     pub google_ai_studio: ProviderView,
     #[serde(default)]
     pub use_google_ai_studio: bool,
+    #[serde(default, rename = "openAiOAuth")]
+    pub open_ai_oauth: Option<OpenAiOAuthStatus>,
     #[serde(default)]
     pub feishu: FeishuSettingsView,
     #[serde(default)]
@@ -697,6 +746,29 @@ mod tests {
         assert_eq!(settings.google_ai_studio.model, "studio-model");
         assert_eq!(settings.gemini.project, "vertex-project");
         assert_eq!(settings.gemini.model, "vertex-model");
+    }
+
+    #[test]
+    fn public_settings_deserializes_openai_oauth_status() {
+        let settings: PublicSettings = serde_json::from_str(
+            r#"{
+                "openai": {"authMode": "chatgpt_oauth", "model": "gpt-6.2-sol"},
+                "openAiOAuth": {
+                    "connected": true,
+                    "planUsageGranted": true,
+                    "email": "alice@example.com",
+                    "planType": "pro"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.openai.auth_mode, "chatgpt_oauth");
+        assert_eq!(settings.openai.model, "gpt-6.2-sol");
+        let oauth = settings.open_ai_oauth.expect("openAiOAuth should deserialize");
+        assert!(oauth.connected);
+        assert!(oauth.plan_usage_granted);
+        assert_eq!(oauth.email, "alice@example.com");
+        assert_eq!(oauth.plan_type, "pro");
     }
 
     #[test]
