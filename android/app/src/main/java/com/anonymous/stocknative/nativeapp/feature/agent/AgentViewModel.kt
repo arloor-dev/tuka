@@ -2535,6 +2535,33 @@ internal fun mergeIncomingEvent(
                 it[duplicateIndex] = completeResponseEvent(current, incoming)
             }
         }
+        if (!current.partial && !incoming.partial && !incoming.responseId.isNullOrEmpty()) {
+            val completed = incoming.parts.firstOrNull { it.isCompaction && it.status == "completed" }
+            val storedIndex = current.parts.indexOfFirst { it.isCompaction && it.status == "completed" }
+            if (completed != null && storedIndex >= 0) {
+                // Keep the history position; replay links the durable ID to the live attempt.
+                val parts = current.parts.toMutableList()
+                val stored = parts[storedIndex]
+                val liveDetails = completed.result as? JsonObject
+                parts[storedIndex] = stored.copy(
+                    text = stored.text?.takeIf { it.isNotEmpty() } ?: completed.text,
+                    result = if (liveDetails == null) stored.result else {
+                        JsonObject((stored.result as? JsonObject).orEmpty() + liveDetails)
+                    },
+                )
+                return currentEvents.mapIndexedNotNull { index, event ->
+                    when {
+                        index == duplicateIndex -> current.copy(
+                            responseId = incoming.responseId,
+                            invocationId = incoming.invocationId ?: current.invocationId,
+                            parts = parts,
+                        )
+                        event.partial && sameResponse(event, incoming) -> null
+                        else -> event
+                    }
+                }
+            }
+        }
         return currentEvents
     }
 

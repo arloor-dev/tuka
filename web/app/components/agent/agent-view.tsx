@@ -1356,6 +1356,34 @@ export function mergeIncomingEvent(
       next[duplicateIndex] = completeResponseEvent(current, incoming);
       return next;
     }
+    if (!incoming.partial && !current.partial && incoming.responseId) {
+      const completed = incoming.parts.find(
+        (part) => part.type === "compaction" && part.status === "completed"
+      );
+      const stored = current.parts.find(
+        (part) => part.type === "compaction" && part.status === "completed"
+      );
+      if (completed && stored) {
+        // History knows the durable ID; replay also links it to the live attempt.
+        // Keep the history position while retiring the preview for that attempt.
+        const next = [...currentEvents];
+        next[duplicateIndex] = {
+          ...current,
+          responseId: incoming.responseId,
+          invocationId: incoming.invocationId || current.invocationId,
+          parts: current.parts.map((part) =>
+            part === stored
+              ? {
+                  ...stored,
+                  text: stored.text || completed.text,
+                  result: { ...asRecord(stored.result), ...asRecord(completed.result) },
+                }
+              : part
+          ),
+        };
+        return next.filter((event) => !(event.partial && sameResponse(event, incoming)));
+      }
+    }
     return currentEvents;
   }
 

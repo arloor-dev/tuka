@@ -438,6 +438,7 @@ impl SessionViewModel {
         // thinking token suppresses all remaining deltas and the final answer.
         if !event.id.is_empty() {
             if self.seen_event_ids.contains(&event.id) {
+                self.reconcile_stored_compaction(event);
                 return;
             }
             if !event.partial {
@@ -448,12 +449,7 @@ impl SessionViewModel {
         // Stream retry reset: remove ONLY the partial preview with the same responseId.
         if event.reset && event.partial {
             if !event.response_id.is_empty() {
-                if let Some(idx) = self.partial_by_response.remove(&event.response_id) {
-                    if idx < self.turns.len() && self.turns[idx].partial {
-                        self.turns.remove(idx);
-                        self.rebuild_indices();
-                    }
-                }
+                self.drop_partial_response(&event.response_id);
             }
             return;
         }
@@ -476,7 +472,65 @@ impl SessionViewModel {
         }
     }
 
+    fn reconcile_stored_compaction(&mut self, event: &EventView) {
+        if event.partial || event.response_id.is_empty() {
+            return;
+        }
+        let Some(part) = event
+            .parts
+            .iter()
+            .find(|part| part.part_type == "compaction" && part.status == "completed")
+        else {
+            return;
+        };
+        let Some(turn) = self.turns.iter_mut().find(|turn| {
+            turn.event_id == event.id
+                && turn
+                    .compaction
+                    .as_ref()
+                    .is_some_and(|c| c.status == "completed")
+        }) else {
+            return;
+        };
+
+        // Keep the persisted turn in place; replay links it to the live attempt.
+        turn.response_id.clone_from(&event.response_id);
+        if !event.invocation_id.is_empty() {
+            turn.invocation_id.clone_from(&event.invocation_id);
+        }
+        if let Some(stored) = turn.compaction.as_mut() {
+            let live = CompactionStatusItem::from_part(part);
+            if stored.summary.is_empty() {
+                stored.summary = live.summary;
+            }
+            stored.budget_before = live.budget_before.or(stored.budget_before);
+            stored.budget_after = live.budget_after.or(stored.budget_after);
+            stored.event_count = live.event_count.or(stored.event_count);
+        }
+        self.drop_partial_response(&event.response_id);
+    }
+
+    fn drop_partial_response(&mut self, response_id: &str) {
+        if let Some(idx) = self.partial_by_response.remove(response_id)
+            && self.turns.get(idx).is_some_and(|turn| turn.partial)
+        {
+            self.turns.remove(idx);
+            self.rebuild_indices();
+        }
+    }
+
     fn apply_partial(&mut self, event: &EventView) {
+        if !event.response_id.is_empty()
+            && event
+                .parts
+                .iter()
+                .any(|part| part.part_type == "compaction")
+            && self.turns.iter().any(|turn| {
+                !turn.partial && turn.response_id == event.response_id && turn.is_compaction()
+            })
+        {
+            return;
+        }
         let resp_key = response_identity(event);
         if let Some(&idx) = self.partial_by_response.get(&resp_key) {
             if idx < self.turns.len() && self.turns[idx].partial {
@@ -1903,5 +1957,94 @@ mod tests {
         assert_eq!(comp.budget_before, Some(162000));
         assert_eq!(comp.budget_after, Some(24000));
         assert_eq!(comp.event_count, Some(14));
+    }
+
+    #[test]
+    fn replayed_compaction_completion_reconciles_with_history() {
+        let persisted_id = "persisted-compaction";
+        let attempt_id = "compaction:run:1";
+        let mut stored = make_event(
+            persisted_id,
+            "",
+            "stored-invocation",
+            "system",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "compaction".into(),
+                call_id: persisted_id.into(),
+                status: "completed".into(),
+                text: "stored summary".into(),
+                ..text_part("")
+            }],
+        );
+        stored.timestamp = "2026-12-08T15:21:55.694212Z".into();
+        let after = make_event(
+            "after",
+            "after-response",
+            "run",
+            "assistant",
+            false,
+            false,
+            vec![text_part("after compaction")],
+        );
+        let mut vm = SessionViewModel::from_replay(
+            "session".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            true,
+            &[stored.clone(), after],
+        );
+        let mut started = make_event(
+            attempt_id,
+            attempt_id,
+            "run",
+            "system",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "compaction".into(),
+                call_id: attempt_id.into(),
+                status: "compacting".into(),
+                ..text_part("")
+            }],
+        );
+        let mut completed = stored.clone();
+        completed.invocation_id = started.invocation_id.clone();
+        completed.response_id = attempt_id.into();
+        completed.timestamp = "2026-12-08T15:21:55.7304969Z".into();
+        completed.parts[0].call_id = attempt_id.into();
+        completed.parts[0].text.clear();
+        completed.parts[0].result =
+            Some(serde_json::json!({"budgetBefore": 217100, "budgetAfter": 43000}));
+
+        vm.apply_event(&started);
+        vm.apply_event(&completed);
+
+        assert_eq!(
+            vm.turns
+                .iter()
+                .map(|turn| turn.event_id.as_str())
+                .collect::<Vec<_>>(),
+            [persisted_id, "after"]
+        );
+        assert_eq!(vm.turns[0].timestamp, stored.timestamp);
+        let comp = vm.turns[0].compaction.as_ref().unwrap();
+        assert_eq!(comp.status, "completed");
+        assert_eq!(comp.summary, "stored summary");
+        assert_eq!(comp.budget_before, Some(217100));
+        assert_eq!(comp.budget_after, Some(43000));
+        assert_ne!(vm.active_status_label(), "正在压缩上下文…");
+
+        vm.apply_event(&started);
+        assert_eq!(vm.turns.len(), 2);
+        let next_attempt = "compaction:run:2".to_string();
+        started.id = next_attempt.clone();
+        started.response_id = next_attempt.clone();
+        started.parts[0].call_id = next_attempt;
+        vm.apply_event(&started);
+        assert_eq!(vm.turns.len(), 3);
+        assert_eq!(vm.active_status_label(), "正在压缩上下文…");
     }
 }

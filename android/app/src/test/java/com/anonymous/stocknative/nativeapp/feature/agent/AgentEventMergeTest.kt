@@ -2,6 +2,7 @@ package com.anonymous.stocknative.nativeapp.feature.agent
 
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -120,6 +121,70 @@ class AgentEventMergeTest {
         val events = mergeIncomingEvent(listOf(snapshot), stalePartial)
 
         assertEquals(listOf("正式回答"), events.map { it.text })
+    }
+
+    @Test
+    fun `replayed compaction completion reconciles with history`() {
+        val persistedId = "persisted-compaction"
+        val attemptId = "compaction:run:1"
+        val stored = AgentEvent(
+            id = persistedId,
+            invocationId = "stored-invocation",
+            author = "system",
+            timestamp = "2026-12-08T15:21:55.694212Z",
+            parts = listOf(
+                AgentPart(
+                    type = "compaction",
+                    callId = persistedId,
+                    status = "completed",
+                    text = "Stored summary",
+                    result = Json.parseToJsonElement("""{"startTimestamp":"2026-12-08T14:00:00Z"}"""),
+                ),
+            ),
+        )
+        val after = assistantEvent("after", parts = listOf(AgentPart(type = "text", text = "After compaction")))
+        val started = stored.copy(
+            id = attemptId,
+            invocationId = "run",
+            responseId = attemptId,
+            partial = true,
+            parts = listOf(AgentPart(type = "compaction", callId = attemptId, status = "compacting")),
+        )
+        val completed = started.copy(
+            id = persistedId,
+            partial = false,
+            timestamp = "2026-12-08T15:21:55.7304969Z",
+            parts = listOf(
+                started.parts.single().copy(
+                    status = "completed",
+                    result = Json.parseToJsonElement("""{"budgetBefore":217100,"budgetAfter":43000}"""),
+                ),
+            ),
+        )
+
+        val history = normalizePersistedEvents(listOf(stored, after))
+        val events = listOf(started, completed).fold(history, ::mergeIncomingEvent)
+
+        assertEquals(listOf(persistedId, "after"), events.map { it.id })
+        assertEquals(stored.timestamp, events.first().timestamp)
+        val part = events.first().parts.single()
+        assertEquals("completed", part.status)
+        assertEquals("Stored summary", part.text)
+        assertEquals(
+            Json.parseToJsonElement("""{"startTimestamp":"2026-12-08T14:00:00Z","budgetBefore":217100,"budgetAfter":43000}"""),
+            part.result,
+        )
+        assertEquals(events, mergeIncomingEvent(events, started))
+
+        val nextAttemptId = "compaction:run:2"
+        val nextAttempt = started.copy(
+            id = nextAttemptId,
+            responseId = nextAttemptId,
+            parts = listOf(started.parts.single().copy(callId = nextAttemptId)),
+        )
+        val withNextAttempt = mergeIncomingEvent(events, nextAttempt)
+        assertEquals(listOf(persistedId, "after", nextAttemptId), withNextAttempt.map { it.id })
+        assertTrue(withNextAttempt.last().partial)
     }
 
     @Test
