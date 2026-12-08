@@ -22,14 +22,17 @@ import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 
+internal fun createAppJson(): Json = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+    explicitNulls = false
+    coerceInputValues = true
+}
+
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
-    val json: Json = Json {
-        ignoreUnknownKeys = true
-        isLenient = true
-        explicitNulls = false
-    }
+    val json: Json = createAppJson()
 
     val sessionStore = SessionStore()
     val appPreferences = AppPreferences(appContext)

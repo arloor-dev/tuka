@@ -328,7 +328,9 @@ func (r *runRegistry) eventsAfter(userID, sessionID string, cursor uint64) ([]Ev
 	if cursor > uint64(len(run.events)) {
 		cursor = 0
 	}
-	events := append([]EventView(nil), run.events[cursor:]...)
+	remaining := run.events[cursor:]
+	events := make([]EventView, len(remaining))
+	copy(events, remaining)
 	return events, uint64(len(run.events)), true
 }
 

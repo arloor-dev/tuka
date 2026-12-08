@@ -371,8 +371,12 @@ impl ApiClient {
         let resp = self
             .request(
                 Method::GET,
-                &format!("/api/chat/sessions/{session_id}/run_events?cursor={cursor}"),
+                &format!(
+                    "/api/chat/sessions/{}/run_events?cursor={cursor}",
+                    url_encode(session_id)
+                ),
             )
+            .timeout(SESSION_RPC_TIMEOUT)
             .send()
             .await?;
         Self::check_json(resp, None).await

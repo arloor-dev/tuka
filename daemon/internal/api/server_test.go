@@ -1824,7 +1824,7 @@ func TestRunEventsReturnsActivePartialStreamWithCursor(t *testing.T) {
 		NextCursor uint64      `json:"nextCursor"`
 		Running    bool        `json:"running"`
 	}
-	fetch := func(path string) runEventsResponse {
+	fetchRaw := func(path string) (runEventsResponse, string) {
 		t.Helper()
 		request := httptest.NewRequest(http.MethodGet, path, nil)
 		setTestIdentity(request, "owner")
@@ -1837,6 +1837,11 @@ func TestRunEventsReturnsActivePartialStreamWithCursor(t *testing.T) {
 		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 			t.Fatal(err)
 		}
+		return response, recorder.Body.String()
+	}
+	fetch := func(path string) runEventsResponse {
+		t.Helper()
+		response, _ := fetchRaw(path)
 		return response
 	}
 
@@ -1854,9 +1859,12 @@ func TestRunEventsReturnsActivePartialStreamWithCursor(t *testing.T) {
 		t.Fatalf("partial event missing from active stream: %#v", first.Events)
 	}
 
-	second := fetch(fmt.Sprintf("/api/chat/sessions/sess-events-1/run_events?cursor=%d", first.NextCursor))
+	second, secondBody := fetchRaw(fmt.Sprintf("/api/chat/sessions/sess-events-1/run_events?cursor=%d", first.NextCursor))
 	if !second.Running || second.NextCursor != first.NextCursor || len(second.Events) != 0 {
 		t.Fatalf("cursor response = %#v", second)
+	}
+	if !strings.Contains(secondBody, `"events":[]`) {
+		t.Fatalf("empty run_events must serialize as [] instead of null, got %s", secondBody)
 	}
 
 	close(gate)
@@ -1960,6 +1968,10 @@ func TestRunRegistryKeepsPartialAndNonPartialEvents(t *testing.T) {
 	events, cursor, running = registry.eventsAfter("owner", "session", 1)
 	if !running || cursor != 2 || len(events) != 1 || events[0].ID != "final" {
 		t.Fatalf("cursor snapshot events=%#v cursor=%d running=%v", events, cursor, running)
+	}
+	events, cursor, running = registry.eventsAfter("owner", "session", 2)
+	if !running || cursor != 2 || events == nil || len(events) != 0 {
+		t.Fatalf("empty cursor snapshot should be non-nil empty slice: events=%#v cursor=%d running=%v", events, cursor, running)
 	}
 	unregister()
 	if _, _, running := registry.eventsAfter("owner", "session", 0); running {

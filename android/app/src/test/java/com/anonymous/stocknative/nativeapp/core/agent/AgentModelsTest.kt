@@ -1,5 +1,6 @@
 package com.anonymous.stocknative.nativeapp.core.agent
 
+import com.anonymous.stocknative.nativeapp.di.createAppJson
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -182,5 +183,23 @@ class AgentModelsTest {
         assertEquals("早报", response.schedules[0].name)
         assertEquals("每个工作日 08:30", response.schedules[0].scheduleLabel)
         assertEquals("上次成功", agentScheduleStatusLabel(response.schedules[0].lastStatus))
+    }
+
+    @Test
+    fun `app json coerces null events list in run events and session detail`() {
+        val appJson = createAppJson()
+        val runEvents = appJson.decodeFromString<RunEventsResponse>(
+            """{"events":null,"nextCursor":42,"running":true}""",
+        )
+        assertTrue(runEvents.events.isEmpty())
+        assertEquals(42L, runEvents.nextCursor)
+        assertTrue(runEvents.running)
+
+        val detail = appJson.decodeFromString<SessionDetailResponse>(
+            """{"session":{"id":"session-1","title":"对话"},"events":null,"running":true}""",
+        )
+        assertEquals("session-1", detail.session?.id)
+        assertTrue(detail.events.isEmpty())
+        assertTrue(detail.running)
     }
 }

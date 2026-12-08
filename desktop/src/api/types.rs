@@ -157,24 +157,32 @@ pub enum DeleteSessionOutcome {
     NotFound,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
     pub session: SessionSummary,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub events: Vec<EventView>,
     #[serde(default)]
     pub running: bool,
     #[serde(default)]
     pub pending_question: Option<PendingQuestion>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pending_steers: Vec<SteerMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunEventsResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub events: Vec<EventView>,
     #[serde(default, alias = "cursor")]
     pub next_cursor: u64,
@@ -182,7 +190,7 @@ pub struct RunEventsResponse {
     pub running: bool,
     #[serde(default)]
     pub pending_question: Option<PendingQuestion>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pending_steers: Vec<SteerMessage>,
 }
 
@@ -784,6 +792,18 @@ mod tests {
             r#"{"events":[],"nextCursor":42,"running":true}"#,
         )
         .unwrap();
+        assert_eq!(response.next_cursor, 42);
+        assert!(response.running);
+    }
+
+    #[test]
+    fn run_events_response_accepts_null_events_and_steers() {
+        let response: RunEventsResponse = serde_json::from_str(
+            r#"{"events":null,"nextCursor":42,"running":true,"pendingSteers":null}"#,
+        )
+        .unwrap();
+        assert!(response.events.is_empty());
+        assert!(response.pending_steers.is_empty());
         assert_eq!(response.next_cursor, 42);
         assert!(response.running);
     }

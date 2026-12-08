@@ -2467,8 +2467,45 @@ impl TukaApp {
                         consecutive_errors = 0;
                         page
                     }
-                    _ => {
+                    Ok(Err(err)) => {
                         consecutive_errors += 1;
+                        tracing::warn!(
+                            session_id = %session_id,
+                            cursor,
+                            consecutive_errors,
+                            %err,
+                            "get_run_events poll failed"
+                        );
+                        if consecutive_errors >= 4 {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.view_epoch != epoch
+                                    || this.run_stream_gen != stream_gen
+                                    || this.current_vm.session_id != session_id
+                                {
+                                    return;
+                                }
+                                this.current_vm.running = false;
+                                this.running_sessions.remove(&session_id);
+                                this.cancelling_sessions.remove(&session_id);
+                                this.reload_session(session_id.clone(), None, cx);
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        rt.spawn(async { tokio::time::sleep(Duration::from_millis(400)).await })
+                            .await
+                            .ok();
+                        continue;
+                    }
+                    Err(err) => {
+                        consecutive_errors += 1;
+                        tracing::warn!(
+                            session_id = %session_id,
+                            cursor,
+                            consecutive_errors,
+                            %err,
+                            "get_run_events poll task failed"
+                        );
                         if consecutive_errors >= 4 {
                             let _ = this.update(cx, |this, cx| {
                                 if this.view_epoch != epoch
@@ -2503,6 +2540,7 @@ impl TukaApp {
                         {
                             return false;
                         }
+                        let mut changed = reset_preview || !page.events.is_empty();
                         if reset_preview {
                             this.current_vm.drop_partial_previews();
                         }
@@ -2510,19 +2548,31 @@ impl TukaApp {
                             seed_event_image_dimensions(ev, &this.api);
                             this.current_vm.apply_event(ev);
                         }
-                        this.current_vm.running = still_running;
+                        if this.current_vm.running != still_running {
+                            this.current_vm.running = still_running;
+                            changed = true;
+                        }
                         if let Some(pq) = page.pending_question {
-                            this.pending_questions.insert(session_id.clone(), pq);
+                            if this.pending_questions.get(&session_id) != Some(&pq) {
+                                this.pending_questions.insert(session_id.clone(), pq);
+                                changed = true;
+                            }
                         } else if let Some(old) = this.pending_questions.remove(&session_id) {
                             this.question_drafts.remove(&old.request_id);
+                            changed = true;
                         }
                         if pending_steers.is_empty() {
-                            this.pending_steers.remove(&session_id);
-                        } else {
+                            if this.pending_steers.remove(&session_id).is_some() {
+                                changed = true;
+                            }
+                        } else if this.pending_steers.get(&session_id) != Some(&pending_steers) {
                             this.pending_steers
                                 .insert(session_id.clone(), pending_steers);
+                            changed = true;
                         }
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);
