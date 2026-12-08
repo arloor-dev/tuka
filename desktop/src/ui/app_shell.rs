@@ -1,4 +1,4 @@
-use crate::api::client::{ApiClient, MAX_MEDIA_BYTES};
+use crate::api::client::{ApiClient, MAX_MEDIA_BYTES, SessionHttpTiming};
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
@@ -63,7 +63,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 actions!(
     tuka,
@@ -113,6 +113,15 @@ enum TaskFilter {
 pub(crate) struct PendingAttachment {
     media: MediaObject,
     is_image: bool,
+}
+
+#[derive(Default)]
+struct SessionReplayTiming {
+    http: SessionHttpTiming,
+    json_decode: Option<Duration>,
+    replay: Option<Duration>,
+    seed_images: Option<Duration>,
+    finished_at: Option<Instant>,
 }
 
 /// Lightweight UI state preserved across window close-to-tray destruction and reopen.
@@ -648,7 +657,7 @@ impl TukaApp {
                 .update(cx, |s, cx| s.set_value(state.composer_text, window, cx));
         }
         if !state.session_id.is_empty() {
-            self.reload_session(state.session_id, cx);
+            self.reload_session(state.session_id, None, cx);
         }
     }
 
@@ -1675,13 +1684,13 @@ impl TukaApp {
                                     }
                                     if this.current_vm.session_id == sid && !this.session_loading {
                                         this.current_vm.running = false;
-                                        this.reload_session(sid.to_string(), cx);
+                                        this.reload_session(sid.to_string(), None, cx);
                                     }
                                 } else if this.current_vm.session_id == sid
                                     && !this.current_vm.running
                                     && !this.session_loading
                                 {
-                                    this.reload_session(sid.to_string(), cx);
+                                    this.reload_session(sid.to_string(), None, cx);
                                 }
                             }
                             this.refresh_sessions(cx);
@@ -2110,6 +2119,7 @@ impl TukaApp {
     }
 
     fn load_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let load_started_at = Instant::now();
         if self.deleting_sessions.contains(&session_id) {
             return;
         }
@@ -2125,51 +2135,88 @@ impl TukaApp {
         self.viewer_image_cache
             .update(cx, |cache, cx| cache.clear_deferred(cx));
         self.record_nav(NavEntry::Session(session_id.clone()));
-        self.reload_session(session_id, cx);
+        self.reload_session(session_id, Some(load_started_at), cx);
     }
 
-    fn reload_session(&mut self, session_id: String, cx: &mut Context<Self>) {
+    fn reload_session(
+        &mut self,
+        session_id: String,
+        load_started_at: Option<Instant>,
+        cx: &mut Context<Self>,
+    ) {
+        let started_at = load_started_at.unwrap_or_else(Instant::now);
+        let trigger = if load_started_at.is_some() {
+            "navigation"
+        } else {
+            "reload"
+        };
         self.view_epoch += 1;
         let epoch = self.view_epoch;
         self.session_loading = true;
+        let loading_at = Instant::now();
         self.loading_session_id = Some(session_id.clone());
         cx.notify();
         let api = self.api.clone();
         let rt = self.rt.clone();
+        let request_id = format!("{:032x}", rand::random::<u128>());
         let requested_id = session_id.clone();
+        let http_request_id = request_id.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let detail = api.get_session(&session_id).await?;
-                    let primary_root = detail
-                        .session
-                        .workspace_roots
-                        .first()
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    let mut vm = SessionViewModel::from_replay(
-                        detail.session.id.clone(),
-                        detail.session.title.clone(),
-                        detail.session.model.clone(),
-                        detail.session.source.clone(),
-                        detail.running,
-                        &detail.events,
-                    );
-                    vm.workspace_roots = detail.session.workspace_roots.clone();
-                    seed_session_image_dimensions(&detail.events, &vm, primary_root, &api);
-                    Ok::<_, anyhow::Error>((detail, vm))
+                    let mut timing = SessionReplayTiming::default();
+                    let detail = api
+                        .get_session(&session_id, Some((&http_request_id, &mut timing.http)))
+                        .await;
+                    if timing.http.response_bytes.is_some() {
+                        timing.json_decode = timing.http.finished_at.map(|at| at.elapsed());
+                    }
+                    let result = detail.map(|detail| {
+                        let primary_root = detail
+                            .session
+                            .workspace_roots
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let replay_started_at = Instant::now();
+                        let mut vm = SessionViewModel::from_replay(
+                            detail.session.id.clone(),
+                            detail.session.title.clone(),
+                            detail.session.model.clone(),
+                            detail.session.source.clone(),
+                            detail.running,
+                            &detail.events,
+                        );
+                        vm.workspace_roots = detail.session.workspace_roots.clone();
+                        let seed_started_at = Instant::now();
+                        timing.replay = Some(seed_started_at - replay_started_at);
+                        seed_session_image_dimensions(&detail.events, &vm, primary_root, &api);
+                        timing.seed_images = Some(seed_started_at.elapsed());
+                        (detail, vm)
+                    });
+                    timing.finished_at = Some(Instant::now());
+                    (result, timing)
                 })
                 .await;
-            match res {
-                Ok(Ok((detail, vm))) => {
-                    let sid = detail.session.id.clone();
-                    let is_running = detail.running;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.view_epoch != epoch {
-                            return;
-                        }
-                        this.session_loading = false;
-                        this.loading_session_id = None;
+            let (result, timing) = match res {
+                Ok((result, timing)) => (Ok(result), timing),
+                Err(err) => (Err(err), SessionReplayTiming::default()),
+            };
+            let event_count = match &result {
+                Ok(Ok((detail, _))) => Some(detail.events.len()),
+                _ => None,
+            };
+            let apply_started_at = Instant::now();
+            let updated = this.update(cx, |this, cx| {
+                if this.view_epoch != epoch {
+                    return "superseded";
+                }
+                this.session_loading = false;
+                this.loading_session_id = None;
+                match result {
+                    Ok(Ok((detail, vm))) => {
+                        let sid = detail.session.id.clone();
+                        let is_running = detail.running;
                         this.banner_message = None;
                         if this.current_vm.session_id != sid {
                             this.follow_output = true;
@@ -2200,34 +2247,73 @@ impl TukaApp {
                             this.attach_running_session_stream(sid, cx);
                         }
                         cx.notify();
-                    });
-                }
-                Ok(Err(err)) => {
-                    let missing = err.to_string().contains("会话不存在");
-                    let _ = this.update(cx, |this, cx| {
-                        if this.view_epoch != epoch {
-                            return;
-                        }
-                        this.session_loading = false;
-                        this.loading_session_id = None;
-                        if missing {
+                        "applied"
+                    }
+                    Ok(Err(err)) => {
+                        if err.to_string().contains("会话不存在") {
                             this.remove_session_locally(&requested_id, cx);
                             this.refresh_sessions(cx);
                         }
                         this.set_banner(format!("加载会话失败：{err}"), true, cx);
-                    });
-                }
-                Err(err) => {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.view_epoch != epoch {
-                            return;
-                        }
-                        this.session_loading = false;
-                        this.loading_session_id = None;
+                        "request_error"
+                    }
+                    Err(err) => {
                         this.set_banner(format!("加载会话失败：{err}"), true, cx);
-                    });
+                        "task_error"
+                    }
                 }
-            }
+            });
+            let applied_at = Instant::now();
+            let outcome = updated.unwrap_or("view_closed");
+            let total = applied_at - started_at;
+            let finished_unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            rt.spawn_blocking(move || {
+                let http = timing.http;
+                let request_queue_ms = http.started_at.map(|at| (at - loading_at).as_millis());
+                let request_start_ms = http.started_at.map(|at| (at - started_at).as_millis());
+                let request_end_ms = http.finished_at.map(|at| (at - started_at).as_millis());
+                let http_ms = http
+                    .started_at
+                    .zip(http.finished_at)
+                    .map(|(start, end)| (end - start).as_millis());
+                let gpui_queue_ms = timing.finished_at.map(|at| (apply_started_at - at).as_millis());
+                macro_rules! log_session_load {
+                    ($level:expr) => {
+                        tracing::event!(
+                            target: "tuka::session_load",
+                            $level,
+                            request_id,
+                            session_id = requested_id,
+                            trigger,
+                            outcome,
+                            event_count = ?event_count,
+                            finished_unix_ms,
+                            total_ms = total.as_millis(),
+                            set_loading_ms = (loading_at - started_at).as_millis(),
+                            ?request_queue_ms,
+                            ?request_start_ms,
+                            ?request_end_ms,
+                            ?http_ms,
+                            http_status = ?http.status,
+                            response_bytes = ?http.response_bytes,
+                            json_decode_ms = ?timing.json_decode.map(|time| time.as_millis()),
+                            replay_ms = ?timing.replay.map(|time| time.as_millis()),
+                            seed_images_ms = ?timing.seed_images.map(|time| time.as_millis()),
+                            ?gpui_queue_ms,
+                            gpui_update_ms = (applied_at - apply_started_at).as_millis(),
+                            "session_load"
+                        )
+                    };
+                }
+                if total > Duration::from_millis(200) {
+                    log_session_load!(tracing::Level::WARN);
+                } else {
+                    log_session_load!(tracing::Level::INFO);
+                }
+            });
         })
         .detach();
     }
@@ -2274,7 +2360,7 @@ impl TukaApp {
                                 this.current_vm.running = false;
                                 this.running_sessions.remove(&session_id);
                                 this.cancelling_sessions.remove(&session_id);
-                                this.reload_session(session_id.clone(), cx);
+                                this.reload_session(session_id.clone(), None, cx);
                                 cx.notify();
                             });
                             return;
@@ -2331,7 +2417,7 @@ impl TukaApp {
                         this.running_sessions.remove(&session_id);
                         this.cancelling_sessions.remove(&session_id);
                         this.pending_steers.remove(&session_id);
-                        this.reload_session(session_id.clone(), cx);
+                        this.reload_session(session_id.clone(), None, cx);
                         this.refresh_git_status(cx);
                     });
                     return;
@@ -2578,7 +2664,7 @@ impl TukaApp {
                             this.message_queue.remove(&sid, id);
                             this.running_sessions.insert(sid.clone());
                             if this.current_vm.session_id == sid {
-                                this.reload_session(sid.clone(), cx);
+                                this.reload_session(sid.clone(), None, cx);
                             }
                         }
                         RunStreamMessage::Done => done = true,
@@ -2856,7 +2942,7 @@ impl TukaApp {
                                 this.question_drafts.remove(&old.request_id);
                             }
                             if !sid.is_empty() && !this.session_loading {
-                                this.reload_session(sid, cx);
+                                this.reload_session(sid, None, cx);
                             }
                             this.refresh_sessions(cx);
                             this.refresh_git_status(cx);
@@ -2872,7 +2958,7 @@ impl TukaApp {
                                 this.question_drafts.remove(&old.request_id);
                             }
                             if was_cancelled && !sid.is_empty() && !this.session_loading {
-                                this.reload_session(sid, cx);
+                                this.reload_session(sid, None, cx);
                             }
                             this.run_notices.insert(
                                 this.current_vm.session_id.clone(),
@@ -2900,7 +2986,7 @@ impl TukaApp {
                     this.cancelling_sessions.remove(&sid);
                     this.pending_steers.remove(&sid);
                     if !sid.is_empty() && !this.session_loading {
-                        this.reload_session(sid, cx);
+                        this.reload_session(sid, None, cx);
                     }
                     this.refresh_git_status(cx);
                     cx.notify();
@@ -3019,7 +3105,7 @@ impl TukaApp {
                             .ok();
                         let sid_check = sid.clone();
                         let detail = rt
-                            .spawn(async move { api_check.get_session(&sid_check).await })
+                            .spawn(async move { api_check.get_session(&sid_check, None).await })
                             .await;
                         if let Ok(Ok(detail)) = detail {
                             if !detail.running {
@@ -3032,7 +3118,7 @@ impl TukaApp {
                                         this.running_sessions.remove(&sid);
                                         this.cancelling_sessions.remove(&sid);
                                         this.pending_steers.remove(&sid);
-                                        this.reload_session(sid.clone(), cx);
+                                        this.reload_session(sid.clone(), None, cx);
                                         this.run_notices
                                             .insert(sid.clone(), ("任务已停止".into(), true));
                                         cx.notify();

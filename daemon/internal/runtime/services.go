@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/feishuselection"
@@ -140,6 +141,15 @@ type serializedSessionService struct {
 	mu        sync.RWMutex
 }
 
+// SessionGetTimingKey carries optional diagnostics for a single Sessions.Get call.
+type SessionGetTimingKey struct{}
+
+type SessionGetTiming struct {
+	LockWait   time.Duration
+	PoolBefore sql.DBStats
+	PoolAfter  sql.DBStats
+}
+
 func (s *serializedSessionService) Create(ctx context.Context, request *session.CreateRequest) (*session.CreateResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -147,9 +157,22 @@ func (s *serializedSessionService) Create(ctx context.Context, request *session.
 }
 
 func (s *serializedSessionService) Get(ctx context.Context, request *session.GetRequest) (*session.GetResponse, error) {
+	timing, _ := ctx.Value(SessionGetTimingKey{}).(*SessionGetTiming)
+	var lockStarted time.Time
+	if timing != nil {
+		lockStarted = time.Now()
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.next.Get(ctx, request)
+	if timing != nil {
+		timing.LockWait = time.Since(lockStarted)
+		timing.PoolBefore = s.db.Stats()
+	}
+	response, err := s.next.Get(ctx, request)
+	if timing != nil {
+		timing.PoolAfter = s.db.Stats()
+	}
+	return response, err
 }
 
 func (s *serializedSessionService) List(ctx context.Context, request *session.ListRequest) (*session.ListResponse, error) {

@@ -45,6 +45,8 @@ import (
 
 const (
 	defaultUserHeader          = "X-Tuke-User-ID"
+	sessionLoadRequestIDHeader = "X-Tuka-Session-Load-ID"
+	slowSessionLoad            = 200 * time.Millisecond
 	sessionTitleKey            = "title"
 	sessionModelKey            = "modelProvider"
 	sessionSourceKey           = "source"
@@ -763,18 +765,67 @@ func (s *Server) sessionModel(value session.Session) string {
 }
 
 func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
+	startedAt := time.Now()
+	sessionID := request.PathValue("sessionID")
+	requestID := request.Header.Get(sessionLoadRequestIDHeader)
+	ctx := request.Context()
+	var storedSessionTime, projectionTime, payloadTime, responseTime time.Duration
+	var storedEvents, projectedEvents int
+	outcome := "invalid_user"
+	if safeIdentity.MatchString(requestID) {
+		var timing tukeruntime.SessionGetTiming
+		ctx = context.WithValue(ctx, tukeruntime.SessionGetTimingKey{}, &timing)
+		defer func() {
+			total := time.Since(startedAt)
+			level := slog.LevelInfo
+			if total > slowSessionLoad {
+				level = slog.LevelWarn
+			}
+			attrs := []slog.Attr{
+				slog.String("request_id", requestID),
+				slog.String("session_id", sessionID),
+				slog.String("outcome", outcome),
+				slog.Time("handler_started_at", startedAt),
+				slog.Int64("total_ms", total.Milliseconds()),
+				slog.Int64("stored_session_ms", storedSessionTime.Milliseconds()),
+				slog.Int("stored_events", storedEvents),
+				slog.Int64("projection_ms", projectionTime.Milliseconds()),
+				slog.Int("projected_events", projectedEvents),
+				slog.Int64("payload_ms", payloadTime.Milliseconds()),
+				slog.Int64("response_write_ms", responseTime.Milliseconds()),
+			}
+			if timing.PoolBefore.MaxOpenConnections > 0 {
+				attrs = append(attrs,
+					slog.Int64("session_lock_wait_ms", timing.LockWait.Milliseconds()),
+					slog.Int("sqlite_pool_in_use_at_get_start", timing.PoolBefore.InUse),
+					slog.Int64("sqlite_pool_wait_count_delta", timing.PoolAfter.WaitCount-timing.PoolBefore.WaitCount),
+					slog.Int64("sqlite_pool_wait_ms_delta", (timing.PoolAfter.WaitDuration-timing.PoolBefore.WaitDuration).Milliseconds()),
+				)
+			}
+			s.cfg.Logger.LogAttrs(ctx, level, "session_detail", attrs...)
+		}()
+	}
+	writeStarted := time.Now()
 	userID, ok := s.userID(w, request)
 	if !ok {
+		responseTime = time.Since(writeStarted)
 		return
 	}
-	stored, err := s.storedSession(request.Context(), userID, request.PathValue("sessionID"))
+	lookupStarted := time.Now()
+	stored, err := s.storedSession(ctx, userID, sessionID)
+	storedSessionTime = time.Since(lookupStarted)
 	if err != nil {
+		outcome = "lookup_error"
+		writeStarted = time.Now()
 		s.writeSessionLookupError(w, "get session", err)
+		responseTime = time.Since(writeStarted)
 		return
 	}
+	projectionStarted := time.Now()
 	projection := s.projector()
 	projection.restoreHostedSearches = true
-	events := make([]EventView, 0, stored.Events().Len())
+	storedEvents = stored.Events().Len()
+	events := make([]EventView, 0, storedEvents)
 	for event := range stored.Events().All() {
 		if isInternalEvent(event) {
 			continue
@@ -784,6 +835,9 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			events = append(events, view)
 		}
 	}
+	projectionTime = time.Since(projectionStarted)
+	projectedEvents = len(events)
+	payloadStarted := time.Now()
 	summary := sessionSummary(stored)
 	summary.Model = s.sessionModel(stored)
 	payload := map[string]any{
@@ -801,7 +855,11 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			payload["pendingSteers"] = pendingSteers
 		}
 	}
+	writeStarted = time.Now()
+	payloadTime = writeStarted.Sub(payloadStarted)
 	writeJSON(w, http.StatusOK, payload)
+	responseTime = time.Since(writeStarted)
+	outcome = "ok"
 }
 
 // getRunEvents exposes a cursor-based snapshot of the active Runner stream.

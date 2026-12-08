@@ -12,6 +12,7 @@ import (
 	"image"
 	"image/png"
 	"iter"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -1535,6 +1536,78 @@ func TestMissingSessionIsNotFound(t *testing.T) {
 		server.cfg.Sessions = services.Sessions
 		assertMissing(t, server)
 	})
+}
+
+func TestSessionDetailLogsSQLitePoolWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	services, err := runtime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "session-timing.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	if _, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuke", UserID: "owner", SessionID: "timed-session",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	server, _ := testServer(t, func(config *Config) {
+		config.Sessions = services.Sessions
+		config.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	})
+	conn, err := services.DB().Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	waitCount := services.DB().Stats().WaitCount
+	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/chat/sessions/timed-session", nil)
+	setTestIdentity(request, "owner")
+	request.Header.Set(sessionLoadRequestIDHeader, "desktop-request")
+	recorder := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.ServeHTTP(recorder, request)
+	}()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for services.DB().Stats().WaitCount == waitCount {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			t.Fatal("session request never waited for the held SQLite connection")
+		}
+	}
+	time.Sleep(slowSessionLoad)
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("session request did not finish after releasing the SQLite connection")
+	}
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var summary map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &summary); err != nil {
+		t.Fatalf("expected one JSON log line: %v, logs=%s", err, logs.String())
+	}
+	for field, want := range map[string]any{
+		"msg": "session_detail", "level": "WARN", "request_id": "desktop-request",
+		"session_id": "timed-session", "outcome": "ok", "stored_events": float64(0),
+		"sqlite_pool_in_use_at_get_start": float64(1), "sqlite_pool_wait_count_delta": float64(1),
+	} {
+		if summary[field] != want {
+			t.Errorf("%s = %v, want %v", field, summary[field], want)
+		}
+	}
+	if wait, _ := summary["sqlite_pool_wait_ms_delta"].(float64); wait < float64(slowSessionLoad.Milliseconds()) {
+		t.Errorf("SQLite pool wait was not recorded: %s", logs.String())
+	}
 }
 
 func TestSessionDatabaseFailuresAreNotReportedAsMissing(t *testing.T) {

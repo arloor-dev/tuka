@@ -529,12 +529,42 @@ fn spawn_sidecar_watchdog(
 }
 
 fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let tracing = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    #[cfg(target_os = "macos")]
+    let tracing = {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt as _};
+
+        let log_dir = instance::resolve_data_dir().join("logs");
+        let log_file = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&log_dir)
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(log_dir.join("desktop.log"))
+            });
+        let writer = match log_file {
+            Ok(file) => BoxMakeWriter::new(
+                std::io::stdout.and(
+                    std::sync::Mutex::new(file)
+                        .with_filter(|metadata| metadata.target() == "tuka::session_load"),
+                ),
+            ),
+            Err(err) => {
+                eprintln!("could not open desktop session log: {err}");
+                BoxMakeWriter::new(std::io::stdout)
+            }
+        };
+        tracing.with_ansi(false).with_writer(writer)
+    };
+    tracing.init();
 
     let start_hidden = autostart::is_autostart_launch();
     let single_instance_dir =
