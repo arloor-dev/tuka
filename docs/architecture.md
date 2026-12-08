@@ -62,14 +62,18 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 
 | Provider | 协议 / 接入方式 | 特色能力 |
 | :--- | :--- | :--- |
-| **OpenAI** | Responses API | 支持自定义 `BaseURL`、高思考级别、上下文自动压缩 |
+| **OpenAI** | Responses API（API Key 或 Sign in with ChatGPT OAuth） | 支持自定义 `BaseURL`（OAuth 锁定官方端点）、高思考级别、上下文自动压缩、Prompt Cache 诊断 |
 | **DeepSeek** | Responses 兼容接口 | 支持独立配置 `VisionModel` 处理多模态图片理解，自动桥接联网搜索模型 |
 | **Grok (xAI)** | Responses API | 内置原生 Hosted Web Search，支持高上下文预算 |
 | **Google Gemini** | Vertex AI（API Key / GCP ADC / 服务账号 JSON）或 Google AI Studio | 支持 Thought Signatures 保留、原生 Web Search、超大上下文窗口 |
 
 - **专用桥接通道**包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、长期记忆提炼（`ThinkingMedium`）、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。上下文压缩使用独立派生通道，继承主模型及其思考强度，`HostedTools` 为空，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成、图像检查等辅助任务。
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
-- **本地上下文压缩（Compaction）**采用 ADK 尾留压缩策略（默认 `triggerRatio = 0.80`、`eventRetentionSize = 10`），自动压缩早期上下文并保留最近事件。用于工程交接的自定义 `Summarizer` 跳过 `Thought`，完整保留前序压缩摘要（`seed`），并从中间截断超长工具字段以保留首尾。OpenAI 可通过 `openai.serverCompaction` 或环境变量 `OPENAI_SERVER_COMPACTION` 切换到 Responses API 原生服务端压缩。环境变量优先于配置文件，开启后停用本地压缩，服务端阈值按输入 Token 预算乘以 `triggerRatio` 计算。
+- **本地上下文压缩（Compaction）**采用 ADK 尾留压缩策略（默认 `triggerRatio = 0.80`、`eventRetentionSize = 10`），自动压缩早期上下文并保留最近事件。用于工程交接的自定义 `Summarizer` 跳过 `Thought`，完整保留前序压缩摘要（`seed`），并从中间截断超长工具字段以保留首尾。OpenAI 可通过 `openai.serverCompaction` 或环境变量 `OPENAI_SERVER_COMPACTION` 切换到 Responses API 原生服务端压缩。环境变量优先于配置文件，开启后停用本地压缩，服务端阈值按输入 Token 预算乘以 `triggerRatio` 计算（Sign in with ChatGPT OAuth 模式强制使用本地压缩）。
+- **OpenAI Prompt Cache 与 Sign in with ChatGPT（SIWC）路由约定**：
+  - **系统提示词位置（GPT-6.2 差异）**：GPT-6.1 及以前版本将 Responses API 顶层 `instructions` 拼在前缀，可正常参与 Prompt Cache；但从 **GPT-6.2（如 `gpt-6.2-sol`）** 起，顶层 `instructions` 被服务端追加到 `input` 尾部且**永远不进缓存**，每轮均按全价未缓存输入计费。因此 `OpenAIOAuthProfile`（`daemon/internal/model/provider/openairesponses/backend.go`）统一将所有 `system` 消息（含开头与轮中）映射为 `input` 中的 `role: "developer"` 消息，不再抽到顶层 `instructions`。
+  - **缓存路由粘性（`prompt_cache_key` vs `session_id` 请求头）**：标准 OpenAI API Key 通道通过请求体 `prompt_cache_key` 做缓存亲和路由与隔离统计；而 Sign in with ChatGPT（`chatgpt.tokens.use.direct`）虽然同样请求 `https://api.openai.com/v1/responses`，底层实际经 Codex 后端调度（响应头返回 `x-codex-*`），其节点亲和路由依赖 **HTTP 请求头 `session_id`**。若仅传请求体 `prompt_cache_key` 而不带 `session_id` 头，多轮请求会被打散到不同推理节点导致缓存命中率退化（实测对照组 0% vs 带 `session_id` + `developer` 达 97%+）。因此 `OpenAIOAuthProfile` 会将稳定的 `PromptCacheKey` 同步写入 `session_id` HTTP 请求头（DeepSeek / Grok 不发送该头）。
+  - **Prompt Cache 诊断开关**：可通过环境变量 `OPENAI_PROMPT_CACHE_DIAGNOSTICS=true` 开启自动对比诊断；`openairesponses.Backend` 会按 `PromptCacheKey` 追踪上一轮 `response_id`，并在后续请求中仅发送 `prompt_cache_options.comparison_response_id`（刻意省略 `mode`/`ttl`，因 `gpt-6.2-sol` 会以 HTTP 400 拒绝这两个字段）。服务端返回的 `prompt_cache_diagnostics` 会输出结构化日志（`cache_miss` 打 `Warn`）并持久化到事件 `custom_metadata["tuke.prompt_cache.diagnostics"]`。注：SIWC 路径强制 `store=false`，服务端当前返回 `unavailable`；标准 API Key 且 `store=true` 时可返回具体的 `cache_hit` / `cache_miss` 及 `reason`。
 - **可选可观测性（Telemetry）**：支持通过环境变量或 `config.json` 的 `telemetry` 字段开启 OpenTelemetry / APMPlus OTLP 上报，记录 LLM Span 与 Token 指标。
 
 ---
