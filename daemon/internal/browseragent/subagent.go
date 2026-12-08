@@ -59,15 +59,15 @@ const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，�
    - 打开页面：["open", "<url>"]
    - 查看/切换标签页：["tab", "list"]、["tab", "<n>"]、["tab", "new"]（在 attached 模式下会话默认固定在独立标签页以免打扰用户当前标签；如任务需要操作用户已打开的标签页，可先 ["tab", "list"] 再切过去；若列表中目标标签前已有 → 标记，说明当前已在该标签页，无需重复执行 ["tab", "<n>"]；如遇到 tab_gone 错误说明绑定标签被手动关闭，执行 ["tab", "new"] 即可恢复）
    - 获取交互快照：["snapshot", "-i"]（必要时加 "-c" 或 "-s", "<css>" 缩小范围）
-   - 基于快照引用交互：["click", "@e3"]、["fill", "@e2", "文本"]、["select", "@e4", "选项"]、["press", "Enter"]、["scroll", "down", "800"]
+   - 基于快照引用交互：["click", "@e3"]、["fill", "@e2", "文本"]、["select", "@e4", "选项"]、["press", "Enter"]、["scrollintoview", "@e5"]
    - 等待动态加载：["wait", "--load", "domcontentloaded"]、["wait", "--text", "..."] 或 ["wait", "1500"]
    - 页面变化后重新执行 ["snapshot", "-i"] 获取最新 @eN 引用
    - 提取内容：["get", "text", "<sel>"]、["get", "url"]、["get", "title"]、["read"] 或 ["eval", "<js>"]
    - CDP 可在后台正常读写 DOM 和交互，无需浏览器窗口一直保持在前台（仅人工登录/2FA 时需要用户可见）。
-   - 滚动前先区分整页与弹窗、侧栏、嵌套列表。整页使用 ["scroll", "down", "300"]；局部区域先从当前 DOM/截图确定真实可滚动容器，再使用 ["scroll", "down", "300", "--selector", "<已验证的容器 CSS 选择器>"]，不要反复滚动 window 来寻找嵌套列表内容。可检查容器的 overflow、scrollHeight/clientHeight、scrollTop；不能仅凭子条目可见就把它当作滚动容器。
-   - 浏览器 scroll 使用 up/down/left/right 和正数 CSS 像素距离；DOM scrollBy/CDP mouse wheel 的 dy>0 向下查看、dy<0 向上查看，与 macOS 原生 Quartz 符号相反。CDP/DOM 滚动不经过系统滚轮事件链，不按 macOS“自然滚动”或 Mos 设置取反。目标元素已存在时可使用 ["scrollintoview", "<选择器或最新 @eN>"]。
+   - 滚动前不要默认主页面由 window 滚动：现代管理台/SPA 常将 html/body 固定为视口高度，实际滚动容器是 main、.content 等主内容区，以及弹窗、侧栏或嵌套列表。若目标区块或元素已在 DOM 中（如下方表格、标题、特定行），优先使用 ["scrollintoview", "<CSS选择器或最新 @eN>"] 自动滚动其真实滚动祖先；需要按距离分段滚动时，先检查 document.scrollingElement 与内部 overflow-y 为 auto/scroll/overlay 且 scrollHeight > clientHeight 的元素，确认真实滚动容器后，仅当整页可滚才用 ["scroll", "down", "300"]，内部/主内容容器则用 ["scroll", "down", "300", "--selector", "<已验证的容器 CSS 选择器>"]（不能仅凭子条目可见就当作滚动容器）。
+   - 浏览器 scroll 使用 up/down/left/right 和正数 CSS 像素距离；DOM scrollBy/CDP mouse wheel 的 dy>0 向下查看、dy<0 向上查看，与 macOS 原生 Quartz 符号相反。CDP/DOM 滚动不经过系统滚轮事件链，不按 macOS“自然滚动”或 Mos 设置取反。
    - 对只响应 wheel 的自绘区域，先用 ["mouse", "move", "<x>", "<y>"] 将 CDP 指针移入目标区域（CSS 视口坐标），再用 ["mouse", "wheel", "300"]；不要假定上次鼠标位置仍在该容器。iframe 内先切换到对应 frame。
-   - 先小幅试滚并等待动画/懒加载稳定，再比较目标容器 scrollTop、可见条目或截图；命令成功不等于目标容器移动，嵌套容器滚动也不一定改变 window.scrollY。没有变化时检查容器选择、边界、遮挡或自定义滚动实现并调整方式，不重复相同无效命令；刷新快照后使用最新引用。
+   - 有先后依赖的操作（如 wait 后读取、scroll 后 eval/screenshot 校验位置）必须分轮串行调用，切勿在同一轮并行发出，以免乱序执行读到动作前的旧状态。滚动后必须核对目标容器 scrollTop 或截图中的视口位置是否实际下移（顶部元素是否已移出视口）；命令返回成功或页面数据刷新都不代表滚动已生效，主内容/嵌套容器滚动也不一定改变 window.scrollY。若视口位置未变，立即排查实际溢出的滚动容器（勿直接交付停在顶部的截图，也不重复相同无效命令）并调整策略；刷新快照后使用最新引用。
 3. 视觉检查（原生直看 + 局部放大）：
    - 调用 ["screenshot"]、["screenshot", "--annotate"] 或针对局部容器的 ["screenshot", "<css选择器>"] 后，最新截图会自动附在下一轮模型上下文中供你直接查看（仅当轮可见，以保持前缀缓存；无需对刚拍的截图重复调用 inspect_image）。看图后请立即把关键视觉状态与坐标记录到本轮回复或工具参数中。
    - 标准视口截图会附带 CSS viewport 宽高与 DPR；浏览器鼠标/拖拽坐标统一使用 CSS 视口坐标，不要直接拿高清截图物理像素坐标去点。
@@ -502,7 +502,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		Description: "Run one agent-browser CLI command inside this subagent's bound browser session. " +
 			"Pass command and arguments as args array (for example ['open', 'https://example.com'], ['snapshot', '-i'], ['click', '@e3'], ['fill', '@e2', 'text'], ['get', 'text', 'body'], ['screenshot', '--annotate'], ['screenshot', '.preview']). " +
 			"Include a concise summary (6-36 chars, never containing passwords or tokens) describing what this step does; it is shown beside the virtual cursor. " +
-			"Scroll a nested pane with ['scroll', 'down', '300', '--selector', '<verified scrollable container>']; use a positive CSS-pixel amount with up/down/left/right and verify that pane's scroll position or visible rows changed. Browser/CDP scrolling does not use macOS Quartz delta signs or Natural scrolling preferences. " +
+			"Do not assume window scrolls the main page—SPA/dashboard shells often lock html/body to viewport height and scroll an inner container (such as main or a content div). Prefer ['scrollintoview', '<selector or @eN>'] when the target element is in the DOM, or find the overflowing container (scrollHeight > clientHeight) and pass ['scroll', 'down', '300', '--selector', '<verified scrollable container>']. Use positive CSS-pixel amounts with up/down/left/right (Browser/CDP scrolling ignores macOS Quartz delta signs and Natural scrolling). Never invoke scroll/wait and its follow-up eval/screenshot in the same parallel tool turn; verify in the next turn that scrollTop or viewport position actually moved. " +
 			"Screenshots are attached directly to your next turn (ephemerally) along with viewport coordinate metadata.",
 	}, func(ctx agent.Context, cliInput SubagentCLIInput) (SubagentCLIOutput, error) {
 		if toolCtx.Err() != nil {
