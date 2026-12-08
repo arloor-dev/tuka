@@ -24,16 +24,17 @@ import (
 )
 
 type configuredModelStack struct {
-	ModelName       string
-	LLM             *adkbridge.Bridge
-	CompactionLLM   adkmodel.LLM
-	AuxiliaryLLM    adkmodel.LLM
-	MemoryLLM       adkmodel.LLM
-	SearchLLM       adkmodel.LLM
-	SubagentLLM     adkmodel.LLM
-	WebSearchModel  string
-	MaxOutputTokens int32
-	Compaction      *compaction.Config
+	EnableApplyPatch bool
+	ModelName        string
+	LLM              *adkbridge.Bridge
+	CompactionLLM    adkmodel.LLM
+	AuxiliaryLLM     adkmodel.LLM
+	MemoryLLM        adkmodel.LLM
+	SearchLLM        adkmodel.LLM
+	SubagentLLM      adkmodel.LLM
+	WebSearchModel   string
+	MaxOutputTokens  int32
+	Compaction       *compaction.Config
 }
 
 func buildModelStack(
@@ -231,7 +232,8 @@ func buildModelStack(
 		mainLLM.CompactionThreshold = compactionCfg.TokenThreshold
 	}
 	return configuredModelStack{
-		ModelName: modelName, LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
+		EnableApplyPatch: modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth,
+		ModelName:        modelName, LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
 		SearchLLM: searchLLM, SubagentLLM: subagentLLM, WebSearchModel: modelCfg.WebSearchModel,
 		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg, CompactionLLM: compactionLLM,
 	}, nil

@@ -2,8 +2,8 @@ package tools
 
 import adktool "google.golang.org/adk/v2/tool"
 
-// NewFileTools constructs the complete Kimi-compatible text-file toolset in a
-// deterministic order. Images and videos are rejected rather than decoded as text.
+// NewFileTools constructs the text-file toolset in a deterministic order.
+// The optional Codex patch tool shares the other tools' file service.
 func NewFileTools(cfg FileServiceConfig) ([]adktool.Tool, error) {
 	service, err := NewFileService(cfg)
 	if err != nil {
@@ -15,6 +15,9 @@ func NewFileTools(cfg FileServiceConfig) ([]adktool.Tool, error) {
 		newEditTool,
 		newGrepTool,
 		newGlobTool,
+	}
+	if cfg.EnableApplyPatch {
+		constructors = append(constructors, newApplyPatchTool)
 	}
 	result := make([]adktool.Tool, 0, len(constructors))
 	for _, constructor := range constructors {

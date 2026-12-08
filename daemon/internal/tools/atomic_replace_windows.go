@@ -4,7 +4,7 @@ package tools
 
 import "golang.org/x/sys/windows"
 
-func replaceFile(source, destination string) error {
+func publishFile(source, destination string, overwrite bool) error {
 	sourcePath, err := windows.UTF16PtrFromString(source)
 	if err != nil {
 		return err
@@ -13,11 +13,11 @@ func replaceFile(source, destination string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(
-		sourcePath,
-		destinationPath,
-		windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH,
-	)
+	flags := uint32(windows.MOVEFILE_WRITE_THROUGH)
+	if overwrite {
+		flags |= windows.MOVEFILE_REPLACE_EXISTING
+	}
+	return windows.MoveFileEx(sourcePath, destinationPath, flags)
 }
 
 // MoveFileEx with MOVEFILE_WRITE_THROUGH flushes the replacement before it

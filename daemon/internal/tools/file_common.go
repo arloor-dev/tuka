@@ -29,6 +29,7 @@ const (
 // tools. Relative paths are rooted at WorkingDirectory. Explicit absolute
 // paths remain available, matching Kimi Code, except for DeniedDirectories.
 type FileServiceConfig struct {
+	EnableApplyPatch  bool
 	WorkingDirectory  string
 	DeniedDirectories []string
 	RipgrepExecutable string

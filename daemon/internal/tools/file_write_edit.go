@@ -223,7 +223,11 @@ func (s *FileService) Edit(ctx context.Context, input EditInput) (EditOutput, er
 	}, nil
 }
 
-func atomicReplaceFile(path string, content []byte, mode os.FileMode) (returnErr error) {
+func atomicReplaceFile(path string, content []byte, mode os.FileMode) error {
+	return atomicWriteFile(path, content, mode, true)
+}
+
+func atomicWriteFile(path string, content []byte, mode os.FileMode, overwrite bool) error {
 	directory := filepath.Dir(path)
 	temporary, err := os.CreateTemp(directory, "."+filepath.Base(path)+".edit-*")
 	if err != nil {
@@ -232,9 +236,7 @@ func atomicReplaceFile(path string, content []byte, mode os.FileMode) (returnErr
 	temporaryPath := temporary.Name()
 	defer func() {
 		_ = temporary.Close()
-		if returnErr != nil {
-			_ = os.Remove(temporaryPath)
-		}
+		_ = os.Remove(temporaryPath)
 	}()
 	if err := temporary.Chmod(mode); err != nil {
 		return err
@@ -252,13 +254,10 @@ func atomicReplaceFile(path string, content []byte, mode os.FileMode) (returnErr
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	if err := replaceFile(temporaryPath, path); err != nil {
+	if err := publishFile(temporaryPath, path, overwrite); err != nil {
 		return err
 	}
-	if err := syncDirectory(directory); err != nil {
-		return err
-	}
-	return nil
+	return syncDirectory(directory)
 }
 
 func modelTextView(raw string) (string, string) {

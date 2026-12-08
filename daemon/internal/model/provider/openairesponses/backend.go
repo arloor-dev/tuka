@@ -5,6 +5,7 @@ package openairesponses
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -97,6 +98,7 @@ type ProviderProfile struct {
 	OmitReasoningStatusReplay      bool
 	SupportsXSearch                bool
 	SupportsCodeInterpreter        bool
+	SupportsCodexApplyPatch        bool
 }
 
 func openAIProfile() ProviderProfile {
@@ -127,6 +129,7 @@ func OpenAIOAuthProfile() ProviderProfile {
 	p.OmitTemperature = true
 	p.SystemAsDeveloper = true
 	p.PromptCacheSessionHeader = true
+	p.SupportsCodexApplyPatch = true
 	return p
 }
 
@@ -448,7 +451,11 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			}
 		}
 		response.Body = &boundedReadCloser{source: response.Body, remaining: b.cfg.MaxBody}
-		return b.decode(requestCtx, cancel, response, key, req.PromptCacheKey, comparisonResponseID, b.cfg.CompactThreshold <= 0 && req.Continuation.ProviderResponseID == ""), nil
+		allowApplyPatch := b.profile.SupportsCodexApplyPatch && slices.ContainsFunc(req.Tools, func(tool tukemodel.ToolDefinition) bool {
+			return tool.Name == codexApplyPatchName
+		})
+		return b.decode(requestCtx, cancel, response, key, req.PromptCacheKey, comparisonResponseID,
+			b.cfg.CompactThreshold <= 0 && req.Continuation.ProviderResponseID == "", allowApplyPatch), nil
 	}
 }
 
@@ -552,10 +559,24 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 			return responses.ResponseNewParams{}, err
 		}
 	}
+	var patchCallIDs map[string]bool
+	if b.profile.SupportsCodexApplyPatch {
+		patchCallIDs = make(map[string]bool)
+	}
 	for _, message := range messages {
 		items, err := b.responseInputItems(ctx, message)
 		if err != nil {
 			return responses.ResponseNewParams{}, err
+		}
+		if patchCallIDs != nil {
+			for i, item := range items {
+				if item.OfCustomToolCall != nil && item.OfCustomToolCall.Name == codexApplyPatchName {
+					patchCallIDs[item.OfCustomToolCall.CallID] = true
+				}
+				if item.OfFunctionCallOutput != nil && patchCallIDs[message.ToolCallID] {
+					items[i] = responses.ResponseInputItemParamOfCustomToolCallOutput(message.ToolCallID, message.Content)
+				}
+			}
 		}
 		wire.Input.OfInputItemList = append(wire.Input.OfInputItemList, items...)
 	}
@@ -631,6 +652,16 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 		}
 	}
 	for _, tool := range req.Tools {
+		if b.profile.ID == "openai" && tool.Name == codexApplyPatchName {
+			if b.profile.SupportsCodexApplyPatch {
+				custom := responses.ToolParamOfCustom(tool.Name)
+				custom.OfCustom.Description = openai.String(codexApplyPatchDescription)
+				custom.OfCustom.Format = shared.CustomToolInputFormatParamOfGrammar(strings.ReplaceAll(codexApplyPatchGrammar, "\r\n", "\n"), "lark")
+				wire.Tools = append(wire.Tools, custom)
+			}
+			// The reserved tool is not advertised as a JSON function in API-key mode.
+			continue
+		}
 		if tool.Name == "" || !json.Valid(tool.Parameters) {
 			return responses.ResponseNewParams{}, contracts.E(contracts.ErrInvalidArgument, b.profile.DisplayName+" tool name and valid JSON schema are required", nil)
 		}
@@ -882,6 +913,13 @@ func (b *Backend) responseInputItems(ctx context.Context, message tukemodel.Mess
 			if call.ID == "" || call.Name == "" || !json.Valid(call.Arguments) {
 				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" function call replay", nil)
 			}
+			if b.profile.SupportsCodexApplyPatch && call.Name == codexApplyPatchName {
+				var args codexApplyPatchArgs
+				if err := json.Unmarshal(call.Arguments, &args); err == nil && args.Patch != nil {
+					items = append(items, responses.ResponseInputItemParamOfCustomToolCall(call.ID, *args.Patch, call.Name))
+					continue
+				}
+			}
 			items = append(items, responses.ResponseInputItemParamOfFunctionCall(string(call.Arguments), call.ID, call.Name))
 		}
 	case "tool":
@@ -1116,12 +1154,29 @@ type hostedCustomTool struct {
 	name string
 }
 
+const (
+	codexApplyPatchName        = "apply_patch"
+	codexApplyPatchDescription = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON."
+)
+
+// Codex's single-environment grammar, copied from openai/codex at
+// c7a95f84b389d64bce0cc6dbd2d893fd5a0577c3 (codex-rs/core/src/tools/handlers/apply_patch.lark).
+// Keep the grammar verbatim, including its trailing newline. See apply_patch.LICENSE.
+//
+//go:embed apply_patch.lark
+var codexApplyPatchGrammar string
+
+type codexApplyPatchArgs struct {
+	Patch *string `json:"patch"`
+}
+
 type toolAccumulator struct {
-	id    string
-	name  string
-	args  strings.Builder
-	start bool
-	ended bool
+	customPatch bool
+	id          string
+	name        string
+	args        strings.Builder
+	start       bool
+	ended       bool
 }
 
 type completedToolCall struct {
@@ -1281,7 +1336,7 @@ func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukem
 	return result, invalid
 }
 
-func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount bool) tukemodel.EventStream {
+func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount, allowApplyPatch bool) tukemodel.EventStream {
 	return func(yield func(tukemodel.StreamEvent, error) bool) {
 		defer cancel()
 		provider := b.profile.DisplayName
@@ -1349,6 +1404,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				Type: tukemodel.EventResponseStart, ResponseID: resp.ID, Model: string(resp.Model), RawType: "response.created",
 			}, nil)
 		}
+		isPatchCall := func(item responses.ResponseOutputItemUnion) bool {
+			return allowApplyPatch && item.Type == "custom_tool_call" && item.Name == codexApplyPatchName
+		}
 		ranHostedTool := false
 		captureItem := func(index int, item responses.ResponseOutputItemUnion) (responses.ResponseOutputItemUnion, error) {
 			raw := json.RawMessage(item.RawJSON())
@@ -1361,9 +1419,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			case "message", "reasoning", "function_call":
 			default:
 				// Unknown output is not evidence of a clean initial prompt.
-				ranHostedTool = true
+				ranHostedTool = ranHostedTool || !isPatchCall(item)
 			}
-			if item.Type == "custom_tool_call" && (!b.profile.SupportsXSearch || !isHostedCustomCall) {
+			if item.Type == "custom_tool_call" && !isPatchCall(item) && (!b.profile.SupportsXSearch || !isHostedCustomCall) {
 				return item, fmt.Errorf("unsupported %s custom tool call %q", provider, item.Name)
 			}
 			if item.Type == "x_search_call" && !b.profile.SupportsXSearch {
@@ -1495,6 +1553,13 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				acc.args.WriteString(item.Arguments.OfString)
 			}
 			arguments := json.RawMessage(acc.args.String())
+			if isPatchCall(item) || acc.customPatch {
+				patch := acc.args.String()
+				if item.Input != "" {
+					patch = item.Input
+				}
+				arguments, _ = json.Marshal(codexApplyPatchArgs{Patch: &patch})
+			}
 			if acc.id == "" || acc.name == "" || !json.Valid(arguments) {
 				fail(contracts.ErrProviderProtocol, "invalid streamed "+provider+" function call", nil)
 				return false
@@ -1534,7 +1599,8 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					fail(contracts.ErrProviderProtocol, "decode "+provider+" response output item", err)
 					return false
 				}
-				if item.Type == "function_call" && !finishTool(resolvedIndex, item, "response.completed") {
+				completePatch := isPatchCall(item) && eventType == "response.completed" && item.Status != "incomplete"
+				if (item.Type == "function_call" || completePatch) && !finishTool(resolvedIndex, item, eventType) {
 					return false
 				}
 			}
@@ -1861,7 +1927,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					fail(contracts.ErrProviderProtocol, "decode added "+provider+" output item", err)
 					return
 				}
-				if item.Type == "function_call" {
+				if item.Type == "function_call" || isPatchCall(item) {
 					acc, ok := ensureTool(index, item.ID, payload.Type)
 					if !ok {
 						return
@@ -1872,8 +1938,13 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					if item.Name != "" {
 						acc.name = item.Name
 					}
-					if item.Arguments.OfString != "" && acc.args.Len() == 0 {
-						acc.args.WriteString(item.Arguments.OfString)
+					acc.customPatch = isPatchCall(item)
+					if acc.args.Len() == 0 {
+						if acc.customPatch {
+							acc.args.WriteString(item.Input)
+						} else {
+							acc.args.WriteString(item.Arguments.OfString)
+						}
 					}
 				} else if item.Type == "custom_tool_call" {
 					name, ok := hostedCustomToolName(item.Name, item.CallID)
@@ -1888,12 +1959,21 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				}
 			case "response.custom_tool_call_input.delta":
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
+				if acc := tools[index]; acc != nil && acc.customPatch {
+					acc.args.WriteString(payload.Delta)
+					continue
+				}
 				if _, exists := hostedCustomItems[index]; !exists {
 					fail(contracts.ErrProviderProtocol, provider+" emitted custom tool input without a hosted tool item", nil)
 					return
 				}
 			case "response.custom_tool_call_input.done":
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
+				if acc := tools[index]; acc != nil && acc.customPatch {
+					acc.args.Reset()
+					acc.args.WriteString(payload.Input)
+					continue
+				}
 				custom, exists := hostedCustomItems[index]
 				if !exists {
 					fail(contracts.ErrProviderProtocol, provider+" emitted completed custom tool input without a hosted tool item", nil)
@@ -1949,6 +2029,12 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 						return
 					}
 				case "custom_tool_call":
+					if isPatchCall(item) {
+						if item.Status != "incomplete" && !finishTool(index, item, payload.Type) {
+							return
+						}
+						break
+					}
 					name, ok := hostedCustomToolName(item.Name, item.CallID)
 					if !b.profile.SupportsXSearch || !ok {
 						fail(contracts.ErrUnsupportedCapability, fmt.Sprintf("unsupported %s custom tool call %q", provider, item.Name), nil)

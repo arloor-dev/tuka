@@ -342,7 +342,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	agentTools, builtinSkills, err := assembleTools(
-		ctx, cfg, workspaceDir, toolDeniedDirectories, shellSandboxExecutable, questionBroker, logger,
+		ctx, cfg, workspaceDir, toolDeniedDirectories, shellSandboxExecutable, questionBroker, logger, openAIOAuthActive,
 	)
 	if err != nil {
 		return app, err
@@ -402,7 +402,12 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	modelRuntimes := make(map[string]api.ModelRuntime, len(modelStacks))
 	for _, provider := range providers {
 		stack := modelStacks[provider]
-		providerTools := append([]tool.Tool(nil), agentTools...)
+		providerTools := make([]tool.Tool, 0, len(agentTools))
+		for _, candidate := range agentTools {
+			if candidate.Name() != webtools.ApplyPatchToolName || stack.EnableApplyPatch {
+				providerTools = append(providerTools, candidate)
+			}
+		}
 		if stack.WebSearchModel != "" {
 			if searchStack, ok := modelStacks[stack.WebSearchModel]; ok {
 				searchTool, searchErr := webtools.NewModelSearchTool(searchStack.SearchLLM)
@@ -798,6 +803,7 @@ func assembleTools(
 	shellSandboxExecutable string,
 	questionBroker *hitl.Broker,
 	logger *slog.Logger,
+	enableApplyPatch bool,
 ) ([]tool.Tool, skill.Source, error) {
 	var agentTools []tool.Tool
 	if cfg.Tools.AskUser && questionBroker != nil {
@@ -825,6 +831,7 @@ func assembleTools(
 		fileTools, err := webtools.NewFileTools(webtools.FileServiceConfig{
 			WorkingDirectory:  workspaceDir,
 			DeniedDirectories: toolDeniedDirectories,
+			EnableApplyPatch:  enableApplyPatch,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure file tools: %w", err)

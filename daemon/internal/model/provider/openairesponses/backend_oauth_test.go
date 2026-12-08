@@ -523,7 +523,7 @@ func TestInitialUsageOnlyFromCompleteSingleStepResponses(t *testing.T) {
 				t.Fatal(err)
 			}
 			var seen bool
-			for ev, err := range backend.decode(t.Context(), func() {}, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, "fixture", "", "", true) {
+			for ev, err := range backend.decode(t.Context(), func() {}, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, "fixture", "", "", true, false) {
 				if err != nil {
 					t.Fatal(err)
 				}
