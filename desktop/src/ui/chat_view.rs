@@ -20,7 +20,7 @@ use gpui::{
 use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::spinner::Spinner;
+use crate::ui::spinner::Spinner;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use reqwest::Url;

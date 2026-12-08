@@ -52,7 +52,7 @@ use gpui_component::input::{
 };
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::spinner::Spinner;
+use crate::ui::spinner::Spinner;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme, Disableable as _, Icon, Side, Sizable as _, StyledExt, ThemeMode, WindowExt as _,
@@ -1189,14 +1189,13 @@ impl TukaApp {
         self.models_loading = true;
         self.models_error = None;
         cx.notify();
+        let fetch_task = rt.spawn(async move {
+            let request_at = Instant::now();
+            let result = api.list_models().await;
+            (result, request_at, Instant::now())
+        });
         cx.spawn(async move |this, cx| {
-            let response = rt
-                .spawn(async move {
-                    let request_at = Instant::now();
-                    let result = api.list_models().await;
-                    (result, request_at, Instant::now())
-                })
-                .await;
+            let response = fetch_task.await;
             let (result, request_times) = match response {
                 Ok((result, start, end)) => (Ok(result), Some((start, end))),
                 Err(err) => (Err(err), None),
@@ -1344,15 +1343,32 @@ impl TukaApp {
         let expanded = list.show_all;
         list.generation = list.generation.wrapping_add(1);
         let generation = list.generation;
+        let immediate_fetch = query.is_empty().then(|| {
+            let api = api.clone();
+            let request_project = project.clone();
+            rt.spawn(async move {
+                let request_at = Instant::now();
+                let result = api
+                    .list_sessions(
+                        "",
+                        request_project.as_deref(),
+                        filter == TaskFilter::Unread,
+                        filter == TaskFilter::Archived,
+                        expanded,
+                    )
+                    .await;
+                (result, request_at, Instant::now())
+            })
+        });
         list.loading = Some(cx.spawn(async move |this, cx| {
-            if !query.is_empty() {
+            let response = if let Some(fetch_task) = immediate_fetch {
+                fetch_task.await
+            } else {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
-            }
-            let request_project = project.clone();
-            let response = rt
-                .spawn(async move {
+                let request_project = project.clone();
+                rt.spawn(async move {
                     let request_at = Instant::now();
                     let result = api
                         .list_sessions(
@@ -1365,7 +1381,8 @@ impl TukaApp {
                         .await;
                     (result, request_at, Instant::now())
                 })
-                .await;
+                .await
+            };
             let (res, request_times) = match response {
                 Ok((result, start, end)) => (Ok(result), Some((start, end))),
                 Err(err) => (Err(err), None),
@@ -2255,6 +2272,14 @@ impl TukaApp {
         self.viewer_image_cache
             .update(cx, |cache, cx| cache.clear_deferred(cx));
         self.record_nav(NavEntry::Session(session_id.clone()));
+        if should_skip_redundant_session_load(
+            self.session_loading,
+            self.loading_session_id.as_deref(),
+            &session_id,
+        ) {
+            cx.notify();
+            return;
+        }
         self.reload_session(session_id, Some(load_started_at), cx);
     }
 
@@ -2281,43 +2306,42 @@ impl TukaApp {
         let request_id = format!("{:032x}", rand::random::<u128>());
         let requested_id = session_id.clone();
         let http_request_id = request_id.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move {
-                    let mut timing = SessionReplayTiming::default();
-                    let detail = api
-                        .get_session(&session_id, Some((&http_request_id, &mut timing.http)))
-                        .await;
-                    if timing.http.response_bytes.is_some() {
-                        timing.json_decode = timing.http.finished_at.map(|at| at.elapsed());
-                    }
-                    let result = detail.map(|detail| {
-                        let primary_root = detail
-                            .session
-                            .workspace_roots
-                            .first()
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        let replay_started_at = Instant::now();
-                        let mut vm = SessionViewModel::from_replay(
-                            detail.session.id.clone(),
-                            detail.session.title.clone(),
-                            detail.session.model.clone(),
-                            detail.session.source.clone(),
-                            detail.running,
-                            &detail.events,
-                        );
-                        vm.workspace_roots = detail.session.workspace_roots.clone();
-                        let seed_started_at = Instant::now();
-                        timing.replay = Some(seed_started_at - replay_started_at);
-                        seed_session_image_dimensions(&detail.events, &vm, primary_root, &api);
-                        timing.seed_images = Some(seed_started_at.elapsed());
-                        (detail, vm)
-                    });
-                    timing.finished_at = Some(Instant::now());
-                    (result, timing)
-                })
+        let fetch_task = rt.spawn(async move {
+            let mut timing = SessionReplayTiming::default();
+            let detail = api
+                .get_session(&session_id, Some((&http_request_id, &mut timing.http)))
                 .await;
+            if timing.http.response_bytes.is_some() {
+                timing.json_decode = timing.http.finished_at.map(|at| at.elapsed());
+            }
+            let result = detail.map(|detail| {
+                let primary_root = detail
+                    .session
+                    .workspace_roots
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let replay_started_at = Instant::now();
+                let mut vm = SessionViewModel::from_replay(
+                    detail.session.id.clone(),
+                    detail.session.title.clone(),
+                    detail.session.model.clone(),
+                    detail.session.source.clone(),
+                    detail.running,
+                    &detail.events,
+                );
+                vm.workspace_roots = detail.session.workspace_roots.clone();
+                let seed_started_at = Instant::now();
+                timing.replay = Some(seed_started_at - replay_started_at);
+                seed_session_image_dimensions(&detail.events, &vm, primary_root, &api);
+                timing.seed_images = Some(seed_started_at.elapsed());
+                (detail, vm)
+            });
+            timing.finished_at = Some(Instant::now());
+            (result, timing)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = fetch_task.await;
             let (result, timing) = match res {
                 Ok((result, timing)) => (Ok(result), timing),
                 Err(err) => (Err(err), SessionReplayTiming::default()),
@@ -13945,6 +13969,14 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn redundant_session_load_is_skipped_only_for_same_inflight_target() {
+        assert!(should_skip_redundant_session_load(true, Some("s1"), "s1"));
+        assert!(!should_skip_redundant_session_load(true, Some("s1"), "s2"));
+        assert!(!should_skip_redundant_session_load(false, Some("s1"), "s1"));
+        assert!(!should_skip_redundant_session_load(true, None, "s1"));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14130,6 +14162,14 @@ impl RightSidebarState {
 struct ChatStatusBanner {
     status_text: String,
     show_running_controls: bool,
+}
+
+fn should_skip_redundant_session_load(
+    session_loading: bool,
+    loading_session_id: Option<&str>,
+    target_session_id: &str,
+) -> bool {
+    session_loading && loading_session_id == Some(target_session_id)
 }
 
 fn resolve_chat_status_banner(
