@@ -171,6 +171,7 @@ struct MainWindowHost {
     api: ApiClient,
     preferences_path: PathBuf,
     has_tray: bool,
+    opening_window: bool,
     main_window: Option<gpui::WindowHandle<Root>>,
     app_entity: Option<Entity<TukaApp>>,
     reopen_state: Option<WindowReopenState>,
@@ -240,6 +241,7 @@ fn finish_hide_to_tray(
         if cx.has_global::<MainWindowHost>() {
             cx.update_global::<MainWindowHost, _>(|host, _| {
                 host.reopen_state = reopen_state;
+                host.opening_window = false;
                 host.main_window = None;
                 host.app_entity = None;
             });
@@ -286,23 +288,27 @@ fn finish_hide_to_tray(
     }
 }
 
-fn open_main_window(start_hidden: bool, cx: &mut gpui::App) {
+fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui::App) {
     let Some((rt, sidecar, api, preferences_path, has_tray, reopen_state)) =
-        cx.try_global::<MainWindowHost>().map(|host| {
-            (
+        cx.try_global::<MainWindowHost>().and_then(|host| {
+            if host.opening_window {
+                return None;
+            }
+            Some((
                 host.rt.clone(),
                 host.sidecar.clone(),
                 host.api.clone(),
                 host.preferences_path.clone(),
                 host.has_tray,
                 host.reopen_state.clone(),
-            )
+            ))
         })
     else {
         return;
     };
 
     cx.update_global::<MainWindowHost, _>(|host, _| {
+        host.opening_window = true;
         host.reopen_state = None;
     });
 
@@ -321,72 +327,95 @@ fn open_main_window(start_hidden: bool, cx: &mut gpui::App) {
         ..Default::default()
     };
 
-    let mut app_entity: Option<Entity<TukaApp>> = None;
-    let main_window = cx
-        .open_window(window_opts, |window, cx| {
-            #[cfg(target_os = "windows")]
-            win_window::record_hwnd(window);
+    let app_entity: Rc<std::cell::RefCell<Option<Entity<TukaApp>>>> =
+        Rc::new(std::cell::RefCell::new(None));
+    let app_entity_for_build = app_entity.clone();
+    let open_task = cx.open_window(window_opts, move |window, cx| {
+        #[cfg(target_os = "windows")]
+        win_window::record_hwnd(window);
 
-            ui::theme::apply(
-                if preferences.dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                },
-                preferences.ui_scale_pct,
-                preferences.ui_text_smoothing,
+        ui::theme::apply(
+            if preferences.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            preferences.ui_scale_pct,
+            preferences.ui_text_smoothing,
+            window,
+            cx,
+        );
+
+        let view = cx.new(|cx| {
+            TukaApp::new(
+                rt.clone(),
+                sidecar.clone(),
+                api.clone(),
+                preferences.clone(),
+                preferences_path.clone(),
                 window,
                 cx,
-            );
-
-            let view = cx.new(|cx| {
-                TukaApp::new(
-                    rt.clone(),
-                    sidecar.clone(),
-                    api.clone(),
-                    preferences.clone(),
-                    preferences_path.clone(),
-                    window,
-                    cx,
-                )
-            });
-
-            if let Some(state) = reopen_state {
-                view.update(cx, |app, cx| app.restore_reopen_state(state, window, cx));
-            }
-
-            let app_for_close = view.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                let upgraded = app_for_close.upgrade();
-                let disposition = if let Some(app_view) = &upgraded {
-                    prepare_close_or_hide_window(window, app_view, has_tray, cx)
-                } else if has_tray {
-                    WindowCloseDisposition::Hide { show_hint: false }
-                } else {
-                    WindowCloseDisposition::Quit
-                };
-                match disposition {
-                    WindowCloseDisposition::Cancel => false,
-                    WindowCloseDisposition::Quit => {
-                        cx.quit();
-                        true
-                    }
-                    WindowCloseDisposition::Hide { show_hint } => {
-                        finish_hide_to_tray(window, upgraded.as_ref(), show_hint, cx)
-                    }
-                }
-            });
-            app_entity = Some(view.clone());
-            cx.new(|cx| Root::new(view, window, cx))
-        })
-        .ok();
-
-    if cx.has_global::<MainWindowHost>() {
-        cx.update_global::<MainWindowHost, _>(|host, _| {
-            host.main_window = main_window;
-            host.app_entity = app_entity;
+            )
         });
-    }
+
+        if let Some(state) = reopen_state {
+            view.update(cx, |app, cx| app.restore_reopen_state(state, window, cx));
+        }
+
+        let app_for_close = view.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let upgraded = app_for_close.upgrade();
+            let disposition = if let Some(app_view) = &upgraded {
+                prepare_close_or_hide_window(window, app_view, has_tray, cx)
+            } else if has_tray {
+                WindowCloseDisposition::Hide { show_hint: false }
+            } else {
+                WindowCloseDisposition::Quit
+            };
+            match disposition {
+                WindowCloseDisposition::Cancel => false,
+                WindowCloseDisposition::Quit => {
+                    cx.quit();
+                    true
+                }
+                WindowCloseDisposition::Hide { show_hint } => {
+                    finish_hide_to_tray(window, upgraded.as_ref(), show_hint, cx)
+                }
+            }
+        });
+        *app_entity_for_build.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+
+    cx.spawn(async move |cx| {
+        let result = open_task.await;
+        let _ = cx.update(|cx| match result {
+            Ok(main_window) => {
+                let entity = app_entity.borrow_mut().take();
+                if cx.has_global::<MainWindowHost>() {
+                    cx.update_global::<MainWindowHost, _>(|host, _| {
+                        host.opening_window = false;
+                        host.main_window = Some(main_window);
+                        host.app_entity = entity;
+                    });
+                }
+                if activate_after_open {
+                    #[cfg(target_os = "windows")]
+                    win_window::show_main_window();
+                    cx.activate(true);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to open main window");
+                if cx.has_global::<MainWindowHost>() {
+                    cx.update_global::<MainWindowHost, _>(|host, _| {
+                        host.opening_window = false;
+                    });
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 fn open_or_activate_main_window(cx: &mut gpui::App) {
@@ -407,10 +436,7 @@ fn open_or_activate_main_window(cx: &mut gpui::App) {
         return;
     }
 
-    open_main_window(false, cx);
-    #[cfg(target_os = "windows")]
-    win_window::show_main_window();
-    cx.activate(true);
+    open_main_window(false, true, cx);
 }
 
 #[cfg(target_os = "macos")]
@@ -529,14 +555,18 @@ fn spawn_sidecar_watchdog(
 }
 
 fn main() {
-    let tracing = tracing_subscriber::fmt().with_env_filter(
+    use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let console = tracing_subscriber::fmt::layer().with_filter(
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
     );
+    let tracing = tracing_subscriber::registry().with(console);
     #[cfg(target_os = "macos")]
     let tracing = {
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-        use tracing_subscriber::fmt::writer::{BoxMakeWriter, MakeWriterExt as _};
+        use tracing_subscriber::filter::filter_fn;
 
         let log_dir = instance::resolve_data_dir().join("logs");
         let log_file = std::fs::DirBuilder::new()
@@ -550,19 +580,22 @@ fn main() {
                     .mode(0o600)
                     .open(log_dir.join("desktop.log"))
             });
-        let writer = match log_file {
-            Ok(file) => BoxMakeWriter::new(
-                std::io::stdout.and(
-                    std::sync::Mutex::new(file)
-                        .with_filter(|metadata| metadata.target() == "tuka::session_load"),
-                ),
+        let file_layer = match log_file {
+            Ok(file) => Some(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(std::sync::Mutex::new(file))
+                    .with_filter(filter_fn(|metadata| {
+                        *metadata.level() <= tracing::Level::INFO
+                            && matches!(metadata.target(), "tuka::session_load" | "tuka::bootstrap")
+                    })),
             ),
             Err(err) => {
-                eprintln!("could not open desktop session log: {err}");
-                BoxMakeWriter::new(std::io::stdout)
+                eprintln!("could not open desktop log: {err}");
+                None
             }
         };
-        tracing.with_ansi(false).with_writer(writer)
+        tracing.with(file_layer)
     };
     tracing.init();
 
@@ -724,6 +757,7 @@ fn main() {
             api: api.clone(),
             preferences_path: preferences_path.clone(),
             has_tray,
+            opening_window: false,
             main_window: None,
             app_entity: None,
             reopen_state: None,
@@ -734,7 +768,7 @@ fn main() {
         // framebuffer or UI entity resources are allocated while idle.
         let defer_initial_window = start_hidden && DESTROY_WINDOW_ON_HIDE;
         if !defer_initial_window {
-            open_main_window(start_hidden, cx);
+            open_main_window(start_hidden, false, cx);
         }
         #[cfg(target_os = "windows")]
         if defer_initial_window {

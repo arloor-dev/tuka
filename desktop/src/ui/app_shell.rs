@@ -155,6 +155,7 @@ struct TaskList {
     show_all: bool,
     loading: Option<gpui::Task<()>>,
     generation: u64,
+    initial_load_logged: bool,
 }
 
 pub struct TukaApp {
@@ -163,6 +164,7 @@ pub struct TukaApp {
     api: ApiClient,
     focus_handle: FocusHandle,
     window_handle: gpui::AnyWindowHandle,
+    opened_at: Instant,
     preferences: DesktopPreferences,
     preferences_path: PathBuf,
     preferences_save: Option<gpui::Task<()>>,
@@ -419,6 +421,7 @@ impl TukaApp {
             api,
             focus_handle,
             window_handle: window.window_handle(),
+            opened_at: Instant::now(),
             active_page: ActivePage::Chat,
             settings_tab: SettingsTab::Models,
             settings_tab_focus: SettingsTab::all()
@@ -1172,12 +1175,27 @@ impl TukaApp {
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let rt = self.rt.clone();
+        let window_id = self.window_handle.window_id();
+        let opened_at = self.opened_at;
+        let queued_at = Instant::now();
         self.models_loading = true;
         self.models_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = rt.spawn(async move { api.list_models().await }).await;
-            let _ = this.update(cx, |this, cx| {
+            let response = rt
+                .spawn(async move {
+                    let request_at = Instant::now();
+                    let result = api.list_models().await;
+                    (result, request_at, Instant::now())
+                })
+                .await;
+            let (result, request_times) = match response {
+                Ok((result, start, end)) => (Ok(result), Some((start, end))),
+                Err(err) => (Err(err), None),
+            };
+            let ok = matches!(&result, Ok(Ok(_)));
+            let apply_at = Instant::now();
+            let applied = this.update(cx, |this, cx| {
                 this.models_loading = false;
                 match result {
                     Ok(Ok(resp)) => {
@@ -1204,6 +1222,23 @@ impl TukaApp {
                     }
                 }
                 cx.notify();
+            });
+            let done_at = Instant::now();
+            rt.spawn_blocking(move || {
+                tracing::info!(
+                    target: "tuka::bootstrap",
+                    operation = "models",
+                    ?window_id,
+                    ok,
+                    applied = applied.is_ok(),
+                    window_age_ms = (done_at - opened_at).as_millis(),
+                    total_ms = (done_at - queued_at).as_millis(),
+                    request_queue_ms = ?request_times.map(|(start, _)| (start - queued_at).as_millis()),
+                    request_ms = ?request_times.map(|(start, end)| (end - start).as_millis()),
+                    gpui_queue_ms = ?request_times.map(|(_, end)| (apply_at - end).as_millis()),
+                    gpui_update_ms = (done_at - apply_at).as_millis(),
+                    "desktop_bootstrap"
+                );
             });
         })
         .detach();
@@ -1292,6 +1327,12 @@ impl TukaApp {
         let rt = self.rt.clone();
         let filter = self.task_filter;
         let list = self.task_lists.entry(project.clone()).or_default();
+        let log_initial_load = query.is_empty()
+            && project.as_deref().is_none_or(str::is_empty)
+            && !list.initial_load_logged;
+        let window_id = self.window_handle.window_id();
+        let opened_at = self.opened_at;
+        let queued_at = Instant::now();
         let expanded = list.show_all;
         list.generation = list.generation.wrapping_add(1);
         let generation = list.generation;
@@ -1302,27 +1343,37 @@ impl TukaApp {
                     .await;
             }
             let request_project = project.clone();
-            let res = rt
+            let response = rt
                 .spawn(async move {
-                    api.list_sessions(
-                        &query,
-                        request_project.as_deref(),
-                        filter == TaskFilter::Unread,
-                        filter == TaskFilter::Archived,
-                        expanded,
-                    )
-                    .await
+                    let request_at = Instant::now();
+                    let result = api
+                        .list_sessions(
+                            &query,
+                            request_project.as_deref(),
+                            filter == TaskFilter::Unread,
+                            filter == TaskFilter::Archived,
+                            expanded,
+                        )
+                        .await;
+                    (result, request_at, Instant::now())
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let (res, request_times) = match response {
+                Ok((result, start, end)) => (Ok(result), Some((start, end))),
+                Err(err) => (Err(err), None),
+            };
+            let ok = matches!(&res, Ok(Ok(_)));
+            let apply_at = Instant::now();
+            let applied = this.update(cx, |this, cx| {
                 let deleting = this.deleting_sessions.clone();
                 let Some(list) = this.task_lists.get_mut(&project) else {
-                    return;
+                    return false;
                 };
                 if list.generation != generation {
-                    return;
+                    return false;
                 }
                 list.loading = None;
+                list.initial_load_logged |= log_initial_load;
                 match res {
                     Ok(Ok(mut page)) => {
                         if !deleting.is_empty() {
@@ -1334,7 +1385,27 @@ impl TukaApp {
                     Err(err) => this.set_banner(format!("加载任务列表失败：{err}"), true, cx),
                 }
                 cx.notify();
+                true
             });
+            if log_initial_load && matches!(applied, Ok(true)) {
+                let done_at = Instant::now();
+                rt.spawn_blocking(move || {
+                    tracing::info!(
+                        target: "tuka::bootstrap",
+                        operation = "session_list",
+                        ?window_id,
+                        generation,
+                        ok,
+                        window_age_ms = (done_at - opened_at).as_millis(),
+                        total_ms = (done_at - queued_at).as_millis(),
+                        request_queue_ms = ?request_times.map(|(start, _)| (start - queued_at).as_millis()),
+                        request_ms = ?request_times.map(|(start, end)| (end - start).as_millis()),
+                        gpui_queue_ms = ?request_times.map(|(_, end)| (apply_at - end).as_millis()),
+                        gpui_update_ms = (done_at - apply_at).as_millis(),
+                        "desktop_bootstrap"
+                    );
+                });
+            }
         }));
         cx.notify();
     }
@@ -9431,24 +9502,31 @@ impl TukaApp {
         }
 
         // Live execution activity indicator
-        if self.session_loading || self.current_vm.running {
-            let status_text = if self.session_loading {
-                "正在恢复任务上下文…".to_string()
+        let status_banner = resolve_chat_status_banner(
+            self.session_loading,
+            self.loading_session_id.as_deref(),
+            &self.current_vm.session_id,
+            self.current_vm.running,
+            &self.running_sessions,
+            &self.current_vm.active_status_label(),
+        );
+        if let Some(banner) = status_banner {
+            let status_text = banner.status_text;
+            let active_agent = if banner.show_running_controls {
+                self.current_vm
+                    .turns
+                    .iter()
+                    .rev()
+                    .take_while(|t| !t.is_user())
+                    .flat_map(|t| t.tool_calls.iter().rev())
+                    .find(|tc| {
+                        matches!(tc.name.as_str(), "browser_agent" | "computer_agent")
+                            && !tc.completed
+                            && self.current_vm.running
+                    })
             } else {
-                self.current_vm.active_status_label()
+                None
             };
-            let active_agent = self
-                .current_vm
-                .turns
-                .iter()
-                .rev()
-                .take_while(|t| !t.is_user())
-                .flat_map(|t| t.tool_calls.iter().rev())
-                .find(|tc| {
-                    matches!(tc.name.as_str(), "browser_agent" | "computer_agent")
-                        && !tc.completed
-                        && self.current_vm.running
-                });
             let activity = if let Some(tc) = active_agent {
                 let inv = tc.invocation_id.clone();
                 let call = tc.call_id.clone();
@@ -9477,54 +9555,63 @@ impl TukaApp {
                     .child(status_text.clone())
                     .into_any_element()
             };
-            root = root.child(
-                h_flex()
-                    .id("chat-run-status")
-                    .accessibility_id("tuka.chat.run-status")
-                    .role(Role::Status)
-                    .aria_label(format!("{status_text}，按 Esc 可随时停止"))
-                    .w_full()
-                    .max_w(px(780.))
-                    .mx_auto()
-                    .px_6()
-                    .py_1p5()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .gap_x_3()
-                    .gap_y_1()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(Spinner::new().xsmall().color(theme.primary))
-                            .child(activity),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(crate::ui::theme::quiet_text(self.is_dark))
-                            .child(
-                                if self
-                                    .cancelling_sessions
-                                    .contains(&self.current_vm.session_id)
-                                {
-                                    "正在停止当前任务…"
-                                } else if cfg!(target_os = "macos") {
-                                    "Enter 排队 · ⌘Enter 实时引导 · Shift+Enter 换行"
-                                } else {
-                                    "Enter 排队 · Ctrl+Enter 实时引导 · Shift+Enter 换行"
-                                },
-                            ),
-                    ),
-            );
-            let queued_steers = self
-                .pending_steers
-                .get(&self.current_vm.session_id)
-                .cloned()
-                .unwrap_or_default();
+            let aria_label = if banner.show_running_controls {
+                format!("{status_text}，按 Esc 可随时停止")
+            } else {
+                status_text.clone()
+            };
+            let mut status_row = h_flex()
+                .id("chat-run-status")
+                .accessibility_id("tuka.chat.run-status")
+                .role(Role::Status)
+                .aria_label(aria_label)
+                .w_full()
+                .max_w(px(780.))
+                .mx_auto()
+                .px_6()
+                .py_1p5()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .gap_x_3()
+                .gap_y_1()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(Spinner::new().xsmall().color(theme.primary))
+                        .child(activity),
+                );
+            if banner.show_running_controls {
+                status_row = status_row.child(
+                    div()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(crate::ui::theme::quiet_text(self.is_dark))
+                        .child(
+                            if self
+                                .cancelling_sessions
+                                .contains(&self.current_vm.session_id)
+                            {
+                                "正在停止当前任务…"
+                            } else if cfg!(target_os = "macos") {
+                                "Enter 排队 · ⌘Enter 实时引导 · Shift+Enter 换行"
+                            } else {
+                                "Enter 排队 · Ctrl+Enter 实时引导 · Shift+Enter 换行"
+                            },
+                        ),
+                );
+            }
+            root = root.child(status_row);
+            let queued_steers = if banner.show_running_controls {
+                self.pending_steers
+                    .get(&self.current_vm.session_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if !queued_steers.is_empty() {
                 let mut steer_strip = v_flex()
                     .w_full()
@@ -13454,6 +13541,45 @@ mod tests {
         );
         assert_eq!(resolved[&5].action, "click");
     }
+
+    #[test]
+    fn chat_status_banner_hides_for_completed_same_session_reload() {
+        let running = HashSet::new();
+        assert_eq!(
+            resolve_chat_status_banner(true, Some("s1"), "s1", false, &running, "思考中…"),
+            None
+        );
+    }
+
+    #[test]
+    fn chat_status_banner_distinguishes_idle_and_running_session_loads() {
+        let mut running = HashSet::new();
+        running.insert("s-run".to_string());
+
+        assert_eq!(
+            resolve_chat_status_banner(true, Some("s-idle"), "s-old", true, &running, "执行中…"),
+            Some(ChatStatusBanner {
+                status_text: "正在加载会话…".to_string(),
+                show_running_controls: false,
+            })
+        );
+
+        assert_eq!(
+            resolve_chat_status_banner(true, Some("s-run"), "s-old", false, &running, "思考中…"),
+            Some(ChatStatusBanner {
+                status_text: "正在恢复运行中的任务…".to_string(),
+                show_running_controls: false,
+            })
+        );
+
+        assert_eq!(
+            resolve_chat_status_banner(false, None, "s-run", true, &running, "执行命令…"),
+            Some(ChatStatusBanner {
+                status_text: "执行命令…".to_string(),
+                show_running_controls: true,
+            })
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13633,4 +13759,44 @@ impl RightSidebarState {
         self.has_selected_diff = false;
         true
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChatStatusBanner {
+    status_text: String,
+    show_running_controls: bool,
+}
+
+fn resolve_chat_status_banner(
+    session_loading: bool,
+    loading_session_id: Option<&str>,
+    current_session_id: &str,
+    current_running: bool,
+    running_sessions: &HashSet<String>,
+    active_status_label: &str,
+) -> Option<ChatStatusBanner> {
+    if session_loading {
+        let same_session_reload =
+            !current_session_id.is_empty() && loading_session_id == Some(current_session_id);
+        let target_running = loading_session_id.is_some_and(|sid| running_sessions.contains(sid));
+        if same_session_reload && !current_running && !target_running {
+            return None;
+        }
+        let status_text = if target_running || (same_session_reload && current_running) {
+            "正在恢复运行中的任务…".to_string()
+        } else {
+            "正在加载会话…".to_string()
+        };
+        return Some(ChatStatusBanner {
+            status_text,
+            show_running_controls: false,
+        });
+    }
+    if current_running {
+        return Some(ChatStatusBanner {
+            status_text: active_status_label.to_string(),
+            show_running_controls: true,
+        });
+    }
+    None
 }

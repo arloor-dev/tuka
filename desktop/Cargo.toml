@@ -16,11 +16,11 @@ anyhow = "1"
 async-channel = "2"
 dirs = "6"
 futures-util = "0.3"
-gpui = { package = "gpui-pre", version = "=0.3.15" }
-gpui-base = "0.12.0"
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit", "runtime_shaders"] }
-gpui-component = "0.12.0"
-gpui-kit-assets = "0.12.0"
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui-base = "0.13.0"
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders"] }
+gpui-component = "0.13.0"
+gpui-kit-assets = "0.13.0"
 image = { version = "0.25", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 pulldown-cmark = "0.13"
 rand = "0.9"

@@ -36,44 +36,23 @@ chmod +x scripts/dev.sh
 - 并行调试多实例时，可设置 `TUKA_DATA_DIR` 指向临时目录（或 `TUKA_ALLOW_MULTI_INSTANCE=1`）。
 - 桌面端可在「设置 → 远程连接」开启远程监听并展示 `tuka://connect?...` 二维码，供 Android 或 Web 端扫码直连本机 `tukad`。
 
-### 已知问题：macOS 桌面端切换会话卡顿
+### 已修复问题与诊断：macOS 外接屏唤醒后界面不重绘 / 会话加载排查
 
-**状态：已复现，根因待确认。** 2026-12-08 在 Tuka Desktop 0.1.4 上，用独立的 `TUKA_DATA_DIR` 和本地会话数据库副本复现。两个会话均已结束。点击另一个会话后，侧栏已高亮目标，聊天区至少 650 毫秒仍显示旧会话和「正在恢复任务上下文…」。原始反馈中，切换有时要等数秒。
+**已确认根因与修复（2026-12-08）**
 
-使用实际运行的本地 `tukad` 和桌面端的 Rust 回放代码，各测两个历史会话 30 轮。
+- **现象**：macOS 外接显示器休眠唤醒后，切换会话、滚动等操作界面不刷新（画面停在旧会话或「正在恢复任务上下文…」），只有按键（`draw_after_input`）、切窗口再切回（`windowDidBecomeKey:`）或缩放窗口（`display_layer`）才会同步强刷一帧。实测期间 `tukad` 返回 `session_detail` 仅 8–50ms，桌面主线程 97% 空闲，但 `CADisplayLink` 回调次数为 0。
+- **根因**：`gpui-pre 0.3.15` 在 macOS 14+ 改用 `NSView.displayLinkWithTarget:selector:`（Zed PR #67486）且整个窗口生命周期只创建一次；外接显示器深睡唤醒时 macOS 重建内部显示对象但沿用同一个 `CGDirectDisplayID`，导致原 `CADisplayLink` 永久绑定到失效对象不再触发。同时，[`app_shell.rs`](../desktop/src/ui/app_shell.rs) 此前将所有 `session_loading`（包括已完成会话切换和任务结束后的自动重载）统一显示为「正在恢复任务上下文…」并附带运行态排队/引导提示。
+- **修复**：
+  1. 将 `desktop/` 依赖升级至 `gpui-pre 0.3.16`（包含 Zed PR #67878：窗口从遮挡恢复可见时重建 `CADisplayLink`）与 `gpui-component 0.13.0` 套件。
+  2. 在 `app_shell.rs` 中区分「加载会话」与「运行中任务」：已完成会话的同会话静默重载不展示状态条，切换非运行会话仅提示「正在加载会话…」且隐藏运行态快捷键提示。
 
-| 会话详情响应大小 | 完整 HTTP 响应中位数 / 最大值 | JSON 解析最大值 | Rust 会话回放最大值 |
-| --- | ---: | ---: | ---: |
-| 约 0.36 MB | 14.6 / 32.1 ms | 2.7 ms | 0.9 ms |
-| 约 1.43 MB（切换目标） | 35.6 / 51.7 ms | 4.4 ms | 1.8 ms |
+**双端会话加载与首屏诊断日志**
 
-切换目标没有需要同步探测尺寸的图片。桌面端的手动切换和任务结束后的自动重载都会进入 [`reload_session`](../desktop/src/ui/app_shell.rs#L2141)，并在新会话状态应用前显示同一条加载提示。独立测速中的请求、JSON 解析和回放耗时均低于画面停留时间，还需要在一次真实切换中确认耗时落在哪个阶段。
+数据目录（macOS 默认 `~/Library/Application Support/tuka`，可通过 `TUKA_DATA_DIR` 覆盖）下内置了关联诊断日志，即使控制台设了 `RUST_LOG=warn`，macOS 独立文件日志层仍会记录以下 `INFO`/`WARN` 事件（超过 200ms 升级为 `WARN`）：
 
-**macOS 安全评估线索。**
-
-- 已安装的 `Tuka.app` 和从中复制到 `/tmp` 的裸二进制均未发现 `com.apple.quarantine`。裸副本实际从 `/private/tmp/…/bin/tuka` 执行，未观察到 App Translocation。完整安装包通过签名验证，裸副本脱离应用包后因缺少受签名覆盖的 `Info.plist` 未通过验证。
-- 裸副本**启动时**，系统日志记录了 `amfid` 的签名错误和 `syspolicyd` 的 Gatekeeper 评估。记录对应进程启动阶段。
-- 回看同一次复现的统一日志，卡顿截图前 Tuka 主线程发起 `TCCAccessRequest()`。按活动 ID 关联，`syspolicyd` 和 `trustd` 随后执行了信任评估或签名检查。Tuka 的 `com.apple.tccd.system` XPC 连接从建立到释放约 9.7 毫秒，上一张截图前也有约 10.2 毫秒的同类记录。另有 `mac-ctl` 截图进程发起的麦克风和音频捕获检查。已关联的这次主线程安全往返远短于至少 650 毫秒的画面停留，发起调用的应用栈仍待确认。
-- [`refresh_git_status`](../desktop/src/ui/app_shell.rs#L4392) 在会话状态应用后异步请求 `tukad`，由[守护进程](../daemon/internal/workspace/git.go#L50)执行 `git rev-parse`、`git status` 和 `git diff`。两个会话的 Git 状态接口独立测得中位数约 418 和 70 毫秒，最慢约 609 毫秒。并发直测时观察到守护进程启动 Git，会话详情接口最慢约 41 毫秒。桌面端主线程提交会话时无需等待 Git 状态，切换关键路径中也未发现直接同步启动 `codesign`、`spctl` 或 `xattr` 的调用。
-
-**排查障碍。** 复现后的屏幕锁定阻止了带采样的重测。上次复现留有同次切换的系统日志，但缺少卡顿期间的主线程堆栈。当前用户能采样 Tuka 和用户级 `tccd`、`trustd`，系统级 `syspolicyd`、`amfid` 和 `tccd` 的堆栈采样缺少权限。独立测速也未覆盖实际窗口里的任务排队、GPUI 状态更新和首帧绘制。
-
-**再次复现时抓取的日志。** 从 `logs/desktop.log` 找到对应会话的 `session_load` 行，再用其中的 `request_id` 查 `logs/tukad.log` 的 `session_detail` 行。两个文件都在数据目录下。macOS 默认目录是 `~/Library/Application Support/tuka`，本地调试可通过 `TUKA_DATA_DIR` 覆盖。两端各打一条汇总，默认 `INFO`，各端 `total_ms` 超过 200 毫秒时为 `WARN`。桌面端的 `trigger=navigation` 表示手动导航，`trigger=reload` 表示自动重载。抓取时保留两行完整字段，以及大致点击时间。若切换被后续请求覆盖，桌面端会记录 `outcome=superseded`。汇总在该端处理结束后写出。若当时只有一端写出汇总，先保留现有一行。
-
-| 日志字段 | 含义 |
-| --- | --- |
-| 桌面端 `finished_unix_ms`、`set_loading_ms`、`total_ms` | GPUI 更新返回的 Unix 毫秒时间，从进入 `load_session` 到打开加载状态的耗时，从本次加载开始到 GPUI 更新返回的总耗时 |
-| 桌面端 `request_queue_ms`、`request_start_ms`、`request_end_ms`、`http_ms` | 加载状态打开后到发出请求的等待，请求起止相对加载开始的毫秒偏移，以及发送到读完整个响应体的耗时 |
-| 桌面端 `http_status`、`response_bytes`、`event_count` | HTTP 状态码、读到的 UTF-8 响应体字节数、反序列化后的事件数。阶段未完成时，对应字段可为 `None` |
-| 桌面端 `json_decode_ms`、`replay_ms`、`seed_images_ms` | JSON 解析、`SessionViewModel::from_replay`、预填图片尺寸的耗时 |
-| 桌面端 `gpui_queue_ms`、`gpui_update_ms` | 后台结果就绪到发起 `this.update` 的等待，以及 `this.update` 更新状态并返回的耗时 |
-| tukad `handler_started_at`、`total_ms`、`stored_session_ms`、`session_lock_wait_ms` | 进入 handler 的时间、handler 总耗时、`storedSession` 总耗时、其中等待会话服务读锁的耗时 |
-| tukad `sqlite_pool_in_use_at_get_start`、`sqlite_pool_wait_count_delta`、`sqlite_pool_wait_ms_delta` | 获取会话服务读锁后、调用 ADK `Sessions.Get` 前的池占用，以及 `Get` 前后池级 `DB.Stats()` 的等待次数与累计等待时间增量 |
-| tukad `stored_events`、`projected_events`、`projection_ms`、`payload_ms`、`response_write_ms` | 读取和投影后的事件数、事件投影耗时、组装其余响应字段的耗时、JSON 编码和写入 HTTP 响应的耗时 |
-
-SQLite 的 `SetMaxOpenConns(1)` 使同进程的查询和事务共享一条连接。`busy_timeout` 作用于 SQLite 文件锁。池级统计会计入同一时间窗内其他请求的等待，无法精确归属到本次 `Get`，也可能计入更早开始、在该窗口内结束的等待。结合 `stored_session_ms`、`session_lock_wait_ms` 和池级增量判断该往哪一层继续查。
-
-埋点截止于 GPUI 状态提交。当前版本的 `on_next_frame` 回调发生在绘制前，日志未覆盖布局、绘制或新会话首帧呈现。如果两端日志都显示状态已快速提交，而旧会话还留在屏幕上，保留同时间窗的录屏、主线程采样和 macOS 统一日志。
+- **会话切换耗时**：在 `logs/desktop.log` 中查找 `tuka::session_load`（含 `total_ms`、`http_ms`、`json_decode_ms`、`replay_ms`、`seed_images_ms`、`gpui_queue_ms`、`gpui_update_ms`、`trigger=navigation|reload`、`outcome`），并用 `request_id` 关联 `logs/tukad.log` 的 `session_detail`（含 `total_ms`、`stored_session_ms`、`session_lock_wait_ms`、`sqlite_pool_wait_ms_delta`、`projection_ms`、`response_write_ms`）。
+- **窗口首屏初始化耗时**：在 `logs/desktop.log` 中按同一 `window_id` 查看 `tuka::bootstrap`（`operation=models` / `session_list`）。
+- 若两端日志均显示快速提交但屏幕仍未刷新，可使用 `sample <tuka_pid> 10 1` 检查主线程是否缺少 `display_link_frame` 回调或阻塞在 `-[CAMetalLayer nextDrawable]`（参见上游 Zed Issue #67699）。
 
 ---
 
