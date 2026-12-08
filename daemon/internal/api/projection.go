@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
@@ -72,12 +73,14 @@ type EventPart struct {
 }
 
 type UsageView struct {
-	InputTokens      int32 `json:"inputTokens,omitempty"`
-	OutputTokens     int32 `json:"outputTokens,omitempty"`
-	ThinkingTokens   int32 `json:"thinkingTokens,omitempty"`
-	CachedTokens     int32 `json:"cachedTokens,omitempty"`
-	CacheWriteTokens int64 `json:"cacheWriteTokens,omitempty"`
-	TotalTokens      int32 `json:"totalTokens,omitempty"`
+	InputTokens          int32 `json:"inputTokens,omitempty"`
+	OutputTokens         int32 `json:"outputTokens,omitempty"`
+	ThinkingTokens       int32 `json:"thinkingTokens,omitempty"`
+	CachedTokens         int32 `json:"cachedTokens,omitempty"`
+	CacheWriteTokens     int64 `json:"cacheWriteTokens,omitempty"`
+	TotalTokens          int32 `json:"totalTokens,omitempty"`
+	EstimatedInputTokens int32 `json:"estimatedInputTokens,omitempty"`
+	ProviderWindowTokens int32 `json:"providerWindowTokens,omitempty"`
 }
 
 type EventView struct {
@@ -290,6 +293,15 @@ func (p *projector) project(event *session.Event) EventView {
 		if cacheWriteTokens, ok := contracts.MetadataTokenCount(event.CustomMetadata, contracts.UsageCacheWriteTokensMetadataKey); ok {
 			view.Usage.CacheWriteTokens = cacheWriteTokens
 		}
+	}
+	estimated, _ := contracts.MetadataTokenCount(event.CustomMetadata, contracts.EstimatedInputTokensMetadataKey)
+	window, _ := contracts.MetadataTokenCount(event.CustomMetadata, contracts.ContextWindowTokensMetadataKey)
+	if estimated > 0 || window > 0 {
+		if view.Usage == nil {
+			view.Usage = &UsageView{}
+		}
+		view.Usage.EstimatedInputTokens = int32(min(estimated, math.MaxInt32))
+		view.Usage.ProviderWindowTokens = int32(min(window, math.MaxInt32))
 	}
 	if hasResponsePart || view.Reset {
 		view.ResponseID = responseID

@@ -1060,6 +1060,25 @@ func TestProjectorExposesPersistedCacheWriteUsage(t *testing.T) {
 	}
 }
 
+func TestProjectorKeepsContextReadingsSeparateFromUsage(t *testing.T) {
+	event := session.NewEvent(t.Context(), "context-usage")
+	event.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 664174, CandidatesTokenCount: 2591, TotalTokenCount: 68000}
+	event.CustomMetadata = map[string]any{
+		contracts.EstimatedInputTokensMetadataKey:      float64(60000),
+		contracts.ContextWindowTokensMetadataKey:       float64(68000),
+		contracts.ContextBudgetMarginTokensMetadataKey: float64(3000),
+	}
+	view := newProjector().project(event)
+	if got := view.Usage; got == nil || *got != (UsageView{InputTokens: 664174, OutputTokens: 2591, TotalTokens: 68000, EstimatedInputTokens: 60000, ProviderWindowTokens: 68000}) {
+		t.Fatalf("usage = %+v", got)
+	}
+	event.UsageMetadata = nil
+	event.CustomMetadata = map[string]any{contracts.ContextBudgetMarginTokensMetadataKey: float64(3000)}
+	if got := newProjector().project(event).Usage; got != nil {
+		t.Fatalf("trace-only budget margin created API usage: %+v", got)
+	}
+}
+
 func TestProjectorExposesStreamResetWithResponseIdentity(t *testing.T) {
 	projector := newProjector()
 	partial := session.NewEvent(context.Background(), "invocation-reset")

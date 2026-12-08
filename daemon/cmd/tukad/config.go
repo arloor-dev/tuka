@@ -115,8 +115,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		dsCfg := harness.ModelConfig{
 			ID:                    harness.ProviderDeepSeek,
 			Provider:              harness.ProviderDeepSeek,
-			Model:                 firstNonEmpty(getenv("DEEPSEEK_MODEL"), fileCfg.DeepSeek.Model, deepseek.DefaultModel),
-			VisionModel:           firstNonEmpty(getenv("DEEPSEEK_VISION_MODEL"), fileCfg.DeepSeek.VisionModel, deepseek.DefaultVisionModel),
+			Model:                 deepseek.DefaultModel,
 			APIKey:                dsKey,
 			BaseURL:               firstNonEmpty(getenv("DEEPSEEK_BASE_URL"), fileCfg.DeepSeek.BaseURL, deepseek.DefaultBaseURL),
 			MaxOutputTokens:       positiveOrDefault32(fileCfg.DeepSeek.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),

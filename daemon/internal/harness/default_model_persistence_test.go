@@ -35,7 +35,7 @@ func TestHeadlessBootstrapRestoresPersistedDefaultModelAcrossRestart(t *testing.
 				EnableLandlock: false,
 			},
 			Models: []ModelConfig{
-				{ID: ProviderDeepSeek, Provider: ProviderDeepSeek, Model: "deepseek-chat", APIKey: "ds-test-key"},
+				{ID: ProviderDeepSeek, Provider: ProviderDeepSeek, APIKey: "ds-test-key"},
 				{ID: ProviderGrok, Provider: ProviderGrok, Model: "grok-4", APIKey: "grok-test-key"},
 			},
 			HTTP: HTTPConfig{

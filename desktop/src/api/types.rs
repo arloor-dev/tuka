@@ -238,6 +238,16 @@ pub struct UsageView {
     pub cache_write_tokens: i64,
     #[serde(default)]
     pub total_tokens: i32,
+    #[serde(default)]
+    pub estimated_input_tokens: i32,
+    #[serde(default)]
+    pub provider_window_tokens: i32,
+}
+
+impl UsageView {
+    pub fn has_tokens(&self) -> bool {
+        self.total_tokens > 0 || self.estimated_input_tokens > 0 || self.provider_window_tokens > 0
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -361,8 +371,6 @@ pub struct ProviderView {
     pub base_url: String,
     #[serde(default)]
     pub model: String,
-    #[serde(default)]
-    pub vision_model: String,
     #[serde(default)]
     pub project: String,
     #[serde(default)]

@@ -6,8 +6,11 @@ import (
 )
 
 const (
-	UsageInputUncachedTokensMetadataKey = "tuke.usage.input_uncached_tokens"
-	UsageCacheWriteTokensMetadataKey    = "tuke.usage.cache_write_tokens"
+	UsageInputUncachedTokensMetadataKey  = "tuke.usage.input_uncached_tokens"
+	UsageCacheWriteTokensMetadataKey     = "tuke.usage.cache_write_tokens"
+	EstimatedInputTokensMetadataKey      = "tuke.context.estimated_input_tokens"
+	ContextBudgetMarginTokensMetadataKey = "tuke.context.budget_margin_tokens"
+	ContextWindowTokensMetadataKey       = "tuke.context.provider_window_tokens"
 )
 
 // TokenUsage is the canonical token accounting reported by a provider.

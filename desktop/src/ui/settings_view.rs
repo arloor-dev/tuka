@@ -87,7 +87,6 @@ impl SettingsTab {
 pub struct SettingsInputs {
     pub deepseek_key: Entity<InputState>,
     pub deepseek_base: Entity<InputState>,
-    pub deepseek_model: Entity<InputState>,
     pub openai_key: Entity<InputState>,
     pub openai_base: Entity<InputState>,
     pub openai_model: Entity<InputState>,
@@ -129,8 +128,6 @@ impl SettingsInputs {
             }),
             deepseek_base: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://api.deepseek.com")),
-            deepseek_model: cx
-                .new(|cx| InputState::new(window, cx).placeholder("deepseek-v4-flash")),
             openai_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -226,9 +223,6 @@ impl SettingsInputs {
         self.deepseek_base.update(cx, |s, cx| {
             s.set_value(settings.deepseek.base_url.clone(), window, cx)
         });
-        self.deepseek_model.update(cx, |s, cx| {
-            s.set_value(settings.deepseek.model.clone(), window, cx)
-        });
         self.openai_base.update(cx, |s, cx| {
             s.set_value(settings.openai.base_url.clone(), window, cx)
         });
@@ -293,7 +287,6 @@ impl SettingsInputs {
             (&self.gemini_key, ""),
             (&self.google_ai_studio_key, ""),
             (&self.deepseek_base, settings.deepseek.base_url.as_str()),
-            (&self.deepseek_model, settings.deepseek.model.as_str()),
             (&self.openai_base, settings.openai.base_url.as_str()),
             (&self.openai_model, settings.openai.model.as_str()),
             (&self.grok_base, settings.grok.base_url.as_str()),
@@ -795,7 +788,7 @@ pub fn render_models_panel<T: 'static>(
         .child(
             render_section_card_with_header(
                 "models.deepseek",
-                "DeepSeek",
+                "DeepSeek (deepseek-flash)",
                 &ds_hint,
                 Some(model_logo_badge("deepseek", cx)),
                 Some(render_config_badge(
@@ -820,15 +813,7 @@ pub fn render_models_panel<T: 'static>(
                         Some(InputContentType::Password),
                         cx,
                     ))
-                    .child(clear_key("deepseek", settings.deepseek.has_api_key))
-                    .child(render_labeled_input(
-                        "models.deepseek.model",
-                        "模型名",
-                        "DeepSeek 模型名",
-                        &inputs.deepseek_model,
-                        None,
-                        cx,
-                    )),
+                    .child(clear_key("deepseek", settings.deepseek.has_api_key)),
             )
             .child(render_labeled_input(
                 "models.deepseek.base",

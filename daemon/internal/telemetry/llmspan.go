@@ -248,6 +248,15 @@ func (e *LLMSpanEnricher) EnrichLLMResponseSpan(span trace.Span, response *model
 		if tokens, ok := contracts.MetadataTokenCount(response.CustomMetadata, contracts.UsageCacheWriteTokensMetadataKey); ok {
 			attrs = append(attrs, attribute.Int64("gen_ai.usage.cache_write_input_tokens", tokens))
 		}
+		for _, key := range []string{
+			contracts.EstimatedInputTokensMetadataKey,
+			contracts.ContextBudgetMarginTokensMetadataKey,
+			contracts.ContextWindowTokensMetadataKey,
+		} {
+			if tokens, ok := contracts.MetadataTokenCount(response.CustomMetadata, key); ok {
+				attrs = append(attrs, attribute.Int64(key, tokens))
+			}
+		}
 		if anomalies, ok := response.CustomMetadata[contracts.ProtocolAnomaliesMetadataKey].(map[string]int64); ok {
 			anomalyTypes := make([]string, 0, len(anomalies))
 			var anomalyCount int64

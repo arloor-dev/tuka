@@ -15,14 +15,18 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 )
 
 const DisplaySafeThinkingSummaryMetadataKey = "eventview.display_safe_thinking_summary"
@@ -43,7 +47,10 @@ type Bridge struct {
 	RequestTimeout time.Duration
 	// HostedTools are provider-executed tools made available on every request
 	// through this bridge. They are intentionally separate from ADK functions.
-	HostedTools []tukemodel.HostedToolDefinition
+	HostedTools         []tukemodel.HostedToolDefinition
+	ContextEstimator    *contextusage.Estimator
+	CompactionThreshold int
+	Steering            *hitl.SteerBroker
 	// Observer, when set, receives one notification per completed
 	// GenerateContent call for observability. Nil disables reporting.
 	Observer CallObserver
@@ -87,17 +94,78 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			yield(nil, contracts.E(contracts.ErrInvalidArgument, "nil ADK request", nil))
 			return
 		}
-		normalized := *request
-		if normalized.Model == "" || normalized.Model == b.Name() {
-			normalized.Model = b.DefaultModel
+		if err := ctx.Err(); err != nil {
+			yield(nil, contracts.ContextError("model request", err))
+			return
 		}
-		normalized.Contents = normalizeToolHistory(request.Contents)
-		canonical, err := toRequest(&normalized, b.DefaultModel, b.Thinking)
+		var preview, delivered []hitl.SteerMessage
+		candidate := request
+		ic, _ := ctx.(agent.InvocationContext)
+		if b.Steering != nil && ic != nil && ic.Session() != nil {
+			sess := ic.Session()
+			preview = b.Steering.ForInvocation(sess.UserID(), sess.ID(), ic.InvocationID())
+			if len(preview) > 0 {
+				copy := *request
+				copy.Contents = slices.Clone(request.Contents)
+				hitl.InjectSteeringIntoRequest(&copy, preview)
+				candidate = &copy
+			}
+		}
+		normalized, canonical, err := b.prepare(candidate)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		canonical.HostedTools = append([]tukemodel.HostedToolDefinition(nil), b.HostedTools...)
+		var estimate contextusage.Estimate
+		var compacted bool
+		var budgetBefore int
+		if b.ContextEstimator != nil {
+			estimate, err = b.measure(ctx, canonical)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			budgetBefore = estimate.BudgetUsed()
+			if b.CompactionThreshold > 0 {
+				// Only the preview contributes to the decision. The stored history
+				// and untouched request don't include these unpersisted messages.
+				compacted = compactionbridge.Compact(ctx, request, budgetBefore, b.CompactionThreshold)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			yield(nil, contracts.ContextError("model request", err))
+			return
+		}
+		if b.Steering != nil && ic != nil && ic.Session() != nil {
+			sess := ic.Session()
+			delivered, _ = b.Steering.ConsumeForInvocation(sess.UserID(), sess.ID(), ic.InvocationID(), "main")
+			hitl.InjectSteeringIntoRequest(request, delivered)
+		}
+		if compacted || !slices.Equal(preview, delivered) {
+			normalized, canonical, err = b.prepare(request)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if b.ContextEstimator != nil {
+				estimate, err = b.measure(ctx, canonical)
+				if err != nil {
+					yield(nil, err)
+					return
+				}
+			}
+		}
+		if compacted {
+			trace.SpanFromContext(ctx).SetAttributes(
+				attribute.Int("tuke.compaction.token_threshold", b.CompactionThreshold),
+				attribute.Int("tuke.compaction.budget_before_tokens", budgetBefore),
+				attribute.Int("tuke.compaction.budget_after_tokens", estimate.BudgetUsed()),
+			)
+			// Re-arm the compaction gate if the final request is back under budget.
+			if estimate.BudgetUsed() < b.CompactionThreshold {
+				compactionbridge.Compact(ctx, request, estimate.BudgetUsed(), b.CompactionThreshold)
+			}
+		}
 		canonical.RequestTimeout = b.RequestTimeout
 		canonical.PromptCacheKey = promptCacheKey(ctx, canonical.Model)
 		callStart := time.Now()
@@ -120,7 +188,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		var activeSpan trace.Span
 		if b.Enricher != nil {
 			activeSpan = trace.SpanFromContext(ctx)
-			b.Enricher.EnrichLLMRequestSpan(ctx, activeSpan, &normalized, canonical.Model, stream)
+			b.Enricher.EnrichLLMRequestSpan(ctx, activeSpan, normalized, canonical.Model, stream)
 		}
 		events, err := b.Backend.Stream(ctx, canonical)
 		if err != nil {
@@ -134,6 +202,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		var responseModel string
 		var finish genai.FinishReason
 		usageSeen := false
+		var initialInputTokens, contextWindowTokens int64
 		started := false
 		done := false
 		partialEmitted := false
@@ -244,6 +313,8 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 				usage = event.Usage.Normalized()
 				usageSeen = true
+				initialInputTokens = event.InitialInputTokens
+				contextWindowTokens = event.ContextWindowTokens
 			case tukemodel.EventProtocolAnomaly:
 				if event.Anomaly == nil || event.Anomaly.Code == "" {
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "protocol_anomaly event omitted its code", nil))
@@ -267,6 +338,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				finish = ""
 				usage = contracts.TokenUsage{}
 				usageSeen = false
+				initialInputTokens, contextWindowTokens = 0, 0
 				started = false
 				partialEmitted = false
 				if shouldNotify && !yield(&model.LLMResponse{
@@ -324,7 +396,8 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					}
 					metadata[contracts.ProtocolAnomaliesMetadataKey] = anomalies
 				}
-				if hostedStatuses := content.hostedToolMetadata(); len(hostedStatuses) > 0 {
+				hostedStatuses := content.hostedToolMetadata()
+				if len(hostedStatuses) > 0 {
 					if metadata == nil {
 						metadata = make(map[string]any, 1)
 					}
@@ -335,6 +408,22 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 						metadata = make(map[string]any, 1)
 					}
 					metadata[contracts.PromptCacheDiagnosticsMetadataKey] = event.PromptCacheDiagnostics
+				}
+				if b.ContextEstimator != nil {
+					if event.ModelVersion != "" && len(diagnostics.ProtocolAnomalies) == 0 && len(hostedStatuses) == 0 {
+						b.ContextEstimator.Observe(estimate, event.ModelVersion, initialInputTokens)
+					}
+					if metadata == nil {
+						metadata = make(map[string]any, 3)
+					}
+					metadata[contracts.EstimatedInputTokensMetadataKey] = estimate.PromptTokens()
+					metadata[contracts.ContextBudgetMarginTokensMetadataKey] = estimate.BudgetMarginTokens()
+				}
+				if contextWindowTokens > 0 {
+					if metadata == nil {
+						metadata = make(map[string]any, 1)
+					}
+					metadata[contracts.ContextWindowTokensMetadataKey] = contextWindowTokens
 				}
 				finalResponse := &model.LLMResponse{
 					Content:          &genai.Content{Role: genai.RoleModel, Parts: content.parts()},
@@ -696,6 +785,28 @@ func markDisplaySafeThinkingSummary(part *genai.Part, safe bool) {
 
 func thinkingDeltaDisplaySafe(event tukemodel.StreamEvent, request tukemodel.ThinkingRequest) bool {
 	return request.Summary && strings.Contains(strings.ToLower(event.RawType), "summary")
+}
+
+func (b *Bridge) measure(ctx context.Context, req tukemodel.Request) (contextusage.Estimate, error) {
+	if p, ok := b.Backend.(tukemodel.PromptInputNormalizer); ok {
+		var err error
+		req, err = p.PromptInput(req)
+		if err != nil {
+			return contextusage.Estimate{}, err
+		}
+	}
+	return b.ContextEstimator.Measure(ctx, req), nil
+}
+
+func (b *Bridge) prepare(request *model.LLMRequest) (*model.LLMRequest, tukemodel.Request, error) {
+	normalized := *request
+	if normalized.Model == "" || normalized.Model == b.Name() {
+		normalized.Model = b.DefaultModel
+	}
+	normalized.Contents = normalizeToolHistory(request.Contents)
+	canonical, err := toRequest(&normalized, b.DefaultModel, b.Thinking)
+	canonical.HostedTools = b.HostedTools
+	return &normalized, canonical, err
 }
 
 func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemodel.ThinkingRequest) (tukemodel.Request, error) {

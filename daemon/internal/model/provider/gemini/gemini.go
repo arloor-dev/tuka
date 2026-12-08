@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -780,6 +781,39 @@ func (b *Backend) downloadInputBytes(ctx context.Context, rawURL string) ([]byte
 	return data, strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]), nil
 }
 
+// PromptInput projects the same assistant parts as the wire encoder. A
+// replayed part can contain both plaintext and an opaque thought signature.
+func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
+	req.Messages = slices.Clone(req.Messages)
+	for i := range req.Messages {
+		msg := &req.Messages[i]
+		if len(msg.RawItems) == 0 || msg.Role != "assistant" {
+			continue
+		}
+		parts, err := buildAssistantParts(*msg)
+		if err != nil {
+			return tukemodel.Request{}, err
+		}
+		msg.RawItems, msg.Content, msg.ToolCalls = nil, "", nil
+		for _, part := range parts {
+			if len(part.ThoughtSignature) > 0 {
+				msg.OpaqueReplay++
+			}
+			if part.Text != "" {
+				msg.ReplayText = append(msg.ReplayText, part.Text)
+			}
+			if call := part.FunctionCall; call != nil {
+				args, err := json.Marshal(call.Args)
+				if err != nil {
+					return tukemodel.Request{}, err
+				}
+				msg.ToolCalls = append(msg.ToolCalls, tukemodel.ToolCall{ID: call.ID, Name: call.Name, Arguments: args})
+			}
+		}
+	}
+	return req, nil
+}
+
 func buildAssistantParts(msg tukemodel.Message) ([]*genai.Part, error) {
 	// Replay preserved Gemini parts verbatim when available and consistent with
 	// msg.ToolCalls so ThoughtSignatures survive multi-turn tool loops intact.
@@ -917,19 +951,22 @@ func (b *Backend) runStream(
 	stream := client.Models.GenerateContentStream(ctx, modelName, contents, genCfg)
 
 	var (
-		started           bool
-		responseID        string
-		responseModel     = modelName
-		inThinking        bool
-		inText            bool
-		toolCallSeq       int
-		visibleText       strings.Builder
-		lastUsage         *contracts.TokenUsage
-		finishReason      string
-		hasToolCalls      bool
-		emittedSearch     bool
-		groundingMetadata *genai.GroundingMetadata
-		rawParts          partAccumulator
+		started            bool
+		responseID         string
+		responseModel      = modelName
+		inThinking         bool
+		inText             bool
+		toolCallSeq        int
+		visibleText        strings.Builder
+		lastUsage          *contracts.TokenUsage
+		initialInputTokens int64
+		sawToolUsage       bool
+		modelVersion       string
+		finishReason       string
+		hasToolCalls       bool
+		emittedSearch      bool
+		groundingMetadata  *genai.GroundingMetadata
+		rawParts           partAccumulator
 	)
 
 	closeThinking := func() bool {
@@ -965,6 +1002,7 @@ func (b *Backend) runStream(
 		}
 		if resp.ModelVersion != "" {
 			responseModel = resp.ModelVersion
+			modelVersion = resp.ModelVersion
 		}
 		if !started {
 			started = true
@@ -980,6 +1018,12 @@ func (b *Backend) runStream(
 		if resp.UsageMetadata != nil {
 			u := mapUsage(resp.UsageMetadata)
 			lastUsage = &u
+			sawToolUsage = sawToolUsage || resp.UsageMetadata.ToolUsePromptTokenCount > 0
+			if len(req.HostedTools) == 0 && !sawToolUsage {
+				initialInputTokens = int64(resp.InitialPromptTokenCount())
+			} else {
+				initialInputTokens = 0
+			}
 		}
 
 		if len(resp.Candidates) == 0 || resp.Candidates[0] == nil {
@@ -1124,7 +1168,10 @@ func (b *Backend) runStream(
 		return
 	}
 	if lastUsage != nil {
-		if !yield(tukemodel.StreamEvent{Type: tukemodel.EventUsage, Usage: lastUsage}, nil) {
+		if ctx.Err() != nil || finishReason != "stop" || modelVersion == "" || groundingMetadata != nil {
+			initialInputTokens = 0
+		}
+		if !yield(tukemodel.StreamEvent{Type: tukemodel.EventUsage, Usage: lastUsage, InitialInputTokens: initialInputTokens}, nil) {
 			return
 		}
 	}
@@ -1151,12 +1198,13 @@ func (b *Backend) runStream(
 
 	citations := extractGroundingCitations(groundingMetadata, visibleText.String())
 	yield(tukemodel.StreamEvent{
-		Type:        tukemodel.EventResponseDone,
-		ResponseID:  responseID,
-		Model:       responseModel,
-		Finish:      &tukemodel.Finish{Reason: finishReason},
-		Citations:   citations,
-		OpaqueItems: opaqueItems,
+		Type:         tukemodel.EventResponseDone,
+		ResponseID:   responseID,
+		Model:        responseModel,
+		ModelVersion: modelVersion,
+		Finish:       &tukemodel.Finish{Reason: finishReason},
+		Citations:    citations,
+		OpaqueItems:  opaqueItems,
 	}, nil)
 }
 

@@ -301,6 +301,19 @@ class AgentTimelineTest {
     }
 
     @Test
+    fun contextReadingsUseLastStepInsteadOfSumming() {
+        val usage = addUsage(
+            AgentUsage(inputTokens = 100_000, estimatedInputTokens = 6_000, providerWindowTokens = 8_000),
+            AgentUsage(inputTokens = 80_000, estimatedInputTokens = 7_000, providerWindowTokens = 9_000),
+        )
+        assertEquals(180_000, usage?.inputTokens)
+        assertEquals(7_000, usage?.estimatedInputTokens)
+        assertEquals(9_000, usage?.providerWindowTokens)
+        assertTrue(formatUsageTokens(usage)?.startsWith("预计输入 7k · 服务端末步占用 9k · 用量 ↑ 180k") == true)
+        assertEquals(0, addUsage(usage, AgentUsage(inputTokens = 1))?.providerWindowTokens)
+    }
+
+    @Test
     fun formatUsageTokensSupportsMillionsWithoutOverflow() {
         val formatted = formatUsageTokens(
             AgentUsage(

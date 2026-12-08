@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,6 +36,7 @@ import (
 const (
 	DefaultBaseURL          = "https://api.openai.com/v1"
 	DefaultModel            = "gpt-5.6-terra"
+	DeepSeekFlashModel      = "deepseek-flash"
 	DefaultMaxContextTokens = 270_000
 
 	defaultMaxBody        = int64(16 << 20)
@@ -47,18 +50,17 @@ const (
 var errResponseTooLarge = errors.New("provider response exceeds configured limit")
 
 type Config struct {
-	BaseURL          string
-	APIKey           func(context.Context) (string, error)
-	OnAuthRejected   func(ctx context.Context, rejectedKey string) (string, error)
-	HTTPClient       *http.Client
-	Model            string
-	VisionModel      string
-	CompactThreshold int64
-	MaxContextTokens int64
-	MaxOutputTokens  int64
-	MaxBody          int64
-	MaxEventBytes    int
-	RequestTimeout   time.Duration
+	BaseURL                      string
+	APIKey                       func(context.Context) (string, error)
+	OnAuthRejected               func(ctx context.Context, rejectedKey string) (string, error)
+	HTTPClient                   *http.Client
+	Model                        string
+	CompactThreshold             int64
+	MaxContextTokens             int64
+	MaxOutputTokens              int64
+	MaxBody                      int64
+	MaxEventBytes                int
+	RequestTimeout               time.Duration
 	ExtraHeader                  http.Header
 	Logger                       *slog.Logger
 	Profile                      *ProviderProfile
@@ -72,6 +74,7 @@ type Config struct {
 type ProviderProfile struct {
 	ID                             string
 	DisplayName                    string
+	FixedModel                     string
 	ThinkingProvider               string
 	ThinkingLevels                 []tukemodel.ThinkingLevel
 	ThinkingReplay                 string
@@ -133,6 +136,7 @@ func OpenAIOAuthProfile() ProviderProfile {
 func DeepSeekProfile() ProviderProfile {
 	return ProviderProfile{
 		ID: "deepseek", DisplayName: "DeepSeek", ThinkingProvider: "deepseek_responses",
+		FixedModel: DeepSeekFlashModel,
 		ThinkingLevels: []tukemodel.ThinkingLevel{
 			tukemodel.ThinkingOff, tukemodel.ThinkingHigh, tukemodel.ThinkingMax,
 		},
@@ -199,11 +203,12 @@ func New(cfg Config) (*Backend, error) {
 		return nil, err
 	}
 	cfg.BaseURL = baseURL
-	if strings.TrimSpace(cfg.Model) == "" {
+	cfg.Model = strings.TrimSpace(cfg.Model)
+	if profile.FixedModel != "" {
+		cfg.Model = profile.FixedModel
+	} else if cfg.Model == "" {
 		cfg.Model = DefaultModel
 	}
-	cfg.Model = strings.TrimSpace(cfg.Model)
-	cfg.VisionModel = strings.TrimSpace(cfg.VisionModel)
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
@@ -256,36 +261,8 @@ func New(cfg Config) (*Backend, error) {
 	return &Backend{
 		cfg:     cfg,
 		profile: profile,
-		models:  catalogModels(cfg.Model, cfg.VisionModel, capabilities),
+		models:  []tukemodel.ModelDescriptor{{ID: cfg.Model, Capabilities: capabilities}},
 	}, nil
-}
-
-func catalogModels(model, visionModel string, capabilities tukemodel.Capabilities) []tukemodel.ModelDescriptor {
-	models := []tukemodel.ModelDescriptor{{ID: model, Capabilities: capabilities}}
-	if visionModel != "" && visionModel != model {
-		models = append(models, tukemodel.ModelDescriptor{ID: visionModel, Capabilities: capabilities})
-	}
-	return models
-}
-
-func requestHasImages(req tukemodel.Request) bool {
-	for _, message := range req.Messages {
-		if len(message.Images) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func (b *Backend) resolveModel(req tukemodel.Request) string {
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = b.cfg.Model
-	}
-	if vision := strings.TrimSpace(b.cfg.VisionModel); vision != "" && requestHasImages(req) {
-		return vision
-	}
-	return model
 }
 
 func validateBaseURL(raw, provider string) (string, error) {
@@ -328,6 +305,12 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	if ctx == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "nil request context", nil)
 	}
+	req.Model = strings.TrimSpace(req.Model)
+	if req.Model == "" {
+		req.Model = b.cfg.Model
+	} else if b.profile.FixedModel != "" && req.Model != b.profile.FixedModel {
+		return nil, contracts.E(contracts.ErrInvalidArgument, provider+" only supports model "+b.profile.FixedModel, nil)
+	}
 	timeout := b.cfg.RequestTimeout
 	if req.RequestTimeout > 0 {
 		timeout = req.RequestTimeout
@@ -351,7 +334,6 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		cancel()
 		return nil, contracts.E(contracts.ErrAuthRequired, provider+" credential is empty", nil)
 	}
-	req.Model = b.resolveModel(req)
 	comparisonResponseID := b.comparisonResponseID(req)
 	req.PromptCacheComparisonResponseID = comparisonResponseID
 
@@ -466,7 +448,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			}
 		}
 		response.Body = &boundedReadCloser{source: response.Body, remaining: b.cfg.MaxBody}
-		return b.decode(requestCtx, cancel, response, key, req.PromptCacheKey, comparisonResponseID), nil
+		return b.decode(requestCtx, cancel, response, key, req.PromptCacheKey, comparisonResponseID, b.cfg.CompactThreshold <= 0 && req.Continuation.ProviderResponseID == ""), nil
 	}
 }
 
@@ -565,7 +547,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	messages := req.Messages
 	if b.profile.SupportsContextManagement {
 		var err error
-		messages, err = pruneBeforeLatestCompaction(req.Messages)
+		messages, err = pruneBeforeLatestCompaction(messages)
 		if err != nil {
 			return responses.ResponseNewParams{}, err
 		}
@@ -708,102 +690,111 @@ func marshalStreamingRequest(wire responses.ResponseNewParams) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
+func (b *Backend) normalizedReplay(rawItems json.RawMessage) ([]responses.ResponseInputItemUnion, error) {
+	if len(rawItems) == 0 {
+		return nil, nil
+	}
+	var opaque []json.RawMessage
+	if err := json.Unmarshal(rawItems, &opaque); err != nil {
+		return nil, contracts.E(contracts.ErrInvalidArgument, "decode "+b.profile.DisplayName+" continuation items", err)
+	}
+	// Older Tuke releases could persist both a provisional and a completed
+	// encrypted snapshot for the same streamed output item. Normalize again at
+	// replay time so existing sessions self-heal without rewriting their event
+	// history. The last revision for an ID wins while retaining the item's first
+	// position in the response output order.
+	normalized := make([]responses.ResponseInputItemUnion, 0, len(opaque))
+	normalizedPayloadKeys := make([]string, 0, len(opaque))
+	idIndexes := make(map[string]int)
+	payloadIndexes := make(map[string]int)
+	for _, raw := range opaque {
+		if b.profile.OmitReasoningStatusReplay {
+			var err error
+			raw, err = omitReasoningReplayStatus(raw)
+			if err != nil {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", err)
+			}
+		}
+		var item responses.ResponseInputItemUnion
+		if !json.Valid(raw) || json.Unmarshal(raw, &item) != nil {
+			return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+		}
+		var payloadKey string
+		switch item.Type {
+		case "reasoning":
+			if b.profile.SupportsEncryptedItems && item.EncryptedContent != "" {
+				payloadKey = item.Type + "\x00" + item.EncryptedContent
+			} else if b.profile.ExposeReasoningText && item.ID != "" && rawItemHasReplayPayload(raw) {
+				payloadKey = item.Type + "\x00" + item.ID
+			} else {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+			}
+		case "compaction":
+			if !b.profile.SupportsContextManagement || item.EncryptedContent == "" {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+			}
+			payloadKey = item.Type + "\x00" + item.EncryptedContent
+		case "web_search_call":
+			if item.ID == "" {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+			}
+			payloadKey = item.Type + "\x00" + item.ID
+		case "x_search_call":
+			if !b.profile.SupportsXSearch || item.ID == "" {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+			}
+			payloadKey = item.Type + "\x00" + item.ID
+		case "custom_tool_call":
+			if !b.profile.SupportsXSearch || item.ID == "" {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+			}
+			if _, ok := hostedCustomToolName(item.Name, item.CallID); !ok {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+			}
+			payloadKey = item.Type + "\x00" + item.ID
+		case "code_interpreter_call":
+			if !b.profile.SupportsCodeInterpreter || item.ID == "" {
+				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+			}
+			payloadKey = item.Type + "\x00" + item.ID
+		default:
+			return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
+		}
+		index, exists := -1, false
+		if item.ID != "" {
+			index, exists = idIndexes[item.Type+"\x00"+item.ID]
+		}
+		if !exists {
+			index, exists = payloadIndexes[payloadKey]
+		}
+		if exists {
+			previousPayloadKey := normalizedPayloadKeys[index]
+			if payloadIndexes[previousPayloadKey] == index {
+				delete(payloadIndexes, previousPayloadKey)
+			}
+			normalized[index] = item
+			normalizedPayloadKeys[index] = payloadKey
+		} else {
+			index = len(normalized)
+			normalized = append(normalized, item)
+			normalizedPayloadKeys = append(normalizedPayloadKeys, payloadKey)
+		}
+		payloadIndexes[payloadKey] = index
+		if item.ID != "" {
+			idIndexes[item.Type+"\x00"+item.ID] = index
+		}
+	}
+	return normalized, nil
+}
+
 func (b *Backend) responseInputItems(ctx context.Context, message tukemodel.Message) (responses.ResponseInputParam, error) {
 	var items responses.ResponseInputParam
-	if len(message.RawItems) > 0 {
-		var opaque []json.RawMessage
-		if err := json.Unmarshal(message.RawItems, &opaque); err != nil {
-			return nil, contracts.E(contracts.ErrInvalidArgument, "decode "+b.profile.DisplayName+" continuation items", err)
-		}
-		// Older Tuke releases could persist both a provisional and a completed
-		// encrypted snapshot for the same streamed output item. Normalize again at
-		// replay time so existing sessions self-heal without rewriting their event
-		// history. The last revision for an ID wins while retaining the item's first
-		// position in the response output order.
-		normalized := make([]responses.ResponseInputItemUnion, 0, len(opaque))
-		normalizedPayloadKeys := make([]string, 0, len(opaque))
-		idIndexes := make(map[string]int)
-		payloadIndexes := make(map[string]int)
-		for _, raw := range opaque {
-			if b.profile.OmitReasoningStatusReplay {
-				var err error
-				raw, err = omitReasoningReplayStatus(raw)
-				if err != nil {
-					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", err)
-				}
-			}
-			var item responses.ResponseInputItemUnion
-			if !json.Valid(raw) || json.Unmarshal(raw, &item) != nil {
-				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-			}
-			var payloadKey string
-			switch item.Type {
-			case "reasoning":
-				if b.profile.SupportsEncryptedItems && item.EncryptedContent != "" {
-					payloadKey = item.Type + "\x00" + item.EncryptedContent
-				} else if b.profile.ExposeReasoningText && item.ID != "" && rawItemHasReplayPayload(raw) {
-					payloadKey = item.Type + "\x00" + item.ID
-				} else {
-					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-				}
-			case "compaction":
-				if !b.profile.SupportsContextManagement || item.EncryptedContent == "" {
-					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-				}
-				payloadKey = item.Type + "\x00" + item.EncryptedContent
-			case "web_search_call":
-				if item.ID == "" {
-					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-				}
-				payloadKey = item.Type + "\x00" + item.ID
-			case "x_search_call":
-				if !b.profile.SupportsXSearch || item.ID == "" {
-					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-				}
-				payloadKey = item.Type + "\x00" + item.ID
-			case "custom_tool_call":
-				if !b.profile.SupportsXSearch || item.ID == "" {
-					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-				}
-				if _, ok := hostedCustomToolName(item.Name, item.CallID); !ok {
-					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-				}
-				payloadKey = item.Type + "\x00" + item.ID
-			case "code_interpreter_call":
-				if !b.profile.SupportsCodeInterpreter || item.ID == "" {
-					return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-				}
-				payloadKey = item.Type + "\x00" + item.ID
-			default:
-				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-			}
-			index, exists := -1, false
-			if item.ID != "" {
-				index, exists = idIndexes[item.Type+"\x00"+item.ID]
-			}
-			if !exists {
-				index, exists = payloadIndexes[payloadKey]
-			}
-			if exists {
-				previousPayloadKey := normalizedPayloadKeys[index]
-				if payloadIndexes[previousPayloadKey] == index {
-					delete(payloadIndexes, previousPayloadKey)
-				}
-				normalized[index] = item
-				normalizedPayloadKeys[index] = payloadKey
-			} else {
-				index = len(normalized)
-				normalized = append(normalized, item)
-				normalizedPayloadKeys = append(normalizedPayloadKeys, payloadKey)
-			}
-			payloadIndexes[payloadKey] = index
-			if item.ID != "" {
-				idIndexes[item.Type+"\x00"+item.ID] = index
-			}
-		}
-		for _, item := range normalized {
-			items = append(items, item.ToParam())
-		}
+	replay, err := b.normalizedReplay(message.RawItems)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range replay {
+		items = append(items, item.ToParam())
 	}
 	switch message.Role {
 	case "system", "user":
@@ -961,6 +952,51 @@ func omitReasoningReplayStatus(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	delete(fields, "status")
 	return json.Marshal(fields)
+}
+
+// PromptInput uses the same pruning and replay deduplication as the wire encoder.
+// Ciphertext is represented by a fixed reserve, not fed to the tokenizer.
+func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
+	if b.profile.SupportsContextManagement {
+		var err error
+		req.Messages, err = pruneBeforeLatestCompaction(req.Messages)
+		if err != nil {
+			return tukemodel.Request{}, err
+		}
+	}
+	req.Messages = slices.Clone(req.Messages)
+	for i := range req.Messages {
+		msg := &req.Messages[i]
+		replay, err := b.normalizedReplay(msg.RawItems)
+		if err != nil {
+			return tukemodel.Request{}, err
+		}
+		msg.RawItems = nil
+		for _, item := range replay {
+			if item.EncryptedContent != "" || item.Type != "reasoning" {
+				// Hosted replay may also contain provider-side state we cannot count.
+				msg.OpaqueReplay++
+			}
+			for _, part := range item.Content.OfResponseReasoningItemContentArray {
+				msg.ReplayText = append(msg.ReplayText, part.Text)
+			}
+			for _, part := range item.Summary {
+				msg.ReplayText = append(msg.ReplayText, part.Text)
+			}
+			for _, text := range []string{item.Code, item.Input, item.Action.Query} {
+				if text != "" {
+					msg.ReplayText = append(msg.ReplayText, text)
+				}
+			}
+			msg.ReplayText = append(msg.ReplayText, item.Action.Queries...)
+			for _, output := range item.Outputs {
+				if output.Logs != "" {
+					msg.ReplayText = append(msg.ReplayText, output.Logs)
+				}
+			}
+		}
+	}
+	return req, nil
 }
 
 // pruneBeforeLatestCompaction applies OpenAI's stateless chaining guidance:
@@ -1245,7 +1281,7 @@ func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukem
 	return result, invalid
 }
 
-func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string) tukemodel.EventStream {
+func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string, allowInitialCount bool) tukemodel.EventStream {
 	return func(yield func(tukemodel.StreamEvent, error) bool) {
 		defer cancel()
 		provider := b.profile.DisplayName
@@ -1313,6 +1349,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				Type: tukemodel.EventResponseStart, ResponseID: resp.ID, Model: string(resp.Model), RawType: "response.created",
 			}, nil)
 		}
+		ranHostedTool := false
 		captureItem := func(index int, item responses.ResponseOutputItemUnion) (responses.ResponseOutputItemUnion, error) {
 			raw := json.RawMessage(item.RawJSON())
 			if item.Type == "" || !json.Valid(raw) {
@@ -1320,6 +1357,12 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			_, isHostedCustomCall := hostedCustomToolName(item.Name, item.CallID)
 			isHostedCustomCall = item.Type == "custom_tool_call" && isHostedCustomCall
+			switch item.Type {
+			case "message", "reasoning", "function_call":
+			default:
+				// Unknown output is not evidence of a clean initial prompt.
+				ranHostedTool = true
+			}
 			if item.Type == "custom_tool_call" && (!b.profile.SupportsXSearch || !isHostedCustomCall) {
 				return item, fmt.Errorf("unsupported %s custom tool call %q", provider, item.Name)
 			}
@@ -1386,6 +1429,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			return yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd, RawType: rawType}, nil)
 		}
 		emitHostedStatus := func(index int, name, callID, status, rawType string) bool {
+			ranHostedTool = true
 			key := name + "\x00" + callID
 			isNew := !seenHostedTools[key]
 			seenHostedTools[key] = true
@@ -1476,7 +1520,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				RawType:  "response.output_item.done",
 			}, nil)
 		}
-		finalize := func(resp responses.Response) bool {
+		finalize := func(resp responses.Response, eventType string) bool {
 			if !start(resp) {
 				return false
 			}
@@ -1524,7 +1568,19 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					CacheReadTokens:  resp.Usage.InputTokensDetails.CachedTokens,
 					CacheWriteTokens: resp.Usage.InputTokensDetails.CacheWriteTokens,
 				}.Normalized()
-				if !yield(tukemodel.StreamEvent{Type: tukemodel.EventUsage, Usage: &usage, RawType: "response.completed"}, nil) {
+				usageEvent := tukemodel.StreamEvent{Type: tukemodel.EventUsage, Usage: &usage, RawType: "response.completed"}
+				samePrompt := true
+				if b.profile.ID == "grok" {
+					input, output, ok := grokContextWindow(resp.Usage)
+					usageEvent.ContextWindowTokens = input + output
+					samePrompt = ok && input == usage.InputTokens && output == usage.OutputTokens
+				}
+				if allowInitialCount && !ranHostedTool && eventType == "response.completed" && resp.Status == responses.ResponseStatusCompleted &&
+					(resp.Truncation == "" || resp.Truncation == responses.ResponseTruncationDisabled) && resp.JSON.Output.Valid() &&
+					resp.ToolUsage.WebSearch.NumRequests == 0 && resp.ToolUsage.ImageGen.TotalTokens == 0 && samePrompt {
+					usageEvent.InitialInputTokens = usage.InputTokens
+				}
+				if !yield(usageEvent, nil) {
 					return false
 				}
 			}
@@ -1577,7 +1633,8 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			return yield(tukemodel.StreamEvent{
 				Type: tukemodel.EventResponseDone, ResponseID: resp.ID, Model: string(resp.Model),
-				Finish: &tukemodel.Finish{Reason: reason}, Citations: normalizedCitations,
+				ModelVersion: string(resp.Model),
+				Finish:       &tukemodel.Finish{Reason: reason}, Citations: normalizedCitations,
 				PromptCacheDiagnostics: cacheDiagnostics,
 				OpaqueItems:            opaque, RawType: "response.completed",
 			}, nil)
@@ -1918,7 +1975,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					return
 				}
 			case "response.completed", "response.incomplete":
-				if !finalize(payload.Response) {
+				if !finalize(payload.Response, payload.Type) {
 					return
 				}
 				return
@@ -1959,6 +2016,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				failProvider(classifyErrorCode(code), message)
 				return
 			default:
+				// The event may represent a provider-side action we don't know
+				// how to account for. Continue streaming, but don't calibrate.
+				ranHostedTool = true
 				// Responses event types evolve over time, and compatible gateways
 				// may add their own informational events. A valid but unsupported
 				// event must not interrupt text/tool events that follow it.
@@ -2125,4 +2185,22 @@ func extractPromptCacheDiagnostics(raw responses.ResponsePromptCacheDiagnosticsU
 		out.ComparisonReusableTokens = miss.ComparisonReusableTokens
 	}
 	return out
+}
+
+// Grok's gateway preserves this xAI extension even when it rewrites total_tokens.
+func grokContextWindow(usage responses.ResponseUsage) (int64, int64, bool) {
+	var raw struct {
+		Context struct {
+			Input  *int64 `json:"input_tokens"`
+			Output *int64 `json:"output_tokens"`
+		} `json:"context_details"`
+	}
+	if json.Unmarshal([]byte(usage.RawJSON()), &raw) != nil || raw.Context.Input == nil || raw.Context.Output == nil {
+		return 0, 0, false
+	}
+	input, output := *raw.Context.Input, *raw.Context.Output
+	if input < 0 || output < 0 || output > math.MaxInt64-input {
+		return 0, 0, false
+	}
+	return input, output, true
 }

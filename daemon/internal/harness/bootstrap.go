@@ -37,11 +37,11 @@ import (
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
-	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
 )
 
 // App is a running local Tuka daemon: loopback HTTP/SSE handler, Feishu
@@ -519,18 +519,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			return app, skillErr
 		}
 		skillToolsets := []tool.Toolset{agentSkillToolset}
-		beforeMainModelSteer := func(ctx agent.Context, req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if steerBroker != nil && ctx != nil {
-				allSteers, _ := steerBroker.ConsumeForInvocation(ctx.UserID(), ctx.SessionID(), ctx.InvocationID(), "main")
-				if len(allSteers) > 0 {
-					hitl.InjectSteeringIntoRequest(req, allSteers)
-				}
-			}
-			return nil, nil
-		}
+		stack.LLM.Steering = steerBroker
+		stack.LLM.ContextEstimator.PDFPages = mediaStore.PDFPages
 		afterMainToolPublish := func(ctx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
 			if ctx == nil || eventHub == nil {
 				return nil, nil
@@ -562,7 +552,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			Name: cfg.AgentName, Description: cfg.Description, Instruction: cfg.Instruction,
 			Model: stack.LLM, Tools: providerTools, Toolsets: skillToolsets,
 			MaxOutputTokens:      stack.MaxOutputTokens,
-			BeforeModelCallbacks: []llmagent.BeforeModelCallback{beforeMainModelSteer, workspaceLoader.BeforeModel},
+			BeforeModelCallbacks: []llmagent.BeforeModelCallback{workspaceLoader.BeforeModel},
 			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{workspaceLoader.BeforeTool},
 			AfterToolCallbacks:   []llmagent.AfterToolCallback{afterMainToolPublish},
 			OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{webtools.RecoverToolError},
@@ -580,7 +570,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			AppName: cfg.AppName, Agent: rootAgent,
 			SessionService: services.Sessions, ArtifactService: services.Artifacts, MemoryService: services.Memory,
 			AutoCreateSession: true,
-			Compaction:        stack.Compaction,
+			Compaction:        compactionbridge.RunnerConfig(stack.Compaction),
 			PluginConfig:      runner.PluginConfig{Plugins: memoryPlugins},
 		})
 		if runnerErr != nil {
@@ -735,10 +725,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		FeishuBind:         feishuBinder,
 		Schedules:          scheduleService,
 		Images:             imageFetcher,
-		Version:           cfg.Version,
-		Headless:          cfg.Headless,
-		OpenAIOAuth:       openAIOAuthMgr,
-		OpenAIOAuthActive: openAIOAuthActive,
+		Version:            cfg.Version,
+		Headless:           cfg.Headless,
+		OpenAIOAuth:        openAIOAuthMgr,
+		OpenAIOAuthActive:  openAIOAuthActive,
 	}
 	if app.browserSessions != nil {
 		apiConfig.BrowserSessions = app.browserSessions

@@ -111,6 +111,14 @@ func (b *RetryBackend) Capabilities(ctx context.Context, model string) (tukemode
 	return b.backend.Capabilities(ctx, model)
 }
 
+// PromptInput forwards provider-side prompt pruning through the retry wrapper.
+func (b *RetryBackend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
+	if p, ok := b.backend.(tukemodel.PromptInputNormalizer); ok {
+		return p.PromptInput(req)
+	}
+	return req, nil
+}
+
 func (b *RetryBackend) Stream(ctx context.Context, request tukemodel.Request) (tukemodel.EventStream, error) {
 	stream, attempt, err := b.open(ctx, request, 1)
 	if err != nil {

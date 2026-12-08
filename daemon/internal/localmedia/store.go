@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	_ "golang.org/x/image/webp"
@@ -61,6 +62,9 @@ type Object struct {
 type Store struct {
 	root string
 	db   *sql.DB
+
+	pdfMu    sync.Mutex
+	pdfPages map[string]int
 }
 
 const createTableSQL = `CREATE TABLE IF NOT EXISTS tuka_media_objects (

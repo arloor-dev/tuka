@@ -3,6 +3,7 @@ FROM golang:1.26-bookworm AS builder
 WORKDIR /src
 
 COPY daemon/go.mod daemon/go.sum ./daemon/
+COPY daemon/adkcontextcompact/go.mod ./daemon/adkcontextcompact/go.mod
 RUN cd daemon && go mod download
 
 COPY daemon ./daemon

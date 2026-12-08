@@ -1,0 +1,278 @@
+package adkbridge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hitl"
+	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/contextusage"
+	"github.com/arloor/tuka/daemon/internal/workspace"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/genai"
+)
+
+type recordingSummarizer struct {
+	calls int
+	err   error
+}
+
+func (s *recordingSummarizer) SummarizeEvents(_ context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+	s.calls++
+	if s.err != nil {
+		return compaction.SummarizeResult{}, s.err
+	}
+	return compaction.SummarizeResult{Content: genai.NewContentFromText("compacted history", genai.RoleModel)}, nil
+}
+
+// Simulate steering arriving while the summarizer is in flight, before the
+// pending main-model request has been sent.
+type steeringSummarizer struct {
+	recordingSummarizer
+	broker *hitl.SteerBroker
+}
+
+func (s *steeringSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	if _, err := s.broker.Enqueue("user", "session", "steering during summary"); err != nil {
+		return compaction.SummarizeResult{}, err
+	}
+	return s.recordingSummarizer.SummarizeEvents(ctx, events)
+}
+
+func TestRunnerCompactionUsesOutgoingPromptNotHistoricalUsage(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
+	t.Cleanup(func() { otel.SetTracerProvider(previous) })
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("workspace sentinel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loader := workspace.Loader{Fallback: dir}
+	clock := func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) }
+	var smallEstimate, largeEstimate int64
+	for _, bill := range []int32{20_000, 200_000} {
+		for _, large := range []bool{false, true} {
+			ctx := t.Context()
+			oldText := "older request sentinel"
+			if large {
+				oldText += strings.Repeat(" historical material", 1500)
+			}
+			backend := &recordingBackend{events: []tukemodel.StreamEvent{
+				{Type: tukemodel.EventTextStart},
+				{Type: tukemodel.EventTextDelta, Delta: "answer"},
+				{Type: tukemodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: int64(bill), OutputTokens: 2, TotalTokens: int64(bill) + 2}},
+				{Type: tukemodel.EventResponseDone, Model: "fixture-v1", Finish: &tukemodel.Finish{Reason: "stop"}},
+			}}
+			estimator := &contextusage.Estimator{}
+			broker := hitl.NewSteerBroker()
+			if _, err := broker.Enqueue("user", "session", "steering before summary"); err != nil {
+				t.Fatal(err)
+			}
+			var delivered []hitl.SteerMessage
+			broker.AddHooks(hitl.SteerHooks{OnDelivered: func(_, _, target string, messages []hitl.SteerMessage) {
+				if target != "main" {
+					t.Errorf("steering delivered to %q", target)
+				}
+				delivered = append(delivered, messages...)
+			}})
+			b := &Bridge{Backend: backend, DefaultModel: "fixture-model", ContextEstimator: estimator, CompactionThreshold: 1600, Steering: broker}
+			root, err := agentapp.New(agentapp.Config{Name: "testagent", Model: b, Instruction: "keep these instructions", Now: clock, BeforeModelCallbacks: []llmagent.BeforeModelCallback{
+				func(_ agent.Context, req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
+					hitl.InjectSteeringIntoRequest(req, []hitl.SteerMessage{{Text: "one-time steering sentinel"}})
+					return nil, nil
+				},
+				loader.BeforeModel,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := session.InMemoryService()
+			created, err := store.Create(ctx, &session.CreateRequest{AppName: "testapp", UserID: "user", SessionID: "session"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, ev := range []*session.Event{
+				{ID: "old-user", InvocationID: "old-turn", Author: "user", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText(oldText, genai.RoleUser)}},
+				{ID: "old-model", InvocationID: "old-turn", Author: "testagent", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("older answer", genai.RoleModel), UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: bill}}},
+				{ID: "retained-user", InvocationID: "retained-turn", Author: "user", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("retained question", genai.RoleUser)}},
+				{ID: "tool-call", InvocationID: "retained-turn", Author: "testagent", LLMResponse: adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "lookup-id", Name: "lookup", Args: map[string]any{"query": "retained arguments"}}}}}}},
+				{ID: "tool-result", InvocationID: "retained-turn", Author: "testagent", LLMResponse: adkmodel.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "lookup-id", Name: "lookup", Response: map[string]any{"result": "retained result"}}}}}}},
+				{ID: "retained-model", InvocationID: "retained-turn", Author: "testagent", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("retained answer", genai.RoleModel)}},
+			} {
+				ev.Timestamp = time.Unix(int64(i+1), 0)
+				if err := store.AppendEvent(ctx, created.Session, ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			summarizer := &steeringSummarizer{broker: broker}
+			spanStart := len(recorder.Ended())
+			run, err := runner.New(runner.Config{AppName: "testapp", Agent: root, SessionService: store, Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: b.CompactionThreshold, EventRetentionSize: 4, Summarizer: summarizer})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var estimate int64
+			for ev, err := range run.Run(ctx, "user", "session", genai.NewContentFromText("current question", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ev.UsageMetadata != nil && !ev.Partial {
+					if ev.UsageMetadata.PromptTokenCount != bill {
+						t.Fatalf("billing count changed: %v", ev.UsageMetadata)
+					}
+					estimate, _ = contracts.MetadataTokenCount(ev.CustomMetadata, contracts.EstimatedInputTokensMetadataKey)
+				}
+			}
+			var input strings.Builder
+			var pairedCall, pairedResult bool
+			for _, msg := range backend.request.Messages {
+				input.WriteString(msg.Content)
+				for _, call := range msg.ToolCalls {
+					pairedCall = pairedCall || call.ID == "lookup-id" && strings.Contains(string(call.Arguments), "retained arguments")
+				}
+				pairedResult = pairedResult || msg.Role == "tool" && msg.ToolCallID == "lookup-id" && strings.Contains(msg.Content, "retained result")
+				input.WriteByte('\n')
+			}
+			sent := input.String()
+			if !pairedCall || !pairedResult {
+				t.Fatal("tool call or matching result missing from request")
+			}
+			if estimate == 0 || len(backend.requests) != 1 {
+				t.Fatalf("missing estimate or request: estimate %d, calls %d", estimate, len(backend.requests))
+			}
+			for _, marker := range []string{"keep these instructions", "current question", "one-time steering sentinel", "steering before summary", "retained answer", "workspace sentinel"} {
+				if strings.Count(sent, marker) != 1 {
+					t.Fatalf("request lost or duplicated %q", marker)
+				}
+			}
+			var wantDelivered = []string{"steering before summary"}
+			if large {
+				wantDelivered = append(wantDelivered, "steering during summary")
+				if strings.Count(sent, "steering during summary") != 1 || strings.Count(sent, "[用户实时补充引导") != 2 {
+					t.Fatal("queued steering did not reach the same main request in one block")
+				}
+				var summarySpan, mainSpan bool
+				for _, span := range recorder.Ended()[spanStart:] {
+					attrs := make(map[attribute.Key]attribute.Value)
+					for _, attr := range span.Attributes() {
+						attrs[attr.Key] = attr.Value
+					}
+					if strings.HasPrefix(span.Name(), "compact_events ") {
+						summarySpan = attrs["gen_ai.compaction.token_threshold"].AsInt64() == int64(b.CompactionThreshold) &&
+							attrs["tuke.compaction.budget_before_tokens"].AsInt64() >= int64(b.CompactionThreshold)
+					}
+					if strings.HasPrefix(span.Name(), "generate_content ") {
+						mainSpan = attrs["tuke.compaction.budget_after_tokens"].AsInt64() > estimate &&
+							attrs["tuke.compaction.budget_after_tokens"].AsInt64() < int64(b.CompactionThreshold)
+					}
+				}
+				if !summarySpan || !mainSpan {
+					t.Fatalf("missing compaction budget telemetry: summary span=%v, main span=%v", summarySpan, mainSpan)
+				}
+				if summarizer.calls != 1 || !strings.Contains(sent, "compacted history") || strings.Contains(sent, "older request sentinel") || estimate >= int64(b.CompactionThreshold) {
+					t.Fatalf("expected one compacted request, summary calls=%d, sent estimate=%d", summarizer.calls, estimate)
+				}
+				if largeEstimate != 0 && estimate != largeEstimate {
+					t.Fatalf("billing usage changed post-compaction estimate: %d vs %d", estimate, largeEstimate)
+				}
+				largeEstimate = estimate
+			} else {
+				if summarizer.calls != 0 || !strings.Contains(sent, "older request sentinel") {
+					t.Fatal("historical billing usage triggered compaction")
+				}
+				if smallEstimate != 0 && estimate != smallEstimate {
+					t.Fatalf("billing usage changed estimate: %d vs %d", estimate, smallEstimate)
+				}
+				smallEstimate = estimate
+			}
+			var gotDelivered []string
+			for _, msg := range delivered {
+				gotDelivered = append(gotDelivered, msg.Text)
+			}
+			if !slices.Equal(gotDelivered, wantDelivered) || len(broker.Pending("user", "session")) != 0 {
+				t.Fatalf("delivered steering = %v, want %v", gotDelivered, wantDelivered)
+			}
+		}
+	}
+}
+
+func TestRunnerCompactionStopsAfterThreeFailuresAndResetsNextTurn(t *testing.T) {
+	ctx := t.Context()
+	summarizer := &recordingSummarizer{err: errors.New("fixture summarizer unavailable")}
+	backend := &recordingBackend{}
+	b := &Bridge{Backend: backend, DefaultModel: "fixture-model", ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: 160}
+	answer := []tukemodel.StreamEvent{
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: "answer"},
+		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	}
+	// Start above budget with no compactable history. Tool rounds build a window
+	// later in the same invocation, so early skips must not use a retry slot.
+	var attemptsByRound []int
+	toolEvents := func(round int) []tukemodel.StreamEvent {
+		return []tukemodel.StreamEvent{
+			{Type: tukemodel.EventToolCallEnd, ToolCall: &tukemodel.ToolCall{ID: fmt.Sprintf("fixture-%d", round), Name: "fixture_tool", Arguments: []byte(`{}`)}},
+			{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "tool_call"}},
+		}
+	}
+	backend.events = toolEvents(0)
+	fixtureTool, err := functiontool.New(functiontool.Config{Name: "fixture_tool", Description: "Return a fixture result"}, func(agent.Context, struct{}) (map[string]any, error) {
+		attemptsByRound = append(attemptsByRound, summarizer.calls)
+		if len(attemptsByRound) == 8 {
+			backend.events = answer
+		} else {
+			backend.events = toolEvents(len(attemptsByRound))
+		}
+		return map[string]any{"ok": true}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := llmagent.New(llmagent.Config{Name: "testagent", Model: b, Instruction: strings.Repeat("always over budget ", 200), Tools: []tool.Tool{fixtureTool}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{
+		AppName: "testapp", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true,
+		Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: b.CompactionThreshold, EventRetentionSize: 4, Summarizer: summarizer}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, question := range []string{"first question", "next question"} {
+		var answered bool
+		for ev, err := range run.Run(ctx, "user", "session", genai.NewContentFromText(question, genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			answered = answered || ev.Content != nil && len(ev.Content.Parts) == 1 && ev.Content.Parts[0].Text == "answer"
+		}
+		if !answered || summarizer.calls != 3+i {
+			t.Fatalf("turn %d: answered=%v, summary calls=%d, attempts by tool round=%v", i+1, answered, summarizer.calls, attemptsByRound)
+		}
+	}
+	if want := []int{0, 0, 0, 1, 2, 3, 3, 3}; !slices.Equal(attemptsByRound, want) {
+		t.Fatalf("attempts by tool round = %v, want %v", attemptsByRound, want)
+	}
+}

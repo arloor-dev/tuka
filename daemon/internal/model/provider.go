@@ -86,6 +86,12 @@ type LLMBackend interface {
 	Stream(context.Context, Request) (EventStream, error)
 }
 
+// PromptInputNormalizer projects the actual input for local token estimates.
+// The projected request is not sent to the provider.
+type PromptInputNormalizer interface {
+	PromptInput(Request) (Request, error)
+}
+
 type Message struct {
 	Role            string          `json:"role"`
 	Content         string          `json:"content,omitempty"`
@@ -94,6 +100,8 @@ type Message struct {
 	ToolCallID      string          `json:"tool_call_id,omitempty"`
 	Name            string          `json:"name,omitempty"`
 	RawItems        json.RawMessage `json:"raw_items,omitempty"`
+	ReplayText      []string        `json:"-"` // plaintext actually replayed by the provider
+	OpaqueReplay    int             `json:"-"` // replay items that cannot be tokenized locally
 	CacheBreakpoint bool            `json:"cache_breakpoint,omitempty"`
 	Images          []ImageInput    `json:"images,omitempty"`
 	Files           []FileInput     `json:"files,omitempty"`
@@ -152,16 +160,16 @@ type Continuation struct {
 }
 
 type Request struct {
-	Model           string                 `json:"model"`
-	Messages        []Message              `json:"messages"`
-	Tools           []ToolDefinition       `json:"tools,omitempty"`
-	HostedTools     []HostedToolDefinition `json:"hosted_tools,omitempty"`
-	MaxOutputTokens int64                  `json:"max_output_tokens,omitempty"`
-	Temperature     *float32               `json:"temperature,omitempty"`
-	Thinking        ThinkingRequest        `json:"thinking,omitempty"`
-	Continuation    Continuation           `json:"continuation,omitempty"`
-	AllowDowngrade  bool                   `json:"allow_downgrade,omitempty"`
-	Store           bool                   `json:"store"`
+	Model                           string                 `json:"model"`
+	Messages                        []Message              `json:"messages"`
+	Tools                           []ToolDefinition       `json:"tools,omitempty"`
+	HostedTools                     []HostedToolDefinition `json:"hosted_tools,omitempty"`
+	MaxOutputTokens                 int64                  `json:"max_output_tokens,omitempty"`
+	Temperature                     *float32               `json:"temperature,omitempty"`
+	Thinking                        ThinkingRequest        `json:"thinking,omitempty"`
+	Continuation                    Continuation           `json:"continuation,omitempty"`
+	AllowDowngrade                  bool                   `json:"allow_downgrade,omitempty"`
+	Store                           bool                   `json:"store"`
 	RequestID                       string                 `json:"request_id"`
 	PromptCacheKey                  string                 `json:"prompt_cache_key,omitempty"`
 	PromptCacheComparisonResponseID string                 `json:"prompt_cache_comparison_response_id,omitempty"`
@@ -231,16 +239,24 @@ type PromptCacheDiagnostics struct {
 }
 
 type StreamEvent struct {
-	Type                   EventType               `json:"type"`
-	ResponseID             string                  `json:"response_id,omitempty"`
-	Model                  string                  `json:"model,omitempty"`
-	ItemID                 string                  `json:"item_id,omitempty"`
-	Index                  int                     `json:"index,omitempty"`
-	Delta                  string                  `json:"delta,omitempty"`
-	ToolCall               *ToolCall               `json:"tool_call,omitempty"`
-	HostedTool             *HostedToolStatus       `json:"hosted_tool,omitempty"`
-	Citations              []Citation              `json:"citations,omitempty"`
-	Usage                  *contracts.TokenUsage   `json:"usage,omitempty"`
+	Type       EventType             `json:"type"`
+	ResponseID string                `json:"response_id,omitempty"`
+	Model      string                `json:"model,omitempty"`
+	ItemID     string                `json:"item_id,omitempty"`
+	Index      int                   `json:"index,omitempty"`
+	Delta      string                `json:"delta,omitempty"`
+	ToolCall   *ToolCall             `json:"tool_call,omitempty"`
+	HostedTool *HostedToolStatus     `json:"hosted_tool,omitempty"`
+	Citations  []Citation            `json:"citations,omitempty"`
+	Usage      *contracts.TokenUsage `json:"usage,omitempty"`
+	// ModelVersion is the provider-reported model on response_done, without
+	// the configured fallback that Model may use for display and telemetry.
+	ModelVersion string `json:"model_version,omitempty"`
+	// InitialInputTokens is only set when the provider usage can be matched to
+	// the original client request, not to a hosted tool loop's aggregate.
+	InitialInputTokens int64 `json:"initial_input_tokens,omitempty"`
+	// ContextWindowTokens is the provider-reported final-step occupancy, if any.
+	ContextWindowTokens    int64                   `json:"context_window_tokens,omitempty"`
 	Anomaly                *ProtocolAnomaly        `json:"anomaly,omitempty"`
 	PromptCacheDiagnostics *PromptCacheDiagnostics `json:"prompt_cache_diagnostics,omitempty"`
 	Finish                 *Finish                 `json:"finish,omitempty"`

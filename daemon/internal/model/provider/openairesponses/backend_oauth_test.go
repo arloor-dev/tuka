@@ -324,9 +324,13 @@ func TestNonOpenAIProfilesOmitPromptCacheOptionsAndSessionHeader(t *testing.T) {
 			t.Cleanup(srv.Close)
 
 			p := profile
+			model := "test-model"
+			if p.FixedModel != "" {
+				model = p.FixedModel
+			}
 			backend, err := New(Config{
 				BaseURL:                      srv.URL,
-				Model:                        "test-model",
+				Model:                        model,
 				APIKey:                       func(context.Context) (string, error) { return "tok", nil },
 				Profile:                      &p,
 				EnablePromptCacheDiagnostics: true,
@@ -335,7 +339,7 @@ func TestNonOpenAIProfilesOmitPromptCacheOptionsAndSessionHeader(t *testing.T) {
 				t.Fatalf("New: %v", err)
 			}
 			stream, err := backend.Stream(context.Background(), tukemodel.Request{
-				Model:                           "test-model",
+				Model:                           model,
 				PromptCacheKey:                  "sess-key",
 				PromptCacheComparisonResponseID: "resp_prev",
 				Messages:                        []tukemodel.Message{{Role: "user", Content: "hi"}},
@@ -486,5 +490,54 @@ func TestLiveOpenAIOAuthPromptCache(t *testing.T) {
 	}
 	if maxHitRate < 50 {
 		t.Fatalf("expected >=50%% cache hit rate on turns 2..4, got max %.1f%%", maxHitRate)
+	}
+}
+
+func TestInitialUsageOnlyFromCompleteSingleStepResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix, output, counts string
+		grok                         bool
+		wantInitial, wantWindow      int64
+	}{
+		{name: "oauth clean", wantInitial: 100},
+		{name: "truncated", suffix: `,"truncation":"auto"`},
+		{name: "web search count only", suffix: `,"tool_usage":{"web_search":{"num_requests":8}}`},
+		{name: "web search output", output: `,{"id":"search-1","type":"web_search_call","status":"completed"}`},
+		{name: "incomplete", suffix: `,"incomplete_details":{"reason":"max_output_tokens"}`},
+		{name: "grok clean", grok: true, counts: `,"context_details":{"input_tokens":100,"output_tokens":10}`, wantInitial: 100, wantWindow: 110},
+		{name: "grok cumulative", grok: true, counts: `,"context_details":{"input_tokens":20,"output_tokens":10}`, wantWindow: 30},
+		{name: "grok missing context details", grok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eventType, status := "response.completed", "completed"
+			if tc.name == "incomplete" {
+				eventType, status = "response.incomplete", "incomplete"
+			}
+			body := fmt.Sprintf("event: %s\ndata: {\"type\":%q,\"response\":{\"id\":\"test\",\"model\":\"fixture-v1\",\"status\":%q,\"output\":[{\"type\":\"message\",\"role\":\"assistant\"}%s],\"usage\":{\"input_tokens\":100,\"output_tokens\":10,\"total_tokens\":110%s}%s}}\n\n", eventType, eventType, status, tc.output, tc.counts, tc.suffix)
+			profile := OpenAIOAuthProfile()
+			if tc.grok {
+				profile = GrokProfile()
+			}
+			backend, err := New(Config{Model: "fixture", APIKey: func(context.Context) (string, error) { return "fixture", nil }, Profile: &profile})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var seen bool
+			for ev, err := range backend.decode(t.Context(), func() {}, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, "fixture", "", "", true) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ev.Type != tukemodel.EventUsage {
+					continue
+				}
+				seen = true
+				if ev.InitialInputTokens != tc.wantInitial || ev.ContextWindowTokens != tc.wantWindow || ev.Usage.InputTokens != 100 || ev.Usage.TotalTokens != 110 {
+					t.Fatalf("initial=%d, window=%d, usage=%+v", ev.InitialInputTokens, ev.ContextWindowTokens, ev.Usage)
+				}
+			}
+			if !seen {
+				t.Fatal("missing usage event")
+			}
+		})
 	}
 }

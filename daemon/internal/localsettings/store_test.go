@@ -12,6 +12,40 @@ import (
 	"github.com/glebarez/sqlite"
 )
 
+func TestDeepSeekSettingsReportFlashWithoutPersistingAModelOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"deepseek":{"apiKey":"fixture","model":"deepseek-v4-pro","visionModel":"old-vision"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(t.Context(), dir, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := store.Public(t.Context(), dir, "deepseek")
+	if err != nil || !view.DeepSeek.HasAPIKey || view.DeepSeek.Model != "deepseek-flash" {
+		t.Fatalf("DeepSeek settings = %+v, err = %v", view.DeepSeek, err)
+	}
+	legacy := "deepseek-v4-flash"
+	restart, err := store.Update(t.Context(), UpdateRequest{DeepSeek: &ProviderUpdateRequest{Model: &legacy}})
+	if err != nil || restart {
+		t.Fatalf("legacy model update: restart = %v, err = %v", restart, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		DeepSeek map[string]json.RawMessage `json:"deepseek"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if file.DeepSeek["model"] != nil || file.DeepSeek["visionModel"] != nil || file.DeepSeek["apiKey"] == nil {
+		t.Fatal("settings save must drop legacy model overrides and preserve the API key")
+	}
+}
+
 func TestOpenAIServerCompactionUpdateAndPersistence(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()

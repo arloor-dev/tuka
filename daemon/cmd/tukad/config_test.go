@@ -2,6 +2,7 @@ package main
 
 import (
 	"log/slog"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -179,6 +180,28 @@ func TestLoadConfigGoogleAIStudioUsesOnlyItsOwnProfile(t *testing.T) {
 	}
 	if len(cfg.Models) != 0 {
 		t.Fatal("Google AI Studio without a key fell back to Vertex AI credentials")
+	}
+}
+
+func TestLoadConfigDeepSeekUsesFlashDespiteLegacyOverrides(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{
+		"deepseek": {"apiKey": "fixture", "baseUrl": "https://deepseek.example", "model": "deepseek-v4-pro", "visionModel": "old-vision"}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"DEEPSEEK_MODEL": "another-model", "DEEPSEEK_VISION_MODEL": "another-vision"}
+	cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"},
+		func(key string) string { return env[key] }, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Models) != 1 {
+		t.Fatalf("model count = %d, want 1", len(cfg.Models))
+	}
+	model := cfg.Models[0]
+	if model.Provider != harness.ProviderDeepSeek || model.Model != "deepseek-flash" || model.BaseURL != "https://deepseek.example" {
+		t.Fatalf("unexpected DeepSeek runtime: provider=%q model=%q base=%q", model.Provider, model.Model, model.BaseURL)
 	}
 }
 

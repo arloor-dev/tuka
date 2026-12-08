@@ -130,6 +130,18 @@ func (b *SteerBroker) Pending(userID, sessionID string) []SteerMessage {
 	return append([]SteerMessage(nil), list...)
 }
 
+// ForInvocation previews both sticky and queued steering without delivering it.
+// Main-agent prompt accounting can use this before a potentially slow summary.
+func (b *SteerBroker) ForInvocation(userID, sessionID, invocationID string) []SteerMessage {
+	if b == nil {
+		return nil
+	}
+	uid, sid, inv := strings.TrimSpace(userID), strings.TrimSpace(sessionID), strings.TrimSpace(invocationID)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append(append([]SteerMessage(nil), b.applied[invocationKey{uid, sid, inv}]...), b.queued[sessionKey{uid, sid}]...)
+}
+
 // Drain atomically pops all queued steering messages for (userID, sessionID).
 func (b *SteerBroker) Drain(userID, sessionID, target string) []SteerMessage {
 	if b == nil {

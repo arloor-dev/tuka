@@ -209,7 +209,7 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
             has_usage = false;
             continue;
         }
-        has_usage |= turn.usage.as_ref().is_some_and(|u| u.total_tokens > 0);
+        has_usage |= turn.usage.as_ref().is_some_and(UsageView::has_tokens);
         let group_end = turns.get(idx + 1).is_none_or(DisplayTurn::is_user);
         let last_seg_idx = turn.segments.len().checked_sub(1);
         let last_text_seg_idx = turn.segments.iter().rposition(
@@ -507,10 +507,13 @@ pub fn render_chat_timeline(
             group_usage.cached_tokens += u.cached_tokens;
             group_usage.cache_write_tokens += u.cache_write_tokens;
             group_usage.total_tokens += u.total_tokens;
+            // Context readings describe this call, never the sum across tool steps.
+            group_usage.estimated_input_tokens = u.estimated_input_tokens;
+            group_usage.provider_window_tokens = u.provider_window_tokens;
         }
         if !turn.is_user()
             && vm.turns.get(idx + 1).is_none_or(DisplayTurn::is_user)
-            && group_usage.total_tokens > 0
+            && group_usage.has_tokens()
         {
             usage_by_turn[idx] = Some(group_usage.clone());
         }
@@ -1092,17 +1095,28 @@ fn render_usage_status(turn_id: &str, usage: &UsageView, cx: &App) -> AnyElement
     } else {
         String::new()
     };
-    let usage_visible = format!(
-        "{} tok · 输入 {} · 输出 {}{}",
+    let mut usage_visible = String::new();
+    let mut usage_spoken = String::new();
+    for (label, count) in [
+        ("预计输入", usage.estimated_input_tokens),
+        ("服务端末步占用", usage.provider_window_tokens),
+    ] {
+        if count > 0 {
+            usage_visible.push_str(&format!("{label} {} · ", format_compact_tokens(count)));
+            usage_spoken.push_str(&format!("{label} {count}，"));
+        }
+    }
+    usage_visible.push_str(&format!(
+        "用量 {} tok · 输入 {} · 输出 {}{}",
         format_compact_tokens(usage.total_tokens),
         format_compact_tokens(usage.input_tokens),
         format_compact_tokens(usage.output_tokens),
         cache_pct,
-    );
-    let usage_spoken = format!(
+    ));
+    usage_spoken.push_str(&format!(
         "Token 用量：总计 {}，输入 {}，输出 {}，缓存 {}",
         usage.total_tokens, usage.input_tokens, usage.output_tokens, usage.cached_tokens
-    );
+    ));
     a11y_status(
         named_id(format!("{turn_id}:usage")),
         usage_spoken,

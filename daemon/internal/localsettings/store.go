@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
@@ -42,7 +43,6 @@ type ProviderConfig struct {
 	APIKey           string `json:"apiKey,omitempty"`
 	BaseURL          string `json:"baseUrl,omitempty"`
 	Model            string `json:"model,omitempty"`
-	VisionModel      string `json:"visionModel,omitempty"`
 	Project          string `json:"project,omitempty"`
 	Location         string `json:"location,omitempty"`
 	CredentialsFile  string `json:"credentialsFile,omitempty"`
@@ -134,7 +134,6 @@ type ProviderView struct {
 	APIKeyMasked     string `json:"apiKeyMasked,omitempty"`
 	BaseURL          string `json:"baseUrl,omitempty"`
 	Model            string `json:"model,omitempty"`
-	VisionModel      string `json:"visionModel,omitempty"`
 	Project          string `json:"project,omitempty"`
 	Location         string `json:"location,omitempty"`
 	CredentialsFile  string `json:"credentialsFile,omitempty"`
@@ -213,7 +212,6 @@ type ProviderUpdateRequest struct {
 	ClearAPIKey      bool    `json:"clearApiKey,omitempty"`
 	BaseURL          *string `json:"baseUrl,omitempty"`
 	Model            *string `json:"model,omitempty"`
-	VisionModel      *string `json:"visionModel,omitempty"`
 	Project          *string `json:"project,omitempty"`
 	Location         *string `json:"location,omitempty"`
 	CredentialsFile  *string `json:"credentialsFile,omitempty"`
@@ -298,6 +296,8 @@ func SaveFile(configPath string, cfg FileConfig) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
+	// DeepSeek always uses Flash; discard model selections left by older versions.
+	cfg.DeepSeek.Model = ""
 	encoded, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode config: %w", err)
@@ -375,11 +375,13 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	if remoteOrigins == nil {
 		remoteOrigins = []string{}
 	}
+	deepSeek := redactProvider(cfg.DeepSeek)
+	deepSeek.Model = deepseek.DefaultModel
 	return PublicView{
 		DefaultModel: defaultModel,
 		WorkspaceDir: workspace,
 		DataDir:      s.dataDir,
-		DeepSeek:     redactProvider(cfg.DeepSeek),
+		DeepSeek:     deepSeek,
 		OpenAI:       redactProvider(cfg.OpenAI),
 		Grok:         redactProvider(cfg.Grok),
 		Gemini:       redactProvider(cfg.Gemini),
@@ -430,7 +432,9 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 		}
 	}
 	if req.DeepSeek != nil {
-		if applyProviderUpdate(&cfg.DeepSeek, *req.DeepSeek) {
+		patch := *req.DeepSeek
+		patch.Model = nil // Older desktop clients may still send this field.
+		if applyProviderUpdate(&cfg.DeepSeek, patch) {
 			restartRequired = true
 		}
 	}
@@ -704,13 +708,6 @@ func applyProviderUpdate(dst *ProviderConfig, patch ProviderUpdateRequest) bool 
 			changed = true
 		}
 	}
-	if patch.VisionModel != nil {
-		val := strings.TrimSpace(*patch.VisionModel)
-		if val != dst.VisionModel {
-			dst.VisionModel = val
-			changed = true
-		}
-	}
 	if patch.Project != nil {
 		val := strings.TrimSpace(*patch.Project)
 		if val != dst.Project {
@@ -790,7 +787,6 @@ func redactProvider(p ProviderConfig) ProviderView {
 		APIKeyMasked:     maskSecret(p.APIKey),
 		BaseURL:          p.BaseURL,
 		Model:            p.Model,
-		VisionModel:      p.VisionModel,
 		Project:          p.Project,
 		Location:         p.Location,
 		CredentialsFile:  p.CredentialsFile,

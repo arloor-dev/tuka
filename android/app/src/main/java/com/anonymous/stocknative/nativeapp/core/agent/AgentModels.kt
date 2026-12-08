@@ -410,6 +410,8 @@ data class AgentUsage(
     val thinkingTokens: Int = 0,
     val cachedTokens: Int = 0,
     val totalTokens: Int = 0,
+    val estimatedInputTokens: Int = 0,
+    val providerWindowTokens: Int = 0,
 )
 
 /**

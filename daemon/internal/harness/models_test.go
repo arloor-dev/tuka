@@ -141,7 +141,7 @@ func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mainLLM := stack.LLM.(*adkbridge.Bridge)
+	mainLLM := stack.LLM
 	compactionLLM := stack.CompactionLLM.(*adkbridge.Bridge)
 	if compactionLLM.Backend != mainLLM.Backend || compactionLLM.DefaultModel != mainLLM.DefaultModel {
 		t.Fatal("compaction model does not reuse the main backend and model name")

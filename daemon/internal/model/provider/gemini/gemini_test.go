@@ -11,12 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"cloud.google.com/go/auth"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
@@ -592,5 +594,150 @@ func TestCredentialsFileRejectsUnsupportedType(t *testing.T) {
 	})
 	if contracts.CodeOf(err) != contracts.ErrInvalidArgument {
 		t.Fatalf("expected ErrInvalidArgument for unsupported credential type, got %v", err)
+	}
+}
+
+func TestGeminiInitialUsageRequiresCleanTerminalResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name, finish, extra string
+		firstToolUse        int
+		want                int64
+	}{
+		{name: "complete", finish: `"finishReason":"STOP",`, want: 100},
+		{name: "unconfirmed EOF"},
+		{name: "earlier tool use", finish: `"finishReason":"STOP",`, firstToolUse: 30},
+		{name: "grounding", finish: `"finishReason":"STOP",`, extra: `"groundingMetadata":{"webSearchQueries":["q"]},`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeSSEChunks(w,
+					fmt.Sprintf(`{"modelVersion":"gemini-fixture-v1","usageMetadata":{"promptTokenCount":100,"toolUsePromptTokenCount":%d}}`, tc.firstToolUse),
+					fmt.Sprintf(`{"modelVersion":"gemini-fixture-v1","candidates":[{%s%s"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":5,"totalTokenCount":105}}`, tc.finish, tc.extra))
+			}))
+			defer server.Close()
+			b, err := New(Config{BaseURL: server.URL, HTTPClient: server.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := b.Stream(t.Context(), tukemodel.Request{Messages: []tukemodel.Message{{Role: "user", Content: "hello"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var seen bool
+			for ev, err := range stream {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ev.Type == tukemodel.EventUsage {
+					seen = true
+					if ev.InitialInputTokens != tc.want || ev.Usage.InputTokens != 100 {
+						t.Fatalf("initial=%d usage=%+v", ev.InitialInputTokens, ev.Usage)
+					}
+				}
+			}
+			if !seen {
+				t.Fatal("missing usage")
+			}
+		})
+	}
+}
+
+func TestGeminiCalibrationSurvivesMissingModelVersion(t *testing.T) {
+	const alias = "gemini-fixture"
+	const reportedInput = 55
+	versions := []string{"gemini-fixture-v1", "gemini-fixture-v1", "gemini-fixture-v1", "", "gemini-fixture-v1", "gemini-fixture-v2", "gemini-fixture-v2"}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		i := int(calls.Add(1)) - 1
+		if i >= len(versions) {
+			t.Errorf("unexpected request %d", i+1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		version := ""
+		if versions[i] != "" {
+			version = fmt.Sprintf(`"modelVersion":%q,`, versions[i])
+		}
+		writeSSEChunks(w, fmt.Sprintf(`{%s"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":%d,"candidatesTokenCount":5,"totalTokenCount":%d}}`, version, reportedInput, reportedInput+5))
+	}))
+	defer server.Close()
+	backend, err := New(Config{Model: alias, BaseURL: server.URL, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: alias, ContextEstimator: &contextusage.Estimator{}}
+	req := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("hello", genai.RoleUser)}}
+	var baseline int64
+	for i, version := range versions {
+		var response *adkmodel.LLMResponse
+		for ev, err := range bridge.GenerateContent(t.Context(), req, false) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			response = ev
+		}
+		if response == nil || response.UsageMetadata == nil || response.UsageMetadata.PromptTokenCount != reportedInput {
+			t.Fatalf("request %d did not preserve reported usage: %+v", i+1, response)
+		}
+		wantDisplay := version
+		if wantDisplay == "" {
+			wantDisplay = alias
+		}
+		if response.ModelVersion != wantDisplay {
+			t.Fatalf("request %d display model = %q, want %q", i+1, response.ModelVersion, wantDisplay)
+		}
+		estimate, ok := contracts.MetadataTokenCount(response.CustomMetadata, contracts.EstimatedInputTokensMetadataKey)
+		if !ok || estimate <= 0 {
+			t.Fatalf("request %d missing estimate: %+v", i+1, response.CustomMetadata)
+		}
+		if i == 0 {
+			baseline = estimate
+			if baseline == reportedInput {
+				t.Fatal("test needs different local and reported counts")
+			}
+		}
+		want := baseline
+		if i >= 3 && i <= 5 {
+			want = reportedInput // the missing version doesn't evict trained samples
+		}
+		if estimate != want {
+			t.Fatalf("request %d (%q): estimate = %d, want %d", i+1, version, estimate, want)
+		}
+	}
+}
+
+func TestPromptInputCountsTextAndToolCallsWithoutTokenizingSignature(t *testing.T) {
+	text := strings.Repeat(" replayed plaintext", 1500)
+	msg := tukemodel.Message{Role: "assistant", Content: "display copy", ToolCalls: []tukemodel.ToolCall{
+		{ID: "tool-1", Name: "lookup", Arguments: json.RawMessage(`{"query":"question"}`)},
+	}}
+	part := &genai.Part{Text: text, ThoughtSignature: []byte(strings.Repeat("signature", 5000))}
+	items := []opaquePartEnvelope{
+		{Kind: opaquePartKind, Part: part},
+		{Kind: opaquePartKind, Part: &genai.Part{FunctionCall: &genai.FunctionCall{ID: "tool-1", Name: "lookup", Args: map[string]any{"query": "question"}}}},
+	}
+	var estimator contextusage.Estimator
+	var previous contextusage.Estimate
+	for _, signature := range [][]byte{part.ThoughtSignature, []byte("short")} {
+		part.ThoughtSignature = signature
+		var err error
+		msg.RawItems, err = json.Marshal(items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := tukemodel.Request{Messages: []tukemodel.Message{msg}}
+		projected, err := (&Backend{}).PromptInput(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := projected.Messages[0]
+		if len(got.ReplayText) != 1 || got.ReplayText[0] != text || got.Content != "" || len(got.ToolCalls) != 1 || got.ToolCalls[0].ID != "tool-1" || got.OpaqueReplay != 1 || len(got.RawItems) != 0 {
+			t.Fatal("the signed text and function call should each be counted exactly once")
+		}
+		est := estimator.Measure(t.Context(), projected)
+		if est.Local < 3000 || est.Reserve != 128 || previous.Local != 0 && est != previous {
+			t.Fatalf("signature length affected the estimate or replay was missed: %+v", est)
+		}
+		previous = est
 	}
 }

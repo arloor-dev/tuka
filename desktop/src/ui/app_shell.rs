@@ -384,7 +384,6 @@ impl TukaApp {
         for input in [
             &settings_inputs.deepseek_key,
             &settings_inputs.deepseek_base,
-            &settings_inputs.deepseek_model,
             &settings_inputs.openai_key,
             &settings_inputs.openai_base,
             &settings_inputs.openai_model,
@@ -4216,7 +4215,6 @@ impl TukaApp {
                 "clearApiKey": self.keys_to_clear.contains("deepseek"),
                 "apiKey": if self.keys_to_clear.contains("deepseek") { String::new() } else { self.settings_inputs.deepseek_key.read(cx).value().to_string() },
                 "baseUrl": self.settings_inputs.deepseek_base.read(cx).value().to_string(),
-                "model": self.settings_inputs.deepseek_model.read(cx).value().to_string(),
             },
             "openai": {
                 "authMode": openai_auth_mode_payload,

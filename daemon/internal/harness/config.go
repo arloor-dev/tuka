@@ -70,7 +70,6 @@ type ModelConfig struct {
 	ID                    string
 	Provider              string
 	Model                 string
-	VisionModel           string
 	APIKey                string
 	APIKeyResolver         func(context.Context) (string, error)
 	OnAuthRejected         func(ctx context.Context, rejectedKey string) (string, error)

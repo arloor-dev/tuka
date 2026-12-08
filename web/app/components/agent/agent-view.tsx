@@ -1651,7 +1651,9 @@ export function formatUsageTokens(usage: unknown): string | null {
   };
   const input = readNumber(["inputTokens", "input_tokens"]);
   const output = readNumber(["outputTokens", "output_tokens"]);
-  if (input === undefined && output === undefined) return null;
+  const estimated = readNumber(["estimatedInputTokens"]);
+  const window = readNumber(["providerWindowTokens"]);
+  if (input === undefined && output === undefined && !estimated && !window) return null;
 
   const thinking =
     readNumber([
@@ -1676,7 +1678,9 @@ export function formatUsageTokens(usage: unknown): string | null {
       ? `${Math.min(100, Math.max(0, Math.round((cached / inputValue) * 100)))}%`
       : "0%";
   const breakdown = [
-    `↑ ${formatCount(inputValue)}`,
+    ...(estimated ? [`预计输入 ${formatCount(estimated)}`] : []),
+    ...(window ? [`服务端末步占用 ${formatCount(window)}`] : []),
+    `${estimated || window ? "用量 " : ""}↑ ${formatCount(inputValue)}`,
     `↓ ${formatCount(output ?? 0)}`,
     `思考 ${formatCount(thinking)}`,
     `缓存 ${cacheHitRatio}`,

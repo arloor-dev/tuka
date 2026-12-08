@@ -17,6 +17,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/resilience"
 )
 
@@ -1667,4 +1668,25 @@ func mustBackend(t *testing.T, config Config) *Backend {
 		t.Fatal(err)
 	}
 	return backend
+}
+
+func TestPromptInputDoesNotTokenizeEncryptedReplay(t *testing.T) {
+	backend := mustBackend(t, Config{APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+	var estimator contextusage.Estimator
+	var previous contextusage.Estimate
+	for _, encrypted := range []string{"short", strings.Repeat("encrypted", 5000)} {
+		req := tukemodel.Request{Messages: []tukemodel.Message{{Role: "assistant", Content: "answer", RawItems: json.RawMessage(`[
+			{"type":"reasoning","id":"rs_1","encrypted_content":"provisional"},
+			{"type":"reasoning","id":"rs_1","encrypted_content":"` + encrypted + `"}
+		]`)}}}
+		projected, err := backend.PromptInput(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		est := estimator.Measure(t.Context(), projected)
+		if est.Reserve != 128 || previous.Local != 0 && est != previous {
+			t.Fatalf("encrypted replay length or provisional snapshot changed estimate: %+v", est)
+		}
+		previous = est
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
@@ -24,7 +25,7 @@ import (
 
 type configuredModelStack struct {
 	ModelName       string
-	LLM             adkmodel.LLM
+	LLM             *adkbridge.Bridge
 	CompactionLLM   adkmodel.LLM
 	AuxiliaryLLM    adkmodel.LLM
 	MemoryLLM       adkmodel.LLM
@@ -93,11 +94,11 @@ func buildModelStack(
 		}
 		logger.Info("OpenAI Responses backend ready", "configured_model", modelName, "context_budget_tokens", hardInputTokens)
 	case ProviderDeepSeek:
+		modelName = deepseek.DefaultModel
 		value, err := deepseek.New(deepseek.Config{
-			BaseURL: modelCfg.BaseURL, Model: modelName,
-			VisionModel: modelCfg.VisionModel,
-			APIKey:      func(context.Context) (string, error) { return modelCfg.APIKey, nil },
-			HTTPClient:  modelClient, MaxContextTokens: hardInputTokens,
+			BaseURL:    modelCfg.BaseURL,
+			APIKey:     func(context.Context) (string, error) { return modelCfg.APIKey, nil },
+			HTTPClient: modelClient, MaxContextTokens: hardInputTokens,
 			MaxOutputTokens: int64(maxOutputTokens), Logger: logger,
 			MediaReader: modelCfg.MediaReader,
 		})
@@ -109,7 +110,7 @@ func buildModelStack(
 		if serverAddress == "" {
 			serverAddress = deepseek.DefaultBaseURL
 		}
-		logger.Info("DeepSeek Responses backend ready", "configured_model", modelName, "vision_model", modelCfg.VisionModel)
+		logger.Info("DeepSeek Responses backend ready", "configured_model", modelName)
 	case ProviderGrok:
 		value, err := grok.New(grok.Config{
 			BaseURL: modelCfg.BaseURL, Model: modelName,
@@ -224,6 +225,10 @@ func buildModelStack(
 	compactionCfg, err := nativeCompactionConfig(modelCfg, compactionLLM, logger)
 	if err != nil {
 		return configuredModelStack{}, err
+	}
+	mainLLM.ContextEstimator = &contextusage.Estimator{}
+	if compactionCfg != nil {
+		mainLLM.CompactionThreshold = compactionCfg.TokenThreshold
 	}
 	return configuredModelStack{
 		ModelName: modelName, LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,

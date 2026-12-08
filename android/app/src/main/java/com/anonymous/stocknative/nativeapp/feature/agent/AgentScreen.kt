@@ -3746,7 +3746,9 @@ internal fun formatUsageTokens(usage: AgentUsage?): String? {
         usage.inputTokens <= 0 &&
         usage.outputTokens <= 0 &&
         usage.thinkingTokens <= 0 &&
-        usage.cachedTokens <= 0
+        usage.cachedTokens <= 0 &&
+        usage.estimatedInputTokens <= 0 &&
+        usage.providerWindowTokens <= 0
     ) return null
     val cacheHitRatio = if (usage.inputTokens > 0) {
         val pct = ((usage.cachedTokens.toLong() * 100L) / usage.inputTokens.toLong()).coerceIn(0L, 100L)
@@ -3754,10 +3756,13 @@ internal fun formatUsageTokens(usage: AgentUsage?): String? {
     } else {
         "0%"
     }
-    return listOf(
-        "↑ ${formatCount(usage.inputTokens)}",
-        "↓ ${formatCount(usage.outputTokens)}",
-        "思考 ${formatCount(usage.thinkingTokens)}",
-        "缓存 $cacheHitRatio",
-    ).joinToString(" · ")
+    return buildList {
+        if (usage.estimatedInputTokens > 0) add("预计输入 ${formatCount(usage.estimatedInputTokens)}")
+        if (usage.providerWindowTokens > 0) add("服务端末步占用 ${formatCount(usage.providerWindowTokens)}")
+        val prefix = if (isEmpty()) "" else "用量 "
+        add("${prefix}↑ ${formatCount(usage.inputTokens)}")
+        add("↓ ${formatCount(usage.outputTokens)}")
+        add("思考 ${formatCount(usage.thinkingTokens)}")
+        add("缓存 $cacheHitRatio")
+    }.joinToString(" · ")
 }

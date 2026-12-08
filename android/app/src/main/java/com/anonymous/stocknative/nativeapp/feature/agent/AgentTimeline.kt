@@ -281,7 +281,8 @@ internal fun summarizeActivity(steps: List<ActivityStep>, running: Boolean): Act
 }
 
 internal fun AgentUsage?.hasAnyTokens(): Boolean =
-    this != null && (inputTokens > 0 || outputTokens > 0 || thinkingTokens > 0 || cachedTokens > 0 || totalTokens > 0)
+    this != null && (inputTokens > 0 || outputTokens > 0 || thinkingTokens > 0 || cachedTokens > 0 || totalTokens > 0 ||
+        estimatedInputTokens > 0 || providerWindowTokens > 0)
 
 internal fun addUsage(acc: AgentUsage?, next: AgentUsage?): AgentUsage? {
     if (!next.hasAnyTokens()) return acc
@@ -292,6 +293,9 @@ internal fun addUsage(acc: AgentUsage?, next: AgentUsage?): AgentUsage? {
         thinkingTokens = acc.thinkingTokens + next.thinkingTokens,
         cachedTokens = acc.cachedTokens + next.cachedTokens,
         totalTokens = acc.totalTokens + next.totalTokens,
+        // Point-in-time readings come from the last request, not a sum.
+        estimatedInputTokens = next.estimatedInputTokens,
+        providerWindowTokens = next.providerWindowTokens,
     )
 }
 

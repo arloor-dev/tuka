@@ -19,6 +19,8 @@ export interface ParsedUsage {
   outputTokens: number;
   thinkingTokens: number;
   cachedTokens: number;
+  estimatedInputTokens?: number;
+  providerWindowTokens?: number;
 }
 
 export type ActivityStep =
@@ -381,7 +383,9 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   };
   const input = readNumber(["inputTokens", "input_tokens"]);
   const output = readNumber(["outputTokens", "output_tokens"]);
-  if (input === undefined && output === undefined) return null;
+  const estimated = readNumber(["estimatedInputTokens"]);
+  const window = readNumber(["providerWindowTokens"]);
+  if (input === undefined && output === undefined && !estimated && !window) return null;
 
   const thinking =
     readNumber([
@@ -403,6 +407,8 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
     outputTokens: output ?? 0,
     thinkingTokens: thinking,
     cachedTokens: cached,
+    ...(estimated ? { estimatedInputTokens: estimated } : {}),
+    ...(window ? { providerWindowTokens: window } : {}),
   };
 }
 
@@ -417,6 +423,9 @@ export function addParsedUsage(
     outputTokens: acc.outputTokens + next.outputTokens,
     thinkingTokens: acc.thinkingTokens + next.thinkingTokens,
     cachedTokens: acc.cachedTokens + next.cachedTokens,
+    // Point-in-time readings come from the last request, not a sum.
+    ...(next.estimatedInputTokens ? { estimatedInputTokens: next.estimatedInputTokens } : {}),
+    ...(next.providerWindowTokens ? { providerWindowTokens: next.providerWindowTokens } : {}),
   };
 }
 
