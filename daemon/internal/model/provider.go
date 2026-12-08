@@ -162,8 +162,9 @@ type Request struct {
 	Continuation    Continuation           `json:"continuation,omitempty"`
 	AllowDowngrade  bool                   `json:"allow_downgrade,omitempty"`
 	Store           bool                   `json:"store"`
-	RequestID       string                 `json:"request_id"`
-	PromptCacheKey  string                 `json:"prompt_cache_key,omitempty"`
+	RequestID                       string                 `json:"request_id"`
+	PromptCacheKey                  string                 `json:"prompt_cache_key,omitempty"`
+	PromptCacheComparisonResponseID string                 `json:"prompt_cache_comparison_response_id,omitempty"`
 	// RequestTimeout overrides the backend's default when positive.
 	RequestTimeout time.Duration `json:"-"`
 }
@@ -220,20 +221,30 @@ type ProtocolAnomaly struct {
 	Code string `json:"code"`
 }
 
+// PromptCacheDiagnostics carries provider-reported prompt cache comparison
+// diagnostics returned alongside a completed response.
+type PromptCacheDiagnostics struct {
+	Type                     string `json:"type"`
+	Reason                   string `json:"reason,omitempty"`
+	CacheMissedTokens        int64  `json:"cache_missed_tokens,omitempty"`
+	ComparisonReusableTokens int64  `json:"comparison_reusable_tokens,omitempty"`
+}
+
 type StreamEvent struct {
-	Type       EventType             `json:"type"`
-	ResponseID string                `json:"response_id,omitempty"`
-	Model      string                `json:"model,omitempty"`
-	ItemID     string                `json:"item_id,omitempty"`
-	Index      int                   `json:"index,omitempty"`
-	Delta      string                `json:"delta,omitempty"`
-	ToolCall   *ToolCall             `json:"tool_call,omitempty"`
-	HostedTool *HostedToolStatus     `json:"hosted_tool,omitempty"`
-	Citations  []Citation            `json:"citations,omitempty"`
-	Usage      *contracts.TokenUsage `json:"usage,omitempty"`
-	Anomaly    *ProtocolAnomaly      `json:"anomaly,omitempty"`
-	Finish     *Finish               `json:"finish,omitempty"`
-	Attempt    int                   `json:"attempt,omitempty"`
+	Type                   EventType               `json:"type"`
+	ResponseID             string                  `json:"response_id,omitempty"`
+	Model                  string                  `json:"model,omitempty"`
+	ItemID                 string                  `json:"item_id,omitempty"`
+	Index                  int                     `json:"index,omitempty"`
+	Delta                  string                  `json:"delta,omitempty"`
+	ToolCall               *ToolCall               `json:"tool_call,omitempty"`
+	HostedTool             *HostedToolStatus       `json:"hosted_tool,omitempty"`
+	Citations              []Citation              `json:"citations,omitempty"`
+	Usage                  *contracts.TokenUsage   `json:"usage,omitempty"`
+	Anomaly                *ProtocolAnomaly        `json:"anomaly,omitempty"`
+	PromptCacheDiagnostics *PromptCacheDiagnostics `json:"prompt_cache_diagnostics,omitempty"`
+	Finish                 *Finish                 `json:"finish,omitempty"`
+	Attempt                int                     `json:"attempt,omitempty"`
 	// OpaqueItems contains provider-owned continuation items that must be
 	// replayed verbatim on a later request. The ADK bridge persists them as an
 	// opaque thought signature; providers other than the owner never inspect

@@ -41,6 +41,7 @@ const (
 	defaultRequestTimeout = 5 * time.Minute
 	errorBodyBytes        = int64(512)
 	maxInputFileBytes     = int64(10 << 20)
+	maxTrackedCacheKeys   = 256
 )
 
 var errResponseTooLarge = errors.New("provider response exceeds configured limit")
@@ -58,38 +59,41 @@ type Config struct {
 	MaxBody          int64
 	MaxEventBytes    int
 	RequestTimeout   time.Duration
-	ExtraHeader      http.Header
-	Logger           *slog.Logger
-	Profile          *ProviderProfile
-	MediaReader      func(ctx context.Context, uri string) ([]byte, string, error)
+	ExtraHeader                  http.Header
+	Logger                       *slog.Logger
+	Profile                      *ProviderProfile
+	MediaReader                  func(ctx context.Context, uri string) ([]byte, string, error)
+	EnablePromptCacheDiagnostics bool
 }
 
 // ProviderProfile describes the small compatibility surface that differs
 // between native OpenAI Responses and Responses-compatible providers.
 // A nil profile keeps the native OpenAI behavior.
 type ProviderProfile struct {
-	ID                        string
-	DisplayName               string
-	ThinkingProvider          string
-	ThinkingLevels            []tukemodel.ThinkingLevel
-	ThinkingReplay            string
-	StrictToolSchema          tukemodel.SupportLevel
-	CacheWriteUsage           bool
-	SupportsContextManagement bool
-	SupportsPromptCacheKey    bool
-	SupportsEncryptedItems    bool
-	SupportsReasoningSummary  bool
-	ReasoningSummary          shared.ReasoningSummary
-	ExposeReasoningText       bool
-	SupportsStore             bool
-	ForceStoreFalse           bool
-	OmitMaxOutputTokens       bool
-	OmitTemperature           bool
-	SystemAsInstructions      bool
-	OmitReasoningWhenOff      bool
-	OmitReasoningStatusReplay bool
-	SupportsXSearch           bool
-	SupportsCodeInterpreter   bool
+	ID                             string
+	DisplayName                    string
+	ThinkingProvider               string
+	ThinkingLevels                 []tukemodel.ThinkingLevel
+	ThinkingReplay                 string
+	StrictToolSchema               tukemodel.SupportLevel
+	CacheWriteUsage                bool
+	SupportsContextManagement      bool
+	SupportsPromptCacheKey         bool
+	PromptCacheSessionHeader       bool
+	SupportsPromptCacheDiagnostics bool
+	SupportsEncryptedItems         bool
+	SupportsReasoningSummary       bool
+	ReasoningSummary               shared.ReasoningSummary
+	ExposeReasoningText            bool
+	SupportsStore                  bool
+	ForceStoreFalse                bool
+	OmitMaxOutputTokens            bool
+	OmitTemperature                bool
+	SystemAsDeveloper              bool
+	OmitReasoningWhenOff           bool
+	OmitReasoningStatusReplay      bool
+	SupportsXSearch                bool
+	SupportsCodeInterpreter        bool
 }
 
 func openAIProfile() ProviderProfile {
@@ -101,22 +105,25 @@ func openAIProfile() ProviderProfile {
 		},
 		ThinkingReplay: "encrypted_items", StrictToolSchema: tukemodel.Supported,
 		CacheWriteUsage: true, SupportsContextManagement: true,
-		SupportsPromptCacheKey: true, SupportsEncryptedItems: true,
-		SupportsReasoningSummary: true, SupportsStore: true,
+		SupportsPromptCacheKey: true, SupportsPromptCacheDiagnostics: true,
+		SupportsEncryptedItems: true, SupportsReasoningSummary: true, SupportsStore: true,
 	}
 }
 
 // OpenAIOAuthProfile configures OpenAI Responses API requests authenticated via
 // "Sign in with ChatGPT" (chatgpt.tokens.use.direct), which enforces store=false,
-// local compaction (no context_management), top-level instructions/developer roles
-// instead of system input messages, and omits max_output_tokens and temperature.
+// local compaction (no context_management), developer roles in input (instead of
+// system messages or top-level instructions, which GPT-6.2 appends after input
+// and never caches), sticky session_id routing header mirroring prompt_cache_key,
+// and omits max_output_tokens and temperature.
 func OpenAIOAuthProfile() ProviderProfile {
 	p := openAIProfile()
 	p.SupportsContextManagement = false
 	p.ForceStoreFalse = true
 	p.OmitMaxOutputTokens = true
 	p.OmitTemperature = true
-	p.SystemAsInstructions = true
+	p.SystemAsDeveloper = true
+	p.PromptCacheSessionHeader = true
 	return p
 }
 
@@ -165,6 +172,10 @@ type Backend struct {
 	models  []tukemodel.ModelDescriptor
 	// Learned only from explicit provider rejection; scoped to this endpoint.
 	minimumThinking sync.Map // model ID -> tukemodel.ThinkingLevel
+
+	cacheDiagMu         sync.Mutex
+	lastResponseByCache map[string]string
+	lastResponseOrder   []string
 }
 
 var _ tukemodel.LLMBackend = (*Backend)(nil)
@@ -341,6 +352,8 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		return nil, contracts.E(contracts.ErrAuthRequired, provider+" credential is empty", nil)
 	}
 	req.Model = b.resolveModel(req)
+	comparisonResponseID := b.comparisonResponseID(req)
+	req.PromptCacheComparisonResponseID = comparisonResponseID
 
 	if req.Thinking.Level == tukemodel.ThinkingOff && req.Thinking.AllowEnable {
 		if level, ok := b.minimumThinking.Load(req.Model); ok {
@@ -371,6 +384,9 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		httpRequest.Header.Set("Accept", "text/event-stream")
 		if req.RequestID != "" {
 			httpRequest.Header.Set("X-Client-Request-Id", req.RequestID)
+		}
+		if b.profile.PromptCacheSessionHeader && req.PromptCacheKey != "" {
+			httpRequest.Header.Set("session_id", req.PromptCacheKey)
 		}
 		copyHeaders(httpRequest.Header, b.cfg.ExtraHeader)
 
@@ -450,7 +466,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			}
 		}
 		response.Body = &boundedReadCloser{source: response.Body, remaining: b.cfg.MaxBody}
-		return b.decode(requestCtx, cancel, response, key), nil
+		return b.decode(requestCtx, cancel, response, key, req.PromptCacheKey, comparisonResponseID), nil
 	}
 }
 
@@ -536,6 +552,13 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	if req.PromptCacheKey != "" && b.profile.SupportsPromptCacheKey {
 		wire.PromptCacheKey = openai.String(req.PromptCacheKey)
 	}
+	if req.PromptCacheComparisonResponseID != "" && b.profile.SupportsPromptCacheDiagnostics {
+		// Send only comparison_response_id; models like gpt-6.2-sol reject
+		// mode/ttl fields inside prompt_cache_options.
+		wire.PromptCacheOptions = responses.ResponseNewParamsPromptCacheOptions{
+			ComparisonResponseID: openai.String(req.PromptCacheComparisonResponseID),
+		}
+	}
 	if req.MaxOutputTokens > 0 && !b.profile.OmitMaxOutputTokens {
 		wire.MaxOutputTokens = openai.Int(req.MaxOutputTokens)
 	}
@@ -546,24 +569,6 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 		if err != nil {
 			return responses.ResponseNewParams{}, err
 		}
-	}
-	if b.profile.SystemAsInstructions {
-		var instructionParts []string
-		leading := 0
-		for leading < len(messages) && messages[leading].Role == "system" {
-			msg := messages[leading]
-			if len(msg.Images) > 0 || len(msg.Files) > 0 {
-				return responses.ResponseNewParams{}, contracts.E(contracts.ErrInvalidArgument, b.profile.DisplayName+" system messages cannot contain attachments", nil)
-			}
-			if trimmed := strings.TrimSpace(msg.Content); trimmed != "" {
-				instructionParts = append(instructionParts, trimmed)
-			}
-			leading++
-		}
-		if len(instructionParts) > 0 {
-			wire.Instructions = openai.String(strings.Join(instructionParts, "\n\n"))
-		}
-		messages = messages[leading:]
 	}
 	for _, message := range messages {
 		items, err := b.responseInputItems(ctx, message)
@@ -865,7 +870,7 @@ func (b *Backend) responseInputItems(ctx context.Context, message tukemodel.Mess
 			content = append(content, responses.ResponseInputContentUnionParam{OfInputFile: inputFile})
 		}
 		wireRole := message.Role
-		if wireRole == "system" && b.profile.SystemAsInstructions {
+		if wireRole == "system" && b.profile.SystemAsDeveloper {
 			wireRole = "developer"
 		}
 		item := responses.ResponseInputItemParamOfInputMessage(content, wireRole)
@@ -1240,7 +1245,7 @@ func (c *responseCitationCollector) normalized(resp responses.Response) ([]tukem
 	return result, invalid
 }
 
-func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret string) tukemodel.EventStream {
+func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, response *http.Response, secret, promptCacheKey, comparisonResponseID string) tukemodel.EventStream {
 	return func(yield func(tukemodel.StreamEvent, error) bool) {
 		defer cancel()
 		provider := b.profile.DisplayName
@@ -1543,10 +1548,38 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					opaque = append(opaque, raw)
 				}
 			}
+			if b.cfg.EnablePromptCacheDiagnostics && b.profile.SupportsPromptCacheDiagnostics && promptCacheKey != "" && resp.ID != "" {
+				b.recordResponseID(promptCacheKey, resp.ID)
+			}
+			var cacheDiagnostics *tukemodel.PromptCacheDiagnostics
+			if resp.JSON.PromptCacheDiagnostics.Valid() {
+				cacheDiagnostics = extractPromptCacheDiagnostics(resp.PromptCacheDiagnostics)
+				if cacheDiagnostics != nil {
+					logArgs := []any{
+						"model", string(resp.Model),
+						"response_id", resp.ID,
+						"comparison_response_id", comparisonResponseID,
+						"diagnostic_type", cacheDiagnostics.Type,
+						"input_tokens", resp.Usage.InputTokens,
+						"cached_tokens", resp.Usage.InputTokensDetails.CachedTokens,
+					}
+					if cacheDiagnostics.Type == "cache_miss" {
+						logArgs = append(logArgs,
+							"reason", cacheDiagnostics.Reason,
+							"cache_missed_tokens", cacheDiagnostics.CacheMissedTokens,
+							"comparison_reusable_tokens", cacheDiagnostics.ComparisonReusableTokens,
+						)
+						b.cfg.Logger.WarnContext(ctx, provider+" prompt cache miss", logArgs...)
+					} else {
+						b.cfg.Logger.InfoContext(ctx, provider+" prompt cache diagnostics", logArgs...)
+					}
+				}
+			}
 			return yield(tukemodel.StreamEvent{
 				Type: tukemodel.EventResponseDone, ResponseID: resp.ID, Model: string(resp.Model),
 				Finish: &tukemodel.Finish{Reason: reason}, Citations: normalizedCitations,
-				OpaqueItems: opaque, RawType: "response.completed",
+				PromptCacheDiagnostics: cacheDiagnostics,
+				OpaqueItems:            opaque, RawType: "response.completed",
 			}, nil)
 		}
 
@@ -2043,4 +2076,53 @@ func isContextOverflowMessage(code, message string) bool {
 		}
 	}
 	return false
+}
+
+func (b *Backend) comparisonResponseID(req tukemodel.Request) string {
+	if !b.profile.SupportsPromptCacheDiagnostics {
+		return ""
+	}
+	if explicit := strings.TrimSpace(req.PromptCacheComparisonResponseID); explicit != "" {
+		return explicit
+	}
+	if !b.cfg.EnablePromptCacheDiagnostics || req.PromptCacheKey == "" {
+		return ""
+	}
+	b.cacheDiagMu.Lock()
+	defer b.cacheDiagMu.Unlock()
+	return b.lastResponseByCache[req.PromptCacheKey]
+}
+
+func (b *Backend) recordResponseID(cacheKey, responseID string) {
+	if cacheKey == "" || responseID == "" {
+		return
+	}
+	b.cacheDiagMu.Lock()
+	defer b.cacheDiagMu.Unlock()
+	if b.lastResponseByCache == nil {
+		b.lastResponseByCache = make(map[string]string, 16)
+	}
+	if _, exists := b.lastResponseByCache[cacheKey]; !exists {
+		if len(b.lastResponseOrder) >= maxTrackedCacheKeys {
+			evict := b.lastResponseOrder[0]
+			b.lastResponseOrder = b.lastResponseOrder[1:]
+			delete(b.lastResponseByCache, evict)
+		}
+		b.lastResponseOrder = append(b.lastResponseOrder, cacheKey)
+	}
+	b.lastResponseByCache[cacheKey] = responseID
+}
+
+func extractPromptCacheDiagnostics(raw responses.ResponsePromptCacheDiagnosticsUnion) *tukemodel.PromptCacheDiagnostics {
+	diagType := strings.TrimSpace(raw.Type)
+	if diagType == "" {
+		return nil
+	}
+	out := &tukemodel.PromptCacheDiagnostics{Type: diagType}
+	if miss, ok := raw.AsAny().(responses.ResponsePromptCacheDiagnosticsCacheMiss); ok {
+		out.Reason = strings.TrimSpace(miss.Reason)
+		out.CacheMissedTokens = miss.CacheMissedTokens
+		out.ComparisonReusableTokens = miss.ComparisonReusableTokens
+	}
+	return out
 }

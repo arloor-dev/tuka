@@ -157,13 +157,18 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			openaiServerCompaction = false
 			compactThreshold = 0
 		}
+		var promptCacheDiagnostics bool
+		if override, err := strconv.ParseBool(getenv("OPENAI_PROMPT_CACHE_DIAGNOSTICS")); err == nil {
+			promptCacheDiagnostics = override
+		}
 		models = append(models, harness.ModelConfig{
-			ID:                    harness.ProviderOpenAI,
-			Provider:              harness.ProviderOpenAI,
-			Model:                 oaModel,
-			APIKey:                oaKey,
-			OpenAIOAuth:           oaOAuthEnabled,
-			BaseURL:               oaBaseURL,
+			ID:                     harness.ProviderOpenAI,
+			Provider:               harness.ProviderOpenAI,
+			Model:                  oaModel,
+			APIKey:                 oaKey,
+			OpenAIOAuth:            oaOAuthEnabled,
+			PromptCacheDiagnostics: promptCacheDiagnostics,
+			BaseURL:                oaBaseURL,
 			MaxOutputTokens:       positiveOrDefault32(fileCfg.OpenAI.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
 			MaxInputTokens:        maxInput,
 			TriggerRatio:          triggerRatio,

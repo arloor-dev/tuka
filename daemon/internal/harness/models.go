@@ -69,11 +69,12 @@ func buildModelStack(
 		openAICfg := openairesponses.Config{
 			BaseURL: modelCfg.BaseURL, Model: modelName,
 			MaxContextTokens: hardInputTokens, Logger: logger,
-			APIKey:          apiKeyFn,
-			OnAuthRejected:  modelCfg.OnAuthRejected,
-			HTTPClient:      modelClient,
-			MaxOutputTokens: int64(maxOutputTokens),
-			MediaReader:     modelCfg.MediaReader,
+			APIKey:                       apiKeyFn,
+			OnAuthRejected:               modelCfg.OnAuthRejected,
+			HTTPClient:                   modelClient,
+			MaxOutputTokens:              int64(maxOutputTokens),
+			MediaReader:                  modelCfg.MediaReader,
+			EnablePromptCacheDiagnostics: modelCfg.PromptCacheDiagnostics,
 		}
 		if modelCfg.OpenAIOAuth {
 			profile := openairesponses.OpenAIOAuthProfile()

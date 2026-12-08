@@ -23,6 +23,11 @@ const HostedToolStatusMetadataKey = "tuke.hosted_tool.status"
 // the Content.Parts index (`part_index`) at which it first occurred.
 const HostedToolStatusesMetadataKey = "tuke.hosted_tool.statuses"
 
+// PromptCacheDiagnosticsMetadataKey carries provider-reported prompt cache
+// diagnostics (such as OpenAI Responses prompt_cache_diagnostics) on canonical
+// model responses when diagnostics are requested and returned.
+const PromptCacheDiagnosticsMetadataKey = "tuke.prompt_cache.diagnostics"
+
 // LLMCallDiagnostics carries non-fatal provider protocol anomalies observed
 // while decoding one model call. Keys are stable, low-cardinality anomaly
 // codes suitable for logs, spans, and metrics.

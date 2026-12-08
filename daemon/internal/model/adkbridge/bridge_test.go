@@ -743,3 +743,36 @@ func TestBridgeNotifiesObserverOnError(t *testing.T) {
 		t.Fatalf("observed call=%+v", call)
 	}
 }
+
+func TestBridgePersistsPromptCacheDiagnosticsMetadata(t *testing.T) {
+	diag := &tukemodel.PromptCacheDiagnostics{
+		Type:                     "cache_miss",
+		Reason:                   "input_changed",
+		CacheMissedTokens:        1200,
+		ComparisonReusableTokens: 4000,
+	}
+	backend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventResponseStart, ResponseID: "resp-diag", Model: "gpt-6.2-sol"},
+		{Type: tukemodel.EventTextDelta, Delta: "ok"},
+		{Type: tukemodel.EventResponseDone, ResponseID: "resp-diag", Model: "gpt-6.2-sol",
+			Finish: &tukemodel.Finish{Reason: "stop"}, PromptCacheDiagnostics: diag},
+	}}
+	bridge := &Bridge{Backend: backend, DefaultModel: "gpt-6.2-sol"}
+
+	var final *adkmodel.LLMResponse
+	for response, err := range bridge.GenerateContent(context.Background(), &adkmodel.LLMRequest{
+		Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+	}, false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		final = response
+	}
+	if final == nil {
+		t.Fatal("expected final response")
+	}
+	got, ok := final.CustomMetadata[contracts.PromptCacheDiagnosticsMetadataKey].(*tukemodel.PromptCacheDiagnostics)
+	if !ok || got.Type != "cache_miss" || got.Reason != "input_changed" || got.CacheMissedTokens != 1200 {
+		t.Fatalf("prompt cache diagnostics metadata = %#v", final.CustomMetadata[contracts.PromptCacheDiagnosticsMetadataKey])
+	}
+}

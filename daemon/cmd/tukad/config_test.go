@@ -272,8 +272,9 @@ func TestLoadConfigOpenAIChatGPTOAuthIsolationAndDefaults(t *testing.T) {
 	env := map[string]string{
 		"OPENAI_API_KEY":           "sk-env-ignored",
 		"OPENAI_BASE_URL":          "https://env-proxy.example/v1",
-		"OPENAI_MODEL":             "env-model-ignored",
-		"OPENAI_SERVER_COMPACTION": "true",
+		"OPENAI_MODEL":                   "env-model-ignored",
+		"OPENAI_SERVER_COMPACTION":       "true",
+		"OPENAI_PROMPT_CACHE_DIAGNOSTICS": "true",
 	}
 
 	t.Run("local desktop mode uses gpt-6.2-sol and locks official BaseURL", func(t *testing.T) {
@@ -291,6 +292,9 @@ func TestLoadConfigOpenAIChatGPTOAuthIsolationAndDefaults(t *testing.T) {
 		m := cfg.Models[0]
 		if !m.OpenAIOAuth || m.APIKey != "" {
 			t.Fatalf("expected OpenAIOAuth=true and empty static APIKey, got %+v", m)
+		}
+		if !m.PromptCacheDiagnostics {
+			t.Fatalf("expected PromptCacheDiagnostics=true when OPENAI_PROMPT_CACHE_DIAGNOSTICS=true")
 		}
 		if m.Model != "gpt-6.2-sol" {
 			t.Fatalf("model = %q, want gpt-6.2-sol", m.Model)

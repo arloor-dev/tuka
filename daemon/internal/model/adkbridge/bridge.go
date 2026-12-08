@@ -330,6 +330,12 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					}
 					metadata[contracts.HostedToolStatusesMetadataKey] = hostedStatuses
 				}
+				if event.PromptCacheDiagnostics != nil {
+					if metadata == nil {
+						metadata = make(map[string]any, 1)
+					}
+					metadata[contracts.PromptCacheDiagnosticsMetadataKey] = event.PromptCacheDiagnostics
+				}
 				finalResponse := &model.LLMResponse{
 					Content:          &genai.Content{Role: genai.RoleModel, Parts: content.parts()},
 					CitationMetadata: citationMetadata,

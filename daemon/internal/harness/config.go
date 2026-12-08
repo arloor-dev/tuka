@@ -72,10 +72,11 @@ type ModelConfig struct {
 	Model                 string
 	VisionModel           string
 	APIKey                string
-	APIKeyResolver        func(context.Context) (string, error)
-	OnAuthRejected        func(ctx context.Context, rejectedKey string) (string, error)
-	OpenAIOAuth           bool
-	BaseURL               string
+	APIKeyResolver         func(context.Context) (string, error)
+	OnAuthRejected         func(ctx context.Context, rejectedKey string) (string, error)
+	OpenAIOAuth            bool
+	PromptCacheDiagnostics bool
+	BaseURL                string
 	GeminiAIStudio        bool
 	Project               string
 	Location              string
