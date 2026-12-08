@@ -385,6 +385,46 @@ class AgentTimelineTest {
     }
 
     @Test
+    fun buildFormattedUsageMetricsSeparatesCacheBadgeAndSummary() {
+        val metrics = buildFormattedUsageMetrics(
+            replyUsageFor(
+                AgentUsage(
+                    inputTokens = 37_600,
+                    outputTokens = 283,
+                    thinkingTokens = 60,
+                    cachedTokens = 31_600,
+                    totalTokens = 37_900,
+                ),
+            ),
+        )
+        assertNotNull(metrics)
+        assertEquals("37.9k tok", metrics?.totalLabel)
+        assertEquals("↑ 37.6k", metrics?.inputLabel)
+        assertEquals("↓ 283", metrics?.outputLabel)
+        assertEquals("思考 60", metrics?.thinkingLabel)
+        assertEquals("缓存 31.6k", metrics?.cacheTokensLabel)
+        assertEquals(84, metrics?.cacheHitPercent)
+        assertEquals("84%", metrics?.cacheHitBadge)
+        assertEquals("37.9k tok · ↑ 37.6k · ↓ 283 · 思考 60 · 缓存 31.6k (84%)", metrics?.summaryText)
+
+        val estimated = buildFormattedUsageMetrics(
+            replyUsageFor(
+                AgentUsage(
+                    inputTokens = 50_000,
+                    cachedTokens = 8_000,
+                    estimatedInputTokens = 5_000,
+                ),
+                hasHostedTool = true,
+            ),
+        )
+        assertEquals(100, estimated?.cacheHitPercent)
+        assertEquals("100% 预估", estimated?.cacheHitBadge)
+        assertNull(estimated?.thinkingLabel)
+
+        assertNull(buildFormattedUsageMetrics(replyUsageFor(AgentUsage(estimatedInputTokens = 5_000))))
+    }
+
+    @Test
     fun compactionEventsAppearInChronologicalOrderAndPreserveAssistantHeader() {
         val events = listOf(
             AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "继续"))),

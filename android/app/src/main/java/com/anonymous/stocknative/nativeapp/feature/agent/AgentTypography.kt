@@ -36,3 +36,21 @@ internal val ChatTitleTextStyle = TextStyle(
     lineHeight = 22.sp,
     letterSpacing = 0.sp,
 )
+
+internal val ChatUsageTextStyle = TextStyle(
+    fontFamily = FontFamily.SansSerif,
+    fontWeight = FontWeight.Normal,
+    fontSize = 11.sp,
+    lineHeight = 16.sp,
+    letterSpacing = 0.sp,
+    fontFeatureSettings = "tnum",
+)
+
+internal val ChatUsageBadgeTextStyle = TextStyle(
+    fontFamily = FontFamily.SansSerif,
+    fontWeight = FontWeight.Medium,
+    fontSize = 10.5.sp,
+    lineHeight = 14.sp,
+    letterSpacing = 0.sp,
+    fontFeatureSettings = "tnum",
+)

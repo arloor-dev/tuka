@@ -31,6 +31,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -201,6 +203,7 @@ import com.anonymous.stocknative.nativeapp.ui.Card
 import com.anonymous.stocknative.nativeapp.ui.CardVariant
 import com.anonymous.stocknative.nativeapp.ui.Danger
 import com.anonymous.stocknative.nativeapp.ui.LoadingState
+import com.anonymous.stocknative.nativeapp.ui.LocalStockColors
 import com.anonymous.stocknative.nativeapp.ui.LoginCard
 import com.anonymous.stocknative.nativeapp.ui.NoticeBanner
 import com.anonymous.stocknative.nativeapp.ui.PageHorizontalPadding
@@ -3750,24 +3753,116 @@ private fun AssistantMessageTools(
     copyableText: String,
     usage: ReplyUsage?,
 ) {
-    val usageLabel = formatUsageTokens(usage)
-    if (copyableText.isEmpty() && usageLabel.isNullOrBlank()) return
+    val metrics = buildFormattedUsageMetrics(usage)
+    if (copyableText.isEmpty() && metrics == null) return
 
     Row(
-        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(SpacingSm),
     ) {
         if (copyableText.isNotEmpty()) {
             MessageCopyButton(copyableText, contentDescription = "复制回复内容")
         }
-        if (!usageLabel.isNullOrBlank()) {
+        if (metrics != null) {
+            UsageMetricsFlow(
+                metrics = metrics,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(vertical = if (copyableText.isNotEmpty()) 4.dp else 2.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun UsageMetricsFlow(
+    metrics: FormattedUsageMetrics,
+    modifier: Modifier = Modifier,
+) {
+    val isDark = LocalStockColors.current.isDark
+    val highlightCache = metrics.cacheHitPercent >= 50
+    val badgeBg = if (highlightCache) {
+        Success.copy(alpha = if (isDark) 0.16f else 0.11f)
+    } else {
+        CardVariant
+    }
+    val badgeColor = if (highlightCache) Success else TextSubtle
+
+    FlowRow(
+        modifier = modifier
+            .testTag("agent.usage-stats")
+            .semantics(mergeDescendants = true) {
+                contentDescription = metrics.summaryText
+            },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = metrics.totalLabel,
+            style = ChatUsageTextStyle,
+            color = TextSubtle,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.align(Alignment.CenterVertically),
+        )
+        Row(
+            modifier = Modifier.align(Alignment.CenterVertically),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Text(
-                text = usageLabel,
-                style = MaterialTheme.typography.labelSmall,
+                text = metrics.inputLabel,
+                style = ChatUsageTextStyle,
                 color = TextSubtle,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+                softWrap = false,
             )
+            Text(
+                text = metrics.outputLabel,
+                style = ChatUsageTextStyle,
+                color = TextSubtle,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        metrics.thinkingLabel?.let { thinking ->
+            Text(
+                text = thinking,
+                style = ChatUsageTextStyle,
+                color = TextSubtle,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.align(Alignment.CenterVertically),
+            )
+        }
+        Row(
+            modifier = Modifier.align(Alignment.CenterVertically),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = metrics.cacheTokensLabel,
+                style = ChatUsageTextStyle,
+                color = TextSubtle,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(badgeBg)
+                    .padding(horizontal = 6.dp, vertical = 1.dp),
+            ) {
+                Text(
+                    text = metrics.cacheHitBadge,
+                    style = ChatUsageBadgeTextStyle,
+                    color = badgeColor,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
     }
 }
@@ -3888,8 +3983,19 @@ internal fun formatCount(value: Int): String = when {
     else -> "$value"
 }
 
-/** Token 明细:总计 · ↑ 输入 · ↓ 输出 · 思考 · 缓存读取（命中率）。 */
-internal fun formatUsageTokens(replyUsage: ReplyUsage?): String? {
+internal data class FormattedUsageMetrics(
+    val totalLabel: String,
+    val inputLabel: String,
+    val outputLabel: String,
+    val thinkingLabel: String?,
+    val cacheTokensLabel: String,
+    val cacheHitPercent: Int,
+    val cacheHitBadge: String,
+    val summaryText: String,
+)
+
+/** 构建结构化 Token 明细，供多行自适应展示与无障碍摘要共享单一数据源。 */
+internal fun buildFormattedUsageMetrics(replyUsage: ReplyUsage?): FormattedUsageMetrics? {
     val usage = replyUsage?.reported ?: return null
     if (
         usage.totalTokens <= 0 &&
@@ -3899,19 +4005,39 @@ internal fun formatUsageTokens(replyUsage: ReplyUsage?): String? {
         usage.cachedTokens <= 0
     ) return null
     val totalTokens = if (usage.totalTokens > 0) usage.totalTokens else usage.inputTokens + usage.outputTokens
-    val cacheHitRatio = if (replyUsage.cacheHitInputTokens > 0) {
-        val pct = ((replyUsage.cacheHitCachedTokens * 100L + replyUsage.cacheHitInputTokens / 2) / replyUsage.cacheHitInputTokens)
+    val cacheHitPercent = if (replyUsage.cacheHitInputTokens > 0) {
+        ((replyUsage.cacheHitCachedTokens * 100L + replyUsage.cacheHitInputTokens / 2) / replyUsage.cacheHitInputTokens)
             .coerceIn(0L, 100L)
-        "${pct}%"
+            .toInt()
     } else {
-        "0%"
+        0
     }
-    return buildList {
-        add("${formatCount(totalTokens)} tok")
-        add("↑ ${formatCount(usage.inputTokens)}")
-        add("↓ ${formatCount(usage.outputTokens)}")
-        if (usage.thinkingTokens > 0) add("思考 ${formatCount(usage.thinkingTokens)}")
-        val suffix = if (replyUsage.cacheHitEstimated) " 预估" else ""
-        add("缓存 ${formatCount(usage.cachedTokens)} ($cacheHitRatio$suffix)")
+    val totalLabel = "${formatCount(totalTokens)} tok"
+    val inputLabel = "↑ ${formatCount(usage.inputTokens)}"
+    val outputLabel = "↓ ${formatCount(usage.outputTokens)}"
+    val thinkingLabel = if (usage.thinkingTokens > 0) "思考 ${formatCount(usage.thinkingTokens)}" else null
+    val cacheTokensLabel = "缓存 ${formatCount(usage.cachedTokens)}"
+    val suffix = if (replyUsage.cacheHitEstimated) " 预估" else ""
+    val cacheHitBadge = "${cacheHitPercent}%$suffix"
+    val summaryText = buildList {
+        add(totalLabel)
+        add(inputLabel)
+        add(outputLabel)
+        if (thinkingLabel != null) add(thinkingLabel)
+        add("$cacheTokensLabel ($cacheHitBadge)")
     }.joinToString(" · ")
+    return FormattedUsageMetrics(
+        totalLabel = totalLabel,
+        inputLabel = inputLabel,
+        outputLabel = outputLabel,
+        thinkingLabel = thinkingLabel,
+        cacheTokensLabel = cacheTokensLabel,
+        cacheHitPercent = cacheHitPercent,
+        cacheHitBadge = cacheHitBadge,
+        summaryText = summaryText,
+    )
 }
+
+/** Token 明细:总计 · ↑ 输入 · ↓ 输出 · 思考 · 缓存读取（命中率）。 */
+internal fun formatUsageTokens(replyUsage: ReplyUsage?): String? =
+    buildFormattedUsageMetrics(replyUsage)?.summaryText
