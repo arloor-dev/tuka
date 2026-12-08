@@ -299,7 +299,7 @@ private fun eventHasBody(event: AgentEvent): Boolean {
     if (event.error != null) return true
     if (event.partial && event.parts.isEmpty()) return true
     return event.parts.any { part ->
-        (part.isText && !part.text.isNullOrEmpty()) || part.isImage || part.isFile
+        (part.isText && !part.text.isNullOrBlank()) || part.isImage || part.isFile
     }
 }
 
@@ -375,11 +375,13 @@ internal fun buildAgentTimeline(
             val location = ToolPartLocation(eventIndex, partIndex)
             when {
                 part.isThinking -> {
-                    eventSteps += ActivityStep.Thinking(
-                        key = "${event.stableId}:thinking:$partIndex",
-                        text = part.text,
-                        streaming = event.partial,
-                    )
+                    if (event.partial || !part.text.isNullOrBlank()) {
+                        eventSteps += ActivityStep.Thinking(
+                            key = "${event.stableId}:thinking:$partIndex",
+                            text = part.text,
+                            streaming = event.partial,
+                        )
+                    }
                 }
                 part.isHostedToolStatus -> {
                     eventSteps += ActivityStep.HostedTool(

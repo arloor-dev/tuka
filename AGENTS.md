@@ -60,6 +60,7 @@ Android BFF (android-bff/)
 
 协议修改约束：
 - 修改 `daemon/` 的 HTTP/SSE 接口或事件格式时，需同步核对 `desktop/`、`web/app/lib/tuka-client.ts` 与 `android/app/src/main/java/.../core/agent/`。
+- **三端执行过程渲染差异为刻意设计**：Desktop 按 `part` 粒度严格时序交错渲染，Web 与 Android 按 `event` 粒度通过 `aggregateTurnParts` 将单轮思考/工具汇总到正文上方（详见 [`docs/architecture.md#5-三端时间线与执行过程渲染差异刻意为之`](docs/architecture.md#5-三端时间线与执行过程渲染差异刻意为之)），非必要勿强行抹平。
 - 修改 `android-bff/` 的 `/api/mobile/*` 契约时，需同步核对 `android/app/src/main/java/.../core/network/MobileApiService.kt`。
 - 保持 `android/` 的 `applicationId = "com.anonymous.stocknative"`（prod）与签名策略不变，确保已有手机可覆盖安装。
 

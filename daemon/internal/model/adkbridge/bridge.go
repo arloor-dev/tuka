@@ -588,14 +588,15 @@ func (a *responseContentAccumulator) addHostedTool(status tukemodel.HostedToolSt
 	}
 	if a.hasOpen && a.segments[a.openIndex].kind == responsePartText {
 		// Keep Markdown and citation spans together across hosted tool updates.
-		if a.segments[a.openIndex].text.Len() == 0 {
-			a.segments = slices.Insert(a.segments, a.openIndex, segment)
-			a.openIndex++
-			return
-		}
-	} else {
-		a.closeOpen()
+		// A hosted tool arriving while a text segment is still open (such as
+		// Gemini grounding metadata attached to a late text chunk) grounded
+		// that open text block and belongs immediately before it rather than
+		// after the completed answer.
+		a.segments = slices.Insert(a.segments, a.openIndex, segment)
+		a.openIndex++
+		return
 	}
+	a.closeOpen()
 	a.segments = append(a.segments, segment)
 }
 

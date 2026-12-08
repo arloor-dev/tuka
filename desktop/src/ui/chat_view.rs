@@ -213,7 +213,7 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
         let group_end = turns.get(idx + 1).is_none_or(DisplayTurn::is_user);
         let last_seg_idx = turn.segments.len().checked_sub(1);
         let last_text_seg_idx = turn.segments.iter().rposition(
-            |seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().is_empty()),
+            |seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().trim().is_empty()),
         );
         let mut emitted_body_at_tail = false;
 
@@ -226,7 +226,7 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
                     });
                     emitted_body_at_tail = false;
                 }
-                TurnSegment::Thinking(doc) if !doc.raw_text().is_empty() => {
+                TurnSegment::Thinking(doc) if !doc.raw_text().trim().is_empty() => {
                     pending.push(ActivitySegmentRef {
                         turn_idx: idx,
                         seg_idx,
@@ -240,7 +240,7 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
                     });
                     emitted_body_at_tail = false;
                 }
-                TurnSegment::Text(doc) if !doc.raw_text().is_empty() => {
+                TurnSegment::Text(doc) if !doc.raw_text().trim().is_empty() => {
                     flush_activity_segments(&mut items, &mut pending, turns);
                     let is_last_seg = Some(seg_idx) == last_seg_idx;
                     let is_last_text_in_turn = Some(seg_idx) == last_text_seg_idx;
@@ -378,7 +378,7 @@ impl ActivitySummary {
             };
             match seg {
                 TurnSegment::Thinking(doc) => {
-                    if !doc.raw_text().is_empty() {
+                    if !doc.raw_text().trim().is_empty() {
                         summary.thinking += 1;
                         let is_streaming_tail =
                             running && turn.partial && seg_ref.seg_idx + 1 == turn.segments.len();
@@ -578,7 +578,7 @@ pub fn render_chat_timeline(
                     let turn = &vm.turns[seg_ref.turn_idx];
                     if matches!(
                         turn.segments.get(seg_ref.seg_idx),
-                        Some(TurnSegment::Thinking(doc)) if !doc.raw_text().is_empty()
+                        Some(TurnSegment::Thinking(doc)) if !doc.raw_text().trim().is_empty()
                     ) {
                         group = group.child(render_turn_activity(
                             seg_ref,
@@ -1408,7 +1408,7 @@ fn render_turn(
 
     // Assistant turn: grouped cleanly without repeating headers on multi-step tool chains.
     let body_doc = body_seg_idx.and_then(|seg_idx| match turn.segments.get(seg_idx) {
-        Some(TurnSegment::Text(doc)) if !doc.raw_text().is_empty() => Some(doc),
+        Some(TurnSegment::Text(doc)) if !doc.raw_text().trim().is_empty() => Some(doc),
         _ => None,
     });
     let a11y_turn_id = match body_seg_idx {
@@ -1486,7 +1486,7 @@ fn render_turn(
     // 6. Footer: response-level copy (full turn prose), group token summary, and retry
     let full_response_text = if show_response_actions && !turn.partial {
         let text = turn.full_response_text();
-        (!text.is_empty()).then_some(text)
+        (!text.trim().is_empty()).then_some(text)
     } else {
         None
     };
@@ -1806,7 +1806,7 @@ fn render_turn_activity(
 
         // 2. Collapsible Thinking panel
         TurnSegment::Thinking(doc) => {
-            if expanded && !doc.raw_text().is_empty() {
+            if expanded && !doc.raw_text().trim().is_empty() {
                 let think_key = turn.segment_thinking_key(turn_idx, seg_idx);
                 let is_open = expanded_thinking.contains(&think_key);
                 let toggle_key = think_key.clone();
@@ -4594,6 +4594,44 @@ mod tests {
             activity_segments_running(&[seg(0, 0)], false, None, true),
             (true, false)
         );
+    }
+
+    #[test]
+    fn merges_consecutive_tool_activities_across_whitespace_only_text() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u","author":"user","parts":[{"type":"text","text":"查一下"}]},
+            {"id":"a1","invocationId":"run","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c1","name":"web_fetch"},
+                {"type":"hosted_tool_status","name":"web_search","callId":"ws1","status":"completed"}
+            ]},
+            {"id":"r1","invocationId":"run","parts":[
+                {"type":"tool_result","callId":"c1","result":{"ok":true}}
+            ]},
+            {"id":"a2","invocationId":"run","author":"assistant","parts":[
+                {"type":"text","text":"\n"},
+                {"type":"tool_call","callId":"c2","name":"web_fetch"},
+                {"type":"tool_call","callId":"c3","name":"web_fetch"}
+            ]},
+            {"id":"r2","invocationId":"run","parts":[
+                {"type":"tool_result","callId":"c2","result":{"ok":true}},
+                {"type":"tool_result","callId":"c3","result":{"ok":true}}
+            ]},
+            {"id":"a3","invocationId":"run","author":"assistant","parts":[
+                {"type":"text","text":"最终结果"}
+            ],"usage":{"totalTokens":1000}}
+        ]));
+        let items = timeline_items(&vm.turns);
+        assert_eq!(
+            items,
+            vec![
+                TimelineItem::UserTurn(0),
+                TimelineItem::Activity(vec![seg(1, 0), seg(1, 1), seg(2, 1)]),
+                body(3, 0, true, false, true),
+            ]
+        );
+        let summary = ActivitySummary::from_segments(&vm.turns, &[seg(1, 0), seg(1, 1), seg(2, 1)], false);
+        assert_eq!(summary.description(), "web_fetch 3 次 · 搜索网页 1 次");
     }
 
     #[test]

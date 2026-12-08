@@ -231,8 +231,8 @@ func TestBridgePreservesOpenTextAcrossHostedToolStatuses(t *testing.T) {
 	}
 	stored, ok := final.CustomMetadata[contracts.HostedToolStatusesMetadataKey].([]map[string]any)
 	if !ok || len(stored) != 2 ||
-		stored[0]["call_id"] != "ws-link" || stored[0]["part_index"] != 1 ||
-		stored[1]["call_id"] != "ws-code" || stored[1]["part_index"] != 1 {
+		stored[0]["call_id"] != "ws-link" || stored[0]["part_index"] != 0 ||
+		stored[1]["call_id"] != "ws-code" || stored[1]["part_index"] != 0 {
 		t.Fatalf("stored hosted tool statuses = %#v", stored)
 	}
 }

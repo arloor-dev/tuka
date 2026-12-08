@@ -425,7 +425,7 @@ function eventHasBody(event: AgentEvent): boolean {
   if (event.partial && event.parts.length === 0) return true;
   return event.parts.some(
     (part) =>
-      (part.type === "text" && Boolean(part.text)) ||
+      (part.type === "text" && Boolean(part.text?.trim())) ||
       (part.type === "image" && Boolean(part.url)) ||
       (part.type === "file" && Boolean(part.url))
   );
@@ -538,12 +538,14 @@ export function buildAgentTimeline(
     event.parts.forEach((part, partIndex) => {
       const locationKey = toolPartLocationKey({ eventIndex, partIndex });
       if (part.type === "thinking") {
-        eventSteps.push({
-          kind: "thinking",
-          key: `${event.id}:thinking:${partIndex}`,
-          text: part.text,
-          streaming: event.partial,
-        });
+        if (event.partial || Boolean(part.text?.trim())) {
+          eventSteps.push({
+            kind: "thinking",
+            key: `${event.id}:thinking:${partIndex}`,
+            text: part.text,
+            streaming: event.partial,
+          });
+        }
       } else if (part.type === "hosted_tool_status") {
         eventSteps.push({
           kind: "hosted_tool",

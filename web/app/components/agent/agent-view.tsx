@@ -3325,7 +3325,7 @@ export const EventMessage = memo(function EventMessage({
   return (
     <article className="agent-message is-assistant" aria-label="AI 助手回复">
       <div className="agent-avatar" aria-hidden="true">
-        <SparklesIcon />
+        <img src="/tuka.svg" alt="" className="agent-avatar-img" />
       </div>
       <div className="agent-response">
         {renderedParts}
@@ -3928,7 +3928,7 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
   return (
     <article className="agent-message is-assistant" aria-label="AI 助手回复">
       <div className="agent-avatar" aria-hidden="true">
-        <SparklesIcon />
+        <img src="/tuka.svg" alt="" className="agent-avatar-img" />
       </div>
       <div className="agent-response">
         {block.segments.map((segment, index) => {
@@ -4056,7 +4056,7 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
       {showTyping && !attachTypingToLastAssistant && (
         <article className="agent-message is-assistant">
           <div className="agent-avatar" aria-hidden="true">
-            <SparklesIcon />
+            <img src="/tuka.svg" alt="" className="agent-avatar-img" />
           </div>
           <div className="agent-response">
             <div className="agent-typing" aria-label="AI 正在回复">

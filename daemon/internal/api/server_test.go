@@ -1262,6 +1262,34 @@ func TestSessionHistoryPreservesOrderedHostedToolStatusesAcrossReload(t *testing
 	}
 }
 
+func TestProjectorDropsWhitespaceOnlyTextOnCompletedEventsOnly(t *testing.T) {
+	projector := newProjector()
+
+	partial := session.NewEvent(context.Background(), "inv-ws")
+	partial.Author = "test_agent"
+	partial.Partial = true
+	partial.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+		{Text: "\n"},
+	}}
+	partialView := projector.project(partial)
+	if len(partialView.Parts) != 1 || partialView.Parts[0].Type != "text" || partialView.Parts[0].Text != "\n" {
+		t.Fatalf("partial whitespace delta should be preserved, got %#v", partialView.Parts)
+	}
+
+	completed := session.NewEvent(context.Background(), "inv-ws")
+	completed.Author = "test_agent"
+	completed.Partial = false
+	completed.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+		{Text: " \n\t ", Thought: true},
+		{Text: "\n"},
+		{FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "web_fetch", Args: map[string]any{"url": "https://example.com"}}},
+	}}
+	completedView := projector.project(completed)
+	if len(completedView.Parts) != 1 || completedView.Parts[0].Type != "tool_call" || completedView.Parts[0].Name != "web_fetch" {
+		t.Fatalf("completed whitespace-only text/thinking should be omitted, got %#v", completedView.Parts)
+	}
+}
+
 func TestSessionRenameDeleteAndUserIsolation(t *testing.T) {
 	server, sessions := testServer(t)
 	created, err := sessions.Create(context.Background(), &session.CreateRequest{

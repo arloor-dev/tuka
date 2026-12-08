@@ -146,14 +146,14 @@ impl DisplayTurn {
         } else {
             self.segments
                 .iter()
-                .any(|seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().is_empty()))
+                .any(|seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().trim().is_empty()))
         }
     }
 
     pub fn has_thinking(&self) -> bool {
         self.segments
             .iter()
-            .any(|seg| matches!(seg, TurnSegment::Thinking(doc) if !doc.raw_text().is_empty()))
+            .any(|seg| matches!(seg, TurnSegment::Thinking(doc) if !doc.raw_text().trim().is_empty()))
     }
 
     #[cfg(test)]
@@ -190,7 +190,7 @@ impl DisplayTurn {
         for seg in &self.segments {
             if let TurnSegment::Text(doc) = seg {
                 let text = doc.raw_text();
-                if text.is_empty() {
+                if text.trim().is_empty() {
                     continue;
                 }
                 if !out.is_empty() && !out.ends_with('\n') && !text.starts_with('\n') {
@@ -737,7 +737,7 @@ fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
                 if !part.text.is_empty() {
                     if is_user {
                         turn.user_text.push_str(&part.text);
-                    } else if let Some(doc) = open_streaming_text_segment(&mut turn.segments) {
+                    } else if let Some(TurnSegment::Text(doc)) = turn.segments.last_mut() {
                         doc.push_delta(&part.text);
                     } else {
                         let mut doc = IncrementalMarkdownDoc::new();
@@ -787,22 +787,6 @@ fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
             }
             _ => {}
         }
-    }
-}
-
-/// Returns the currently open trailing `TurnSegment::Text`, ignoring any
-/// trailing `TurnSegment::HostedTools` updates so a hosted-tool status arriving
-/// mid-stream does not split an in-flight Markdown link or fenced code block
-/// (matching `adkbridge::responseContentAccumulator::addHostedTool`).
-fn open_streaming_text_segment(
-    segments: &mut [TurnSegment],
-) -> Option<&mut IncrementalMarkdownDoc> {
-    let idx = segments
-        .iter()
-        .rposition(|seg| !matches!(seg, TurnSegment::HostedTools(_)))?;
-    match &mut segments[idx] {
-        TurnSegment::Text(doc) => Some(doc),
-        _ => None,
     }
 }
 
@@ -1678,17 +1662,8 @@ mod tests {
     }
 
     #[test]
-    fn streaming_hosted_tool_status_does_not_split_open_text_segment() {
-        let mut vm = SessionViewModel::new("stream-hosted-mid-text");
-        vm.apply_event(&make_event(
-            "e1",
-            "R1",
-            "inv1",
-            "assistant",
-            true,
-            false,
-            vec![text_part("请查看 [文档")],
-        ));
+    fn streaming_hosted_tool_update_does_not_split_open_text_segment() {
+        let mut vm = SessionViewModel::new("stream-hosted-update-mid-text");
         vm.apply_event(&make_event(
             "e1",
             "R1",
@@ -1711,7 +1686,7 @@ mod tests {
             "assistant",
             true,
             false,
-            vec![text_part("](https://example.com)\n\n```rust\nfn main()")],
+            vec![text_part("请查看 [文档")],
         ));
         vm.apply_event(&make_event(
             "e1",
@@ -1735,20 +1710,88 @@ mod tests {
             "assistant",
             true,
             false,
-            vec![text_part(" {}\n```")],
+            vec![text_part("](https://example.com)\n\n```rust\nfn main() {}\n```")],
         ));
 
         assert_eq!(vm.turns.len(), 1);
         assert_eq!(vm.turns[0].segments.len(), 2);
         assert!(matches!(
             &vm.turns[0].segments[0],
+            TurnSegment::HostedTools(range) if *range == (0..1)
+        ));
+        assert!(matches!(
+            &vm.turns[0].segments[1],
             TurnSegment::Text(doc)
                 if doc.raw_text() == "请查看 [文档](https://example.com)\n\n```rust\nfn main() {}\n```"
+        ));
+        assert_eq!(vm.turns[0].hosted_tools[0].status, "completed");
+    }
+
+    #[test]
+    fn streaming_text_after_new_hosted_tool_starts_new_segment() {
+        let mut vm = SessionViewModel::new("stream-preamble-hosted-answer");
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part("先补几条来源。")],
+        ));
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "hosted_tool_status".into(),
+                name: "web_search".into(),
+                call_id: "ws-1".into(),
+                status: "searching".into(),
+                ..text_part("")
+            }],
+        ));
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "hosted_tool_status".into(),
+                name: "web_search".into(),
+                call_id: "ws-1".into(),
+                status: "completed".into(),
+                ..text_part("")
+            }],
+        ));
+        vm.apply_event(&make_event(
+            "e1",
+            "R1",
+            "inv1",
+            "assistant",
+            true,
+            false,
+            vec![text_part("最终对比结果如下。")],
+        ));
+
+        assert_eq!(vm.turns.len(), 1);
+        assert_eq!(vm.turns[0].segments.len(), 3);
+        assert!(matches!(
+            &vm.turns[0].segments[0],
+            TurnSegment::Text(doc) if doc.raw_text() == "先补几条来源。"
         ));
         assert!(matches!(
             &vm.turns[0].segments[1],
             TurnSegment::HostedTools(range) if *range == (0..1)
         ));
-        assert_eq!(vm.turns[0].hosted_tools[0].status, "completed");
+        assert!(matches!(
+            &vm.turns[0].segments[2],
+            TurnSegment::Text(doc) if doc.raw_text() == "最终对比结果如下。"
+        ));
     }
 }

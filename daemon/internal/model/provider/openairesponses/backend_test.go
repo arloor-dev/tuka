@@ -1411,6 +1411,212 @@ func TestResponseInputItemsEncodesLocalMediaAsDataURI(t *testing.T) {
 	}
 }
 
+func TestResponsesClosesTextBeforeHostedSearchAndStartsNewTextAfter(t *testing.T) {
+	for _, omitPreambleDone := range []bool{false, true} {
+		name := "with_output_item_done"
+		if omitPreambleDone {
+			name = "without_output_item_done"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.Header().Set("Content-Type", "text/event-stream")
+				emitSSE(t, writer, "response.created", map[string]any{
+					"response": map[string]any{"id": "resp_interleaved", "model": "grok-4.7-build-fast"},
+				})
+				emitSSE(t, writer, "response.reasoning_summary_text.delta", map[string]any{
+					"item_id": "rs_1", "output_index": 0, "delta": "先整理已知数据。",
+				})
+				emitSSE(t, writer, "response.output_item.done", map[string]any{
+					"output_index": 0,
+					"item":         map[string]any{"id": "rs_1", "type": "reasoning", "status": "completed"},
+				})
+				emitSSE(t, writer, "response.output_item.added", map[string]any{
+					"output_index": 1,
+					"item":         map[string]any{"id": "msg_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []any{}},
+				})
+				emitSSE(t, writer, "response.output_text.delta", map[string]any{
+					"item_id": "msg_1", "output_index": 1, "delta": "先补几条来源。",
+				})
+				if !omitPreambleDone {
+					emitSSE(t, writer, "response.output_item.done", map[string]any{
+						"output_index": 1,
+						"item": map[string]any{
+							"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+							"content": []any{map[string]any{"type": "output_text", "text": "先补几条来源。", "annotations": []any{}}},
+						},
+					})
+				}
+				emitSSE(t, writer, "response.web_search_call.in_progress", map[string]any{
+					"item_id": "ws_1", "output_index": 2,
+				})
+				emitSSE(t, writer, "response.web_search_call.completed", map[string]any{
+					"item_id": "ws_1", "output_index": 2,
+				})
+				emitSSE(t, writer, "response.output_item.added", map[string]any{
+					"output_index": 3,
+					"item": map[string]any{
+						"id": "ctc_1", "type": "custom_tool_call", "call_id": "xs_call_1",
+						"name": "x_keyword_search", "status": "in_progress",
+					},
+				})
+				emitSSE(t, writer, "response.output_item.done", map[string]any{
+					"output_index": 3,
+					"item": map[string]any{
+						"id": "ctc_1", "type": "custom_tool_call", "call_id": "xs_call_1",
+						"name": "x_keyword_search", "status": "completed",
+					},
+				})
+				emitSSE(t, writer, "response.output_item.added", map[string]any{
+					"output_index": 4,
+					"item":         map[string]any{"id": "msg_2", "type": "message", "role": "assistant", "status": "in_progress", "content": []any{}},
+				})
+				emitSSE(t, writer, "response.output_text.delta", map[string]any{
+					"item_id": "msg_2", "output_index": 4, "delta": "最终对比结果如下。",
+				})
+				emitSSE(t, writer, "response.output_item.done", map[string]any{
+					"output_index": 4,
+					"item": map[string]any{
+						"id": "msg_2", "type": "message", "role": "assistant", "status": "completed",
+						"content": []any{map[string]any{"type": "output_text", "text": "最终对比结果如下。", "annotations": []any{}}},
+					},
+				})
+				emitSSE(t, writer, "response.completed", map[string]any{
+					"response": map[string]any{
+						"id": "resp_interleaved", "model": "grok-4.7-build-fast", "status": "completed",
+						"output": []any{
+							map[string]any{
+								"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+								"content": []any{map[string]any{"type": "output_text", "text": "先补几条来源。", "annotations": []any{}}},
+							},
+							map[string]any{
+								"id": "msg_2", "type": "message", "role": "assistant", "status": "completed",
+								"content": []any{map[string]any{"type": "output_text", "text": "最终对比结果如下。", "annotations": []any{}}},
+							},
+						},
+					},
+				})
+			}))
+			defer server.Close()
+
+			grokProfile := GrokProfile()
+			backend := mustBackend(t, Config{
+				BaseURL: server.URL, Model: "grok-4.7-build-fast",
+				APIKey:  func(context.Context) (string, error) { return "fixture", nil },
+				Profile: &grokProfile,
+			})
+			stream, err := backend.Stream(context.Background(), tukemodel.Request{
+				Model:    "grok-4.7-build-fast",
+				Messages: []tukemodel.Message{{Role: "user", Content: "compare"}},
+				HostedTools: []tukemodel.HostedToolDefinition{
+					{Type: tukemodel.HostedToolWebSearch},
+					{Type: tukemodel.HostedToolXSearch},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var seq []string
+			for event, streamErr := range stream {
+				if streamErr != nil {
+					t.Fatal(streamErr)
+				}
+				switch event.Type {
+				case tukemodel.EventThinkingStart, tukemodel.EventThinkingEnd,
+					tukemodel.EventTextStart, tukemodel.EventTextEnd:
+					seq = append(seq, string(event.Type))
+				case tukemodel.EventTextDelta:
+					seq = append(seq, "text:"+event.Delta)
+				case tukemodel.EventHostedToolStatus:
+					seq = append(seq, fmt.Sprintf("hosted:%s:%s:%s", event.HostedTool.Name, event.HostedTool.CallID, event.HostedTool.Status))
+				}
+			}
+			want := []string{
+				"thinking_start",
+				"thinking_end",
+				"text_start",
+				"text:先补几条来源。",
+				"text_end",
+				"hosted:web_search:ws_1:in_progress",
+				"hosted:web_search:ws_1:completed",
+				"hosted:x_search:ctc_1:in_progress",
+				"hosted:x_search:ctc_1:completed",
+				"text_start",
+				"text:最终对比结果如下。",
+				"text_end",
+			}
+			if strings.Join(seq, "|") != strings.Join(want, "|") {
+				t.Fatalf("event sequence =\n  %v\nwant\n  %v", seq, want)
+			}
+		})
+	}
+}
+
+func TestResponsesLateHostedToolCompletionDoesNotSplitOpenText(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		emitSSE(t, writer, "response.created", map[string]any{
+			"response": map[string]any{"id": "resp_late_ws", "model": "gpt-5.6-test"},
+		})
+		emitSSE(t, writer, "response.web_search_call.in_progress", map[string]any{
+			"item_id": "ws_1", "output_index": 0,
+		})
+		emitSSE(t, writer, "response.output_text.delta", map[string]any{
+			"item_id": "msg_1", "output_index": 1, "delta": "See [the ",
+		})
+		emitSSE(t, writer, "response.web_search_call.completed", map[string]any{
+			"item_id": "ws_1", "output_index": 0,
+		})
+		emitSSE(t, writer, "response.output_text.delta", map[string]any{
+			"item_id": "msg_1", "output_index": 1, "delta": "source](https://example.com).",
+		})
+		emitSSE(t, writer, "response.completed", map[string]any{
+			"response": map[string]any{
+				"id": "resp_late_ws", "model": "gpt-5.6-test", "status": "completed",
+				"output": []any{
+					map[string]any{
+						"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+						"content": []any{map[string]any{"type": "output_text", "text": "See [the source](https://example.com).", "annotations": []any{}}},
+					},
+				},
+			},
+		})
+	}))
+	defer server.Close()
+
+	backend := mustBackend(t, Config{
+		BaseURL: server.URL, Model: "gpt-5.6-test",
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+		Model:       "gpt-5.6-test",
+		Messages:    []tukemodel.Message{{Role: "user", Content: "search"}},
+		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	textStarts, textEnds := 0, 0
+	var text strings.Builder
+	for event, streamErr := range stream {
+		if streamErr != nil {
+			t.Fatal(streamErr)
+		}
+		switch event.Type {
+		case tukemodel.EventTextStart:
+			textStarts++
+		case tukemodel.EventTextEnd:
+			textEnds++
+		case tukemodel.EventTextDelta:
+			text.WriteString(event.Delta)
+		}
+	}
+	if textStarts != 1 || textEnds != 1 || text.String() != "See [the source](https://example.com)." {
+		t.Fatalf("textStarts=%d textEnds=%d text=%q", textStarts, textEnds, text.String())
+	}
+}
+
 func mustBackend(t *testing.T, config Config) *Backend {
 	t.Helper()
 	backend, err := New(config)

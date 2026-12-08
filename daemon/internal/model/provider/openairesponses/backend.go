@@ -1143,8 +1143,12 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 		started := false
 		terminal := false
 		textStarted := false
+		textOutputIndex := -1
+		textEndRawType := "response.output_text.done"
 		thinkingStarted := false
+		thinkingOutputIndex := -1
 		thinkingEndRawType := "response.reasoning_summary_text.done"
+		seenHostedTools := make(map[string]bool)
 		outputSeen := make(map[int]bool)
 		outputItems := make(map[int]string)
 		outputIndexes := make(map[string]int)
@@ -1250,6 +1254,45 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			return item, nil
 		}
+		closeThinking := func(rawType string) bool {
+			if !thinkingStarted {
+				return true
+			}
+			thinkingStarted = false
+			thinkingOutputIndex = -1
+			if rawType == "" {
+				rawType = thinkingEndRawType
+			}
+			return yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingEnd, RawType: rawType}, nil)
+		}
+		closeText := func(rawType string) bool {
+			if !textStarted {
+				return true
+			}
+			textStarted = false
+			textOutputIndex = -1
+			if rawType == "" {
+				rawType = textEndRawType
+			}
+			return yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd, RawType: rawType}, nil)
+		}
+		emitHostedStatus := func(index int, name, callID, status, rawType string) bool {
+			key := name + "\x00" + callID
+			isNew := !seenHostedTools[key]
+			seenHostedTools[key] = true
+			if isNew {
+				if !closeThinking("") || !closeText("") {
+					return false
+				}
+			}
+			return yield(tukemodel.StreamEvent{
+				Type: tukemodel.EventHostedToolStatus, ItemID: callID, Index: index,
+				HostedTool: &tukemodel.HostedToolStatus{
+					Name: name, CallID: callID, Status: status,
+				},
+				RawType: rawType,
+			}, nil)
+		}
 		ensureTool := func(index int, itemID, rawType string) (*toolAccumulator, bool) {
 			acc := tools[index]
 			if acc == nil {
@@ -1257,6 +1300,9 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				tools[index] = acc
 			}
 			if !acc.start {
+				if !closeThinking("") || !closeText("") {
+					return nil, false
+				}
 				acc.start = true
 				if !yield(tukemodel.StreamEvent{
 					Type: tukemodel.EventToolCallStart, ItemID: itemID, Index: index, RawType: rawType,
@@ -1270,13 +1316,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			if status == "" {
 				status = "in_progress"
 			}
-			return yield(tukemodel.StreamEvent{
-				Type: tukemodel.EventHostedToolStatus, ItemID: itemID, Index: index,
-				HostedTool: &tukemodel.HostedToolStatus{
-					Name: name, CallID: itemID, Status: status,
-				},
-				RawType: rawType,
-			}, nil)
+			return emitHostedStatus(index, name, itemID, status, rawType)
 		}
 		finishTool := func(index int, item responses.ResponseOutputItemUnion, rawType string) bool {
 			resolvedIndex, resolvedID := resolveOutputItem(index, item.ID)
@@ -1357,13 +1397,11 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					return false
 				}
 			}
-			if thinkingStarted && !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingEnd, RawType: thinkingEndRawType}, nil) {
+			if !closeThinking("") {
 				return false
 			}
-			if textStarted {
-				if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextEnd, RawType: "response.output_text.done"}, nil) {
-					return false
-				}
+			if !closeText("") {
+				return false
 			}
 			if resp.JSON.Usage.Valid() {
 				uncached := resp.Usage.InputTokens - resp.Usage.InputTokensDetails.CachedTokens
@@ -1494,13 +1532,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
 				status := strings.TrimPrefix(payload.Type, "response.web_search_call.")
-				if !yield(tukemodel.StreamEvent{
-					Type: tukemodel.EventHostedToolStatus, ItemID: payload.ItemID, Index: index,
-					HostedTool: &tukemodel.HostedToolStatus{
-						Name: "web_search", CallID: payload.ItemID, Status: status,
-					},
-					RawType: payload.Type,
-				}, nil) {
+				if !emitHostedStatus(index, "web_search", payload.ItemID, status, payload.Type) {
 					return
 				}
 			case "response.x_search_call.in_progress", "response.x_search_call.searching", "response.x_search_call.completed":
@@ -1510,13 +1542,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				}
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
 				status := strings.TrimPrefix(payload.Type, "response.x_search_call.")
-				if !yield(tukemodel.StreamEvent{
-					Type: tukemodel.EventHostedToolStatus, ItemID: payload.ItemID, Index: index,
-					HostedTool: &tukemodel.HostedToolStatus{
-						Name: "x_search", CallID: payload.ItemID, Status: status,
-					},
-					RawType: payload.Type,
-				}, nil) {
+				if !emitHostedStatus(index, "x_search", payload.ItemID, status, payload.Type) {
 					return
 				}
 			case "response.code_interpreter_call.in_progress", "response.code_interpreter_call.interpreting", "response.code_interpreter_call.completed":
@@ -1526,13 +1552,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				}
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
 				status := strings.TrimPrefix(payload.Type, "response.code_interpreter_call.")
-				if !yield(tukemodel.StreamEvent{
-					Type: tukemodel.EventHostedToolStatus, ItemID: payload.ItemID, Index: index,
-					HostedTool: &tukemodel.HostedToolStatus{
-						Name: "code_interpreter", CallID: payload.ItemID, Status: status,
-					},
-					RawType: payload.Type,
-				}, nil) {
+				if !emitHostedStatus(index, "code_interpreter", payload.ItemID, status, payload.Type) {
 					return
 				}
 			case "response.code_interpreter_call_code.delta", "response.code_interpreter_call_code.done":
@@ -1544,8 +1564,18 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 				_, payload.ItemID = resolveOutputItem(index, payload.ItemID)
 			case "response.reasoning_summary_text.delta":
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
+				if !closeText("") {
+					return
+				}
+				if thinkingStarted && thinkingOutputIndex != index {
+					if !closeThinking("") {
+						return
+					}
+				}
+				thinkingEndRawType = "response.reasoning_summary_text.done"
 				if !thinkingStarted {
 					thinkingStarted = true
+					thinkingOutputIndex = index
 					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
 						return
 					}
@@ -1558,9 +1588,18 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					continue
 				}
 				index, payload.ItemID = resolveOutputItem(index, payload.ItemID)
+				if !closeText("") {
+					return
+				}
+				if thinkingStarted && thinkingOutputIndex != index {
+					if !closeThinking("") {
+						return
+					}
+				}
 				thinkingEndRawType = "response.reasoning_text.done"
 				if !thinkingStarted {
 					thinkingStarted = true
+					thinkingOutputIndex = index
 					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventThinkingStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
 						return
 					}
@@ -1576,8 +1615,22 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					return
 				}
 				citations.observeText(responseContentLocation{outputIndex: index, contentIndex: contentIndex}, payload.Delta)
+				if !closeThinking("") {
+					return
+				}
+				if textStarted && textOutputIndex != index {
+					if !closeText("") {
+						return
+					}
+				}
+				if payload.Type == "response.refusal.delta" {
+					textEndRawType = "response.refusal.done"
+				} else {
+					textEndRawType = "response.output_text.done"
+				}
 				if !textStarted {
 					textStarted = true
+					textOutputIndex = index
 					if !yield(tukemodel.StreamEvent{Type: tukemodel.EventTextStart, ItemID: payload.ItemID, Index: index, RawType: payload.Type}, nil) {
 						return
 					}
@@ -1683,7 +1736,19 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 					return
 				}
 				switch item.Type {
-				case "message", "reasoning", "web_search_call":
+				case "message":
+					if textStarted && textOutputIndex == index {
+						if !closeText("") {
+							return
+						}
+					}
+				case "reasoning":
+					if thinkingStarted && thinkingOutputIndex == index {
+						if !closeThinking("") {
+							return
+						}
+					}
+				case "web_search_call":
 				case "x_search_call":
 					if !b.profile.SupportsXSearch {
 						fail(contracts.ErrUnsupportedCapability, provider+" emitted an unsupported x_search output item", nil)

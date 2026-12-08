@@ -258,12 +258,14 @@ func (p *projector) project(event *session.Event) EventView {
 					CallID: part.FunctionResponse.ID, Result: part.FunctionResponse.Response,
 				})
 			case part.Text != "" && part.Thought:
-				hasResponsePart = true
-				view.Parts = append(view.Parts, EventPart{Type: "thinking", Text: part.Text})
+				if event.Partial || strings.TrimSpace(part.Text) != "" {
+					hasResponsePart = true
+					view.Parts = append(view.Parts, EventPart{Type: "thinking", Text: part.Text})
+				}
 			case part.Text != "":
 				rendered := citationRenderer.render(part.Text, visibleTextOffset)
 				visibleTextOffset += int32(len([]rune(part.Text)))
-				if rendered != "" {
+				if rendered != "" && (event.Partial || strings.TrimSpace(rendered) != "") {
 					hasResponsePart = true
 					view.Parts = append(view.Parts, EventPart{Type: "text", Text: rendered})
 				}

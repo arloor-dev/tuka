@@ -127,7 +127,22 @@ open /Applications/Tuka.app
 
 ---
 
-## 5. 开发调试与回归验证
+## 5. 三端时间线与执行过程渲染差异（刻意为之）
+
+`daemon/internal/api/projection.go` 向所有客户端下发完全一致的有序 `EventView.Parts`（按实际发生顺序保留 `thinking`、`text`、`hosted_tool_status`、`tool_call` 等片段，并在非流式完成态过滤仅含空白字符的 `text`/`thinking`）。
+
+在此同一协议之上，**桌面端**与 **Web / Android 端**采用两套**刻意区分**的时间线聚合策略，请勿在没有明确产品决策的情况下强行“统一”：
+
+| 维度 | Desktop (`desktop/src/ui/chat_view.rs`) | Web (`web/app/components/agent/`) & Android (`.../feature/agent/`) |
+| :--- | :--- | :--- |
+| **聚合粒度** | **Part 级严格时序交错渲染**（`TurnSegment`） | **Event 级固定车道聚合**（`aggregateTurnParts`） |
+| **单次模型调用内多段过渡语 + 托管搜索** | 严格还原真实先后顺序：例如 `思考 → 过渡语 1 → 搜索网页 4 次 → 过渡语 2 → web_fetch / 搜索` | 同一个 `event` 内所有 `thinking`、`hosted_tool_status`、`tool_call` 统一折叠到该轮正文上方，再合并展示该轮正文，减少卡片切碎 |
+| **跨连续工具调用合并** | 只要中间没有非空白正文或错误，相邻 `TurnSegment` 的思考/托管工具/函数调用自动合并为同一个「执行过程」卡片 | 相邻纯工具调用事件合并为同一个「执行过程」卡片；中间出现非空白正文时自然分段 |
+| **设计意图** | 面向本地开发工作台长链路排查，强调还原模型每一次思考、播报与工具调用的精确时序 | 面向浏览器与移动端阅读体验，保持每轮对话视觉紧凑、避免高频过渡语把执行过程拆得过碎 |
+
+---
+
+## 6. 开发调试与回归验证
 
 ### 本地开发启动
 
