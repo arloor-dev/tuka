@@ -1557,7 +1557,7 @@ fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
     let mut row = h_flex()
         .id(named_id(footer.key.clone()))
         .role(Role::Status)
-        .aria_label(details.clone())
+        .aria_label(details)
         .flex_wrap()
         .items_center()
         .justify_end()
@@ -1565,7 +1565,6 @@ fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
         .gap_y_0p5()
         .text_size(typography::META)
         .text_color(quiet)
-        .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx))
         .child(format!("{} tok", format_compact_tokens(total_tokens)))
         .child(sep())
         .child(format!("↑ {}", format_compact_tokens(usage.input_tokens)))
@@ -1985,7 +1984,6 @@ fn render_turn(
     };
     let has_text = full_response_text.is_some();
     let show_usage = request_usage;
-    let show_retry = has_text && !callbacks.running;
     if has_text || show_usage.is_some() || reply_footer.is_some() {
         let mut footer = h_flex()
             .w_full()
@@ -1995,72 +1993,47 @@ fn render_turn(
             .gap_x_2()
             .gap_y_1()
             .pt_1();
-        if has_text || show_retry {
-            let mut actions = h_flex().items_center().gap_1();
-            if let Some(copy_text) = full_response_text {
-                let copy_key = format!("copy-turn:{turn_id}");
-                let is_copied = callbacks.copied_key.as_deref() == Some(copy_key.as_str());
-                let on_copy = callbacks.on_copy_text.clone();
-                actions = actions.child(
-                    div()
-                        .opacity(if is_copied { 1.0 } else { 0.72 })
-                        .hover(|s| s.opacity(1.0))
-                        .child(
-                            Button::new(named_id(SharedString::from(copy_key.clone())))
-                                .accessibility_id(a11y_copy_id)
-                                .accessibility_label(if is_copied {
-                                    "已复制本轮回答"
+        if let Some(copy_text) = full_response_text {
+            let copy_key = format!("copy-turn:{turn_id}");
+            let is_copied = callbacks.copied_key.as_deref() == Some(copy_key.as_str());
+            let on_copy = callbacks.on_copy_text.clone();
+            let actions = h_flex().items_center().gap_1().child(
+                div()
+                    .opacity(if is_copied { 1.0 } else { 0.72 })
+                    .hover(|s| s.opacity(1.0))
+                    .child(
+                        Button::new(named_id(SharedString::from(copy_key.clone())))
+                            .accessibility_id(a11y_copy_id)
+                            .accessibility_label(if is_copied {
+                                "已复制本轮回答"
+                            } else {
+                                "复制本轮回答"
+                            })
+                            .ghost()
+                            .xsmall()
+                            .icon(
+                                Icon::new(if is_copied {
+                                    IconName::CircleCheck
                                 } else {
-                                    "复制本轮回答"
+                                    IconName::Copy
                                 })
-                                .ghost()
                                 .xsmall()
-                                .icon(
-                                    Icon::new(if is_copied {
-                                        IconName::CircleCheck
-                                    } else {
-                                        IconName::Copy
-                                    })
-                                    .xsmall()
-                                    .text_color(if is_copied {
-                                        theme.success
-                                    } else {
-                                        theme.muted_foreground
-                                    }),
-                                )
-                                .label(if is_copied {
-                                    "已复制"
+                                .text_color(if is_copied {
+                                    theme.success
                                 } else {
-                                    "复制回答"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    on_copy(copy_key.clone(), copy_text.clone(), cx);
+                                    theme.muted_foreground
                                 }),
-                        ),
-                );
-            }
-            if show_retry {
-                let retry = callbacks.on_retry.clone();
-                actions = actions.child(
-                    div()
-                        .flex_shrink_0()
-                        .opacity(0.72)
-                        .hover(|s| s.opacity(1.0))
-                        .child(
-                            Button::new(named_id(format!("{turn_id}:retry")))
-                                .ghost()
-                                .xsmall()
-                                .icon(
-                                    Icon::new(IconName::RefreshCw)
-                                        .xsmall()
-                                        .text_color(theme.muted_foreground),
-                                )
-                                .tooltip("重新发送此轮用户消息")
-                                .label("重试")
-                                .on_click(move |_, _, cx| retry(turn_idx, cx)),
-                        ),
-                );
-            }
+                            )
+                            .label(if is_copied {
+                                "已复制"
+                            } else {
+                                "复制回答"
+                            })
+                            .on_click(move |_, _, cx| {
+                                on_copy(copy_key.clone(), copy_text.clone(), cx);
+                            }),
+                    ),
+            );
             footer = footer.child(actions);
         }
         let mut trailing = h_flex()
