@@ -167,7 +167,7 @@ pub fn clean_shell_preview(cmd: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ActivitySegmentRef {
     turn_idx: usize,
     seg_idx: usize,
@@ -214,6 +214,36 @@ fn activity_request_slices(
     // Deltas and their canonical response share a DisplayTurn. Tool results
     // update the originating calls instead of creating another DisplayTurn.
     segments.chunk_by(|a, b| a.turn_idx == b.turn_idx)
+}
+
+fn activity_continuation_starts(items: &[TimelineItem]) -> HashSet<ActivitySegmentRef> {
+    let mut seen_turns = HashSet::new();
+    let mut continuations = HashSet::new();
+    for item in items {
+        if let TimelineItem::Activity(segments) = item {
+            for slice in activity_request_slices(segments) {
+                let first = slice[0];
+                if !seen_turns.insert(first.turn_idx) {
+                    continuations.insert(first);
+                }
+            }
+        }
+    }
+    continuations
+}
+
+fn activity_request_label(number: usize, continuation: bool) -> (String, String) {
+    if continuation {
+        (
+            format!("第 {number} 次模型调用（续）"),
+            format!("第 {number} 次调用（续）"),
+        )
+    } else {
+        (
+            format!("第 {number} 次模型调用"),
+            format!("第 {number} 次调用"),
+        )
+    }
 }
 
 fn activity_slice_usage<'a>(
@@ -789,6 +819,7 @@ pub fn render_chat_timeline(
     let items = timeline_items(&vm.turns, callbacks.running);
     let show_headers = timeline_assistant_headers(&items);
     let request_numbers = model_request_numbers(&vm.turns);
+    let activity_continuations = activity_continuation_starts(&items);
     let tail_item_idx = items.iter().rposition(|item| {
         !matches!(
             item,
@@ -816,6 +847,7 @@ pub fn render_chat_timeline(
                     segments,
                     &vm.turns,
                     &request_numbers,
+                    &activity_continuations,
                     in_tail_assistant_turn,
                     is_tail_range,
                     workspace_root,
@@ -2194,6 +2226,7 @@ fn render_activity_group(
     segments: &[ActivitySegmentRef],
     turns: &[DisplayTurn],
     request_numbers: &[usize],
+    continuation_starts: &HashSet<ActivitySegmentRef>,
     running: bool,
     is_tail_range: bool,
     workspace_root: &str,
@@ -2373,6 +2406,8 @@ fn render_activity_group(
             }
             let id = turn.segment_element_id(first.turn_idx, first.seg_idx);
             let number = request_numbers[first.turn_idx];
+            let (aria_label, label) =
+                activity_request_label(number, continuation_starts.contains(&first));
             let mut step_header = h_flex()
                 .w_full()
                 .min_w_0()
@@ -2382,11 +2417,7 @@ fn render_activity_group(
                 .px_1()
                 .pb_0p5()
                 .child(
-                    a11y_label_with(
-                        named_id(format!("{id}:request")),
-                        format!("第 {number} 次模型调用"),
-                        format!("第 {number} 次调用"),
-                    )
+                    a11y_label_with(named_id(format!("{id}:request")), aria_label, label)
                     .flex_shrink_0()
                     .px_1p5()
                     .py_px()
@@ -5766,5 +5797,68 @@ mod tests {
             vec![false, false, true, false]
         );
         assert_eq!(model_request_numbers(&vm.turns), vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn marks_split_activity_slices_of_same_model_call_as_continuations() {
+        use serde_json::json;
+        // Turn 1 uses a tool; Turn 2 emits thinking -> prose -> tool calls in the same response.
+        // Turn 2's thinking is grouped into Activity #1 ("第 2 次调用"), so its post-prose tool
+        // call in Activity #2 must render as "第 2 次调用（续）".
+        let vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"修改配置并验证"}]},
+            {"id":"a1","invocationId":"run","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c1","name":"apply_patch"}
+            ],"usage":{"totalTokens":100}},
+            {"id":"r1","invocationId":"run","parts":[{"type":"tool_result","callId":"c1","result":{}}]},
+            {"id":"a2","invocationId":"run","author":"assistant","parts":[
+                {"type":"thinking","text":"检查 diff 与构建"},
+                {"type":"text","text":"关键说明已改好，接下来检查 diff。"},
+                {"type":"tool_call","callId":"c2","name":"shell"}
+            ],"usage":{"totalTokens":200}}
+        ]));
+        let items = timeline_items(&vm.turns, false);
+        assert_eq!(
+            items,
+            vec![
+                TimelineItem::UserTurn(0),
+                TimelineItem::Activity(vec![seg(1, 0), seg(2, 0)]),
+                body(2, 1, true, false, false),
+                TimelineItem::Activity(vec![seg(2, 2)]),
+                TimelineItem::ReplyUsageFooter(1..3),
+            ]
+        );
+        let continuations = activity_continuation_starts(&items);
+        assert!(!continuations.contains(&seg(1, 0)));
+        assert!(!continuations.contains(&seg(2, 0)));
+        assert!(continuations.contains(&seg(2, 2)));
+        assert_eq!(
+            activity_request_label(2, continuations.contains(&seg(2, 0))),
+            ("第 2 次模型调用".into(), "第 2 次调用".into())
+        );
+        assert_eq!(
+            activity_request_label(2, continuations.contains(&seg(2, 2))),
+            ("第 2 次模型调用（续）".into(), "第 2 次调用（续）".into())
+        );
+
+        // When earlier thinking was rendered standalone (TimelineItem::Thinking, no call pill)
+        // or when prose preceded a turn's first tool call, the first Activity slice for that
+        // turn must NOT be labeled as a continuation.
+        let standalone_vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"先想再查"}]},
+            {"id":"a1","invocationId":"run","author":"assistant","parts":[
+                {"type":"thinking","text":"先规划"},
+                {"type":"text","text":"我先查一下。"},
+                {"type":"tool_call","callId":"c1","name":"Read"}
+            ],"usage":{"totalTokens":120}},
+            {"id":"r1","invocationId":"run","parts":[{"type":"tool_result","callId":"c1","result":{}}]},
+            {"id":"a2","invocationId":"run","author":"assistant","parts":[
+                {"type":"text","text":"接着改文件。"},
+                {"type":"tool_call","callId":"c2","name":"Edit"}
+            ],"usage":{"totalTokens":180}}
+        ]));
+        let standalone_items = timeline_items(&standalone_vm.turns, false);
+        let standalone_continuations = activity_continuation_starts(&standalone_items);
+        assert!(standalone_continuations.is_empty());
     }
 }
