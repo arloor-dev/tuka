@@ -11563,7 +11563,7 @@ impl TukaApp {
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
         if let Some(session_usage) = session_usage {
             right_cluster = right_cluster.child(div().mr_1p5().flex_shrink_0().child(
-                render_usage_inline("session-token-count", &session_usage, false, cx),
+                render_usage_inline("session-token-count", &session_usage, false, true, cx),
             ));
         }
         if self.active_page == ActivePage::Chat {

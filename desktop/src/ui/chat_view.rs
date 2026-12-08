@@ -2,7 +2,7 @@ use crate::api::client::ApiClient;
 use crate::api::types::UsageView;
 use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem, TurnSegment};
 use crate::ui::a11y::{
-    a11y_heading, a11y_label, a11y_label_with, a11y_status, is_activation_key, named_id,
+    a11y_heading, a11y_label, a11y_label_with, is_activation_key, named_id,
 };
 use crate::ui::app_shell::copy_button;
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
@@ -21,7 +21,6 @@ use gpui::{
 use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::scroll::ScrollableElement as _;
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use reqwest::Url;
@@ -752,10 +751,14 @@ impl ReplyUsage {
         Some((pct, self.cache_hit_estimated))
     }
 
-    fn cache_hit_label(&self) -> Option<String> {
+    fn cache_hit_badge(&self) -> Option<(String, bool)> {
         let (pct, estimated) = self.cache_hit_pct()?;
-        let suffix = if estimated { "（预估）" } else { "" };
-        Some(format!("缓存 {pct}%{suffix}"))
+        let badge_text = if estimated {
+            format!("{pct}% 预估")
+        } else {
+            format!("{pct}%")
+        };
+        Some((badge_text, pct >= 50))
     }
 }
 
@@ -913,7 +916,6 @@ pub fn render_chat_timeline(
                                 render_request_usage(
                                     &id,
                                     &usage,
-                                    Some("本次"),
                                     (number > 0).then_some(number),
                                     cx,
                                 ),
@@ -1032,7 +1034,6 @@ pub fn render_chat_timeline(
                         render_request_usage(
                             &turn_id,
                             &usage,
-                            Some("本次"),
                             (number > 0).then_some(number),
                             cx,
                         ),
@@ -1634,66 +1635,62 @@ fn usage_details(reply_usage: &ReplyUsage) -> String {
     details
 }
 
-fn render_request_usage(
-    turn_id: &str,
+#[derive(Debug, PartialEq, Eq)]
+struct UsageInlineDisplay {
+    total: Option<String>,
+    input: String,
+    output: String,
+    thinking: Option<String>,
+    cached: String,
+    cache_hit_badge: Option<(String, bool)>,
+    aria_label: String,
+}
+
+impl UsageInlineDisplay {
+    fn from_usage(
+        reply_usage: &ReplyUsage,
+        show_total: bool,
+        request_number: Option<usize>,
+    ) -> Self {
+        let usage = &reply_usage.reported;
+        let total_tokens = reply_usage.effective_total_tokens();
+        let details = usage_details(reply_usage);
+        let aria_label = if show_total {
+            format!(
+                "总计 {} tok · {details}",
+                format_exact_tokens(i64::from(total_tokens))
+            )
+        } else if let Some(n) = request_number {
+            format!("第 {n} 次模型调用 · {details}")
+        } else {
+            details
+        };
+        Self {
+            total: show_total.then(|| format!("{} tok", format_compact_tokens(total_tokens))),
+            input: format!("↑ {}", format_compact_tokens(usage.input_tokens)),
+            output: format!("↓ {}", format_compact_tokens(usage.output_tokens)),
+            thinking: (usage.thinking_tokens > 0)
+                .then(|| format!("思考 {}", format_compact_tokens(usage.thinking_tokens))),
+            cached: format!("缓存 {}", format_compact_tokens(usage.cached_tokens)),
+            cache_hit_badge: reply_usage.cache_hit_badge(),
+            aria_label,
+        }
+    }
+}
+
+fn render_usage_inline_inner(
+    id: impl Into<SharedString>,
     reply_usage: &ReplyUsage,
-    prefix: Option<&str>,
+    wrap: bool,
+    show_total: bool,
     request_number: Option<usize>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
     let quiet = crate::ui::theme::quiet_text(is_dark);
-    let hover_color = theme.foreground.opacity(0.85);
-    let total_tokens = reply_usage.effective_total_tokens();
-    let compact_total = format_compact_tokens(total_tokens);
-    let mut visible = match prefix {
-        Some(p) => format!("{p} {compact_total} tok"),
-        None => format!("{compact_total} tok"),
-    };
-    if let Some(label) = reply_usage.cache_hit_label() {
-        visible.push_str(&format!(" · {label}"));
-    }
-    let detail_prefix = match request_number {
-        Some(n) => format!("第 {n} 次模型调用 · 总计"),
-        None => "本次用量".to_string(),
-    };
-    let details = format!(
-        "{detail_prefix} {} tok · {}",
-        format_exact_tokens(i64::from(total_tokens)),
-        usage_details(reply_usage)
-    );
-    a11y_status(
-        named_id(format!("{turn_id}:usage")),
-        details.clone(),
-        visible,
-    )
-    .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx))
-    .min_w_0()
-    .truncate()
-    .text_size(typography::META)
-    .text_color(quiet)
-    .hover(move |s| s.text_color(hover_color))
-    .into_any_element()
-}
-
-pub fn render_usage_inline(
-    id: impl Into<SharedString>,
-    reply_usage: &ReplyUsage,
-    wrap: bool,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let is_dark = theme.mode.is_dark();
-    let quiet = crate::ui::theme::quiet_text(is_dark);
     let separator_color = quiet.opacity(0.45);
-    let usage = &reply_usage.reported;
-    let total_tokens = reply_usage.effective_total_tokens();
-    let details = format!(
-        "总计 {} tok · {}",
-        format_exact_tokens(i64::from(total_tokens)),
-        usage_details(reply_usage)
-    );
+    let display = UsageInlineDisplay::from_usage(reply_usage, show_total, request_number);
     let sep = || {
         div()
             .flex_shrink_0()
@@ -1705,7 +1702,7 @@ pub fn render_usage_inline(
     let mut row = h_flex()
         .id(named_id(id.into()))
         .role(Role::Status)
-        .aria_label(details)
+        .aria_label(display.aria_label)
         .items_center()
         .justify_end()
         .gap_x_1p5()
@@ -1713,34 +1710,25 @@ pub fn render_usage_inline(
         .text_size(typography::META)
         .text_color(quiet);
     row = if wrap {
-        row.flex_wrap()
+        row.min_w_0().flex_wrap()
     } else {
         row.flex_shrink_0()
     };
-    row = row
-        .child(format!("{} tok", format_compact_tokens(total_tokens)))
-        .child(sep())
-        .child(format!("↑ {}", format_compact_tokens(usage.input_tokens)))
-        .child(format!("↓ {}", format_compact_tokens(usage.output_tokens)));
+    if let Some(total) = display.total {
+        row = row.child(total).child(sep());
+    }
+    row = row.child(display.input).child(display.output);
 
-    if usage.thinking_tokens > 0 {
-        row = row
-            .child(sep())
-            .child(format!("思考 {}", format_compact_tokens(usage.thinking_tokens)));
+    if let Some(thinking) = display.thinking {
+        row = row.child(sep()).child(thinking);
     }
 
     let mut cache_group = h_flex()
         .flex_shrink_0()
         .items_center()
         .gap_1()
-        .child(format!("缓存 {}", format_compact_tokens(usage.cached_tokens)));
-    if let Some((pct, estimated)) = reply_usage.cache_hit_pct() {
-        let badge_text = if estimated {
-            format!("{pct}% 预估")
-        } else {
-            format!("{pct}%")
-        };
-        let highlight_success = pct >= 50;
+        .child(display.cached);
+    if let Some((badge_text, highlight_success)) = display.cache_hit_badge {
         cache_group = cache_group.child(
             div()
                 .px_1p5()
@@ -1765,8 +1753,34 @@ pub fn render_usage_inline(
     row.into_any_element()
 }
 
+fn render_request_usage(
+    turn_id: &str,
+    reply_usage: &ReplyUsage,
+    request_number: Option<usize>,
+    cx: &App,
+) -> AnyElement {
+    render_usage_inline_inner(
+        format!("{turn_id}:usage"),
+        reply_usage,
+        true,
+        false,
+        request_number,
+        cx,
+    )
+}
+
+pub fn render_usage_inline(
+    id: impl Into<SharedString>,
+    reply_usage: &ReplyUsage,
+    wrap: bool,
+    show_total: bool,
+    cx: &App,
+) -> AnyElement {
+    render_usage_inline_inner(id, reply_usage, wrap, show_total, None, cx)
+}
+
 fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
-    render_usage_inline(footer.key.clone(), &footer.usage, true, cx)
+    render_usage_inline(footer.key.clone(), &footer.usage, true, false, cx)
 }
 
 fn render_reply_usage_footer(footer: &ReplyFooterData, cx: &App) -> AnyElement {
@@ -2205,13 +2219,7 @@ fn render_turn(
         if let Some(reply) = reply_footer {
             trailing = trailing.child(render_reply_usage_inline(reply, cx));
         } else if let Some(usage) = show_usage {
-            trailing = trailing.child(render_request_usage(
-                &turn_id,
-                usage,
-                Some("本次"),
-                None,
-                cx,
-            ));
+            trailing = trailing.child(render_request_usage(&turn_id, usage, None, cx));
         }
         footer = footer.children(has_trailing.then_some(trailing));
         card = card.child(footer);
@@ -2411,33 +2419,36 @@ fn render_activity_group(
             let mut step_header = h_flex()
                 .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_x_2()
+                .gap_y_1()
                 .px_1()
                 .pb_0p5()
                 .child(
                     a11y_label_with(named_id(format!("{id}:request")), aria_label, label)
-                    .flex_shrink_0()
-                    .px_1p5()
-                    .py_px()
-                    .rounded(px(5.))
-                    .bg(crate::ui::theme::subtle_pill_bg(is_dark))
-                    .text_size(rems(12. / typography::REM_BASE_PX))
-                    .font_medium()
-                    .text_color(theme.muted_foreground),
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_px()
+                        .rounded(px(5.))
+                        .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                        .text_size(rems(12. / typography::REM_BASE_PX))
+                        .font_medium()
+                        .text_color(theme.muted_foreground),
                 );
             if let Some(usage) =
                 activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
             {
                 let last = slice.last().unwrap();
                 let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
-                step_header = step_header.child(render_request_usage(
-                    &usage_id,
-                    &usage,
-                    None,
-                    (number > 0).then_some(number),
-                    cx,
+                step_header = step_header.child(div().min_w_0().ml_auto().child(
+                    render_request_usage(
+                        &usage_id,
+                        &usage,
+                        (number > 0).then_some(number),
+                        cx,
+                    ),
                 ));
             }
             request = request.child(step_header);
@@ -2918,7 +2929,7 @@ fn render_subagent_card(
         .flex_shrink_0();
     if let Some(usage) = subagent_usage.as_ref() {
         header_right = header_right.child(div().mr_1().flex_shrink_0().child(
-            render_usage_inline(format!("{a11y_key}:usage"), usage, false, cx),
+            render_usage_inline(format!("{a11y_key}:usage"), usage, false, false, cx),
         ));
     }
     if let Some(count) = steps_count {
@@ -5023,15 +5034,18 @@ mod tests {
         };
         let hosted_usage = ReplyUsage::from_usage(&hosted, true);
         assert_eq!(
-            hosted_usage.cache_hit_label().as_deref(),
-            Some("缓存 100%（预估）")
+            hosted_usage.cache_hit_badge(),
+            Some(("100% 预估".to_string(), true))
         );
         assert_eq!(hosted_usage.reported.input_tokens, 50_000);
         assert_eq!(hosted_usage.reported.cached_tokens, 8_000);
         assert_eq!(hosted_usage.reported.estimated_input_tokens, 5_000);
 
         let plain_usage = ReplyUsage::from_usage(&plain, false);
-        assert_eq!(plain_usage.cache_hit_label().as_deref(), Some("缓存 27%"));
+        assert_eq!(
+            plain_usage.cache_hit_badge(),
+            Some(("27%".to_string(), false))
+        );
         assert_eq!(plain_usage.reported.input_tokens, 15_000);
         assert_eq!(plain_usage.reported.cached_tokens, 4_000);
         assert_eq!(plain_usage.reported.estimated_input_tokens, 10_000);
@@ -5047,7 +5061,7 @@ mod tests {
             },
             true,
         );
-        assert_eq!(usage.cache_hit_label().as_deref(), Some("缓存 16%"));
+        assert_eq!(usage.cache_hit_badge(), Some(("16%".to_string(), false)));
 
         let usage = ReplyUsage::from_usage(
             &UsageView {
@@ -5057,7 +5071,71 @@ mod tests {
             },
             true,
         );
-        assert_eq!(usage.cache_hit_label().as_deref(), Some("缓存 0%（预估）"));
+        assert_eq!(
+            usage.cache_hit_badge(),
+            Some(("0% 预估".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn usage_inline_display_shows_total_only_when_requested_and_formats_request_breakdown() {
+        let hosted_call = ReplyUsage::from_usage(
+            &UsageView {
+                input_tokens: 50_000,
+                output_tokens: 420,
+                thinking_tokens: 180,
+                cached_tokens: 8_000,
+                total_tokens: 50_420,
+                estimated_input_tokens: 5_000,
+                ..UsageView::default()
+            },
+            true,
+        );
+
+        let top_bar = UsageInlineDisplay::from_usage(&hosted_call, true, None);
+        assert_eq!(top_bar.total.as_deref(), Some("50.4k tok"));
+        assert_eq!(top_bar.input, "↑ 50.0k");
+        assert_eq!(top_bar.output, "↓ 420");
+        assert_eq!(top_bar.thinking.as_deref(), Some("思考 180"));
+        assert_eq!(top_bar.cached, "缓存 8.0k");
+        assert_eq!(
+            top_bar.cache_hit_badge,
+            Some(("100% 预估".to_string(), true))
+        );
+        assert!(top_bar.aria_label.starts_with("总计 50,420 tok · "));
+
+        let intermediate_call = UsageInlineDisplay::from_usage(&hosted_call, false, Some(2));
+        assert_eq!(intermediate_call.total, None);
+        assert_eq!(intermediate_call.input, "↑ 50.0k");
+        assert_eq!(intermediate_call.output, "↓ 420");
+        assert_eq!(intermediate_call.thinking.as_deref(), Some("思考 180"));
+        assert_eq!(intermediate_call.cached, "缓存 8.0k");
+        assert_eq!(
+            intermediate_call.cache_hit_badge,
+            Some(("100% 预估".to_string(), true))
+        );
+        assert!(intermediate_call.aria_label.starts_with("第 2 次模型调用 · ↑ 50,000"));
+        assert!(!intermediate_call.aria_label.contains("总计"));
+
+        let plain_reply = ReplyUsage::from_usage(
+            &UsageView {
+                input_tokens: 12_000,
+                output_tokens: 300,
+                thinking_tokens: 0,
+                cached_tokens: 6_000,
+                total_tokens: 12_300,
+                ..UsageView::default()
+            },
+            false,
+        );
+        let footer = UsageInlineDisplay::from_usage(&plain_reply, false, None);
+        assert_eq!(footer.total, None);
+        assert_eq!(footer.input, "↑ 12.0k");
+        assert_eq!(footer.output, "↓ 300");
+        assert_eq!(footer.thinking, None);
+        assert_eq!(footer.cached, "缓存 6.0k");
+        assert_eq!(footer.cache_hit_badge, Some(("50%".to_string(), true)));
+        assert!(!footer.aria_label.contains("总计"));
     }
 
     #[test]
