@@ -3769,6 +3769,7 @@ internal fun AssistantMessageTools(
                 metrics = metrics,
                 modifier = Modifier
                     .weight(1f)
+                    .wrapContentWidth(Alignment.End)
                     .padding(vertical = 3.dp),
             )
         }

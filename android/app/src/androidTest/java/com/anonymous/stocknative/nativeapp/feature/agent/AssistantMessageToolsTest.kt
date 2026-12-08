@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -31,7 +32,7 @@ class AssistantMessageToolsTest {
     val composeRule = createComposeRule()
 
     @Test
-    fun usageAndCopyFitOnOneLineAtPhoneWidth() {
+    fun copyStaysLeftAndUsageStaysRightOnOneLineAtPhoneWidth() {
         setContent(width = 280.dp, fontScale = 1.15f)
 
         composeRule.onNodeWithText("复制", useUnmergedTree = true).assertDoesNotExist()
@@ -39,9 +40,27 @@ class AssistantMessageToolsTest {
         val copy = composeRule.onNodeWithContentDescription("复制回复内容", useUnmergedTree = true)
         val centerY = assertUsageText(ellipsized = false)
         val badge = composeRule.onNodeWithText("99%", useUnmergedTree = true).assertIsDisplayed()
-        assertEquals(centerY, badge.fetchSemanticsNode().boundsInRoot.center.y, 2f)
+        val badgeBounds = badge.fetchSemanticsNode().boundsInRoot
+        assertEquals(centerY, badgeBounds.center.y, 2f)
         val copyBounds = copy.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue(centerY in copyBounds.top..copyBounds.bottom)
+        val footer = composeRule.onNodeWithTag("message-tools-container").fetchSemanticsNode().boundsInRoot
+        assertEquals(with(composeRule.density) { 8.dp.toPx() }, copyBounds.left - footer.left, 2f)
+        assertEquals(with(composeRule.density) { 6.dp.toPx() }, footer.right - badgeBounds.right, 2f)
+    }
+
+    @Test
+    fun usageStaysRightWithoutCopy() {
+        setContent(width = 280.dp, copyableText = "")
+
+        composeRule.onNodeWithContentDescription("复制回复内容", useUnmergedTree = true).assertDoesNotExist()
+        val footer = composeRule.onNodeWithTag("message-tools-container").fetchSemanticsNode().boundsInRoot
+        val badge = composeRule.onNodeWithText("99%", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(
+            with(composeRule.density) { 6.dp.toPx() },
+            footer.right - badge.fetchSemanticsNode().boundsInRoot.right,
+            2f,
+        )
     }
 
     @Test
@@ -71,7 +90,7 @@ class AssistantMessageToolsTest {
         return text.fetchSemanticsNode().boundsInRoot.center.y
     }
 
-    private fun setContent(width: Dp, fontScale: Float = 1f) {
+    private fun setContent(width: Dp, fontScale: Float = 1f, copyableText: String = "回复正文") {
         val usage = replyUsageFor(
             AgentUsage(
                 inputTokens = 82_800,
@@ -84,8 +103,8 @@ class AssistantMessageToolsTest {
         composeRule.setContent {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
                 StockNativeTheme {
-                    Box(Modifier.width(width)) {
-                        AssistantMessageTools(copyableText = "回复正文", usage = usage)
+                    Box(Modifier.width(width).testTag("message-tools-container")) {
+                        AssistantMessageTools(copyableText = copyableText, usage = usage)
                     }
                 }
             }
