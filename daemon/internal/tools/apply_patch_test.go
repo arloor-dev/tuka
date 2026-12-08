@@ -16,7 +16,7 @@ func TestApplyPatchMultipleFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, content := range map[string]string{
-		"edit.txt": "heading\r\nold\r\nhold\r\ntail\r\n", "move.txt": "old", "delete.txt": "obsolete\n",
+		"edit.txt": "old\r\nheading\r\nold\r\nhold\r\ntail\r\n", "move.txt": "old", "delete.txt": "obsolete\n",
 	} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
 			t.Fatal(err)
@@ -31,6 +31,7 @@ func TestApplyPatchMultipleFiles(t *testing.T) {
 @@ heading
 -old
 +新内容
+@@
  hold
 @@
 -tail
@@ -58,7 +59,7 @@ func TestApplyPatchMultipleFiles(t *testing.T) {
 		t.Fatal("patch left a stale Read snapshot")
 	}
 	for name, want := range map[string]string{
-		"edit.txt": "heading\r\n新内容\r\nhold\r\nend\r\n", "nested/new.txt": "hello\n+literal plus\n", "nested/moved.txt": "renamed", "empty.txt": "",
+		"edit.txt": "old\r\nheading\r\n新内容\r\nhold\r\nend\r\n", "nested/new.txt": "hello\n+literal plus\n", "nested/moved.txt": "renamed", "empty.txt": "",
 	} {
 		got, err := os.ReadFile(filepath.Join(root, name))
 		if err != nil || string(got) != want {
@@ -94,9 +95,13 @@ func TestApplyPatchPreflightRejectsUnsafeOrInvalidChanges(t *testing.T) {
 		"traversal":      "*** Add File: ../escape.txt\n+oops\n",
 		"binary":         "*** Delete File: binary.txt\n",
 		"malformed":      "*** Update File: existing.txt\n@@\nnot a patch line\n",
+		"empty hunk":     "*** Update File: existing.txt\n@@\n@@\n-last\n+new\n",
+		"no changes":     "*** Update File: existing.txt\n@@\n last\n",
 		"no match":       "*** Update File: existing.txt\n@@\n-missing\n+new\n",
 		"ambiguous":      "*** Update File: existing.txt\n@@\n-same\n+new\n",
 		"not EOF":        "*** Update File: existing.txt\n@@\n-same\n+new\n*** End of File\n",
+
+		"ambiguous context-only hunk": "*** Update File: existing.txt\n@@\n same\n@@\n-last\n+new\n",
 	}
 	if runtime.GOOS == "windows" {
 		cases["Windows alias"] = "*** Add File: .env.\n+oops\n"
@@ -108,8 +113,16 @@ func TestApplyPatchPreflightRejectsUnsafeOrInvalidChanges(t *testing.T) {
 	for name, hunk := range cases {
 		t.Run(name, func(t *testing.T) {
 			patch := "*** Begin Patch\n*** Add File: planned.txt\n+no partial write\n" + hunk + "*** End Patch"
-			if result, err := service.applyPatch(t.Context(), root, patch); err == nil {
+			result, err := service.applyPatch(t.Context(), root, patch)
+			if err == nil {
 				t.Fatalf("accepted invalid patch: %+v", result)
+			}
+			if strings.HasPrefix(name, "ambiguous") {
+				for _, detail := range []string{"existing.txt", "hunk 1", "file lines 1 and 2", "unique preceding line after @@"} {
+					if !strings.Contains(err.Error(), detail) {
+						t.Errorf("ambiguous patch error %q is missing %q", err, detail)
+					}
+				}
 			}
 			if _, err := os.Stat(filepath.Join(root, "planned.txt")); !os.IsNotExist(err) {
 				t.Fatalf("preflight left a partial patch: %v", err)

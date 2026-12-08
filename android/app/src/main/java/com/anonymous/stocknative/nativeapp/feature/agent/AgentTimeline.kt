@@ -16,7 +16,7 @@ import kotlinx.serialization.json.intOrNull
 
 /**
  * 聊天时间线投影项：把连续的思考/工具调用轮次折叠成紧凑的活动组，
- * 不跨越用户消息或助手正文/图片/文件/错误，并对整轮助手回复汇总 Token 用量。
+ * 不跨越用户消息或助手正文/图片/文件/错误，并展示本轮最后一次 LLM 调用的 Token 用量。
  */
 internal sealed interface AgentTimelineItem {
     val key: String
@@ -295,28 +295,20 @@ internal data class ReplyUsage(
     val cacheHitEstimated: Boolean,
 )
 
-internal fun addUsage(acc: ReplyUsage?, next: AgentUsage?, hasHostedTool: Boolean = false): ReplyUsage? {
-    if (next == null) return acc
-    if (next.inputTokens <= 0 && next.outputTokens <= 0 && next.thinkingTokens <= 0 &&
-        next.cachedTokens <= 0 && next.totalTokens <= 0 && next.estimatedInputTokens <= 0 &&
-        next.providerWindowTokens <= 0
-    ) return acc
-    val previous = acc?.reported
-    val estimated = hasHostedTool && next.estimatedInputTokens > 0
-    val input = if (estimated) next.estimatedInputTokens else next.inputTokens
-    val cached = if (estimated) minOf(next.cachedTokens, input) else next.cachedTokens
+internal fun replyUsageFor(usage: AgentUsage?, hasHostedTool: Boolean = false): ReplyUsage? {
+    if (usage == null) return null
+    if (usage.inputTokens <= 0 && usage.outputTokens <= 0 && usage.thinkingTokens <= 0 &&
+        usage.cachedTokens <= 0 && usage.totalTokens <= 0 && usage.estimatedInputTokens <= 0 &&
+        usage.providerWindowTokens <= 0
+    ) return null
+    val estimated = hasHostedTool && usage.estimatedInputTokens > 0
+    val input = if (estimated) usage.estimatedInputTokens else usage.inputTokens
+    val cached = if (estimated) minOf(usage.cachedTokens, input) else usage.cachedTokens
     return ReplyUsage(
-        // The unmodified context readings come from the last request, not a sum.
-        reported = if (previous == null) next else next.copy(
-            inputTokens = previous.inputTokens + next.inputTokens,
-            outputTokens = previous.outputTokens + next.outputTokens,
-            thinkingTokens = previous.thinkingTokens + next.thinkingTokens,
-            cachedTokens = previous.cachedTokens + next.cachedTokens,
-            totalTokens = previous.totalTokens + next.totalTokens,
-        ),
-        cacheHitInputTokens = (acc?.cacheHitInputTokens ?: 0L) + input,
-        cacheHitCachedTokens = (acc?.cacheHitCachedTokens ?: 0L) + cached,
-        cacheHitEstimated = acc?.cacheHitEstimated == true || estimated,
+        reported = usage,
+        cacheHitInputTokens = input.toLong(),
+        cacheHitCachedTokens = cached.toLong(),
+        cacheHitEstimated = estimated,
     )
 }
 
@@ -415,7 +407,11 @@ internal fun buildAgentTimeline(
             return@forEachIndexed
         }
 
-        groupUsage = addUsage(groupUsage, event.usage, event.parts.any { it.isHostedToolStatus })
+        if (!event.partial) {
+            replyUsageFor(event.usage, event.parts.any { it.isHostedToolStatus })?.let {
+                groupUsage = it
+            }
+        }
 
         // 收集当前事件的思考、托管工具和工具调用步骤
         val eventSteps = mutableListOf<ActivityStep>()
@@ -488,7 +484,7 @@ internal fun buildAgentTimeline(
                     trailingUsage = if (showTrailingUsage) groupUsage else null,
                 )
             } else if (showTrailingUsage && groupUsage != null) {
-                // 如果整轮最后一条可见项是前面的 AssistantMessage，把汇总用量补挂到它身上，避免额外空行。
+                // 如果整轮最后一条可见项是前面的 AssistantMessage，把末次调用用量补挂到它身上，避免额外空行。
                 val lastItem = items.lastOrNull()
                 if (lastItem is AgentTimelineItem.AssistantMessage && lastItem.aggregatedUsage == null) {
                     items[items.lastIndex] = lastItem.copy(aggregatedUsage = groupUsage)

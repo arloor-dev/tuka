@@ -687,7 +687,9 @@ impl SessionViewModel {
             || canonical.compaction.is_some()
             || canonical.error.is_some();
 
-        if has_visible {
+        let has_assistant_usage =
+            !canonical.is_user() && canonical.usage.as_ref().is_some_and(UsageView::has_tokens);
+        if has_visible || has_assistant_usage {
             let idx = self.turns.len();
             self.turns.push(canonical);
             self.register_turn_tools(idx);

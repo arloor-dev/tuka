@@ -1672,21 +1672,26 @@ export function formatUsageTokens(usage: ParsedUsage | null): string | null {
     return `${value}`;
   };
   const {
-    inputTokens, outputTokens, thinkingTokens,
-    estimatedInputTokens: estimated, providerWindowTokens: window,
-    cacheHitInputTokens, cacheHitCachedTokens, cacheHitEstimated,
+    totalTokens,
+    inputTokens,
+    outputTokens,
+    thinkingTokens,
+    cachedTokens,
+    cacheHitInputTokens,
+    cacheHitCachedTokens,
+    cacheHitEstimated,
   } = usage;
+  const effectiveTotal = totalTokens > 0 ? totalTokens : inputTokens + outputTokens;
   const cacheHitRatio =
     cacheHitInputTokens > 0
       ? `${Math.min(100, Math.max(0, Math.round((cacheHitCachedTokens / cacheHitInputTokens) * 100)))}%`
       : "0%";
   const breakdown = [
-    ...(estimated ? [`预计输入 ${formatCount(estimated)}`] : []),
-    ...(window ? [`服务端末步占用 ${formatCount(window)}`] : []),
-    `${estimated || window ? "用量 " : ""}↑ ${formatCount(inputTokens)}`,
+    `${formatCount(effectiveTotal)} tok`,
+    `↑ ${formatCount(inputTokens)}`,
     `↓ ${formatCount(outputTokens)}`,
-    `思考 ${formatCount(thinkingTokens)}`,
-    `缓存 ${cacheHitRatio}${cacheHitEstimated ? "（预估）" : ""}`,
+    ...(thinkingTokens > 0 ? [`思考 ${formatCount(thinkingTokens)}`] : []),
+    `缓存 ${formatCount(cachedTokens)} (${cacheHitRatio}${cacheHitEstimated ? " 预估" : ""})`,
   ];
   return breakdown.join(" · ");
 }

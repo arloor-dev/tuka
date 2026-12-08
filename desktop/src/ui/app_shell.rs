@@ -13,6 +13,7 @@ use crate::ui::a11y::{
 use crate::ui::chat_view::{
     ChatEmptyStateContext, ChatTimelineCallbacks, abbreviate_home, format_compact_tokens,
     format_short_url, render_chat_timeline, render_empty_workbench, split_filename_dir,
+    toggle_activity_override,
 };
 use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
@@ -223,6 +224,7 @@ pub struct TukaApp {
     run_notices: HashMap<String, (String, bool)>,
     expanded_thinking: HashSet<String>,
     expanded_tools: HashSet<String>,
+    activity_overrides: HashMap<String, bool>,
     expanded_skills: HashSet<String>,
     pending_attachments: Vec<PendingAttachment>,
     uploading_attachments: usize,
@@ -482,6 +484,7 @@ impl TukaApp {
             run_notices: HashMap::new(),
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
+            activity_overrides: HashMap::new(),
             expanded_skills: HashSet::new(),
             pending_attachments: Vec::new(),
             uploading_attachments: 0,
@@ -2224,6 +2227,7 @@ impl TukaApp {
         self.loading_session_id = None;
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
+        self.activity_overrides.clear();
         self.active_page = ActivePage::Chat;
         self.current_vm = SessionViewModel::default();
         self.pending_read = None;
@@ -8472,6 +8476,20 @@ impl TukaApp {
                     cx.notify();
                 });
             }),
+            on_toggle_activity: {
+                let view = entity.clone();
+                Rc::new(move |key, current_expanded, is_tail_range, cx| {
+                    view.update(cx, |this, cx| {
+                        toggle_activity_override(
+                            &mut this.activity_overrides,
+                            key,
+                            current_expanded,
+                            is_tail_range,
+                        );
+                        cx.notify();
+                    });
+                })
+            },
             expanded_tools: self.expanded_tools.clone(),
             on_retry: {
                 let view = entity.clone();
@@ -9721,6 +9739,7 @@ impl TukaApp {
                                                 &empty_ctx,
                                                 &self.expanded_thinking,
                                                 &self.expanded_tools,
+                                                &self.activity_overrides,
                                                 &callbacks,
                                                 cx,
                                             )),

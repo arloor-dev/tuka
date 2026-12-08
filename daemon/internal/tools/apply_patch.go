@@ -64,7 +64,8 @@ func newApplyPatchTool(service *FileService) (adktool.Tool, error) {
 			"Use *** Add File: path (prefix each new line with +), *** Delete File: path, or *** Update File: path. " +
 			"An update can start with *** Move to: new-path. Each change starts with @@ or @@ anchor, followed by " +
 			"context lines prefixed with a space, removed lines with -, and added lines with +. A final *** End of File anchors the change to EOF. " +
-			"Use exact context; do not include Markdown fences or line numbers. Relative paths resolve against the active workspace. " +
+			"Use enough exact context for a unique match. For repeated code, use @@ anchor with a unique preceding line. " +
+			"Do not include Markdown fences or line numbers. Relative paths resolve against the active workspace. " +
 			"Sensitive files and protected directories cannot be patched. Add and move never overwrite existing files.",
 	}, func(ctx agent.Context, input ApplyPatchInput) (ApplyPatchOutput, error) {
 		roots := workspace.SessionRoots(ctx.ReadonlyState(), service.workingDirectory)
@@ -108,7 +109,9 @@ func parsePatch(text string) ([]patchFile, error) {
 				file.Action, file.MoveTo = "move", move
 				i++
 			}
+			hasChanges := false
 			for i < end && !strings.HasPrefix(lines[i], "*** ") {
+				hunkStart := i
 				chunk := patchChunk{}
 				if lines[i] == "@@" || strings.HasPrefix(lines[i], "@@ ") {
 					chunk.anchor = strings.TrimPrefix(lines[i], "@@")
@@ -117,7 +120,6 @@ func parsePatch(text string) ([]patchFile, error) {
 				} else if len(file.chunks) != 0 {
 					return nil, fmt.Errorf("expected @@ at line %d", i+1)
 				}
-				modified := false
 				for i < end && len(lines[i]) > 0 && strings.ContainsRune(" +-", rune(lines[i][0])) {
 					prefix, line := lines[i][0], lines[i][1:]
 					if prefix != '+' {
@@ -126,11 +128,11 @@ func parsePatch(text string) ([]patchFile, error) {
 					if prefix != '-' {
 						chunk.after = append(chunk.after, line)
 					}
-					modified = modified || prefix != ' '
+					hasChanges = hasChanges || prefix != ' '
 					i++
 				}
-				if !modified {
-					return nil, fmt.Errorf("expected changed lines at line %d", i+1)
+				if len(chunk.before) == 0 && len(chunk.after) == 0 {
+					return nil, fmt.Errorf("%q: hunk %d at patch line %d needs context or changed lines", path, len(file.chunks)+1, hunkStart+1)
 				}
 				if lines[i] == "*** End of File" {
 					chunk.eof = true
@@ -141,8 +143,8 @@ func parsePatch(text string) ([]patchFile, error) {
 				}
 				file.chunks = append(file.chunks, chunk)
 			}
-			if len(file.chunks) == 0 && file.MoveTo == "" {
-				return nil, fmt.Errorf("empty update at line %d", header+1)
+			if !hasChanges && file.MoveTo == "" {
+				return nil, fmt.Errorf("%q: update at patch line %d has no additions or deletions", path, header+1)
 			}
 		default:
 			return nil, fmt.Errorf("unknown file operation at line %d", header+1)
@@ -153,7 +155,8 @@ func parsePatch(text string) ([]patchFile, error) {
 }
 
 // Match hunks in original-file order, so newly added lines cannot become the
-// context for a later hunk. Require exact context and a unique match.
+// context for a later hunk. Context-only hunks narrow the search for subsequent
+// hunks. Require exact context and a unique match.
 func applyPatchChunks(original string, chunks []patchChunk) (string, error) {
 	if len(chunks) == 0 {
 		return original, nil
@@ -200,7 +203,8 @@ func applyPatchChunks(original string, chunks []patchChunk) (string, error) {
 				}
 			}
 			if match >= 0 {
-				return "", fmt.Errorf("context is ambiguous for hunk %d; include more surrounding lines", n+1)
+				return "", fmt.Errorf("context is ambiguous for hunk %d (matches at file lines %d and %d); "+
+					"add more exact surrounding lines or put a unique preceding line after @@", n+1, match+1, i+1)
 			}
 			match = i
 		}

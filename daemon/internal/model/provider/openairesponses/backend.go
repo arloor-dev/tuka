@@ -1156,7 +1156,8 @@ type hostedCustomTool struct {
 
 const (
 	codexApplyPatchName        = "apply_patch"
-	codexApplyPatchDescription = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON."
+	codexApplyPatchDescription = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON. " +
+		"Include enough exact surrounding lines to uniquely match each hunk. For repeated code, use @@ anchor with a unique preceding line from the file."
 )
 
 // Codex's single-environment grammar, copied from openai/codex at

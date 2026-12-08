@@ -29,24 +29,45 @@ describe("cache hit rate", () => {
     usage: { inputTokens: 15_000, cachedTokens: 4_000, estimatedInputTokens: 10_000 },
   };
 
-  it("adjusts only the hosted call before combining usage for the reply", () => {
-    const events = [hostedCall, plainCall];
-    const [block] = buildAgentTimeline(events, buildToolExecutionIndex(events), false);
-    assert.equal(block?.kind, "assistant");
-    assert.equal(block.aggregatedUsage?.inputTokens, 65_000);
-    assert.equal(block.aggregatedUsage?.cachedTokens, 12_000);
-    assert.equal(block.aggregatedUsage?.estimatedInputTokens, 10_000);
-    // Cap the hosted call at its estimated input before adding the ordinary call.
-    assert.match(formatUsageTokens(block.aggregatedUsage) ?? "", /缓存 45%（预估）$/);
+  it("uses only the last LLM call's usage and cache hit rate for the reply", () => {
+    const plainLastEvents = [hostedCall, plainCall];
+    const [plainBlock] = buildAgentTimeline(
+      plainLastEvents,
+      buildToolExecutionIndex(plainLastEvents),
+      false
+    );
+    assert.equal(plainBlock?.kind, "assistant");
+    assert.equal(plainBlock.aggregatedUsage?.inputTokens, 15_000);
+    assert.equal(plainBlock.aggregatedUsage?.cachedTokens, 4_000);
+    assert.equal(plainBlock.aggregatedUsage?.estimatedInputTokens, 10_000);
+    assert.equal(
+      formatUsageTokens(plainBlock.aggregatedUsage),
+      "15k tok · ↑ 15k · ↓ 0 · 缓存 4k (27%)"
+    );
+
+    const hostedLastEvents = [plainCall, hostedCall];
+    const [hostedBlock] = buildAgentTimeline(
+      hostedLastEvents,
+      buildToolExecutionIndex(hostedLastEvents),
+      false
+    );
+    assert.equal(hostedBlock?.kind, "assistant");
+    assert.equal(hostedBlock.aggregatedUsage?.inputTokens, 50_000);
+    assert.equal(hostedBlock.aggregatedUsage?.cachedTokens, 8_000);
+    assert.equal(hostedBlock.aggregatedUsage?.estimatedInputTokens, 5_000);
+    assert.equal(
+      formatUsageTokens(hostedBlock.aggregatedUsage),
+      "50k tok · ↑ 50k · ↓ 0 · 缓存 8k (100% 预估)"
+    );
   });
 
   it("labels estimates only when a hosted call has a positive estimate", () => {
-    assert.match(formatUsageTokens(parseUsage(hostedCall)) ?? "", /缓存 100%（预估）$/);
-    assert.match(formatUsageTokens(parseUsage(plainCall)) ?? "", /缓存 27%$/);
+    assert.match(formatUsageTokens(parseUsage(hostedCall)) ?? "", /缓存 8k \(100% 预估\)$/);
+    assert.match(formatUsageTokens(parseUsage(plainCall)) ?? "", /缓存 4k \(27%\)$/);
     const olderCall = { ...hostedCall, usage: { inputTokens: 50_000, cachedTokens: 8_000 } };
-    assert.match(formatUsageTokens(parseUsage(olderCall)) ?? "", /缓存 16%$/);
+    assert.match(formatUsageTokens(parseUsage(olderCall)) ?? "", /缓存 8k \(16%\)$/);
     const cacheMiss = { ...hostedCall, usage: { inputTokens: 50_000, estimatedInputTokens: 5_000 } };
-    assert.match(formatUsageTokens(parseUsage(cacheMiss)) ?? "", /缓存 0%（预估）$/);
+    assert.match(formatUsageTokens(parseUsage(cacheMiss)) ?? "", /缓存 0 \(0% 预估\)$/);
   });
 });
 

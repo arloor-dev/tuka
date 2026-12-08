@@ -3888,31 +3888,30 @@ internal fun formatCount(value: Int): String = when {
     else -> "$value"
 }
 
-/** Token 明细:输入 · 输出 · 思考 · 缓存命中率。 */
+/** Token 明细:总计 · ↑ 输入 · ↓ 输出 · 思考 · 缓存读取（命中率）。 */
 internal fun formatUsageTokens(replyUsage: ReplyUsage?): String? {
     val usage = replyUsage?.reported ?: return null
     if (
+        usage.totalTokens <= 0 &&
         usage.inputTokens <= 0 &&
         usage.outputTokens <= 0 &&
         usage.thinkingTokens <= 0 &&
-        usage.cachedTokens <= 0 &&
-        usage.estimatedInputTokens <= 0 &&
-        usage.providerWindowTokens <= 0
+        usage.cachedTokens <= 0
     ) return null
+    val totalTokens = if (usage.totalTokens > 0) usage.totalTokens else usage.inputTokens + usage.outputTokens
     val cacheHitRatio = if (replyUsage.cacheHitInputTokens > 0) {
-        val pct = ((replyUsage.cacheHitCachedTokens * 100L) / replyUsage.cacheHitInputTokens).coerceIn(0L, 100L)
+        val pct = ((replyUsage.cacheHitCachedTokens * 100L + replyUsage.cacheHitInputTokens / 2) / replyUsage.cacheHitInputTokens)
+            .coerceIn(0L, 100L)
         "${pct}%"
     } else {
         "0%"
     }
     return buildList {
-        if (usage.estimatedInputTokens > 0) add("预计输入 ${formatCount(usage.estimatedInputTokens)}")
-        if (usage.providerWindowTokens > 0) add("服务端末步占用 ${formatCount(usage.providerWindowTokens)}")
-        val prefix = if (isEmpty()) "" else "用量 "
-        add("${prefix}↑ ${formatCount(usage.inputTokens)}")
+        add("${formatCount(totalTokens)} tok")
+        add("↑ ${formatCount(usage.inputTokens)}")
         add("↓ ${formatCount(usage.outputTokens)}")
-        add("思考 ${formatCount(usage.thinkingTokens)}")
-        val suffix = if (replyUsage.cacheHitEstimated) "（预估）" else ""
-        add("缓存 $cacheHitRatio$suffix")
+        if (usage.thinkingTokens > 0) add("思考 ${formatCount(usage.thinkingTokens)}")
+        val suffix = if (replyUsage.cacheHitEstimated) " 预估" else ""
+        add("缓存 ${formatCount(usage.cachedTokens)} ($cacheHitRatio$suffix)")
     }.joinToString(" · ")
 }

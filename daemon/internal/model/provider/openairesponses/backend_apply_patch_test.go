@@ -29,13 +29,13 @@ import (
 
 func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
 	fallback, project := t.TempDir(), t.TempDir()
-	if err := os.WriteFile(filepath.Join(project, "existing.txt"), []byte("old\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(project, "existing.txt"), []byte("old\nsection\nold\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	const first = "*** Begin Patch\n*** Add File: hello.txt\n"
-	// Codex's single-workspace grammar accepts a blank + line and a first
-	// update chunk with no @@ marker.
-	const second = "+你好\n+\n*** Update File: existing.txt\n-old\n+new\n*** End Patch"
+	// A context-only first hunk narrows the search to the second "old" line.
+	// The grammar also allows this first hunk to omit its @@ marker.
+	const second = "+你好\n+\n*** Update File: existing.txt\n section\n@@\n-old\n+new\n*** End Patch"
 	const patch = first + second
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,10 +51,13 @@ func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
 		if !slices.ContainsFunc(req.Tools, func(tool map[string]any) bool {
 			format, _ := tool["format"].(map[string]any)
 			definition, _ := format["definition"].(string)
+			description, _ := tool["description"].(string)
 			const upstreamGrammarSHA256 = "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
 			const upstreamDescription = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON."
 			return tool["name"] == "apply_patch" && tool["type"] == "custom" && tool["parameters"] == nil &&
-				tool["description"] == upstreamDescription && format["type"] == "grammar" && format["syntax"] == "lark" &&
+				strings.HasPrefix(description, upstreamDescription) && strings.Contains(description, "uniquely match each hunk") &&
+				strings.Contains(description, "@@ anchor with a unique preceding line") &&
+				format["type"] == "grammar" && format["syntax"] == "lark" &&
 				fmt.Sprintf("%x", sha256.Sum256([]byte(definition))) == upstreamGrammarSHA256
 		}) {
 			t.Errorf("missing Codex-style custom tool: %v", req.Tools)
@@ -129,8 +132,8 @@ func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(project, "hello.txt")); err != nil || string(raw) != "你好\n\n" {
 		t.Fatalf("bound workspace file = %q, %v", raw, err)
 	}
-	if raw, err := os.ReadFile(filepath.Join(project, "existing.txt")); err != nil || string(raw) != "new\n" {
-		t.Fatalf("headerless update = %q, %v", raw, err)
+	if raw, err := os.ReadFile(filepath.Join(project, "existing.txt")); err != nil || string(raw) != "old\nsection\nnew\n" {
+		t.Fatalf("context-only hunk did not narrow the update: %q, %v", raw, err)
 	}
 	if _, err := os.Stat(filepath.Join(fallback, "hello.txt")); !os.IsNotExist(err) {
 		t.Fatalf("patch wrote into the fallback directory: %v", err)

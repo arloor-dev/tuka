@@ -15,6 +15,7 @@ import {
 } from "~/components/agent/agent-view";
 
 export interface ParsedUsage {
+  totalTokens: number;
   inputTokens: number;
   outputTokens: number;
   thinkingTokens: number;
@@ -402,9 +403,10 @@ export function parseUsage(event: AgentEvent): ParsedUsage | null {
   };
   const input = readNumber(["inputTokens", "input_tokens"]);
   const output = readNumber(["outputTokens", "output_tokens"]);
+  const total = readNumber(["totalTokens", "total_tokens"]);
   const estimated = readNumber(["estimatedInputTokens"]);
   const window = readNumber(["providerWindowTokens"]);
-  if (input === undefined && output === undefined && !estimated && !window) return null;
+  if (input === undefined && output === undefined && total === undefined && !estimated && !window) return null;
 
   const thinking =
     readNumber([
@@ -425,9 +427,12 @@ export function parseUsage(event: AgentEvent): ParsedUsage | null {
     ? estimated
     : undefined;
   const cacheHitInput = cacheHitEstimate || input || 0;
+  const resolvedInput = input ?? 0;
+  const resolvedOutput = output ?? 0;
   return {
-    inputTokens: input ?? 0,
-    outputTokens: output ?? 0,
+    totalTokens: total && total > 0 ? total : resolvedInput + resolvedOutput,
+    inputTokens: resolvedInput,
+    outputTokens: resolvedOutput,
     thinkingTokens: thinking,
     cachedTokens: cached,
     cacheHitInputTokens: cacheHitInput,
@@ -435,26 +440,6 @@ export function parseUsage(event: AgentEvent): ParsedUsage | null {
     cacheHitEstimated: Boolean(cacheHitEstimate),
     ...(estimated ? { estimatedInputTokens: estimated } : {}),
     ...(window ? { providerWindowTokens: window } : {}),
-  };
-}
-
-export function addParsedUsage(
-  acc: ParsedUsage | null,
-  next: ParsedUsage | null
-): ParsedUsage | null {
-  if (!next) return acc;
-  if (!acc) return { ...next };
-  return {
-    inputTokens: acc.inputTokens + next.inputTokens,
-    outputTokens: acc.outputTokens + next.outputTokens,
-    thinkingTokens: acc.thinkingTokens + next.thinkingTokens,
-    cachedTokens: acc.cachedTokens + next.cachedTokens,
-    cacheHitInputTokens: acc.cacheHitInputTokens + next.cacheHitInputTokens,
-    cacheHitCachedTokens: acc.cacheHitCachedTokens + next.cacheHitCachedTokens,
-    cacheHitEstimated: acc.cacheHitEstimated || next.cacheHitEstimated,
-    // Point-in-time readings come from the last request, not a sum.
-    ...(next.estimatedInputTokens ? { estimatedInputTokens: next.estimatedInputTokens } : {}),
-    ...(next.providerWindowTokens ? { providerWindowTokens: next.providerWindowTokens } : {}),
   };
 }
 
@@ -474,7 +459,7 @@ function eventHasBody(event: AgentEvent): boolean {
  * - 用户消息单独成块
  * - 同一轮助手回复内，连续的思考/工具调用事件合并为单个可折叠的 ActivitySegment
  * - 不跨越正文、图片、文件或错误，避免丢失过程播报的时序
- * - 汇总整轮助手回复的 Token 用量，在助手块末尾统一展示一次
+ * - 提取本轮最后一次 LLM 调用的 Token 用量，在助手块末尾统一展示一次
  */
 export function buildAgentTimeline(
   events: AgentEvent[],
@@ -600,7 +585,12 @@ export function buildAgentTimeline(
     if (assistantKey === null) {
       assistantKey = event.id;
     }
-    assistantUsage = addParsedUsage(assistantUsage, parseUsage(event));
+    if (!event.partial) {
+      const eventUsage = parseUsage(event);
+      if (eventUsage) {
+        assistantUsage = eventUsage;
+      }
+    }
     if (event.partial) {
       assistantHasPartial = true;
     }

@@ -72,7 +72,7 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
 - **本地上下文压缩（Compaction）**采用 ADK 尾留压缩策略，自动压缩早期上下文并保留最近事件。所有模型默认在估算占用达到各自输入 Token 预算的 **90%** 时触发；可以通过 `context.triggerRatio` 显式覆盖（`0 < triggerRatio <= 0.95`）。`eventRetentionSize` 默认为 `10`。用于工程交接的自定义 `Summarizer` 跳过 `Thought`，完整保留前序压缩摘要（`seed`），并从中间截断超长工具字段以保留首尾。OpenAI 可通过 `openai.serverCompaction` 或环境变量 `OPENAI_SERVER_COMPACTION` 切换到 Responses API 原生服务端压缩。环境变量优先于配置文件，开启后停用本地压缩；服务端阈值按输入 Token 预算乘以 `context.triggerRatio` 计算，未配置时仍用 **80%**（Sign in with ChatGPT OAuth 模式强制使用本地压缩）。
   - 本地阈值以**本次真实候选请求**为准：对系统指令、摘要、保留历史、工具声明、实际工具回填和明文回放离线分词；图片和不透明回放项估算余量，不把 URL 或密文当作提示词。本地 PDF 按可读取的页数估算，无法读页数则使用固定预留，不为估算下载外链。摘要期间到达的实时引导在发送主模型请求前合并，并计入最终估算。近期开销修正来自同后端、同模型版本、同工具配置下的可信首步输入；没有足够样本则使用本地估算，不另外请求远程分词。托管搜索与工具循环的累计用量不参与本地触发。
-  - 用量栏分别显示最后一次实际请求的「预计输入」、供应商提供时可见的「服务端末步占用」和整轮原有用量。前两项不跨工具步骤相加，也不是运行时上下文峰值。
+  - 「预计输入」和「服务端末步占用」是单次请求的读数，不跨工具步骤相加，也不是运行时上下文峰值。桌面端将末次读数放在整轮用量明细中，Web 和 Android 仍在原有用量栏展示。
 - **OpenAI Prompt Cache 与 Sign in with ChatGPT（SIWC）路由约定**：
   - **系统提示词位置（GPT-6.2 差异）**：GPT-6.1 及以前版本将 Responses API 顶层 `instructions` 拼在前缀，可正常参与 Prompt Cache；但从 **GPT-6.2（如 `gpt-6.2-sol`）** 起，顶层 `instructions` 被服务端追加到 `input` 尾部且**永远不进缓存**，每轮均按全价未缓存输入计费。因此 `OpenAIOAuthProfile`（`daemon/internal/model/provider/openairesponses/backend.go`）统一将所有 `system` 消息（含开头与轮中）映射为 `input` 中的 `role: "developer"` 消息，不再抽到顶层 `instructions`。
   - **缓存路由粘性（`prompt_cache_key` vs `session_id` 请求头）**：标准 OpenAI API Key 通道通过请求体 `prompt_cache_key` 做缓存亲和路由与隔离统计；而 Sign in with ChatGPT（`chatgpt.tokens.use.direct`）虽然同样请求 `https://api.openai.com/v1/responses`，底层实际经 Codex 后端调度（响应头返回 `x-codex-*`），其节点亲和路由依赖 **HTTP 请求头 `session_id`**。若仅传请求体 `prompt_cache_key` 而不带 `session_id` 头，多轮请求会被打散到不同推理节点导致缓存命中率退化（实测对照组 0% vs 带 `session_id` + `developer` 达 97%+）。因此 `OpenAIOAuthProfile` 会将稳定的 `PromptCacheKey` 同步写入 `session_id` HTTP 请求头（DeepSeek / Grok 不发送该头）。
@@ -144,7 +144,8 @@ open /Applications/Tuka.app
 | :--- | :--- | :--- |
 | **聚合粒度** | **Part 级严格时序交错渲染**（`TurnSegment`） | **Event 级固定车道聚合**（`aggregateTurnParts`） |
 | **单次模型调用内多段过渡语 + 托管搜索** | 严格还原真实先后顺序：例如 `思考 → 过渡语 1 → 搜索网页 4 次 → 过渡语 2 → web_fetch / 搜索` | 同一个 `event` 内所有 `thinking`、`hosted_tool_status`、`tool_call` 统一折叠到该轮正文上方，再合并展示该轮正文，减少卡片切碎 |
-| **跨连续工具调用合并** | 只要中间没有非空白正文或错误，相邻 `TurnSegment` 的思考/托管工具/函数调用自动合并为同一个「执行过程」卡片 | 相邻纯工具调用事件合并为同一个「执行过程」卡片；中间出现非空白正文时自然分段 |
+| **跨连续工具调用合并** | 相邻思考/托管工具/函数调用仍可放在同一个「执行过程」卡片；折叠时显示卡内模型调用和工具数，展开后按模型请求分段，不打乱正文与工具的顺序 | 相邻纯工具调用事件合并为同一个「执行过程」卡片；中间出现非空白正文时自然分段 |
+| **Token 用量** | 单次用量在请求完成后固定到它的最后一个可见片段；整轮结束后另显示累计用量和模型调用数 | 沿用整轮聚合展示 |
 | **设计意图** | 面向本地开发工作台长链路排查，强调还原模型每一次思考、播报与工具调用的精确时序 | 面向浏览器与移动端阅读体验，保持每轮对话视觉紧凑、避免高频过渡语把执行过程拆得过碎 |
 
 ---
