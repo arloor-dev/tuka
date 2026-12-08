@@ -171,7 +171,57 @@ enum TimelineItem {
         turn_idx: usize,
         attach_usage: bool,
     },
-    UsageFooter(usize),
+    RequestUsage(usize),
+    ReplyUsageFooter(std::ops::Range<usize>),
+}
+
+fn visible_segment(seg: &TurnSegment) -> bool {
+    match seg {
+        TurnSegment::Thinking(doc) | TurnSegment::Text(doc) => !doc.raw_text().trim().is_empty(),
+        TurnSegment::HostedTools(range) | TurnSegment::ToolCalls(range) => !range.is_empty(),
+    }
+}
+
+fn completed_usage(turn: &DisplayTurn) -> Option<&UsageView> {
+    turn.usage.as_ref().filter(|u| !turn.partial && u.has_tokens())
+}
+
+fn activity_request_slices(
+    segments: &[ActivitySegmentRef],
+) -> impl Iterator<Item = &[ActivitySegmentRef]> + Clone {
+    segments.chunk_by(|a, b| a.turn_idx == b.turn_idx)
+}
+
+fn activity_slice_usage<'a>(
+    turns: &'a [DisplayTurn],
+    slice: &[ActivitySegmentRef],
+) -> Option<&'a DisplayTurn> {
+    let last = slice.last()?;
+    let turn = &turns[last.turn_idx];
+    (turn.error.is_none()
+        && completed_usage(turn).is_some()
+        && turn.segments.iter().rposition(visible_segment) == Some(last.seg_idx))
+    .then_some(turn)
+}
+
+fn model_request_numbers(turns: &[DisplayTurn]) -> Vec<usize> {
+    let mut number = 0;
+    turns
+        .iter()
+        .map(|turn| {
+            if turn.is_user() {
+                number = 0;
+                0
+            } else if !turn.is_compaction()
+                && (!turn.segments.is_empty() || !turn.response_id.is_empty() || turn.usage.is_some())
+            {
+                number += 1;
+                number
+            } else {
+                0
+            }
+        })
+        .collect()
 }
 
 fn flush_activity_segments(
@@ -199,15 +249,20 @@ fn flush_activity_segments(
     }
 }
 
-fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
+fn timeline_items(turns: &[DisplayTurn], running: bool) -> Vec<TimelineItem> {
     let mut items = Vec::new();
     let mut pending = Vec::new();
     let mut has_usage = false;
+    let mut reply_start = 0;
     for (idx, turn) in turns.iter().enumerate() {
         if turn.is_user() {
             flush_activity_segments(&mut items, &mut pending, turns);
+            if has_usage {
+                items.push(TimelineItem::ReplyUsageFooter(reply_start..idx));
+            }
             items.push(TimelineItem::UserTurn(idx));
             has_usage = false;
+            reply_start = idx + 1;
             continue;
         }
         if turn.is_compaction() {
@@ -215,12 +270,9 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
             items.push(TimelineItem::Compaction(idx));
             continue;
         }
-        has_usage |= turn.usage.as_ref().is_some_and(UsageView::has_tokens);
-        let group_end = turns[idx + 1..]
-            .iter()
-            .find(|next| !next.is_compaction())
-            .is_none_or(DisplayTurn::is_user);
-        let last_seg_idx = turn.segments.len().checked_sub(1);
+        let has_request_usage = completed_usage(turn).is_some();
+        has_usage |= has_request_usage;
+        let last_seg_idx = turn.segments.iter().rposition(visible_segment);
         let last_text_seg_idx = turn.segments.iter().rposition(
             |seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().trim().is_empty()),
         );
@@ -254,7 +306,7 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
                     let is_last_seg = Some(seg_idx) == last_seg_idx;
                     let is_last_text_in_turn = Some(seg_idx) == last_text_seg_idx;
                     let attach_error = is_last_seg && turn.error.is_some();
-                    let attach_usage = group_end && is_last_seg && has_usage;
+                    let attach_usage = is_last_seg && has_request_usage;
                     items.push(TimelineItem::AssistantBody {
                         turn_idx: idx,
                         seg_idx,
@@ -273,17 +325,18 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
             flush_activity_segments(&mut items, &mut pending, turns);
             items.push(TimelineItem::AssistantError {
                 turn_idx: idx,
-                attach_usage: group_end && has_usage,
+                attach_usage: has_request_usage,
             });
-            emitted_body_at_tail = true;
         }
 
-        if group_end {
+        if has_request_usage && last_seg_idx.is_none() && turn.error.is_none() {
             flush_activity_segments(&mut items, &mut pending, turns);
-            if has_usage && !emitted_body_at_tail {
-                items.push(TimelineItem::UsageFooter(idx));
-            }
+            items.push(TimelineItem::RequestUsage(idx));
         }
+    }
+    flush_activity_segments(&mut items, &mut pending, turns);
+    if has_usage && !running {
+        items.push(TimelineItem::ReplyUsageFooter(reply_start..turns.len()));
     }
     items
 }
@@ -297,7 +350,7 @@ fn timeline_assistant_headers(items: &[TimelineItem]) -> Vec<bool> {
                 flags.push(false);
                 show_header = true;
             }
-            TimelineItem::Compaction(_) | TimelineItem::UsageFooter(_) => {
+            TimelineItem::Compaction(_) | TimelineItem::RequestUsage(_) | TimelineItem::ReplyUsageFooter(_) => {
                 flags.push(false);
             }
             _ => {
@@ -476,6 +529,56 @@ impl ActivitySummary {
     }
 }
 
+#[derive(Clone, Default)]
+struct ReplyUsage {
+    reported: UsageView,
+    cache_hit_input: i64,
+    cache_hit_cached: i64,
+    cache_hit_estimated: bool,
+}
+
+impl ReplyUsage {
+    fn add(&mut self, usage: &UsageView, has_hosted_tool: bool) {
+        self.reported.input_tokens += usage.input_tokens;
+        self.reported.output_tokens += usage.output_tokens;
+        self.reported.thinking_tokens += usage.thinking_tokens;
+        self.reported.cached_tokens += usage.cached_tokens;
+        self.reported.cache_write_tokens += usage.cache_write_tokens;
+        self.reported.total_tokens += usage.total_tokens;
+        // Context readings describe the last call, not the sum across tool steps.
+        self.reported.estimated_input_tokens = usage.estimated_input_tokens;
+        self.reported.provider_window_tokens = usage.provider_window_tokens;
+
+        let estimated = has_hosted_tool && usage.estimated_input_tokens > 0;
+        let (input, cached) = if estimated {
+            (
+                usage.estimated_input_tokens,
+                usage.cached_tokens.min(usage.estimated_input_tokens),
+            )
+        } else {
+            (usage.input_tokens, usage.cached_tokens)
+        };
+        self.cache_hit_input += i64::from(input);
+        self.cache_hit_cached += i64::from(cached);
+        self.cache_hit_estimated |= estimated;
+    }
+
+    fn cache_hit_label(&self) -> Option<String> {
+        if self.cache_hit_input <= 0 || (self.cache_hit_cached <= 0 && !self.cache_hit_estimated) {
+            return None;
+        }
+        let pct = ((self.cache_hit_cached as f64 / self.cache_hit_input as f64) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as i64;
+        let suffix = if self.cache_hit_estimated {
+            "（预估）"
+        } else {
+            ""
+        };
+        Some(format!("缓存 {pct}%{suffix}"))
+    }
+}
+
 pub fn render_chat_timeline(
     vm: &SessionViewModel,
     api: &ApiClient,
@@ -505,22 +608,14 @@ pub fn render_chat_timeline(
         .map(String::as_str)
         .unwrap_or(&empty_ctx.primary_root);
     let mut usage_by_turn = vec![None; total_turns];
-    let mut group_usage = UsageView::default();
+    let mut group_usage = ReplyUsage::default();
     for (idx, turn) in vm.turns.iter().enumerate() {
         if turn.is_user() {
-            group_usage = UsageView::default();
+            group_usage = ReplyUsage::default();
         } else if turn.is_compaction() {
             continue;
         } else if let Some(u) = &turn.usage {
-            group_usage.input_tokens += u.input_tokens;
-            group_usage.output_tokens += u.output_tokens;
-            group_usage.thinking_tokens += u.thinking_tokens;
-            group_usage.cached_tokens += u.cached_tokens;
-            group_usage.cache_write_tokens += u.cache_write_tokens;
-            group_usage.total_tokens += u.total_tokens;
-            // Context readings describe this call, never the sum across tool steps.
-            group_usage.estimated_input_tokens = u.estimated_input_tokens;
-            group_usage.provider_window_tokens = u.provider_window_tokens;
+            group_usage.add(u, !turn.hosted_tools.is_empty());
         }
         if !turn.is_user()
             && !turn.is_compaction()
@@ -528,7 +623,7 @@ pub fn render_chat_timeline(
                 .iter()
                 .find(|next| !next.is_compaction())
                 .is_none_or(DisplayTurn::is_user)
-            && group_usage.has_tokens()
+            && group_usage.reported.has_tokens()
         {
             usage_by_turn[idx] = Some(group_usage.clone());
         }
@@ -701,7 +796,7 @@ pub fn render_chat_timeline(
                 let turn = &vm.turns[idx];
                 if let Some(usage) = usage_by_turn[idx]
                     .as_ref()
-                    .filter(|u| u.total_tokens > 0 && !turn.partial)
+                    .filter(|u| u.reported.has_tokens() && !turn.partial)
                 {
                     let turn_id = format!("turn:{idx}:{}", turn.key);
                     list = list.child(render_usage_only_footer(&turn_id, usage, cx));
@@ -1272,16 +1367,9 @@ fn render_assistant_header(header_id: String, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-fn render_usage_status(turn_id: &str, usage: &UsageView, cx: &App) -> AnyElement {
+fn render_usage_status(turn_id: &str, reply_usage: &ReplyUsage, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let cache_pct = if usage.input_tokens > 0 && usage.cached_tokens > 0 {
-        let pct = ((usage.cached_tokens as f64 / usage.input_tokens as f64) * 100.0)
-            .round()
-            .clamp(0.0, 100.0) as i64;
-        format!(" · 缓存 {pct}%")
-    } else {
-        String::new()
-    };
+    let usage = &reply_usage.reported;
     let mut usage_visible = String::new();
     let mut usage_spoken = String::new();
     for (label, count) in [
@@ -1294,16 +1382,21 @@ fn render_usage_status(turn_id: &str, usage: &UsageView, cx: &App) -> AnyElement
         }
     }
     usage_visible.push_str(&format!(
-        "用量 {} tok · 输入 {} · 输出 {}{}",
+        "用量 {} tok · 输入 {} · 输出 {}",
         format_compact_tokens(usage.total_tokens),
         format_compact_tokens(usage.input_tokens),
         format_compact_tokens(usage.output_tokens),
-        cache_pct,
     ));
     usage_spoken.push_str(&format!(
-        "Token 用量：总计 {}，输入 {}，输出 {}，缓存 {}",
+        "Token 用量：总计 {}，输入 {}，输出 {}，缓存读取 {}",
         usage.total_tokens, usage.input_tokens, usage.output_tokens, usage.cached_tokens
     ));
+    if let Some(label) = reply_usage.cache_hit_label() {
+        usage_visible.push_str(" · ");
+        usage_visible.push_str(&label);
+        usage_spoken.push_str("，");
+        usage_spoken.push_str(&label);
+    }
     a11y_status(
         named_id(format!("{turn_id}:usage")),
         usage_spoken,
@@ -1317,7 +1410,7 @@ fn render_usage_status(turn_id: &str, usage: &UsageView, cx: &App) -> AnyElement
     .into_any_element()
 }
 
-fn render_usage_only_footer(turn_id: &str, usage: &UsageView, cx: &App) -> AnyElement {
+fn render_usage_only_footer(turn_id: &str, usage: &ReplyUsage, cx: &App) -> AnyElement {
     h_flex()
         .w_full()
         .min_w_0()
@@ -1341,7 +1434,7 @@ fn render_turn(
     show_response_actions: bool,
     show_error: bool,
     show_assistant_header: bool,
-    group_usage: Option<&UsageView>,
+    group_usage: Option<&ReplyUsage>,
     workspace_root: &str,
     api: &ApiClient,
     callbacks: &ChatTimelineCallbacks,
@@ -1692,7 +1785,7 @@ fn render_turn(
         None
     };
     let has_text = full_response_text.is_some();
-    let show_usage = group_usage.filter(|u| u.total_tokens > 0 && !turn.partial);
+    let show_usage = group_usage.filter(|u| u.reported.has_tokens() && !turn.partial);
     let show_retry = has_text && !callbacks.running;
     if has_text || show_usage.is_some() {
         let mut footer = h_flex()
@@ -4422,6 +4515,58 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_tool_cache_rate_uses_estimate_per_call() {
+        let hosted = UsageView {
+            input_tokens: 50_000,
+            cached_tokens: 8_000,
+            estimated_input_tokens: 5_000,
+            ..UsageView::default()
+        };
+        let plain = UsageView {
+            input_tokens: 15_000,
+            cached_tokens: 4_000,
+            estimated_input_tokens: 10_000,
+            ..UsageView::default()
+        };
+        let mut usage = ReplyUsage::default();
+        usage.add(&hosted, true);
+        assert_eq!(
+            usage.cache_hit_label().as_deref(),
+            Some("缓存 100%（预估）")
+        );
+        usage.add(&plain, false);
+        assert_eq!(usage.cache_hit_label().as_deref(), Some("缓存 45%（预估）"));
+        assert_eq!(usage.reported.input_tokens, 65_000);
+        assert_eq!(usage.reported.cached_tokens, 12_000);
+        assert_eq!(usage.reported.estimated_input_tokens, 10_000);
+    }
+
+    #[test]
+    fn cache_rate_skips_missing_estimates_and_labels_estimated_misses() {
+        let mut usage = ReplyUsage::default();
+        usage.add(
+            &UsageView {
+                input_tokens: 50_000,
+                cached_tokens: 8_000,
+                ..UsageView::default()
+            },
+            true,
+        );
+        assert_eq!(usage.cache_hit_label().as_deref(), Some("缓存 16%"));
+
+        let mut usage = ReplyUsage::default();
+        usage.add(
+            &UsageView {
+                input_tokens: 50_000,
+                estimated_input_tokens: 5_000,
+                ..UsageView::default()
+            },
+            true,
+        );
+        assert_eq!(usage.cache_hit_label().as_deref(), Some("缓存 0%（预估）"));
+    }
 
     fn replay(events: serde_json::Value) -> SessionViewModel {
         let events = serde_json::from_value::<Vec<crate::api::types::EventView>>(events).unwrap();

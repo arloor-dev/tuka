@@ -144,10 +144,10 @@ class AgentTimelineTest {
 
         val finalProse = timeline[4] as AgentTimelineItem.AssistantMessage
         assertNotNull(finalProse.aggregatedUsage)
-        assertEquals(90_000, finalProse.aggregatedUsage?.inputTokens)
-        assertEquals(1_000, finalProse.aggregatedUsage?.outputTokens)
-        assertEquals(500, finalProse.aggregatedUsage?.thinkingTokens)
-        assertEquals(71_000, finalProse.aggregatedUsage?.cachedTokens)
+        assertEquals(90_000, finalProse.aggregatedUsage?.reported?.inputTokens)
+        assertEquals(1_000, finalProse.aggregatedUsage?.reported?.outputTokens)
+        assertEquals(500, finalProse.aggregatedUsage?.reported?.thinkingTokens)
+        assertEquals(71_000, finalProse.aggregatedUsage?.reported?.cachedTokens)
     }
 
     @Test
@@ -171,7 +171,7 @@ class AgentTimelineTest {
         assertEquals("thinking:a1", thinking.key)
         assertEquals(1, thinking.thoughts.size)
         val msg = timeline[2] as AgentTimelineItem.AssistantMessage
-        assertEquals(100, msg.aggregatedUsage?.inputTokens)
+        assertEquals(100, msg.aggregatedUsage?.reported?.inputTokens)
     }
 
     @Test
@@ -210,7 +210,7 @@ class AgentTimelineTest {
 
         val stoppedTimeline = buildAgentTimeline(events, index, running = false)
         val stoppedGroup = stoppedTimeline[1] as AgentTimelineItem.ActivityGroup
-        assertEquals(10_000, stoppedGroup.trailingUsage?.inputTokens)
+        assertEquals(10_000, stoppedGroup.trailingUsage?.reported?.inputTokens)
         val stoppedSummary = summarizeActivity(stoppedGroup.steps, running = false)
         assertNull(stoppedSummary.activeTitle)
         assertEquals(1, stoppedSummary.stopped)
@@ -303,24 +303,62 @@ class AgentTimelineTest {
     @Test
     fun contextReadingsUseLastStepInsteadOfSumming() {
         val usage = addUsage(
-            AgentUsage(inputTokens = 100_000, estimatedInputTokens = 6_000, providerWindowTokens = 8_000),
+            addUsage(null, AgentUsage(inputTokens = 100_000, estimatedInputTokens = 6_000, providerWindowTokens = 8_000)),
             AgentUsage(inputTokens = 80_000, estimatedInputTokens = 7_000, providerWindowTokens = 9_000),
         )
-        assertEquals(180_000, usage?.inputTokens)
-        assertEquals(7_000, usage?.estimatedInputTokens)
-        assertEquals(9_000, usage?.providerWindowTokens)
+        assertEquals(180_000, usage?.reported?.inputTokens)
+        assertEquals(7_000, usage?.reported?.estimatedInputTokens)
+        assertEquals(9_000, usage?.reported?.providerWindowTokens)
         assertTrue(formatUsageTokens(usage)?.startsWith("预计输入 7k · 服务端末步占用 9k · 用量 ↑ 180k") == true)
-        assertEquals(0, addUsage(usage, AgentUsage(inputTokens = 1))?.providerWindowTokens)
+        assertEquals(0, addUsage(usage, AgentUsage(inputTokens = 1))?.reported?.providerWindowTokens)
+    }
+
+    @Test
+    fun cacheHitRateAdjustsOnlyHostedStepsInTheReply() {
+        val events = listOf(
+            AgentEvent(
+                id = "search",
+                author = "assistant",
+                parts = listOf(AgentPart(type = "hosted_tool_status", name = "web_search", status = "completed")),
+                usage = AgentUsage(inputTokens = 50_000, cachedTokens = 8_000, estimatedInputTokens = 5_000),
+            ),
+            AgentEvent(
+                id = "answer",
+                author = "assistant",
+                parts = listOf(AgentPart(type = "text", text = "Done")),
+                usage = AgentUsage(inputTokens = 15_000, cachedTokens = 4_000, estimatedInputTokens = 10_000),
+            ),
+        )
+        val timeline = buildAgentTimeline(events, buildToolExecutionIndex(events), running = false)
+        val usage = (timeline.last() as AgentTimelineItem.AssistantMessage).aggregatedUsage
+        assertEquals(65_000, usage?.reported?.inputTokens)
+        assertEquals(12_000, usage?.reported?.cachedTokens)
+        assertEquals(10_000, usage?.reported?.estimatedInputTokens)
+        assertTrue(formatUsageTokens(usage)?.endsWith("缓存 45%（预估）") == true)
+    }
+
+    @Test
+    fun cacheHitRateRequiresAHostedCallAndAnEstimateToLabelItEstimated() {
+        val raw = AgentUsage(inputTokens = 50_000, cachedTokens = 8_000, estimatedInputTokens = 5_000)
+        val plain = addUsage(null, raw)
+        val missingEstimate = addUsage(null, raw.copy(estimatedInputTokens = 0), hasHostedTool = true)
+        val cacheMiss = addUsage(null, raw.copy(cachedTokens = 0), hasHostedTool = true)
+        assertTrue(formatUsageTokens(plain)?.endsWith("缓存 16%") == true)
+        assertTrue(formatUsageTokens(missingEstimate)?.endsWith("缓存 16%") == true)
+        assertTrue(formatUsageTokens(cacheMiss)?.endsWith("缓存 0%（预估）") == true)
     }
 
     @Test
     fun formatUsageTokensSupportsMillionsWithoutOverflow() {
         val formatted = formatUsageTokens(
-            AgentUsage(
-                inputTokens = 25_000_000,
-                outputTokens = 12_500,
-                thinkingTokens = 3_000,
-                cachedTokens = 23_750_000,
+            addUsage(
+                null,
+                AgentUsage(
+                    inputTokens = 25_000_000,
+                    outputTokens = 12_500,
+                    thinkingTokens = 3_000,
+                    cachedTokens = 23_750_000,
+                ),
             ),
         )
         assertEquals("↑ 25M · ↓ 12.5k · 思考 3k · 缓存 95%", formatted)
@@ -363,6 +401,6 @@ class AgentTimelineTest {
         assertEquals("162k → 24k", formatCompactionDetail(compaction.part))
         val msg = timeline[2] as AgentTimelineItem.AssistantMessage
         assertTrue(msg.isFirstInAssistantTurn)
-        assertEquals(24_000, msg.aggregatedUsage?.inputTokens)
+        assertEquals(24_000, msg.aggregatedUsage?.reported?.inputTokens)
     }
 }

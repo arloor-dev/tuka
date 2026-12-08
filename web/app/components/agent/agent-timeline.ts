@@ -19,6 +19,9 @@ export interface ParsedUsage {
   outputTokens: number;
   thinkingTokens: number;
   cachedTokens: number;
+  cacheHitInputTokens: number;
+  cacheHitCachedTokens: number;
+  cacheHitEstimated: boolean;
   estimatedInputTokens?: number;
   providerWindowTokens?: number;
 }
@@ -385,8 +388,8 @@ export function summarizeActivity(
   };
 }
 
-export function parseUsage(usage: unknown): ParsedUsage | null {
-  const record = asRecord(usage);
+export function parseUsage(event: AgentEvent): ParsedUsage | null {
+  const record = asRecord(event.usage);
   if (!record) return null;
   const readNumber = (keys: readonly string[]): number | undefined => {
     for (const key of keys) {
@@ -418,11 +421,18 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
       "cache_read_tokens",
     ]) ?? 0;
 
+  const cacheHitEstimate = event.parts.some((part) => part.type === "hosted_tool_status")
+    ? estimated
+    : undefined;
+  const cacheHitInput = cacheHitEstimate || input || 0;
   return {
     inputTokens: input ?? 0,
     outputTokens: output ?? 0,
     thinkingTokens: thinking,
     cachedTokens: cached,
+    cacheHitInputTokens: cacheHitInput,
+    cacheHitCachedTokens: cacheHitEstimate ? Math.min(cached, cacheHitInput) : cached,
+    cacheHitEstimated: Boolean(cacheHitEstimate),
     ...(estimated ? { estimatedInputTokens: estimated } : {}),
     ...(window ? { providerWindowTokens: window } : {}),
   };
@@ -439,6 +449,9 @@ export function addParsedUsage(
     outputTokens: acc.outputTokens + next.outputTokens,
     thinkingTokens: acc.thinkingTokens + next.thinkingTokens,
     cachedTokens: acc.cachedTokens + next.cachedTokens,
+    cacheHitInputTokens: acc.cacheHitInputTokens + next.cacheHitInputTokens,
+    cacheHitCachedTokens: acc.cacheHitCachedTokens + next.cacheHitCachedTokens,
+    cacheHitEstimated: acc.cacheHitEstimated || next.cacheHitEstimated,
     // Point-in-time readings come from the last request, not a sum.
     ...(next.estimatedInputTokens ? { estimatedInputTokens: next.estimatedInputTokens } : {}),
     ...(next.providerWindowTokens ? { providerWindowTokens: next.providerWindowTokens } : {}),
@@ -587,7 +600,7 @@ export function buildAgentTimeline(
     if (assistantKey === null) {
       assistantKey = event.id;
     }
-    assistantUsage = addParsedUsage(assistantUsage, parseUsage(event.usage));
+    assistantUsage = addParsedUsage(assistantUsage, parseUsage(event));
     if (event.partial) {
       assistantHasPartial = true;
     }

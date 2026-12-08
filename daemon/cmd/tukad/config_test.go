@@ -27,6 +27,7 @@ func TestLoadConfigOpenAIServerCompaction(t *testing.T) {
 		{name: "environment enables", env: "1", maxInput: 500_000, ratio: 0.75, want: true},
 		{name: "environment disables", file: true, env: "false"},
 		{name: "invalid environment follows file", file: true, env: "invalid", want: true},
+		{name: "invalid ratio uses server default", file: true, ratio: 0.96, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -47,15 +48,19 @@ func TestLoadConfigOpenAIServerCompaction(t *testing.T) {
 			}
 			m := cfg.Models[0]
 			wantRatio, wantInput := tc.ratio, tc.maxInput
-			if wantRatio == 0 {
-				wantRatio = 0.80
+			if wantRatio > 0.95 {
+				wantRatio = 0
 			}
 			if wantInput == 0 {
 				wantInput = openairesponses.DefaultMaxContextTokens
 			}
 			var wantThreshold int64
 			if tc.want {
-				wantThreshold = int64(float64(wantInput) * wantRatio)
+				serverRatio := wantRatio
+				if serverRatio == 0 {
+					serverRatio = 0.80
+				}
+				wantThreshold = int64(float64(wantInput) * serverRatio)
 			}
 			if m.EnableLocalCompaction != !tc.want || m.CompactThreshold != wantThreshold ||
 				m.TriggerRatio != wantRatio || m.MaxInputTokens != wantInput {
@@ -65,6 +70,44 @@ func TestLoadConfigOpenAIServerCompaction(t *testing.T) {
 			}
 			if file.OpenAI.ServerCompaction != tc.file {
 				t.Fatal("effective environment override changed the file configuration")
+			}
+		})
+	}
+}
+
+func TestLoadConfigLocalCompactionRatioAppliesToAllProviders(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{
+		"OPENAI_API_KEY": "fixture", "DEEPSEEK_API_KEY": "fixture",
+		"GROK_API_KEY": "fixture", "VERTEX_API_KEY": "fixture",
+	}
+	for _, tc := range []struct {
+		name  string
+		ratio float64
+		want  float64
+	}{
+		{name: "unset uses harness default"},
+		{name: "invalid uses harness default", ratio: 0.96},
+		{name: "explicit value is preserved", ratio: 0.95, want: 0.95},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+				Context: localsettings.ContextConfig{TriggerRatio: tc.ratio},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"},
+				func(key string) string { return env[key] }, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Models) != 4 {
+				t.Fatalf("models = %d, want 4", len(cfg.Models))
+			}
+			for _, m := range cfg.Models {
+				if !m.EnableLocalCompaction || m.TriggerRatio != tc.want {
+					t.Errorf("%s: local=%t ratio=%v, want local=true ratio=%v", m.Provider, m.EnableLocalCompaction, m.TriggerRatio, tc.want)
+				}
 			}
 		})
 	}

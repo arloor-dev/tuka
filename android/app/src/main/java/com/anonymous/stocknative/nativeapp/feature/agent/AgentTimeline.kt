@@ -33,7 +33,7 @@ internal sealed interface AgentTimelineItem {
         val steps: List<ActivityStep>,
         val isTailGroup: Boolean,
         val isInTailAssistantTurn: Boolean = isTailGroup,
-        val trailingUsage: AgentUsage? = null,
+        val trailingUsage: ReplyUsage? = null,
         val isFirstInAssistantTurn: Boolean,
     ) : AgentTimelineItem
 
@@ -42,7 +42,7 @@ internal sealed interface AgentTimelineItem {
         val firstEventIndex: Int,
         val thoughts: List<ActivityStep.Thinking>,
         val isTailGroup: Boolean,
-        val trailingUsage: AgentUsage? = null,
+        val trailingUsage: ReplyUsage? = null,
         val isFirstInAssistantTurn: Boolean,
     ) : AgentTimelineItem
 
@@ -50,7 +50,7 @@ internal sealed interface AgentTimelineItem {
         override val key: String,
         val eventIndex: Int,
         val event: AgentEvent,
-        val aggregatedUsage: AgentUsage?,
+        val aggregatedUsage: ReplyUsage?,
         val isFirstInAssistantTurn: Boolean,
     ) : AgentTimelineItem
 
@@ -288,22 +288,35 @@ internal fun summarizeActivity(steps: List<ActivityStep>, running: Boolean): Act
     )
 }
 
-internal fun AgentUsage?.hasAnyTokens(): Boolean =
-    this != null && (inputTokens > 0 || outputTokens > 0 || thinkingTokens > 0 || cachedTokens > 0 || totalTokens > 0 ||
-        estimatedInputTokens > 0 || providerWindowTokens > 0)
+internal data class ReplyUsage(
+    val reported: AgentUsage,
+    val cacheHitInputTokens: Long,
+    val cacheHitCachedTokens: Long,
+    val cacheHitEstimated: Boolean,
+)
 
-internal fun addUsage(acc: AgentUsage?, next: AgentUsage?): AgentUsage? {
-    if (!next.hasAnyTokens()) return acc
-    if (acc == null) return next
-    return AgentUsage(
-        inputTokens = acc.inputTokens + next!!.inputTokens,
-        outputTokens = acc.outputTokens + next.outputTokens,
-        thinkingTokens = acc.thinkingTokens + next.thinkingTokens,
-        cachedTokens = acc.cachedTokens + next.cachedTokens,
-        totalTokens = acc.totalTokens + next.totalTokens,
-        // Point-in-time readings come from the last request, not a sum.
-        estimatedInputTokens = next.estimatedInputTokens,
-        providerWindowTokens = next.providerWindowTokens,
+internal fun addUsage(acc: ReplyUsage?, next: AgentUsage?, hasHostedTool: Boolean = false): ReplyUsage? {
+    if (next == null) return acc
+    if (next.inputTokens <= 0 && next.outputTokens <= 0 && next.thinkingTokens <= 0 &&
+        next.cachedTokens <= 0 && next.totalTokens <= 0 && next.estimatedInputTokens <= 0 &&
+        next.providerWindowTokens <= 0
+    ) return acc
+    val previous = acc?.reported
+    val estimated = hasHostedTool && next.estimatedInputTokens > 0
+    val input = if (estimated) next.estimatedInputTokens else next.inputTokens
+    val cached = if (estimated) minOf(next.cachedTokens, input) else next.cachedTokens
+    return ReplyUsage(
+        // The unmodified context readings come from the last request, not a sum.
+        reported = if (previous == null) next else next.copy(
+            inputTokens = previous.inputTokens + next.inputTokens,
+            outputTokens = previous.outputTokens + next.outputTokens,
+            thinkingTokens = previous.thinkingTokens + next.thinkingTokens,
+            cachedTokens = previous.cachedTokens + next.cachedTokens,
+            totalTokens = previous.totalTokens + next.totalTokens,
+        ),
+        cacheHitInputTokens = (acc?.cacheHitInputTokens ?: 0L) + input,
+        cacheHitCachedTokens = (acc?.cacheHitCachedTokens ?: 0L) + cached,
+        cacheHitEstimated = acc?.cacheHitEstimated == true || estimated,
     )
 }
 
@@ -325,10 +338,10 @@ internal fun buildAgentTimeline(
     var pendingFirstEventIndex: Int? = null
     var pendingAnchorKey: String? = null
     var seenAssistantItemInTurn = false
-    var groupUsage: AgentUsage? = null
+    var groupUsage: ReplyUsage? = null
     val lastUserIndex = events.indexOfLast { it.isUser }
 
-    fun flushPending(isTailGroup: Boolean, trailingUsage: AgentUsage? = null) {
+    fun flushPending(isTailGroup: Boolean, trailingUsage: ReplyUsage? = null) {
         if (pendingSteps.isEmpty()) return
         val firstIndex = pendingFirstEventIndex ?: 0
         val anchor = pendingAnchorKey ?: "idx-$firstIndex"
@@ -384,7 +397,7 @@ internal fun buildAgentTimeline(
             flushPending(isTailGroup = false)
             val isTailOfConversation = eventIndex == events.lastIndex
             val isGroupEnd = isTailOfConversation || events[eventIndex + 1].isUser
-            if (isGroupEnd && (!isTailOfConversation || !running) && !event.partial && groupUsage.hasAnyTokens()) {
+            if (isGroupEnd && (!isTailOfConversation || !running) && !event.partial && groupUsage != null) {
                 val lastItem = items.lastOrNull()
                 if (lastItem is AgentTimelineItem.AssistantMessage && lastItem.aggregatedUsage == null) {
                     items[items.lastIndex] = lastItem.copy(aggregatedUsage = groupUsage)
@@ -402,7 +415,7 @@ internal fun buildAgentTimeline(
             return@forEachIndexed
         }
 
-        groupUsage = addUsage(groupUsage, event.usage)
+        groupUsage = addUsage(groupUsage, event.usage, event.parts.any { it.isHostedToolStatus })
 
         // 收集当前事件的思考、托管工具和工具调用步骤
         val eventSteps = mutableListOf<ActivityStep>()
@@ -474,7 +487,7 @@ internal fun buildAgentTimeline(
                     isTailGroup = isTailOfConversation,
                     trailingUsage = if (showTrailingUsage) groupUsage else null,
                 )
-            } else if (showTrailingUsage && groupUsage.hasAnyTokens()) {
+            } else if (showTrailingUsage && groupUsage != null) {
                 // 如果整轮最后一条可见项是前面的 AssistantMessage，把汇总用量补挂到它身上，避免额外空行。
                 val lastItem = items.lastOrNull()
                 if (lastItem is AgentTimelineItem.AssistantMessage && lastItem.aggregatedUsage == null) {

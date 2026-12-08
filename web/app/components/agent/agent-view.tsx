@@ -52,6 +52,7 @@ import {
 import {
   activityToolLabel,
   buildAgentTimeline,
+  parseUsage,
   resolveActivitySegmentRunningState,
   summarizeActivity,
   toolCallPreview,
@@ -59,6 +60,7 @@ import {
   toolExecutionIsInterrupted,
   type ActivityStep,
   type AssistantSegment,
+  type ParsedUsage,
   type TimelineBlock,
 } from "~/components/agent/agent-timeline";
 import {
@@ -1658,18 +1660,8 @@ export function makeLocalId(): string {
   return `local-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-export function formatUsageTokens(usage: unknown): string | null {
-  const record = asRecord(usage);
-  if (!record) return null;
-  const readNumber = (keys: readonly string[]): number | undefined => {
-    for (const key of keys) {
-      const value = record[key];
-      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-        return value;
-      }
-    }
-    return undefined;
-  };
+export function formatUsageTokens(usage: ParsedUsage | null): string | null {
+  if (!usage) return null;
   const formatCount = (value: number): string => {
     if (value >= 1_000_000) {
       return `${(value / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
@@ -1679,41 +1671,22 @@ export function formatUsageTokens(usage: unknown): string | null {
     }
     return `${value}`;
   };
-  const input = readNumber(["inputTokens", "input_tokens"]);
-  const output = readNumber(["outputTokens", "output_tokens"]);
-  const estimated = readNumber(["estimatedInputTokens"]);
-  const window = readNumber(["providerWindowTokens"]);
-  if (input === undefined && output === undefined && !estimated && !window) return null;
-
-  const thinking =
-    readNumber([
-      "thinkingTokens",
-      "thinking_tokens",
-      "reasoningTokens",
-      "reasoning_tokens",
-    ]) ?? 0;
-  const cached =
-    readNumber([
-      "cachedTokens",
-      "cached_tokens",
-      "cacheReadTokens",
-      "cache_read_tokens",
-    ]) ?? 0;
-
-  // cachedTokens 是 DeepSeek prompt_cache_hit_tokens，属于输入的子集，
-  // 因此缓存比例 = 缓存命中 / 输入，即提示词缓存命中率。
-  const inputValue = input ?? 0;
+  const {
+    inputTokens, outputTokens, thinkingTokens,
+    estimatedInputTokens: estimated, providerWindowTokens: window,
+    cacheHitInputTokens, cacheHitCachedTokens, cacheHitEstimated,
+  } = usage;
   const cacheHitRatio =
-    inputValue > 0
-      ? `${Math.min(100, Math.max(0, Math.round((cached / inputValue) * 100)))}%`
+    cacheHitInputTokens > 0
+      ? `${Math.min(100, Math.max(0, Math.round((cacheHitCachedTokens / cacheHitInputTokens) * 100)))}%`
       : "0%";
   const breakdown = [
     ...(estimated ? [`预计输入 ${formatCount(estimated)}`] : []),
     ...(window ? [`服务端末步占用 ${formatCount(window)}`] : []),
-    `${estimated || window ? "用量 " : ""}↑ ${formatCount(inputValue)}`,
-    `↓ ${formatCount(output ?? 0)}`,
-    `思考 ${formatCount(thinking)}`,
-    `缓存 ${cacheHitRatio}`,
+    `${estimated || window ? "用量 " : ""}↑ ${formatCount(inputTokens)}`,
+    `↓ ${formatCount(outputTokens)}`,
+    `思考 ${formatCount(thinkingTokens)}`,
+    `缓存 ${cacheHitRatio}${cacheHitEstimated ? "（预估）" : ""}`,
   ];
   return breakdown.join(" · ");
 }
@@ -3344,7 +3317,7 @@ export const EventMessage = memo(function EventMessage({
     );
   }
 
-  const usageLabel = formatUsageTokens(event.usage);
+  const usageLabel = formatUsageTokens(parseUsage(event));
   const renderedParts: ReactNode[] = [];
   let partIndex = 0;
   while (partIndex < event.parts.length) {
@@ -4075,7 +4048,7 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
   showTrailingTyping: boolean;
 }) {
   const usageLabel = useMemo(
-    () => (block.aggregatedUsage ? formatUsageTokens(block.aggregatedUsage) : null),
+    () => formatUsageTokens(block.aggregatedUsage),
     [block.aggregatedUsage]
   );
   const lastSegment = block.segments[block.segments.length - 1];

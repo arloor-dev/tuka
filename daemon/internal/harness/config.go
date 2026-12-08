@@ -27,7 +27,7 @@ const (
 	defaultSSEWriteTimeout = 30 * time.Second
 	defaultTitleTimeout    = 60 * time.Second
 	defaultTitleMaxTokens  = int32(4096)
-	defaultTriggerRatio    = 0.80
+	defaultTriggerRatio    = 0.90
 )
 
 // Config is the product-neutral daemon assembly. Bootstrap does not read
@@ -83,7 +83,7 @@ type ModelConfig struct {
 	MaxOutputTokens       int32
 	MaxInputTokens        int64
 	CompactThreshold      int64
-	TriggerRatio          float64
+	TriggerRatio          float64 // Local compaction ratio; zero uses the common default.
 	EventRetentionSize    *int
 	EnableLocalCompaction bool
 	Thinking              tukemodel.ThinkingRequest

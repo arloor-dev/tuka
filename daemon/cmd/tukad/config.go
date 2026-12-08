@@ -20,7 +20,10 @@ import (
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
-const appName = "tuka"
+const (
+	appName                             = "tuka"
+	defaultServerCompactionTriggerRatio = 0.80
+)
 
 type launchOptions struct {
 	DataDir          string
@@ -57,7 +60,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 
 	triggerRatio := fileCfg.Context.TriggerRatio
 	if triggerRatio <= 0 || triggerRatio > 0.95 {
-		triggerRatio = 0.80
+		triggerRatio = 0 // Let the compaction mode choose its own default.
 	}
 	retention := fileCfg.Context.EventRetentionSize
 	if retention <= 0 {
@@ -143,7 +146,11 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		}
 		var compactThreshold int64
 		if openaiServerCompaction {
-			compactThreshold = int64(float64(maxInput) * triggerRatio)
+			serverRatio := triggerRatio
+			if serverRatio == 0 {
+				serverRatio = defaultServerCompactionTriggerRatio
+			}
+			compactThreshold = int64(float64(maxInput) * serverRatio)
 		}
 		oaModel := firstNonEmpty(getenv("OPENAI_MODEL"), fileCfg.OpenAI.Model, openairesponses.DefaultModel)
 		oaBaseURL := firstNonEmpty(getenv("OPENAI_BASE_URL"), fileCfg.OpenAI.BaseURL, openairesponses.DefaultBaseURL)

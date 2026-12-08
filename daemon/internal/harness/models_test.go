@@ -156,8 +156,8 @@ func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 	if cfg == nil {
 		t.Fatal("compaction config is nil")
 	}
-	if cfg.TokenThreshold != 400_000 {
-		t.Fatalf("TokenThreshold = %d, want 400000", cfg.TokenThreshold)
+	if cfg.TokenThreshold != 450_000 {
+		t.Fatalf("TokenThreshold = %d, want 450000", cfg.TokenThreshold)
 	}
 	if cfg.EventRetentionSize != 10 {
 		t.Fatalf("EventRetentionSize = %d, want 10", cfg.EventRetentionSize)
@@ -167,6 +167,40 @@ func TestNativeCompactionConfigUsesTailRetentionOnly(t *testing.T) {
 	}
 	if cfg.Summarizer == nil {
 		t.Fatal("expected the Tuka summarizer")
+	}
+}
+
+func TestModelStacksUseSharedLocalCompactionRatio(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider string
+		budget         int64
+		oauth          bool
+		ratio          float64
+		want           int
+	}{
+		{name: "OpenAI API key", provider: ProviderOpenAI, budget: 270_000, want: 243_000},
+		{name: "OpenAI OAuth", provider: ProviderOpenAI, budget: 270_000, oauth: true, want: 243_000},
+		{name: "DeepSeek", provider: ProviderDeepSeek, budget: 500_000, want: 450_000},
+		{name: "Grok", provider: ProviderGrok, budget: 500_000, want: 450_000},
+		{name: "Gemini", provider: ProviderGemini, budget: 800_000, want: 720_000},
+		{name: "explicit ratio", provider: ProviderOpenAI, budget: 270_000, ratio: 0.80, want: 216_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack, err := buildModelStack(t.Context(), ModelConfig{
+				Provider: tc.provider, Model: "test-model", APIKey: "fixture", OpenAIOAuth: tc.oauth,
+				EnableLocalCompaction: true, MaxInputTokens: tc.budget, TriggerRatio: tc.ratio,
+			}, http.DefaultClient, nil, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stack.Compaction == nil {
+				t.Fatal("missing local compaction config")
+			}
+			if stack.Compaction.TokenThreshold != tc.want || stack.LLM.CompactionThreshold != tc.want {
+				t.Fatalf("config threshold = %d, bridge threshold = %d, want both %d",
+					stack.Compaction.TokenThreshold, stack.LLM.CompactionThreshold, tc.want)
+			}
+		})
 	}
 }
 

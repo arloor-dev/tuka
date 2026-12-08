@@ -179,7 +179,6 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentImageProxy
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
 import com.anonymous.stocknative.nativeapp.core.agent.AgentQuestionAnswer
-import com.anonymous.stocknative.nativeapp.core.agent.AgentUsage
 import com.anonymous.stocknative.nativeapp.core.agent.HostedToolKind
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
@@ -3749,7 +3748,7 @@ private fun MessageActionButton(
 @Composable
 private fun AssistantMessageTools(
     copyableText: String,
-    usage: AgentUsage?,
+    usage: ReplyUsage?,
 ) {
     val usageLabel = formatUsageTokens(usage)
     if (copyableText.isEmpty() && usageLabel.isNullOrBlank()) return
@@ -3890,8 +3889,8 @@ internal fun formatCount(value: Int): String = when {
 }
 
 /** Token 明细:输入 · 输出 · 思考 · 缓存命中率。 */
-internal fun formatUsageTokens(usage: AgentUsage?): String? {
-    if (usage == null) return null
+internal fun formatUsageTokens(replyUsage: ReplyUsage?): String? {
+    val usage = replyUsage?.reported ?: return null
     if (
         usage.inputTokens <= 0 &&
         usage.outputTokens <= 0 &&
@@ -3900,8 +3899,8 @@ internal fun formatUsageTokens(usage: AgentUsage?): String? {
         usage.estimatedInputTokens <= 0 &&
         usage.providerWindowTokens <= 0
     ) return null
-    val cacheHitRatio = if (usage.inputTokens > 0) {
-        val pct = ((usage.cachedTokens.toLong() * 100L) / usage.inputTokens.toLong()).coerceIn(0L, 100L)
+    val cacheHitRatio = if (replyUsage.cacheHitInputTokens > 0) {
+        val pct = ((replyUsage.cacheHitCachedTokens * 100L) / replyUsage.cacheHitInputTokens).coerceIn(0L, 100L)
         "${pct}%"
     } else {
         "0%"
@@ -3913,6 +3912,7 @@ internal fun formatUsageTokens(usage: AgentUsage?): String? {
         add("${prefix}↑ ${formatCount(usage.inputTokens)}")
         add("↓ ${formatCount(usage.outputTokens)}")
         add("思考 ${formatCount(usage.thinkingTokens)}")
-        add("缓存 $cacheHitRatio")
+        val suffix = if (replyUsage.cacheHitEstimated) "（预估）" else ""
+        add("缓存 $cacheHitRatio$suffix")
     }.joinToString(" · ")
 }

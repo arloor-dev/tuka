@@ -3,13 +3,52 @@ import { describe, it } from "node:test";
 
 import {
   buildAgentTimeline,
+  parseUsage,
   resolveActivitySegmentRunningState,
   summarizeActivity,
 } from "~/components/agent/agent-timeline";
 import {
   buildToolExecutionIndex,
+  formatUsageTokens,
   type AgentEvent,
 } from "~/components/agent/agent-view";
+
+describe("cache hit rate", () => {
+  const hostedCall: AgentEvent = {
+    id: "search",
+    author: "assistant",
+    partial: false,
+    parts: [{ type: "hosted_tool_status", name: "web_search", status: "completed" }],
+    usage: { inputTokens: 50_000, cachedTokens: 8_000, estimatedInputTokens: 5_000 },
+  };
+  const plainCall: AgentEvent = {
+    id: "answer",
+    author: "assistant",
+    partial: false,
+    parts: [{ type: "text", text: "Done" }],
+    usage: { inputTokens: 15_000, cachedTokens: 4_000, estimatedInputTokens: 10_000 },
+  };
+
+  it("adjusts only the hosted call before combining usage for the reply", () => {
+    const events = [hostedCall, plainCall];
+    const [block] = buildAgentTimeline(events, buildToolExecutionIndex(events), false);
+    assert.equal(block?.kind, "assistant");
+    assert.equal(block.aggregatedUsage?.inputTokens, 65_000);
+    assert.equal(block.aggregatedUsage?.cachedTokens, 12_000);
+    assert.equal(block.aggregatedUsage?.estimatedInputTokens, 10_000);
+    // Cap the hosted call at its estimated input before adding the ordinary call.
+    assert.match(formatUsageTokens(block.aggregatedUsage) ?? "", /缓存 45%（预估）$/);
+  });
+
+  it("labels estimates only when a hosted call has a positive estimate", () => {
+    assert.match(formatUsageTokens(parseUsage(hostedCall)) ?? "", /缓存 100%（预估）$/);
+    assert.match(formatUsageTokens(parseUsage(plainCall)) ?? "", /缓存 27%$/);
+    const olderCall = { ...hostedCall, usage: { inputTokens: 50_000, cachedTokens: 8_000 } };
+    assert.match(formatUsageTokens(parseUsage(olderCall)) ?? "", /缓存 16%$/);
+    const cacheMiss = { ...hostedCall, usage: { inputTokens: 50_000, estimatedInputTokens: 5_000 } };
+    assert.match(formatUsageTokens(parseUsage(cacheMiss)) ?? "", /缓存 0%（预估）$/);
+  });
+});
 
 describe("agent-timeline activity running state", () => {
   it("keeps pending tool_call running when the same tail event also emits prose", () => {
