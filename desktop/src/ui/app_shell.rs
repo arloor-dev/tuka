@@ -11,8 +11,8 @@ use crate::ui::a11y::{
     is_activation_key, named_id,
 };
 use crate::ui::chat_view::{
-    ChatEmptyStateContext, ChatTimelineCallbacks, abbreviate_home, format_compact_tokens,
-    format_short_url, render_chat_timeline, render_empty_workbench, split_filename_dir,
+    ChatEmptyStateContext, ChatTimelineCallbacks, ReplyUsage, abbreviate_home, format_short_url,
+    render_chat_timeline, render_empty_workbench, render_usage_inline, split_filename_dir,
     toggle_activity_override,
 };
 use crate::ui::clipboard_image::{
@@ -11319,7 +11319,9 @@ impl TukaApp {
             self.active_page == ActivePage::Chat && !self.current_vm.session_id.is_empty();
         let export_sid = self.current_vm.session_id.clone();
         let inspector_open = self.inspector_visible;
-        let total_tokens = self.current_vm.total_usage().total_tokens;
+        let session_usage = in_session
+            .then(|| ReplyUsage::for_session(&self.current_vm.turns))
+            .flatten();
         let search_shortcut = if cfg!(target_os = "macos") {
             "⌘K"
         } else {
@@ -11526,17 +11528,10 @@ impl TukaApp {
         };
 
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
-        if in_session && total_tokens > 0 {
-            right_cluster = right_cluster.child(
-                div()
-                    .id("session-token-count")
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(format!("会话累计使用 {total_tokens} Token")).build(window, cx)
-                    })
-                    .text_xs()
-                    .text_color(quiet)
-                    .child(format!("{} tok", format_compact_tokens(total_tokens))),
-            );
+        if let Some(session_usage) = session_usage {
+            right_cluster = right_cluster.child(div().mr_1p5().flex_shrink_0().child(
+                render_usage_inline("session-token-count", &session_usage, false, cx),
+            ));
         }
         if self.active_page == ActivePage::Chat {
             let insp_tooltip = match (self.inspector_visible, cfg!(target_os = "macos")) {

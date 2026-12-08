@@ -561,7 +561,7 @@ impl ActivitySummary {
 }
 
 #[derive(Clone, Default)]
-struct ReplyUsage {
+pub struct ReplyUsage {
     reported: UsageView,
     cache_hit_input: i64,
     cache_hit_cached: i64,
@@ -600,6 +600,46 @@ impl ReplyUsage {
             .rev()
             .filter(|turn| is_model_request(turn))
             .find_map(Self::for_request)
+    }
+
+    pub fn for_session(turns: &[DisplayTurn]) -> Option<Self> {
+        let mut total = Self::default();
+        let mut count = 0usize;
+        for turn in turns {
+            let Some(usage) = completed_usage(turn) else {
+                continue;
+            };
+            let step = Self::from_usage(usage, !turn.hosted_tools.is_empty());
+            total.reported.input_tokens = total
+                .reported
+                .input_tokens
+                .saturating_add(step.reported.input_tokens);
+            total.reported.output_tokens = total
+                .reported
+                .output_tokens
+                .saturating_add(step.reported.output_tokens);
+            total.reported.thinking_tokens = total
+                .reported
+                .thinking_tokens
+                .saturating_add(step.reported.thinking_tokens);
+            total.reported.cached_tokens = total
+                .reported
+                .cached_tokens
+                .saturating_add(step.reported.cached_tokens);
+            total.reported.cache_write_tokens = total
+                .reported
+                .cache_write_tokens
+                .saturating_add(step.reported.cache_write_tokens);
+            total.reported.total_tokens = total
+                .reported
+                .total_tokens
+                .saturating_add(step.effective_total_tokens());
+            total.cache_hit_input = total.cache_hit_input.saturating_add(step.cache_hit_input);
+            total.cache_hit_cached = total.cache_hit_cached.saturating_add(step.cache_hit_cached);
+            total.cache_hit_estimated |= step.cache_hit_estimated;
+            count += 1;
+        }
+        (count > 0 && total.effective_total_tokens() > 0).then_some(total)
     }
 
     fn effective_total_tokens(&self) -> i32 {
@@ -1534,17 +1574,22 @@ fn render_request_usage(
     .into_any_element()
 }
 
-fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
+pub fn render_usage_inline(
+    id: impl Into<SharedString>,
+    reply_usage: &ReplyUsage,
+    wrap: bool,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
     let quiet = crate::ui::theme::quiet_text(is_dark);
     let separator_color = quiet.opacity(0.45);
-    let usage = &footer.usage.reported;
-    let total_tokens = footer.usage.effective_total_tokens();
+    let usage = &reply_usage.reported;
+    let total_tokens = reply_usage.effective_total_tokens();
     let details = format!(
         "总计 {} tok · {}",
         format_exact_tokens(i64::from(total_tokens)),
-        usage_details(&footer.usage)
+        usage_details(reply_usage)
     );
     let sep = || {
         div()
@@ -1555,16 +1600,21 @@ fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
     };
 
     let mut row = h_flex()
-        .id(named_id(footer.key.clone()))
+        .id(named_id(id.into()))
         .role(Role::Status)
         .aria_label(details)
-        .flex_wrap()
         .items_center()
         .justify_end()
         .gap_x_1p5()
         .gap_y_0p5()
         .text_size(typography::META)
-        .text_color(quiet)
+        .text_color(quiet);
+    row = if wrap {
+        row.flex_wrap()
+    } else {
+        row.flex_shrink_0()
+    };
+    row = row
         .child(format!("{} tok", format_compact_tokens(total_tokens)))
         .child(sep())
         .child(format!("↑ {}", format_compact_tokens(usage.input_tokens)))
@@ -1581,7 +1631,7 @@ fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
         .items_center()
         .gap_1()
         .child(format!("缓存 {}", format_compact_tokens(usage.cached_tokens)));
-    if let Some((pct, estimated)) = footer.usage.cache_hit_pct() {
+    if let Some((pct, estimated)) = reply_usage.cache_hit_pct() {
         let badge_text = if estimated {
             format!("{pct}% 预估")
         } else {
@@ -1610,6 +1660,10 @@ fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
     }
     row = row.child(sep()).child(cache_group);
     row.into_any_element()
+}
+
+fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
+    render_usage_inline(footer.key.clone(), &footer.usage, true, cx)
 }
 
 fn render_reply_usage_footer(footer: &ReplyFooterData, cx: &App) -> AnyElement {
@@ -4893,6 +4947,33 @@ mod tests {
             true,
         );
         assert_eq!(usage.cache_hit_label().as_deref(), Some("缓存 0%（预估）"));
+    }
+
+    #[test]
+    fn session_usage_accumulates_completed_turns_and_tracks_estimated_cache_rate() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"第一轮"}]},
+            {"id":"a1","author":"assistant","parts":[
+                {"type":"hosted_tool_status","name":"web_search","callId":"ws1","status":"completed"},
+                {"type":"text","text":"搜索完成"}
+            ],"usage":{"inputTokens":50000,"outputTokens":200,"thinkingTokens":100,"cachedTokens":8000,"totalTokens":50200,"estimatedInputTokens":5000}},
+            {"id":"u2","author":"user","parts":[{"type":"text","text":"第二轮"}]},
+            {"id":"a2","author":"assistant","parts":[
+                {"type":"text","text":"最终回答"}
+            ],"usage":{"inputTokens":15000,"outputTokens":300,"thinkingTokens":50,"cachedTokens":4000,"totalTokens":15300}},
+            {"id":"a3","author":"assistant","partial":true,"parts":[
+                {"type":"text","text":"流式中"}
+            ],"usage":{"inputTokens":99999,"outputTokens":1,"totalTokens":100000}}
+        ]));
+        let session = ReplyUsage::for_session(&vm.turns).unwrap();
+        assert_eq!(session.effective_total_tokens(), 65_500);
+        assert_eq!(session.reported.input_tokens, 65_000);
+        assert_eq!(session.reported.output_tokens, 500);
+        assert_eq!(session.reported.thinking_tokens, 150);
+        assert_eq!(session.reported.cached_tokens, 12_000);
+        // Hosted call contributes 5_000/5_000 (estimated), plain call contributes 4_000/15_000 => 9_000/20_000 = 45% (预估)
+        assert_eq!(session.cache_hit_pct(), Some((45, true)));
     }
 
     fn replay(events: serde_json::Value) -> SessionViewModel {

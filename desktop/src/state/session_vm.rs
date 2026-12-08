@@ -351,6 +351,7 @@ impl SessionViewModel {
     }
 
     /// Aggregates token usage across all turns in this session.
+    #[cfg(test)]
     pub fn total_usage(&self) -> UsageView {
         let mut total = UsageView::default();
         for turn in &self.turns {
