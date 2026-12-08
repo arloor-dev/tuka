@@ -31,8 +31,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -3760,14 +3758,14 @@ internal fun AssistantMessageTools(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SpacingXs),
     ) {
         if (copyableText.isNotEmpty()) {
             MessageCopyButton(copyableText, contentDescription = "复制回复内容")
         }
         if (metrics != null) {
-            UsageMetricsFlow(
+            UsageMetricsRow(
                 metrics = metrics,
                 modifier = Modifier
                     .weight(1f)
@@ -3777,9 +3775,8 @@ internal fun AssistantMessageTools(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun UsageMetricsFlow(
+private fun UsageMetricsRow(
     metrics: FormattedUsageMetrics,
     modifier: Modifier = Modifier,
 ) {
@@ -3792,57 +3789,44 @@ private fun UsageMetricsFlow(
     }
     val badgeColor = if (highlightCache) Success else TextSubtle
 
-    // Pack the common case into one line; wrap only when the full stats won't fit.
-    FlowRow(
+    Row(
         modifier = modifier
             .testTag("agent.usage-stats")
             .semantics(mergeDescendants = true) {
                 contentDescription = metrics.summaryText
             },
         horizontalArrangement = Arrangement.spacedBy(SpacingXs),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         val labels = listOfNotNull(
             metrics.inputLabel,
             metrics.outputLabel,
             metrics.thinkingLabel,
+            metrics.cacheTokensLabel,
+        ).joinToString("\u2002")
+        Text(
+            text = labels,
+            modifier = Modifier.weight(1f, fill = false),
+            style = ChatUsageTextStyle,
+            color = TextSubtle,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
-        labels.forEach { label ->
-            Text(
-                text = label,
-                style = ChatUsageTextStyle,
-                color = TextSubtle,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.align(Alignment.CenterVertically),
-            )
-        }
-        Row(
-            modifier = Modifier.align(Alignment.CenterVertically),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(badgeBg)
+                .padding(horizontal = 6.dp, vertical = 1.dp),
         ) {
             Text(
-                text = metrics.cacheTokensLabel,
-                style = ChatUsageTextStyle,
-                color = TextSubtle,
+                text = metrics.cacheHitBadge,
+                style = ChatUsageBadgeTextStyle,
+                color = badgeColor,
                 maxLines = 1,
                 softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(badgeBg)
-                    .padding(horizontal = 6.dp, vertical = 1.dp),
-            ) {
-                Text(
-                    text = metrics.cacheHitBadge,
-                    style = ChatUsageBadgeTextStyle,
-                    color = badgeColor,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
         }
     }
 }

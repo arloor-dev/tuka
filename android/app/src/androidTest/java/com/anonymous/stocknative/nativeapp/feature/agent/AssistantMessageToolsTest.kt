@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -13,6 +14,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -32,35 +35,40 @@ class AssistantMessageToolsTest {
         setContent(width = 280.dp, fontScale = 1.15f)
 
         composeRule.onNodeWithText("复制", useUnmergedTree = true).assertDoesNotExist()
-        composeRule.onNodeWithText("83.5k tok", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithText("83.5k tok", substring = true, useUnmergedTree = true).assertDoesNotExist()
         val copy = composeRule.onNodeWithContentDescription("复制回复内容", useUnmergedTree = true)
-        copy.assertIsDisplayed()
-        val input = composeRule.onNodeWithText("↑ 82.8k", useUnmergedTree = true)
-        val centerY = input.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.center.y
-        for (label in listOf("↓ 614", "思考 232", "缓存 82.0k", "99%")) {
-            val bounds = composeRule.onNodeWithText(label, useUnmergedTree = true)
-                .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-            assertEquals(label, centerY, bounds.center.y, 2f)
-        }
-        val copyBounds = copy.fetchSemanticsNode().boundsInRoot
+        val centerY = assertUsageText(ellipsized = false)
+        val badge = composeRule.onNodeWithText("99%", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(centerY, badge.fetchSemanticsNode().boundsInRoot.center.y, 2f)
+        val copyBounds = copy.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue(centerY in copyBounds.top..copyBounds.bottom)
     }
 
     @Test
-    fun narrowLargeTextWrapsWithoutScrollingOrHidingCacheBadge() {
+    fun narrowLargeTextEllipsizesWithoutWrappingOrScrolling() {
         setContent(width = 180.dp, fontScale = 1.3f)
 
-        val input = composeRule.onNodeWithText("↑ 82.8k", useUnmergedTree = true)
-        val centerY = input.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.center.y
+        val centerY = assertUsageText(ellipsized = true)
         val badge = composeRule.onNodeWithText("99%", useUnmergedTree = true).assertIsDisplayed()
-        val cache = composeRule.onNodeWithText("缓存 82.0k", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(centerY, badge.fetchSemanticsNode().boundsInRoot.center.y, 2f)
 
         composeRule.onNodeWithTag("agent.usage-stats")
             .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.HorizontalScrollAxisRange))
+    }
 
-        val badgeY = badge.fetchSemanticsNode().boundsInRoot.center.y
-        assertTrue(badgeY > centerY)
-        assertEquals(cache.fetchSemanticsNode().boundsInRoot.center.y, badgeY, 2f)
+    private fun assertUsageText(ellipsized: Boolean): Float {
+        val text = composeRule.onNodeWithText(
+            "↑ 82.8k\u2002↓ 614\u2002思考 232\u2002缓存 82.0k",
+            useUnmergedTree = true,
+        ).assertIsDisplayed()
+        text.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { action ->
+            val results = mutableListOf<TextLayoutResult>()
+            assertTrue(action(results))
+            val layout = results.single()
+            assertEquals(1, layout.lineCount)
+            assertEquals(ellipsized, layout.isLineEllipsized(0))
+        }
+        return text.fetchSemanticsNode().boundsInRoot.center.y
     }
 
     private fun setContent(width: Dp, fontScale: Float = 1f) {
