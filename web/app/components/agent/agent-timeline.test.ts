@@ -236,4 +236,87 @@ describe("agent-timeline activity running state", () => {
       0
     );
   });
+
+  it("renders start-of-turn compaction as standalone block and mid-turn compaction inline", () => {
+    const events: AgentEvent[] = [
+      {
+        id: "u1",
+        author: "user",
+        partial: false,
+        parts: [{ type: "text", text: "继续分析" }],
+      },
+      {
+        id: "c1",
+        invocationId: "inv1",
+        author: "system",
+        partial: false,
+        parts: [
+          {
+            type: "compaction",
+            callId: "c1",
+            status: "completed",
+            text: "handoff summary",
+            result: { budgetBefore: 162000, budgetAfter: 24000 },
+          },
+        ],
+      },
+      {
+        id: "a1",
+        invocationId: "inv1",
+        author: "assistant",
+        partial: false,
+        parts: [
+          {
+            type: "tool_call",
+            name: "Read",
+            callId: "t1",
+            args: { path: "README.md" },
+          },
+        ],
+      },
+      {
+        id: "r1",
+        invocationId: "inv1",
+        author: "assistant",
+        partial: false,
+        parts: [
+          {
+            type: "tool_result",
+            name: "Read",
+            callId: "t1",
+            result: { content: "ok" },
+          },
+        ],
+      },
+      {
+        id: "c2",
+        invocationId: "inv1",
+        author: "system",
+        partial: true,
+        parts: [
+          {
+            type: "compaction",
+            callId: "c2",
+            status: "compacting",
+            result: { budgetBefore: 170000, eventCount: 16 },
+          },
+        ],
+      },
+    ];
+
+    const blocks = buildAgentTimeline(
+      events,
+      buildToolExecutionIndex(events),
+      true
+    );
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[0]?.kind, "user");
+    assert.equal(blocks[1]?.kind, "compaction");
+    assert.equal(blocks[1].part.status, "completed");
+    assert.equal(blocks[2]?.kind, "assistant");
+    assert.equal(blocks[2].segments.length, 2);
+    assert.equal(blocks[2].segments[0]?.kind, "activity");
+    assert.equal(blocks[2].segments[1]?.kind, "compaction");
+    assert.equal(blocks[2].segments[1].part.status, "compacting");
+  });
 });

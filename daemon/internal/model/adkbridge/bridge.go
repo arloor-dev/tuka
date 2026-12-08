@@ -13,6 +13,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -30,6 +31,8 @@ import (
 )
 
 const DisplaySafeThinkingSummaryMetadataKey = "eventview.display_safe_thinking_summary"
+
+var compactionAttemptSeq atomic.Uint64
 
 const continuationSignaturePrefix = "tuke-provider-continuation-v1:"
 
@@ -117,8 +120,10 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			return
 		}
 		var estimate contextusage.Estimate
-		var compacted bool
+		var compactResult compactionbridge.Result
 		var budgetBefore int
+		var compactionAttemptID string
+		var compactionStreamStopped bool
 		if b.ContextEstimator != nil {
 			estimate, err = b.measure(ctx, canonical)
 			if err != nil {
@@ -127,10 +132,36 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			}
 			budgetBefore = estimate.BudgetUsed()
 			if b.CompactionThreshold > 0 {
+				var hooks compactionbridge.Hooks
+				if stream {
+					hooks.OnStart = func(eventCount int) {
+						compactionAttemptID = nextCompactionAttemptID(ic)
+						metadata := compactionStatusMetadata(
+							compactionAttemptID,
+							contracts.CompactionStatusCompacting,
+							"",
+							"",
+							budgetBefore,
+							0,
+							b.CompactionThreshold,
+							eventCount,
+						)
+						if !yield(&model.LLMResponse{
+							Content:        &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{}},
+							Partial:        true,
+							CustomMetadata: metadata,
+						}, nil) {
+							compactionStreamStopped = true
+						}
+					}
+				}
 				// Only the preview contributes to the decision. The stored history
 				// and untouched request don't include these unpersisted messages.
-				compacted = compactionbridge.Compact(ctx, request, budgetBefore, b.CompactionThreshold)
+				compactResult = compactionbridge.CompactWithHooks(ctx, request, budgetBefore, b.CompactionThreshold, hooks)
 			}
+		}
+		if compactionStreamStopped {
+			return
 		}
 		if err := ctx.Err(); err != nil {
 			yield(nil, contracts.ContextError("model request", err))
@@ -141,7 +172,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			delivered, _ = b.Steering.ConsumeForInvocation(sess.UserID(), sess.ID(), ic.InvocationID(), "main")
 			hitl.InjectSteeringIntoRequest(request, delivered)
 		}
-		if compacted || !slices.Equal(preview, delivered) {
+		if compactResult.Compacted || !slices.Equal(preview, delivered) {
 			normalized, canonical, err = b.prepare(request)
 			if err != nil {
 				yield(nil, err)
@@ -155,15 +186,53 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 			}
 		}
-		if compacted {
+		if compactResult.Compacted {
+			budgetAfter := estimate.BudgetUsed()
 			trace.SpanFromContext(ctx).SetAttributes(
 				attribute.Int("tuke.compaction.token_threshold", b.CompactionThreshold),
 				attribute.Int("tuke.compaction.budget_before_tokens", budgetBefore),
-				attribute.Int("tuke.compaction.budget_after_tokens", estimate.BudgetUsed()),
+				attribute.Int("tuke.compaction.budget_after_tokens", budgetAfter),
 			)
+			if stream && compactionAttemptID != "" {
+				metadata := compactionStatusMetadata(
+					compactionAttemptID,
+					contracts.CompactionStatusCompleted,
+					compactResult.EventID,
+					compactResult.SummaryText,
+					budgetBefore,
+					budgetAfter,
+					b.CompactionThreshold,
+					compactResult.EventCount,
+				)
+				if !yield(&model.LLMResponse{
+					Content:        &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{}},
+					Partial:        true,
+					CustomMetadata: metadata,
+				}, nil) {
+					return
+				}
+			}
 			// Re-arm the compaction gate if the final request is back under budget.
-			if estimate.BudgetUsed() < b.CompactionThreshold {
-				compactionbridge.Compact(ctx, request, estimate.BudgetUsed(), b.CompactionThreshold)
+			if budgetAfter < b.CompactionThreshold {
+				compactionbridge.Compact(ctx, request, budgetAfter, b.CompactionThreshold)
+			}
+		} else if compactResult.Started && stream && compactionAttemptID != "" {
+			metadata := compactionStatusMetadata(
+				compactionAttemptID,
+				contracts.CompactionStatusFailed,
+				"",
+				"",
+				budgetBefore,
+				0,
+				b.CompactionThreshold,
+				compactResult.EventCount,
+			)
+			if !yield(&model.LLMResponse{
+				Content:        &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{}},
+				Partial:        true,
+				CustomMetadata: metadata,
+			}, nil) {
+				return
 			}
 		}
 		canonical.RequestTimeout = b.RequestTimeout
@@ -1089,5 +1158,44 @@ func mapFinish(reason string) genai.FinishReason {
 		return genai.FinishReasonOther
 	default:
 		return genai.FinishReasonOther
+	}
+}
+
+func nextCompactionAttemptID(ic agent.InvocationContext) string {
+	seq := compactionAttemptSeq.Add(1)
+	if ic != nil && strings.TrimSpace(ic.InvocationID()) != "" {
+		return fmt.Sprintf("compaction:%s:%d", strings.TrimSpace(ic.InvocationID()), seq)
+	}
+	return fmt.Sprintf("compaction:%d", seq)
+}
+
+func compactionStatusMetadata(
+	attemptID, status, eventID, summaryText string,
+	budgetBefore, budgetAfter, threshold, eventCount int,
+) map[string]any {
+	payload := map[string]any{
+		"id":     attemptID,
+		"status": status,
+	}
+	if eventID != "" {
+		payload["event_id"] = eventID
+	}
+	if summaryText != "" {
+		payload["text"] = summaryText
+	}
+	if budgetBefore > 0 {
+		payload["budget_before"] = budgetBefore
+	}
+	if budgetAfter > 0 {
+		payload["budget_after"] = budgetAfter
+	}
+	if threshold > 0 {
+		payload["threshold"] = threshold
+	}
+	if eventCount > 0 {
+		payload["event_count"] = eventCount
+	}
+	return map[string]any{
+		contracts.CompactionStatusMetadataKey: payload,
 	}
 }

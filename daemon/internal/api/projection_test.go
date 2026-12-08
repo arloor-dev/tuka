@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
@@ -23,6 +25,109 @@ func TestIsCompactionEvent(t *testing.T) {
 		CompactedContent: genai.NewContentFromText("earlier turns", genai.RoleModel),
 	}
 	if !isCompactionEvent(compacted) {
-		t.Fatal("event with Actions.Compaction should be skipped")
+		t.Fatal("event with Actions.Compaction should be detected")
+	}
+}
+
+func TestProjectStoredCompactionAndDeduplicateRepair(t *testing.T) {
+	p := newProjector()
+	first := session.NewEvent(t.Context(), "compact-1")
+	first.ID = "ev-compact-1"
+	first.Author = "user"
+	first.Actions.Compaction = &session.EventCompaction{
+		StartTimestamp:   time.Unix(10, 0).UTC(),
+		EndTimestamp:     time.Unix(20, 0).UTC(),
+		CompactedContent: genai.NewContentFromText("## Handoff\nKept facts", genai.RoleModel),
+	}
+	view := p.project(first)
+	if view.Author != "system" || view.ID != "ev-compact-1" || view.Partial {
+		t.Fatalf("unexpected compaction view header: %+v", view)
+	}
+	if view.Usage != nil {
+		t.Fatalf("expected nil usage on compaction view, got %+v", view.Usage)
+	}
+	if len(view.Parts) != 1 || view.Parts[0].Type != "compaction" || view.Parts[0].Status != contracts.CompactionStatusCompleted || view.Parts[0].Text != "## Handoff\nKept facts" {
+		t.Fatalf("unexpected compaction parts: %+v", view.Parts)
+	}
+
+	// ADK's RepairAfterAppend writes a second compaction record with the same range.
+	repair := session.NewEvent(t.Context(), "compact-2")
+	repair.ID = "ev-compact-2"
+	repair.Author = "user"
+	repair.Actions.Compaction = &session.EventCompaction{
+		StartTimestamp:   time.Unix(10, 0).UTC(),
+		EndTimestamp:     time.Unix(20, 0).UTC(),
+		CompactedContent: genai.NewContentFromText("## Handoff\nKept facts", genai.RoleModel),
+	}
+	if dup := p.project(repair); len(dup.Parts) != 0 {
+		t.Fatalf("expected duplicate repair compaction event to be skipped, got %+v", dup)
+	}
+}
+
+func TestProjectLiveCompactionLifecycle(t *testing.T) {
+	p := newProjector()
+	start := session.NewEvent(t.Context(), "inv-1")
+	start.ID = "shared-adk-id"
+	start.Author = "tuka"
+	start.Partial = true
+	start.LLMResponse = model.LLMResponse{
+		CustomMetadata: map[string]any{
+			contracts.CompactionStatusMetadataKey: map[string]any{
+				"id":            "compaction:inv-1:1",
+				"status":        contracts.CompactionStatusCompacting,
+				"budget_before": 162000,
+				"threshold":     160000,
+				"event_count":   14,
+			},
+		},
+	}
+	startView := p.project(start)
+	if startView.Author != "system" || !startView.Partial || startView.ID != "compaction:inv-1:1" || startView.ResponseID != "compaction:inv-1:1" {
+		t.Fatalf("unexpected live compacting view: %+v", startView)
+	}
+	if len(startView.Parts) != 1 || startView.Parts[0].Type != "compaction" || startView.Parts[0].Status != contracts.CompactionStatusCompacting {
+		t.Fatalf("unexpected live compacting parts: %+v", startView.Parts)
+	}
+
+	done := session.NewEvent(t.Context(), "inv-1")
+	done.ID = "shared-adk-id"
+	done.Author = "tuka"
+	done.Partial = true
+	done.LLMResponse = model.LLMResponse{
+		CustomMetadata: map[string]any{
+			contracts.CompactionStatusMetadataKey: map[string]any{
+				"id":            "compaction:inv-1:1",
+				"status":        contracts.CompactionStatusCompleted,
+				"event_id":      "persisted-compact-id",
+				"text":          "summary text",
+				"budget_before": 162000,
+				"budget_after":  24000,
+				"threshold":     160000,
+				"event_count":   14,
+			},
+		},
+	}
+	doneView := p.project(done)
+	if doneView.Author != "system" || doneView.Partial || doneView.ID != "persisted-compact-id" || doneView.ResponseID != "compaction:inv-1:1" {
+		t.Fatalf("unexpected live completed view: %+v", doneView)
+	}
+	if len(doneView.Parts) != 1 || doneView.Parts[0].Status != contracts.CompactionStatusCompleted || doneView.Parts[0].Text != "summary text" {
+		t.Fatalf("unexpected live completed parts: %+v", doneView.Parts)
+	}
+	details, ok := doneView.Parts[0].Result.(map[string]any)
+	if !ok || details["budgetBefore"] != 162000 || details["budgetAfter"] != 24000 || details["eventCount"] != 14 {
+		t.Fatalf("unexpected live compaction details: %#v", doneView.Parts[0].Result)
+	}
+
+	// Subsequent model event in the same invocation still gets sequence 0.
+	answer := session.NewEvent(t.Context(), "inv-1")
+	answer.ID = "shared-adk-id"
+	answer.Author = "tuka"
+	answer.LLMResponse = model.LLMResponse{
+		Content: genai.NewContentFromText("hello", genai.RoleModel),
+	}
+	answerView := p.project(answer)
+	if answerView.ResponseID != "inv-1|||tuka:0" {
+		t.Fatalf("expected unaffected assistant responseId sequence, got %q", answerView.ResponseID)
 	}
 }

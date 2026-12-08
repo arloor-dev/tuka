@@ -67,6 +67,41 @@ pub struct HostedToolStatusItem {
     pub status: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactionStatusItem {
+    pub call_id: String,
+    pub status: String,
+    pub summary: String,
+    pub budget_before: Option<i32>,
+    pub budget_after: Option<i32>,
+    pub event_count: Option<u64>,
+}
+
+impl CompactionStatusItem {
+    pub fn from_part(part: &EventPart) -> Self {
+        let obj = part.result.as_ref().and_then(Value::as_object);
+        let read_i32 = |key: &str| {
+            obj.and_then(|map| map.get(key))
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0)
+                .and_then(|v| i32::try_from(v).ok())
+        };
+        let read_u64 = |key: &str| {
+            obj.and_then(|map| map.get(key))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+        };
+        Self {
+            call_id: part.call_id.clone(),
+            status: part.status.clone(),
+            summary: part.text.clone(),
+            budget_before: read_i32("budgetBefore"),
+            budget_after: read_i32("budgetAfter"),
+            event_count: read_u64("eventCount"),
+        }
+    }
+}
+
 /// Ordered content segment within a single model response (`DisplayTurn`),
 /// preserving interleaved `thinking` / `hosted_tool_status` / `tool_call` / `text`
 /// ordering emitted by the provider and daemon projector.
@@ -93,6 +128,7 @@ pub struct DisplayTurn {
     pub files: Vec<FileAttachmentView>,
     pub tool_calls: Vec<ToolCallItem>,
     pub hosted_tools: Vec<HostedToolStatusItem>,
+    pub compaction: Option<CompactionStatusItem>,
     /// Ordered segments within an assistant turn (single parsed representation for Markdown/thinking).
     pub segments: Vec<TurnSegment>,
     pub usage: Option<UsageView>,
@@ -114,6 +150,7 @@ impl DisplayTurn {
             files: Vec::new(),
             tool_calls: Vec::new(),
             hosted_tools: Vec::new(),
+            compaction: None,
             segments: Vec::new(),
             usage: event.usage.clone(),
             error: event.error.clone(),
@@ -154,6 +191,10 @@ impl DisplayTurn {
         self.segments
             .iter()
             .any(|seg| matches!(seg, TurnSegment::Thinking(doc) if !doc.raw_text().trim().is_empty()))
+    }
+
+    pub fn is_compaction(&self) -> bool {
+        self.compaction.is_some()
     }
 
     #[cfg(test)]
@@ -338,6 +379,11 @@ impl SessionViewModel {
         for turn in self.turns.iter().rev() {
             if turn.is_user() {
                 break;
+            }
+            if let Some(comp) = &turn.compaction {
+                if comp.status == "compacting" {
+                    return "正在压缩上下文…".into();
+                }
             }
             if let Some(tc) = turn.tool_calls.iter().rev().find(|c| !c.completed) {
                 if tc.name == "ask_user" {
@@ -543,6 +589,9 @@ impl SessionViewModel {
                         }
                     }
                 }
+                "compaction" => {
+                    canonical.compaction = Some(CompactionStatusItem::from_part(part));
+                }
                 _ => {}
             }
         }
@@ -581,6 +630,7 @@ impl SessionViewModel {
             || !canonical.files.is_empty()
             || !canonical.tool_calls.is_empty()
             || !canonical.hosted_tools.is_empty()
+            || canonical.compaction.is_some()
             || canonical.error.is_some();
 
         if has_visible {
@@ -762,6 +812,9 @@ fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
                             .push(TurnSegment::HostedTools(prev_len..prev_len + 1));
                     }
                 }
+            }
+            "compaction" => {
+                turn.compaction = Some(CompactionStatusItem::from_part(part));
             }
             "tool_call" => {
                 let tool_idx = turn.tool_calls.len();
@@ -1793,5 +1846,62 @@ mod tests {
             &vm.turns[0].segments[2],
             TurnSegment::Text(doc) if doc.raw_text() == "最终对比结果如下。"
         ));
+    }
+
+    #[test]
+    fn live_compaction_replaces_in_place_and_updates_active_status() {
+        let mut vm = SessionViewModel::default();
+        vm.running = true;
+        vm.apply_event(&make_event(
+            "compaction:inv1:1",
+            "compaction:inv1:1",
+            "inv1",
+            "system",
+            true,
+            false,
+            vec![EventPart {
+                part_type: "compaction".into(),
+                call_id: "compaction:inv1:1".into(),
+                status: "compacting".into(),
+                result: Some(serde_json::json!({"budgetBefore": 162000, "eventCount": 14})),
+                ..text_part("")
+            }],
+        ));
+        assert_eq!(vm.turns.len(), 1);
+        assert_eq!(vm.active_status_label(), "正在压缩上下文…");
+        assert_eq!(
+            vm.turns[0].compaction.as_ref().map(|c| c.status.as_str()),
+            Some("compacting")
+        );
+
+        vm.apply_event(&make_event(
+            "persisted-compact-id",
+            "compaction:inv1:1",
+            "inv1",
+            "system",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "compaction".into(),
+                call_id: "compaction:inv1:1".into(),
+                status: "completed".into(),
+                text: "summary handoff".into(),
+                result: Some(serde_json::json!({
+                    "budgetBefore": 162000,
+                    "budgetAfter": 24000,
+                    "eventCount": 14
+                })),
+                ..text_part("")
+            }],
+        ));
+        assert_eq!(vm.turns.len(), 1);
+        assert!(!vm.turns[0].partial);
+        assert_eq!(vm.turns[0].event_id, "persisted-compact-id");
+        let comp = vm.turns[0].compaction.as_ref().expect("compaction status");
+        assert_eq!(comp.status, "completed");
+        assert_eq!(comp.summary, "summary handoff");
+        assert_eq!(comp.budget_before, Some(162000));
+        assert_eq!(comp.budget_after, Some(24000));
+        assert_eq!(comp.event_count, Some(14));
     }
 }

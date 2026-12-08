@@ -1110,7 +1110,7 @@ func (s *Server) findInvocationUserEvent(userID, sessionID, invocationID string)
 	events := resp.Session.Events()
 	for i := events.Len() - 1; i >= 0; i-- {
 		ev := events.At(i)
-		if ev != nil && ev.Author == "user" && ev.InvocationID == invocationID {
+		if ev != nil && ev.Author == "user" && !isCompactionEvent(ev) && ev.InvocationID == invocationID {
 			return ev
 		}
 	}

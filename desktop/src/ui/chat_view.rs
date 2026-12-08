@@ -158,6 +158,7 @@ struct ActivitySegmentRef {
 enum TimelineItem {
     Activity(Vec<ActivitySegmentRef>),
     Thinking(Vec<ActivitySegmentRef>),
+    Compaction(usize),
     UserTurn(usize),
     AssistantBody {
         turn_idx: usize,
@@ -209,8 +210,16 @@ fn timeline_items(turns: &[DisplayTurn]) -> Vec<TimelineItem> {
             has_usage = false;
             continue;
         }
+        if turn.is_compaction() {
+            flush_activity_segments(&mut items, &mut pending, turns);
+            items.push(TimelineItem::Compaction(idx));
+            continue;
+        }
         has_usage |= turn.usage.as_ref().is_some_and(UsageView::has_tokens);
-        let group_end = turns.get(idx + 1).is_none_or(DisplayTurn::is_user);
+        let group_end = turns[idx + 1..]
+            .iter()
+            .find(|next| !next.is_compaction())
+            .is_none_or(DisplayTurn::is_user);
         let last_seg_idx = turn.segments.len().checked_sub(1);
         let last_text_seg_idx = turn.segments.iter().rposition(
             |seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().trim().is_empty()),
@@ -288,7 +297,7 @@ fn timeline_assistant_headers(items: &[TimelineItem]) -> Vec<bool> {
                 flags.push(false);
                 show_header = true;
             }
-            TimelineItem::UsageFooter(_) => {
+            TimelineItem::Compaction(_) | TimelineItem::UsageFooter(_) => {
                 flags.push(false);
             }
             _ => {
@@ -500,6 +509,8 @@ pub fn render_chat_timeline(
     for (idx, turn) in vm.turns.iter().enumerate() {
         if turn.is_user() {
             group_usage = UsageView::default();
+        } else if turn.is_compaction() {
+            continue;
         } else if let Some(u) = &turn.usage {
             group_usage.input_tokens += u.input_tokens;
             group_usage.output_tokens += u.output_tokens;
@@ -512,7 +523,11 @@ pub fn render_chat_timeline(
             group_usage.provider_window_tokens = u.provider_window_tokens;
         }
         if !turn.is_user()
-            && vm.turns.get(idx + 1).is_none_or(DisplayTurn::is_user)
+            && !turn.is_compaction()
+            && vm.turns[idx + 1..]
+                .iter()
+                .find(|next| !next.is_compaction())
+                .is_none_or(DisplayTurn::is_user)
             && group_usage.has_tokens()
         {
             usage_by_turn[idx] = Some(group_usage.clone());
@@ -599,6 +614,19 @@ pub fn render_chat_timeline(
                 }
                 list = list.child(group);
             }
+            TimelineItem::Compaction(idx) => {
+                let idx = *idx;
+                let turn = &vm.turns[idx];
+                list = list.child(render_compaction_notice(
+                    &vm.session_id,
+                    idx,
+                    turn,
+                    callbacks.running,
+                    expanded_tools,
+                    callbacks,
+                    cx,
+                ));
+            }
             TimelineItem::UserTurn(idx) => {
                 let idx = *idx;
                 let turn = &vm.turns[idx];
@@ -682,6 +710,165 @@ pub fn render_chat_timeline(
         }
     }
     list.into_any_element()
+}
+
+fn compaction_detail_label(comp: &crate::state::session_vm::CompactionStatusItem) -> Option<String> {
+    if let (Some(before), Some(after)) = (comp.budget_before, comp.budget_after) {
+        return Some(format!(
+            "{} → {}",
+            format_compact_tokens(before),
+            format_compact_tokens(after)
+        ));
+    }
+    if let Some(before) = comp.budget_before {
+        return Some(format!("预计 {}", format_compact_tokens(before)));
+    }
+    comp.event_count.map(|n| format!("{n} 条历史"))
+}
+
+fn render_compaction_notice(
+    session_id: &str,
+    turn_idx: usize,
+    turn: &DisplayTurn,
+    running: bool,
+    expanded_tools: &HashSet<String>,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let Some(comp) = &turn.compaction else {
+        return div().into_any_element();
+    };
+    let theme = cx.theme();
+    let is_compacting = comp.status == "compacting" && running;
+    let is_stopped = comp.status == "compacting" && !running;
+    let is_failed = comp.status == "failed";
+    let has_summary = !comp.summary.trim().is_empty();
+    let toggle_key = format!("compaction:{session_id}:{turn_idx}");
+    let is_open = has_summary && expanded_tools.contains(&toggle_key);
+
+    let title = if is_compacting {
+        "正在压缩上下文…"
+    } else if is_stopped {
+        "上下文压缩已停止"
+    } else if is_failed {
+        "上下文压缩失败，继续使用完整上下文"
+    } else {
+        "已压缩上下文"
+    };
+    let detail = compaction_detail_label(comp);
+    let full_label = match &detail {
+        Some(extra) => format!("{title} · {extra}"),
+        None => title.to_string(),
+    };
+
+    let (pill_bg, pill_border, text_color) = if is_compacting {
+        (
+            theme.primary.opacity(0.08),
+            theme.primary.opacity(0.28),
+            theme.primary,
+        )
+    } else if is_failed {
+        (
+            theme.warning.opacity(0.10),
+            theme.warning.opacity(0.32),
+            theme.warning,
+        )
+    } else {
+        (
+            theme.secondary.opacity(0.75),
+            theme.border.opacity(0.85),
+            theme.muted_foreground,
+        )
+    };
+
+    let icon_el: AnyElement = if is_compacting {
+        Spinner::new().xsmall().into_any_element()
+    } else if is_stopped {
+        Icon::new(IconName::Square)
+            .xsmall()
+            .text_color(theme.muted_foreground)
+            .into_any_element()
+    } else if is_failed {
+        Icon::new(IconName::CircleAlert)
+            .xsmall()
+            .text_color(theme.warning)
+            .into_any_element()
+    } else {
+        Icon::new(IconName::Layers)
+            .xsmall()
+            .text_color(theme.muted_foreground)
+            .into_any_element()
+    };
+
+    let mut pill = h_flex()
+        .id(named_id(format!("turn:{turn_idx}:{}:compaction", turn.key)))
+        .role(Role::Status)
+        .aria_label(full_label.clone())
+        .items_center()
+        .gap_1p5()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .bg(pill_bg)
+        .border_1()
+        .border_color(pill_border)
+        .text_xs()
+        .text_color(text_color)
+        .child(icon_el)
+        .child(full_label);
+
+    if has_summary {
+        let cb = callbacks.on_toggle_tool.clone();
+        let key_for_click = toggle_key.clone();
+        pill = pill
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.88))
+            .child(
+                Icon::new(if is_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall()
+                .text_color(theme.muted_foreground),
+            )
+            .on_click(move |_, _, cx| cb(key_for_click.clone(), cx));
+    }
+
+    let mut container = v_flex().w_full().min_w_0().gap_2().py_1().child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_3()
+            .child(div().h(px(1.)).flex_1().bg(theme.border.opacity(0.6)))
+            .child(pill)
+            .child(div().h(px(1.)).flex_1().bg(theme.border.opacity(0.6))),
+    );
+
+    if is_open {
+        container = container.child(
+            div()
+                .id(named_id(format!(
+                    "turn:{turn_idx}:{}:compaction:summary",
+                    turn.key
+                )))
+                .w_full()
+                .max_h(px(260.))
+                .restrict_scroll_to_axis()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border.opacity(0.7))
+                .bg(theme.secondary.opacity(0.45))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(comp.summary.clone())
+                .overflow_y_scrollbar(),
+        );
+    }
+
+    container.into_any_element()
 }
 
 pub fn render_empty_workbench(
@@ -4655,5 +4842,29 @@ mod tests {
             format_short_url(url),
             "xiaohongshu.com/explore/6b0e45720000000001f01f…"
         );
+    }
+
+    #[test]
+    fn compaction_turn_stays_standalone_and_preserves_assistant_header() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"继续"}]},
+            {"id":"c1","invocationId":"inv1","author":"system","parts":[
+                {"type":"compaction","callId":"c1","status":"completed","text":"handoff summary"}
+            ]},
+            {"id":"a1","invocationId":"inv1","author":"assistant","parts":[
+                {"type":"text","text":"好的，接着做"}
+            ],"usage":{"totalTokens":800}}
+        ]));
+        let items = timeline_items(&vm.turns);
+        assert_eq!(
+            items,
+            vec![
+                TimelineItem::UserTurn(0),
+                TimelineItem::Compaction(1),
+                body(2, 0, true, false, true),
+            ]
+        );
+        assert_eq!(timeline_assistant_headers(&items), vec![false, false, true]);
     }
 }

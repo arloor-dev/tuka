@@ -2057,6 +2057,121 @@
   height: 12px;
 }
 
+.agent-compaction-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0;
+  width: 100%;
+}
+
+.agent-compaction-notice.is-inline {
+  margin: 2px 0;
+}
+
+.agent-compaction-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.agent-compaction-line {
+  flex: 1;
+  height: 1px;
+  background: #e6e4ef;
+}
+
+.agent-compaction-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #e2dff0;
+  background: #faf9fe;
+  color: #6a677e;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.agent-compaction-pill.is-interactive {
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.agent-compaction-pill.is-interactive:hover {
+  background: #f2f0fb;
+  border-color: #d2cceb;
+}
+
+.agent-compaction-notice.is-compacting .agent-compaction-pill {
+  border-color: #d4cdf4;
+  background: #f5f3ff;
+  color: #6252c4;
+}
+
+.agent-compaction-notice.is-completed .agent-compaction-pill {
+  border-color: #dce8df;
+  background: #f7fbf8;
+  color: #536b5b;
+}
+
+.agent-compaction-notice.is-failed .agent-compaction-pill {
+  border-color: #f0d8dc;
+  background: #fff8f9;
+  color: #8d4b55;
+}
+
+.agent-compaction-icon,
+.agent-compaction-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.agent-compaction-icon svg,
+.agent-compaction-chevron svg {
+  width: 13px;
+  height: 13px;
+}
+
+.agent-compaction-spin {
+  animation: agent-compaction-rotate 1.1s linear infinite;
+}
+
+@keyframes agent-compaction-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.agent-compaction-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-compaction-summary {
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #e6e4ef;
+  background: #faf9fe;
+  color: #5e5c70;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .agent-execution-group {
   overflow: hidden;
   border: 1px solid #e2dff0;

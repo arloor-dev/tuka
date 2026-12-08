@@ -1513,6 +1513,7 @@ private fun AgentChatContent(
                                 item is AgentTimelineItem.ActivityGroup -> if (item.isFirstInAssistantTurn) SpacingMd else 6.dp
                                 item is AgentTimelineItem.ThinkingGroup -> if (item.isFirstInAssistantTurn) SpacingMd else 6.dp
                                 item is AgentTimelineItem.AssistantMessage -> if (item.isFirstInAssistantTurn) SpacingMd else 6.dp
+                                item is AgentTimelineItem.Compaction -> SpacingSm
                                 else -> SpacingSm
                             }
                             Box(modifier = Modifier.fillMaxWidth().padding(top = topPadding)) {
@@ -1582,6 +1583,16 @@ private fun AgentChatContent(
                                                 viewedImages = ImageViewerSelection(listOf(image), 0)
                                             },
                                             onFileOpen = onOpenFile,
+                                        )
+                                    }
+                                    is AgentTimelineItem.Compaction -> {
+                                        CompactionStatusItem(
+                                            item = item,
+                                            sessionRunning = uiState.running,
+                                            expanded = expandedSections[item.key] == true,
+                                            onToggle = {
+                                                expandedSections[item.key] = !(expandedSections[item.key] == true)
+                                            },
                                         )
                                     }
                                 }
@@ -3345,6 +3356,145 @@ private fun HostedToolStatusPart(part: AgentPart) {
                 color = accent,
                 strokeWidth = 1.5.dp,
             )
+        }
+    }
+}
+
+@Composable
+private fun CompactionStatusItem(
+    item: AgentTimelineItem.Compaction,
+    sessionRunning: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val part = item.part
+    val normalizedStatus = part.status?.trim()?.lowercase().orEmpty().ifEmpty { "completed" }
+    val isCompacting = normalizedStatus == "compacting" && sessionRunning
+    val isStopped = normalizedStatus == "compacting" && !sessionRunning
+    val isFailed = normalizedStatus == "failed"
+    val summary = part.text?.trim().orEmpty()
+    val canExpand = summary.isNotEmpty()
+    val detail = remember(part.result) { formatCompactionDetail(part) }
+
+    val baseLabel = when {
+        isCompacting -> "正在压缩上下文…"
+        isStopped -> "上下文压缩已停止"
+        isFailed -> "上下文压缩失败，继续使用完整上下文"
+        else -> "已压缩上下文"
+    }
+    val fullLabel = if (detail != null) "$baseLabel · $detail" else baseLabel
+
+    val accent = when {
+        isCompacting -> Primary
+        isFailed -> Danger
+        isStopped -> TextSubtle
+        else -> Color(0xFF4F8060)
+    }
+    val pillBg = when {
+        isCompacting -> Primary.copy(alpha = 0.08f)
+        isFailed -> Danger.copy(alpha = 0.08f)
+        else -> Card
+    }
+    val pillBorder = when {
+        isCompacting -> Primary.copy(alpha = 0.28f)
+        isFailed -> Danger.copy(alpha = 0.28f)
+        else -> Border
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(1.dp)
+                    .background(Border),
+            )
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(pillBg)
+                    .border(1.dp, pillBorder, CircleShape)
+                    .let { if (canExpand) it.clickable(onClick = onToggle) else it }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                when {
+                    isCompacting -> CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        color = accent,
+                        strokeWidth = 1.5.dp,
+                    )
+                    isFailed -> Icon(
+                        imageVector = Icons.Default.WarningAmber,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    isStopped -> Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    else -> Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+                Text(
+                    text = fullLabel,
+                    style = ChatMetaTextStyle,
+                    color = if (isCompacting || isFailed) accent else TextSubtle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (canExpand) {
+                    Icon(
+                        imageVector = if (expanded) {
+                            Icons.Default.KeyboardArrowDown
+                        } else {
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight
+                        },
+                        contentDescription = if (expanded) "收起摘要" else "展开摘要",
+                        tint = TextSubtle,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(1.dp)
+                    .background(Border),
+            )
+        }
+        if (expanded && canExpand) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Card)
+                    .border(1.dp, Border, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                SelectionContainer {
+                    Text(
+                        text = summary,
+                        style = ChatMetaTextStyle,
+                        color = TextSubtle,
+                    )
+                }
+            }
         }
     }
 }

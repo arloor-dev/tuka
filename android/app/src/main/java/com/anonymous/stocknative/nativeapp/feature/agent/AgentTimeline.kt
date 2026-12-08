@@ -53,6 +53,14 @@ internal sealed interface AgentTimelineItem {
         val aggregatedUsage: AgentUsage?,
         val isFirstInAssistantTurn: Boolean,
     ) : AgentTimelineItem
+
+    data class Compaction(
+        override val key: String,
+        val eventIndex: Int,
+        val event: AgentEvent,
+        val part: AgentPart,
+        val isTailItem: Boolean,
+    ) : AgentTimelineItem
 }
 
 internal sealed interface ActivityStep {
@@ -371,6 +379,29 @@ internal fun buildAgentTimeline(
             return@forEachIndexed
         }
 
+        val compactionPart = event.parts.firstOrNull { it.isCompaction }
+        if (compactionPart != null) {
+            flushPending(isTailGroup = false)
+            val isTailOfConversation = eventIndex == events.lastIndex
+            val isGroupEnd = isTailOfConversation || events[eventIndex + 1].isUser
+            if (isGroupEnd && (!isTailOfConversation || !running) && !event.partial && groupUsage.hasAnyTokens()) {
+                val lastItem = items.lastOrNull()
+                if (lastItem is AgentTimelineItem.AssistantMessage && lastItem.aggregatedUsage == null) {
+                    items[items.lastIndex] = lastItem.copy(aggregatedUsage = groupUsage)
+                } else if (lastItem is AgentTimelineItem.ActivityGroup && lastItem.trailingUsage == null) {
+                    items[items.lastIndex] = lastItem.copy(trailingUsage = groupUsage)
+                }
+            }
+            items += AgentTimelineItem.Compaction(
+                key = "compaction:${event.stableId}",
+                eventIndex = eventIndex,
+                event = event,
+                part = compactionPart,
+                isTailItem = isTailOfConversation,
+            )
+            return@forEachIndexed
+        }
+
         groupUsage = addUsage(groupUsage, event.usage)
 
         // 收集当前事件的思考、托管工具和工具调用步骤
@@ -456,4 +487,22 @@ internal fun buildAgentTimeline(
     }
 
     return items
+}
+
+internal fun formatCompactionDetail(part: AgentPart): String? {
+    val obj = part.result.asObject() ?: return null
+    val before = (obj["budgetBefore"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+    val after = (obj["budgetAfter"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+    val eventCount = (obj["eventCount"] as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }
+    fun formatCount(value: Int): String = when {
+        value >= 1_000_000 -> "%.2f".format(value / 1_000_000.0).trimEnd('0').trimEnd('.') + "M"
+        value >= 1_000 -> "%.1f".format(value / 1_000.0).removeSuffix(".0") + "k"
+        else -> value.toString()
+    }
+    return when {
+        before != null && after != null -> "${formatCount(before)} → ${formatCount(after)}"
+        before != null -> "预计 ${formatCount(before)}"
+        eventCount != null -> "$eventCount 条历史"
+        else -> null
+    }
 }

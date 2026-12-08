@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -21,6 +22,22 @@ import (
 
 // Keep in sync with compactionctx.maxFailuresPerInvocation in ADK v2.8.
 const adkCompactionFailureLimit = 3
+
+// Hooks observes local compaction execution. OnStart fires only after ADK has
+// selected a non-empty compactable window and is about to invoke the summarizer.
+type Hooks struct {
+	OnStart func(eventCount int)
+}
+
+// Result reports the outcome of one local compaction check.
+type Result struct {
+	Compacted   bool
+	Started     bool
+	EventCount  int
+	EventID     string
+	SummaryText string
+	Err         error
+}
 
 // RunnerConfig keeps stored summaries enabled but prevents ADK from triggering
 // on billing usage before the actual prompt has been assembled.
@@ -37,39 +54,60 @@ func RunnerConfig(cfg *compaction.Config) *compaction.Config {
 // selection, persistence and concurrent-write checks to ADK. Never replace a
 // request if its contents were changed by an unfamiliar preprocessor.
 func Compact(ctx context.Context, req *model.LLMRequest, budgetUsed, threshold int) bool {
+	return CompactWithHooks(ctx, req, budgetUsed, threshold, Hooks{}).Compacted
+}
+
+// CompactWithHooks runs local compaction like Compact while reporting lifecycle
+// hooks and the stored summary details for live UI status notifications.
+func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, threshold int, hooks Hooks) Result {
 	ic, ok := ctx.(agent.InvocationContext)
 	if !ok || ic.Session() == nil || ctx.Err() != nil {
-		return false
+		return Result{}
 	}
 	rt := compactionctx.FromContext(ctx)
 	if !rt.Enabled() || rt.Config().TokenThreshold != math.MaxInt {
-		return false
+		return Result{}
 	}
 	gate := rt.GateFor("tuka-current-prompt:"+ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
 	if budgetUsed < threshold {
 		gate.Recovered()
-		return false
+		return Result{}
 	}
 	if !gate.AllowAt() {
-		return false
+		return Result{}
 	}
 	var original model.LLMRequest
 	for _, err := range llminternal.ContentsRequestProcessor(ic, &original, nil) {
 		if err != nil {
-			return false
+			return Result{}
 		}
 	}
 	suffix, ok := appendedContents(original.Contents, req.Contents)
 	if !ok {
-		return false
+		return Result{}
 	}
 
+	var result Result
 	// The threshold was already checked above. Use a short-lived runtime to
 	// enter the native compaction procedure without exposing its usage-based
 	// threshold or progress gate to the rest of the invocation.
 	forced := *rt.Config()
 	forced.TokenThreshold = 1
-	forced.Summarizer = tracedSummarizer{Summarizer: forced.Summarizer, threshold: threshold, budgetUsed: budgetUsed}
+	forced.Summarizer = tracedSummarizer{
+		Summarizer: forced.Summarizer,
+		threshold:  threshold,
+		budgetUsed: budgetUsed,
+		onStart: func(eventCount int) {
+			result.Started = true
+			result.EventCount = eventCount
+			if hooks.OnStart != nil {
+				hooks.OnStart(eventCount)
+			}
+		},
+		onError: func(err error) {
+			result.Err = err
+		},
+	}
 	attempt := compactionctx.New(&forced, rt.SessionService())
 	attemptGate := attempt.GateFor(ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
 	// The processor degrades failures instead of yielding them. Leave one
@@ -82,21 +120,27 @@ func Compact(ctx context.Context, req *model.LLMRequest, budgetUsed, threshold i
 	for _, err := range llminternal.CompactionRequestProcessor(attemptCtx, nil, nil) {
 		if err != nil {
 			gate.Failed()
-			return false
+			if result.Err == nil {
+				result.Err = err
+			}
+			return result
 		}
 	}
 	if !attempt.AlreadyCompacted() {
 		if !attemptGate.AllowAt() {
 			gate.Failed()
 		}
-		return false
+		return result
 	}
 	rt.MarkCompacted()
 	gate.RecordAt(budgetUsed)
 	var compacted model.LLMRequest
 	for _, err := range llminternal.ContentsRequestProcessor(ic, &compacted, nil) {
 		if err != nil {
-			return false
+			if result.Err == nil {
+				result.Err = err
+			}
+			return result
 		}
 	}
 	req.Contents = compacted.Contents
@@ -109,7 +153,39 @@ func Compact(ctx context.Context, req *model.LLMRequest, budgetUsed, threshold i
 		}
 		req.Contents = append(req.Contents, suffix...)
 	}
-	return true
+	result.Compacted = true
+	if latest := latestCompactionEvent(ic.Session()); latest != nil {
+		result.EventID = latest.ID
+		result.SummaryText = compactionSummaryText(latest.Actions.Compaction)
+	}
+	return result
+}
+
+func latestCompactionEvent(sess session.Session) *session.Event {
+	if sess == nil || sess.Events() == nil {
+		return nil
+	}
+	events := sess.Events()
+	for i := events.Len() - 1; i >= 0; i-- {
+		ev := events.At(i)
+		if ev != nil && ev.Actions.Compaction != nil {
+			return ev
+		}
+	}
+	return nil
+}
+
+func compactionSummaryText(comp *session.EventCompaction) string {
+	if comp == nil || comp.CompactedContent == nil {
+		return ""
+	}
+	var parts []string
+	for _, part := range comp.CompactedContent.Parts {
+		if part != nil && !part.Thought && strings.TrimSpace(part.Text) != "" {
+			parts = append(parts, strings.TrimSpace(part.Text))
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // BeforeModel may append prompt material. Preserve only append-only changes;
@@ -137,9 +213,14 @@ func appendedContents(original, outgoing []*genai.Content) ([]*genai.Content, bo
 type tracedSummarizer struct {
 	compaction.Summarizer
 	threshold, budgetUsed int
+	onStart               func(eventCount int)
+	onError               func(err error)
 }
 
 func (s tracedSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	if s.onStart != nil {
+		s.onStart(len(events))
+	}
 	span := trace.SpanFromContext(ctx)
 	span.SetAttributes(
 		attribute.Int("gen_ai.compaction.token_threshold", s.threshold),
@@ -151,7 +232,11 @@ func (s tracedSummarizer) SummarizeEvents(ctx context.Context, events []*session
 		}
 		span.SetAttributes(attribute.String("gen_ai.compaction.summarizer_type", typ.Name()))
 	}
-	return s.Summarizer.SummarizeEvents(ctx, events)
+	res, err := s.Summarizer.SummarizeEvents(ctx, events)
+	if err != nil && s.onError != nil {
+		s.onError(err)
+	}
+	return res, err
 }
 
 func (s tracedSummarizer) GetGoogleLLMVariant() genai.Backend {

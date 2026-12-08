@@ -276,3 +276,103 @@ func TestRunnerCompactionStopsAfterThreeFailuresAndResetsNextTurn(t *testing.T) 
 		t.Fatalf("attempts by tool round = %v, want %v", attemptsByRound, want)
 	}
 }
+
+func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		summaryErr error
+		wantEnd    string
+	}{
+		{name: "completed", wantEnd: contracts.CompactionStatusCompleted},
+		{name: "failed", summaryErr: errors.New("summarizer down"), wantEnd: contracts.CompactionStatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			backend := &recordingBackend{events: []tukemodel.StreamEvent{
+				{Type: tukemodel.EventTextStart},
+				{Type: tukemodel.EventTextDelta, Delta: "answer"},
+				{Type: tukemodel.EventResponseDone, Model: "fixture-v1", Finish: &tukemodel.Finish{Reason: "stop"}},
+			}}
+			b := &Bridge{
+				Backend:             backend,
+				DefaultModel:        "fixture-model",
+				ContextEstimator:    &contextusage.Estimator{},
+				CompactionThreshold: 1200,
+			}
+			root, err := agentapp.New(agentapp.Config{Name: "testagent", Model: b, Instruction: "keep instructions"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := session.InMemoryService()
+			created, err := store.Create(ctx, &session.CreateRequest{AppName: "testapp", UserID: "user", SessionID: "session-" + tc.name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, ev := range []*session.Event{
+				{ID: "u1", InvocationID: "t1", Author: "user", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("older "+strings.Repeat("material ", 1500), genai.RoleUser)}},
+				{ID: "a1", InvocationID: "t1", Author: "testagent", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("old answer", genai.RoleModel)}},
+				{ID: "u2", InvocationID: "t2", Author: "user", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("recent q", genai.RoleUser)}},
+				{ID: "a2", InvocationID: "t2", Author: "testagent", LLMResponse: adkmodel.LLMResponse{Content: genai.NewContentFromText("recent a", genai.RoleModel)}},
+			} {
+				ev.Timestamp = time.Unix(int64(i+1), 0)
+				if err := store.AppendEvent(ctx, created.Session, ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			summarizer := &recordingSummarizer{err: tc.summaryErr}
+			run, err := runner.New(runner.Config{
+				AppName: "testapp", Agent: root, SessionService: store,
+				Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: b.CompactionThreshold, EventRetentionSize: 2, Summarizer: summarizer}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var statuses []map[string]any
+			var sawAnswer bool
+			for ev, err := range run.Run(ctx, "user", "session-"+tc.name, genai.NewContentFromText("now", genai.RoleUser), agent.RunConfig{
+				StreamingMode: agent.StreamingModeSSE,
+			}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if raw, ok := ev.CustomMetadata[contracts.CompactionStatusMetadataKey].(map[string]any); ok {
+					if sawAnswer {
+						t.Fatalf("compaction status arrived after model answer: %#v", raw)
+					}
+					statuses = append(statuses, raw)
+					continue
+				}
+				if ev.Content != nil && len(ev.Content.Parts) > 0 && ev.Content.Parts[0].Text == "answer" {
+					sawAnswer = true
+				}
+			}
+			if !sawAnswer {
+				t.Fatal("expected streamed model answer")
+			}
+			if len(statuses) != 2 {
+				t.Fatalf("expected 2 compaction status updates (compacting + %s), got %d: %#v", tc.wantEnd, len(statuses), statuses)
+			}
+			if statuses[0]["status"] != contracts.CompactionStatusCompacting {
+				t.Fatalf("first status = %v, want %q", statuses[0]["status"], contracts.CompactionStatusCompacting)
+			}
+			if statuses[1]["status"] != tc.wantEnd {
+				t.Fatalf("second status = %v, want %q", statuses[1]["status"], tc.wantEnd)
+			}
+			if statuses[0]["id"] == "" || statuses[0]["id"] != statuses[1]["id"] {
+				t.Fatalf("mismatched compaction attempt ids: %#v vs %#v", statuses[0]["id"], statuses[1]["id"])
+			}
+			if tc.wantEnd == contracts.CompactionStatusCompleted {
+				if statuses[1]["text"] != "compacted history" {
+					t.Fatalf("completed summary text = %q, want %q", statuses[1]["text"], "compacted history")
+				}
+				if before, _ := statuses[1]["budget_before"].(int); before <= 0 {
+					t.Fatalf("expected positive budget_before, got %#v", statuses[1]["budget_before"])
+				}
+				if after, _ := statuses[1]["budget_after"].(int); after <= 0 {
+					t.Fatalf("expected positive budget_after, got %#v", statuses[1]["budget_after"])
+				}
+			}
+		})
+	}
+}

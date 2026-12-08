@@ -28,6 +28,19 @@ const HostedToolStatusesMetadataKey = "tuke.hosted_tool.statuses"
 // model responses when diagnostics are requested and returned.
 const PromptCacheDiagnosticsMetadataKey = "tuke.prompt_cache.diagnostics"
 
+// CompactionStatusMetadataKey carries a display-only local context compaction
+// lifecycle update ("compacting" -> "completed" / "failed") through ADK
+// partial events. SessionService does not persist these partial previews;
+// persisted ADK compaction events (Actions.Compaction) provide the durable
+// completed record on session reload.
+const CompactionStatusMetadataKey = "tuke.compaction.status"
+
+const (
+	CompactionStatusCompacting = "compacting"
+	CompactionStatusCompleted  = "completed"
+	CompactionStatusFailed     = "failed"
+)
+
 // LLMCallDiagnostics carries non-fatal provider protocol anomalies observed
 // while decoding one model call. Keys are stable, low-cardinality anomaly
 // codes suitable for logs, spans, and metrics.

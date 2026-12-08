@@ -137,7 +137,8 @@ export type AgentPartType =
   | "thinking"
   | "tool_call"
   | "tool_result"
-  | "hosted_tool_status";
+  | "hosted_tool_status"
+  | "compaction";
 
 export interface AgentPart {
   type: AgentPartType;
@@ -631,7 +632,8 @@ export function normalizePart(value: unknown): AgentPart | null {
     explicitType === "thinking" ||
     explicitType === "tool_call" ||
     explicitType === "tool_result" ||
-    explicitType === "hosted_tool_status"
+    explicitType === "hosted_tool_status" ||
+    explicitType === "compaction"
   ) {
     return {
       type: explicitType,
@@ -2489,6 +2491,131 @@ export const HostedToolStatusPart = memo(function HostedToolStatusPart({
   );
 });
 
+function formatCompactTokenCount(value: number): string {
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  }
+  if (value >= 1000) {
+    return `${(value / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return `${value}`;
+}
+
+function readCompactionDetail(part: AgentPart): string | null {
+  const result = asRecord(part.result);
+  if (!result) return null;
+  const before =
+    typeof result.budgetBefore === "number" && result.budgetBefore > 0
+      ? result.budgetBefore
+      : null;
+  const after =
+    typeof result.budgetAfter === "number" && result.budgetAfter > 0
+      ? result.budgetAfter
+      : null;
+  const eventCount =
+    typeof result.eventCount === "number" && result.eventCount > 0
+      ? result.eventCount
+      : null;
+  if (before && after) {
+    return `${formatCompactTokenCount(before)} → ${formatCompactTokenCount(after)}`;
+  }
+  if (before) {
+    return `预计 ${formatCompactTokenCount(before)}`;
+  }
+  if (eventCount) {
+    return `${eventCount} 条历史`;
+  }
+  return null;
+}
+
+export const CompactionStatusBanner = memo(function CompactionStatusBanner({
+  part,
+  sessionRunning,
+  inline = false,
+}: {
+  part: AgentPart;
+  sessionRunning: boolean;
+  inline?: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const status = (part.status || "completed").trim().toLowerCase();
+  const isCompacting = status === "compacting" && sessionRunning;
+  const isStopped = status === "compacting" && !sessionRunning;
+  const isFailed = status === "failed";
+  const summary = part.text?.trim() || "";
+  const canExpand = summary.length > 0;
+  const detail = readCompactionDetail(part);
+
+  const label = isCompacting
+    ? "正在压缩上下文…"
+    : isStopped
+      ? "上下文压缩已停止"
+      : isFailed
+        ? "上下文压缩失败，继续使用完整上下文"
+        : "已压缩上下文";
+  const fullLabel = detail ? `${label} · ${detail}` : label;
+  const stateClass = isCompacting
+    ? "is-compacting"
+    : isFailed
+      ? "is-failed"
+      : isStopped
+        ? "is-stopped"
+        : "is-completed";
+
+  const icon = isCompacting ? (
+    <ArrowPathIcon className="agent-compaction-spin" />
+  ) : isStopped ? (
+    <StopIcon />
+  ) : isFailed ? (
+    <ExclamationTriangleIcon />
+  ) : (
+    <CheckIcon />
+  );
+
+  const pillContent = (
+    <>
+      <span className="agent-compaction-icon" aria-hidden="true">
+        {icon}
+      </span>
+      <span className="agent-compaction-label">{fullLabel}</span>
+      {isCompacting && <span className="agent-live-dot" aria-hidden="true" />}
+      {canExpand && (
+        <span className="agent-compaction-chevron" aria-hidden="true">
+          {expanded ? <ChevronDownIcon /> : <ChevronRightIcon />}
+        </span>
+      )}
+    </>
+  );
+
+  return (
+    <div
+      className={`agent-compaction-notice ${inline ? "is-inline" : ""} ${stateClass}`}
+      role="status"
+      aria-live="polite"
+    >
+      <div className="agent-compaction-row">
+        <span className="agent-compaction-line" aria-hidden="true" />
+        {canExpand ? (
+          <button
+            type="button"
+            className="agent-compaction-pill is-interactive"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((open) => !open)}
+          >
+            {pillContent}
+          </button>
+        ) : (
+          <div className="agent-compaction-pill">{pillContent}</div>
+        )}
+        <span className="agent-compaction-line" aria-hidden="true" />
+      </div>
+      {expanded && canExpand && (
+        <div className="agent-compaction-summary">{summary}</div>
+      )}
+    </div>
+  );
+});
+
 export const SubagentCard = memo(function SubagentCard({
   execution,
   liveSteps,
@@ -3958,6 +4085,16 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
               />
             );
           }
+          if (segment.kind === "compaction") {
+            return (
+              <CompactionStatusBanner
+                key={segment.key}
+                part={segment.part}
+                sessionRunning={sessionRunning}
+                inline
+              />
+            );
+          }
           const isLast = index === block.segments.length - 1;
           return (
             <AssistantBodySegmentView
@@ -4037,6 +4174,15 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
               onImageOpen={(images, initialIndex) =>
                 onImageOpen(block.event, images, initialIndex)
               }
+            />
+          );
+        }
+        if (block.kind === "compaction") {
+          return (
+            <CompactionStatusBanner
+              key={block.key}
+              part={block.part}
+              sessionRunning={sessionRunning}
             />
           );
         }

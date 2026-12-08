@@ -57,6 +57,14 @@ export type AssistantSegment =
       isTailSegment: boolean;
     }
   | {
+      kind: "compaction";
+      key: string;
+      eventIndex: number;
+      event: AgentEvent;
+      part: AgentPart;
+      isTailSegment: boolean;
+    }
+  | {
       kind: "body";
       key: string;
       eventIndex: number;
@@ -69,6 +77,14 @@ export type TimelineBlock =
       key: string;
       eventIndex: number;
       event: AgentEvent;
+    }
+  | {
+      kind: "compaction";
+      key: string;
+      eventIndex: number;
+      event: AgentEvent;
+      part: AgentPart;
+      isTailBlock: boolean;
     }
   | {
       kind: "assistant";
@@ -524,6 +540,7 @@ export function buildAgentTimeline(
   };
 
   events.forEach((event, eventIndex) => {
+    const isTailOfConversation = eventIndex === events.length - 1;
     if (isUserEvent(event)) {
       flushAssistantBlock(false);
       blocks.push({
@@ -532,6 +549,38 @@ export function buildAgentTimeline(
         eventIndex,
         event,
       });
+      return;
+    }
+
+    const compactionPart = event.parts.find(
+      (part) => part.type === "compaction"
+    );
+    if (compactionPart) {
+      if (assistantKey === null) {
+        blocks.push({
+          kind: "compaction",
+          key: `compaction:${event.id}`,
+          eventIndex,
+          event,
+          part: compactionPart,
+          isTailBlock: isTailOfConversation,
+        });
+      } else {
+        flushPending(false);
+        assistantSegments.push({
+          kind: "compaction",
+          key: `compaction:${event.id}`,
+          eventIndex,
+          event,
+          part: compactionPart,
+          isTailSegment: isTailOfConversation,
+        });
+        const isGroupEnd =
+          isTailOfConversation || isUserEvent(events[eventIndex + 1]);
+        if (isGroupEnd) {
+          flushAssistantBlock(isTailOfConversation);
+        }
+      }
       return;
     }
 
@@ -604,7 +653,6 @@ export function buildAgentTimeline(
       });
     }
 
-    const isTailOfConversation = eventIndex === events.length - 1;
     const isGroupEnd =
       isTailOfConversation || isUserEvent(events[eventIndex + 1]);
     if (isGroupEnd) {

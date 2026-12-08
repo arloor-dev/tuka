@@ -101,6 +101,7 @@ type projector struct {
 	restoreHostedSearches bool
 	media                 *localmedia.Store
 	mediaDims             map[string][2]int
+	lastCompactionSpan    string
 }
 
 func newProjector() *projector {
@@ -144,12 +145,124 @@ func isCompactionEvent(event *session.Event) bool {
 }
 
 func isInternalEvent(event *session.Event) bool {
-	return isCompactionEvent(event) || usermemory.IsSnapshot(event)
+	return usermemory.IsSnapshot(event)
+}
+
+func compactionStatusMetadata(event *session.Event) (map[string]any, bool) {
+	if event == nil || event.CustomMetadata == nil {
+		return nil, false
+	}
+	raw, ok := event.CustomMetadata[contracts.CompactionStatusMetadataKey].(map[string]any)
+	return raw, ok && raw != nil
+}
+
+func compactionSummaryText(comp *session.EventCompaction) string {
+	if comp == nil || comp.CompactedContent == nil {
+		return ""
+	}
+	var parts []string
+	for _, part := range comp.CompactedContent.Parts {
+		if part != nil && !part.Thought && strings.TrimSpace(part.Text) != "" {
+			parts = append(parts, strings.TrimSpace(part.Text))
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func (p *projector) projectStoredCompaction(event *session.Event) EventView {
+	comp := event.Actions.Compaction
+	if comp == nil {
+		return EventView{}
+	}
+	if !comp.StartTimestamp.IsZero() && !comp.EndTimestamp.IsZero() {
+		spanKey := comp.StartTimestamp.UTC().Format(time.RFC3339Nano) + "|" + comp.EndTimestamp.UTC().Format(time.RFC3339Nano)
+		if p.lastCompactionSpan == spanKey {
+			return EventView{}
+		}
+		p.lastCompactionSpan = spanKey
+	}
+	var details map[string]any
+	if !comp.StartTimestamp.IsZero() && !comp.EndTimestamp.IsZero() {
+		details = map[string]any{
+			"startTimestamp": comp.StartTimestamp.UTC().Format(time.RFC3339Nano),
+			"endTimestamp":   comp.EndTimestamp.UTC().Format(time.RFC3339Nano),
+		}
+	}
+	return EventView{
+		ID:           event.ID,
+		InvocationID: event.InvocationID,
+		Author:       "system",
+		Partial:      false,
+		Timestamp:    event.Timestamp.UTC().Format(time.RFC3339Nano),
+		Parts: []EventPart{{
+			Type:   "compaction",
+			CallID: event.ID,
+			Status: contracts.CompactionStatusCompleted,
+			Text:   compactionSummaryText(comp),
+			Result: details,
+		}},
+	}
+}
+
+func (p *projector) projectLiveCompaction(event *session.Event, raw map[string]any) EventView {
+	attemptID, _ := raw["id"].(string)
+	attemptID = strings.TrimSpace(attemptID)
+	status, _ := raw["status"].(string)
+	status = strings.TrimSpace(status)
+	if attemptID == "" || status == "" {
+		return EventView{}
+	}
+	eventID, _ := raw["event_id"].(string)
+	eventID = strings.TrimSpace(eventID)
+	viewID := attemptID
+	if status == contracts.CompactionStatusCompleted && eventID != "" {
+		viewID = eventID
+	}
+	summaryText, _ := raw["text"].(string)
+	summaryText = strings.TrimSpace(summaryText)
+	details := make(map[string]any, 4)
+	if v := parseMetadataInt(raw["budget_before"]); v > 0 {
+		details["budgetBefore"] = v
+	}
+	if v := parseMetadataInt(raw["budget_after"]); v > 0 {
+		details["budgetAfter"] = v
+	}
+	if v := parseMetadataInt(raw["threshold"]); v > 0 {
+		details["threshold"] = v
+	}
+	if v := parseMetadataInt(raw["event_count"]); v > 0 {
+		details["eventCount"] = v
+	}
+	var result any
+	if len(details) > 0 {
+		result = details
+	}
+	return EventView{
+		ID:           viewID,
+		ResponseID:   attemptID,
+		InvocationID: event.InvocationID,
+		Author:       "system",
+		Partial:      status == contracts.CompactionStatusCompacting,
+		Timestamp:    event.Timestamp.UTC().Format(time.RFC3339Nano),
+		Parts: []EventPart{{
+			Type:   "compaction",
+			CallID: attemptID,
+			Status: status,
+			Text:   summaryText,
+			Result: result,
+		}},
+	}
 }
 
 func (p *projector) project(event *session.Event) EventView {
 	if isInternalEvent(event) {
 		return EventView{}
+	}
+	if isCompactionEvent(event) {
+		return p.projectStoredCompaction(event)
+	}
+	if raw, ok := compactionStatusMetadata(event); ok {
+		return p.projectLiveCompaction(event, raw)
 	}
 	responseKey := strings.Join([]string{event.InvocationID, event.Branch, event.IsolationScope, event.Author}, "|")
 	responseID := responseKey + ":" + strconv.Itoa(p.sequences[responseKey])
@@ -546,7 +659,7 @@ func sessionSummary(value session.Session) SessionSummary {
 	preview := ""
 	eventCount := 0
 	for event := range value.Events().All() {
-		if !isInternalEvent(event) {
+		if !isInternalEvent(event) && !isCompactionEvent(event) {
 			eventCount++
 		}
 	}

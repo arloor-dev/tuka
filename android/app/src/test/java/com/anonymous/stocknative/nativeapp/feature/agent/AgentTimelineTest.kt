@@ -325,4 +325,44 @@ class AgentTimelineTest {
         )
         assertEquals("↑ 25M · ↓ 12.5k · 思考 3k · 缓存 95%", formatted)
     }
+
+    @Test
+    fun compactionEventsAppearInChronologicalOrderAndPreserveAssistantHeader() {
+        val events = listOf(
+            AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "继续"))),
+            AgentEvent(
+                id = "c1",
+                invocationId = "inv1",
+                author = "system",
+                parts = listOf(
+                    AgentPart(
+                        type = "compaction",
+                        callId = "c1",
+                        status = "completed",
+                        text = "handoff summary",
+                        result = buildJsonObject {
+                            put("budgetBefore", JsonPrimitive(162_000))
+                            put("budgetAfter", JsonPrimitive(24_000))
+                        },
+                    ),
+                ),
+            ),
+            AgentEvent(
+                id = "a1",
+                invocationId = "inv1",
+                author = "assistant",
+                parts = listOf(AgentPart(type = "text", text = "好的，继续执行。")),
+                usage = AgentUsage(inputTokens = 24_000, outputTokens = 100),
+            ),
+        )
+        val timeline = buildAgentTimeline(events, buildToolExecutionIndex(events), running = false)
+        assertEquals(3, timeline.size)
+        assertTrue(timeline[0] is AgentTimelineItem.UserMessage)
+        val compaction = timeline[1] as AgentTimelineItem.Compaction
+        assertEquals("completed", compaction.part.status)
+        assertEquals("162k → 24k", formatCompactionDetail(compaction.part))
+        val msg = timeline[2] as AgentTimelineItem.AssistantMessage
+        assertTrue(msg.isFirstInAssistantTurn)
+        assertEquals(24_000, msg.aggregatedUsage?.inputTokens)
+    }
 }

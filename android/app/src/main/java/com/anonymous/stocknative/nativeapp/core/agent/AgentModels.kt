@@ -238,6 +238,7 @@ data class AgentPart(
     val isToolCall: Boolean get() = type == "tool_call"
     val isToolResult: Boolean get() = type == "tool_result"
     val isHostedToolStatus: Boolean get() = type == "hosted_tool_status"
+    val isCompaction: Boolean get() = type == "compaction"
     val isImage: Boolean get() = type == "image"
     val isFile: Boolean get() = type == "file"
 }
