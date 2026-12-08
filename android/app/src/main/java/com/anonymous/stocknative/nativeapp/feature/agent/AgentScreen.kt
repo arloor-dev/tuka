@@ -3706,7 +3706,7 @@ private fun MessageCopyButton(copyableText: String, contentDescription: String) 
     }
     MessageActionButton(
         icon = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-        label = null,
+        label = if (copied) "已复制" else "复制",
         contentDescription = if (copied) "已复制" else contentDescription,
         onClick = {
             clipboard.setText(AnnotatedString(copyableText))
@@ -3719,7 +3719,7 @@ private fun MessageCopyButton(copyableText: String, contentDescription: String) 
 @Composable
 private fun MessageActionButton(
     icon: ImageVector,
-    label: String?,
+    label: String,
     contentDescription: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -3738,13 +3738,13 @@ private fun MessageActionButton(
             tint = TextSubtle,
             modifier = Modifier.size(14.dp),
         )
-        if (label != null) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSubtle,
-            )
-        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSubtle,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 

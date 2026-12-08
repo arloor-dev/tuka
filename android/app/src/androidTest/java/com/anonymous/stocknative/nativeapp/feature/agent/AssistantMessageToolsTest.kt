@@ -33,9 +33,9 @@ class AssistantMessageToolsTest {
 
     @Test
     fun copyStaysLeftAndUsageStaysRightOnOneLineAtPhoneWidth() {
-        setContent(width = 280.dp, fontScale = 1.15f)
+        setContent(width = 328.dp, fontScale = 1.15f)
 
-        composeRule.onNodeWithText("复制", useUnmergedTree = true).assertDoesNotExist()
+        val copyLabel = composeRule.onNodeWithText("复制", useUnmergedTree = true).assertIsDisplayed()
         composeRule.onNodeWithText("83.5k tok", substring = true, useUnmergedTree = true).assertDoesNotExist()
         val copy = composeRule.onNodeWithContentDescription("复制回复内容", useUnmergedTree = true)
         val centerY = assertUsageText(ellipsized = false)
@@ -44,6 +44,8 @@ class AssistantMessageToolsTest {
         assertEquals(centerY, badgeBounds.center.y, 2f)
         val copyBounds = copy.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         assertTrue(centerY in copyBounds.top..copyBounds.bottom)
+        val copyLabelBounds = copyLabel.fetchSemanticsNode().boundsInRoot
+        assertTrue(centerY in copyLabelBounds.top..copyLabelBounds.bottom)
         val footer = composeRule.onNodeWithTag("message-tools-container").fetchSemanticsNode().boundsInRoot
         assertEquals(with(composeRule.density) { 8.dp.toPx() }, copyBounds.left - footer.left, 2f)
         assertEquals(with(composeRule.density) { 6.dp.toPx() }, footer.right - badgeBounds.right, 2f)
