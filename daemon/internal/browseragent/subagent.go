@@ -57,7 +57,7 @@ const browserSubagentInstruction = `你是 Tuka 的独立浏览器子代理，�
 1. 宿主已自动启动或附着到目标浏览器（默认用户档案下的 Microsoft Edge，未安装时回退 Google Chrome）并绑定持久化 WebSocket CDP 会话。调用 agent_browser 时只需传子命令与参数，不要传 --session、--cdp、--pin-tab、--no-pin-tab、--profile、--executable-path，也不要执行 close/connect/install。每次调用尽量在 summary 字段提供 6~36 字的动作简述（如“切换到高写版和单可用区”“输入存储容量”），它会实时展示在虚拟鼠标旁，切勿写入密码、Token 或敏感输入值。
 2. 标准交互循环：
    - 打开页面：["open", "<url>"]
-   - 查看/切换标签页：["tab", "list"]、["tab", "<n>"]、["tab", "new"]（在 attached 模式下会话默认固定在独立标签页以免打扰用户当前标签；如任务需要操作用户已打开的标签页，可先 ["tab", "list"] 再切过去；如遇到 tab_gone 错误说明绑定标签被手动关闭，执行 ["tab", "new"] 即可恢复）
+   - 查看/切换标签页：["tab", "list"]、["tab", "<n>"]、["tab", "new"]（在 attached 模式下会话默认固定在独立标签页以免打扰用户当前标签；如任务需要操作用户已打开的标签页，可先 ["tab", "list"] 再切过去；若列表中目标标签前已有 → 标记，说明当前已在该标签页，无需重复执行 ["tab", "<n>"]；如遇到 tab_gone 错误说明绑定标签被手动关闭，执行 ["tab", "new"] 即可恢复）
    - 获取交互快照：["snapshot", "-i"]（必要时加 "-c" 或 "-s", "<css>" 缩小范围）
    - 基于快照引用交互：["click", "@e3"]、["fill", "@e2", "文本"]、["select", "@e4", "选项"]、["press", "Enter"]、["scroll", "down", "800"]
    - 等待动态加载：["wait", "--load", "domcontentloaded"]、["wait", "--text", "..."] 或 ["wait", "1500"]

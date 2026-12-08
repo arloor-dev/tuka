@@ -11,7 +11,7 @@ function bridge(command = async () => ({})) {
   });
   const chrome = {
     debugger:{sendCommand:command,detach:async()=>{},getTargets:async()=>[],onEvent:event(),onDetach:event()},
-    tabs:{get:async()=>({}),onCreated:event(),onUpdated:event(),onRemoved:event()},
+    tabs:{get:async()=>({}),update:async()=>({}),onCreated:event(),onUpdated:event(),onRemoved:event()},
     alarms:{onAlarm:event()},runtime:{onInstalled:event(),onStartup:event(),onMessage:event()},
   };
   const context=vm.createContext({chrome,setTimeout,clearTimeout,console});
@@ -515,12 +515,35 @@ test('Target.getTargets snapshot avoids tabs.get RPCs during burst Target.attach
   assert.equal(sentCommands.length, 0);
 
   // First real operation attaches tab 2 and replays remaining deferred enables before executing the command.
-  await run(`handleSessionCommand(${JSON.stringify(s2)}, "Page.bringToFront", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s2)}, "Page.getFrameTree", {})`);
   assert.deepEqual(attached, [2]);
   const methods = sentCommands.map(c => c.method);
   assert.deepEqual(methods.slice(0, 3), ['Page.enable', 'Runtime.enable', 'WebMCP.enable']);
-  assert.equal(methods[3], 'Page.bringToFront');
+  assert.equal(methods[3], 'Page.getFrameTree');
   assert.ok(!methods.includes('CSS.enable'));
+
+  // Page.bringToFront switches the tab inside its window without forwarding native CDP Page.bringToFront (which steals OS window focus).
+  const s3 = sessions[2];
+  const tabUpdates = [];
+  let windowsUpdated = false;
+  chrome.tabs.update = async (tabId, props) => {
+    tabUpdates.push({ tabId, props: { ...props } });
+    return { id: tabId, ...props };
+  };
+  chrome.windows = {
+    async update() {
+      windowsUpdated = true;
+      return {};
+    },
+  };
+  sentCommands.length = 0;
+  await run(`handleSessionCommand(${JSON.stringify(s3)}, "Page.enable", {})`);
+  await run(`handleSessionCommand(${JSON.stringify(s3)}, "Page.bringToFront", {})`);
+  assert.deepEqual(attached, [2, 3]);
+  assert.deepEqual(sentCommands.map(c => c.method), ['Page.enable']);
+  assert.deepEqual(tabUpdates, [{ tabId: 3, props: { active: true } }]);
+  assert.equal(windowsUpdated, false);
+  assert.equal(run('activeTakeoverTabId'), 3);
 
   // Revoking control rejects even liveness probes on unattached sessions.
   const s5 = sessions[4];

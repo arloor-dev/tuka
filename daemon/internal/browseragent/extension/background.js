@@ -1949,6 +1949,17 @@ async function handleSessionCommand(sessionId, method, params) {
     }
   }
 
+  if (method === "Page.bringToFront") {
+    if (!controlAllowed) {
+      throw new Error("用户已接管，浏览器控制权限已撤销");
+    }
+    // Native CDP Page.bringToFront calls BrowserWindow::Activate(), which steals
+    // OS window focus and switches macOS Spaces/displays when the browser lives on
+    // another screen. Switch the active tab inside its existing window instead.
+    await chrome.tabs.update(tabId, { active: true });
+    return {};
+  }
+
   if (method === "Input.dispatchMouseEvent") {
     return enqueueTabInput(tabId, () => handleMouseEventWithOverlay(tabId, params));
   }
