@@ -192,7 +192,7 @@ private fun MarkdownBlocksText(
     onImageClick: ((url: String, alt: String) -> Unit)? = null,
 ) {
     val blocks = remember(renderer, markdown) {
-        markdownNodeBlocks(renderer.parse(markdown))
+        markdownNodeBlocks(renderer.parse(normalizeMarkdownImageDestinations(markdown)))
     }
     if (blocks.isEmpty()) {
         MarkwonText(

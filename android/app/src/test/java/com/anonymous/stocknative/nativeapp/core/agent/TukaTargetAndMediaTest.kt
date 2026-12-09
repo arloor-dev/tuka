@@ -106,6 +106,15 @@ class TukaTargetAndMediaTest {
         assertNotNull(workspace)
         assertEquals(ResolvedAgentAssetKind.WORKSPACE_FILE, workspace!!.kind)
         assertTrue((workspace.coilData as String).contains("/api/chat/workspace/file?sessionId=sess-1&path=output%2Fplot.png&w=800"))
+
+        val spaced = "/Users/bytedance/Library/Application Support/tuka/browser-runs/ea4b8b22833cbfc5fe3670c81c9a5101/d2e60cbf-2eb4-4481-8823-1ffc11c31b0e/screenshots/shot-14.png"
+        val fromRaw = AgentImageProxy.resolve(spaced, target)
+        val fromEncoded = AgentImageProxy.resolve(spaced.replace(" ", "%20"), target)
+        assertNotNull(fromRaw)
+        assertEquals(fromRaw!!.coilData, fromEncoded!!.coilData)
+        val coil = fromRaw.coilData as String
+        assertTrue(coil.contains("Application%20Support"))
+        assertFalse(coil.contains("%2520"))
     }
 
     @Test

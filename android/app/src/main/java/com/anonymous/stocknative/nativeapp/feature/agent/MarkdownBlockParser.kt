@@ -73,6 +73,202 @@ internal fun MarkdownNodeBlock.codeBlockOrNull(): MarkdownCodeBlock? = when (nod
     else -> null
 }
 
+/**
+ * Wraps bare image destinations that contain spaces (macOS
+ * `/Users/.../Application Support/tuka/.../shot-14.png`) in `<...>` outside
+ * code fences and inline code, so CommonMark keeps the whole path.
+ */
+internal fun normalizeMarkdownImageDestinations(markdown: String): String {
+    if (!markdown.contains("![")) return markdown
+    val out = StringBuilder(markdown.length + 16)
+    var changed = false
+    var fenceChar = '\u0000'
+    var fenceLen = 0
+    var index = 0
+    while (index < markdown.length) {
+        val newline = markdown.indexOf('\n', index)
+        val lineEnd = if (newline < 0) markdown.length else newline + 1
+        val rawLine = markdown.substring(index, lineEnd)
+        val trimmed = rawLine.trim()
+        if (fenceLen > 0) {
+            if (isClosingImageFence(trimmed, fenceChar, fenceLen)) {
+                fenceChar = '\u0000'
+                fenceLen = 0
+            }
+            out.append(rawLine)
+        } else {
+            val opened = openingImageFence(trimmed)
+            if (opened != null) {
+                fenceChar = opened.first
+                fenceLen = opened.second
+                out.append(rawLine)
+            } else if (!rawLine.contains("![")) {
+                out.append(rawLine)
+            } else {
+                val normalized = normalizeLineImageDestinations(rawLine)
+                if (normalized != rawLine) changed = true
+                out.append(normalized)
+            }
+        }
+        index = lineEnd
+    }
+    return if (changed) out.toString() else markdown
+}
+
+private fun openingImageFence(trimmed: String): Pair<Char, Int>? {
+    if (trimmed.isEmpty()) return null
+    val first = trimmed[0]
+    if (first != '`' && first != '~') return null
+    var count = 0
+    while (count < trimmed.length && trimmed[count] == first) count++
+    return if (count >= 3) first to count else null
+}
+
+private fun isClosingImageFence(trimmed: String, fenceChar: Char, minLen: Int): Boolean {
+    if (trimmed.isEmpty() || trimmed[0] != fenceChar) return false
+    var count = 0
+    while (count < trimmed.length && trimmed[count] == fenceChar) count++
+    return count >= minLen && trimmed.substring(count).isBlank()
+}
+
+private fun normalizeLineImageDestinations(line: String): String {
+    if (!line.contains("![")) return line
+    val out = StringBuilder()
+    var lastCopied = 0
+    var i = 0
+    val len = line.length
+    while (i < len) {
+        if (line[i] == '`') {
+            var ticks = 0
+            while (i + ticks < len && line[i + ticks] == '`') ticks++
+            var j = i + ticks
+            var closed = -1
+            while (j < len) {
+                if (line[j] == '`') {
+                    var run = 0
+                    while (j + run < len && line[j + run] == '`') run++
+                    if (run == ticks) {
+                        closed = j + run
+                        break
+                    }
+                    j += run
+                } else {
+                    j++
+                }
+            }
+            i = if (closed >= 0) closed else i + ticks
+            continue
+        }
+        if (line[i] == '\\' && i + 1 < len) {
+            i += 2
+            continue
+        }
+        if (line[i] == '!' && i + 1 < len && line[i + 1] == '[') {
+            var j = i + 2
+            var bracketDepth = 1
+            while (j < len && bracketDepth > 0) {
+                when {
+                    line[j] == '\\' && j + 1 < len -> j += 2
+                    line[j] == '[' -> {
+                        bracketDepth++
+                        j++
+                    }
+                    line[j] == ']' -> {
+                        bracketDepth--
+                        j++
+                    }
+                    line[j] == '\n' || line[j] == '\r' -> break
+                    else -> j++
+                }
+            }
+            if (bracketDepth == 0 && j < len && line[j] == '(') {
+                val openParen = j
+                var k = openParen + 1
+                var parenDepth = 1
+                while (k < len && parenDepth > 0) {
+                    when {
+                        line[k] == '\\' && k + 1 < len -> k += 2
+                        line[k] == '(' -> {
+                            parenDepth++
+                            k++
+                        }
+                        line[k] == ')' -> {
+                            parenDepth--
+                            if (parenDepth == 0) break
+                            k++
+                        }
+                        line[k] == '\n' || line[k] == '\r' -> break
+                        else -> k++
+                    }
+                }
+                if (parenDepth == 0) {
+                    val wrapped = wrapSpacedImageDestination(line.substring(openParen + 1, k))
+                    if (wrapped != null) {
+                        out.append(line, lastCopied, openParen + 1)
+                        out.append(wrapped)
+                        lastCopied = k
+                    }
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        i++
+    }
+    if (lastCopied == 0) return line
+    out.append(line, lastCopied, line.length)
+    return out.toString()
+}
+
+private fun wrapSpacedImageDestination(rawInner: String): String? {
+    val trimmed = rawInner.trim()
+    if (trimmed.isEmpty() || trimmed.startsWith('<') || !trimmed.contains(' ')) return null
+    val (destRaw, titleSuffix) = splitOptionalImageTitle(trimmed)
+    val dest = destRaw.trim()
+    if (!dest.contains(' ') || dest.contains('<') || dest.contains('>') || !looksLikeSpacedImageDestination(dest)) {
+        return null
+    }
+    return "<$dest>$titleSuffix"
+}
+
+private fun splitOptionalImageTitle(trimmed: String): Pair<String, String> {
+    for (quote in charArrayOf('"', '\'')) {
+        if (trimmed.endsWith(quote)) {
+            val openIdx = trimmed.lastIndexOf(quote, trimmed.length - 2)
+            if (openIdx > 0) {
+                val before = trimmed.substring(0, openIdx)
+                if (before.isNotEmpty() && before.last().isWhitespace() && before.trim().isNotEmpty()) {
+                    val dest = before.trimEnd()
+                    return dest to trimmed.substring(dest.length)
+                }
+            }
+        }
+    }
+    return trimmed to ""
+}
+
+private fun looksLikeSpacedImageDestination(dest: String): Boolean {
+    val lower = dest.lowercase()
+    val windowsDrive = dest.length >= 3 &&
+        dest[0].isLetter() &&
+        dest[1] == ':' &&
+        (dest[2] == '\\' || dest[2] == '/')
+    if (dest.startsWith("/") ||
+        dest.startsWith("./") ||
+        dest.startsWith("../") ||
+        dest.startsWith("~/") ||
+        windowsDrive ||
+        lower.startsWith("file://") ||
+        lower.startsWith("tuka-media://") ||
+        lower.startsWith("http://") ||
+        lower.startsWith("https://")
+    ) {
+        return true
+    }
+    return listOf(".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".avif")
+        .any { lower.endsWith(it) }
+}
+
 /** Returns independently renderable top-level CommonMark blocks in document order. */
 internal fun markdownNodeBlocks(document: Node): List<MarkdownNodeBlock> = buildList {
     var node = document.firstChild

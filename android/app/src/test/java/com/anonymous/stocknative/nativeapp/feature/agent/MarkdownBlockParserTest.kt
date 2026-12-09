@@ -144,6 +144,34 @@ class MarkdownBlockParserTest {
         assertFalse(block.hasText)
     }
 
+    @Test
+    fun spaced_local_screenshot_paths_render_as_images_and_code_stays_literal() {
+        val computer = "/Users/bytedance/Library/Application Support/tuka/computer-runs/91080223262d07629fb8dc5f58e1b5ee/27ce7550-4b06-4f0e-922e-5b165bc8fb20/screenshots/shot-4.png"
+        val browser = "/Users/bytedance/Library/Application Support/tuka/browser-runs/ea4b8b22833cbfc5fe3670c81c9a5101/d2e60cbf-2eb4-4481-8823-1ffc11c31b0e/screenshots/shot-14.png"
+        val markdown = """
+            ![会话已结束，底部可继续输入]($computer)
+
+            ![北京 Kafka 后台任务，编号 9 再均衡执行中]($browser)
+
+            `![行内代码]($computer)`
+
+            ```md
+            ![代码块]($browser)
+            ```
+        """.trimIndent()
+        val parsed = blocks(markdown)
+
+        assertEquals(
+            listOf(
+                MarkdownImage(computer, "会话已结束，底部可继续输入"),
+                MarkdownImage(browser, "北京 Kafka 后台任务，编号 9 再均衡执行中"),
+            ),
+            parsed.flatMap { it.images },
+        )
+        val fenced = parsed.mapNotNull { it.codeBlockOrNull() }.single { it.language == "md" }
+        assertTrue(fenced.code.contains("![代码块]($browser)"))
+    }
+
     private fun blocks(markdown: String): List<MarkdownNodeBlock> =
-        markdownNodeBlocks(parser.parse(markdown))
+        markdownNodeBlocks(parser.parse(normalizeMarkdownImageDestinations(markdown)))
 }

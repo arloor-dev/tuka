@@ -228,7 +228,8 @@ object AgentImageProxy {
         }
 
         val sessionQuery = sessionId?.takeIf { it.isNotBlank() }?.let { "sessionId=${encodeQuery(it)}&" }.orEmpty()
-        val orig = "$base/api/chat/workspace/file?${sessionQuery}path=${encodeQuery(trimmed)}"
+        val localPath = decodeLocalImagePath(trimmed)
+        val orig = "$base/api/chat/workspace/file?${sessionQuery}path=${encodeQuery(localPath)}"
         val url = if (thumbnailWidth != null && thumbnailWidth > 0) "$orig&w=$thumbnailWidth" else orig
         return ResolvedAgentAsset(
             kind = ResolvedAgentAssetKind.WORKSPACE_FILE,
@@ -267,6 +268,44 @@ object AgentImageProxy {
 
     private fun encodeQuery(value: String): String =
         URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    /** Decode `%HH` once so an already-encoded local path is not sent as `%2520`. */
+    private fun decodeLocalImagePath(raw: String): String {
+        val stripped = if (raw.startsWith("file://", ignoreCase = true)) {
+            var rest = raw.substring(7)
+            if (rest.length >= 3 && rest[0] == '/' && rest[1].isLetter() && rest[2] == ':') {
+                rest = rest.substring(1)
+            }
+            rest
+        } else {
+            raw
+        }
+        if (!stripped.contains('%')) return stripped
+        val out = StringBuilder(stripped.length)
+        val pending = ArrayList<Byte>(stripped.length)
+        fun flush() {
+            if (pending.isEmpty()) return
+            out.append(String(pending.toByteArray(), Charsets.UTF_8))
+            pending.clear()
+        }
+        var i = 0
+        while (i < stripped.length) {
+            if (stripped[i] == '%' && i + 2 < stripped.length) {
+                val hi = stripped[i + 1].digitToIntOrNull(16)
+                val lo = stripped[i + 2].digitToIntOrNull(16)
+                if (hi != null && lo != null) {
+                    pending.add(((hi shl 4) or lo).toByte())
+                    i += 3
+                    continue
+                }
+            }
+            flush()
+            out.append(stripped[i])
+            i++
+        }
+        flush()
+        return out.toString()
+    }
 
     private fun encodePathSegment(value: String): String =
         URLEncoder.encode(value, "UTF-8").replace("+", "%20")
