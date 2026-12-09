@@ -300,7 +300,9 @@ function sha256File(filePath) {
 
 function buildBundle(version) {
   log(`Building Windows bundle ${version}...`);
-  run("powershell.exe", [
+  // pwsh, not Windows PowerShell 5.1: when 5.1 is spawned from pwsh with
+  // redirected stdio it keeps the parent PSModulePath and cannot see Get-FileHash.
+  run("pwsh.exe", [
     "-NoProfile",
     "-ExecutionPolicy",
     "Bypass",
@@ -400,7 +402,7 @@ function main() {
 
   ensureCommand("git");
   ensureCommand("tar.exe");
-  ensureCommand("powershell.exe");
+  ensureCommand("pwsh.exe");
   if (!args.skipRelease && !args.noPush) {
     ensureCommand("gh");
   }
