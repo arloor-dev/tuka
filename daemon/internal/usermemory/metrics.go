@@ -23,13 +23,16 @@ func classifyExtractionReason(err error) string {
 	if err == nil {
 		return ""
 	}
+	code := contracts.CodeOf(err)
 	switch {
-	case errors.Is(err, context.DeadlineExceeded), contracts.CodeOf(err) == contracts.ErrTimeout:
+	case errors.Is(err, context.DeadlineExceeded), code == contracts.ErrTimeout:
 		return "timeout"
-	case errors.Is(err, context.Canceled), contracts.CodeOf(err) == contracts.ErrCancelled:
+	case errors.Is(err, context.Canceled), code == contracts.ErrCancelled:
 		return "canceled"
-	case contracts.CodeOf(err) == contracts.ErrOutputLimit:
+	case code == contracts.ErrOutputLimit:
 		return "output_too_large"
+	case code == contracts.ErrRateLimited:
+		return "rate_limited"
 	}
 	var classified *extractionError
 	if errors.As(err, &classified) {

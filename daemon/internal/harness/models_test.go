@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
@@ -222,6 +224,55 @@ func TestNativeCompactionConfigRejectsZeroRetention(t *testing.T) {
 		EventRetentionSize:    &retention,
 	}, nil, nil); err == nil {
 		t.Fatal("zero EventRetentionSize unexpectedly accepted")
+	}
+}
+
+func TestMemoryModelDoesNotRetryHTTPFailures(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   contracts.ErrorCode
+	}{
+		{http.StatusServiceUnavailable, contracts.ErrUnavailable},
+		{http.StatusTooManyRequests, contracts.ErrRateLimited},
+	} {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Fail the memory call and the first main-model call.
+				if calls.Add(1) <= 2 {
+					http.Error(w, http.StatusText(tc.status), tc.status)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"model\":\"gpt-test\",\"output\":[]}}\n\n")
+			}))
+			defer server.Close()
+			stack, err := buildModelStack(t.Context(), ModelConfig{
+				Provider: ProviderOpenAI, Model: "gpt-test", BaseURL: server.URL, APIKey: "fixture",
+			}, server.Client(), nil, slog.Default())
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := &adkmodel.LLMRequest{
+				Contents: []*genai.Content{genai.NewContentFromText("Hello", genai.RoleUser)},
+			}
+			var memoryErr error
+			for _, err := range stack.MemoryLLM.GenerateContent(t.Context(), request, false) {
+				memoryErr = err
+			}
+			if got := calls.Load(); got != 1 || contracts.CodeOf(memoryErr) != tc.code {
+				t.Fatalf("memory model made %d HTTP requests and returned %v, want 1 request and %s", got, memoryErr, tc.code)
+			}
+			for _, err := range stack.LLM.GenerateContent(t.Context(), request, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := calls.Load() - 1; got != 2 {
+				t.Fatalf("main model made %d HTTP requests, want 2", got)
+			}
+		})
 	}
 }
 

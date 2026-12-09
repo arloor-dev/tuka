@@ -16,7 +16,6 @@ import (
 
 const (
 	DefaultIdleScanInterval       = 30 * time.Second
-	DefaultIdleFailureCooldown    = 10 * time.Minute
 	DefaultIdleEventRetentionSize = 4
 	DefaultIdleMinTokens          = 85_000
 	idleCandidatePageSize         = 32
@@ -59,7 +58,6 @@ type IdleWorkerConfig struct {
 	MinTokens    int
 	ScanInterval time.Duration
 	MaxIdleAge   time.Duration
-	RetryBackoff time.Duration
 
 	Sessions             session.Service
 	ListCandidates       func(ctx context.Context, minActivityAt, maxActivityAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error)
@@ -78,12 +76,6 @@ type idleRuntimeSettings struct {
 	minTokens    int
 	scanInterval time.Duration
 	maxIdleAge   time.Duration
-	retryBackoff time.Duration
-}
-
-type idleAttemptRecord struct {
-	activityMillis int64
-	retryAfter     time.Time
 }
 
 // IdleWorker periodically checks recently idle sessions and compacts their
@@ -95,7 +87,8 @@ type IdleWorker struct {
 	mu          sync.Mutex
 	settings    idleRuntimeSettings
 	generation  uint64
-	attempted   map[string]idleAttemptRecord
+	attempted   map[string]int64
+	blacklisted map[string]struct{}
 	started     bool
 	closed      bool
 	stopCancel  context.CancelFunc
@@ -111,16 +104,17 @@ func NewIdleWorker(cfg IdleWorkerConfig) *IdleWorker {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	settings := normalizeIdleSettings(cfg.Enabled, cfg.IdleAfter, cfg.MinTokens, cfg.ScanInterval, cfg.MaxIdleAge, cfg.RetryBackoff)
+	settings := normalizeIdleSettings(cfg.Enabled, cfg.IdleAfter, cfg.MinTokens, cfg.ScanInterval, cfg.MaxIdleAge)
 	return &IdleWorker{
-		cfg:       cfg,
-		settings:  settings,
-		attempted: make(map[string]idleAttemptRecord),
-		wakeCh:    make(chan struct{}, 1),
+		cfg:         cfg,
+		settings:    settings,
+		attempted:   make(map[string]int64),
+		blacklisted: make(map[string]struct{}),
+		wakeCh:      make(chan struct{}, 1),
 	}
 }
 
-func normalizeIdleSettings(enabled bool, idleAfter time.Duration, minTokens int, scanInterval, maxIdleAge, retryBackoff time.Duration) idleRuntimeSettings {
+func normalizeIdleSettings(enabled bool, idleAfter time.Duration, minTokens int, scanInterval, maxIdleAge time.Duration) idleRuntimeSettings {
 	if idleAfter <= 0 {
 		idleAfter = 20 * time.Minute
 	}
@@ -130,16 +124,12 @@ func normalizeIdleSettings(enabled bool, idleAfter time.Duration, minTokens int,
 	if scanInterval <= 0 {
 		scanInterval = DefaultIdleScanInterval
 	}
-	if retryBackoff <= 0 {
-		retryBackoff = DefaultIdleFailureCooldown
-	}
 	return idleRuntimeSettings{
 		enabled:      enabled,
 		idleAfter:    idleAfter,
 		minTokens:    minTokens,
 		scanInterval: scanInterval,
 		maxIdleAge:   maxIdleAge,
-		retryBackoff: retryBackoff,
 	}
 }
 
@@ -162,7 +152,7 @@ func (w *IdleWorker) Apply(enabled bool, idleAfter time.Duration, minTokens int)
 	}
 	w.mu.Lock()
 	prev := w.settings
-	next := normalizeIdleSettings(enabled, idleAfter, minTokens, prev.scanInterval, prev.maxIdleAge, prev.retryBackoff)
+	next := normalizeIdleSettings(enabled, idleAfter, minTokens, prev.scanInterval, prev.maxIdleAge)
 	changed := prev.enabled != next.enabled || prev.idleAfter != next.idleAfter || prev.minTokens != next.minTokens
 	w.settings = next
 	if changed {
@@ -282,7 +272,7 @@ func (w *IdleWorker) RunOnce(parent context.Context) int {
 			if ctx.Err() != nil {
 				return compactedCount
 			}
-			if w.processCandidate(ctx, cand, settings, gen, minActivityAt, maxActivityAt, now) {
+			if w.processCandidate(ctx, cand, settings, gen, minActivityAt, maxActivityAt) {
 				compactedCount++
 				if compactedCount == maxIdleCompactionsPerRun {
 					return compactedCount
@@ -304,14 +294,17 @@ func (w *IdleWorker) processCandidate(
 	cand IdleSessionCandidate,
 	settings idleRuntimeSettings,
 	gen uint64,
-	minActivityAt, maxActivityAt, now time.Time,
+	minActivityAt, maxActivityAt time.Time,
 ) bool {
 	if !w.isCurrentGeneration(gen) || strings.EqualFold(strings.TrimSpace(cand.Source), "schedule") {
 		return false
 	}
 	key := cand.UserID + "\x00" + cand.SessionID
+	if w.isBlacklisted(key) {
+		return false
+	}
 	candActivityMs := cand.ActivityAt.UnixMilli()
-	if w.shouldSkipAttempt(key, candActivityMs, now) {
+	if w.shouldSkipAttempt(key, candActivityMs) {
 		return false
 	}
 	if w.cfg.IsSessionBusy != nil && w.cfg.IsSessionBusy(cand.UserID, cand.SessionID) {
@@ -320,7 +313,7 @@ func (w *IdleWorker) processCandidate(
 
 	target, ok := w.cfg.ResolveModel(cand.Model)
 	if !ok || target.Summarizer == nil || target.Estimate == nil {
-		w.recordAttempt(gen, key, candActivityMs, time.Time{})
+		w.recordAttempt(gen, key, candActivityMs)
 		return false
 	}
 	if target.EventRetentionSize <= 0 {
@@ -341,17 +334,23 @@ func (w *IdleWorker) processCandidate(
 	if actualActivity.After(maxActivityAt) || actualActivity.Before(minActivityAt) {
 		return false
 	}
-	if w.shouldSkipAttempt(key, actualActivityMs, now) {
+	if w.shouldSkipAttempt(key, actualActivityMs) {
 		return false
 	}
 
 	effectiveBefore := compactionbridge.EffectiveEvents(sess)
 	estBefore, err := target.Estimate(ctx, effectiveBefore)
-	if err != nil || estBefore <= 0 {
-		if err != nil && ctx.Err() == nil {
-			w.cfg.Logger.Warn("idle compaction pre-estimate failed", "session_id", cand.SessionID, "error", err)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.cfg.Logger.Warn("idle compaction pre-estimate failed; blacklisting session",
+				"session_id", cand.SessionID,
+				"error", err)
+			w.blacklistSession(gen, key)
 		}
-		w.recordAttempt(gen, key, actualActivityMs, now.Add(settings.retryBackoff))
+		return false
+	}
+	if estBefore <= 0 {
+		w.recordAttempt(gen, key, actualActivityMs)
 		return false
 	}
 	overhead := computeObservedOverhead(sess, estBefore)
@@ -365,7 +364,7 @@ func (w *IdleWorker) processCandidate(
 		}
 	}
 	if budgetBefore < effectiveMinTokens {
-		w.recordAttempt(gen, key, actualActivityMs, time.Time{})
+		w.recordAttempt(gen, key, actualActivityMs)
 		return false
 	}
 
@@ -381,6 +380,7 @@ func (w *IdleWorker) processCandidate(
 	var (
 		budgetAfter    int
 		uncoveredCount int
+		estimateErr    error
 	)
 
 	res := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{
@@ -396,6 +396,7 @@ func (w *IdleWorker) processCandidate(
 			}
 			estUncovered, estErr := target.Estimate(ctx, uncovered)
 			if estErr != nil {
+				estimateErr = estErr
 				return false
 			}
 			delta := estUncovered - estBase
@@ -418,7 +419,11 @@ func (w *IdleWorker) processCandidate(
 				return nil, false
 			}
 			estAfter, estErr := target.Estimate(ctx, effectiveAfter)
-			if estErr != nil || estAfter <= 0 {
+			if estErr != nil {
+				estimateErr = estErr
+				return nil, false
+			}
+			if estAfter <= 0 {
 				return nil, false
 			}
 			budgetAfter = estAfter + overhead
@@ -440,7 +445,7 @@ func (w *IdleWorker) processCandidate(
 
 	switch {
 	case res.Compacted:
-		w.recordAttempt(gen, key, actualActivityMs, time.Time{})
+		w.recordAttempt(gen, key, actualActivityMs)
 		w.cfg.Logger.Info("idle context compaction completed",
 			"session_id", cand.SessionID,
 			"provider", target.Provider,
@@ -462,20 +467,29 @@ func (w *IdleWorker) processCandidate(
 		// Session became active while summarizing; do not lock out future idle passes.
 		w.cfg.Logger.Debug("idle context compaction discarded due to concurrent activity", "session_id", cand.SessionID)
 		return false
-	case res.Declined:
-		w.recordAttempt(gen, key, actualActivityMs, time.Time{})
-		return false
 	case res.Err != nil:
 		if ctx.Err() == nil {
-			w.cfg.Logger.Warn("idle context compaction failed",
+			w.cfg.Logger.Warn("idle context compaction failed; blacklisting session",
 				"session_id", cand.SessionID,
 				"provider", target.Provider,
 				"error", res.Err)
-			w.recordAttempt(gen, key, actualActivityMs, now.Add(settings.retryBackoff))
+			w.blacklistSession(gen, key)
 		}
 		return false
+	case estimateErr != nil:
+		if ctx.Err() == nil {
+			w.cfg.Logger.Warn("idle compaction estimate failed; blacklisting session",
+				"session_id", cand.SessionID,
+				"provider", target.Provider,
+				"error", estimateErr)
+			w.blacklistSession(gen, key)
+		}
+		return false
+	case res.Declined:
+		w.recordAttempt(gen, key, actualActivityMs)
+		return false
 	default:
-		w.recordAttempt(gen, key, actualActivityMs, time.Time{})
+		w.recordAttempt(gen, key, actualActivityMs)
 		return false
 	}
 }
@@ -486,29 +500,37 @@ func (w *IdleWorker) isCurrentGeneration(gen uint64) bool {
 	return w.generation == gen && w.settings.enabled && !w.closed
 }
 
-func (w *IdleWorker) shouldSkipAttempt(key string, activityMillis int64, now time.Time) bool {
+func (w *IdleWorker) isBlacklisted(key string) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	rec, ok := w.attempted[key]
-	if !ok || rec.activityMillis != activityMillis {
-		return false
-	}
-	if !rec.retryAfter.IsZero() && !now.Before(rec.retryAfter) {
-		return false
-	}
-	return true
+	_, ok := w.blacklisted[key]
+	return ok
 }
 
-func (w *IdleWorker) recordAttempt(gen uint64, key string, activityMillis int64, retryAfter time.Time) {
+func (w *IdleWorker) blacklistSession(gen uint64, key string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.generation != gen {
 		return
 	}
-	w.attempted[key] = idleAttemptRecord{
-		activityMillis: activityMillis,
-		retryAfter:     retryAfter,
+	w.blacklisted[key] = struct{}{}
+	delete(w.attempted, key)
+}
+
+func (w *IdleWorker) shouldSkipAttempt(key string, activityMillis int64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	prevActivityMs, ok := w.attempted[key]
+	return ok && prevActivityMs == activityMillis
+}
+
+func (w *IdleWorker) recordAttempt(gen uint64, key string, activityMillis int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.generation != gen {
+		return
 	}
+	w.attempted[key] = activityMillis
 }
 
 func (w *IdleWorker) pruneAttemptCache(gen uint64, cutoff time.Time) {
@@ -518,8 +540,8 @@ func (w *IdleWorker) pruneAttemptCache(gen uint64, cutoff time.Time) {
 	if w.generation != gen {
 		return
 	}
-	for k, rec := range w.attempted {
-		if rec.activityMillis < cutoffMs {
+	for k, activityMillis := range w.attempted {
+		if activityMillis < cutoffMs {
 			delete(w.attempted, k)
 		}
 	}

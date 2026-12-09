@@ -2,9 +2,12 @@ package usermemory
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/hitl"
+	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -88,17 +91,21 @@ func (s *Service) register(ctx agent.InvocationContext) error {
 	if err := u.recover(); err != nil {
 		return err
 	}
-	if u.state.DeletedSessions[ctx.Session().ID()] {
+	sessionID := ctx.Session().ID()
+	invocationID := ctx.InvocationID()
+	if u.state.DeletedSessions[sessionID] {
 		return nil
 	}
-	if u.state.Completed[ctx.InvocationID()] {
+	if u.state.Completed[invocationID] {
 		return nil
 	}
-	u.active[ctx.InvocationID()] = true
-	if _, ok := u.state.Jobs[ctx.InvocationID()]; !ok {
-		u.state.Jobs[ctx.InvocationID()] = job{InvocationID: ctx.InvocationID(), SessionID: ctx.Session().ID(), CreatedAt: time.Now().UTC()}
+	now := time.Now().UTC()
+	u.active[invocationID] = sessionID
+	if _, ok := u.state.Jobs[invocationID]; !ok {
+		u.state.Jobs[invocationID] = job{InvocationID: invocationID, SessionID: sessionID, CreatedAt: now}
 	}
-	u.state.LastActivity = time.Now().UTC()
+	u.state.LastActivity = now
+	u.state.SessionLastActivity[sessionID] = now
 	return u.saveFast()
 }
 
@@ -120,7 +127,9 @@ func (s *Service) afterRun(ctx agent.InvocationContext) {
 	if j, ok := u.state.Jobs[ctx.InvocationID()]; ok {
 		j.Ready = true
 		u.state.Jobs[ctx.InvocationID()] = j
-		u.state.LastActivity = time.Now().UTC()
+		now := time.Now().UTC()
+		u.state.LastActivity = now
+		u.state.SessionLastActivity[j.SessionID] = now
 		if err := u.saveFast(); err != nil {
 			s.cfg.Logger.Warn("memory release failed", "error", err)
 		}
@@ -143,6 +152,7 @@ func (s *Service) DeleteSession(ctx context.Context, userID, sessionID string) e
 	state := u.cloneState()
 	state.DeletedSessions[sessionID] = true
 	state.DeletedSessionAt[sessionID] = time.Now().UTC()
+	delete(state.SessionLastActivity, sessionID)
 	state.Generation++
 	for id, j := range state.Jobs {
 		if j.SessionID == sessionID {
@@ -167,6 +177,57 @@ func plainText(content *genai.Content) string {
 		}
 	}
 	return text.String()
+}
+
+func askUserAnswerText(content *genai.Content) string {
+	if content == nil {
+		return ""
+	}
+	var blocks []string
+	for _, p := range content.Parts {
+		if p == nil || p.Thought || len(p.ThoughtSignature) != 0 || p.FunctionResponse == nil || p.FunctionResponse.Name != tools.AskUserToolName {
+			continue
+		}
+		response := p.FunctionResponse.Response
+		if _, failed := response["error"]; failed {
+			continue
+		}
+		data, err := json.Marshal(response)
+		if err != nil {
+			continue
+		}
+		var out tools.AskUserOutput
+		if err := json.Unmarshal(data, &out); err != nil || out.Status != hitl.StatusAnswered {
+			continue
+		}
+		for _, answer := range out.Answers {
+			var selected []string
+			for _, item := range answer.Selected {
+				if item = strings.TrimSpace(item); item != "" {
+					selected = append(selected, item)
+				}
+			}
+			customText := strings.TrimSpace(answer.CustomText)
+			text := strings.Join(selected, "、")
+			switch {
+			case text == "" && customText == "":
+				continue
+			case text == "":
+				text = customText
+			case customText != "":
+				text += "（补充：" + customText + "）"
+			}
+			block := "回答：" + text
+			if question := strings.TrimSpace(answer.Question); question != "" {
+				block = "问题：" + question + "\n" + block
+			}
+			blocks = append(blocks, block)
+		}
+	}
+	if len(blocks) == 0 {
+		return ""
+	}
+	return "[问答确认]\n" + strings.Join(blocks, "\n")
 }
 
 // CancelSessionLearning invalidates queued/in-flight extraction before truncation.

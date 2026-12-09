@@ -174,6 +174,7 @@ func buildModelStack(
 	}
 
 	providerID := backend.ID()
+	rawBackend := backend
 	retryingBackend, err := resilience.NewRetryBackend(backend, resilience.RetryConfig{
 		MaxAttempts:             3,
 		InitialBackoff:          time.Second,
@@ -210,7 +211,7 @@ func buildModelStack(
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff, AllowEnable: true},
 	}
 	memoryLLM := &adkbridge.Bridge{
-		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		Backend: rawBackend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingMedium},
 	}
 	searchLLM := &adkbridge.Bridge{

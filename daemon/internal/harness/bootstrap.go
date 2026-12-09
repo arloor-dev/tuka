@@ -335,6 +335,13 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		memories, memErr := usermemory.New(usermemory.Config{
 			Directory: directory, AppName: cfg.AppName, AgentName: cfg.AgentName,
 			Sessions: services.Sessions, Model: stack.MemoryLLM, Logger: logger, IdleAfter: cfg.Memory.IdleAfter,
+			ProjectName: func(lookupCtx context.Context, userID, projectID string) (string, error) {
+				p, lookupErr := projectStore.Get(lookupCtx, userID, projectID)
+				if lookupErr != nil {
+					return "", lookupErr
+				}
+				return p.Name, nil
+			},
 		})
 		if memErr != nil {
 			return app, fmt.Errorf("configure memory: %w", memErr)

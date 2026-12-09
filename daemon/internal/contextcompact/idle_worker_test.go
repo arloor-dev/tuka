@@ -2,6 +2,7 @@ package contextcompact
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -445,7 +446,7 @@ func TestEffectiveMaxIdleAgeKeepsAWindowWithAnExplicitMaximum(t *testing.T) {
 		{10 * time.Second, 24 * time.Hour, time.Minute},
 		{2 * time.Minute, 23 * time.Hour, 4 * time.Minute},
 	} {
-		settings := normalizeIdleSettings(true, 24*time.Hour, 50_000, tc.scanInterval, tc.maxIdleAge, 0)
+		settings := normalizeIdleSettings(true, 24*time.Hour, 50_000, tc.scanInterval, tc.maxIdleAge)
 		if got := effectiveMaxIdleAge(settings) - settings.idleAfter; got != tc.wantWindow {
 			t.Errorf("maximum %v and scan interval %v yielded window %v, want %v", tc.maxIdleAge, tc.scanInterval, got, tc.wantWindow)
 		}
@@ -529,11 +530,242 @@ func TestNormalizeIdleSettingsDefaults(t *testing.T) {
 	if DefaultIdleMinTokens != 85_000 {
 		t.Fatalf("DefaultIdleMinTokens = %d, want 85000", DefaultIdleMinTokens)
 	}
-	settings := normalizeIdleSettings(true, 0, 0, 0, 0, 0)
+	settings := normalizeIdleSettings(true, 0, 0, 0, 0)
 	if settings.idleAfter != 20*time.Minute {
 		t.Fatalf("default idleAfter = %v, want 20m", settings.idleAfter)
 	}
 	if settings.minTokens != DefaultIdleMinTokens {
 		t.Fatalf("default minTokens = %d, want %d", settings.minTokens, DefaultIdleMinTokens)
+	}
+}
+
+func TestIdleWorkerBlacklistsSessionAfterCompactionError(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = services.Close() }()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	badIdleAt := now.Add(-25 * time.Minute)
+	goodIdleAt := now.Add(-30 * time.Minute)
+
+	badSess, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-bad",
+		State: map[string]any{"modelProvider": "bad-model"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendCompactableIdleHistory(t, services.Sessions, badSess.Session, badIdleAt, 30_000)
+
+	goodSess, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-good",
+		State: map[string]any{"modelProvider": "good-model"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendCompactableIdleHistory(t, services.Sessions, goodSess.Session, goodIdleAt, 30_000)
+
+	badSummarizer := &stubIdleSummarizer{
+		fn: func(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
+			return compaction.SummarizeResult{}, errors.New("upstream compaction failure")
+		},
+	}
+	goodSummarizer := &stubIdleSummarizer{}
+	var badEstimateCalls atomic.Int32
+
+	worker := NewIdleWorker(IdleWorkerConfig{
+		AppName:   "tuka",
+		Enabled:   true,
+		IdleAfter: 20 * time.Minute,
+		MinTokens: 50_000,
+		Sessions:  services.Sessions,
+		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
+			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
+		},
+		ResolveModel: func(provider string) (IdleModelTarget, bool) {
+			if provider == "bad-model" {
+				return IdleModelTarget{
+					Provider:      "bad-model",
+					Summarizer:    badSummarizer,
+					HardThreshold: 200_000,
+					Estimate: func(_ context.Context, events []*session.Event) (int, error) {
+						badEstimateCalls.Add(1)
+						return testEstimateEvents(events), nil
+					},
+				}, true
+			}
+			return IdleModelTarget{
+				Provider:      "good-model",
+				Summarizer:    goodSummarizer,
+				HardThreshold: 200_000,
+				Estimate: func(_ context.Context, events []*session.Event) (int, error) {
+					return testEstimateEvents(events), nil
+				},
+			}, true
+		},
+		Now: func() time.Time { return now },
+	})
+
+	// First pass: sess-bad errors and gets blacklisted; sess-good still compacts.
+	if n := worker.RunOnce(ctx); n != 1 {
+		t.Fatalf("first RunOnce compacted %d sessions, want 1", n)
+	}
+	if badSummarizer.calls.Load() != 1 || goodSummarizer.calls.Load() != 1 {
+		t.Fatalf("summarizer calls bad=%d good=%d, want 1 and 1", badSummarizer.calls.Load(), goodSummarizer.calls.Load())
+	}
+	estimatesAfterFirst := badEstimateCalls.Load()
+
+	// Later pass well past any cooldown: sess-bad remains skipped without even re-estimating.
+	now = now.Add(30 * time.Minute)
+	if n := worker.RunOnce(ctx); n != 0 {
+		t.Fatalf("second RunOnce compacted %d sessions, want 0", n)
+	}
+	if badSummarizer.calls.Load() != 1 || badEstimateCalls.Load() != estimatesAfterFirst {
+		t.Fatalf("blacklisted session was retried: summarizer=%d estimate=%d (was %d)",
+			badSummarizer.calls.Load(), badEstimateCalls.Load(), estimatesAfterFirst)
+	}
+
+	// Even after new activity refreshes the session timestamp and Apply updates settings,
+	// the blacklisted session must remain skipped.
+	reloaded, err := services.Sessions.Get(ctx, &session.GetRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-bad",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTextEvent(t, services.Sessions, reloaded.Session, "inv-4", "user", genai.RoleUser, strings.Repeat("x", 10_000), now)
+	now = now.Add(25 * time.Minute)
+	worker.Apply(true, 15*time.Minute, 30_000)
+	if n := worker.RunOnce(ctx); n != 0 {
+		t.Fatalf("post-activity RunOnce compacted %d sessions, want 0", n)
+	}
+	if badSummarizer.calls.Load() != 1 || badEstimateCalls.Load() != estimatesAfterFirst {
+		t.Fatalf("blacklisted session was retried after new activity/Apply: summarizer=%d estimate=%d (was %d)",
+			badSummarizer.calls.Load(), badEstimateCalls.Load(), estimatesAfterFirst)
+	}
+}
+
+func TestIdleWorkerBlacklistsSessionAfterEstimateError(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = services.Close() }()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	idleAt := now.Add(-25 * time.Minute)
+
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-est-err",
+		State: map[string]any{"modelProvider": "openai"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendCompactableIdleHistory(t, services.Sessions, created.Session, idleAt, 30_000)
+
+	summarizer := &stubIdleSummarizer{}
+	var estimateCalls atomic.Int32
+	worker := NewIdleWorker(IdleWorkerConfig{
+		AppName:   "tuka",
+		Enabled:   true,
+		IdleAfter: 20 * time.Minute,
+		MinTokens: 50_000,
+		Sessions:  services.Sessions,
+		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
+			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
+		},
+		ResolveModel: func(string) (IdleModelTarget, bool) {
+			return IdleModelTarget{
+				Provider:   "openai",
+				Summarizer: summarizer,
+				Estimate: func(context.Context, []*session.Event) (int, error) {
+					estimateCalls.Add(1)
+					return 0, errors.New("estimate failed")
+				},
+			}, true
+		},
+		Now: func() time.Time { return now },
+	})
+
+	if n := worker.RunOnce(ctx); n != 0 || estimateCalls.Load() != 1 || summarizer.calls.Load() != 0 {
+		t.Fatalf("first RunOnce compacted=%d estimates=%d summarizer=%d", n, estimateCalls.Load(), summarizer.calls.Load())
+	}
+
+	now = now.Add(20 * time.Minute)
+	worker.Apply(true, 15*time.Minute, 30_000)
+	if n := worker.RunOnce(ctx); n != 0 || estimateCalls.Load() != 1 || summarizer.calls.Load() != 0 {
+		t.Fatalf("second RunOnce should skip blacklisted session: compacted=%d estimates=%d summarizer=%d",
+			n, estimateCalls.Load(), summarizer.calls.Load())
+	}
+}
+
+func TestIdleWorkerDoesNotBlacklistOnContextCancellation(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = services.Close() }()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	idleAt := now.Add(-25 * time.Minute)
+
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-cancel",
+		State: map[string]any{"modelProvider": "openai"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendCompactableIdleHistory(t, services.Sessions, created.Session, idleAt, 30_000)
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	firstCall := true
+	summarizer := &stubIdleSummarizer{
+		fn: func(callCtx context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+			if firstCall {
+				firstCall = false
+				cancel()
+				return compaction.SummarizeResult{}, callCtx.Err()
+			}
+			return compaction.SummarizeResult{
+				Content: genai.NewContentFromText("## Handoff\nCompact summary", genai.RoleModel),
+			}, nil
+		},
+	}
+
+	worker := NewIdleWorker(IdleWorkerConfig{
+		AppName:   "tuka",
+		Enabled:   true,
+		IdleAfter: 20 * time.Minute,
+		MinTokens: 50_000,
+		Sessions:  services.Sessions,
+		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
+			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
+		},
+		ResolveModel: func(string) (IdleModelTarget, bool) {
+			return IdleModelTarget{
+				Provider:      "openai",
+				Summarizer:    summarizer,
+				HardThreshold: 200_000,
+				Estimate: func(_ context.Context, events []*session.Event) (int, error) {
+					return testEstimateEvents(events), nil
+				},
+			}, true
+		},
+		Now: func() time.Time { return now },
+	})
+
+	if n := worker.RunOnce(cancelCtx); n != 0 {
+		t.Fatalf("canceled RunOnce compacted %d sessions, want 0", n)
+	}
+	if n := worker.RunOnce(ctx); n != 1 || summarizer.calls.Load() != 2 {
+		t.Fatalf("subsequent RunOnce compacted %d sessions with %d calls, want 1 and 2", n, summarizer.calls.Load())
 	}
 }

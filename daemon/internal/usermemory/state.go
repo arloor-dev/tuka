@@ -11,6 +11,17 @@ func (s *userState) initMaps() {
 	if s.Jobs == nil {
 		s.Jobs = make(map[string]job)
 	}
+	if s.SessionLastActivity == nil {
+		s.SessionLastActivity = make(map[string]time.Time)
+		// Preserve legacy queue activity before another session updates LastActivity.
+		for _, j := range s.Jobs {
+			if !s.LastActivity.IsZero() {
+				s.SessionLastActivity[j.SessionID] = s.LastActivity
+			} else if j.CreatedAt.After(s.SessionLastActivity[j.SessionID]) {
+				s.SessionLastActivity[j.SessionID] = j.CreatedAt
+			}
+		}
+	}
 	if s.Completed == nil {
 		s.Completed = make(map[string]bool)
 	}
@@ -29,6 +40,22 @@ func (s *userState) initMaps() {
 	if s.DeletedSessionAt == nil {
 		s.DeletedSessionAt = make(map[string]time.Time)
 	}
+}
+
+func sessionLastActivity(state userState, sessionID string) time.Time {
+	if at := state.SessionLastActivity[sessionID]; !at.IsZero() {
+		return at
+	}
+	if !state.LastActivity.IsZero() {
+		return state.LastActivity
+	}
+	var latest time.Time
+	for _, j := range state.Jobs {
+		if j.SessionID == sessionID && j.CreatedAt.After(latest) {
+			latest = j.CreatedAt
+		}
+	}
+	return latest
 }
 
 func (s *userState) complete(id string, now time.Time) {
@@ -60,11 +87,16 @@ func pruneState(s *userState, now time.Time) bool {
 		changed = true
 	}
 	oldest := now
+	queuedSessions := make(map[string]bool)
 	for _, j := range s.Jobs {
+		queuedSessions[j.SessionID] = true
 		if j.CreatedAt.Before(oldest) {
 			oldest = j.CreatedAt
 		}
 	}
+	changed = len(pruneTimes(s.SessionLastActivity, cutoff, 1024, func(id string, _ time.Time) bool {
+		return !queuedSessions[id]
+	})) > 0 || changed
 	canPruneBarrier := func(_ string, at time.Time) bool { return len(s.Jobs) == 0 || oldest.After(at) }
 	for _, id := range pruneTimes(s.DeletedSessionAt, cutoff, 1024, canPruneBarrier) {
 		delete(s.DeletedSessions, id)

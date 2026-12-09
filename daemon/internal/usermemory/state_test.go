@@ -16,7 +16,9 @@ func TestPruneStatePreservesQueuedEvidenceBarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	state.initMaps()
-	state.Jobs["queued"] = job{CreatedAt: expired.Add(-time.Second)}
+	state.Jobs["queued"] = job{SessionID: "queued-session", CreatedAt: expired.Add(-time.Second)}
+	state.SessionLastActivity["queued-session"] = expired
+	state.SessionLastActivity["expired-session"] = expired
 	state.Completed["queued"], state.CompletedAt["queued"] = true, expired
 	state.Completed["expired"], state.CompletedAt["expired"] = true, expired
 	state.ManualWrites["notes/work.md"] = expired
@@ -28,6 +30,7 @@ func TestPruneStatePreservesQueuedEvidenceBarriers(t *testing.T) {
 		state.Completed[id], state.CompletedAt[id] = true, at
 		state.Deleted[id], state.ManualWrites[id] = at, at
 		state.DeletedSessions[id], state.DeletedSessionAt[id] = true, at
+		state.SessionLastActivity[id] = at
 		state.RecentDeleted = append(state.RecentDeleted, deletedNote{Path: id, DeletedAt: at})
 		state.FailedJobs = append(state.FailedJobs, failedJob{InvocationID: id, FailedAt: at})
 	}
@@ -43,10 +46,45 @@ func TestPruneStatePreservesQueuedEvidenceBarriers(t *testing.T) {
 	if len(state.RecentDeleted) != 64 || len(state.FailedJobs) != 64 || !state.DeletedSessionAt["legacy"].Equal(now) {
 		t.Fatal("recent history bounds or migration missing")
 	}
+	if len(state.SessionLastActivity) != 1024 || !state.SessionLastActivity["queued-session"].Equal(expired) || !state.SessionLastActivity["expired-session"].IsZero() {
+		t.Fatal("session activity pruning did not preserve the queued session")
+	}
 	delete(state.Jobs, "queued")
 	if !pruneState(&state, now) || state.Completed["queued"] || state.DeletedSessions["old"] ||
-		len(state.ManualWrites) != 1024 || len(state.Deleted) != 1024 || len(state.DeletedSessions) != 1024 {
+		len(state.ManualWrites) != 1024 || len(state.Deleted) != 1024 || len(state.DeletedSessions) != 1024 || !state.SessionLastActivity["queued-session"].IsZero() {
 		t.Fatal("unused barriers or completed history were not pruned")
+	}
+}
+
+func TestLegacySessionActivityFallback(t *testing.T) {
+	var state userState
+	if err := json.Unmarshal([]byte(`{
+		"lastActivity":"2026-01-01T01:00:00Z",
+		"jobs":{
+			"old":{"sessionId":"chat","createdAt":"2026-01-01T00:30:00Z","ready":true},
+			"new":{"sessionId":"chat","createdAt":"2026-01-01T00:45:00Z","ready":true},
+			"other":{"sessionId":"other","createdAt":"2026-01-01T00:55:00Z","ready":true}
+		}
+	}`), &state); err != nil {
+		t.Fatal(err)
+	}
+	last := state.LastActivity
+	if got := sessionLastActivity(state, "chat"); !got.Equal(last) || len(selectEligibleJobs(state, nil, last.Add(30*time.Second), time.Minute)) != 0 {
+		t.Fatalf("legacy idle check did not use lastActivity: %v", got)
+	}
+	withoutGlobal := state
+	withoutGlobal.LastActivity = time.Time{}
+	if got := sessionLastActivity(withoutGlobal, "chat"); !got.Equal(state.Jobs["new"].CreatedAt) {
+		t.Fatalf("expected the newest queued turn in chat, got %v", got)
+	}
+	withoutGlobal.initMaps()
+	if got := withoutGlobal.SessionLastActivity["chat"]; !got.Equal(state.Jobs["new"].CreatedAt) {
+		t.Fatalf("initialization did not preserve the newest queued turn: %v", got)
+	}
+	state.initMaps()
+	state.LastActivity = last.Add(time.Hour)
+	if got := sessionLastActivity(state, "chat"); !got.Equal(last) || len(selectEligibleJobs(state, nil, last.Add(time.Hour), time.Minute)) != 3 {
+		t.Fatalf("another session's new activity displaced legacy queue activity: %v", got)
 	}
 }
 
@@ -89,6 +127,38 @@ func TestStartupKeepsUnchangedMemoryFilesAndClosePersistsFastState(t *testing.T)
 		if err != nil || !os.SameFile(before[i], after) {
 			t.Fatalf("unchanged %s rewritten at startup: %v", name, err)
 		}
+	}
+}
+
+func TestStartupDoesNotRewriteLegacyStateWithoutQueuedJobs(t *testing.T) {
+	s, _ := newFixture(t, &extractionModel{})
+	u, err := s.user("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const statePath = ".state/state.json"
+	if err := u.root.WriteFile(statePath, []byte(`{"userId":"alice","jobs":{},"lastActivity":"2026-01-01T01:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := u.root.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := New(s.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	u, err = reopened.user("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := u.root.Stat(statePath)
+	if err != nil || !os.SameFile(before, after) || u.state.SessionLastActivity == nil {
+		t.Fatalf("legacy state did not initialize without a rewrite: %v", err)
 	}
 }
 

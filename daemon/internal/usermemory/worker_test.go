@@ -11,7 +11,9 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -67,8 +69,11 @@ func queueEvidence(t *testing.T, s *Service, sessionID, invocationID, text strin
 	if err != nil {
 		t.Fatal(err)
 	}
+	u.mu.Lock()
 	u.state.Jobs[invocationID] = job{SessionID: sessionID, InvocationID: invocationID, CreatedAt: e.Timestamp, Ready: true}
 	u.state.LastActivity = e.Timestamp
+	u.state.SessionLastActivity[sessionID] = e.Timestamp
+	u.mu.Unlock()
 	return u, Source{SessionID: sessionID, EventID: e.ID}
 }
 
@@ -110,6 +115,165 @@ func TestMissingSessionAndOversizeEvidence(t *testing.T) {
 	s.process(t.Context(), u)
 	if calls != 1 || len(u.state.Jobs) != 0 || len(u.state.FailedJobs) != 0 {
 		t.Fatalf("calls=%d queued=%d failed=%d", calls, len(u.state.Jobs), len(u.state.FailedJobs))
+	}
+}
+
+func TestExtractionDropsPermanentFailuresImmediately(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		code   contracts.ErrorCode
+		reason string
+	}{
+		{"rate limited", contracts.ErrRateLimited, "rate_limited"},
+		{"auth required", contracts.ErrAuthRequired, "model_error"},
+		{"permission denied", contracts.ErrPermissionDenied, "model_error"},
+		{"invalid argument", contracts.ErrInvalidArgument, "model_error"},
+		{"unsupported capability", contracts.ErrUnsupportedCapability, "model_error"},
+		{"budget exceeded", contracts.ErrBudgetExceeded, "model_error"},
+		{"provider output limit", contracts.ErrOutputLimit, "output_too_large"},
+		{"oversized output", "", "output_too_large"},
+		{"too many changes", "", "too_many_changes"},
+		{"file quota", "", "file_quota"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			m := scriptedMemoryModel(func(req *model.LLMRequest) (string, error) {
+				calls++
+				prompt := promptFromRequest(t, req)
+				if len(prompt.Events) != 2 {
+					t.Fatalf("model call %d got %d events, want the full batch of 2", calls, len(prompt.Events))
+				}
+				if tc.code != "" {
+					return "", contracts.E(tc.code, "provider rejected extraction", nil)
+				}
+				switch tc.reason {
+				case "output_too_large":
+					return strings.Repeat("x", (1<<20)+1), nil
+				case "too_many_changes":
+					return proposalJSON(t, make([]proposal, 21)...), nil
+				default:
+					return proposalJSON(t, proposal{
+						Path: "notes/coffee.md", Content: coffeeNote, Sources: []Source{prompt.Events[0].Source},
+					}), nil
+				}
+			})
+			s, _ := newFixture(t, m)
+			u, _ := queueEvidence(t, s, "coffee", "first", "我喝咖啡不加糖")
+			queueEvidence(t, s, "travel", "second", "项目在东京设有基地")
+			if tc.reason == "file_quota" {
+				for i := range MaxFiles {
+					path := fmt.Sprintf("notes/filler-%03d.md", i)
+					if err := u.root.WriteFile(path, []byte(tokyoNote), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			ctx := t.Context()
+			if advanced := s.processDue(ctx, u, 0); !advanced || calls != 1 || len(u.state.Jobs) != 0 || len(u.state.FailedJobs) != 2 {
+				t.Fatalf("advanced=%t calls=%d queued=%+v failed=%+v", advanced, calls, u.state.Jobs, u.state.FailedJobs)
+			}
+			for _, failed := range u.state.FailedJobs {
+				if failed.Attempts != 1 || failed.Reason != tc.reason || !u.state.Completed[failed.InvocationID] || u.state.CompletedAt[failed.InvocationID].IsZero() {
+					t.Fatalf("unexpected dead letter: %+v, want one completed attempt with reason %q", failed, tc.reason)
+				}
+			}
+			if !u.state.Completed["first"] || !u.state.Completed["second"] {
+				t.Fatalf("batch was not fully acknowledged: %+v", u.state.Completed)
+			}
+			if advanced := s.processDue(ctx, u, 0); advanced || calls != 1 {
+				t.Fatalf("dropped batch ran again: advanced=%t calls=%d", advanced, calls)
+			}
+			if _, err := s.Read(ctx, "alice", "notes/coffee.md", 0, 0); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failed batch wrote a note: %v", err)
+			}
+		})
+	}
+}
+
+func TestExtractionRetriesTransientFailureOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		firstErr  error
+		firstText string
+		dropped   string
+	}{
+		{name: "unavailable twice", firstErr: contracts.E(contracts.ErrUnavailable, "provider busy", nil), dropped: "model_error"},
+		{name: "timeout twice", firstErr: context.DeadlineExceeded, dropped: "timeout"},
+		{name: "valid response after JSON parse error", firstText: "invalid JSON"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				m := scriptedMemoryModel(func(req *model.LLMRequest) (string, error) {
+					calls++
+					if calls == 1 || tc.dropped != "" {
+						return tc.firstText, tc.firstErr
+					}
+					return proposalJSON(t, proposal{
+						Path: "notes/coffee.md", Content: coffeeNote, Sources: []Source{promptFromRequest(t, req).Events[0].Source},
+					}), nil
+				})
+				s, _ := newFixture(t, m)
+				u, source := queueEvidence(t, s, "coffee", "turn", "我喝咖啡不加糖")
+				ctx := t.Context()
+				if advanced := s.processDue(ctx, u, 0); advanced || calls != 1 || len(u.state.FailedJobs) != 0 || u.state.Completed["turn"] {
+					t.Fatalf("first failure: advanced=%t calls=%d completed=%v failed=%+v", advanced, calls, u.state.Completed, u.state.FailedJobs)
+				}
+				j := u.state.Jobs["turn"]
+				if j.Attempts != 1 || !j.NextAttempt.After(time.Now()) {
+					t.Fatalf("first failure did not schedule a retry: %+v", j)
+				}
+				if advanced := s.processDue(ctx, u, 0); advanced || calls != 1 {
+					t.Fatalf("retried before NextAttempt: advanced=%t calls=%d", advanced, calls)
+				}
+				time.Sleep(time.Until(j.NextAttempt))
+				if advanced := s.processDue(ctx, u, 0); !advanced || calls != 2 || len(u.state.Jobs) != 0 || !u.state.Completed["turn"] {
+					t.Fatalf("retry: advanced=%t calls=%d queued=%+v completed=%v", advanced, calls, u.state.Jobs, u.state.Completed)
+				}
+				notes, err := s.List(ctx, "alice")
+				if err != nil {
+					t.Fatal(err)
+				}
+				failed := u.state.FailedJobs
+				if tc.dropped != "" {
+					if len(failed) != 1 || failed[0].InvocationID != "turn" || failed[0].Attempts != 2 || failed[0].Reason != tc.dropped || len(notes) != 0 {
+						t.Fatalf("second failure: failed=%+v notes=%+v", failed, notes)
+					}
+				} else if len(failed) != 0 || len(notes) != 1 || notes[0].Path != "notes/coffee.md" || !reflect.DeepEqual(notes[0].Sources, []Source{source}) {
+					t.Fatalf("successful retry: failed=%+v notes=%+v", failed, notes)
+				}
+				time.Sleep(time.Hour)
+				if advanced := s.processDue(ctx, u, 0); advanced || calls != 2 {
+					t.Fatalf("ran a third attempt: advanced=%t calls=%d", advanced, calls)
+				}
+			})
+		})
+	}
+}
+
+func TestExtractionHalvesOversizedPromptBeforeModelCall(t *testing.T) {
+	largeText := strings.Repeat("x", maxPromptBytes*3/4)
+	var sources []Source
+	m := scriptedMemoryModel(func(req *model.LLMRequest) (string, error) {
+		prompt := promptFromRequest(t, req)
+		if len(prompt.Events) != 1 || prompt.Events[0].Text != largeText || len(plainText(req.Contents[0])) > maxPromptBytes {
+			t.Fatalf("model received an oversized or truncated batch: events=%d prompt bytes=%d", len(prompt.Events), len(plainText(req.Contents[0])))
+		}
+		sources = append(sources, prompt.Events[0].Source)
+		return proposalJSON(t), nil
+	})
+	s, _ := newFixture(t, m)
+	u, first := queueEvidence(t, s, "coffee", "first", largeText)
+	_, second := queueEvidence(t, s, "travel", "second", largeText)
+	ctx := t.Context()
+	if advanced := s.processDue(ctx, u, 0); !advanced || !reflect.DeepEqual(sources, []Source{first}) || !u.state.Completed["first"] {
+		t.Fatalf("first half: advanced=%t model sources=%+v completed=%+v", advanced, sources, u.state.Completed)
+	}
+	if j := u.state.Jobs["second"]; len(u.state.Jobs) != 1 || !j.Ready || j.Attempts != 0 || !j.NextAttempt.IsZero() {
+		t.Fatalf("remaining job spent an attempt: %+v", u.state.Jobs)
+	}
+	if advanced := s.processDue(ctx, u, 0); !advanced || !reflect.DeepEqual(sources, []Source{first, second}) || !u.state.Completed["second"] || len(u.state.Jobs) != 0 || len(u.state.FailedJobs) != 0 {
+		t.Fatalf("second half: advanced=%t model sources=%+v queued=%+v failed=%+v", advanced, sources, u.state.Jobs, u.state.FailedJobs)
 	}
 }
 
@@ -355,12 +519,202 @@ func TestTrivialLearningDefersThenJoinsOrSkips(t *testing.T) {
 	}
 }
 
+func TestWorkerExtractsIdleSessionWithUnrelatedActivity(t *testing.T) {
+	for _, activity := range []string{"active", "recent"} {
+		t.Run(activity, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := &extractionModel{}
+				s, _ := newFixture(t, m)
+				defer s.Close()
+				u, _ := queueEvidence(t, s, "busy", "busy-turn", "另一个会话的证据")
+				_, source := queueEvidence(t, s, "idle", "idle-turn", "我喝咖啡不加糖")
+				u.state.SessionLastActivity["idle"] = time.Now().Add(-2 * time.Minute)
+				if activity == "active" {
+					u.state.SessionLastActivity["busy"] = time.Now().Add(-2 * time.Minute)
+					u.active["running"] = "busy"
+				}
+				s.Start(t.Context())
+				synctest.Wait()
+				if len(m.requests) != 1 || !u.state.Completed["idle-turn"] || len(u.state.Jobs) != 1 || !u.state.Jobs["busy-turn"].Ready {
+					t.Fatalf("idle turn did not complete on its own: calls=%d jobs=%+v", len(m.requests), u.state.Jobs)
+				}
+				if events := promptFromRequest(t, m.requests[0]).Events; len(events) != 1 || events[0].Source != source {
+					t.Fatalf("unexpected evidence: %+v", events)
+				}
+			})
+		})
+	}
+}
+
+func TestExtractionCommitChecksBatchActivityAndGeneration(t *testing.T) {
+	for _, action := range []string{"other turn", "same turn", "same session active", "other session write"} {
+		t.Run(action, func(t *testing.T) {
+			m := &extractionModel{entered: make(chan struct{}, 1), release: make(chan struct{})}
+			s, _ := newFixture(t, m)
+			var logs bytes.Buffer
+			s.cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			u, source := queueEvidence(t, s, "first", "extracting", "我喝咖啡不加糖")
+			u.state.SessionLastActivity["first"] = time.Now().Add(-2 * time.Minute)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			var advanced bool
+			go func() {
+				defer close(done)
+				advanced = s.processDue(ctx, u, s.IdleAfter())
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			select {
+			case <-m.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("extraction did not reach the model")
+			}
+			sid := "other"
+			if action == "same turn" {
+				sid = "first"
+			}
+			if action == "same session active" {
+				u.mu.Lock()
+				u.active["running"] = "first"
+				u.mu.Unlock()
+			} else {
+				chat := &chatModel{}
+				if action == "other session write" {
+					chat.call = "memory_write"
+					chat.args = map[string]any{"path": "notes/tokyo.md", "content": tokyoNote, "expected_revision": ""}
+				}
+				r := memoryRunner(t, s, chat)
+				for _, err := range r.Run(ctx, "alice", sid, genai.NewContentFromText("项目在东京设有基地", genai.RoleUser), agent.RunConfig{}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			u.mu.Lock()
+			before := u.cloneState()
+			u.mu.Unlock()
+			close(m.release)
+			<-done
+			if action == "other turn" {
+				if !advanced || !u.state.Completed["extracting"] || len(u.state.Jobs) != 1 || before.SessionLastActivity[sid].IsZero() ||
+					!u.state.SessionLastActivity[sid].Equal(before.SessionLastActivity[sid]) || !u.state.LastActivity.Equal(before.LastActivity) {
+					t.Fatalf("unrelated activity interfered with commit: %+v\n%s", u.state, &logs)
+				}
+				for id, j := range u.state.Jobs {
+					if j.SessionID != sid || !j.Ready || j != before.Jobs[id] {
+						t.Fatalf("unrelated queued job changed: %+v", j)
+					}
+				}
+				notes, err := s.List(ctx, "alice")
+				if err != nil || len(notes) != 1 || !reflect.DeepEqual(notes[0].Sources, []Source{source}) {
+					t.Fatalf("expected a note from the first session: %+v %v", notes, err)
+				}
+				return
+			}
+			if advanced || u.state.Jobs["extracting"] != before.Jobs["extracting"] || !strings.Contains(logs.String(), "status=conflict reason=concurrent_activity") {
+				t.Fatalf("expected an unchanged queue and a concurrency conflict: %+v\n%s", u.state.Jobs, &logs)
+			}
+			if _, err := s.Read(ctx, "alice", "notes/coffee.md", 0, 0); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("extraction wrote a note despite the conflict: %v", err)
+			}
+		})
+	}
+}
+
+func TestWorkerWakesAfterCompletingBatchWithConcurrentEnqueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &extractionModel{entered: make(chan struct{}, 2), release: make(chan struct{})}
+		s, _ := newFixture(t, m)
+		defer s.Close()
+		u, _ := queueEvidence(t, s, "first", "first-turn", "我喝咖啡不加糖")
+		queueEvidence(t, s, "following", "following-turn", "我喝茶不加糖")
+		for _, id := range []string{"first", "following"} {
+			u.state.SessionLastActivity[id] = time.Now().Add(-2 * time.Minute)
+		}
+		// A final-attempt job runs alone, leaving another idle job for the next batch.
+		first := u.state.Jobs["first-turn"]
+		first.CreatedAt = first.CreatedAt.Add(-time.Minute)
+		first.Attempts = maxExtractionAttempts - 1
+		u.state.Jobs[first.InvocationID] = first
+		s.Start(t.Context())
+		synctest.Wait()
+		if len(m.requests) != 1 {
+			t.Fatal("first extraction did not reach the model")
+		}
+		queueEvidence(t, s, "recent", "recent-turn", "刚结束的会话")
+		s.notify()
+		synctest.Wait()
+		close(m.release)
+		synctest.Wait()
+		if len(m.requests) != 2 || !u.state.Completed["following-turn"] || len(u.state.Jobs) != 1 || !u.state.Jobs["recent-turn"].Ready {
+			t.Fatalf("next idle batch did not run before the next poll: calls=%d jobs=%+v", len(m.requests), u.state.Jobs)
+		}
+	})
+}
+
+type countingSessions struct {
+	session.Service
+	reads atomic.Int64
+}
+
+func (s *countingSessions) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
+	s.reads.Add(1)
+	return s.Service.Get(ctx, req)
+}
+
+func TestWorkerTrivialDeferralWaitsForEligibleSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &extractionModel{}
+		s, _ := newFixture(t, m)
+		defer s.Close()
+		u, _ := queueEvidence(t, s, "small", "small-turn", "好的")
+		queueEvidence(t, s, "empty", "empty-turn", "   ")
+		queueEvidence(t, s, "busy", "busy-turn", "我喝咖啡不加糖")
+		for _, id := range []string{"small", "empty", "busy"} {
+			u.state.SessionLastActivity[id] = time.Now().Add(-2 * time.Minute)
+		}
+		u.active["running"] = "busy"
+		sessions := &countingSessions{Service: s.cfg.Sessions}
+		s.cfg.Sessions = sessions
+		s.Start(t.Context())
+		synctest.Wait()
+		if reads := sessions.reads.Load(); reads != 2 || len(u.trivialBatchIDs) != 2 || u.trivialDeferredUntil.IsZero() {
+			t.Fatalf("expected a single evaluation of the deferred batch, got %d reads, batch=%v", reads, u.trivialBatchIDs)
+		}
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if reads := sessions.reads.Load(); reads != 2 || len(m.requests) != 0 {
+			t.Fatalf("deferred batch was reevaluated during unrelated activity: %d reads, %d model calls", reads, len(m.requests))
+		}
+		u.mu.Lock()
+		delete(u.active, "running")
+		u.state.LastActivity = time.Now().UTC()
+		u.state.SessionLastActivity["busy"] = u.state.LastActivity
+		u.mu.Unlock()
+		s.notify()
+		synctest.Wait()
+		if reads := sessions.reads.Load(); reads != 2 {
+			t.Fatalf("recent activity in another session reevaluated the deferred batch: %d reads", reads)
+		}
+		time.Sleep(s.IdleAfter() + time.Second)
+		synctest.Wait()
+		if len(m.requests) != 1 || len(u.state.Jobs) != 0 || len(u.trivialBatchIDs) != 0 || !u.trivialDeferredUntil.IsZero() {
+			t.Fatalf("eligible turns did not join the same batch: calls=%d jobs=%+v", len(m.requests), u.state.Jobs)
+		}
+		if events := promptFromRequest(t, m.requests[0]).Events; len(events) != 2 || events[0].SessionID == events[1].SessionID {
+			t.Fatalf("unexpected batched evidence: %+v", events)
+		}
+	})
+}
+
 func TestMemoryIdleDelayHotUpdateWakesWorker(t *testing.T) {
 	m := &extractionModel{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	s, _ := newFixture(t, m)
 	defer close(m.release)
 	u, _ := queueEvidence(t, s, "experiment", "turn", "我喝咖啡不加糖")
-	u.state.LastActivity = time.Now().Add(-30 * time.Second)
+	u.state.SessionLastActivity["experiment"] = time.Now().Add(-30 * time.Second)
 	s.Start(t.Context())
 	select {
 	case <-m.entered:
@@ -406,6 +760,7 @@ func TestExtractionJSONPayloadAndReasons(t *testing.T) {
 		{&extractionError{"session_read_failed", context.DeadlineExceeded}, "timeout"},
 		{&extractionError{"model_error", context.Canceled}, "canceled"},
 		{contracts.E(contracts.ErrTimeout, "private marker", nil), "timeout"},
+		{contracts.E(contracts.ErrRateLimited, "private marker", nil), "rate_limited"},
 	} {
 		if got := classifyExtractionReason(sample.err); got != sample.want {
 			t.Fatalf("classification=%q want=%q", got, sample.want)

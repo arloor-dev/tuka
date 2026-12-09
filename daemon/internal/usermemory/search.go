@@ -32,7 +32,7 @@ func (s *Service) AddSessionToMemory(ctx context.Context, sess session.Session) 
 	}
 	changed := false
 	for id, j := range u.state.Jobs {
-		if j.SessionID == sess.ID() && !j.Ready && !u.active[id] {
+		if _, active := u.active[id]; j.SessionID == sess.ID() && !j.Ready && !active {
 			j.Ready = true
 			u.state.Jobs[id] = j
 			changed = true

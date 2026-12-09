@@ -47,6 +47,7 @@ var (
 type Config struct {
 	Directory, AppName, AgentName string
 	Sessions                      session.Service
+	ProjectName                   func(ctx context.Context, userID, projectID string) (string, error)
 	Model                         model.LLM // The dedicated memory bridge, with ThinkingMedium.
 	Logger                        *slog.Logger
 	IdleAfter                     time.Duration
@@ -88,19 +89,20 @@ type job struct {
 }
 
 type userState struct {
-	UserID           string               `json:"userId"`
-	Jobs             map[string]job       `json:"jobs"`
-	Completed        map[string]bool      `json:"completed"`
-	LastActivity     time.Time            `json:"lastActivity"`
-	ManualBarrier    time.Time            `json:"manualBarrier"` // Legacy global cutoff.
-	Generation       uint64               `json:"generation"`
-	Deleted          map[string]time.Time `json:"deleted"`
-	DeletedSessions  map[string]bool      `json:"deletedSessions"`
-	DeletedSessionAt map[string]time.Time `json:"deletedSessionAt,omitempty"`
-	ManualWrites     map[string]time.Time `json:"manualWrites,omitempty"`
-	CompletedAt      map[string]time.Time `json:"completedAt,omitempty"`
-	RecentDeleted    []deletedNote        `json:"recentDeleted,omitempty"`
-	FailedJobs       []failedJob          `json:"failedJobs,omitempty"`
+	UserID              string               `json:"userId"`
+	Jobs                map[string]job       `json:"jobs"`
+	Completed           map[string]bool      `json:"completed"`
+	LastActivity        time.Time            `json:"lastActivity"`
+	SessionLastActivity map[string]time.Time `json:"sessionLastActivity,omitempty"`
+	ManualBarrier       time.Time            `json:"manualBarrier"` // Legacy global cutoff.
+	Generation          uint64               `json:"generation"`
+	Deleted             map[string]time.Time `json:"deleted"`
+	DeletedSessions     map[string]bool      `json:"deletedSessions"`
+	DeletedSessionAt    map[string]time.Time `json:"deletedSessionAt,omitempty"`
+	ManualWrites        map[string]time.Time `json:"manualWrites,omitempty"`
+	CompletedAt         map[string]time.Time `json:"completedAt,omitempty"`
+	RecentDeleted       []deletedNote        `json:"recentDeleted,omitempty"`
+	FailedJobs          []failedJob          `json:"failedJobs,omitempty"`
 }
 
 type deletedNote struct {
@@ -124,15 +126,37 @@ type transaction struct {
 }
 
 type userStore struct {
-	mu                   sync.Mutex
-	root                 *os.Root
-	state                userState
-	active               map[string]bool
-	working              bool
-	dirty                bool
-	trivialDeferredUntil time.Time
-	trivialLastActivity  time.Time
-	trivialIdleAfter     time.Duration
+	mu                     sync.Mutex
+	root                   *os.Root
+	state                  userState
+	active                 map[string]string
+	working                bool
+	dirty                  bool
+	trivialDeferredUntil   time.Time
+	trivialBatchIDs        []string
+	trivialSessionActivity map[string]time.Time
+	trivialIdleAfter       time.Duration
+}
+
+func (u *userStore) sessionActive(sessionID string) bool {
+	for _, activeSession := range u.active {
+		if activeSession == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *userStore) isTrivialDeferred(eligible []job, now time.Time, idleAfter time.Duration) bool {
+	if len(eligible) == 0 || len(eligible) != len(u.trivialBatchIDs) || u.trivialIdleAfter != idleAfter || !now.Before(u.trivialDeferredUntil) {
+		return false
+	}
+	for i, j := range eligible {
+		if j.InvocationID != u.trivialBatchIDs[i] || !u.trivialSessionActivity[j.SessionID].Equal(sessionLastActivity(u.state, j.SessionID)) {
+			return false
+		}
+	}
+	return true
 }
 
 type Service struct {
@@ -339,7 +363,7 @@ func (s *Service) user(id string) (*userStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	u := &userStore{root: r, active: make(map[string]bool), state: userState{UserID: id}}
+	u := &userStore{root: r, active: make(map[string]string), state: userState{UserID: id}}
 	ok := false
 	defer func() {
 		if !ok {
@@ -535,6 +559,7 @@ func (u *userStore) commit(state userState, files map[string]*string) error {
 func (u *userStore) cloneState() userState {
 	state := u.state
 	state.Jobs = maps.Clone(state.Jobs)
+	state.SessionLastActivity = maps.Clone(state.SessionLastActivity)
 	state.Completed = maps.Clone(state.Completed)
 	state.CompletedAt = maps.Clone(state.CompletedAt)
 	state.Deleted = maps.Clone(state.Deleted)

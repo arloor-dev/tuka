@@ -599,6 +599,9 @@ func TestAutomaticLearningRetryAndNoBackfill(t *testing.T) {
 	if err := s.DeleteSession(ctx, "alice", "chat"); err != nil {
 		t.Fatal(err)
 	}
+	if _, exists := u.state.SessionLastActivity["chat"]; exists {
+		t.Fatal("deleted chat activity remains")
+	}
 	notes, _ = s.List(ctx, "alice")
 	if len(notes) != 1 {
 		t.Fatal("deleting chat removed learned note")
@@ -754,10 +757,10 @@ func TestWorkerDebounceAndGlobalConcurrency(t *testing.T) {
 		}
 		u, _ := s.user(id)
 		if id != "recent" {
-			u.state.LastActivity = time.Now().Add(-2 * time.Minute)
+			u.state.SessionLastActivity["chat"] = time.Now().Add(-2 * time.Minute)
 		}
 		if id == "busy" {
-			u.active["running"] = true
+			u.active["running"] = "chat"
 		}
 	}
 	s.Start(ctx)
@@ -798,14 +801,30 @@ func TestWorkerDebounceAndGlobalConcurrency(t *testing.T) {
 }
 
 func TestRetryDoesNotReorderNewerEvidence(t *testing.T) {
-	s, _ := newFixture(t, &extractionModel{})
-	u, _ := s.user("alice")
-	now := time.Now()
-	u.state.Jobs["old"] = job{InvocationID: "old", SessionID: "s", CreatedAt: now.Add(-time.Minute), Ready: true, Attempts: 1, NextAttempt: now.Add(time.Hour)}
-	u.state.Jobs["new"] = job{InvocationID: "new", SessionID: "s", CreatedAt: now, Ready: true}
-	s.process(context.Background(), u)
-	if u.state.Jobs["old"].Attempts != 1 || u.state.Jobs["new"].Attempts != 0 || !u.state.Jobs["new"].NextAttempt.IsZero() {
-		t.Fatal("new evidence processed ahead of delayed old task")
+	for _, blocker := range []string{"backoff", "unready"} {
+		t.Run(blocker, func(t *testing.T) {
+			m := &extractionModel{}
+			s, _ := newFixture(t, m)
+			u, source := queueEvidence(t, s, "other", "other", "我喝咖啡不加糖")
+			now := time.Now().UTC()
+			u.state.SessionLastActivity["other"] = now.Add(-2 * time.Minute)
+			u.state.SessionLastActivity["blocked"] = now.Add(-2 * time.Minute)
+			old := job{InvocationID: "old", SessionID: "blocked", CreatedAt: now.Add(-time.Minute)}
+			if blocker == "backoff" {
+				old.Ready, old.Attempts, old.NextAttempt = true, 1, now.Add(time.Hour)
+			}
+			newer := job{InvocationID: "new", SessionID: "blocked", CreatedAt: now, Ready: true}
+			u.state.Jobs["old"], u.state.Jobs["new"] = old, newer
+			if !s.processDue(t.Context(), u, s.IdleAfter()) || !u.state.Completed["other"] || len(m.requests) != 1 {
+				t.Fatal("blocked job prevented extracting the unrelated session")
+			}
+			if events := promptFromRequest(t, m.requests[0]).Events; len(events) != 1 || events[0].Source != source {
+				t.Fatalf("unexpected evidence: %+v", events)
+			}
+			if len(u.state.Jobs) != 2 || u.state.Jobs["old"] != old || u.state.Jobs["new"] != newer {
+				t.Fatalf("jobs in blocked session changed: %+v", u.state.Jobs)
+			}
+		})
 	}
 }
 
