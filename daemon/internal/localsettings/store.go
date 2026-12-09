@@ -107,7 +107,7 @@ const (
 	DefaultIdleCompactionMinutes   = 20
 	MinIdleCompactionMinutes       = 1
 	MaxIdleCompactionMinutes       = 1440
-	DefaultIdleCompactionMinTokens = 50_000
+	DefaultIdleCompactionMinTokens = 85_000
 	MinIdleCompactionMinTokens     = 5_000
 	MaxIdleCompactionMinTokens     = 500_000
 )

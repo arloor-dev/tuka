@@ -524,3 +524,16 @@ func TestIdleWorkerApplyCancelsOldScanAndDiscardsItsAttempt(t *testing.T) {
 		t.Fatalf("new scan compacted %d sessions with %d calls, want 1 and 1", n, summarizer.calls.Load())
 	}
 }
+
+func TestNormalizeIdleSettingsDefaults(t *testing.T) {
+	if DefaultIdleMinTokens != 85_000 {
+		t.Fatalf("DefaultIdleMinTokens = %d, want 85000", DefaultIdleMinTokens)
+	}
+	settings := normalizeIdleSettings(true, 0, 0, 0, 0, 0)
+	if settings.idleAfter != 20*time.Minute {
+		t.Fatalf("default idleAfter = %v, want 20m", settings.idleAfter)
+	}
+	if settings.minTokens != DefaultIdleMinTokens {
+		t.Fatalf("default minTokens = %d, want %d", settings.minTokens, DefaultIdleMinTokens)
+	}
+}

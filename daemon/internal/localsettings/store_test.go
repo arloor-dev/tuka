@@ -245,6 +245,9 @@ func TestIdleCompactionSettingsPatchPreservesContextFieldsWithoutRestart(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	if DefaultIdleCompactionMinTokens != 85_000 {
+		t.Fatalf("DefaultIdleCompactionMinTokens = %d, want 85000", DefaultIdleCompactionMinTokens)
+	}
 	if pub.Context.IdleCompactionEnabled ||
 		pub.Context.IdleCompactionMinutes != DefaultIdleCompactionMinutes ||
 		pub.Context.IdleCompactionMinTokens != DefaultIdleCompactionMinTokens {

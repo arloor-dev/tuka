@@ -233,8 +233,8 @@ impl SettingsInputs {
             }),
             idle_compaction_min_tokens: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .default_value("50000")
-                    .placeholder("50000（范围 5000–500000）")
+                    .default_value("85000")
+                    .placeholder("85000（范围 5000–500000）")
             }),
         }
     }
@@ -380,7 +380,7 @@ impl SettingsInputs {
         let min_tokens = if settings.context.idle_compaction_min_tokens > 0 {
             settings.context.idle_compaction_min_tokens
         } else {
-            50_000
+            85_000
         };
         self.idle_compaction_minutes
             .update(cx, |s, cx| s.set_value(minutes.to_string(), window, cx));
@@ -398,7 +398,7 @@ impl SettingsInputs {
         let saved_tokens = if settings.context.idle_compaction_min_tokens > 0 {
             settings.context.idle_compaction_min_tokens
         } else {
-            50_000
+            85_000
         }
         .to_string();
         self.idle_compaction_minutes.read(cx).value().trim() != saved_minutes

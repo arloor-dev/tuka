@@ -18,6 +18,7 @@ const (
 	DefaultIdleScanInterval       = 30 * time.Second
 	DefaultIdleFailureCooldown    = 10 * time.Minute
 	DefaultIdleEventRetentionSize = 4
+	DefaultIdleMinTokens          = 85_000
 	idleCandidatePageSize         = 32
 	maxIdleCandidatesPerRun       = 256
 	maxIdleCompactionsPerRun      = 8
@@ -124,7 +125,7 @@ func normalizeIdleSettings(enabled bool, idleAfter time.Duration, minTokens int,
 		idleAfter = 20 * time.Minute
 	}
 	if minTokens <= 0 {
-		minTokens = 50_000
+		minTokens = DefaultIdleMinTokens
 	}
 	if scanInterval <= 0 {
 		scanInterval = DefaultIdleScanInterval
