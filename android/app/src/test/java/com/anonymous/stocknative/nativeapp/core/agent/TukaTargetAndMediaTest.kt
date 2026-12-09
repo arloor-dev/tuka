@@ -129,6 +129,20 @@ class TukaTargetAndMediaTest {
         assertFalse(AgentImageProxy.isWithinThumbnailBucket(ImageDimension(1, 1025)))
         assertFalse(AgentImageProxy.isWithinThumbnailBucket(ImageDimension(0, 1024)))
         assertFalse(AgentImageProxy.isWithinThumbnailBucket(null))
+        assertEquals(960, AgentImageProxy.lightboxThumbnailWidth(ImageDimension(800, 600)))
+        assertNull(AgentImageProxy.lightboxThumbnailWidth(ImageDimension(1600, 900)))
+        assertNull(AgentImageProxy.lightboxThumbnailWidth(null))
+    }
+
+    @Test
+    fun `lightboxNeighborIndices returns next then prev within gallery bounds`() {
+        assertEquals(emptyList<Int>(), AgentImageProxy.lightboxNeighborIndices(0, 0))
+        assertEquals(emptyList<Int>(), AgentImageProxy.lightboxNeighborIndices(0, 1))
+        assertEquals(listOf(1), AgentImageProxy.lightboxNeighborIndices(0, 3))
+        assertEquals(listOf(2, 0), AgentImageProxy.lightboxNeighborIndices(1, 3))
+        assertEquals(listOf(1), AgentImageProxy.lightboxNeighborIndices(2, 3))
+        assertEquals(emptyList<Int>(), AgentImageProxy.lightboxNeighborIndices(-1, 3))
+        assertEquals(emptyList<Int>(), AgentImageProxy.lightboxNeighborIndices(3, 3))
     }
 
     @Test

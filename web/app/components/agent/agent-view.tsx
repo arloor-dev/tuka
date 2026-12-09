@@ -3,7 +3,7 @@
 // EventMessage renderer. Extracted from routes/agent.tsx so the public
 // /share/:token landing page can reuse the exact same rendering. Route files
 // import the pieces they need; agent.css stays imported at the route level.
-import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentPropsWithoutRef, ReactNode, WheelEvent as ReactWheelEvent, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import Markdown from "react-markdown";
@@ -78,8 +78,11 @@ import { agentImageProxyUrl } from "~/lib/agent-image-proxy";
 import type { ImageProxyUrlBuilder } from "~/lib/agent-image-proxy";
 import {
   downloadTukaAttachment,
+  isImageUrlDecoded,
   isImageWithinThumbnailBucket,
+  markImageUrlDecoded,
   normalizePendingQuestion,
+  predecodeImageUrl,
   prewarmTukaImage,
   type ImageDimension,
   type ImageDimensionsMap,
@@ -2862,19 +2865,44 @@ export const IMAGE_VIEWER_MIN_SCALE = 0.5;
 export const IMAGE_VIEWER_MAX_SCALE = 4;
 export const IMAGE_VIEWER_SCALE_STEP = 0.25;
 const IMAGE_VIEWER_PAN_CLICK_THRESHOLD = 6;
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+/**
+ * Returns adjacent neighbor indices `[next, prev]` in lightbox prefetch order
+ * (forward navigation first, matching desktop's `prefetch_neighbors`).
+ */
+export function lightboxNeighborIndices(currentIndex: number, total: number): number[] {
+  if (total <= 1 || currentIndex < 0 || currentIndex >= total) return [];
+  const neighbors: number[] = [];
+  if (currentIndex + 1 < total) neighbors.push(currentIndex + 1);
+  if (currentIndex > 0) neighbors.push(currentIndex - 1);
+  return neighbors;
+}
+
+type DisplayedViewerImage = {
+  itemKey: string;
+  src: string;
+  alt: string;
+  dims?: ImageDimension;
+};
 
 function ImageViewerImage({
+  itemKey,
   image,
   target,
   sessionId,
   dims,
   transform,
+  onSettled,
 }: {
+  itemKey: string;
   image: ViewedImageSelection["images"][number];
   target: TukaTarget | null;
   sessionId: string | null;
   dims?: ImageDimension;
   transform: string;
+  onSettled?: (settledKey: string) => void;
 }) {
   const reuseThumbnail = isImageWithinThumbnailBucket(dims);
   const { src, error } = useResolvedTukaImageSrc(image.src, target, {
@@ -2882,41 +2910,130 @@ function ImageViewerImage({
     thumbnailWidth: 960,
     original: !reuseThumbnail,
   });
-  const [imageLoaded, setImageLoaded] = useState(false);
-  const [imageFailed, setImageFailed] = useState(false);
+  const [displayed, setDisplayed] = useState<DisplayedViewerImage | null>(null);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
   const [showSpinner, setShowSpinner] = useState(false);
-  const failed = error || imageFailed;
+  const pendingImgRef = useRef<HTMLImageElement | null>(null);
+  const activeKeyRef = useRef(itemKey);
+  activeKeyRef.current = itemKey;
+
+  const failed = Boolean(error || failedKey === itemKey);
+  const currentDisplayed =
+    !failed &&
+    displayed !== null &&
+    displayed.itemKey === itemKey &&
+    displayed.src === src;
+  const holdImage = !failed && !currentDisplayed ? displayed : null;
+
+  const applyDisplayed = useCallback(
+    (commitKey: string, commitSrc: string, commitAlt: string, commitDims?: ImageDimension) => {
+      if (activeKeyRef.current !== commitKey) return;
+      markImageUrlDecoded(commitSrc);
+      setFailedKey((prev) => (prev === commitKey ? null : prev));
+      setDisplayed((prev) =>
+        prev && prev.itemKey === commitKey && prev.src === commitSrc
+          ? prev
+          : { itemKey: commitKey, src: commitSrc, alt: commitAlt, dims: commitDims }
+      );
+    },
+    []
+  );
+
+  const commitReady = useCallback(
+    (
+      imgEl: HTMLImageElement | null,
+      commitKey: string,
+      commitSrc: string,
+      commitAlt: string,
+      commitDims?: ImageDimension
+    ) => {
+      if (isImageUrlDecoded(commitSrc)) {
+        applyDisplayed(commitKey, commitSrc, commitAlt, commitDims);
+        return;
+      }
+      if (imgEl && typeof imgEl.decode === "function") {
+        imgEl.decode().then(
+          () => applyDisplayed(commitKey, commitSrc, commitAlt, commitDims),
+          () => applyDisplayed(commitKey, commitSrc, commitAlt, commitDims)
+        );
+      } else {
+        applyDisplayed(commitKey, commitSrc, commitAlt, commitDims);
+      }
+    },
+    [applyDisplayed]
+  );
+
+  // If the browser already has the target image loaded/decoded in cache, promote it
+  // before paint (or right after decode) so switching never flashes the dark backdrop.
+  useIsomorphicLayoutEffect(() => {
+    if (currentDisplayed || failed || !src) return;
+    const imgEl = pendingImgRef.current;
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+      commitReady(imgEl, itemKey, src, image.alt, dims);
+    }
+  }, [currentDisplayed, failed, src, itemKey, image.alt, dims, commitReady]);
 
   useEffect(() => {
-    if (reuseThumbnail || imageLoaded || failed) return;
+    setShowSpinner(false);
+    if (currentDisplayed || failed) return;
     const timer = window.setTimeout(() => setShowSpinner(true), 200);
     return () => window.clearTimeout(timer);
-  }, [reuseThumbnail, imageLoaded, failed]);
+  }, [itemKey, currentDisplayed, failed]);
+
+  useEffect(() => {
+    if (currentDisplayed || failed) {
+      onSettled?.(itemKey);
+    }
+  }, [currentDisplayed, failed, itemKey, onSettled]);
+
+  const visibleImage = currentDisplayed ? displayed : holdImage;
 
   return (
     <>
-      {src && !failed && (
+      {visibleImage && !failed && (
         <img
           className="agent-image-viewer-image"
-          src={src}
-          alt={image.alt}
-          width={dims?.width}
-          height={dims?.height}
+          src={visibleImage.src}
+          alt={visibleImage.alt}
+          width={visibleImage.dims?.width}
+          height={visibleImage.dims?.height}
           draggable={false}
-          onLoad={() => setImageLoaded(true)}
-          onError={() => setImageFailed(true)}
           style={{
-            transform,
-            height: dims ? "auto" : undefined,
-            aspectRatio: dims ? `${dims.width} / ${dims.height}` : undefined,
-            visibility: imageLoaded || reuseThumbnail ? undefined : "hidden",
-            color: imageLoaded ? undefined : "transparent",
+            transform: currentDisplayed ? transform : "translate3d(0px, 0px, 0) scale(1)",
+            height: visibleImage.dims ? "auto" : undefined,
+            aspectRatio: visibleImage.dims
+              ? `${visibleImage.dims.width} / ${visibleImage.dims.height}`
+              : undefined,
+          }}
+        />
+      )}
+      {!currentDisplayed && !failed && src && (
+        <img
+          key={itemKey}
+          ref={pendingImgRef}
+          className="agent-image-viewer-image is-pending"
+          src={src}
+          alt=""
+          aria-hidden="true"
+          decoding="async"
+          draggable={false}
+          onLoad={(event) => {
+            commitReady(event.currentTarget, itemKey, src, image.alt, dims);
+          }}
+          onError={() => {
+            if (activeKeyRef.current === itemKey) {
+              setFailedKey(itemKey);
+            }
           }}
         />
       )}
       {failed && <span className="agent-image-viewer-status" role="status">图片加载失败</span>}
-      {!imageLoaded && !failed && showSpinner && (
-        <span className="agent-image-viewer-spinner" role="status" aria-label="正在加载原图" />
+      {!currentDisplayed && !failed && showSpinner && (
+        <span
+          className={`agent-image-viewer-spinner ${holdImage ? "is-corner" : ""}`}
+          role="status"
+          aria-label="正在加载原图"
+        />
       )}
     </>
   );
@@ -2938,6 +3055,7 @@ export function ImageViewer({
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [settledKey, setSettledKey] = useState<string | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef({ pointerId: -1, x: 0, y: 0, originX: 0, originY: 0 });
@@ -2947,6 +3065,9 @@ export function ImageViewer({
   const image = selection.images[imageIndex] ?? selection.images[0];
   const hasPrevious = imageIndex > 0;
   const hasNext = imageIndex < selection.images.length - 1;
+  const currentItemKey = image
+    ? JSON.stringify([viewerTarget?.id, viewerSessionId, imageIndex, image.src])
+    : "";
 
   const updateScale = useCallback(
     (next: number | ((current: number) => number)) => {
@@ -2970,17 +3091,49 @@ export function ImageViewer({
 
   const showPrevious = useCallback(() => {
     setImageIndex((current) => Math.max(0, current - 1));
+    setScale(1);
+    setOffset({ x: 0, y: 0 });
   }, []);
 
   const showNext = useCallback(() => {
     setImageIndex((current) =>
       Math.min(selection.images.length - 1, current + 1)
     );
+    setScale(1);
+    setOffset({ x: 0, y: 0 });
   }, [selection.images.length]);
 
   useEffect(() => {
     resetView();
   }, [imageIndex, resetView]);
+
+  // Once the current lightbox image has settled, prewarm & predecode `[next, prev]`
+  // so flipping images switches immediately without blanking to the dark backdrop.
+  useEffect(() => {
+    if (!currentItemKey || settledKey !== currentItemKey) return;
+    for (const neighborIdx of lightboxNeighborIndices(imageIndex, selection.images.length)) {
+      const neighbor = selection.images[neighborIdx];
+      if (!neighbor?.src) continue;
+      const neighborDims = imageDimensions?.[neighbor.src];
+      const neighborReuseThumb = isImageWithinThumbnailBucket(neighborDims);
+      if (viewerTarget) {
+        prewarmTukaImage(neighbor.src, viewerTarget, {
+          sessionId: viewerSessionId,
+          original: !neighborReuseThumb,
+        });
+      } else {
+        predecodeImageUrl(neighbor.src);
+      }
+    }
+  }, [
+    currentItemKey,
+    settledKey,
+    imageIndex,
+    selection.images,
+    imageDimensions,
+    viewerTarget,
+    viewerSessionId,
+  ]);
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -3215,12 +3368,13 @@ export function ImageViewer({
         aria-label="图片查看区域，可使用滚轮缩放，放大后拖动"
       >
         <ImageViewerImage
-          key={JSON.stringify([viewerTarget?.id, viewerSessionId, imageIndex, image.src])}
+          itemKey={currentItemKey}
           image={image}
           target={viewerTarget}
           sessionId={viewerSessionId}
           dims={imageDimensions?.[image.src]}
           transform={`translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`}
+          onSettled={setSettledKey}
         />
       </div>
       <p className="agent-image-viewer-hint">

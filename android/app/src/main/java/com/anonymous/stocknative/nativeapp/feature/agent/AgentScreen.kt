@@ -3,6 +3,8 @@ package com.anonymous.stocknative.nativeapp.feature.agent
 import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
@@ -16,6 +18,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.TransferableContent
@@ -138,10 +141,17 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as ComposeSize
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -174,7 +184,10 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle as collectState
 import coil.compose.SubcomposeAsyncImage
+import coil.imageLoader
+import coil.request.ErrorResult
 import coil.request.ImageRequest
+import coil.request.SuccessResult
 import coil.size.Size
 import com.anonymous.stocknative.nativeapp.core.agent.AgentAttachmentDownloader
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
@@ -3202,6 +3215,46 @@ private fun UserMessageImage(
 
 }
 
+private data class DisplayedViewerFrame(
+    val cacheKey: String,
+    val drawable: Drawable,
+    val aspectRatio: Float,
+)
+
+private fun viewerDrawableAspectRatio(drawable: Drawable, dim: ImageDimension?): Float {
+    if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
+        return drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight
+    }
+    if (dim != null && dim.width > 0 && dim.height > 0) {
+        return dim.width.toFloat() / dim.height
+    }
+    return 1f
+}
+
+@Composable
+private fun rememberViewerDrawablePainter(drawable: Drawable): Painter = remember(drawable) {
+    val bitmap = (drawable as? BitmapDrawable)?.bitmap?.takeIf { !it.isRecycled }
+    if (bitmap != null) {
+        BitmapPainter(bitmap.asImageBitmap())
+    } else {
+        object : Painter() {
+            override val intrinsicSize: ComposeSize
+                get() = if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
+                    ComposeSize(drawable.intrinsicWidth.toFloat(), drawable.intrinsicHeight.toFloat())
+                } else {
+                    ComposeSize.Unspecified
+                }
+
+            override fun DrawScope.onDraw() {
+                drawIntoCanvas { canvas ->
+                    drawable.setBounds(0, 0, size.width.toInt().coerceAtLeast(1), size.height.toInt().coerceAtLeast(1))
+                    drawable.draw(canvas.nativeCanvas)
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun FullscreenImageViewer(
@@ -3213,6 +3266,7 @@ private fun FullscreenImageViewer(
     onDismiss: () -> Unit,
 ) {
     if (images.isEmpty()) return
+    val context = LocalContext.current
     var imageIndex by remember(images, initialIndex) {
         mutableStateOf(initialIndex.coerceIn(0, images.lastIndex))
     }
@@ -3221,9 +3275,129 @@ private fun FullscreenImageViewer(
     var swipeDistance by remember(imageIndex) { mutableFloatStateOf(0f) }
     val image = images[imageIndex]
     val dim = imageDimensions[image.url]
-    var decodedRatio by remember(image.url, activeTarget.id) { mutableFloatStateOf(1f) }
-    val imageAspectRatio = dim?.takeIf { it.width > 0 && it.height > 0 }
-        ?.let { it.width.toFloat() / it.height } ?: decodedRatio
+    val thumbnailWidth = AgentImageProxy.lightboxThumbnailWidth(dim)
+    val resolved = remember(image.url, activeTarget.id, activeTarget.baseUrl, sessionId, thumbnailWidth) {
+        AgentImageProxy.resolve(
+            rawSource = image.url,
+            target = activeTarget,
+            sessionId = sessionId,
+            thumbnailWidth = thumbnailWidth,
+        )
+    }
+
+    var lastDisplayed by remember(images, activeTarget.id) {
+        mutableStateOf<DisplayedViewerFrame?>(null)
+    }
+    var asyncLoadedFrame by remember(images, activeTarget.id) {
+        mutableStateOf<DisplayedViewerFrame?>(null)
+    }
+    var failedCacheKey by remember(images, activeTarget.id) {
+        mutableStateOf<String?>(null)
+    }
+
+    val memoryHitFrame = remember(resolved?.cacheKey, dim) {
+        resolved?.let { asset ->
+            AgentImageProxy.peekMemoryCachedDrawable(context, asset.cacheKey)?.let { drawable ->
+                DisplayedViewerFrame(
+                    cacheKey = asset.cacheKey,
+                    drawable = drawable,
+                    aspectRatio = viewerDrawableAspectRatio(drawable, dim),
+                )
+            }
+        }
+    }
+    val thumbFallbackFrame = remember(resolved?.cacheKey, thumbnailWidth, dim, memoryHitFrame) {
+        if (memoryHitFrame != null || resolved == null || thumbnailWidth != null) {
+            null
+        } else {
+            AgentImageProxy.findCachedThumbnailDrawable(
+                context = context,
+                rawSource = image.url,
+                target = activeTarget,
+                sessionId = sessionId,
+            )?.let { drawable ->
+                DisplayedViewerFrame(
+                    cacheKey = resolved.cacheKey,
+                    drawable = drawable,
+                    aspectRatio = viewerDrawableAspectRatio(drawable, dim),
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(resolved?.cacheKey, activeTarget.id, sessionId, thumbnailWidth) {
+        val asset = resolved ?: return@LaunchedEffect
+        if (memoryHitFrame != null) {
+            if (failedCacheKey == asset.cacheKey) failedCacheKey = null
+            lastDisplayed = memoryHitFrame
+            return@LaunchedEffect
+        }
+        if (asyncLoadedFrame?.cacheKey == asset.cacheKey) {
+            if (failedCacheKey == asset.cacheKey) failedCacheKey = null
+            lastDisplayed = asyncLoadedFrame
+            return@LaunchedEffect
+        }
+        AgentImageProxy.originalPrewarm(asset.cacheKey)?.join()
+        val postPrewarmHit = AgentImageProxy.peekMemoryCachedDrawable(context, asset.cacheKey)
+        if (postPrewarmHit != null) {
+            val frame = DisplayedViewerFrame(
+                cacheKey = asset.cacheKey,
+                drawable = postPrewarmHit,
+                aspectRatio = viewerDrawableAspectRatio(postPrewarmHit, dim),
+            )
+            if (failedCacheKey == asset.cacheKey) failedCacheKey = null
+            asyncLoadedFrame = frame
+            lastDisplayed = frame
+            return@LaunchedEffect
+        }
+        val request = AgentImageProxy.buildLightboxImageRequest(context, asset, thumbnailWidth)
+        when (val result = context.imageLoader.execute(request)) {
+            is SuccessResult -> {
+                val frame = DisplayedViewerFrame(
+                    cacheKey = asset.cacheKey,
+                    drawable = result.drawable,
+                    aspectRatio = viewerDrawableAspectRatio(result.drawable, dim),
+                )
+                if (failedCacheKey == asset.cacheKey) failedCacheKey = null
+                asyncLoadedFrame = frame
+                lastDisplayed = frame
+            }
+            is ErrorResult -> {
+                failedCacheKey = asset.cacheKey
+            }
+        }
+    }
+
+    val currentFrame = when {
+        resolved == null -> null
+        memoryHitFrame != null -> memoryHitFrame
+        asyncLoadedFrame?.cacheKey == resolved.cacheKey -> asyncLoadedFrame
+        else -> null
+    }
+    val currentReady = currentFrame != null
+    val currentFailed = resolved == null || failedCacheKey == resolved.cacheKey
+    val activeFrame = when {
+        currentFailed -> null
+        currentFrame != null -> currentFrame
+        thumbFallbackFrame != null -> thumbFallbackFrame
+        else -> lastDisplayed
+    }
+    val isShowingTarget = currentFrame != null || (!currentFailed && thumbFallbackFrame != null)
+
+    LaunchedEffect(imageIndex, currentReady, currentFailed, activeTarget.id, sessionId) {
+        if (!currentReady && !currentFailed) return@LaunchedEffect
+        for (neighborIndex in AgentImageProxy.lightboxNeighborIndices(imageIndex, images.size)) {
+            val neighbor = images[neighborIndex]
+            AgentImageProxy.prewarmLightboxImage(
+                context = context,
+                rawSource = neighbor.url,
+                target = activeTarget,
+                sessionId = sessionId,
+                dim = imageDimensions[neighbor.url],
+            )
+        }
+    }
+
     val swipeThreshold = with(LocalDensity.current) { 72.dp.toPx() }
 
     LaunchedEffect(imageIndex) {
@@ -3262,10 +3436,14 @@ private fun FullscreenImageViewer(
                                 when {
                                     swipeDistance <= -swipeThreshold && imageIndex < images.lastIndex -> {
                                         imageIndex += 1
+                                        scale = 1f
+                                        offset = Offset.Zero
                                         swipeDistance = 0f
                                     }
                                     swipeDistance >= swipeThreshold && imageIndex > 0 -> {
                                         imageIndex -= 1
+                                        scale = 1f
+                                        offset = Offset.Zero
                                         swipeDistance = 0f
                                     }
                                 }
@@ -3282,36 +3460,56 @@ private fun FullscreenImageViewer(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val availableAspectRatio = maxWidth.value / maxHeight.value
-                    val fittedImageModifier = if (imageAspectRatio >= availableAspectRatio) {
-                        Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(imageAspectRatio)
-                    } else {
-                        Modifier
-                            .fillMaxHeight()
-                            .aspectRatio(imageAspectRatio)
-                    }
-                    val thumbnailWidth = if (AgentImageProxy.isWithinThumbnailBucket(dim)) 960 else null
-                    key(activeTarget.id, image.url, thumbnailWidth) {
-                        StableUrlImage(
-                            url = image.url,
-                            activeTarget = activeTarget,
-                            sessionId = sessionId,
-                            thumbnailWidth = thumbnailWidth,
+                    val availableAspectRatio = maxWidth.value / maxHeight.value.coerceAtLeast(1f)
+                    if (currentFailed) {
+                        Text(
+                            text = if (resolved == null) "图片地址无效" else "图片加载失败",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White.copy(alpha = 0.8f),
+                        )
+                    } else if (activeFrame != null) {
+                        val frameAspectRatio = activeFrame.aspectRatio.takeIf { it.isFinite() && it > 0f } ?: 1f
+                        val fittedImageModifier = if (frameAspectRatio >= availableAspectRatio) {
+                            Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(frameAspectRatio)
+                        } else {
+                            Modifier
+                                .fillMaxHeight()
+                                .aspectRatio(frameAspectRatio)
+                        }
+                        val activeScale = if (isShowingTarget) scale else 1f
+                        val activeOffset = if (isShowingTarget) offset else Offset.Zero
+                        Image(
+                            painter = rememberViewerDrawablePainter(activeFrame.drawable),
                             contentDescription = image.contentDescription,
                             contentScale = ContentScale.Fit,
-                            onIntrinsicAspectRatio = { decodedRatio = it },
-                            lightbox = true,
                             modifier = fittedImageModifier
                                 .graphicsLayer(
-                                    scaleX = scale,
-                                    scaleY = scale,
-                                    translationX = offset.x,
-                                    translationY = offset.y,
+                                    scaleX = activeScale,
+                                    scaleY = activeScale,
+                                    translationX = activeOffset.x,
+                                    translationY = activeOffset.y,
                                 )
                                 .testTag("agent.image-viewer.image"),
                         )
+                    }
+
+                    if (!currentReady && !currentFailed) {
+                        key(resolved?.cacheKey) {
+                            if (activeFrame != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .navigationBarsPadding()
+                                        .padding(20.dp),
+                                ) {
+                                    DelayedAgentImageSpinner()
+                                }
+                            } else {
+                                DelayedAgentImageSpinner()
+                            }
+                        }
                     }
                 }
             }

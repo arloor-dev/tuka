@@ -3297,6 +3297,13 @@
   animation: agent-spin 800ms linear infinite;
 }
 
+.agent-image-viewer-spinner.is-corner {
+  right: 20px;
+  bottom: 20px;
+  width: 20px;
+  height: 20px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .agent-image-viewer-spinner {
     animation: none;
@@ -3312,6 +3319,13 @@
   transform-origin: center;
   transition: transform 120ms ease-out;
   will-change: transform;
+}
+
+.agent-image-viewer-image.is-pending {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  transition: none;
 }
 
 .agent-image-viewer-stage.is-dragging .agent-image-viewer-image {

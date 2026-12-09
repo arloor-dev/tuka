@@ -2,9 +2,12 @@ package com.anonymous.stocknative.nativeapp.core.agent
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.util.Base64
 import androidx.core.content.FileProvider
 import coil.imageLoader
+import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import coil.size.Size
 import com.anonymous.stocknative.nativeapp.core.data.SessionStore
@@ -53,21 +56,94 @@ object AgentImageProxy {
     private val windowsDriveRegex = Regex("^[a-zA-Z]:[\\\\/]")
 
     private val originalPrewarms = ConcurrentHashMap<String, Job>()
+    private val thumbnailFallbackWidths = intArrayOf(960, 720, 640, 320)
 
     fun isWithinThumbnailBucket(dim: ImageDimension?, bucket: Int = 1024): Boolean =
         dim != null && dim.width > 0 && dim.height > 0 && maxOf(dim.width, dim.height) <= bucket
 
+    fun lightboxThumbnailWidth(dim: ImageDimension?): Int? =
+        if (isWithinThumbnailBucket(dim)) 960 else null
+
+    /**
+     * Returns adjacent neighbor indices `[next, prev]` in lightbox prefetch order
+     * (forward navigation first, matching desktop's `prefetch_neighbors`).
+     */
+    fun lightboxNeighborIndices(currentIndex: Int, total: Int): List<Int> {
+        if (total <= 1 || currentIndex !in 0 until total) return emptyList()
+        return buildList(2) {
+            if (currentIndex + 1 < total) add(currentIndex + 1)
+            if (currentIndex > 0) add(currentIndex - 1)
+        }
+    }
+
+    fun buildLightboxImageRequest(
+        context: Context,
+        asset: ResolvedAgentAsset,
+        thumbnailWidth: Int?,
+    ): ImageRequest = ImageRequest.Builder(context)
+        .data(asset.coilData)
+        .memoryCacheKey(asset.cacheKey)
+        .diskCacheKey(asset.cacheKey)
+        .apply {
+            if (thumbnailWidth != null || asset.kind == ResolvedAgentAssetKind.EXTERNAL_PROXY) {
+                size(Size.ORIGINAL)
+            }
+        }
+        .crossfade(false)
+        .build()
+
+    fun peekMemoryCachedDrawable(context: Context, cacheKey: String): Drawable? {
+        val bitmap = context.imageLoader.memoryCache
+            ?.get(MemoryCache.Key(cacheKey))
+            ?.bitmap
+            ?.takeIf { !it.isRecycled }
+            ?: return null
+        return BitmapDrawable(context.resources, bitmap)
+    }
+
+    fun findCachedThumbnailDrawable(
+        context: Context,
+        rawSource: String,
+        target: TukaTarget,
+        sessionId: String?,
+    ): Drawable? {
+        for (width in thumbnailFallbackWidths) {
+            val resolved = resolve(rawSource, target, sessionId, thumbnailWidth = width) ?: continue
+            val cached = peekMemoryCachedDrawable(context, resolved.cacheKey)
+            if (cached != null) return cached
+        }
+        return null
+    }
+
     fun prewarmOriginal(context: Context, rawSource: String, target: TukaTarget, sessionId: String?) {
         val asset = resolve(rawSource, target, sessionId) ?: return
         if (asset.kind != ResolvedAgentAssetKind.EXTERNAL_PROXY) return
+        enqueueLightboxPrewarm(context, asset, thumbnailWidth = null)
+    }
+
+    fun prewarmLightboxImage(
+        context: Context,
+        rawSource: String,
+        target: TukaTarget,
+        sessionId: String?,
+        dim: ImageDimension? = null,
+    ) {
+        val thumbnailWidth = lightboxThumbnailWidth(dim)
+        val asset = resolve(rawSource, target, sessionId, thumbnailWidth = thumbnailWidth) ?: return
+        if (asset.kind == ResolvedAgentAssetKind.INLINE_DATA) return
+        enqueueLightboxPrewarm(context, asset, thumbnailWidth = thumbnailWidth)
+    }
+
+    private fun enqueueLightboxPrewarm(
+        context: Context,
+        asset: ResolvedAgentAsset,
+        thumbnailWidth: Int?,
+    ) {
+        val appContext = context.applicationContext
+        if (peekMemoryCachedDrawable(appContext, asset.cacheKey) != null) return
         val job = originalPrewarms.computeIfAbsent(asset.cacheKey) {
-            val request = ImageRequest.Builder(context.applicationContext)
-                .data(asset.coilData)
-                .memoryCacheKey(asset.cacheKey)
-                .diskCacheKey(asset.cacheKey)
-                .size(Size.ORIGINAL)
-                .build()
-            context.imageLoader.enqueue(request).job
+            val request = buildLightboxImageRequest(appContext, asset, thumbnailWidth)
+            appContext.imageLoader.enqueue(request).job
         }
         job.invokeOnCompletion { originalPrewarms.remove(asset.cacheKey, job) }
     }

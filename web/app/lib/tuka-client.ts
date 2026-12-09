@@ -552,32 +552,100 @@ export function resolveTukaAsset(
 
 // Bounded in-memory Blob URL cache for authenticated custom proxy images.
 const MAX_BLOB_CACHE = 120;
+const MAX_PREDECODE_CACHE = 24;
 const blobUrlCache = new Map<string, string>();
 const blobInFlight = new Map<string, Promise<string>>();
-const prewarmedUrls = new Set<string>();
+const predecodedImages = new Map<string, HTMLImageElement>();
+const decodedImageUrls = new Set<string>();
+
+function touchDecodedUrl(url: string): void {
+  decodedImageUrls.delete(url);
+  if (decodedImageUrls.size >= MAX_BLOB_CACHE) {
+    const oldest = decodedImageUrls.values().next().value;
+    if (oldest) decodedImageUrls.delete(oldest);
+  }
+  decodedImageUrls.add(url);
+}
+
+export function isImageUrlDecoded(url: string | null | undefined): boolean {
+  return Boolean(url && decodedImageUrls.has(url));
+}
+
+export function markImageUrlDecoded(url: string): void {
+  if (!url) return;
+  touchDecodedUrl(url);
+}
+
+export function predecodeImageUrl(url: string | null | undefined): void {
+  if (!url || typeof Image === "undefined") return;
+  const existing = predecodedImages.get(url);
+  if (existing) {
+    predecodedImages.delete(url);
+    predecodedImages.set(url, existing);
+    if (existing.complete && existing.naturalWidth > 0 && !decodedImageUrls.has(url)) {
+      if (typeof existing.decode === "function") {
+        void existing.decode().then(
+          () => touchDecodedUrl(url),
+          () => touchDecodedUrl(url),
+        );
+      } else {
+        touchDecodedUrl(url);
+      }
+    }
+    return;
+  }
+  if (predecodedImages.size >= MAX_PREDECODE_CACHE) {
+    const oldest = predecodedImages.keys().next().value;
+    if (oldest) predecodedImages.delete(oldest);
+  }
+  const image = new Image();
+  image.decoding = "async";
+  image.referrerPolicy = "no-referrer";
+  predecodedImages.set(url, image);
+  const finishDecode = () => {
+    if (typeof image.decode === "function") {
+      void image.decode().then(
+        () => touchDecodedUrl(url),
+        () => touchDecodedUrl(url),
+      );
+    } else {
+      touchDecodedUrl(url);
+    }
+  };
+  image.onload = finishDecode;
+  image.onerror = () => {
+    if (predecodedImages.get(url) === image) {
+      predecodedImages.delete(url);
+    }
+    decodedImageUrls.delete(url);
+  };
+  image.src = url;
+  if (image.complete && image.naturalWidth > 0) {
+    finishDecode();
+  }
+}
 
 export function prewarmTukaImage(
   rawSource: string,
   target: TukaTarget | null,
-  options?: { sessionId?: string | null; original?: boolean },
+  options?: { sessionId?: string | null; original?: boolean; thumbnailWidth?: number },
 ): void {
   if (!target || typeof Image === "undefined") return;
   const asset = resolveTukaAsset(rawSource, target, {
     sessionId: options?.sessionId,
-    thumbnailWidth: options?.original ? undefined : 960,
+    thumbnailWidth: options?.original ? undefined : (options?.thumbnailWidth ?? 960),
   });
-  if (!asset || asset.kind === "inline_data") return;
+  if (!asset) return;
+  if (asset.kind === "inline_data") {
+    predecodeImageUrl(asset.directUrl);
+    return;
+  }
   if (asset.needsAuthFetch && asset.proxyPath) {
-    void loadTukaBlobUrl(target, asset.proxyPath, asset.cacheKey).catch(() => {});
-  } else if (asset.directUrl && !prewarmedUrls.has(asset.directUrl)) {
-    const url = asset.directUrl;
-    const oldest = prewarmedUrls.values().next().value;
-    if (prewarmedUrls.size >= MAX_BLOB_CACHE && oldest) prewarmedUrls.delete(oldest);
-    prewarmedUrls.add(url);
-    const image = new Image();
-    image.onerror = () => prewarmedUrls.delete(url);
-    image.referrerPolicy = "no-referrer";
-    image.src = url;
+    void loadTukaBlobUrl(target, asset.proxyPath, asset.cacheKey)
+      .then((blobUrl) => predecodeImageUrl(blobUrl))
+      .catch(() => {});
+  } else if (asset.directUrl) {
+    predecodeImageUrl(asset.directUrl);
   }
 }
 

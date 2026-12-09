@@ -6,6 +6,7 @@ import {
   completeResponseEvent,
   extractRunEventsDetail,
   extractSessionDetail,
+  lightboxNeighborIndices,
   mergeIncomingEvent,
   type AgentEvent,
   type AgentPart,
@@ -114,5 +115,17 @@ describe("mergeIncomingEvent compaction recovery", () => {
     });
     assert.deepEqual(withNextAttempt.map((event) => event.id), ["before", persistedId, "after", nextAttemptId]);
     assert.equal(withNextAttempt[3].parts[0].status, "compacting");
+  });
+});
+
+describe("lightboxNeighborIndices", () => {
+  it("returns [next, prev] for middle items and handles boundaries", () => {
+    assert.deepEqual(lightboxNeighborIndices(0, 0), []);
+    assert.deepEqual(lightboxNeighborIndices(0, 1), []);
+    assert.deepEqual(lightboxNeighborIndices(0, 3), [1]);
+    assert.deepEqual(lightboxNeighborIndices(1, 3), [2, 0]);
+    assert.deepEqual(lightboxNeighborIndices(2, 3), [1]);
+    assert.deepEqual(lightboxNeighborIndices(-1, 3), []);
+    assert.deepEqual(lightboxNeighborIndices(3, 3), []);
   });
 });
