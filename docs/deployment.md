@@ -121,7 +121,16 @@ npm run release:apk -- --bump-version patch   # 或 minor / major
 4. 提交 `chore(android): release vX.Y.Z+code.N`、打 Tag 并推送到 `origin`；
 5. 调用 `gh release create` 在 `arloor/tuka` 创建 GitHub Release 并上传 `release.apk`。
 
-### 3.5 Desktop 桌面端打包与 macOS GitHub Actions 发布（`desktop/`）
+### 3.5 Desktop 桌面端打包与发布（`desktop/`）
+
+macOS 与 Windows 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml) 里的桌面版本号，但发布动作按平台分开。当前版本是 `0.1.8`，已有标签 `macos-v0.1.8`，还没有 `Windows-v0.1.8`。
+
+| 平台 | Git 标签 | 如何发布 |
+| --- | --- | --- |
+| macOS | `macos-vX.Y.Z` | 本地脚本推送标签。自动构建工作流当前已禁用 |
+| Windows | `Windows-vX.Y.Z` | 仅在 Windows 本机手动执行，不使用 GitHub Actions |
+
+不带 `--bump` 时，只给**当前版本**补打本平台还没有的标签，不改版本号。因此可以先发 Mac、以后再发同一个版本的 Windows，或反过来。`--bump` 才会把共享版本号往后推；如果另一平台还没发过当前版本，脚本会警告，避免把那个版本号跳过去。
 
 本地打包详见 [`docs/architecture.md#4-打包内置工具与平台签名`](architecture.md#4-打包内置工具与平台签名)：
 
@@ -130,13 +139,37 @@ npm run release:apk -- --bump-version patch   # 或 minor / major
 ./scripts/bundle-macos.sh --install
 
 # macOS 本地顺带输出 .dmg 与 .zip
-./scripts/bundle-macos.sh --version 0.1.0 --output-dmg dist/Tuka-v0.1.0-macos-arm64.dmg --output-zip dist/Tuka-v0.1.0-macos-arm64.zip
+./scripts/bundle-macos.sh --version 0.1.8 --output-dmg dist/Tuka-v0.1.8-macos-arm64.dmg --output-zip dist/Tuka-v0.1.8-macos-arm64.zip
 ```
 
 ```powershell
-# Windows
+# Windows 本地打包
+.\scripts\bundle-windows.ps1
 .\scripts\bundle-windows.ps1 -Install
 ```
+
+#### Windows 手动发布
+
+在 Windows 上、仓库根目录执行。需要工作区干净，且 `gh auth status` 已登录。此流程没有 workflow 文件，推送 `Windows-v*` 标签也不会触发 GitHub Actions。
+
+```powershell
+# 给当前 desktop/Cargo.toml 版本补打 Windows 标签（已有 macos-v0.1.8 时，这里发 Windows-v0.1.8）
+npm run release:windows
+
+# 共享版本号往后推一档，只发布 Windows。若 macOS 还没发过当前版本，脚本会先警告
+npm run release:windows -- --bump patch   # 或 minor / major
+
+# 演练，不修改文件、不打包、不推送
+npm run release:windows -- --dry-run
+```
+
+脚本 [`scripts/release-windows.mjs`](../scripts/release-windows.mjs) 会依次：
+
+1. 读取 `desktop/Cargo.toml` 的 `[package].version`；只有 `--bump` 或 `--version` 才同时改 `desktop/Cargo.toml` 与 `desktop/Cargo.lock`；
+2. 调用 [`scripts/bundle-windows.ps1`](../scripts/bundle-windows.ps1) 生成本机 `dist/Tuka`，并写入 `version.txt`；
+3. 打包 `dist/release/Tuka-vX.Y.Z-windows-<arch>.zip` 与 `SHA256SUMS.txt`；
+4. 版本有变化时提交 `chore(windows): release Windows-vX.Y.Z`，创建 annotated tag 并推送到 `origin`；
+5. 调用 `gh release create` 上传安装包。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；带 `-` 的版本号标记为 prerelease。
 
 #### macOS GitHub Actions 自动发布（已禁用）
 
@@ -145,10 +178,10 @@ npm run release:apk -- --bump-version patch   # 或 minor / major
 如需恢复自动发布，先将文件名改回 `release-macos.yml` 并将变更合入默认分支，再在仓库根目录执行：
 
 ```bash
-# 首次发布（直接基于 desktop/Cargo.toml 当前 0.1.0 打 macos-v0.1.0 并推送触发 CI）
+# 首次发布（直接基于 desktop/Cargo.toml 当前版本打 macos-v<version> 并推送触发 CI）
 npm run release:macos
 
-# 后续迭代递增版本号并推送触发 CI
+# 后续迭代：先给还没发布的平台补发当前版本，再 bump 共享版本号
 npm run release:macos -- --bump patch   # 或 minor / major
 
 # 演练检查，不修改文件或推送

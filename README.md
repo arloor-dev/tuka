@@ -255,6 +255,7 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
   ```powershell
   .\scripts\bundle-windows.ps1          # 生成 dist\Tuka
   .\scripts\bundle-windows.ps1 -Install # 安装到本机并创建开始菜单快捷方式
+  npm run release:windows               # 按 desktop/Cargo.toml 当前版本手动发布 Windows-v* Release
   ```
 
 ### 2. 云端无头 `tukad`（`daemon/` / `deploy/tukad-cloud/`）

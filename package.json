@@ -7,6 +7,7 @@
     "android:debug:device": "npm --prefix android run android:debug:device",
     "release:apk": "npm --prefix android run release:apk",
     "release:macos": "node scripts/release-macos.mjs",
+    "release:windows": "node scripts/release-windows.mjs",
     "web:dev": "npm --prefix web run dev",
     "web:build": "npm --prefix web run build",
     "web:typecheck": "npm --prefix web run typecheck"

@@ -132,6 +132,7 @@ open /Applications/Tuka.app
 
 - 安装包自包含 `tuka.exe`、`tukad.exe`、`win-ctl.exe`、固定版本 `rg.exe`、经 SHA-256 校验的原生 `agent-browser.exe` 及 `builtin-skills/`。
 - 打包阶段会自动运行**无外部 ripgrep / agent-browser PATH** 的回归测试，并校验 `rg.exe` 与 `agent-browser.exe` 在仅包含 Windows 系统目录的最小 `PATH` 下可正常执行；任意构建或校验失败都会立即终止打包，不会继续覆盖现有安装。
+- Windows 与 macOS 共用 `desktop/Cargo.toml` 的版本号，用不同标签分别发布。`bundle-windows.ps1 -Version <X.Y.Z>`（或未传时读取该版本）会在 `dist/Tuka/version.txt` 写入版本。正式发布使用仓库根目录的 `npm run release:windows`，在本机手动打包并创建 `Windows-v*` GitHub Release，不经过 GitHub Actions。详见 [`docs/deployment.md`](deployment.md)。
 
 ---
 

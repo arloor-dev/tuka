@@ -28,10 +28,11 @@ Usage:
   node scripts/release-macos.mjs [options]
 
 Behavior:
-  - Reads current desktop version from desktop/Cargo.toml (starts at 0.1.0).
+  - Reads the shared desktop version from desktop/Cargo.toml. Windows releases use the same file.
+  - Without --bump/--version, tags macos-v<current> when that tag does not exist, so one platform can catch up later.
   - Creates and pushes git tag "${TAG_PREFIX}<version>" to trigger the GitHub Actions macOS release workflow.
-  - If the current version has not been tagged yet and no --bump/--version is given, tags the current version directly (e.g. ${TAG_PREFIX}0.1.0).
   - If --bump or --version changes desktop/Cargo.toml, updates desktop/Cargo.lock and commits before tagging.
+    Release Windows at the current number first if that number should ship there too.
 
 Options:
   --bump <type>      Bump semver before tagging (patch | minor | major)
@@ -254,6 +255,11 @@ function main() {
   log(`Target macOS release version: ${nextVersion}`);
   log(`Git tag: ${tagName}`);
   log(`Update Cargo.toml/Cargo.lock: ${versionChanged ? "yes" : "no (already matches)"}`);
+  if (versionChanged && !tagExistsLocally(`Windows-v${currentVersion}`)) {
+    log(
+      `Warning: Windows-v${currentVersion} does not exist. Bumping skips a Windows release at ${currentVersion}. Run npm run release:windows without --bump first if that version should ship.`,
+    );
+  }
   log(`Push to ${args.remote}: ${args.noPush ? "no (--no-push)" : "yes"}`);
 
   if (args.dryRun) {

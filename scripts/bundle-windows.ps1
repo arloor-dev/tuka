@@ -1,7 +1,8 @@
 ﻿param(
     [switch]$Install,
     [switch]$StopRunning,
-    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Tuka")
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Tuka"),
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -220,6 +221,22 @@ if (Test-Path $BundledFontsDir) {
     Get-ChildItem -Path $BundledFontsDir -File -Filter "*.ttf" | ForEach-Object {
         Copy-Item -Force $_.FullName (Join-Path $DistFontsDir $_.Name)
     }
+}
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $inPackage = $false
+    foreach ($line in Get-Content -Path (Join-Path $DesktopDir "Cargo.toml")) {
+        if ($line -match '^\[package\]') { $inPackage = $true; continue }
+        if ($inPackage -and $line -match '^\[') { break }
+        if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+            break
+        }
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    [System.IO.File]::WriteAllText((Join-Path $DistDir "version.txt"), ($Version.Trim() + "`n"))
+    Write-Host "[bundle] Stamped Windows release version $($Version.Trim())" -ForegroundColor DarkGray
 }
 
 Write-Host "[bundle] Verifying bundled ripgrep and agent-browser without developer PATH..." -ForegroundColor Cyan
