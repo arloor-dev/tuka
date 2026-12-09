@@ -77,13 +77,16 @@ const createTableSQL = `CREATE TABLE IF NOT EXISTS tuka_media_objects (
 	created_at TEXT NOT NULL
 )`
 
-// Migrate creates the tuka_media_objects table idempotently.
+// Migrate creates the local media and remote image cache tables idempotently.
 func Migrate(ctx context.Context, db *sql.DB) error {
 	if db == nil {
 		return fmt.Errorf("localmedia database handle is required")
 	}
 	if _, err := db.ExecContext(ctx, createTableSQL); err != nil {
 		return fmt.Errorf("create tuka_media_objects table: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, createRemoteCacheSQL); err != nil {
+		return fmt.Errorf("create remote image cache table: %w", err)
 	}
 	return nil
 }

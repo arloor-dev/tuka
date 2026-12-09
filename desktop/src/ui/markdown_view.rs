@@ -804,6 +804,159 @@ fn estimate_table_column_weights(
     weights
 }
 
+fn escape_table_cell_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br>");
+            }
+            '\n' => out.push_str("<br>"),
+            '\t' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            current += 1;
+            max_run = max_run.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    max_run
+}
+
+fn inline_spans_to_markdown_cell(spans: &[InlineSpan]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        match span {
+            InlineSpan::Text(t) => out.push_str(&escape_table_cell_text(t)),
+            InlineSpan::Strong(t) => {
+                if !t.is_empty() {
+                    out.push_str("**");
+                    out.push_str(&escape_table_cell_text(t));
+                    out.push_str("**");
+                }
+            }
+            InlineSpan::Emphasis(t) => {
+                if !t.is_empty() {
+                    out.push('*');
+                    out.push_str(&escape_table_cell_text(t));
+                    out.push('*');
+                }
+            }
+            InlineSpan::Strikethrough(t) => {
+                if !t.is_empty() {
+                    out.push_str("~~");
+                    out.push_str(&escape_table_cell_text(t));
+                    out.push_str("~~");
+                }
+            }
+            InlineSpan::Code(t) => {
+                let escaped = escape_table_cell_text(t);
+                let fence = "`".repeat(longest_backtick_run(&escaped) + 1);
+                let needs_pad = escaped.starts_with('`')
+                    || escaped.ends_with('`')
+                    || (escaped.starts_with(' ')
+                        && escaped.ends_with(' ')
+                        && !escaped.trim().is_empty());
+                out.push_str(&fence);
+                if needs_pad {
+                    out.push(' ');
+                }
+                out.push_str(&escaped);
+                if needs_pad {
+                    out.push(' ');
+                }
+                out.push_str(&fence);
+            }
+            InlineSpan::Link { label, url } => {
+                let raw_label = if label.is_empty() { url } else { label };
+                let safe_label = escape_table_cell_text(raw_label).replace(']', "\\]");
+                let safe_url = escape_table_cell_text(url);
+                out.push('[');
+                out.push_str(&safe_label);
+                out.push_str("](");
+                out.push_str(&safe_url);
+                out.push(')');
+            }
+            InlineSpan::Image { alt, url } => {
+                let safe_alt = escape_table_cell_text(alt).replace(']', "\\]");
+                let safe_url = escape_table_cell_text(url);
+                out.push_str("![");
+                out.push_str(&safe_alt);
+                out.push_str("](");
+                out.push_str(&safe_url);
+                out.push(')');
+            }
+            InlineSpan::LineBreak => out.push_str("<br>"),
+        }
+    }
+    out.trim().to_string()
+}
+
+pub(crate) fn format_table_as_markdown(
+    headers: &[Vec<InlineSpan>],
+    alignments: &[CellAlign],
+    rows: &[Vec<Vec<InlineSpan>>],
+) -> String {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if col_count == 0 {
+        return String::new();
+    }
+
+    let format_row = |cells: &[Vec<InlineSpan>]| -> String {
+        let mut line = String::from("| ");
+        for col in 0..col_count {
+            if col > 0 {
+                line.push_str(" | ");
+            }
+            let spans = cells.get(col).map(Vec::as_slice).unwrap_or_default();
+            line.push_str(&inline_spans_to_markdown_cell(spans));
+        }
+        line.push_str(" |");
+        line
+    };
+
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(format_row(headers));
+
+    let mut delimiter = String::from("| ");
+    for col in 0..col_count {
+        if col > 0 {
+            delimiter.push_str(" | ");
+        }
+        let marker = match alignments.get(col).copied().unwrap_or(CellAlign::Left) {
+            CellAlign::Left => "---",
+            CellAlign::Center => ":---:",
+            CellAlign::Right => "---:",
+        };
+        delimiter.push_str(marker);
+    }
+    delimiter.push_str(" |");
+    lines.push(delimiter);
+
+    for row in rows {
+        lines.push(format_row(row));
+    }
+
+    lines.join("\n")
+}
+
 /// Renders a standard GFM pipe table as a native GPUI grid table component.
 fn render_native_table(
     id: SharedString,
@@ -824,6 +977,11 @@ fn render_native_table(
     let has_header = !headers.is_empty();
     let total_rows = rows.len() + usize::from(has_header);
     let col_weights = estimate_table_column_weights(headers, rows, col_count);
+    let table_markdown = format_table_as_markdown(headers, alignments, rows);
+    let has_copy = !table_markdown.is_empty();
+    let copy_id = SharedString::from(format!("{id}:copy"));
+    let copy_inset = if compact { px(4.) } else { px(6.) };
+    let copy_reserved_right = if compact { px(34.) } else { px(40.) };
 
     // In compact panels (e.g. right-side subagent drawer), let up to 4 columns fit the
     // viewport naturally without clipping the trailing column, and only force horizontal
@@ -859,12 +1017,7 @@ fn render_native_table(
         .aria_row_count(total_rows)
         .aria_column_count(col_count)
         .w_full()
-        .min_w(min_table_width)
-        .rounded(px(10.))
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.background)
-        .overflow_hidden();
+        .min_w(min_table_width);
 
     if has_header {
         let mut header_row = h_flex()
@@ -879,6 +1032,13 @@ fn render_native_table(
             let spans = headers.get(col).map(Vec::as_slice).unwrap_or_default();
             let cell_id = format!("{id}:th:{col}");
             let weight = col_weights[col];
+            let is_last_col = col + 1 == col_count;
+            let reserve_copy_space = is_last_col && has_copy;
+            let min_col_w = if reserve_copy_space {
+                px(if compact { 68. } else { 88. })
+            } else {
+                px(if compact { 44. } else { 64. })
+            };
             let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
                 .id(named_id(format!("{id}:th:{col}")))
                 .role(Role::ColumnHeader)
@@ -887,8 +1047,13 @@ fn render_native_table(
                 .flex_basis(px(0.))
                 .flex_grow(weight)
                 .flex_shrink(1.0)
-                .min_w(px(if compact { 44. } else { 64. }))
-                .px(cell_px)
+                .min_w(min_col_w)
+                .pl(cell_px)
+                .pr(if reserve_copy_space {
+                    copy_reserved_right
+                } else {
+                    cell_px
+                })
                 .py(cell_py)
                 .line_height(cell_line_h)
                 .text_size(cell_text_size)
@@ -930,6 +1095,13 @@ fn render_native_table(
             let spans = row.get(col).map(Vec::as_slice).unwrap_or_default();
             let weight = col_weights[col];
             let cell_id = format!("{id}:td:{row_idx}:{col}");
+            let is_last_col = col + 1 == col_count;
+            let reserve_copy_space = !has_header && row_idx == 0 && is_last_col && has_copy;
+            let min_col_w = if is_last_col && has_copy {
+                px(if compact { 68. } else { 88. })
+            } else {
+                px(if compact { 44. } else { 64. })
+            };
             let cell = aligned_cell(alignments.get(col).copied().unwrap_or(CellAlign::Left))
                 .id(named_id(format!("{id}:td:{row_idx}:{col}")))
                 .role(Role::Cell)
@@ -938,8 +1110,13 @@ fn render_native_table(
                 .flex_basis(px(0.))
                 .flex_grow(weight)
                 .flex_shrink(1.0)
-                .min_w(px(if compact { 44. } else { 64. }))
-                .px(cell_px)
+                .min_w(min_col_w)
+                .pl(cell_px)
+                .pr(if reserve_copy_space {
+                    copy_reserved_right
+                } else {
+                    cell_px
+                })
                 .py(cell_py)
                 .line_height(cell_line_h)
                 .text_size(cell_text_size)
@@ -959,11 +1136,45 @@ fn render_native_table(
         table = table.child(r);
     }
 
-    HorizontalViewport {
-        id,
-        content: table.into_any_element(),
+    let mut wrapper = div()
+        .id(named_id(format!("{id}:wrap")))
+        .relative()
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .overflow_hidden()
+        .child(HorizontalViewport {
+            id: id.clone(),
+            content: table.into_any_element(),
+        });
+
+    if has_copy {
+        wrapper = wrapper.child(
+            div()
+                .id(named_id(format!("{id}:copy-wrap")))
+                .absolute()
+                .top(copy_inset)
+                .right(copy_inset)
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme.border.opacity(0.8))
+                .bg(theme.sidebar.opacity(0.92))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    GlobalState::suppress_text_selection(cx);
+                    cx.stop_propagation();
+                })
+                .child(
+                    copy_button(copy_id, table_markdown, "复制表格", None, cx)
+                        .accessibility_id(format!("tuka.md.{id}.copy")),
+                ),
+        );
     }
-    .into_any_element()
+
+    wrapper.into_any_element()
 }
 
 #[derive(IntoElement)]
@@ -1244,8 +1455,17 @@ fn render_inline_image(
                     .into_any_element()
             } else {
                 img(source.clone())
+                    .id(named_id(format!("{img_key}:img")))
                     .max_w_full()
                     .max_h(px(400.))
+                    .with_loading(move || {
+                        div()
+                            .w(px(360.))
+                            .h(px(200.))
+                            .max_w_full()
+                            .bg(skeleton_bg)
+                            .into_any_element()
+                    })
                     .with_fallback(move || div().child(fallback.clone()).into_any_element())
                     .into_any_element()
             };
@@ -1492,6 +1712,77 @@ mod tests {
         assert_eq!(
             inline_spans_plain_text(&spans),
             "Hello Rust!oldDocshttps://fallback.exampleDiagramhttps://img.example/b.pngcargo test\n"
+        );
+    }
+
+    #[test]
+    fn formats_markdown_table_with_alignments_rich_inline_and_escaping() {
+        let md = "\
+| 名称 | 涨幅 | 备注 |
+| :--- | ---: | :---: |
+| 平安银行 | `1.2%` | **关注** [详情](https://example.com) |
+| A | a \\| b | `x\\|y` |";
+        let doc = IncrementalMarkdownDoc::from_complete(md);
+        let Some(MdBlock::Table {
+            headers,
+            alignments,
+            rows,
+        }) = doc
+            .committed_blocks()
+            .first()
+            .or_else(|| doc.tail_blocks().first())
+        else {
+            panic!("expected table");
+        };
+
+        let formatted = format_table_as_markdown(headers, alignments, rows);
+        assert_eq!(
+            formatted,
+            "\
+| 名称 | 涨幅 | 备注 |
+| --- | ---: | :---: |
+| 平安银行 | `1.2%` | **关注** [详情](https://example.com) |
+| A | a \\| b | `x\\|y` |"
+        );
+
+        // Round-trip through the markdown parser must yield an identical table block.
+        let reparsed = IncrementalMarkdownDoc::from_complete(&formatted);
+        let Some(MdBlock::Table {
+            headers: h2,
+            alignments: a2,
+            rows: r2,
+        }) = reparsed
+            .committed_blocks()
+            .first()
+            .or_else(|| reparsed.tail_blocks().first())
+        else {
+            panic!("expected round-trip table");
+        };
+        assert_eq!(headers, h2);
+        assert_eq!(alignments, a2);
+        assert_eq!(rows, r2);
+    }
+
+    #[test]
+    fn formats_markdown_table_handles_backticks_linebreaks_and_empty() {
+        assert_eq!(format_table_as_markdown(&[], &[], &[]), "");
+
+        let headers = vec![
+            vec![InlineSpan::Text("Col 1".into())],
+            vec![InlineSpan::Text("Col 2".into())],
+        ];
+        let alignments = vec![CellAlign::Left, CellAlign::Right];
+        let rows = vec![vec![
+            vec![
+                InlineSpan::Text("line1".into()),
+                InlineSpan::LineBreak,
+                InlineSpan::Text("line2".into()),
+            ],
+            vec![InlineSpan::Code("a`b".into())],
+        ]];
+        assert_eq!(
+            format_table_as_markdown(&headers, &alignments, &rows),
+            "| Col 1 | Col 2 |\n| --- | ---: |\n| line1<br>line2 | ``a`b`` |"
         );
     }
 }

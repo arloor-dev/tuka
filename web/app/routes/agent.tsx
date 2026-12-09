@@ -195,6 +195,7 @@ import {
   emptyConversationView,
   extractRunEventsDetail,
   extractSessionDetail,
+  type SessionDetail,
   extractSessionPage,
   firstString,
   formatAgentError,
@@ -298,6 +299,7 @@ export default function AgentPage() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [imageDimensions, setImageDimensions] = useState<SessionDetail["imageDimensions"]>();
   const [input, setInput] = useState("");
   const composerHistoryRef = useRef<{
     messages: string[];
@@ -663,6 +665,7 @@ export default function AgentPage() {
 
   const applyActiveView = useCallback((view: ConversationView) => {
     setEvents(view.events);
+    setImageDimensions(view.imageDimensions);
     setRunning(view.running);
     setShareLinkUrl(view.shareUrl);
     setQueuedMessages(view.queuedMessages);
@@ -1351,6 +1354,7 @@ export default function AgentPage() {
       setImageError(null);
       setSidebarError(null);
       setEvents([]);
+      setImageDimensions(undefined);
       setRunning(false);
       setStreamError(null);
       setQueuedMessages([]);
@@ -2172,6 +2176,7 @@ export default function AgentPage() {
               updateConversationView(key, (current) => ({
                 ...current,
                 events: finalDetail.events,
+                imageDimensions: finalDetail.imageDimensions,
                 running: finalDetail.running,
                 shareUrl: finalDetail.share
                   ? finalDetail.share.url ||
@@ -2377,7 +2382,12 @@ export default function AgentPage() {
       if (!response.ok) throw new Error(await responseError(response));
       const detail = extractSessionDetail(await response.json());
       setSessionRunning(id, false);
-      updateConversationView(key, current => ({ ...emptyConversationView(), shareUrl: current.shareUrl, events: detail.events }));
+      updateConversationView(key, (current) => ({
+        ...emptyConversationView(),
+        shareUrl: current.shareUrl,
+        events: detail.events,
+        imageDimensions: detail.imageDimensions,
+      }));
       if (activeSessionIdRef.current === id) {
         setInput(event.parts.filter(p => p.type === "text").map(p => p.text || "").join(""));
         const attachments = event.parts.filter(p => p.url).map(p => ({
@@ -2473,6 +2483,7 @@ export default function AgentPage() {
         updateConversationView(key, (current) => ({
           ...current,
           events: detail.events,
+          imageDimensions: detail.imageDimensions,
           running: detail.running,
           shareUrl: detail.share
             ? detail.share.url ||
@@ -3564,8 +3575,8 @@ export default function AgentPage() {
 
   const dialogOpen = Boolean(deleteTarget || unstarTarget || targetModalOpen);
   const tukaAssetContextValue = useMemo(
-    () => ({ target: activeTarget, sessionId: activeSessionId }),
-    [activeTarget, activeSessionId]
+    () => ({ target: activeTarget, sessionId: activeSessionId, imageDimensions }),
+    [activeTarget, activeSessionId, imageDimensions]
   );
 
   return (

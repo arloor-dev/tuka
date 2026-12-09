@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
+import com.anonymous.stocknative.nativeapp.core.agent.ImageDimension
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.ui.Background
 import com.anonymous.stocknative.nativeapp.ui.Border
@@ -717,6 +718,7 @@ internal fun SubagentDetailFullScreen(
     activeTarget: TukaTarget,
     sessionId: String?,
     markdownRenderer: Markwon,
+    imageDimensions: Map<String, ImageDimension>,
     onDismiss: () -> Unit,
     onOpenGallery: (List<ViewerImage>, Int) -> Unit,
 ) {
@@ -776,6 +778,7 @@ internal fun SubagentDetailFullScreen(
                         activeTarget = activeTarget,
                         sessionId = sessionId,
                         markdownRenderer = markdownRenderer,
+                        imageDimensions = imageDimensions,
                         onImageClick = { url, alt ->
                             onOpenGallery(listOf(ViewerImage(url, alt)), 0)
                         },
@@ -1265,6 +1268,7 @@ private fun SubagentSummaryCard(
     activeTarget: TukaTarget,
     sessionId: String?,
     markdownRenderer: Markwon,
+    imageDimensions: Map<String, ImageDimension>,
     onImageClick: (url: String, alt: String) -> Unit,
 ) {
     SubagentSectionCard(
@@ -1276,6 +1280,7 @@ private fun SubagentSummaryCard(
             renderer = markdownRenderer,
             activeTarget = activeTarget,
             sessionId = sessionId,
+            imageDimensions = imageDimensions,
             onImageClick = onImageClick,
         )
     }

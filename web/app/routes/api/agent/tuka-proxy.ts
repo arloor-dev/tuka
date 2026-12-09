@@ -381,6 +381,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     }
 
     if (isMediaPath) {
+      responseHeaders.set("Vary", "Cookie, X-Tuka-Target-URL, X-Tuka-Target-Token");
       for (const name of [
         "Cache-Control",
         "Content-Disposition",

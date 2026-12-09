@@ -127,9 +127,9 @@ type Config struct {
 	BrowserSessions interface {
 		CloseSession(userID, sessionID string)
 	}
-	FeishuBind *feishubind.Service
-	Schedules  scheduleAPI
-	Images     ImageFetcher
+	FeishuBind        *feishubind.Service
+	Schedules         scheduleAPI
+	Images            ImageFetcher
 	Version           string
 	Headless          bool
 	Remote            RemoteController
@@ -436,6 +436,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("PUT /api/chat/settings", server.updateSettings)
 	mux.HandleFunc("GET /api/chat/auth/openai/status", server.getOpenAIOAuthStatus)
 	mux.HandleFunc("POST /api/chat/auth/openai/start", server.startOpenAIOAuth)
+	mux.HandleFunc("POST /api/chat/auth/openai/switch", server.switchOpenAIOAuth)
 	mux.HandleFunc("POST /api/chat/auth/openai/cancel", server.cancelOpenAIOAuth)
 	mux.HandleFunc("POST /api/chat/auth/openai/logout", server.logoutOpenAIOAuth)
 	mux.HandleFunc("POST /api/chat/media", server.uploadMedia)
@@ -852,6 +853,13 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		"session": summary,
 		"events":  events,
 		"running": s.sessionRunning(userID, stored.ID()),
+	}
+	if lookup, ok := s.cfg.Images.(ImageDimensionLookup); ok {
+		if urls := extractMarkdownRemoteImageURLs(events); len(urls) > 0 {
+			if dims := lookup.LookupDimensions(ctx, urls); len(dims) > 0 {
+				payload["imageDimensions"] = dims
+			}
+		}
 	}
 	if s.cfg.Questions != nil {
 		if pending := s.cfg.Questions.PendingForSession(userID, stored.ID()); pending != nil {

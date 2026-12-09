@@ -761,12 +761,41 @@ impl ApiClient {
         Ok((wrapped.settings, wrapped.restart_required))
     }
 
-    pub async fn start_openai_oauth(&self) -> Result<StartOpenAiOAuthResponse> {
+    pub async fn start_openai_oauth(
+        &self,
+        add_account: bool,
+        account_id: Option<&str>,
+    ) -> Result<StartOpenAiOAuthResponse> {
         let resp = self
             .request(Method::POST, "/api/chat/auth/openai/start")
+            .json(&json!({
+                "addAccount": add_account,
+                "accountId": account_id.unwrap_or(""),
+            }))
             .send()
             .await?;
         Self::check_json(resp, None).await
+    }
+
+    pub async fn switch_openai_oauth_account(
+        &self,
+        account_id: &str,
+    ) -> Result<(OpenAiOAuthStatus, bool)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wrap {
+            #[serde(default)]
+            status: OpenAiOAuthStatus,
+            #[serde(default)]
+            restart_required: bool,
+        }
+        let resp = self
+            .request(Method::POST, "/api/chat/auth/openai/switch")
+            .json(&json!({ "accountId": account_id }))
+            .send()
+            .await?;
+        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        Ok((wrapped.status, wrapped.restart_required))
     }
 
     pub async fn cancel_openai_oauth(&self) -> Result<OpenAiOAuthStatus> {
@@ -782,7 +811,11 @@ impl ApiClient {
         Ok(Self::check_json::<Wrap>(resp, None).await?.status)
     }
 
-    pub async fn logout_openai_oauth(&self, reset_client: bool) -> Result<(OpenAiOAuthStatus, bool)> {
+    pub async fn logout_openai_oauth(
+        &self,
+        account_id: Option<&str>,
+        reset_client: bool,
+    ) -> Result<(OpenAiOAuthStatus, bool)> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Wrap {
@@ -793,7 +826,10 @@ impl ApiClient {
         }
         let resp = self
             .request(Method::POST, "/api/chat/auth/openai/logout")
-            .json(&json!({ "resetClient": reset_client }))
+            .json(&json!({
+                "accountId": account_id.unwrap_or(""),
+                "resetClient": reset_client,
+            }))
             .send()
             .await?;
         let wrapped: Wrap = Self::check_json(resp, None).await?;

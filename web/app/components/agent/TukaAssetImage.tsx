@@ -26,56 +26,21 @@ export function useResolvedTukaImageSrc(
   const directSrc = options?.original
     ? asset?.originalDirectUrl ?? asset?.directUrl ?? null
     : asset?.directUrl ?? null;
-  const cacheKey = asset
-    ? `${asset.cacheKey}${options?.original ? ":orig" : ""}`
-    : "";
-
-  const [blobSrc, setBlobSrc] = useState<string | null>(() =>
-    asset?.needsAuthFetch && cacheKey ? getCachedTukaBlobUrl(cacheKey) ?? null : null,
-  );
-  const [loading, setLoading] = useState<boolean>(
-    Boolean(asset?.needsAuthFetch && !blobSrc),
-  );
-  const [error, setError] = useState(false);
+  const cacheKey = asset?.cacheKey ?? "";
+  const [blob, setBlob] = useState<{ key: string; src: string | null } | null>(null);
+  const cached = asset?.needsAuthFetch ? getCachedTukaBlobUrl(cacheKey) : undefined;
 
   useEffect(() => {
-    setError(false);
-    if (!asset || !target) {
-      setBlobSrc(null);
-      setLoading(false);
-      return;
-    }
-    if (!asset.needsAuthFetch) {
-      setBlobSrc(null);
-      setLoading(false);
-      return;
-    }
-    if (!targetPath) {
-      setBlobSrc(null);
-      setLoading(false);
-      setError(true);
-      return;
-    }
-    const cached = getCachedTukaBlobUrl(cacheKey);
-    if (cached) {
-      setBlobSrc(cached);
-      setLoading(false);
+    if (!asset?.needsAuthFetch || !target || !targetPath || getCachedTukaBlobUrl(cacheKey)) {
       return;
     }
     let cancelled = false;
-    setLoading(true);
     loadTukaBlobUrl(target, targetPath, cacheKey)
-      .then((url) => {
-        if (!cancelled) {
-          setBlobSrc(url);
-          setLoading(false);
-        }
+      .then((src) => {
+        if (!cancelled) setBlob({ key: cacheKey, src });
       })
       .catch(() => {
-        if (!cancelled) {
-          setError(true);
-          setLoading(false);
-        }
+        if (!cancelled) setBlob({ key: cacheKey, src: null });
       });
     return () => {
       cancelled = true;
@@ -86,7 +51,10 @@ export function useResolvedTukaImageSrc(
   if (!target) return { src: rawSource, loading: false, error: false };
   if (!asset) return { src: null, loading: false, error: true };
   if (asset.needsAuthFetch) {
-    return { src: blobSrc, loading, error };
+    const result = blob?.key === cacheKey ? blob : null;
+    const src = cached ?? result?.src ?? null;
+    const error = !targetPath || (!src && result !== null);
+    return { src, loading: !src && !error, error };
   }
   return { src: directSrc, loading: false, error: false };
 }

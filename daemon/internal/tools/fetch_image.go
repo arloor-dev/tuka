@@ -10,8 +10,7 @@ const maxProxiedImageBytes = int64(10 << 20)
 
 // NewImageFetchService returns a FetchService sized for image proxying. It
 // shares web_fetch's URL, DNS-pinning, proxy and redirect policy; only the
-// byte limits and request headers differ, and results are never cached
-// in-process because clients cache the proxied bytes themselves.
+// byte limits and request headers differ. The media store handles caching.
 func NewImageFetchService(cfg FetchServiceConfig) (*FetchService, error) {
 	cfg.MaxWireBytes = maxProxiedImageBytes
 	cfg.MaxDecodedBytes = maxProxiedImageBytes

@@ -566,9 +566,10 @@ pub fn render_models_panel<T: 'static>(
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_select_gemini_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_select_openai_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
-    on_start_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_start_openai_oauth: impl Fn(&mut T, bool, Option<String>, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_switch_openai_oauth: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_cancel_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_logout_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_logout_openai_oauth: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + Copy + 'static,
     on_toggle_openai_server_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_clear_key: impl Fn(&mut T, &str, &mut Window, &mut Context<T>) + Copy + 'static,
     on_pick_gemini_file: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
@@ -708,6 +709,7 @@ pub fn render_models_panel<T: 'static>(
         "尚未填写 API Key · 密钥仅保存在本机".into()
     };
     let oa_hint = if use_openai_oauth {
+        let acct_count = openai_oauth.accounts.len();
         if openai_oauth_ready {
             let acct = if !openai_oauth.email.is_empty() {
                 openai_oauth.email.clone()
@@ -716,19 +718,31 @@ pub fn render_models_panel<T: 'static>(
             } else {
                 "已连接 ChatGPT 账号".to_string()
             };
-            if !openai_oauth.plan_type.is_empty() {
-                format!("已授权 ChatGPT 订阅额度（{acct} · {}）· 令牌仅保存在本机", openai_oauth.plan_type)
+            let count_suffix = if acct_count > 1 {
+                format!(" · 共 {acct_count} 个账号")
             } else {
-                format!("已授权 ChatGPT 订阅额度（{acct}）· 令牌仅保存在本机")
+                String::new()
+            };
+            if !openai_oauth.plan_type.is_empty() {
+                format!(
+                    "已授权 ChatGPT 订阅额度（{acct} · {}{count_suffix}）· 令牌仅保存在本机",
+                    format_openai_plan_label(&openai_oauth.plan_type)
+                )
+            } else {
+                format!("已授权 ChatGPT 订阅额度（{acct}{count_suffix}）· 令牌仅保存在本机")
             }
         } else if openai_oauth.needs_reauth {
-            "ChatGPT 登录授权已失效，请重新登录".into()
+            if acct_count > 1 {
+                "当前 ChatGPT 账号授权已失效，请重新登录或切换其他账号".into()
+            } else {
+                "ChatGPT 登录授权已失效，请重新登录".into()
+            }
         } else if openai_oauth.connected && !openai_oauth.plan_usage_granted {
             "已完成登录，但未授予订阅额度权限，请重新授权".into()
         } else if openai_oauth.pending {
             "正在等待浏览器完成 ChatGPT 授权…".into()
         } else {
-            "通过官方 Sign in with ChatGPT 使用您的 ChatGPT / Codex 订阅额度（默认模型 gpt-6.2-sol）".into()
+            "通过官方 Sign in with ChatGPT 使用您的 ChatGPT / Codex 订阅额度（默认模型 gpt-6.2-sol），支持多账号登录与切换".into()
         }
     } else if settings.openai.has_api_key {
         format!("密钥已保存在本机 ({})", settings.openai.api_key_masked)
@@ -854,7 +868,17 @@ pub fn render_models_panel<T: 'static>(
             )
             .when(use_openai_oauth, |card| {
                 let auth_url_copy = openai_oauth_authorize_url.map(str::to_string);
-                let status_text = if openai_oauth_ready {
+                let accounts = openai_oauth.accounts.clone();
+                let acct_count = accounts.len();
+                let is_pending = openai_oauth.pending;
+                let is_connected = openai_oauth.connected || acct_count > 0;
+                let status_text = if is_pending {
+                    if openai_oauth.pending_mode == "add" && acct_count > 0 {
+                        "正在等待系统浏览器完成新账号授权…（如需使用其他浏览器或无痕窗口，可复制链接）".to_string()
+                    } else {
+                        "正在等待系统浏览器完成授权回调…".to_string()
+                    }
+                } else if openai_oauth_ready {
                     let who = if !openai_oauth.email.is_empty() {
                         openai_oauth.email.as_str()
                     } else if !openai_oauth.name.is_empty() {
@@ -862,11 +886,19 @@ pub fn render_models_panel<T: 'static>(
                     } else {
                         "ChatGPT 账号"
                     };
-                    format!("已连接：{who}（直连官方 https://api.openai.com/v1）")
-                } else if openai_oauth.pending {
-                    "正在等待系统浏览器完成授权回调…".to_string()
+                    if acct_count > 1 {
+                        format!(
+                            "当前使用：{who} · 已登录 {acct_count} 个账号（直连官方 https://api.openai.com/v1）"
+                        )
+                    } else {
+                        format!("已连接：{who}（直连官方 https://api.openai.com/v1）")
+                    }
                 } else if openai_oauth.needs_reauth {
-                    "授权令牌已失效，请重新点击下方按钮完成登录".to_string()
+                    if acct_count > 1 {
+                        "当前账号授权令牌已失效，请重新授权或切换到下方其他可用账号".to_string()
+                    } else {
+                        "授权令牌已失效，请重新点击下方按钮完成登录".to_string()
+                    }
                 } else if openai_oauth.connected && !openai_oauth.plan_usage_granted {
                     "已登录但缺少 chatgpt.tokens.use.direct 权限，请重新授权并允许使用订阅额度".to_string()
                 } else {
@@ -882,8 +914,16 @@ pub fn render_models_panel<T: 'static>(
                     quiet
                 };
                 let last_err = openai_oauth.last_error.clone();
-                let is_pending = openai_oauth.pending;
-                let is_connected = openai_oauth.connected;
+
+                let mut email_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for acct in &accounts {
+                    let key = acct.email.trim().to_ascii_lowercase();
+                    if !key.is_empty() {
+                        *email_counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+
                 card.child(
                     v_flex()
                         .gap_2()
@@ -943,7 +983,24 @@ pub fn render_models_panel<T: 'static>(
                                                     )),
                                             )
                                         })
-                                        .when(!is_pending && is_connected, |row| {
+                                        .when(!is_pending && is_connected && !accounts.is_empty(), |row| {
+                                            row.child(
+                                                Button::new("openai-oauth-add-account")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .icon(Icon::new(IconName::Plus).xsmall())
+                                                    .label("添加账号")
+                                                    .disabled(openai_oauth_busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            on_start_openai_oauth(
+                                                                this, true, None, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(!is_pending && is_connected && accounts.is_empty(), |row| {
                                             row.child(
                                                 Button::new("openai-oauth-reauth")
                                                     .secondary()
@@ -953,7 +1010,7 @@ pub fn render_models_panel<T: 'static>(
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             on_start_openai_oauth(
-                                                                this, window, cx,
+                                                                this, false, None, window, cx,
                                                             );
                                                         },
                                                     )),
@@ -967,7 +1024,7 @@ pub fn render_models_panel<T: 'static>(
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             on_logout_openai_oauth(
-                                                                this, window, cx,
+                                                                this, None, window, cx,
                                                             );
                                                         },
                                                     )),
@@ -983,7 +1040,7 @@ pub fn render_models_panel<T: 'static>(
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             on_start_openai_oauth(
-                                                                this, window, cx,
+                                                                this, true, None, window, cx,
                                                             );
                                                         },
                                                     )),
@@ -991,6 +1048,247 @@ pub fn render_models_panel<T: 'static>(
                                         }),
                                 ),
                         )
+                        .when(!accounts.is_empty(), |box_el| {
+                            let mut list = v_flex()
+                                .id("openai-oauth-accounts-list")
+                                .role(Role::List)
+                                .aria_label("已登录的 ChatGPT 账号列表")
+                                .gap_1p5();
+                            for (idx, acct) in accounts.iter().enumerate() {
+                                let acct_id_switch = acct.id.clone();
+                                let acct_id_reauth = acct.id.clone();
+                                let acct_id_logout = acct.id.clone();
+                                let is_active = acct.active;
+                                let is_ready = acct.is_ready();
+                                let dot_color = if is_ready {
+                                    theme.success
+                                } else {
+                                    theme.warning
+                                };
+                                let label = acct.display_label();
+                                let plan_label = format_openai_plan_label(&acct.plan_type);
+                                let dup_email = email_counts
+                                    .get(&acct.email.trim().to_ascii_lowercase())
+                                    .copied()
+                                    .unwrap_or(0)
+                                    > 1;
+                                let mut meta_parts: Vec<String> = Vec::new();
+                                if !acct.name.trim().is_empty()
+                                    && !acct.name.trim().eq_ignore_ascii_case(acct.email.trim())
+                                {
+                                    meta_parts.push(acct.name.trim().to_string());
+                                }
+                                if dup_email && !acct.chatgpt_account_id.trim().is_empty() {
+                                    let raw_ws = acct.chatgpt_account_id.trim();
+                                    let short_ws: String = raw_ws
+                                        .chars()
+                                        .rev()
+                                        .take(6)
+                                        .collect::<String>()
+                                        .chars()
+                                        .rev()
+                                        .collect();
+                                    meta_parts.push(format!("Workspace · {short_ws}"));
+                                }
+                                let sub_meta = meta_parts.join(" · ");
+                                let acct_err = acct.last_error.clone();
+                                let row_bg = if is_active {
+                                    theme.background.opacity(if is_dark { 0.85 } else { 0.96 })
+                                } else {
+                                    theme.background.opacity(if is_dark { 0.45 } else { 0.7 })
+                                };
+                                let row_border = if is_active {
+                                    ring.opacity(0.65)
+                                } else {
+                                    card_border
+                                };
+                                list = list.child(
+                                    h_flex()
+                                        .id(named_id(format!("openai-oauth-account-{idx}")))
+                                        .role(Role::ListItem)
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded(px(8.))
+                                        .bg(row_bg)
+                                        .border_1()
+                                        .border_color(row_border)
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .min_w_0()
+                                                        .flex_wrap()
+                                                        .child(
+                                                            div()
+                                                                .size(px(7.))
+                                                                .rounded_full()
+                                                                .bg(dot_color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .when(is_active, |d| d.font_medium())
+                                                                .text_color(theme.foreground)
+                                                                .truncate()
+                                                                .child(label.clone()),
+                                                        )
+                                                        .when(is_active, |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_full()
+                                                                    .bg(theme.primary.opacity(0.14))
+                                                                    .text_xs()
+                                                                    .font_medium()
+                                                                    .text_color(theme.primary)
+                                                                    .child("当前使用"),
+                                                            )
+                                                        })
+                                                        .when(!plan_label.is_empty(), |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_full()
+                                                                    .bg(theme.muted)
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .child(plan_label),
+                                                            )
+                                                        })
+                                                        .when(acct.needs_reauth, |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_full()
+                                                                    .bg(theme.warning.opacity(0.16))
+                                                                    .text_xs()
+                                                                    .text_color(theme.warning)
+                                                                    .child("需重登"),
+                                                            )
+                                                        })
+                                                        .when(
+                                                            !acct.needs_reauth
+                                                                && !acct.plan_usage_granted,
+                                                            |r| {
+                                                                r.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_full()
+                                                                        .bg(theme
+                                                                            .warning
+                                                                            .opacity(0.16))
+                                                                        .text_xs()
+                                                                        .text_color(theme.warning)
+                                                                        .child("缺少额度权限"),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .when(!sub_meta.is_empty(), |col| {
+                                                    col.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .truncate()
+                                                            .child(sub_meta),
+                                                    )
+                                                })
+                                                .when(!acct_err.is_empty(), |col| {
+                                                    col.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.danger)
+                                                            .child(acct_err),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .when(!is_active, |r| {
+                                                    r.child(
+                                                        Button::new(named_id(format!(
+                                                            "openai-oauth-switch-{idx}"
+                                                        )))
+                                                        .secondary()
+                                                        .xsmall()
+                                                        .label("切换")
+                                                        .disabled(openai_oauth_busy || is_pending)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                on_switch_openai_oauth(
+                                                                    this,
+                                                                    acct_id_switch.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .child({
+                                                    let btn = Button::new(named_id(format!(
+                                                        "openai-oauth-reauth-{idx}"
+                                                    )))
+                                                    .xsmall()
+                                                    .label("重新授权")
+                                                    .disabled(openai_oauth_busy || is_pending)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            on_start_openai_oauth(
+                                                                this,
+                                                                false,
+                                                                Some(acct_id_reauth.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ));
+                                                    if !is_ready {
+                                                        btn.secondary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    }
+                                                })
+                                                .child(
+                                                    Button::new(named_id(format!(
+                                                        "openai-oauth-logout-{idx}"
+                                                    )))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("退出")
+                                                    .disabled(openai_oauth_busy || is_pending)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            on_logout_openai_oauth(
+                                                                this,
+                                                                Some(acct_id_logout.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
+                                        ),
+                                );
+                            }
+                            box_el.child(list)
+                        })
                         .when(!last_err.is_empty(), |box_el| {
                             box_el.child(
                                 a11y_alert("openai-oauth-error", last_err)
@@ -2816,9 +3114,32 @@ pub fn render_browser_panel<T: 'static>(
         .into_any_element()
 }
 
+pub(crate) fn format_openai_plan_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "pro" => "Pro".to_string(),
+        "plus" => "Plus".to_string(),
+        "team" => "Team".to_string(),
+        "business" => "Business".to_string(),
+        "enterprise" => "Enterprise".to_string(),
+        "edu" => "Edu".to_string(),
+        "free" => "Free".to_string(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SettingsTab;
+    use super::{SettingsTab, format_openai_plan_label};
     use std::collections::HashSet;
 
     #[test]
@@ -2831,5 +3152,14 @@ mod tests {
         assert!(keys.iter().all(|k| !k.is_empty()));
         assert!(labels.iter().all(|l| !l.is_empty()));
         assert!(tabs.contains(&SettingsTab::Browser));
+    }
+
+    #[test]
+    fn format_openai_plan_label_normalizes_known_tiers() {
+        assert_eq!(format_openai_plan_label("pro"), "Pro");
+        assert_eq!(format_openai_plan_label("plus"), "Plus");
+        assert_eq!(format_openai_plan_label("business"), "Business");
+        assert_eq!(format_openai_plan_label("custom"), "Custom");
+        assert_eq!(format_openai_plan_label("  "), "");
     }
 }

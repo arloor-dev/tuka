@@ -201,9 +201,13 @@ data class AgentGlobalEvent(
 )
 
 @Serializable
+data class ImageDimension(val width: Int = 0, val height: Int = 0)
+
+@Serializable
 data class SessionDetailResponse(
     val session: ChatSession? = null,
     val events: List<AgentEvent> = emptyList(),
+    val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     /** 瞬时运行态，由 Tuka 活动 run 注册表提供。 */
     val running: Boolean = false,
     /** 当前会话阻塞等待用户确认的 ask_user 提问。 */

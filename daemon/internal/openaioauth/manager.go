@@ -32,7 +32,13 @@ const (
 	callbackPath        = "/auth/callback"
 	defaultAppNameHint  = "Tuka"
 	defaultCallbackAddr = "127.0.0.1:0"
+
+	PendingModeAdd    = "add"
+	PendingModeReauth = "reauth"
 )
+
+// ErrAccountNotFound is returned when an operation targets a ChatGPT account ID that does not exist.
+var ErrAccountNotFound = errors.New("未找到指定的 ChatGPT 账号")
 
 // Config configures the local Sign in with ChatGPT OAuth manager.
 type Config struct {
@@ -48,24 +54,53 @@ type Config struct {
 	Logger       *slog.Logger
 	Now          func() time.Time
 	// OnChange is invoked asynchronously whenever the OAuth status transitions
-	// (callback completed/failed, refresh invalid_grant, logout, etc.).
+	// (callback completed/failed, account switch, refresh invalid_grant, logout, etc.).
 	OnChange func(Status)
 }
 
-// Status is the secret-redacted OAuth state returned to desktop UI and SSE subscribers.
-type Status struct {
-	Connected        bool   `json:"connected"`
+// AccountSummary is the secret-redacted state of one signed-in ChatGPT account.
+type AccountSummary struct {
+	ID               string `json:"id"`
+	Active           bool   `json:"active"`
 	PlanUsageGranted bool   `json:"planUsageGranted"`
+	Sub              string `json:"sub,omitempty"`
+	ChatGPTAccountID string `json:"chatgptAccountId,omitempty"`
 	Email            string `json:"email,omitempty"`
 	Name             string `json:"name,omitempty"`
 	PlanType         string `json:"planType,omitempty"`
 	ExpiresAt        string `json:"expiresAt,omitempty"`
 	NeedsReauth      bool   `json:"needsReauth"`
-	Pending          bool   `json:"pending"`
-	FlowID           string `json:"flowId,omitempty"`
-	FlowExpiresAt    string `json:"flowExpiresAt,omitempty"`
 	LastError        string `json:"lastError,omitempty"`
-	RestartRequired  bool   `json:"restartRequired,omitempty"`
+	UpdatedAt        string `json:"updatedAt,omitempty"`
+}
+
+// Status is the secret-redacted OAuth state returned to desktop UI and SSE subscribers.
+// Top-level account fields mirror the currently active account for backward compatibility.
+type Status struct {
+	Connected        bool             `json:"connected"`
+	PlanUsageGranted bool             `json:"planUsageGranted"`
+	ActiveAccountID  string           `json:"activeAccountId,omitempty"`
+	Email            string           `json:"email,omitempty"`
+	Name             string           `json:"name,omitempty"`
+	PlanType         string           `json:"planType,omitempty"`
+	ExpiresAt        string           `json:"expiresAt,omitempty"`
+	NeedsReauth      bool             `json:"needsReauth"`
+	Pending          bool             `json:"pending"`
+	PendingMode      string           `json:"pendingMode,omitempty"`
+	PendingAccountID string           `json:"pendingAccountId,omitempty"`
+	FlowID           string           `json:"flowId,omitempty"`
+	FlowExpiresAt    string           `json:"flowExpiresAt,omitempty"`
+	LastError        string           `json:"lastError,omitempty"`
+	RestartRequired  bool             `json:"restartRequired,omitempty"`
+	Accounts         []AccountSummary `json:"accounts,omitempty"`
+}
+
+// StartOptions customizes how an OAuth authorization flow is initiated.
+type StartOptions struct {
+	// AccountID re-authorizes a specific stored account (reusing its client_id and login_hint).
+	AccountID string
+	// AddAccount registers a fresh dynamic client to add another ChatGPT account.
+	AddAccount bool
 }
 
 // StartResult is returned by POST /api/chat/auth/openai/start.
@@ -79,6 +114,8 @@ var safeClientIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,200}$`)
 
 type pendingFlow struct {
 	id              string
+	mode            string
+	targetAccountID string
 	state           string
 	nonce           string
 	verifier        string
@@ -99,6 +136,7 @@ type Manager struct {
 
 	mu        sync.Mutex
 	record    Record
+	flowError string
 	pending   *pendingFlow
 	discovery *cachedDiscovery
 	jwks      *cachedJWKS
@@ -186,39 +224,79 @@ func (m *Manager) Status() Status {
 }
 
 func (m *Manager) statusLocked() Status {
+	m.record.Normalize()
 	rec := m.record
-	connected := strings.TrimSpace(rec.AccessToken) != "" ||
-		strings.TrimSpace(rec.RefreshToken) != "" ||
-		strings.TrimSpace(rec.Account.Sub) != ""
-	st := Status{
-		Connected:        connected,
-		PlanUsageGranted: connected && HasPlanUsageScope(rec.GrantedScopes),
-		Email:            rec.Account.Email,
-		Name:             rec.Account.Name,
-		PlanType:         rec.Account.PlanType,
-		NeedsReauth:      rec.NeedsReauth,
-		LastError:        rec.LastError,
+
+	accounts := make([]AccountSummary, 0, len(rec.Accounts))
+	for _, acct := range rec.Accounts {
+		summary := AccountSummary{
+			ID:               acct.ID,
+			Active:           acct.ID == rec.ActiveAccountID,
+			PlanUsageGranted: acct.IsConnected() && HasPlanUsageScope(acct.GrantedScopes),
+			Sub:              acct.Account.Sub,
+			ChatGPTAccountID: acct.Account.ChatGPTAccountID,
+			Email:            acct.Account.Email,
+			Name:             acct.Account.Name,
+			PlanType:         acct.Account.PlanType,
+			NeedsReauth:      acct.NeedsReauth,
+			LastError:        acct.LastError,
+		}
+		if !acct.ExpiresAt.IsZero() {
+			summary.ExpiresAt = acct.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		if !acct.UpdatedAt.IsZero() {
+			summary.UpdatedAt = acct.UpdatedAt.UTC().Format(time.RFC3339)
+		}
+		accounts = append(accounts, summary)
 	}
-	if !rec.ExpiresAt.IsZero() {
-		st.ExpiresAt = rec.ExpiresAt.UTC().Format(time.RFC3339)
+
+	st := Status{
+		Accounts: accounts,
+	}
+	if active, ok := rec.ActiveAccount(); ok {
+		connected := active.IsConnected()
+		st.Connected = connected
+		st.PlanUsageGranted = connected && HasPlanUsageScope(active.GrantedScopes)
+		st.ActiveAccountID = active.ID
+		st.Email = active.Account.Email
+		st.Name = active.Account.Name
+		st.PlanType = active.Account.PlanType
+		st.NeedsReauth = active.NeedsReauth
+		st.LastError = active.LastError
+		if !active.ExpiresAt.IsZero() {
+			st.ExpiresAt = active.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+	} else {
+		st.LastError = rec.LastError
+	}
+	if strings.TrimSpace(m.flowError) != "" {
+		st.LastError = m.flowError
 	}
 	if m.pending != nil {
 		st.Pending = true
+		st.PendingMode = m.pending.mode
+		st.PendingAccountID = m.pending.targetAccountID
 		st.FlowID = m.pending.id
 		st.FlowExpiresAt = m.pending.expiresAt.UTC().Format(time.RFC3339)
 	}
 	return st
 }
 
-// HasUsableCredentials reports whether local OAuth tokens can authenticate plan requests.
+// HasUsableCredentials reports whether the active local OAuth account can authenticate plan requests.
 func (m *Manager) HasUsableCredentials() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return IsUsable(m.record)
 }
 
-// Start launches a temporary loopback callback server and returns the OpenAI authorization URL.
+// Start launches a temporary loopback callback server using default options
+// (re-authorizing the active account if one exists, or registering a new account otherwise).
 func (m *Manager) Start(ctx context.Context) (StartResult, error) {
+	return m.StartWithOptions(ctx, StartOptions{})
+}
+
+// StartWithOptions launches a temporary loopback callback server and returns the OpenAI authorization URL.
+func (m *Manager) StartWithOptions(ctx context.Context, opts StartOptions) (StartResult, error) {
 	doc := m.getDiscovery(ctx)
 
 	verifier, challenge, err := generatePKCE()
@@ -242,6 +320,45 @@ func (m *Manager) Start(ctx context.Context) (StartResult, error) {
 	redirectURI := "http://" + boundAddr + callbackPath
 
 	m.mu.Lock()
+	m.record.Normalize()
+	var (
+		mode             string
+		targetAccountID  string
+		existingClientID string
+		existingEmail    string
+		needsReconsent   bool
+		forceLoginPrompt bool
+	)
+	targetReq := strings.TrimSpace(opts.AccountID)
+	switch {
+	case opts.AddAccount:
+		mode = PendingModeAdd
+		forceLoginPrompt = len(m.record.Accounts) > 0
+	case targetReq != "":
+		acct, idx := m.record.FindAccount(targetReq)
+		if idx < 0 {
+			m.mu.Unlock()
+			_ = ln.Close()
+			return StartResult{}, ErrAccountNotFound
+		}
+		mode = PendingModeReauth
+		targetAccountID = acct.ID
+		existingClientID = strings.TrimSpace(acct.ClientID)
+		existingEmail = strings.TrimSpace(acct.Account.Email)
+		needsReconsent = existingClientID != "" && (!HasPlanUsageScope(acct.GrantedScopes) || acct.NeedsReauth)
+	default:
+		if active, ok := m.record.ActiveAccount(); ok {
+			mode = PendingModeReauth
+			targetAccountID = active.ID
+			existingClientID = strings.TrimSpace(active.ClientID)
+			existingEmail = strings.TrimSpace(active.Account.Email)
+			needsReconsent = existingClientID != "" && (!HasPlanUsageScope(active.GrantedScopes) || active.NeedsReauth)
+		} else {
+			mode = PendingModeAdd
+			existingClientID = strings.TrimSpace(m.record.ClientID)
+		}
+	}
+
 	if m.pending != nil {
 		m.stopPendingLocked(m.pending)
 	}
@@ -255,9 +372,6 @@ func (m *Manager) Start(ctx context.Context) (StartResult, error) {
 		}
 	}
 	hostID := m.record.HostID
-	existingClientID := strings.TrimSpace(m.record.ClientID)
-	existingEmail := strings.TrimSpace(m.record.Account.Email)
-	needsReconsent := existingClientID != "" && (!HasPlanUsageScope(m.record.GrantedScopes) || m.record.NeedsReauth)
 	flowID := uuid.NewString()
 	expiresAt := m.now().UTC().Add(m.cfg.FlowTimeout)
 
@@ -269,6 +383,8 @@ func (m *Manager) Start(ctx context.Context) (StartResult, error) {
 	}
 	flow := &pendingFlow{
 		id:              flowID,
+		mode:            mode,
+		targetAccountID: targetAccountID,
 		state:           state,
 		nonce:           nonce,
 		verifier:        verifier,
@@ -280,7 +396,10 @@ func (m *Manager) Start(ctx context.Context) (StartResult, error) {
 		cancel:          flowCancel,
 	}
 	m.pending = flow
-	m.record.LastError = ""
+	m.flowError = ""
+	if len(m.record.Accounts) == 0 {
+		m.record.LastError = ""
+	}
 	m.mu.Unlock()
 
 	mux.HandleFunc("GET "+callbackPath, func(w http.ResponseWriter, r *http.Request) {
@@ -310,6 +429,9 @@ func (m *Manager) Start(ctx context.Context) (StartResult, error) {
 	if existingClientID == "" {
 		q.Set("client_id", DynamicAgentClientID)
 		q.Set("agent_name_hint", m.cfg.AppName)
+		if forceLoginPrompt {
+			q.Set("prompt", "login")
+		}
 	} else {
 		q.Set("client_id", existingClientID)
 		if existingEmail != "" {
@@ -326,6 +448,42 @@ func (m *Manager) Start(ctx context.Context) (StartResult, error) {
 		AuthorizeURL: authorizeURL,
 		ExpiresAt:    expiresAt.Format(time.RFC3339),
 	}, nil
+}
+
+// SwitchAccount sets the active ChatGPT account used for subsequent OpenAI API calls.
+func (m *Manager) SwitchAccount(accountID string) (Status, error) {
+	targetID := strings.TrimSpace(accountID)
+	if targetID == "" {
+		return Status{}, contracts.E(contracts.ErrInvalidArgument, "accountId 不能为空", nil)
+	}
+
+	m.mu.Lock()
+	m.record.Normalize()
+	_, idx := m.record.FindAccount(targetID)
+	if idx < 0 {
+		m.mu.Unlock()
+		return Status{}, ErrAccountNotFound
+	}
+	if m.record.ActiveAccountID != targetID || m.flowError != "" {
+		prevActive := m.record.ActiveAccountID
+		prevUpdated := m.record.UpdatedAt
+		m.record.ActiveAccountID = targetID
+		m.record.UpdatedAt = m.now().UTC()
+		m.record.Normalize()
+		if err := SaveRecord(m.storePath, m.record); err != nil {
+			m.record.ActiveAccountID = prevActive
+			m.record.UpdatedAt = prevUpdated
+			m.record.Normalize()
+			m.mu.Unlock()
+			return Status{}, err
+		}
+		m.flowError = ""
+	}
+	status := m.statusLocked()
+	m.mu.Unlock()
+
+	m.notifyChange(status)
+	return status, nil
 }
 
 // Cancel aborts any active authorization flow and closes its temporary listener.
@@ -351,17 +509,62 @@ func (m *Manager) Close() {
 	}
 }
 
-// Logout revokes the refresh token (best-effort) and erases local OAuth tokens.
+// Logout revokes the active account's refresh token (best-effort) and removes it locally.
 func (m *Manager) Logout(ctx context.Context, resetClient bool) error {
+	return m.LogoutAccount(ctx, "", resetClient)
+}
+
+// LogoutAccount revokes the specified account's refresh token (best-effort) and removes it locally.
+// When accountID is empty, the currently active account is logged out.
+func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClient bool) error {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 
+	targetReq := strings.TrimSpace(accountID)
+
 	m.mu.Lock()
-	if m.pending != nil {
+	m.record.Normalize()
+	if len(m.record.Accounts) == 0 {
+		if targetReq != "" {
+			m.mu.Unlock()
+			return ErrAccountNotFound
+		}
+		if m.pending != nil {
+			m.stopPendingLocked(m.pending)
+		}
+		next := Record{
+			HostID:    m.record.HostID,
+			UpdatedAt: m.now().UTC(),
+		}
+		if !resetClient {
+			next.ClientID = m.record.ClientID
+		}
+		if err := SaveRecord(m.storePath, next); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		m.record = next
+		m.flowError = ""
+		status := m.statusLocked()
+		m.mu.Unlock()
+		m.notifyChange(status)
+		return nil
+	}
+
+	targetID := targetReq
+	if targetID == "" {
+		targetID = m.record.ActiveAccountID
+	}
+	targetAcct, idx := m.record.FindAccount(targetID)
+	if idx < 0 {
+		m.mu.Unlock()
+		return ErrAccountNotFound
+	}
+	if m.pending != nil && (m.pending.targetAccountID == targetID || len(m.record.Accounts) <= 1) {
 		m.stopPendingLocked(m.pending)
 	}
-	refreshToken := m.record.RefreshToken
-	clientID := m.record.ClientID
+	refreshToken := targetAcct.RefreshToken
+	clientID := targetAcct.ClientID
 	m.mu.Unlock()
 
 	if refreshToken != "" && clientID != "" {
@@ -374,18 +577,49 @@ func (m *Manager) Logout(ctx context.Context, resetClient bool) error {
 	}
 
 	m.mu.Lock()
+	m.record.Normalize()
+	_, curIdx := m.record.FindAccount(targetID)
+	if curIdx < 0 {
+		status := m.statusLocked()
+		m.mu.Unlock()
+		m.notifyChange(status)
+		return nil
+	}
+	removed := m.record.Accounts[curIdx]
+	remaining := make([]AccountRecord, 0, len(m.record.Accounts)-1)
+	remaining = append(remaining, m.record.Accounts[:curIdx]...)
+	remaining = append(remaining, m.record.Accounts[curIdx+1:]...)
+
 	next := Record{
-		HostID:    m.record.HostID,
-		UpdatedAt: m.now().UTC(),
+		HostID:          m.record.HostID,
+		ActiveAccountID: m.record.ActiveAccountID,
+		Accounts:        remaining,
+		UpdatedAt:       m.now().UTC(),
 	}
-	if !resetClient {
-		next.ClientID = m.record.ClientID
+	if len(remaining) == 0 {
+		next.ActiveAccountID = ""
+		if !resetClient {
+			next.ClientID = removed.ClientID
+		}
+	} else if next.ActiveAccountID == targetID {
+		next.ActiveAccountID = ""
+		for _, candidate := range remaining {
+			if candidate.IsUsable() {
+				next.ActiveAccountID = candidate.ID
+				break
+			}
+		}
+		if next.ActiveAccountID == "" {
+			next.ActiveAccountID = remaining[0].ID
+		}
 	}
+	next.Normalize()
 	if err := SaveRecord(m.storePath, next); err != nil {
 		m.mu.Unlock()
 		return err
 	}
 	m.record = next
+	m.flowError = ""
 	status := m.statusLocked()
 	m.mu.Unlock()
 
@@ -398,45 +632,49 @@ func (m *Manager) Logout(ctx context.Context, resetClient bool) error {
 func (m *Manager) Token(ctx context.Context) (string, error) {
 	now := m.now().UTC()
 	m.mu.Lock()
-	rec := m.record
+	active, ok := m.record.ActiveAccount()
 	m.mu.Unlock()
 
-	if rec.NeedsReauth {
-		return "", contracts.E(contracts.ErrAuthRequired, "ChatGPT 订阅授权已失效，请在桌面端设置中重新登录", nil)
+	if !ok {
+		return "", contracts.E(contracts.ErrAuthRequired, "尚未登录 ChatGPT 账号，请在桌面端设置中完成登录", nil)
 	}
-	if !HasPlanUsageScope(rec.GrantedScopes) {
-		if strings.TrimSpace(rec.AccessToken) == "" && strings.TrimSpace(rec.RefreshToken) == "" {
+	if active.NeedsReauth {
+		return "", contracts.E(contracts.ErrAuthRequired, "当前 ChatGPT 订阅授权已失效，请在桌面端设置中重新登录或切换其他账号", nil)
+	}
+	if !HasPlanUsageScope(active.GrantedScopes) {
+		if strings.TrimSpace(active.AccessToken) == "" && strings.TrimSpace(active.RefreshToken) == "" {
 			return "", contracts.E(contracts.ErrAuthRequired, "尚未登录 ChatGPT 账号，请在桌面端设置中完成登录", nil)
 		}
 		return "", contracts.E(contracts.ErrPermissionDenied, "当前 ChatGPT 登录未授予订阅额度使用权限，请在设置中重新授权", nil)
 	}
 
-	if token, ok := usableCachedToken(rec, now, m.cfg.RefreshLead); ok {
+	if token, usable := usableCachedToken(active, now, m.cfg.RefreshLead); usable {
 		return token, nil
 	}
 	return m.refreshLocked(ctx, "", false)
 }
 
 // ForceRefresh forces a refresh after an HTTP 401 from OpenAI, bypassing earliest_refresh_at.
-// If another goroutine already rotated away from rejectedToken, the fresh token is returned directly.
+// If another goroutine already rotated away from rejectedToken (or the user switched accounts),
+// the fresh token is returned directly.
 func (m *Manager) ForceRefresh(ctx context.Context, rejectedToken string) (string, error) {
 	return m.refreshLocked(ctx, strings.TrimSpace(rejectedToken), true)
 }
 
-func usableCachedToken(rec Record, now time.Time, refreshLead time.Duration) (string, bool) {
-	token := strings.TrimSpace(rec.AccessToken)
+func usableCachedToken(acct AccountRecord, now time.Time, refreshLead time.Duration) (string, bool) {
+	token := strings.TrimSpace(acct.AccessToken)
 	if token == "" {
 		return "", false
 	}
-	if rec.ExpiresAt.IsZero() {
+	if acct.ExpiresAt.IsZero() {
 		return token, true
 	}
 	// Still comfortably before proactive refresh lead time.
-	if now.Before(rec.ExpiresAt.Add(-refreshLead)) {
+	if now.Before(acct.ExpiresAt.Add(-refreshLead)) {
 		return token, true
 	}
 	// Respect server-advised earliest_refresh_at while the token still has a small safety margin.
-	if !rec.EarliestRefreshAt.IsZero() && now.Before(rec.EarliestRefreshAt) && now.Before(rec.ExpiresAt.Add(-minExpiryBuffer)) {
+	if !acct.EarliestRefreshAt.IsZero() && now.Before(acct.EarliestRefreshAt) && now.Before(acct.ExpiresAt.Add(-minExpiryBuffer)) {
 		return token, true
 	}
 	return "", false
@@ -448,25 +686,29 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 
 	now := m.now().UTC()
 	m.mu.Lock()
-	rec := m.record
+	active, ok := m.record.ActiveAccount()
 	m.mu.Unlock()
 
-	if rec.NeedsReauth {
-		return "", contracts.E(contracts.ErrAuthRequired, "ChatGPT 订阅授权已失效，请在桌面端设置中重新登录", nil)
+	if !ok {
+		return "", contracts.E(contracts.ErrAuthRequired, "尚未登录 ChatGPT 账号，请在桌面端设置中完成登录", nil)
 	}
-	if !HasPlanUsageScope(rec.GrantedScopes) {
+	if active.NeedsReauth {
+		return "", contracts.E(contracts.ErrAuthRequired, "当前 ChatGPT 订阅授权已失效，请在桌面端设置中重新登录或切换其他账号", nil)
+	}
+	if !HasPlanUsageScope(active.GrantedScopes) {
 		return "", contracts.E(contracts.ErrPermissionDenied, "当前 ChatGPT 登录未授予订阅额度使用权限，请在设置中重新授权", nil)
 	}
 	if force {
-		if cur := strings.TrimSpace(rec.AccessToken); cur != "" && cur != rejectedToken && (rec.ExpiresAt.IsZero() || now.Before(rec.ExpiresAt.Add(-minExpiryBuffer))) {
+		if cur := strings.TrimSpace(active.AccessToken); cur != "" && cur != rejectedToken && (active.ExpiresAt.IsZero() || now.Before(active.ExpiresAt.Add(-minExpiryBuffer))) {
 			return cur, nil
 		}
-	} else if token, ok := usableCachedToken(rec, now, m.cfg.RefreshLead); ok {
+	} else if token, usable := usableCachedToken(active, now, m.cfg.RefreshLead); usable {
 		return token, nil
 	}
 
-	if strings.TrimSpace(rec.RefreshToken) == "" || strings.TrimSpace(rec.ClientID) == "" {
-		m.markReauthRequired("缺少刷新令牌，请重新登录 ChatGPT")
+	targetID := active.ID
+	if strings.TrimSpace(active.RefreshToken) == "" || strings.TrimSpace(active.ClientID) == "" {
+		m.markAccountReauthRequired(targetID, "缺少刷新令牌，请重新登录 ChatGPT")
 		return "", contracts.E(contracts.ErrAuthRequired, "ChatGPT 登录已过期且无可用刷新令牌，请重新登录", nil)
 	}
 
@@ -483,15 +725,15 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 	doc := m.getDiscovery(refreshCtx)
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", rec.RefreshToken)
-	form.Set("client_id", rec.ClientID)
+	form.Set("refresh_token", active.RefreshToken)
+	form.Set("client_id", active.ClientID)
 	form.Set("resource", m.cfg.Resource)
 
 	tok, oauthErr, statusCode, err := m.exchangeToken(refreshCtx, doc.TokenEndpoint, form, true)
 	if err != nil {
 		if isTerminalRefreshError(oauthErr, statusCode) {
 			msg := formatOAuthError("刷新授权失败，请重新登录 ChatGPT", oauthErr)
-			m.markReauthRequired(msg)
+			m.markAccountReauthRequired(targetID, msg)
 			return "", contracts.E(contracts.ErrAuthRequired, msg, err)
 		}
 		return "", &contracts.Error{
@@ -502,7 +744,7 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 		}
 	}
 
-	updated := rec
+	updated := active
 	updated.AccessToken = tok.AccessToken
 	if strings.TrimSpace(tok.RefreshToken) != "" {
 		updated.RefreshToken = tok.RefreshToken
@@ -510,7 +752,7 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 	if tok.ExpiresIn > 0 {
 		updated.ExpiresAt = now.Add(time.Duration(tok.ExpiresIn) * time.Second)
 	}
-	if earliest, ok := parseEarliestRefreshAt(tok.EarliestRefreshAt); ok {
+	if earliest, hasEarliest := parseEarliestRefreshAt(tok.EarliestRefreshAt); hasEarliest {
 		updated.EarliestRefreshAt = earliest
 	} else {
 		updated.EarliestRefreshAt = time.Time{}
@@ -521,8 +763,11 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 	if strings.TrimSpace(tok.IDToken) != "" {
 		if acct, verifyErr := m.verifyIDToken(refreshCtx, doc, tok.IDToken, updated.ClientID, ""); verifyErr == nil {
 			if updated.Account.Sub != "" && acct.Sub != "" && acct.Sub != updated.Account.Sub {
-				m.markReauthRequired("刷新返回的 ChatGPT 账号身份不一致，请重新登录原账号")
+				m.markAccountReauthRequired(targetID, "刷新返回的 ChatGPT 账号身份不一致，请重新登录原账号")
 				return "", contracts.E(contracts.ErrAuthRequired, "刷新返回的 ChatGPT 账号身份不一致，请重新登录", nil)
+			}
+			if acct.ChatGPTAccountID == "" {
+				acct.ChatGPTAccountID = updated.Account.ChatGPTAccountID
 			}
 			updated.Account = acct
 		}
@@ -531,12 +776,22 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 	updated.LastError = ""
 	updated.UpdatedAt = now
 
-	// Persist rotated refresh_token before returning to callers.
-	if err := SaveRecord(m.storePath, updated); err != nil {
-		return "", fmt.Errorf("persist refreshed openai oauth token: %w", err)
-	}
+	// Merge rotated credentials back into the target account without clobbering
+	// concurrent account switches or other accounts.
 	m.mu.Lock()
-	m.record = updated
+	m.record.Normalize()
+	_, idx := m.record.FindAccount(targetID)
+	if idx >= 0 {
+		next := m.record
+		next.Accounts = append([]AccountRecord(nil), m.record.Accounts...)
+		next.Accounts[idx] = updated
+		next.Normalize()
+		if err := SaveRecord(m.storePath, next); err != nil {
+			m.mu.Unlock()
+			return "", fmt.Errorf("persist refreshed openai oauth token: %w", err)
+		}
+		m.record = next
+	}
 	m.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -621,9 +876,18 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 	}
 
 	// Persist newly issued dynamic client_id before exchanging the one-time code
+	// when updating a known target account or bootstrapping the first account,
 	// so a transient token exchange failure does not register duplicate apps on retry.
 	m.mu.Lock()
-	if m.record.ClientID == "" {
+	m.record.Normalize()
+	if flow.targetAccountID != "" {
+		if _, idx := m.record.FindAccount(flow.targetAccountID); idx >= 0 && m.record.Accounts[idx].ClientID == "" {
+			m.record.Accounts[idx].ClientID = effectiveClientID
+			m.record.Accounts[idx].UpdatedAt = m.now().UTC()
+			m.record.Normalize()
+			_ = SaveRecord(m.storePath, m.record)
+		}
+	} else if len(m.record.Accounts) == 0 && m.record.ClientID == "" {
 		m.record.ClientID = effectiveClientID
 		m.record.UpdatedAt = m.now().UTC()
 		_ = SaveRecord(m.storePath, m.record)
@@ -675,9 +939,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 	}
 	earliest, _ := parseEarliestRefreshAt(tok.EarliestRefreshAt)
 
-	m.mu.Lock()
-	next := Record{
-		HostID:            m.record.HostID,
+	entry := AccountRecord{
 		ClientID:          effectiveClientID,
 		AccessToken:       tok.AccessToken,
 		RefreshToken:      tok.RefreshToken,
@@ -690,8 +952,40 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 		UpdatedAt:         now,
 	}
 	if !hasPlanUsage {
-		next.LastError = "已完成登录，但未授予 ChatGPT 订阅额度使用权限（chatgpt.tokens.use.direct）"
+		entry.LastError = "已完成登录，但未授予 ChatGPT 订阅额度使用权限（chatgpt.tokens.use.direct）"
 	}
+
+	m.mu.Lock()
+	m.record.Normalize()
+	next := m.record
+	next.Accounts = append([]AccountRecord(nil), m.record.Accounts...)
+
+	matchedIdx := findMatchingAccountIndex(next.Accounts, account, effectiveClientID)
+	if matchedIdx >= 0 {
+		entry.ID = next.Accounts[matchedIdx].ID
+		if entry.Account.ChatGPTAccountID == "" {
+			entry.Account.ChatGPTAccountID = next.Accounts[matchedIdx].Account.ChatGPTAccountID
+		}
+		next.Accounts[matchedIdx] = entry
+		next.ActiveAccountID = entry.ID
+	} else if flow.targetAccountID != "" {
+		if _, targetIdx := next.FindAccount(flow.targetAccountID); targetIdx >= 0 {
+			entry.ID = next.Accounts[targetIdx].ID
+			next.Accounts[targetIdx] = entry
+			next.ActiveAccountID = entry.ID
+		} else {
+			entry.ID = uuid.NewString()
+			next.Accounts = append(next.Accounts, entry)
+			next.ActiveAccountID = entry.ID
+		}
+	} else {
+		entry.ID = uuid.NewString()
+		next.Accounts = append(next.Accounts, entry)
+		next.ActiveAccountID = entry.ID
+	}
+	next.UpdatedAt = now
+	next.Normalize()
+
 	if saveErr := SaveRecord(m.storePath, next); saveErr != nil {
 		m.mu.Unlock()
 		m.logger.Error("save openai oauth record failed", "error", saveErr)
@@ -699,6 +993,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 		return
 	}
 	m.record = next
+	m.flowError = ""
 	status := m.statusLocked()
 	m.mu.Unlock()
 
@@ -711,6 +1006,60 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 	writeCallbackHTML(w, http.StatusOK, true, "已成功连接 ChatGPT 订阅额度，可以关闭此页面并返回 Tuka。")
 }
 
+func findMatchingAccountIndex(accounts []AccountRecord, incoming Account, incomingClientID string) int {
+	inSub := strings.TrimSpace(incoming.Sub)
+	inAcctID := strings.TrimSpace(incoming.ChatGPTAccountID)
+	inEmail := strings.TrimSpace(incoming.Email)
+	inClientID := strings.TrimSpace(incomingClientID)
+
+	// 1. Exact workspace match when both have chatgpt_account_id.
+	if inAcctID != "" {
+		for i, existing := range accounts {
+			exAcctID := strings.TrimSpace(existing.Account.ChatGPTAccountID)
+			if exAcctID != "" && exAcctID == inAcctID {
+				exSub := strings.TrimSpace(existing.Account.Sub)
+				if inSub == "" || exSub == "" || exSub == inSub {
+					return i
+				}
+			}
+		}
+	}
+	// 2. Match by sub when workspace ID isn't differentiating two workspaces of the same user.
+	if inSub != "" {
+		for i, existing := range accounts {
+			if strings.TrimSpace(existing.Account.Sub) != inSub {
+				continue
+			}
+			exAcctID := strings.TrimSpace(existing.Account.ChatGPTAccountID)
+			if inAcctID != "" && exAcctID != "" && exAcctID != inAcctID {
+				continue
+			}
+			return i
+		}
+	}
+	// 3. Fallback to email when sub is unavailable.
+	if inSub == "" && inEmail != "" {
+		for i, existing := range accounts {
+			if strings.EqualFold(strings.TrimSpace(existing.Account.Email), inEmail) {
+				exAcctID := strings.TrimSpace(existing.Account.ChatGPTAccountID)
+				if inAcctID != "" && exAcctID != "" && exAcctID != inAcctID {
+					continue
+				}
+				return i
+			}
+		}
+	}
+	// 4. Fallback to client_id when ID token profile metadata is absent.
+	if inSub == "" && inEmail == "" && inClientID != "" {
+		for i, existing := range accounts {
+			if strings.TrimSpace(existing.ClientID) == inClientID {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func (m *Manager) expireFlow(flow *pendingFlow) {
 	m.mu.Lock()
 	if m.pending != flow {
@@ -718,8 +1067,8 @@ func (m *Manager) expireFlow(flow *pendingFlow) {
 		return
 	}
 	m.stopPendingLocked(flow)
-	if m.record.LastError == "" {
-		m.record.LastError = "登录超时，请重新发起授权"
+	if m.flowError == "" {
+		m.flowError = "登录超时，请重新发起授权"
 	}
 	status := m.statusLocked()
 	m.mu.Unlock()
@@ -740,20 +1089,27 @@ func (m *Manager) stopPendingLocked(flow *pendingFlow) {
 
 func (m *Manager) recordFailure(msg string) {
 	m.mu.Lock()
-	m.record.LastError = msg
-	m.record.UpdatedAt = m.now().UTC()
-	_ = SaveRecord(m.storePath, m.record)
+	m.flowError = msg
+	if len(m.record.Accounts) == 0 {
+		m.record.LastError = msg
+		m.record.UpdatedAt = m.now().UTC()
+		_ = SaveRecord(m.storePath, m.record)
+	}
 	status := m.statusLocked()
 	m.mu.Unlock()
 	m.notifyChange(status)
 }
 
-func (m *Manager) markReauthRequired(msg string) {
+func (m *Manager) markAccountReauthRequired(accountID, msg string) {
 	m.mu.Lock()
-	m.record.NeedsReauth = true
-	m.record.LastError = msg
-	m.record.UpdatedAt = m.now().UTC()
-	_ = SaveRecord(m.storePath, m.record)
+	m.record.Normalize()
+	if _, idx := m.record.FindAccount(accountID); idx >= 0 {
+		m.record.Accounts[idx].NeedsReauth = true
+		m.record.Accounts[idx].LastError = msg
+		m.record.Accounts[idx].UpdatedAt = m.now().UTC()
+		m.record.Normalize()
+		_ = SaveRecord(m.storePath, m.record)
+	}
 	status := m.statusLocked()
 	m.mu.Unlock()
 	m.notifyChange(status)

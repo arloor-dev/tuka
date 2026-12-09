@@ -77,8 +77,8 @@ const MAX_ANIMATED_THUMBNAIL_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bounded compressed-byte cache for remote (non-loopback) URIs, shared between thumbnail caches
 /// and the full-resolution lightbox so opening or flipping back to a remote image avoids redundant
-/// network downloads and works offline. Local loopback URIs bypass this cache to avoid duplicating
-/// locally stored screenshots in RAM.
+/// network downloads. All local loopback URIs (including `/api/chat/image_proxy`, which is backed
+/// by `tukad`'s local disk cache) bypass this cache to avoid duplicating raw bytes in desktop RAM.
 pub const RAW_URI_BYTES_BUDGET: usize = 24 * 1024 * 1024;
 
 /// Skip caching individual compressed URI payloads larger than 8 MiB to keep the raw cache
@@ -179,6 +179,12 @@ fn global_dimension_cache() -> &'static ImageDimensionCache {
 fn canonicalize_dimension_key(resource: &Resource) -> Resource {
     if let Resource::Uri(uri) = resource {
         let raw = uri.as_ref();
+        if let Some(proxy_url) = parse_loopback_image_proxy(raw)
+            && let Some((_, target)) = proxy_url.query_pairs().find(|(key, _)| key == "url")
+            && reqwest::Url::parse(&target).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        {
+            return Resource::Uri(target.into_owned().into());
+        }
         let path_part = raw.split('?').next().unwrap_or(raw);
         if let Some(idx) = path_part.find("/api/chat/media/")
             && (idx == 0 || is_loopback_uri(raw))
@@ -356,6 +362,7 @@ enum EntryState {
     Loaded {
         result: Result<Arc<RenderImage>, ImageCacheError>,
         decoded_bytes: usize,
+        is_full_res: bool,
     },
 }
 
@@ -392,7 +399,9 @@ impl CacheEntry {
             EntryState::Loaded {
                 result: Ok(image),
                 decoded_bytes,
+                is_full_res,
             } => {
+                *is_full_res = false;
                 let prev_bytes = *decoded_bytes;
                 let prev = std::mem::replace(image, next);
                 *decoded_bytes = next_bytes;
@@ -442,6 +451,7 @@ pub struct TukaImageCache {
     raw_bytes: RawBytesCache,
     entries: HashMap<Resource, CacheEntry>,
     pending_drops: Vec<Arc<RenderImage>>,
+    pinned_full_res: Option<Resource>,
 }
 
 impl TukaImageCache {
@@ -482,6 +492,7 @@ impl TukaImageCache {
             raw_bytes,
             entries: HashMap::new(),
             pending_drops: Vec::new(),
+            pinned_full_res: None,
         });
         cx.observe_release(&entity, |cache, cx| {
             for image in cache.pending_drops.drain(..) {
@@ -502,9 +513,23 @@ impl TukaImageCache {
         self.entries.is_empty() && self.pending_drops.is_empty()
     }
 
-    /// Returns an already-loaded [`RenderImage`] without starting a load or touching LRU state.
-    pub fn peek_loaded(&self, resource: &Resource) -> Option<Arc<RenderImage>> {
-        self.entries.get(resource)?.loaded_image()
+    /// Borrows an already-decoded image when it has its original resolution and all frames.
+    pub fn peek_full_res(&self, resource: &Resource) -> Option<Arc<RenderImage>> {
+        match &*self.entries.get(resource)?.state.borrow() {
+            EntryState::Loaded { result: Ok(image), is_full_res: true, .. } => Some(image.clone()),
+            _ => None,
+        }
+    }
+
+    /// The viewer borrows this texture from the thumbnail cache while it is selected.
+    pub fn pin_full_res(&mut self, resource: Option<&Resource>) {
+        self.pinned_full_res = resource.filter(|res| self.peek_full_res(res).is_some()).cloned();
+    }
+
+    pub fn touch(&mut self, resource: &Resource) {
+        if let Some(entry) = self.entries.get_mut(resource) {
+            entry.last_used_gen = self.frame_gen;
+        }
     }
 
     /// Returns the cached load outcome (`Some(Ok(_))` / `Some(Err(_))`) if already finished,
@@ -531,6 +556,9 @@ impl TukaImageCache {
     pub fn begin_frame(&mut self, window: &mut Window, cx: &mut App) {
         self.flush_pending_drops(window, cx);
         self.frame_gen = self.frame_gen.saturating_add(1);
+        if let Some(resource) = self.pinned_full_res.clone() {
+            self.touch(&resource);
+        }
         self.enforce_budget(true, window, cx);
     }
 
@@ -570,6 +598,7 @@ impl TukaImageCache {
         let mut order: Vec<(u64, Resource)> = self
             .entries
             .iter()
+            .filter(|(res, _)| self.pinned_full_res.as_ref() != Some(*res))
             .map(|(res, entry)| (entry.last_used_gen, res.clone()))
             .collect();
         order.sort_by_key(|(used_gen, _)| *used_gen);
@@ -656,6 +685,9 @@ impl TukaImageCache {
             .entries
             .iter()
             .filter_map(|(res, entry)| {
+                if self.pinned_full_res.as_ref() == Some(res) {
+                    return None;
+                }
                 let image = entry.loaded_image()?;
                 let max_dim = render_image_max_edge(&image);
                 if max_dim > compact_edge {
@@ -944,10 +976,27 @@ fn render_image_decoded_bytes(image: &RenderImage) -> usize {
 }
 
 /// Returns whether compressed response bytes for `uri` should be retained in [`RawBytesCache`].
-/// Local loopback (`tukad` sidecar) reads are already backed by local disk, so caching raw bytes
-/// only benefits remote (non-loopback) URIs.
+/// Local loopback URIs (including `/api/chat/image_proxy`, now backed by `tukad`'s local disk
+/// cache) skip in-memory raw byte duplication; only non-loopback remote URIs use `RawBytesCache`.
 fn should_cache_raw_uri(uri: &str) -> bool {
     !is_loopback_uri(uri)
+}
+
+/// Returns whether fetching `uri` may block on external network I/O and should therefore be
+/// isolated onto `remote_fetch_semaphore` rather than occupying local screenshot decode permits.
+fn uses_remote_fetch_semaphore(uri: &str) -> bool {
+    !is_loopback_uri(uri) || is_proxied_remote_uri(uri)
+}
+
+fn is_proxied_remote_uri(uri: &str) -> bool {
+    parse_loopback_image_proxy(uri).is_some()
+}
+
+fn parse_loopback_image_proxy(uri: &str) -> Option<reqwest::Url> {
+    if !is_loopback_uri(uri) {
+        return None;
+    }
+    reqwest::Url::parse(uri).ok().filter(|url| url.path() == "/api/chat/image_proxy")
 }
 
 fn is_loopback_uri(uri: &str) -> bool {
@@ -994,29 +1043,25 @@ fn spawn_cache_entry(
         let state = Rc::downgrade(&state);
         async move |cx| {
             let result = bg_task.await;
-            if let Ok(img) = &result
-                && img.frame_count() > 0
-            {
-                let sz = img.size(0);
-                let w = sz.width.0.max(0) as u32;
-                let h = sz.height.0.max(0) as u32;
-                if w > 0 && h > 0 {
-                    record_image_dimensions(&resource_for_dims, (w, h));
-                }
+            if let Ok(decoded) = &result {
+                record_image_dimensions(&resource_for_dims, decoded.natural_dims);
             }
             let Some(state) = state.upgrade() else {
                 // Entry was cleared/evicted before completion; drop decoded buffer directly.
                 return;
             };
+            let is_full_res = result.as_ref().is_ok_and(|decoded| decoded.is_full_res);
             let decoded_bytes = result
                 .as_ref()
-                .map(|img| render_image_decoded_bytes(img))
+                .map(|decoded| render_image_decoded_bytes(&decoded.image))
                 .unwrap_or(0);
+            let result = result.map(|decoded| decoded.image);
             let prev = std::mem::replace(
                 &mut *state.borrow_mut(),
                 EntryState::Loaded {
                     result,
                     decoded_bytes,
+                    is_full_res,
                 },
             );
             let EntryState::Loading { views, waiters, .. } = prev else {
@@ -1046,7 +1091,7 @@ async fn load_and_decode_resource(
     svg_renderer: SvgRenderer,
     raw_bytes: RawBytesCache,
     max_edge: Option<u32>,
-) -> Result<Arc<RenderImage>, ImageCacheError> {
+) -> Result<DecodedRenderImage, ImageCacheError> {
     match resource {
         Resource::Path(path) => {
             let _permit = local_load_semaphore()
@@ -1058,7 +1103,7 @@ async fn load_and_decode_resource(
             decode_bytes_to_render_image(&bytes, &svg_renderer, max_edge)
         }
         Resource::Uri(uri) => {
-            if !should_cache_raw_uri(uri.as_ref()) {
+            if !uses_remote_fetch_semaphore(uri.as_ref()) {
                 // Local daemon loopback reads are fast and backed by local disk; skip RawBytesCache
                 // to avoid duplicating ~20–24 MiB of raw PNG bytes in RAM while bounding read +
                 // decode together so opening a screenshot-heavy session cannot spike memory.
@@ -1070,7 +1115,8 @@ async fn load_and_decode_resource(
                 let bytes = fetch_uri_bytes(&http_client, &uri).await?;
                 decode_bytes_to_render_image(&bytes, &svg_renderer, max_edge)
             } else {
-                if let Some(cached) = raw_bytes.get(&uri) {
+                let cache_raw = should_cache_raw_uri(uri.as_ref());
+                if cache_raw && let Some(cached) = raw_bytes.get(&uri) {
                     let _permit = local_load_semaphore()
                         .clone()
                         .acquire_owned()
@@ -1088,9 +1134,15 @@ async fn load_and_decode_resource(
                     .acquire_owned()
                     .await
                     .map_err(|err| anyhow::anyhow!("remote fetch semaphore closed: {err}"))?;
-                let bytes = fetch_uri_bytes(&http_client, &uri).await?;
-                let shared: Arc<[u8]> = Arc::from(bytes);
-                raw_bytes.insert(uri, shared.clone());
+                let shared: Arc<[u8]> = if cache_raw && let Some(bytes) = raw_bytes.get(&uri) {
+                    bytes
+                } else {
+                    let bytes: Arc<[u8]> = Arc::from(fetch_uri_bytes(&http_client, &uri).await?);
+                    if cache_raw {
+                        raw_bytes.insert(uri, bytes.clone());
+                    }
+                    bytes
+                };
                 let _decode_permit = local_load_semaphore()
                     .clone()
                     .acquire_owned()
@@ -1128,14 +1180,30 @@ async fn fetch_uri_bytes(
     Ok(body)
 }
 
+struct DecodedRenderImage {
+    image: Arc<RenderImage>,
+    natural_dims: (u32, u32),
+    is_full_res: bool,
+}
+
+struct DecodedRaster {
+    frames: SmallVec<[Frame; 1]>,
+    natural_dims: (u32, u32),
+    is_full_res: bool,
+}
+
 fn decode_bytes_to_render_image(
     bytes: &[u8],
     svg_renderer: &SvgRenderer,
     max_edge: Option<u32>,
-) -> Result<Arc<RenderImage>, ImageCacheError> {
+) -> Result<DecodedRenderImage, ImageCacheError> {
     if let Ok(format) = image::guess_format(bytes) {
-        let frames = decode_raster_with_format(bytes, format, max_edge)?;
-        Ok(Arc::new(RenderImage::new(frames)))
+        let decoded = decode_raster_with_format(bytes, format, max_edge)?;
+        Ok(DecodedRenderImage {
+            image: Arc::new(RenderImage::new(decoded.frames)),
+            natural_dims: decoded.natural_dims,
+            is_full_res: decoded.is_full_res,
+        })
     } else {
         decode_svg_with_limit(bytes, svg_renderer, max_edge)
     }
@@ -1145,34 +1213,44 @@ fn decode_svg_with_limit(
     bytes: &[u8],
     svg_renderer: &SvgRenderer,
     max_edge: Option<u32>,
-) -> Result<Arc<RenderImage>, ImageCacheError> {
+) -> Result<DecodedRenderImage, ImageCacheError> {
     let parsed = svg_renderer.parse_svg(bytes)?;
+    let intrinsic_dims = svg_tree_intrinsic_size(bytes);
     if let Some(limit) = max_edge
-        && let Some((svg_w, svg_h)) = svg_tree_intrinsic_size(bytes)
+        && let Some((svg_w, svg_h)) = intrinsic_dims
     {
         let smooth_w = (svg_w as f64 * GPUI_SVG_SMOOTH_SCALE).round().max(1.0) as u32;
         let smooth_h = (svg_h as f64 * GPUI_SVG_SMOOTH_SCALE).round().max(1.0) as u32;
         if smooth_w > limit || smooth_h > limit {
             let (target_w, target_h) = fit_within_max_edge(smooth_w, smooth_h, limit);
-            return svg_renderer
-                .render_parsed(
-                    &parsed,
-                    SvgSize::ExactSize(Size::new(
-                        DevicePixels(target_w as i32),
-                        DevicePixels(target_h as i32),
-                    )),
-                )
-                .map_err(Into::into);
+            let image = svg_renderer.render_parsed(
+                &parsed,
+                SvgSize::ExactSize(Size::new(
+                    DevicePixels(target_w as i32),
+                    DevicePixels(target_h as i32),
+                )),
+            )?;
+            return Ok(DecodedRenderImage {
+                image,
+                natural_dims: (svg_w.round().max(1.0) as u32, svg_h.round().max(1.0) as u32),
+                is_full_res: false,
+            });
         }
     }
 
     let rendered = svg_renderer.render_parsed(&parsed, 1.0)?;
-    if let Some(limit) = max_edge
-        && let Some(smaller) = downscale_render_image(&rendered, limit)
-    {
-        return Ok(smaller);
-    }
-    Ok(rendered)
+    let natural_dims = intrinsic_dims
+        .map(|(w, h)| (w.round().max(1.0) as u32, h.round().max(1.0) as u32))
+        .unwrap_or_else(|| {
+            let size = rendered.size(0);
+            (size.width.0.max(1) as u32, size.height.0.max(1) as u32)
+        });
+    let smaller = max_edge.and_then(|limit| downscale_render_image(&rendered, limit));
+    Ok(DecodedRenderImage {
+        natural_dims,
+        is_full_res: smaller.is_none(),
+        image: smaller.unwrap_or(rendered),
+    })
 }
 
 /// Resolves an SVG's exact viewport size using `usvg` (supporting physical units like `cm`/`in`,
@@ -1201,7 +1279,7 @@ fn decode_raster_with_format(
     bytes: &[u8],
     format: ImageFormat,
     max_edge: Option<u32>,
-) -> Result<SmallVec<[Frame; 1]>, ImageCacheError> {
+) -> Result<DecodedRaster, ImageCacheError> {
     match format {
         ImageFormat::Gif => decode_gif_frames(bytes, max_edge),
         ImageFormat::WebP => decode_webp_frames(bytes, max_edge),
@@ -1213,7 +1291,7 @@ fn decode_static_bytes(
     bytes: &[u8],
     format: ImageFormat,
     max_edge: Option<u32>,
-) -> Result<SmallVec<[Frame; 1]>, ImageCacheError> {
+) -> Result<DecodedRaster, ImageCacheError> {
     let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .context("creating image decoder")?;
@@ -1223,44 +1301,53 @@ fn decode_static_bytes(
 fn decode_static_from_decoder(
     mut decoder: impl image::ImageDecoder,
     max_edge: Option<u32>,
-) -> Result<SmallVec<[Frame; 1]>, ImageCacheError> {
+) -> Result<DecodedRaster, ImageCacheError> {
     let orientation = decoder
         .orientation()
         .context("reading image EXIF orientation")?;
     let mut img = DynamicImage::from_decoder(decoder).context("decoding image")?;
     img.apply_orientation(orientation);
+    let natural_dims = (img.width(), img.height());
+    let mut is_full_res = true;
 
     if let Some(limit) = max_edge
         && (img.width() > limit || img.height() > limit)
     {
         let (target_w, target_h) = fit_within_max_edge(img.width(), img.height(), limit);
         img = img.resize_exact(target_w, target_h, FilterType::Triangle);
+        is_full_res = false;
     }
 
     let mut bgra = img.into_rgba8();
     rgba_to_bgra_in_place(&mut bgra);
-    Ok(SmallVec::from_elem(Frame::new(bgra), 1))
+    Ok(DecodedRaster { frames: SmallVec::from_elem(Frame::new(bgra), 1), natural_dims, is_full_res })
 }
 
 fn decode_animated_frames<'a>(
     decoder: impl image::AnimationDecoder<'a>,
     format_name: &str,
     max_edge: Option<u32>,
-) -> Result<SmallVec<[Frame; 1]>, ImageCacheError> {
+) -> Result<DecodedRaster, ImageCacheError> {
     let mut frames = SmallVec::new();
     let mut accumulated_bytes = 0usize;
+    let mut natural_dims = (0, 0);
+    let mut is_full_res = true;
 
     for frame in decoder.into_frames() {
         match frame {
             Ok(frame) => {
                 let delay = frame.delay();
                 let mut rgba = frame.into_buffer();
+                if frames.is_empty() {
+                    natural_dims = rgba.dimensions();
+                }
                 if let Some(limit) = max_edge
                     && (rgba.width() > limit || rgba.height() > limit)
                 {
                     let (target_w, target_h) =
                         fit_within_max_edge(rgba.width(), rgba.height(), limit);
                     rgba = image::imageops::resize(&rgba, target_w, target_h, FilterType::Triangle);
+                    is_full_res = false;
                 }
                 let frame_bytes = (rgba.width() as usize)
                     .saturating_mul(rgba.height() as usize)
@@ -1269,6 +1356,7 @@ fn decode_animated_frames<'a>(
                     && !frames.is_empty()
                     && accumulated_bytes.saturating_add(frame_bytes) > MAX_ANIMATED_THUMBNAIL_BYTES
                 {
+                    is_full_res = false;
                     break;
                 }
                 accumulated_bytes = accumulated_bytes.saturating_add(frame_bytes);
@@ -1276,6 +1364,7 @@ fn decode_animated_frames<'a>(
                 frames.push(Frame::from_parts(rgba, 0, 0, delay));
             }
             Err(err) => {
+                is_full_res = false;
                 tracing::debug!("Skipping {format_name} frame due to decode error: {err}");
             }
         }
@@ -1286,13 +1375,13 @@ fn decode_animated_frames<'a>(
             anyhow::anyhow!("{format_name} could not be decoded: all frames failed").into(),
         );
     }
-    Ok(frames)
+    Ok(DecodedRaster { frames, natural_dims, is_full_res })
 }
 
 fn decode_gif_frames(
     bytes: &[u8],
     max_edge: Option<u32>,
-) -> Result<SmallVec<[Frame; 1]>, ImageCacheError> {
+) -> Result<DecodedRaster, ImageCacheError> {
     let decoder = GifDecoder::new(Cursor::new(bytes))?;
     decode_animated_frames(decoder, "GIF", max_edge)
 }
@@ -1300,7 +1389,7 @@ fn decode_gif_frames(
 fn decode_webp_frames(
     bytes: &[u8],
     max_edge: Option<u32>,
-) -> Result<SmallVec<[Frame; 1]>, ImageCacheError> {
+) -> Result<DecodedRaster, ImageCacheError> {
     let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
     if decoder.has_animation() {
         let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
@@ -1365,12 +1454,26 @@ mod tests {
     }
 
     #[test]
-    fn raw_bytes_cache_only_caches_remote_uris() {
-        assert!(!should_cache_raw_uri("http://127.0.0.1:51603/api/chat/media/a.png"));
+    fn raw_bytes_cache_only_caches_non_loopback_uris_while_proxy_uses_remote_semaphore() {
+        let local_media = "http://127.0.0.1:51603/api/chat/media/a.png";
+        let local_ws = "http://127.0.0.1:51603/api/chat/workspace/file?path=a.png";
+        let local_proxy = "http://127.0.0.1:51603/api/chat/image_proxy?url=https%3A%2F%2Fexample.com%2Fa.png";
+        let remote_direct = "https://example.com/image.png";
+        let remote_lan = "http://192.168.1.10:8080/api/chat/media/a.png";
+
+        assert!(!should_cache_raw_uri(local_media));
         assert!(!should_cache_raw_uri("http://localhost:8080/media/a.png"));
         assert!(!should_cache_raw_uri("http://[::1]:8080/media/a.png"));
-        assert!(should_cache_raw_uri("https://example.com/image.png"));
-        assert!(should_cache_raw_uri("http://192.168.1.10:8080/api/chat/media/a.png"));
+        assert!(!should_cache_raw_uri(local_ws));
+        assert!(!should_cache_raw_uri(local_proxy));
+        assert!(should_cache_raw_uri(remote_direct));
+        assert!(should_cache_raw_uri(remote_lan));
+
+        assert!(!uses_remote_fetch_semaphore(local_media));
+        assert!(!uses_remote_fetch_semaphore(local_ws));
+        assert!(uses_remote_fetch_semaphore(local_proxy));
+        assert!(uses_remote_fetch_semaphore(remote_direct));
+        assert!(uses_remote_fetch_semaphore(remote_lan));
     }
 
     #[test]
@@ -1460,7 +1563,7 @@ mod tests {
 
         let renderer = SvgRenderer::new(Arc::new(()));
         let cm_thumb = decode_svg_with_limit(cm_svg, &renderer, Some(INLINE_THUMBNAIL_MAX_EDGE))
-            .expect("decode cm svg thumbnail");
+            .expect("decode cm svg thumbnail").image;
         assert_eq!(
             (cm_thumb.size(0).width.0, cm_thumb.size(0).height.0),
             (960, 480)
@@ -1474,7 +1577,7 @@ mod tests {
             &renderer,
             Some(INLINE_THUMBNAIL_MAX_EDGE),
         )
-        .expect("decode inch svg with square viewBox");
+        .expect("decode inch svg with square viewBox").image;
         assert_eq!(
             (in_thumb.size(0).width.0, in_thumb.size(0).height.0),
             (960, 480)
@@ -1487,10 +1590,10 @@ mod tests {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"><rect width="2000" height="1000" fill="red"/></svg>"#;
 
         let thumb = decode_svg_with_limit(svg, &renderer, Some(INLINE_THUMBNAIL_MAX_EDGE))
-            .expect("decode svg thumbnail");
+            .expect("decode svg thumbnail").image;
         assert_eq!((thumb.size(0).width.0, thumb.size(0).height.0), (960, 480));
 
-        let full = decode_svg_with_limit(svg, &renderer, None).expect("decode svg full res");
+        let full = decode_svg_with_limit(svg, &renderer, None).expect("decode svg full res").image;
         assert_eq!((full.size(0).width.0, full.size(0).height.0), (4000, 2000));
     }
 
@@ -1501,16 +1604,39 @@ mod tests {
 
         let thumb =
             decode_raster_with_format(&bytes, ImageFormat::Png, Some(INLINE_THUMBNAIL_MAX_EDGE))
-                .expect("decode thumbnail");
+                .expect("decode thumbnail").frames;
         assert_eq!(thumb.len(), 1);
         let buf = thumb[0].buffer();
         assert_eq!(buf.dimensions(), (960, 540));
         assert_eq!(buf.get_pixel(0, 0).0, [0x56, 0x34, 0x12, 0xFF]);
 
-        let full = decode_raster_with_format(&bytes, ImageFormat::Png, None).expect("decode full");
+        let full = decode_raster_with_format(&bytes, ImageFormat::Png, None).expect("decode full").frames;
         assert_eq!(full.len(), 1);
         assert_eq!(full[0].buffer().dimensions(), (1920, 1080));
         assert_eq!(full[0].buffer().get_pixel(0, 0).0, [0x56, 0x34, 0x12, 0xFF]);
+    }
+
+    #[test]
+    fn thumbnail_reports_original_dimensions_and_reuse_eligibility() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        for (height, full_res) in [(960, true), (961, false)] {
+            let bytes = encode_solid_png(120, height, [0, 0, 0, 255]);
+            let result = decode_bytes_to_render_image(&bytes, &renderer, Some(960)).unwrap();
+            assert_eq!(result.natural_dims, (120, height));
+            assert_eq!(result.is_full_res, full_res);
+            assert_eq!(result.image.size(0).height.0, 960);
+        }
+    }
+
+    #[test]
+    fn proxy_dimension_keys_match_the_original_url_across_sidecar_restarts() {
+        let direct = Resource::Uri("https://example.com/a.png?v=1".into());
+        for (port, token) in [(51603, "first"), (52912, "second")] {
+            let proxy = Resource::Uri(format!(
+                "http://127.0.0.1:{port}/api/chat/image_proxy?token={token}&url=https%3A%2F%2Fexample.com%2Fa.png%3Fv%3D1"
+            ).into());
+            assert_eq!(canonicalize_dimension_key(&proxy), direct);
+        }
     }
 
     #[test]
@@ -1518,7 +1644,7 @@ mod tests {
         let bytes = encode_solid_png(320, 200, [0xAA, 0xBB, 0xCC, 0xFF]);
         let frames =
             decode_raster_with_format(&bytes, ImageFormat::Png, Some(INLINE_THUMBNAIL_MAX_EDGE))
-                .expect("decode small png");
+                .expect("decode small png").frames;
         assert_eq!(frames[0].buffer().dimensions(), (320, 200));
         assert_eq!(
             frames[0].buffer().get_pixel(10, 10).0,
@@ -1548,7 +1674,7 @@ mod tests {
 
         let frames =
             decode_raster_with_format(&bytes, ImageFormat::Gif, Some(INLINE_THUMBNAIL_MAX_EDGE))
-                .expect("decode animated gif");
+                .expect("decode animated gif").frames;
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].buffer().dimensions(), (960, 480));
         assert_eq!(frames[1].buffer().dimensions(), (960, 480));
@@ -1578,7 +1704,7 @@ mod tests {
 
         let frames =
             decode_raster_with_format(&bytes, ImageFormat::Jpeg, Some(INLINE_THUMBNAIL_MAX_EDGE))
-                .expect("decode retina jpeg");
+                .expect("decode retina jpeg").frames;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].buffer().dimensions(), (960, 461));
         // JPEG compression may shift values slightly; verify R/B channels were swapped to BGRA
@@ -1606,7 +1732,7 @@ mod tests {
 
         let frames =
             decode_raster_with_format(&bytes, ImageFormat::WebP, Some(INLINE_THUMBNAIL_MAX_EDGE))
-                .expect("decode webp");
+                .expect("decode webp").frames;
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].buffer().dimensions(), (960, 720));
         assert_eq!(
@@ -1717,6 +1843,7 @@ mod tests {
                     "simulated"
                 )))),
                 decoded_bytes: 0,
+                is_full_res: false,
             },
         );
         let EntryState::Loading { waiters, .. } = prev else {

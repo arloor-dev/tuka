@@ -4,10 +4,15 @@ import android.content.Context
 import android.content.Intent
 import android.util.Base64
 import androidx.core.content.FileProvider
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.size.Size
 import com.anonymous.stocknative.nativeapp.core.data.SessionStore
 import java.io.File
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
@@ -46,6 +51,28 @@ object AgentImageProxy {
     private val dataImageRegex = Regex("^data:image/(png|jpeg|jpg|webp|gif);base64,", RegexOption.IGNORE_CASE)
     private val schemeRegex = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
     private val windowsDriveRegex = Regex("^[a-zA-Z]:[\\\\/]")
+
+    private val originalPrewarms = ConcurrentHashMap<String, Job>()
+
+    fun isWithinThumbnailBucket(dim: ImageDimension?, bucket: Int = 1024): Boolean =
+        dim != null && dim.width > 0 && dim.height > 0 && maxOf(dim.width, dim.height) <= bucket
+
+    fun prewarmOriginal(context: Context, rawSource: String, target: TukaTarget, sessionId: String?) {
+        val asset = resolve(rawSource, target, sessionId) ?: return
+        if (asset.kind != ResolvedAgentAssetKind.EXTERNAL_PROXY) return
+        val job = originalPrewarms.computeIfAbsent(asset.cacheKey) {
+            val request = ImageRequest.Builder(context.applicationContext)
+                .data(asset.coilData)
+                .memoryCacheKey(asset.cacheKey)
+                .diskCacheKey(asset.cacheKey)
+                .size(Size.ORIGINAL)
+                .build()
+            context.imageLoader.enqueue(request).job
+        }
+        job.invokeOnCompletion { originalPrewarms.remove(asset.cacheKey, job) }
+    }
+
+    fun originalPrewarm(cacheKey: String): Job? = originalPrewarms[cacheKey]
 
     fun resolve(
         rawSource: String,
@@ -100,8 +127,11 @@ object AgentImageProxy {
             )
         }
 
-        // 已经是当前 Tuka 目标下的 /api/chat/* URL（如全屏查看器二次传入）直接保留。
         if (trimmed.startsWith("$base/api/chat/")) {
+            if (trimmed.substringBefore('?') == "$base/api/chat/image_proxy") {
+                val source = trimmed.toHttpUrlOrNull()?.queryParameter("url") ?: return null
+                return resolveExternalImage(source, base, target, thumbnailWidth)
+            }
             return ResolvedAgentAsset(
                 kind = ResolvedAgentAssetKind.MEDIA,
                 coilData = trimmed,
@@ -111,15 +141,7 @@ object AgentImageProxy {
         }
 
         if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
-            if (trimmed.length > MAX_SOURCE_URL_LENGTH) return null
-            val parsed = trimmed.toHttpUrlOrNull() ?: return null
-            val proxied = "$base/api/chat/image_proxy?url=${encodeQuery(parsed.toString())}"
-            return ResolvedAgentAsset(
-                kind = ResolvedAgentAssetKind.EXTERNAL_PROXY,
-                coilData = proxied,
-                originalUrl = proxied,
-                cacheKey = "${target.id}:proxy:${parsed}",
-            )
+            return resolveExternalImage(trimmed, base, target, thumbnailWidth)
         }
 
         if (schemeRegex.containsMatchIn(trimmed) &&
@@ -137,6 +159,25 @@ object AgentImageProxy {
             coilData = url,
             originalUrl = orig,
             cacheKey = "${target.id}:ws:${sessionId.orEmpty()}:$trimmed:w${thumbnailWidth ?: 0}",
+        )
+    }
+
+    private fun resolveExternalImage(
+        source: String,
+        base: String,
+        target: TukaTarget,
+        thumbnailWidth: Int?,
+    ): ResolvedAgentAsset? {
+        if (source.length > MAX_SOURCE_URL_LENGTH) return null
+        val parsed = source.toHttpUrlOrNull() ?: return null
+        val width = thumbnailWidth?.takeIf { it > 0 } ?: 0
+        val original = "$base/api/chat/image_proxy?url=${encodeQuery(parsed.toString())}"
+        val url = if (width > 0) "$original&w=$width" else original
+        return ResolvedAgentAsset(
+            kind = ResolvedAgentAssetKind.EXTERNAL_PROXY,
+            coilData = url,
+            originalUrl = original,
+            cacheKey = "${target.id}:proxy:$parsed:w$width",
         )
     }
 

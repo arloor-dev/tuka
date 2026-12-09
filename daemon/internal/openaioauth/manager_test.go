@@ -36,7 +36,13 @@ type mockOIDCServer struct {
 	refreshDelay        time.Duration
 	issuedClientID      string
 	expectNonce         string
+	returnSub           string
+	returnChatGPTAcctID string
+	returnEmail         string
+	returnName          string
 	returnPlanType      string
+	returnAccessToken   string
+	returnRefreshToken  string
 	lastRefreshTokenOut string
 }
 
@@ -47,11 +53,16 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 		t.Fatalf("generate rsa key: %v", err)
 	}
 	m := &mockOIDCServer{
-		key:            priv,
-		kid:            "test-key-1",
-		nextScope:      "openid profile email offline_access " + ScopeDirectPlanUsage,
-		issuedClientID: "oaiapp_dynamic_123",
-		returnPlanType: "pro",
+		key:                priv,
+		kid:                "test-key-1",
+		nextScope:          "openid profile email offline_access " + ScopeDirectPlanUsage,
+		issuedClientID:     "oaiapp_dynamic_123",
+		returnSub:          "user_123",
+		returnEmail:        "alice@example.com",
+		returnName:         "Alice",
+		returnPlanType:     "pro",
+		returnAccessToken:  "at_initial_1",
+		returnRefreshToken: "rt_initial_1",
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
@@ -90,7 +101,13 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 		earliest := m.earliestRefreshAt
 		delay := m.refreshDelay
 		nonce := m.expectNonce
+		sub := m.returnSub
+		chatgptAcctID := m.returnChatGPTAcctID
+		email := m.returnEmail
+		name := m.returnName
 		planType := m.returnPlanType
+		accessTok := m.returnAccessToken
+		refreshTok := m.returnRefreshToken
 		m.mu.Unlock()
 
 		if grant == "refresh_token" {
@@ -125,10 +142,10 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 		}
 
 		clientID := r.Form.Get("client_id")
-		idTok := m.signIDToken(t, m.server.URL, clientID, nonce, "alice@example.com", "Alice", planType)
+		idTok := m.signIDTokenWithAccount(t, m.server.URL, clientID, nonce, sub, chatgptAcctID, email, name, planType)
 		resp := map[string]any{
-			"access_token":  "at_initial_1",
-			"refresh_token": "rt_initial_1",
+			"access_token":  accessTok,
+			"refresh_token": refreshTok,
 			"id_token":      idTok,
 			"token_type":    "Bearer",
 			"expires_in":    3600,
@@ -152,19 +169,27 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 }
 
 func (m *mockOIDCServer) signIDToken(t *testing.T, iss, aud, nonce, email, name, planType string) string {
+	return m.signIDTokenWithAccount(t, iss, aud, nonce, "user_123", "", email, name, planType)
+}
+
+func (m *mockOIDCServer) signIDTokenWithAccount(t *testing.T, iss, aud, nonce, sub, chatgptAcctID, email, name, planType string) string {
 	t.Helper()
 	hdrBytes, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": m.kid})
+	authClaim := map[string]any{
+		"chatgpt_plan_type": planType,
+	}
+	if chatgptAcctID != "" {
+		authClaim["chatgpt_account_id"] = chatgptAcctID
+	}
 	claimsBytes, _ := json.Marshal(map[string]any{
-		"iss":   iss,
-		"sub":   "user_123",
-		"aud":   aud,
-		"exp":   time.Now().Add(time.Hour).Unix(),
-		"nonce": nonce,
-		"email": email,
-		"name":  name,
-		"https://api.openai.com/auth": map[string]any{
-			"chatgpt_plan_type": planType,
-		},
+		"iss":                         iss,
+		"sub":                         sub,
+		"aud":                         aud,
+		"exp":                         time.Now().Add(time.Hour).Unix(),
+		"nonce":                       nonce,
+		"email":                       email,
+		"name":                        name,
+		"https://api.openai.com/auth": authClaim,
 	})
 	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(claimsBytes)
 	digest := sha256.Sum256([]byte(signingInput))
@@ -483,5 +508,271 @@ func TestRefreshRotationSurvivesCallerCancellation(t *testing.T) {
 	}
 	if reloaded.RefreshToken != "rt_rotated_1" || reloaded.AccessToken != "at_refreshed_1" {
 		t.Fatalf("rotated credentials lost after caller cancel: %+v", reloaded)
+	}
+}
+
+func TestMultiAccountLoginSwitchReauthAndLogout(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	dataDir := t.TempDir()
+	now := time.Now().UTC()
+
+	mgr, err := NewManager(Config{
+		DataDir: dataDir,
+		AppName: "Tuka",
+		Issuer:  mock.server.URL,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(mgr.Close)
+
+	// 1. Sign in first account (Alice / Pro / personal workspace).
+	mock.mu.Lock()
+	mock.returnSub = "user_alice"
+	mock.returnChatGPTAcctID = "ws_alice_personal"
+	mock.returnEmail = "alice@example.com"
+	mock.returnName = "Alice"
+	mock.returnPlanType = "pro"
+	mock.returnAccessToken = "at_alice_1"
+	mock.returnRefreshToken = "rt_alice_1"
+	mock.mu.Unlock()
+
+	res1, err := mgr.StartWithOptions(context.Background(), StartOptions{AddAccount: true})
+	if err != nil {
+		t.Fatalf("Start account 1: %v", err)
+	}
+	u1, _ := url.Parse(res1.AuthorizeURL)
+	q1 := u1.Query()
+	if q1.Get("client_id") != DynamicAgentClientID || q1.Get("prompt") != "" {
+		t.Fatalf("first login params unexpected: client_id=%q prompt=%q", q1.Get("client_id"), q1.Get("prompt"))
+	}
+	hostID := q1.Get("ext_agent_host_id")
+	mock.mu.Lock()
+	mock.expectNonce = q1.Get("nonce")
+	mock.mu.Unlock()
+	cb1, err := http.Get(q1.Get("redirect_uri") + "?code=code_alice&state=" + url.QueryEscape(q1.Get("state")) + "&client_id=oaiapp_alice")
+	if err != nil {
+		t.Fatalf("callback 1: %v", err)
+	}
+	cb1.Body.Close()
+
+	st1 := mgr.Status()
+	if len(st1.Accounts) != 1 || st1.Email != "alice@example.com" || st1.ActiveAccountID == "" {
+		t.Fatalf("unexpected status after account 1: %+v", st1)
+	}
+	aliceID := st1.ActiveAccountID
+
+	// 2. Add second account (Bob / Plus) — must use dynamic_agent_client + prompt=login + same hostID.
+	mock.mu.Lock()
+	mock.returnSub = "user_bob"
+	mock.returnChatGPTAcctID = "ws_bob_plus"
+	mock.returnEmail = "bob@example.com"
+	mock.returnName = "Bob"
+	mock.returnPlanType = "plus"
+	mock.returnAccessToken = "at_bob_1"
+	mock.returnRefreshToken = "rt_bob_1"
+	mock.mu.Unlock()
+
+	res2, err := mgr.StartWithOptions(context.Background(), StartOptions{AddAccount: true})
+	if err != nil {
+		t.Fatalf("Start account 2: %v", err)
+	}
+	u2, _ := url.Parse(res2.AuthorizeURL)
+	q2 := u2.Query()
+	if q2.Get("client_id") != DynamicAgentClientID || q2.Get("prompt") != "login" || q2.Get("ext_agent_host_id") != hostID {
+		t.Fatalf("add account params unexpected: client_id=%q prompt=%q host=%q", q2.Get("client_id"), q2.Get("prompt"), q2.Get("ext_agent_host_id"))
+	}
+	mock.mu.Lock()
+	mock.expectNonce = q2.Get("nonce")
+	mock.mu.Unlock()
+	cb2, err := http.Get(q2.Get("redirect_uri") + "?code=code_bob&state=" + url.QueryEscape(q2.Get("state")) + "&client_id=oaiapp_bob")
+	if err != nil {
+		t.Fatalf("callback 2: %v", err)
+	}
+	cb2.Body.Close()
+
+	st2 := mgr.Status()
+	if len(st2.Accounts) != 2 || st2.Email != "bob@example.com" {
+		t.Fatalf("expected 2 accounts with bob active, got %+v", st2)
+	}
+	bobID := st2.ActiveAccountID
+	if bobID == aliceID {
+		t.Fatalf("expected distinct account IDs for alice and bob")
+	}
+	tok, err := mgr.Token(context.Background())
+	if err != nil || tok != "at_bob_1" {
+		t.Fatalf("active token = (%q, %v), want at_bob_1", tok, err)
+	}
+
+	// 3. Add a second workspace under Alice's same sub (different chatgpt_account_id).
+	mock.mu.Lock()
+	mock.returnSub = "user_alice"
+	mock.returnChatGPTAcctID = "ws_alice_team"
+	mock.returnEmail = "alice@example.com"
+	mock.returnName = "Alice"
+	mock.returnPlanType = "business"
+	mock.returnAccessToken = "at_alice_team"
+	mock.returnRefreshToken = "rt_alice_team"
+	mock.mu.Unlock()
+
+	res3, err := mgr.StartWithOptions(context.Background(), StartOptions{AddAccount: true})
+	if err != nil {
+		t.Fatalf("Start workspace 3: %v", err)
+	}
+	u3, _ := url.Parse(res3.AuthorizeURL)
+	q3 := u3.Query()
+	mock.mu.Lock()
+	mock.expectNonce = q3.Get("nonce")
+	mock.mu.Unlock()
+	cb3, err := http.Get(q3.Get("redirect_uri") + "?code=code_alice_team&state=" + url.QueryEscape(q3.Get("state")) + "&client_id=oaiapp_alice_team")
+	if err != nil {
+		t.Fatalf("callback 3: %v", err)
+	}
+	cb3.Body.Close()
+	if len(mgr.Status().Accounts) != 3 {
+		t.Fatalf("expected 3 accounts (two workspaces for alice + bob), got %+v", mgr.Status().Accounts)
+	}
+
+	// 4. Switch back to Alice personal and verify Token() + persisted legacy mirror.
+	switched, err := mgr.SwitchAccount(aliceID)
+	if err != nil {
+		t.Fatalf("SwitchAccount(alice): %v", err)
+	}
+	if switched.ActiveAccountID != aliceID || switched.Email != "alice@example.com" || switched.PlanType != "pro" {
+		t.Fatalf("unexpected switched status: %+v", switched)
+	}
+	tok, err = mgr.Token(context.Background())
+	if err != nil || tok != "at_alice_1" {
+		t.Fatalf("token after switch = (%q, %v), want at_alice_1", tok, err)
+	}
+	diskRec, err := LoadRecord(DefaultStorePath(dataDir))
+	if err != nil {
+		t.Fatalf("LoadRecord: %v", err)
+	}
+	if diskRec.ActiveAccountID != aliceID || diskRec.AccessToken != "at_alice_1" || len(diskRec.Accounts) != 3 {
+		t.Fatalf("persisted multi-account record mismatch: %+v", diskRec)
+	}
+
+	// 5. Re-authorize Bob specifically — must reuse oaiapp_bob + login_hint=bob@example.com and deduplicate.
+	reauthRes, err := mgr.StartWithOptions(context.Background(), StartOptions{AccountID: bobID})
+	if err != nil {
+		t.Fatalf("StartWithOptions(reauth bob): %v", err)
+	}
+	uRe, _ := url.Parse(reauthRes.AuthorizeURL)
+	qRe := uRe.Query()
+	if qRe.Get("client_id") != "oaiapp_bob" || qRe.Get("login_hint") != "bob@example.com" {
+		t.Fatalf("reauth bob params unexpected: client_id=%q login_hint=%q", qRe.Get("client_id"), qRe.Get("login_hint"))
+	}
+	mock.mu.Lock()
+	mock.returnSub = "user_bob"
+	mock.returnChatGPTAcctID = "ws_bob_plus"
+	mock.returnEmail = "bob@example.com"
+	mock.returnPlanType = "plus"
+	mock.returnAccessToken = "at_bob_2"
+	mock.returnRefreshToken = "rt_bob_2"
+	mock.expectNonce = qRe.Get("nonce")
+	mock.mu.Unlock()
+	cbRe, err := http.Get(qRe.Get("redirect_uri") + "?code=code_bob_2&state=" + url.QueryEscape(qRe.Get("state")))
+	if err != nil {
+		t.Fatalf("callback reauth bob: %v", err)
+	}
+	cbRe.Body.Close()
+	if len(mgr.Status().Accounts) != 3 || mgr.Status().ActiveAccountID != bobID {
+		t.Fatalf("reauth should deduplicate and activate bob: %+v", mgr.Status())
+	}
+	tok, err = mgr.Token(context.Background())
+	if err != nil || tok != "at_bob_2" {
+		t.Fatalf("token after bob reauth = (%q, %v), want at_bob_2", tok, err)
+	}
+
+	// 6. Logout active Bob — revokes rt_bob_2 and auto-switches to remaining usable account (Alice).
+	if err := mgr.LogoutAccount(context.Background(), bobID, false); err != nil {
+		t.Fatalf("LogoutAccount(bob): %v", err)
+	}
+	mock.mu.Lock()
+	if len(mock.revokeRequests) != 1 || mock.revokeRequests[0].Get("token") != "rt_bob_2" {
+		t.Fatalf("expected revocation for rt_bob_2, got %+v", mock.revokeRequests)
+	}
+	mock.mu.Unlock()
+	stAfterLogout := mgr.Status()
+	if len(stAfterLogout.Accounts) != 2 || !stAfterLogout.Connected || stAfterLogout.ActiveAccountID != aliceID {
+		t.Fatalf("expected auto-switch to alice after bob logout, got %+v", stAfterLogout)
+	}
+}
+
+func TestRefreshDoesNotClobberConcurrentAccountSwitch(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	mock.refreshDelay = 80 * time.Millisecond
+	dataDir := t.TempDir()
+	now := time.Now().UTC()
+
+	seed := Record{
+		HostID:          "urn:uuid:host-switch",
+		ActiveAccountID: "acct-a",
+		Accounts: []AccountRecord{
+			{
+				ID:            "acct-a",
+				ClientID:      "oaiapp_a",
+				AccessToken:   "at_a_expired",
+				RefreshToken:  "rt_a_1",
+				ExpiresAt:     now.Add(-time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_a", Email: "a@example.com"},
+			},
+			{
+				ID:            "acct-b",
+				ClientID:      "oaiapp_b",
+				AccessToken:   "at_b_fresh",
+				RefreshToken:  "rt_b_1",
+				ExpiresAt:     now.Add(time.Hour),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_b", Email: "b@example.com"},
+			},
+		},
+	}
+	if err := SaveRecord(DefaultStorePath(dataDir), seed); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+
+	mgr, err := NewManager(Config{
+		DataDir: dataDir,
+		Issuer:  mock.server.URL,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, tokErr := mgr.Token(context.Background())
+		done <- tokErr
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	if _, err := mgr.SwitchAccount("acct-b"); err != nil {
+		t.Fatalf("SwitchAccount(acct-b): %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("background refresh error: %v", err)
+	}
+
+	// Active account MUST stay acct-b, while acct-a MUST retain its rotated refresh token.
+	st := mgr.Status()
+	if st.ActiveAccountID != "acct-b" || st.Email != "b@example.com" {
+		t.Fatalf("concurrent refresh clobbered active account: %+v", st)
+	}
+	reloaded, err := LoadRecord(DefaultStorePath(dataDir))
+	if err != nil {
+		t.Fatalf("LoadRecord: %v", err)
+	}
+	acctA, idx := reloaded.FindAccount("acct-a")
+	if idx < 0 || acctA.RefreshToken != "rt_rotated_1" || acctA.AccessToken != "at_refreshed_1" {
+		t.Fatalf("acct-a rotated tokens not persisted: %+v", acctA)
+	}
+	tok, err := mgr.Token(context.Background())
+	if err != nil || tok != "at_b_fresh" {
+		t.Fatalf("active token should be acct-b's token, got (%q, %v)", tok, err)
 	}
 }

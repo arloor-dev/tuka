@@ -3281,6 +3281,28 @@
   cursor: grabbing;
 }
 
+.agent-image-viewer-spinner,
+.agent-image-viewer-status {
+  position: absolute;
+  pointer-events: none;
+  color: #fff;
+}
+
+.agent-image-viewer-spinner {
+  width: 24px;
+  height: 24px;
+  border: 2px solid rgb(255 255 255 / 30%);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: agent-spin 800ms linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-image-viewer-spinner {
+    animation: none;
+  }
+}
+
 .agent-image-viewer-image {
   display: block;
   max-width: min(92vw, 1600px);

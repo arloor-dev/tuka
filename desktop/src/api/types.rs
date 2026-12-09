@@ -165,12 +165,20 @@ where
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageDimension {
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
     pub session: SessionSummary,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub events: Vec<EventView>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub image_dimensions: std::collections::HashMap<String, ImageDimension>,
     #[serde(default)]
     pub running: bool,
     #[serde(default)]
@@ -460,11 +468,58 @@ pub struct RemoteTokenReveal {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct OpenAiOAuthAccount {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub plan_usage_granted: bool,
+    #[serde(default)]
+    pub sub: String,
+    #[serde(default)]
+    pub chatgpt_account_id: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub plan_type: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub needs_reauth: bool,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl OpenAiOAuthAccount {
+    pub fn display_label(&self) -> String {
+        if !self.email.trim().is_empty() {
+            self.email.trim().to_string()
+        } else if !self.name.trim().is_empty() {
+            self.name.trim().to_string()
+        } else {
+            "ChatGPT 账号".to_string()
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.plan_usage_granted && !self.needs_reauth
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenAiOAuthStatus {
     #[serde(default)]
     pub connected: bool,
     #[serde(default)]
     pub plan_usage_granted: bool,
+    #[serde(default)]
+    pub active_account_id: String,
     #[serde(default)]
     pub email: String,
     #[serde(default)]
@@ -478,6 +533,10 @@ pub struct OpenAiOAuthStatus {
     #[serde(default)]
     pub pending: bool,
     #[serde(default)]
+    pub pending_mode: String,
+    #[serde(default)]
+    pub pending_account_id: String,
+    #[serde(default)]
     pub flow_id: String,
     #[serde(default)]
     pub flow_expires_at: String,
@@ -485,6 +544,8 @@ pub struct OpenAiOAuthStatus {
     pub last_error: String,
     #[serde(default)]
     pub restart_required: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub accounts: Vec<OpenAiOAuthAccount>,
 }
 
 #[allow(dead_code)]
@@ -692,7 +753,7 @@ pub struct WorkspaceGitDiff {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelsResponse, PublicSettings, RunEventsResponse};
+    use super::{ModelsResponse, OpenAiOAuthStatus, PublicSettings, RunEventsResponse};
 
     #[test]
     fn model_catalog_matches_daemon_object_response() {
@@ -785,6 +846,46 @@ mod tests {
         assert!(oauth.plan_usage_granted);
         assert_eq!(oauth.email, "alice@example.com");
         assert_eq!(oauth.plan_type, "pro");
+        assert!(oauth.accounts.is_empty());
+    }
+
+    #[test]
+    fn openai_oauth_status_deserializes_multi_account_list() {
+        let status: OpenAiOAuthStatus = serde_json::from_str(
+            r#"{
+                "connected": true,
+                "planUsageGranted": true,
+                "activeAccountId": "acct-2",
+                "email": "bob@example.com",
+                "planType": "plus",
+                "pendingMode": "add",
+                "accounts": [
+                    {
+                        "id": "acct-1",
+                        "active": false,
+                        "planUsageGranted": true,
+                        "chatgptAccountId": "ws-1",
+                        "email": "alice@example.com",
+                        "planType": "pro"
+                    },
+                    {
+                        "id": "acct-2",
+                        "active": true,
+                        "planUsageGranted": true,
+                        "chatgptAccountId": "ws-2",
+                        "email": "bob@example.com",
+                        "planType": "plus"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(status.active_account_id, "acct-2");
+        assert_eq!(status.pending_mode, "add");
+        assert_eq!(status.accounts.len(), 2);
+        assert!(status.accounts[1].active);
+        assert_eq!(status.accounts[0].chatgpt_account_id, "ws-1");
+        assert_eq!(status.accounts[1].display_label(), "bob@example.com");
     }
 
     #[test]

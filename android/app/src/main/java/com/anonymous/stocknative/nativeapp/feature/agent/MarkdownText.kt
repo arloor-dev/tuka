@@ -11,6 +11,8 @@ import androidx.appcompat.widget.AppCompatTextView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -48,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -64,7 +68,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
+import coil.size.Size
 import com.anonymous.stocknative.nativeapp.core.agent.AgentImageProxy
+import com.anonymous.stocknative.nativeapp.core.agent.ImageDimension
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.CardVariant
@@ -121,6 +127,7 @@ internal fun MarkdownText(
     renderer: Markwon,
     activeTarget: TukaTarget? = null,
     sessionId: String? = null,
+    imageDimensions: Map<String, ImageDimension> = emptyMap(),
     modifier: Modifier = Modifier,
     streaming: Boolean = false,
     onImageClick: ((url: String, alt: String) -> Unit)? = null,
@@ -135,6 +142,7 @@ internal fun MarkdownText(
             renderer = renderer,
             activeTarget = activeTarget,
             sessionId = sessionId,
+            imageDimensions = imageDimensions,
             modifier = modifier,
             streaming = streaming,
             onImageClick = onImageClick,
@@ -156,6 +164,7 @@ internal fun MarkdownText(
                         renderer = renderer,
                         activeTarget = activeTarget,
                         sessionId = sessionId,
+                        imageDimensions = imageDimensions,
                         modifier = Modifier.fillMaxWidth(),
                         streaming = streaming,
                         onImageClick = onImageClick,
@@ -177,6 +186,7 @@ private fun MarkdownBlocksText(
     renderer: Markwon,
     activeTarget: TukaTarget?,
     sessionId: String?,
+    imageDimensions: Map<String, ImageDimension>,
     modifier: Modifier = Modifier,
     streaming: Boolean = false,
     onImageClick: ((url: String, alt: String) -> Unit)? = null,
@@ -198,6 +208,7 @@ private fun MarkdownBlocksText(
             renderer = renderer,
             activeTarget = activeTarget,
             sessionId = sessionId,
+            imageDimensions = imageDimensions,
             streaming = streaming,
             onImageClick = onImageClick,
             modifier = modifier,
@@ -216,6 +227,7 @@ private fun MarkdownBlocksText(
                     renderer = renderer,
                     activeTarget = activeTarget,
                     sessionId = sessionId,
+                    imageDimensions = imageDimensions,
                     streaming = streaming,
                     onImageClick = onImageClick,
                     modifier = Modifier.fillMaxWidth(),
@@ -231,6 +243,7 @@ private fun MarkdownNodeBlockContent(
     renderer: Markwon,
     activeTarget: TukaTarget?,
     sessionId: String?,
+    imageDimensions: Map<String, ImageDimension>,
     streaming: Boolean,
     onImageClick: ((url: String, alt: String) -> Unit)?,
     modifier: Modifier = Modifier,
@@ -268,6 +281,7 @@ private fun MarkdownNodeBlockContent(
                         image = image,
                         activeTarget = activeTarget,
                         sessionId = sessionId,
+                        dim = imageDimensions[image.source],
                         onImageClick = onImageClick,
                     )
                 }
@@ -281,6 +295,7 @@ private fun MarkdownImageView(
     image: MarkdownImage,
     activeTarget: TukaTarget?,
     sessionId: String?,
+    dim: ImageDimension?,
     onImageClick: ((url: String, alt: String) -> Unit)?,
 ) {
     val label = image.alt.ifBlank { "图片" }
@@ -314,15 +329,20 @@ private fun MarkdownImageView(
         return
     }
     val context = LocalContext.current
-    val request = remember(resolved.cacheKey) {
+    val reuseInViewer = AgentImageProxy.isWithinThumbnailBucket(dim)
+    val request = remember(resolved.cacheKey, reuseInViewer) {
         ImageRequest.Builder(context)
             .data(resolved.coilData)
             .memoryCacheKey(resolved.cacheKey)
             .diskCacheKey(resolved.cacheKey)
+            .apply { if (reuseInViewer) size(Size.ORIGINAL) }
             .crossfade(true)
             .build()
     }
-    var aspectRatio by remember(resolved.cacheKey) { mutableStateOf<Float?>(null) }
+    var decodedRatio by remember(resolved.cacheKey) { mutableStateOf<Float?>(null) }
+    val aspectRatio = dim?.takeIf { it.width > 0 && it.height > 0 }
+        ?.let { it.width.toFloat() / it.height }
+        ?.coerceIn(0.4f, 4f) ?: decodedRatio
     val shape = RoundedCornerShape(10.dp)
     SubcomposeAsyncImage(
         model = request,
@@ -331,19 +351,18 @@ private fun MarkdownImageView(
         onSuccess = { state ->
             val drawable = state.result.drawable
             if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
-                aspectRatio = (drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight)
+                decodedRatio = (drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight)
                     .coerceIn(0.4f, 4f)
             }
         },
         onError = { failed = true },
         loading = {
             Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(140.dp),
+                modifier = if (aspectRatio != null) Modifier.fillMaxSize()
+                    else Modifier.fillMaxWidth().height(140.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                DelayedAgentImageSpinner()
             }
         },
         modifier = Modifier
@@ -355,12 +374,34 @@ private fun MarkdownImageView(
             .border(width = 1.dp, color = MaterialTheme.colorScheme.outlineVariant, shape = shape)
             .then(
                 if (onImageClick != null) {
-                    Modifier.clickable { onImageClick(resolved.originalUrl, label) }
+                    val prewarmModifier = if (activeTarget != null && !reuseInViewer) {
+                        Modifier.pointerInput(image.source, activeTarget, sessionId) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                AgentImageProxy.prewarmOriginal(context, image.source, activeTarget, sessionId)
+                            }
+                        }
+                    } else {
+                        Modifier
+                    }
+                    prewarmModifier.clickable { onImageClick(image.source, label) }
                 } else {
                     Modifier
                 },
             ),
     )
+}
+
+@Composable
+internal fun DelayedAgentImageSpinner() {
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(200)
+        visible = true
+    }
+    if (visible) {
+        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+    }
 }
 
 @Composable

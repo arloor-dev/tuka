@@ -121,6 +121,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -174,9 +175,12 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle as collectState
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
+import coil.size.Size
 import com.anonymous.stocknative.nativeapp.core.agent.AgentAttachmentDownloader
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentImageProxy
+import com.anonymous.stocknative.nativeapp.core.agent.ImageDimension
+import com.anonymous.stocknative.nativeapp.core.agent.ResolvedAgentAssetKind
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
 import com.anonymous.stocknative.nativeapp.core.agent.AgentQuestionAnswer
 import com.anonymous.stocknative.nativeapp.core.agent.HostedToolKind
@@ -1579,6 +1583,7 @@ private fun AgentChatContent(
                                             activeTarget = uiState.activeTarget,
                                             sessionId = uiState.activeSessionId,
                                             markdownRenderer = markdownRenderer,
+                                            imageDimensions = uiState.imageDimensions,
                                             onAnswerImageOpen = { image ->
                                                 viewedImages = ImageViewerSelection(listOf(image), 0)
                                             },
@@ -2017,6 +2022,7 @@ private fun AgentChatContent(
             activeTarget = uiState.activeTarget,
             sessionId = uiState.activeSessionId,
             markdownRenderer = markdownRenderer,
+            imageDimensions = uiState.imageDimensions,
             onDismiss = { selectedSubagent = null },
             onOpenGallery = { images, initialIndex ->
                 viewedImages = ImageViewerSelection(images, initialIndex)
@@ -2030,6 +2036,7 @@ private fun AgentChatContent(
             initialIndex = selection.initialIndex,
             activeTarget = uiState.activeTarget,
             sessionId = uiState.activeSessionId,
+            imageDimensions = uiState.imageDimensions,
             onDismiss = { viewedImages = null },
         )
     }
@@ -2619,6 +2626,7 @@ internal fun StableUrlImage(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
     onIntrinsicAspectRatio: ((Float) -> Unit)? = null,
+    lightbox: Boolean = false,
 ) {
     val context = LocalContext.current
     val resolved = remember(url, activeTarget.id, activeTarget.baseUrl, sessionId, thumbnailWidth) {
@@ -2638,12 +2646,30 @@ internal fun StableUrlImage(
         }
         return
     }
-    val request = remember(resolved.cacheKey) {
+    val prewarm = remember(resolved.cacheKey, lightbox) {
+        if (lightbox && thumbnailWidth == null) AgentImageProxy.originalPrewarm(resolved.cacheKey) else null
+    }
+    var waitingForPrewarm by remember(prewarm) { mutableStateOf(prewarm?.isActive == true) }
+    if (waitingForPrewarm) {
+        LaunchedEffect(prewarm) {
+            prewarm?.join()
+            waitingForPrewarm = false
+        }
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            DelayedAgentImageSpinner()
+        }
+        return
+    }
+
+    val request = remember(resolved.cacheKey, lightbox) {
         ImageRequest.Builder(context)
             .data(resolved.coilData)
             .memoryCacheKey(resolved.cacheKey)
             .diskCacheKey(resolved.cacheKey)
-            .crossfade(true)
+            .apply {
+                if (lightbox && resolved.kind == ResolvedAgentAssetKind.EXTERNAL_PROXY) size(Size.ORIGINAL)
+            }
+            .crossfade(!lightbox)
             .build()
     }
     SubcomposeAsyncImage(
@@ -2657,7 +2683,11 @@ internal fun StableUrlImage(
                 onIntrinsicAspectRatio?.invoke(drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight)
             }
         },
-        loading = { Box(Modifier.fillMaxSize().background(TextMuted.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) { CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp) } },
+        loading = {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                DelayedAgentImageSpinner()
+            }
+        },
         error = { Box(Modifier.fillMaxSize().background(TextMuted.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) { Text("图片加载失败", style = MaterialTheme.typography.labelSmall, color = TextSubtle) } },
     )
 }
@@ -2745,6 +2775,7 @@ private fun AssistantMessageItem(
     activeTarget: TukaTarget,
     sessionId: String?,
     markdownRenderer: io.noties.markwon.Markwon,
+    imageDimensions: Map<String, ImageDimension>,
     onAnswerImageOpen: (ViewerImage) -> Unit,
     onFileOpen: (url: String, name: String, mimeType: String) -> Unit,
 ) {
@@ -2784,6 +2815,7 @@ private fun AssistantMessageItem(
                     renderer = markdownRenderer,
                     activeTarget = activeTarget,
                     sessionId = sessionId,
+                    imageDimensions = imageDimensions,
                     streaming = event.partial,
                     onImageClick = { url, alt -> onAnswerImageOpen(ViewerImage(url, alt)) },
                 )
@@ -3177,6 +3209,7 @@ private fun FullscreenImageViewer(
     initialIndex: Int,
     activeTarget: TukaTarget,
     sessionId: String?,
+    imageDimensions: Map<String, ImageDimension>,
     onDismiss: () -> Unit,
 ) {
     if (images.isEmpty()) return
@@ -3187,7 +3220,10 @@ private fun FullscreenImageViewer(
     var offset by remember { mutableStateOf(Offset.Zero) }
     var swipeDistance by remember(imageIndex) { mutableFloatStateOf(0f) }
     val image = images[imageIndex]
-    var imageAspectRatio by remember(image.url) { mutableFloatStateOf(1f) }
+    val dim = imageDimensions[image.url]
+    var decodedRatio by remember(image.url, activeTarget.id) { mutableFloatStateOf(1f) }
+    val imageAspectRatio = dim?.takeIf { it.width > 0 && it.height > 0 }
+        ?.let { it.width.toFloat() / it.height } ?: decodedRatio
     val swipeThreshold = with(LocalDensity.current) { 72.dp.toPx() }
 
     LaunchedEffect(imageIndex) {
@@ -3256,23 +3292,27 @@ private fun FullscreenImageViewer(
                             .fillMaxHeight()
                             .aspectRatio(imageAspectRatio)
                     }
-                    StableUrlImage(
-                        url = image.url,
-                        activeTarget = activeTarget,
-                        sessionId = sessionId,
-                        thumbnailWidth = null,
-                        contentDescription = image.contentDescription,
-                        contentScale = ContentScale.Fit,
-                        onIntrinsicAspectRatio = { imageAspectRatio = it },
-                        modifier = fittedImageModifier
-                            .graphicsLayer(
-                                scaleX = scale,
-                                scaleY = scale,
-                                translationX = offset.x,
-                                translationY = offset.y,
-                            )
-                            .testTag("agent.image-viewer.image"),
-                    )
+                    val thumbnailWidth = if (AgentImageProxy.isWithinThumbnailBucket(dim)) 960 else null
+                    key(activeTarget.id, image.url, thumbnailWidth) {
+                        StableUrlImage(
+                            url = image.url,
+                            activeTarget = activeTarget,
+                            sessionId = sessionId,
+                            thumbnailWidth = thumbnailWidth,
+                            contentDescription = image.contentDescription,
+                            contentScale = ContentScale.Fit,
+                            onIntrinsicAspectRatio = { decodedRatio = it },
+                            lightbox = true,
+                            modifier = fittedImageModifier
+                                .graphicsLayer(
+                                    scaleX = scale,
+                                    scaleY = scale,
+                                    translationX = offset.x,
+                                    translationY = offset.y,
+                                )
+                                .testTag("agent.image-viewer.image"),
+                        )
+                    }
                 }
             }
 

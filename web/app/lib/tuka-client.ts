@@ -409,6 +409,18 @@ export async function testTukaTarget(
   }
 }
 
+export type ImageDimension = { width: number; height: number };
+export type ImageDimensionsMap = Record<string, ImageDimension>;
+export const THUMBNAIL_MAX_BUCKET = 1024;
+
+export function isImageWithinThumbnailBucket(
+  dims?: ImageDimension | null,
+  bucket = THUMBNAIL_MAX_BUCKET,
+): boolean {
+  return !!dims && dims.width > 0 && dims.height > 0 &&
+    Math.max(dims.width, dims.height) <= bucket;
+}
+
 export function resolveTukaAsset(
   rawSource: string,
   target: TukaTarget,
@@ -504,8 +516,9 @@ export function resolveTukaAsset(
 
   if (/^https?:\/\//i.test(trimmed)) {
     if (trimmed.length > MAX_SOURCE_URL_LENGTH) return null;
-    const rel = `image_proxy?url=${encodeURIComponent(trimmed)}`;
-    return makeAsset("external_proxy", rel, rel, `${target.id}:proxy:${trimmed}`);
+    const orig = `image_proxy?url=${encodeURIComponent(trimmed)}`;
+    const scaled = w > 0 ? `${orig}&w=${w}` : orig;
+    return makeAsset("external_proxy", orig, scaled, `${target.id}:proxy:${trimmed}:w${w}`);
   }
 
   if (
@@ -541,6 +554,32 @@ export function resolveTukaAsset(
 const MAX_BLOB_CACHE = 120;
 const blobUrlCache = new Map<string, string>();
 const blobInFlight = new Map<string, Promise<string>>();
+const prewarmedUrls = new Set<string>();
+
+export function prewarmTukaImage(
+  rawSource: string,
+  target: TukaTarget | null,
+  options?: { sessionId?: string | null; original?: boolean },
+): void {
+  if (!target || typeof Image === "undefined") return;
+  const asset = resolveTukaAsset(rawSource, target, {
+    sessionId: options?.sessionId,
+    thumbnailWidth: options?.original ? undefined : 960,
+  });
+  if (!asset || asset.kind === "inline_data") return;
+  if (asset.needsAuthFetch && asset.proxyPath) {
+    void loadTukaBlobUrl(target, asset.proxyPath, asset.cacheKey).catch(() => {});
+  } else if (asset.directUrl && !prewarmedUrls.has(asset.directUrl)) {
+    const url = asset.directUrl;
+    const oldest = prewarmedUrls.values().next().value;
+    if (prewarmedUrls.size >= MAX_BLOB_CACHE && oldest) prewarmedUrls.delete(oldest);
+    prewarmedUrls.add(url);
+    const image = new Image();
+    image.onerror = () => prewarmedUrls.delete(url);
+    image.referrerPolicy = "no-referrer";
+    image.src = url;
+  }
+}
 
 export function getCachedTukaBlobUrl(cacheKey: string): string | undefined {
   return blobUrlCache.get(cacheKey);
@@ -558,7 +597,7 @@ export async function loadTukaBlobUrl(
   if (inflight) return inflight;
 
   const promise = (async () => {
-    const response = await tukaFetch(target, proxyPath, { method: "GET" });
+    const response = await tukaFetch(target, proxyPath, { method: "GET", cache: "default" });
     if (!response.ok) {
       throw new Error(`加载资源失败（HTTP ${response.status}）`);
     }

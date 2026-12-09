@@ -17,25 +17,70 @@ import (
 type stubOpenAIOAuth struct {
 	status          openaioauth.Status
 	startRes        openaioauth.StartResult
+	lastStartOpts   openaioauth.StartOptions
 	cancelCalled    bool
+	switchCalled    bool
+	lastSwitchID    string
 	logoutCalled    bool
+	lastLogoutID    string
 	lastResetClient bool
 }
 
 func (s *stubOpenAIOAuth) Status() openaioauth.Status { return s.status }
-func (s *stubOpenAIOAuth) Start(context.Context) (openaioauth.StartResult, error) {
+func (s *stubOpenAIOAuth) StartWithOptions(_ context.Context, opts openaioauth.StartOptions) (openaioauth.StartResult, error) {
+	s.lastStartOpts = opts
 	s.status.Pending = true
 	return s.startRes, nil
+}
+func (s *stubOpenAIOAuth) SwitchAccount(accountID string) (openaioauth.Status, error) {
+	s.switchCalled = true
+	s.lastSwitchID = accountID
+	found := false
+	for i := range s.status.Accounts {
+		if s.status.Accounts[i].ID == accountID {
+			found = true
+			s.status.Accounts[i].Active = true
+			s.status.ActiveAccountID = accountID
+			s.status.Email = s.status.Accounts[i].Email
+			s.status.PlanUsageGranted = s.status.Accounts[i].PlanUsageGranted
+			s.status.Connected = true
+		} else {
+			s.status.Accounts[i].Active = false
+		}
+	}
+	if !found {
+		return openaioauth.Status{}, openaioauth.ErrAccountNotFound
+	}
+	return s.status, nil
 }
 func (s *stubOpenAIOAuth) Cancel() bool {
 	s.cancelCalled = true
 	s.status.Pending = false
 	return true
 }
-func (s *stubOpenAIOAuth) Logout(_ context.Context, resetClient bool) error {
+func (s *stubOpenAIOAuth) LogoutAccount(_ context.Context, accountID string, resetClient bool) error {
 	s.logoutCalled = true
+	s.lastLogoutID = accountID
 	s.lastResetClient = resetClient
-	s.status = openaioauth.Status{}
+	if accountID == "" || len(s.status.Accounts) <= 1 {
+		s.status = openaioauth.Status{}
+		return nil
+	}
+	remaining := make([]openaioauth.AccountSummary, 0, len(s.status.Accounts)-1)
+	for _, acct := range s.status.Accounts {
+		if acct.ID != accountID {
+			remaining = append(remaining, acct)
+		}
+	}
+	if len(remaining) == len(s.status.Accounts) {
+		return openaioauth.ErrAccountNotFound
+	}
+	remaining[0].Active = true
+	s.status.Accounts = remaining
+	s.status.ActiveAccountID = remaining[0].ID
+	s.status.Email = remaining[0].Email
+	s.status.Connected = true
+	s.status.PlanUsageGranted = remaining[0].PlanUsageGranted
 	return nil
 }
 
@@ -52,7 +97,12 @@ func TestOpenAIOAuthRoutesSecurityAndLifecycle(t *testing.T) {
 		status: openaioauth.Status{
 			Connected:        true,
 			PlanUsageGranted: true,
+			ActiveAccountID:  "acct-1",
 			Email:            "dev@example.com",
+			Accounts: []openaioauth.AccountSummary{
+				{ID: "acct-1", Active: true, PlanUsageGranted: true, Email: "dev@example.com"},
+				{ID: "acct-2", Active: false, PlanUsageGranted: true, Email: "work@example.com"},
+			},
 		},
 		startRes: openaioauth.StartResult{
 			FlowID:       "flow-1",
@@ -77,12 +127,14 @@ func TestOpenAIOAuthRoutesSecurityAndLifecycle(t *testing.T) {
 	srv.SetRemoteRuntime(remoteToken, nil)
 
 	t.Run("remote handler rejects OAuth endpoints with 403", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/start", nil)
-		req.Header.Set("Authorization", "Bearer "+remoteToken)
-		rec := httptest.NewRecorder()
-		srv.RemoteHandler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("remote start status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+		for _, path := range []string{"/api/chat/auth/openai/start", "/api/chat/auth/openai/switch"} {
+			req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(`{"accountId":"acct-2"}`))
+			req.Header.Set("Authorization", "Bearer "+remoteToken)
+			rec := httptest.NewRecorder()
+			srv.RemoteHandler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("remote %s status = %d, want 403 (body=%s)", path, rec.Code, rec.Body.String())
+			}
 		}
 	})
 
@@ -100,18 +152,18 @@ func TestOpenAIOAuthRoutesSecurityAndLifecycle(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 			t.Fatalf("unmarshal settings: %v", err)
 		}
-		if payload.Settings.OpenAIOAuth == nil || payload.Settings.OpenAIOAuth.Email != "dev@example.com" {
-			t.Fatalf("expected openAiOAuth status in settings, got %+v", payload.Settings.OpenAIOAuth)
+		if payload.Settings.OpenAIOAuth == nil || payload.Settings.OpenAIOAuth.Email != "dev@example.com" || len(payload.Settings.OpenAIOAuth.Accounts) != 2 {
+			t.Fatalf("expected openAiOAuth status with 2 accounts in settings, got %+v", payload.Settings.OpenAIOAuth)
 		}
 	})
 
-	t.Run("local admin start cancel logout", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/start", nil)
+	t.Run("local admin start switch cancel logout", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/start", bytes.NewBufferString(`{"addAccount":true}`))
 		req.Header.Set("Authorization", "Bearer "+localToken)
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "dynamic_agent_client") {
-			t.Fatalf("start failed: %d %s", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "dynamic_agent_client") || !stub.lastStartOpts.AddAccount {
+			t.Fatalf("start failed: %d %s opts=%+v", rec.Code, rec.Body.String(), stub.lastStartOpts)
 		}
 
 		reqCancel := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/cancel", nil)
@@ -122,6 +174,46 @@ func TestOpenAIOAuthRoutesSecurityAndLifecycle(t *testing.T) {
 			t.Fatalf("cancel failed: %d", recCancel.Code)
 		}
 
+		reqSwitchBad := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/switch", bytes.NewBufferString(`{"accountId":""}`))
+		reqSwitchBad.Header.Set("Authorization", "Bearer "+localToken)
+		recSwitchBad := httptest.NewRecorder()
+		srv.ServeHTTP(recSwitchBad, reqSwitchBad)
+		if recSwitchBad.Code != http.StatusBadRequest {
+			t.Fatalf("switch empty accountId status = %d, want 400", recSwitchBad.Code)
+		}
+
+		reqSwitchMissing := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/switch", bytes.NewBufferString(`{"accountId":"missing"}`))
+		reqSwitchMissing.Header.Set("Authorization", "Bearer "+localToken)
+		recSwitchMissing := httptest.NewRecorder()
+		srv.ServeHTTP(recSwitchMissing, reqSwitchMissing)
+		if recSwitchMissing.Code != http.StatusNotFound {
+			t.Fatalf("switch missing accountId status = %d, want 404", recSwitchMissing.Code)
+		}
+
+		reqSwitch := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/switch", bytes.NewBufferString(`{"accountId":"acct-2"}`))
+		reqSwitch.Header.Set("Authorization", "Bearer "+localToken)
+		recSwitch := httptest.NewRecorder()
+		srv.ServeHTTP(recSwitch, reqSwitch)
+		if recSwitch.Code != http.StatusOK || !stub.switchCalled || stub.lastSwitchID != "acct-2" {
+			t.Fatalf("switch failed: %d %s", recSwitch.Code, recSwitch.Body.String())
+		}
+		if !strings.Contains(recSwitch.Body.String(), `"restartRequired":false`) || !strings.Contains(recSwitch.Body.String(), `"email":"work@example.com"`) {
+			t.Fatalf("unexpected switch body: %s", recSwitch.Body.String())
+		}
+
+		// Logging out one of two accounts should NOT require restart.
+		reqLogoutOne := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/logout", bytes.NewBufferString(`{"accountId":"acct-2"}`))
+		reqLogoutOne.Header.Set("Authorization", "Bearer "+localToken)
+		recLogoutOne := httptest.NewRecorder()
+		srv.ServeHTTP(recLogoutOne, reqLogoutOne)
+		if recLogoutOne.Code != http.StatusOK || stub.lastLogoutID != "acct-2" {
+			t.Fatalf("logout acct-2 failed: %d %s", recLogoutOne.Code, recLogoutOne.Body.String())
+		}
+		if !strings.Contains(recLogoutOne.Body.String(), `"restartRequired":false`) {
+			t.Fatalf("expected restartRequired=false when another account remains, got %s", recLogoutOne.Body.String())
+		}
+
+		// Logging out the last remaining account DOES require restart.
 		reqLogout := httptest.NewRequest(http.MethodPost, "/api/chat/auth/openai/logout", bytes.NewBufferString(`{"resetClient":true}`))
 		reqLogout.Header.Set("Authorization", "Bearer "+localToken)
 		recLogout := httptest.NewRecorder()

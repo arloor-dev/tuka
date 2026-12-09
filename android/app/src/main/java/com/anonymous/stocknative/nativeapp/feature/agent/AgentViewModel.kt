@@ -20,6 +20,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.FOREGROUND_HEALTH_RECHECK_
 import com.anonymous.stocknative.nativeapp.core.agent.MAX_AUTO_SESSION_RETRIES
 import com.anonymous.stocknative.nativeapp.core.agent.ONLINE_HEALTH_CHECK_INTERVAL_MS
 import com.anonymous.stocknative.nativeapp.core.agent.RunEventsResponse
+import com.anonymous.stocknative.nativeapp.core.agent.ImageDimension
 import com.anonymous.stocknative.nativeapp.core.agent.SessionDetailResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
 import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState as CoreTukaConnectionState
@@ -90,6 +91,7 @@ data class AgentUiState(
     /** null 表示正在撰写新对话（默认状态）。 */
     val activeSessionId: String? = null,
     val events: List<AgentEvent> = emptyList(),
+    val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     val conversationLoading: Boolean = false,
     val running: Boolean = false,
     /** 当前会话待用户确认的 ask_user 提问。 */
@@ -171,6 +173,7 @@ private const val DRAFT_KEY_PREFIX = "draft:"
 
 internal data class ConversationView(
     val events: List<AgentEvent> = emptyList(),
+    val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     val running: Boolean = false,
     val backgroundSyncing: Boolean = false,
     val streamError: String? = null,
@@ -532,6 +535,7 @@ class AgentViewModel(
                 sidebarError = null,
                 activeSessionId = null,
                 events = emptyList(),
+                imageDimensions = emptyMap(),
                 conversationLoading = false,
                 running = false,
                 pendingQuestion = null,
@@ -1284,6 +1288,7 @@ class AgentViewModel(
             } else {
                 state.copy(
                     events = next.events,
+                    imageDimensions = next.imageDimensions,
                     running = next.running,
                     pendingQuestion = next.pendingQuestion,
                     queuedMessages = next.queuedMessages,
@@ -1307,6 +1312,7 @@ class AgentViewModel(
             it.copy(
                 activeSessionId = sessionId,
                 events = view.events,
+                imageDimensions = view.imageDimensions,
                 conversationLoading = loading,
                 running = view.running,
                 pendingQuestion = view.pendingQuestion,
@@ -2047,6 +2053,7 @@ class AgentViewModel(
         updateConversation(key) { view ->
             view.copy(
                 events = normalizePersistedEvents(detail.events),
+                imageDimensions = detail.imageDimensions,
                 running = detail.running,
                 backgroundSyncing = detail.running,
                 pendingQuestion = detail.pendingQuestion,
@@ -2229,6 +2236,7 @@ class AgentViewModel(
                     updateConversation(key) { view ->
                         view.copy(
                             events = normalizePersistedEvents(detail.events),
+                            imageDimensions = detail.imageDimensions,
                             running = false,
                             backgroundSyncing = false,
                             pendingQuestion = null,

@@ -31,12 +31,21 @@ func NormalizeThumbnailWidth(requested int) int {
 	}
 }
 
-// ResizeImageBytes downscales supported raster image bytes to the normalized
-// thumbnail width bucket when wider than the bucket. Returns resized=false when
+// ResizeImageBytes downscales supported raster images to the normalized
+// thumbnail bucket on their longest edge. Returns resized=false when
 // the input should be served as-is.
 func ResizeImageBytes(raw []byte, mimeType string, requestedWidth int) (data []byte, outMIME string, bucket int, resized bool) {
 	bucket = NormalizeThumbnailWidth(requestedWidth)
 	if bucket <= 0 || !isThumbnailableMIME(mimeType) {
+		return raw, mimeType, 0, false
+	}
+	// Animated WebP has a VP8X animation flag. Serve all its frames unchanged.
+	if isAnimatedWebP(raw) {
+		return raw, mimeType, 0, false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || min(cfg.Width, cfg.Height) <= 0 || max(cfg.Width, cfg.Height) <= bucket ||
+		int64(cfg.Width)*int64(cfg.Height) > 40_000_000 {
 		return raw, mimeType, 0, false
 	}
 	src, _, decErr := image.Decode(bytes.NewReader(raw))
@@ -45,16 +54,14 @@ func ResizeImageBytes(raw []byte, mimeType string, requestedWidth int) (data []b
 	}
 	bounds := src.Bounds()
 	srcW, srcH := bounds.Dx(), bounds.Dy()
-	if srcW <= bucket || srcW <= 0 || srcH <= 0 {
-		return raw, mimeType, 0, false
-	}
-	dstW := bucket
-	dstH := int(float64(srcH) * float64(dstW) / float64(srcW))
-	if dstH < 1 {
-		dstH = 1
-	}
+	edge := max(srcW, srcH)
+	dstW := max(1, (srcW*bucket+edge/2)/edge)
+	dstH := max(1, (srcH*bucket+edge/2)/edge)
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	draw.CatmullRom.Scale(dst, dst.Bounds(), src, bounds, draw.Over, nil)
+	if mimeType == "image/jpeg" {
+		dst = orientThumbnail(dst, jpegOrientation(raw))
+	}
 
 	ext, targetMIME := thumbFormat(mimeType)
 	var buf bytes.Buffer
@@ -68,6 +75,41 @@ func ResizeImageBytes(raw []byte, mimeType string, requestedWidth int) (data []b
 		}
 	}
 	return buf.Bytes(), targetMIME, bucket, true
+}
+
+func orientThumbnail(src *image.RGBA, orientation uint16) *image.RGBA {
+	if orientation == 1 {
+		return src
+	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dstW, dstH := w, h
+	if orientation >= 5 {
+		dstW, dstH = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for y := range h {
+		for x := range w {
+			x2, y2 := x, y
+			switch orientation {
+			case 2:
+				x2 = w - 1 - x
+			case 3:
+				x2, y2 = w-1-x, h-1-y
+			case 4:
+				y2 = h - 1 - y
+			case 5:
+				x2, y2 = y, x
+			case 6:
+				x2, y2 = h-1-y, x
+			case 7:
+				x2, y2 = h-1-y, w-1-x
+			case 8:
+				x2, y2 = y, w-1-x
+			}
+			dst.SetRGBA(x2, y2, src.RGBAAt(x, y))
+		}
+	}
+	return dst
 }
 
 // OpenThumbnail returns a downscaled cached image for supported raster media.

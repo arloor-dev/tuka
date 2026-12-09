@@ -5,6 +5,8 @@ import {
   TUKA_PROXY_TARGET_QUERY_PARAM,
   TukaTimeoutError,
   probeTukaTarget,
+  isImageWithinThumbnailBucket,
+  resolveTukaAsset,
   subscribeTukaGlobalEvents,
   tukaFetch,
 } from "~/lib/tuka-client";
@@ -23,6 +25,30 @@ import {
   type TukaTarget,
 } from "~/lib/tuka-targets";
 import { stripInternalProxyParams } from "~/routes/api/agent/tuka-proxy";
+
+describe("remote image assets", () => {
+  it("uses distinct thumbnail and original paths and keys", () => {
+    const source = "https://images.example/chart.png?a=1&b=2";
+    const target = BUILTIN_DEFAULT_TUKA_TARGET;
+    const original = resolveTukaAsset(source, target);
+    const thumbnail = resolveTukaAsset(source, target, { thumbnailWidth: 960 });
+    const path = `/api/agent/tuka/image_proxy?url=${encodeURIComponent(source)}`;
+    assert.equal(original?.directUrl, path);
+    assert.equal(thumbnail?.originalDirectUrl, path);
+    assert.equal(thumbnail?.directUrl, `${path}&w=960`);
+    assert.equal(original?.cacheKey, `${target.id}:proxy:${source}:w0`);
+    assert.equal(thumbnail?.cacheKey, `${target.id}:proxy:${source}:w960`);
+  });
+
+  it("checks both dimensions at the inclusive 1024px boundary", () => {
+    assert.equal(isImageWithinThumbnailBucket({ width: 1024, height: 1 }), true);
+    assert.equal(isImageWithinThumbnailBucket({ width: 1, height: 1024 }), true);
+    assert.equal(isImageWithinThumbnailBucket({ width: 20, height: 1025 }), false);
+    assert.equal(isImageWithinThumbnailBucket({ width: 1025, height: 20 }), false);
+    assert.equal(isImageWithinThumbnailBucket({ width: 0, height: 1024 }), false);
+    assert.equal(isImageWithinThumbnailBucket(), false);
+  });
+});
 
 const originalFetch = globalThis.fetch;
 

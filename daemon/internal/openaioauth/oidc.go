@@ -229,7 +229,8 @@ type idTokenClaims struct {
 	Email string          `json:"email"`
 	Name  string          `json:"name"`
 	Auth  struct {
-		ChatGPTPlanType string `json:"chatgpt_plan_type"`
+		ChatGPTAccountID string `json:"chatgpt_account_id"`
+		ChatGPTPlanType  string `json:"chatgpt_plan_type"`
 	} `json:"https://api.openai.com/auth"`
 }
 
@@ -315,10 +316,11 @@ func verifyIDToken(
 		return Account{}, errors.New("id_token nonce mismatch")
 	}
 	return Account{
-		Sub:      strings.TrimSpace(claims.Sub),
-		Email:    strings.TrimSpace(claims.Email),
-		Name:     strings.TrimSpace(claims.Name),
-		PlanType: strings.TrimSpace(claims.Auth.ChatGPTPlanType),
+		Sub:              strings.TrimSpace(claims.Sub),
+		ChatGPTAccountID: strings.TrimSpace(claims.Auth.ChatGPTAccountID),
+		Email:            strings.TrimSpace(claims.Email),
+		Name:             strings.TrimSpace(claims.Name),
+		PlanType:         strings.TrimSpace(claims.Auth.ChatGPTPlanType),
 	}, nil
 }
 

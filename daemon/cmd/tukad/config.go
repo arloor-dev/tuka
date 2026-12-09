@@ -85,8 +85,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		oaKey = ""
 		if !headless {
 			if oauthRec, oauthErr := openaioauth.LoadRecord(openaioauth.DefaultStorePath(absDataDir)); oauthErr == nil {
-				if openaioauth.HasPlanUsageScope(oauthRec.GrantedScopes) &&
-					(strings.TrimSpace(oauthRec.AccessToken) != "" || strings.TrimSpace(oauthRec.RefreshToken) != "") {
+				if oauthRec.HasPlanUsageAccount() {
 					oaOAuthEnabled = true
 				}
 			}

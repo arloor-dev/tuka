@@ -2,18 +2,22 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
+	"strings"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
 // OpenAIOAuthController abstracts the local-only Sign in with ChatGPT manager.
 type OpenAIOAuthController interface {
 	Status() openaioauth.Status
-	Start(ctx context.Context) (openaioauth.StartResult, error)
+	StartWithOptions(ctx context.Context, opts openaioauth.StartOptions) (openaioauth.StartResult, error)
+	SwitchAccount(accountID string) (openaioauth.Status, error)
 	Cancel() bool
-	Logout(ctx context.Context, resetClient bool) error
+	LogoutAccount(ctx context.Context, accountID string, resetClient bool) error
 }
 
 func (s *Server) requireLocalOpenAIOAuth(w http.ResponseWriter, request *http.Request) bool {
@@ -31,6 +35,19 @@ func (s *Server) requireLocalOpenAIOAuth(w http.ResponseWriter, request *http.Re
 	return true
 }
 
+func (s *Server) writeOpenAIOAuthError(w http.ResponseWriter, op string, err error) {
+	if errors.Is(err, openaioauth.ErrAccountNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		return
+	}
+	switch contracts.CodeOf(err) {
+	case contracts.ErrInvalidArgument:
+		writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+	default:
+		s.internalError(w, op, err)
+	}
+}
+
 func (s *Server) getOpenAIOAuthStatus(w http.ResponseWriter, request *http.Request) {
 	if !s.requireLocalOpenAIOAuth(w, request) {
 		return
@@ -44,9 +61,22 @@ func (s *Server) startOpenAIOAuth(w http.ResponseWriter, request *http.Request) 
 	if !s.requireLocalOpenAIOAuth(w, request) {
 		return
 	}
-	res, err := s.cfg.OpenAIOAuth.Start(request.Context())
+	var req struct {
+		AddAccount bool   `json:"addAccount"`
+		AccountID  string `json:"accountId"`
+	}
+	if request.Body != nil {
+		if err := decodeJSON(request.Body, 4<<10, &req); err != nil && err != io.EOF {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "登录请求格式无效")
+			return
+		}
+	}
+	res, err := s.cfg.OpenAIOAuth.StartWithOptions(request.Context(), openaioauth.StartOptions{
+		AddAccount: req.AddAccount,
+		AccountID:  strings.TrimSpace(req.AccountID),
+	})
 	if err != nil {
-		s.internalError(w, "start openai oauth", err)
+		s.writeOpenAIOAuthError(w, "start openai oauth", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -54,6 +84,34 @@ func (s *Server) startOpenAIOAuth(w http.ResponseWriter, request *http.Request) 
 		"authorizeUrl": res.AuthorizeURL,
 		"expiresAt":    res.ExpiresAt,
 		"status":       s.cfg.OpenAIOAuth.Status(),
+	})
+}
+
+func (s *Server) switchOpenAIOAuth(w http.ResponseWriter, request *http.Request) {
+	if !s.requireLocalOpenAIOAuth(w, request) {
+		return
+	}
+	var req struct {
+		AccountID string `json:"accountId"`
+	}
+	if err := decodeJSON(request.Body, 4<<10, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "切换账号请求格式无效")
+		return
+	}
+	accountID := strings.TrimSpace(req.AccountID)
+	if accountID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "accountId 不能为空")
+		return
+	}
+	st, err := s.cfg.OpenAIOAuth.SwitchAccount(accountID)
+	if err != nil {
+		s.writeOpenAIOAuthError(w, "switch openai oauth account", err)
+		return
+	}
+	restartRequired := !s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":          st,
+		"restartRequired": restartRequired,
 	})
 }
 
@@ -73,7 +131,8 @@ func (s *Server) logoutOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 		return
 	}
 	var req struct {
-		ResetClient bool `json:"resetClient"`
+		AccountID   string `json:"accountId"`
+		ResetClient bool   `json:"resetClient"`
 	}
 	if request.Body != nil {
 		if err := decodeJSON(request.Body, 4<<10, &req); err != nil && err != io.EOF {
@@ -81,12 +140,14 @@ func (s *Server) logoutOpenAIOAuth(w http.ResponseWriter, request *http.Request)
 			return
 		}
 	}
-	if err := s.cfg.OpenAIOAuth.Logout(request.Context(), req.ResetClient); err != nil {
-		s.internalError(w, "logout openai oauth", err)
+	if err := s.cfg.OpenAIOAuth.LogoutAccount(request.Context(), strings.TrimSpace(req.AccountID), req.ResetClient); err != nil {
+		s.writeOpenAIOAuthError(w, "logout openai oauth", err)
 		return
 	}
+	st := s.cfg.OpenAIOAuth.Status()
+	restartRequired := (s.cfg.OpenAIOAuthActive && !st.Connected) || (!s.cfg.OpenAIOAuthActive && st.Connected && st.PlanUsageGranted)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":          s.cfg.OpenAIOAuth.Status(),
-		"restartRequired": s.cfg.OpenAIOAuthActive,
+		"status":          st,
+		"restartRequired": restartRequired,
 	})
 }

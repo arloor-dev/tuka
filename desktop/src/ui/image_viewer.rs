@@ -2,7 +2,7 @@ use crate::api::client::ApiClient;
 use crate::markdown::incremental::{IncrementalMarkdownDoc, InlineSpan, MdBlock};
 use crate::state::session_vm::{SessionViewModel, TurnSegment};
 use crate::ui::a11y::{a11y_label, named_id};
-use crate::ui::image_cache::TukaImageCache;
+use crate::ui::image_cache::{TukaImageCache, lookup_image_dimensions};
 use crate::ui::markdown_view::workspace_file_url;
 use gpui::{
     AnyElement, App, Bounds, CursorStyle, DispatchPhase, Entity, FocusHandle, Hsla, ImageSource,
@@ -46,23 +46,7 @@ pub fn compute_fit_size(
     size(px((nw * scale).max(1.0)), px((nh * scale).max(1.0)))
 }
 
-/// Returns whether a cached thumbnail already has enough pixel resolution for the target
-/// lightbox display size on this display scale factor, so showing it as a loading placeholder
-/// will not produce noticeable upscaling blur or aspect-ratio swap jump.
-pub fn thumb_is_sharp_for_display(
-    thumb_size: (f32, f32),
-    display_size: Size<Pixels>,
-    scale_factor: f32,
-) -> bool {
-    let (tw, th) = thumb_size;
-    if !tw.is_finite() || !th.is_finite() || tw <= 0.0 || th <= 0.0 {
-        return false;
-    }
-    let scale = scale_factor.max(1.0);
-    let need_w = f32::from(display_size.width) * scale;
-    let need_h = f32::from(display_size.height) * scale;
-    tw >= need_w * 0.95 && th >= need_h * 0.95
-}
+
 
 /// Clamps pan offset so the image can be freely dragged and cursor-zoomed across the stage
 /// while always keeping a grabbable portion visible inside the stage bounds.
@@ -197,7 +181,7 @@ impl ImageViewerState {
 
     /// Returns the set of resources `viewer_image_cache` should keep alive right now:
     /// `[current, next, prev]`, plus `last_displayed_source` while `current` is still decoding
-    /// so switching images can hold the last crisp frame without flashing black.
+    /// so switching images can hold the last crisp full-res frame without flashing black.
     pub fn retained_resources(&self, current_ready: bool) -> Vec<gpui::Resource> {
         let mut keep = Vec::with_capacity(4);
         if let Some(res) = self.current_resource() {
@@ -216,6 +200,8 @@ impl ImageViewerState {
         }
         keep
     }
+
+
 
     pub fn len(&self) -> usize {
         self.items.len()
@@ -815,68 +801,56 @@ pub fn render_image_viewer_overlay(
     let max_fit_w = (stage_w - px(if multi { 148. } else { 80. })).max(px(240.).min(stage_w));
     let max_fit_h = (stage_h - px(56.)).max(px(180.).min(stage_h));
 
-    let cached_thumb = match &current.source {
-        ImageSource::Resource(resource) => thumb_cache.read(cx).peek_loaded(resource),
+    let thumb_full_res = match &current.source {
+        ImageSource::Resource(resource) => thumb_cache.read(cx).peek_full_res(resource),
         _ => None,
     };
-    let viewer_result = match &current.source {
-        ImageSource::Resource(resource) => viewer_cache.read(cx).peek_result(resource),
-        ImageSource::Render(render) => Some(Ok(render.clone())),
-        _ => None,
+    let viewer_result = if thumb_full_res.is_none() {
+        match &current.source {
+            ImageSource::Resource(resource) => viewer_cache.read(cx).peek_result(resource),
+            ImageSource::Render(render) => Some(Ok(render.clone())),
+            _ => None,
+        }
+    } else {
+        None
     };
     let viewer_image = match &viewer_result {
         Some(Ok(img_data)) => Some(img_data.clone()),
         _ => None,
     };
-    let viewer_ready = match &current.source {
-        ImageSource::Resource(_) => matches!(viewer_result, Some(Ok(_))),
-        _ => true,
-    };
-    let viewer_failed = matches!(viewer_result, Some(Err(_)));
-    let thumb_dim = cached_thumb
-        .as_ref()
-        .map(|img_data| {
-            let dim = img_data.size(0);
-            (dim.width.0 as f32, dim.height.0 as f32)
-        })
-        .filter(|(w, h)| *w > 0.0 && *h > 0.0);
-    let thumb_fit = compute_fit_size(max_fit_w, max_fit_h, thumb_dim);
-    let thumb_display = size(thumb_fit.width * viewer.zoom, thumb_fit.height * viewer.zoom);
-    let thumb_is_sharp = thumb_dim.is_some_and(|dim| {
-        thumb_is_sharp_for_display(dim, thumb_display, window.scale_factor())
-    });
-    let hold_image = if !viewer_ready && !viewer_failed {
+    let current_ready = thumb_full_res.is_some()
+        || match &current.source {
+            ImageSource::Resource(_) => matches!(viewer_result, Some(Ok(_))),
+            _ => true,
+        };
+    let viewer_failed = thumb_full_res.is_none() && matches!(viewer_result, Some(Err(_)));
+    let hold_image = if !current_ready && !viewer_failed {
         match &viewer.last_displayed_source {
-            Some(ImageSource::Resource(resource)) => viewer_cache.read(cx).peek_loaded(resource),
+            Some(ImageSource::Resource(resource)) => viewer_cache
+                .read(cx)
+                .peek_full_res(resource)
+                .or_else(|| thumb_cache.read(cx).peek_full_res(resource)),
             Some(ImageSource::Render(render)) => Some(render.clone()),
             _ => None,
         }
     } else {
         None
     };
-    // Only display the cached thumbnail while full-res is in flight if it is already sharp
-    // enough for the lightbox display size (no upscaling blur on text) or as an offline
-    // fallback after full-res loading fails. When switching images on a cache miss, hold the
-    // last crisp full-res frame instead of flashing an empty black backdrop.
-    let show_thumb = cached_thumb.is_some() && !viewer_ready && (viewer_failed || thumb_is_sharp);
-    let show_hold = !viewer_ready && !show_thumb && hold_image.is_some();
-    let placeholder_render = if show_thumb {
-        cached_thumb.clone()
-    } else if show_hold {
-        hold_image
-    } else {
-        None
-    };
-    let has_placeholder = placeholder_render.is_some();
-    let natural_size = viewer_image
+    let has_hold = hold_image.is_some();
+    let has_visual_image = current_ready || has_hold;
+    let natural_size = thumb_full_res
         .as_ref()
-        .or(placeholder_render.as_ref())
+        .or(viewer_image.as_ref())
+        .or(hold_image.as_ref())
         .map(|img_data| {
             let dim = img_data.size(0);
             (dim.width.0 as f32, dim.height.0 as f32)
         })
-        .filter(|(w, h)| *w > 0.0 && *h > 0.0);
-    let has_visual_image = viewer_ready || has_placeholder;
+        .filter(|(w, h)| *w > 0.0 && *h > 0.0)
+        .or_else(|| {
+            lookup_image_dimensions(&current.source)
+                .map(|(width, height)| (width as f32, height as f32))
+        });
 
     let fit_size = compute_fit_size(max_fit_w, max_fit_h, natural_size);
     let display_w = fit_size.width * viewer.zoom;
@@ -1085,17 +1059,76 @@ pub fn render_image_viewer_overlay(
         viewer.current_index, current.key
     ));
 
-    let image_surface = if has_visual_image {
-        let mut surface = div()
-            .id(named_id(format!(
-                "img-viewer-canvas:{}:{}",
-                viewer.current_index, current.key
-            )))
-            .absolute()
-            .left(img_left)
-            .top(img_top)
-            .w(display_w)
-            .h(display_h)
+    let image_source = thumb_full_res.map(ImageSource::Render).unwrap_or_else(|| current.source.clone());
+    let image_element = img(image_source)
+        .image_cache(viewer_cache)
+        .id(img_el_id)
+        .size_full()
+        .object_fit(ObjectFit::Contain)
+        // GPUI waits 200ms before mounting this loading element.
+        .with_loading(move || {
+            if has_hold {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .p_3()
+                    .child(
+                        div()
+                            .rounded_full()
+                            .bg(chrome_bg)
+                            .border_1()
+                            .border_color(chrome_border)
+                            .p_1p5()
+                            .child(Spinner::new().xsmall().color(fg_bright.into())),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new().small().color(fg_bright.into()))
+                    .into_any_element()
+            }
+        })
+        .with_fallback(move || {
+            div()
+                .px_4()
+                .py_3()
+                .rounded_lg()
+                .bg(chrome_bg)
+                .border_1()
+                .border_color(chrome_border)
+                .text_sm()
+                .text_color(fg_muted)
+                .child(fallback_text.clone())
+                .into_any_element()
+        });
+
+    let mut image_surface = div()
+        .id(named_id(format!("img-viewer-canvas:{}:{}", viewer.current_index, current.key)))
+        .absolute()
+        .left(img_left)
+        .top(img_top)
+        .w(display_w)
+        .h(display_h)
+        .flex()
+        .items_center()
+        .justify_center();
+    if let Some(hold) = hold_image {
+        image_surface = image_surface.child(
+            div().absolute().inset_0().child(
+                img(ImageSource::Render(hold))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+        );
+    }
+    if has_visual_image {
+        image_surface = image_surface
             .cursor(img_cursor)
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
                 GlobalState::suppress_text_selection(cx);
@@ -1106,116 +1139,8 @@ pub fn render_image_viewer_overlay(
                     drag_start_cb(event.position, cx);
                 }
             });
-
-        if let Some(placeholder) = placeholder_render {
-            surface = surface.child(
-                div().absolute().inset_0().child(
-                    img(ImageSource::Render(placeholder))
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                ),
-            );
-        }
-
-        surface
-            .child(
-                img(current.source.clone())
-                    .image_cache(viewer_cache)
-                    .id(img_el_id)
-                    .size_full()
-                    .object_fit(ObjectFit::Contain)
-                    .with_loading(move || {
-                        if has_placeholder {
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_end()
-                                .justify_end()
-                                .p_3()
-                                .child(
-                                    div()
-                                        .rounded_full()
-                                        .bg(chrome_bg)
-                                        .border_1()
-                                        .border_color(chrome_border)
-                                        .p_1p5()
-                                        .child(Spinner::new().xsmall().color(fg_bright.into())),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .size_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Spinner::new().small().color(fg_bright.into()))
-                                .into_any_element()
-                        }
-                    })
-                    .with_fallback(move || {
-                        if show_thumb {
-                            div().size_full().into_any_element()
-                        } else {
-                            div()
-                                .px_4()
-                                .py_3()
-                                .rounded_lg()
-                                .bg(chrome_bg)
-                                .border_1()
-                                .border_color(chrome_border)
-                                .text_sm()
-                                .text_color(fg_muted)
-                                .child(fallback_text.clone())
-                                .into_any_element()
-                        }
-                    }),
-            )
-            .into_any_element()
-    } else {
-        // While the full-resolution image is decoding (and no sharp-enough thumbnail is
-        // available), keep the stage clean without flashing a blurry upscaled thumbnail
-        // and without blocking backdrop click-to-close.
-        div()
-            .id(named_id(format!(
-                "img-viewer-placeholder:{}:{}",
-                viewer.current_index, current.key
-            )))
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                img(current.source.clone())
-                    .image_cache(viewer_cache)
-                    .id(img_el_id)
-                    .max_w(max_fit_w)
-                    .max_h(max_fit_h)
-                    .object_fit(ObjectFit::Contain)
-                    .with_loading(move || {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Spinner::new().small().color(fg_bright.into()))
-                            .into_any_element()
-                    })
-                    .with_fallback(move || {
-                        div()
-                            .px_4()
-                            .py_3()
-                            .rounded_lg()
-                            .bg(chrome_bg)
-                            .border_1()
-                            .border_color(chrome_border)
-                            .text_sm()
-                            .text_color(fg_muted)
-                            .child(fallback_text.clone())
-                            .into_any_element()
-                    }),
-            )
-            .into_any_element()
-    };
+    }
+    let image_surface = image_surface.child(image_element).into_any_element();
 
     // Measure actual stage bounds during prepaint and register window-level capture listeners
     // so dragging starts on the very first move event and never breaks when the pointer leaves
@@ -1576,68 +1501,30 @@ mod tests {
         assert_eq!(fallback, size(px(1200.), px(800.)));
     }
 
-    #[test]
-    fn thumb_placeholder_is_skipped_when_upscaling_would_blur_text() {
-        // 960x540 thumbnail displayed at 1100x619 on a 1.5x HiDPI screen (1650x928 physical)
-        // would blur text heavily — wait for full-res instead.
-        assert!(!thumb_is_sharp_for_display(
-            (960.0, 540.0),
-            size(px(1100.), px(619.)),
-            1.5
-        ));
-        // Even on 1.0x screen, stretching 960px to 1200px should wait for full-res.
-        assert!(!thumb_is_sharp_for_display(
-            (960.0, 540.0),
-            size(px(1200.), px(675.)),
-            1.0
-        ));
-        // When thumbnail already covers the physical display size, it is sharp immediately.
-        assert!(thumb_is_sharp_for_display(
-            (960.0, 540.0),
-            size(px(640.), px(360.)),
-            1.5
-        ));
-        assert!(thumb_is_sharp_for_display(
-            (960.0, 540.0),
-            size(px(960.), px(540.)),
-            1.0
-        ));
-    }
+
 
     #[test]
     fn lightbox_retained_resources_tracks_sliding_window_and_hold_last_frame() {
         let mut viewer = ImageViewerState::open(sample_items(5), 1).unwrap();
-        // Neighbors prioritize next (2), then prev (0).
-        let neighbors = viewer.prefetch_neighbors();
-        assert_eq!(neighbors.len(), 2);
         assert_eq!(
-            neighbors[0],
-            gpui::Resource::Uri("https://example.com/2.png".into())
+            viewer.prefetch_neighbors(),
+            vec![
+                gpui::Resource::Uri("https://example.com/2.png".into()),
+                gpui::Resource::Uri("https://example.com/0.png".into()),
+            ]
         );
-        assert_eq!(
-            neighbors[1],
-            gpui::Resource::Uri("https://example.com/0.png".into())
-        );
-
-        // Simulate having displayed image 1, then jumping straight to image 4.
         viewer.last_displayed_source = Some(viewer.current().unwrap().source.clone());
         assert!(viewer.select_index(4));
-
-        // While image 4 is still decoding, keep [4, 3, 1] so image 1 holds the screen without black flash.
-        let while_loading = viewer.retained_resources(false);
         assert_eq!(
-            while_loading,
+            viewer.retained_resources(false),
             vec![
                 gpui::Resource::Uri("https://example.com/4.png".into()),
                 gpui::Resource::Uri("https://example.com/3.png".into()),
                 gpui::Resource::Uri("https://example.com/1.png".into()),
             ]
         );
-
-        // Once image 4 finishes decoding, image 1 is dropped from the retained set.
-        let after_ready = viewer.retained_resources(true);
         assert_eq!(
-            after_ready,
+            viewer.retained_resources(true),
             vec![
                 gpui::Resource::Uri("https://example.com/4.png".into()),
                 gpui::Resource::Uri("https://example.com/3.png".into()),

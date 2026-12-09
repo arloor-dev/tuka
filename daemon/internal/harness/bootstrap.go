@@ -613,6 +613,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		return app, fmt.Errorf("configure image proxy: %w", err)
 	}
 	imageFetcher := &compositeImageFetcher{local: mediaStore, remote: remoteImageFetcher}
+	if mediaStore != nil {
+		imageFetcher.remote = localmedia.NewRemoteImageCache(mediaStore, remoteImageFetcher.FetchImage)
+	}
 
 	var feishuStatusFn func() (string, string)
 	if cfg.Feishu.AppID != "" && len(modelRuntimes) > 0 {
@@ -780,6 +783,26 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 type compositeImageFetcher struct {
 	local  *localmedia.Store
 	remote api.ImageFetcher
+}
+
+func (c *compositeImageFetcher) FetchImageVariant(ctx context.Context, rawURL string, requestedWidth int) (localmedia.CachedRemoteImage, error) {
+	if _, local := localmedia.ParseReference(rawURL); !local {
+		if remote, ok := c.remote.(api.VariantImageFetcher); ok {
+			return remote.FetchImageVariant(ctx, rawURL, requestedWidth)
+		}
+	}
+	data, mimeType, err := c.FetchImage(ctx, rawURL)
+	if err != nil {
+		return localmedia.CachedRemoteImage{}, err
+	}
+	return localmedia.RemoteImageVariant(data, mimeType, requestedWidth), nil
+}
+
+func (c *compositeImageFetcher) LookupDimensions(ctx context.Context, urls []string) map[string]localmedia.ImageDimension {
+	if remote, ok := c.remote.(api.ImageDimensionLookup); ok {
+		return remote.LookupDimensions(ctx, urls)
+	}
+	return nil
 }
 
 func (c *compositeImageFetcher) FetchImage(ctx context.Context, rawURL string) ([]byte, string, error) {

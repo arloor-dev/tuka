@@ -109,6 +109,38 @@ class TukaTargetAndMediaTest {
     }
 
     @Test
+    fun `external originals and thumbnails use canonical width-specific keys`() {
+        val raw = "https://example.com/chart.png?a=1&b=2"
+        val original = AgentImageProxy.resolve(raw, target)!!
+        val thumbnail = AgentImageProxy.resolve(raw, target, thumbnailWidth = 960)!!
+        assertEquals("${target.id}:proxy:$raw:w0", original.cacheKey)
+        assertEquals("${target.id}:proxy:$raw:w960", thumbnail.cacheKey)
+        assertEquals("${original.originalUrl}&w=960", thumbnail.coilData)
+        assertEquals(original.originalUrl, thumbnail.originalUrl)
+        assertEquals(original, AgentImageProxy.resolve(thumbnail.coilData as String, target))
+        assertEquals(thumbnail, AgentImageProxy.resolve(original.originalUrl, target, thumbnailWidth = 960))
+    }
+
+    @Test
+    fun `small image reuse requires both positive dimensions to fit the bucket`() {
+        assertTrue(AgentImageProxy.isWithinThumbnailBucket(ImageDimension(1024, 1)))
+        assertTrue(AgentImageProxy.isWithinThumbnailBucket(ImageDimension(1, 1024)))
+        assertFalse(AgentImageProxy.isWithinThumbnailBucket(ImageDimension(1025, 1)))
+        assertFalse(AgentImageProxy.isWithinThumbnailBucket(ImageDimension(1, 1025)))
+        assertFalse(AgentImageProxy.isWithinThumbnailBucket(ImageDimension(0, 1024)))
+        assertFalse(AgentImageProxy.isWithinThumbnailBucket(null))
+    }
+
+    @Test
+    fun `session detail accepts optional original image dimensions`() {
+        val detail = json.decodeFromString<SessionDetailResponse>(
+            """{"imageDimensions":{"https://example.com/chart.png":{"width":1200,"height":630}}}""",
+        )
+        assertEquals(mapOf("https://example.com/chart.png" to ImageDimension(1200, 630)), detail.imageDimensions)
+        assertTrue(json.decodeFromString<SessionDetailResponse>("{}").imageDimensions.isEmpty())
+    }
+
+    @Test
     fun `matchesTukaApiUrl scopes bearer auth strictly to target prefix`() {
         assertTrue(
             AgentImageProxy.matchesTukaApiUrl(

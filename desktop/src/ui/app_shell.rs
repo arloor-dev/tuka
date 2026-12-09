@@ -749,13 +749,28 @@ impl TukaApp {
         .detach();
     }
 
-    fn prewarm_preview_image(&mut self, source: gpui::ImageSource, cx: &mut Context<Self>) {
+    fn thumbnail_cache(&self, source: ImageGallerySource) -> &Entity<TukaImageCache> {
+        match source {
+            ImageGallerySource::Session => &self.session_image_cache,
+            ImageGallerySource::Subagent => &self.subagent_image_cache,
+        }
+    }
+
+    fn prewarm_preview_image(
+        &mut self,
+        source: gpui::ImageSource,
+        gallery_source: ImageGallerySource,
+        cx: &mut Context<Self>,
+    ) {
         if self.image_viewer.is_some() {
             return;
         }
         let gpui::ImageSource::Resource(resource) = source else {
             return;
         };
+        if self.thumbnail_cache(gallery_source).read(cx).peek_full_res(&resource).is_some() {
+            return;
+        }
         let deadline = std::time::Instant::now() + Duration::from_millis(1200);
         self.viewer_prewarm_until = Some(deadline);
         self.viewer_image_cache
@@ -818,6 +833,11 @@ impl TukaApp {
             self.present_image_viewer(state, cx);
             return;
         };
+
+        if self.thumbnail_cache(gallery_source).read(cx).peek_full_res(resource).is_some() {
+            self.present_image_viewer(state, cx);
+            return;
+        }
 
         // Ensure full-res decode is in flight (reusing any MouseDown prewarm) and subscribe to
         // its completion. If already decoded, present immediately with zero delay.
@@ -920,10 +940,15 @@ impl TukaApp {
     }
 
     fn sync_image_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.session_image_cache
-            .update(cx, |cache, cx| cache.begin_frame(window, cx));
-        self.subagent_image_cache
-            .update(cx, |cache, cx| cache.begin_frame(window, cx));
+        let viewer_resource = self.image_viewer.as_ref().and_then(ImageViewerState::current_resource);
+        let viewer_gallery = self.image_viewer.as_ref().map(|viewer| viewer.gallery_source);
+        for gallery in [ImageGallerySource::Session, ImageGallerySource::Subagent] {
+            let resource = viewer_resource.as_ref().filter(|_| viewer_gallery == Some(gallery));
+            self.thumbnail_cache(gallery).update(cx, |cache, cx| {
+                cache.pin_full_res(resource);
+                cache.begin_frame(window, cx);
+            });
+        }
         self.viewer_image_cache
             .update(cx, |cache, cx| cache.begin_frame(window, cx));
 
@@ -960,28 +985,58 @@ impl TukaApp {
         }
 
         if let Some(viewer) = &mut self.image_viewer {
-            let current_ready = match viewer.current().map(|c| &c.source) {
-                Some(gpui::ImageSource::Resource(res)) => {
-                    matches!(self.viewer_image_cache.read(cx).peek_result(res), Some(Ok(_)))
+            let gallery_source = viewer.gallery_source;
+            let (current_ready, neighbors, keep, hold_thumb_resource) = {
+                let thumb_cache = match gallery_source {
+                    ImageGallerySource::Session => self.session_image_cache.read(cx),
+                    ImageGallerySource::Subagent => self.subagent_image_cache.read(cx),
+                };
+                let current_ready = viewer_resource.as_ref().is_none_or(|res| {
+                    thumb_cache.peek_full_res(res).is_some()
+                        || matches!(
+                            self.viewer_image_cache.read(cx).peek_result(res),
+                            Some(Ok(_))
+                        )
+                });
+                if current_ready
+                    && let Some(cur) = viewer.current()
+                {
+                    viewer.last_displayed_source = Some(cur.source.clone());
                 }
-                Some(_) => true,
-                None => false,
+                let neighbors: Vec<_> = viewer
+                    .prefetch_neighbors()
+                    .into_iter()
+                    .filter(|res| thumb_cache.peek_full_res(res).is_none())
+                    .collect();
+                let keep: Vec<_> = viewer
+                    .retained_resources(current_ready)
+                    .into_iter()
+                    .filter(|res| thumb_cache.peek_full_res(res).is_none())
+                    .collect();
+                let hold_thumb_resource = if !current_ready {
+                    match &viewer.last_displayed_source {
+                        Some(gpui::ImageSource::Resource(res))
+                            if thumb_cache.peek_full_res(res).is_some() =>
+                        {
+                            Some(res.clone())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (current_ready, neighbors, keep, hold_thumb_resource)
             };
-            if current_ready
-                && let Some(cur) = viewer.current()
-            {
-                viewer.last_displayed_source = Some(cur.source.clone());
+            if let Some(hold_res) = hold_thumb_resource {
+                self.thumbnail_cache(gallery_source)
+                    .update(cx, |cache, _| cache.touch(&hold_res));
             }
-            let keep = viewer.retained_resources(current_ready);
-            let neighbors = if current_ready {
-                viewer.prefetch_neighbors()
-            } else {
-                Vec::new()
-            };
             self.viewer_image_cache.update(cx, |cache, cx| {
                 cache.retain_only(&keep, window, cx);
-                for neighbor in &neighbors {
-                    cache.prefetch(neighbor, window, cx);
+                if current_ready {
+                    for neighbor in &neighbors {
+                        cache.prefetch(neighbor, window, cx);
+                    }
                 }
             });
         } else {
@@ -1751,6 +1806,7 @@ impl TukaApp {
                                     .get("restartRequired")
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(status.restart_required);
+                                let was_busy = this.openai_oauth_busy;
                                 this.openai_oauth_busy = false;
                                 if !status.pending {
                                     this.openai_oauth_authorize_url = None;
@@ -1759,18 +1815,42 @@ impl TukaApp {
                                     && status.plan_usage_granted
                                     && !status.needs_reauth;
                                 let last_err = status.last_error.clone();
+                                let active_label = if !status.email.trim().is_empty() {
+                                    status.email.trim().to_string()
+                                } else if !status.name.trim().is_empty() {
+                                    status.name.trim().to_string()
+                                } else {
+                                    String::new()
+                                };
                                 this.settings.open_ai_oauth = Some(status);
-                                if ready {
-                                    this.settings.openai.auth_mode = "chatgpt_oauth".to_string();
-                                    this.openai_oauth_mode_draft = None;
-                                    if restart_required {
-                                        this.restart_sidecar_for_openai_oauth(cx);
-                                    } else {
-                                        this.refresh_models(cx);
-                                        this.set_banner("ChatGPT 订阅授权已更新并就绪", false, cx);
+                                if !was_busy {
+                                    if ready {
+                                        this.settings.openai.auth_mode =
+                                            "chatgpt_oauth".to_string();
+                                        this.openai_oauth_mode_draft = None;
+                                        if restart_required {
+                                            this.restart_sidecar_for_openai_oauth(cx);
+                                        } else {
+                                            this.refresh_models(cx);
+                                            if !active_label.is_empty() {
+                                                this.set_banner(
+                                                    format!(
+                                                        "ChatGPT 订阅授权已更新，当前账号：{active_label}"
+                                                    ),
+                                                    false,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.set_banner(
+                                                    "ChatGPT 订阅授权已更新并就绪",
+                                                    false,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    } else if !last_err.is_empty() {
+                                        this.set_banner(last_err, true, cx);
                                     }
-                                } else if !last_err.is_empty() {
-                                    this.set_banner(last_err, true, cx);
                                 }
                             }
                         }
@@ -2355,7 +2435,7 @@ impl TukaApp {
                 vm.workspace_roots = detail.session.workspace_roots.clone();
                 let seed_started_at = Instant::now();
                 timing.replay = Some(seed_started_at - replay_started_at);
-                seed_session_image_dimensions(&detail.events, &vm, primary_root, &api);
+                seed_session_image_dimensions(&detail, &vm, primary_root, &api);
                 timing.seed_images = Some(seed_started_at.elapsed());
                 (detail, vm)
             });
@@ -4066,7 +4146,13 @@ impl TukaApp {
         .detach();
     }
 
-    fn start_openai_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_openai_oauth(
+        &mut self,
+        add_account: bool,
+        account_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.openai_oauth_busy {
             return;
         }
@@ -4075,18 +4161,28 @@ impl TukaApp {
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = rt.spawn(async move { api.start_openai_oauth().await }).await;
+            let res = rt
+                .spawn(async move {
+                    api.start_openai_oauth(add_account, account_id.as_deref())
+                        .await
+                })
+                .await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 this.openai_oauth_busy = false;
                 match res {
                     Ok(Ok(started)) => {
+                        let has_existing = !started.status.accounts.is_empty();
                         this.settings.open_ai_oauth = Some(started.status);
                         this.openai_oauth_authorize_url = Some(started.authorize_url.clone());
                         if !started.authorize_url.is_empty() {
                             cx.open_url(&started.authorize_url);
                         }
                         this.set_banner(
-                            "已在系统浏览器打开 ChatGPT 登录页，请在浏览器中完成授权",
+                            if add_account && has_existing {
+                                "已在系统浏览器打开 ChatGPT 登录页以添加新账号（也可复制链接到其他浏览器完成登录）"
+                            } else {
+                                "已在系统浏览器打开 ChatGPT 登录页，请在浏览器中完成授权"
+                            },
                             false,
                             cx,
                         );
@@ -4096,6 +4192,81 @@ impl TukaApp {
                     }
                     Err(err) => {
                         this.set_banner(format!("发起 ChatGPT 登录失败：{err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn switch_openai_oauth_account(
+        &mut self,
+        account_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.openai_oauth_busy || account_id.trim().is_empty() {
+            return;
+        }
+        self.openai_oauth_busy = true;
+        cx.notify();
+        let api = self.api.clone();
+        let sidecar = self.sidecar.clone();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let (status, restart_required) =
+                        api.switch_openai_oauth_account(&account_id).await?;
+                    if restart_required {
+                        let new_ep =
+                            tokio::task::spawn_blocking(move || sidecar.restart()).await??;
+                        api.update_endpoint(new_ep);
+                    }
+                    Ok::<_, anyhow::Error>((status, restart_required))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.openai_oauth_busy = false;
+                match res {
+                    Ok(Ok((status, restarted))) => {
+                        let label = if !status.email.trim().is_empty() {
+                            status.email.trim().to_string()
+                        } else if !status.name.trim().is_empty() {
+                            status.name.trim().to_string()
+                        } else {
+                            "ChatGPT 账号".to_string()
+                        };
+                        let ready = status.connected
+                            && status.plan_usage_granted
+                            && !status.needs_reauth;
+                        this.settings.open_ai_oauth = Some(status);
+                        if ready {
+                            this.settings.openai.auth_mode = "chatgpt_oauth".to_string();
+                            this.openai_oauth_mode_draft = None;
+                        }
+                        if restarted {
+                            this.refresh_models(cx);
+                            this.refresh_settings_and_feishu(window, cx);
+                            this.set_banner(
+                                format!("已切换 ChatGPT 账号至 {label}，本地引擎已重启"),
+                                false,
+                                cx,
+                            );
+                        } else {
+                            this.set_banner(
+                                format!("已切换 ChatGPT 账号至 {label}"),
+                                false,
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.set_banner(format!("切换 ChatGPT 账号失败：{err}"), true, cx);
+                    }
+                    Err(err) => {
+                        this.set_banner(format!("切换 ChatGPT 账号失败：{err}"), true, cx);
                     }
                 }
                 cx.notify();
@@ -4135,7 +4306,12 @@ impl TukaApp {
         .detach();
     }
 
-    fn logout_openai_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn logout_openai_oauth(
+        &mut self,
+        account_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.openai_oauth_busy {
             return;
         }
@@ -4147,7 +4323,8 @@ impl TukaApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let (status, restart_required) = api.logout_openai_oauth(false).await?;
+                    let (status, restart_required) =
+                        api.logout_openai_oauth(account_id.as_deref(), false).await?;
                     if restart_required {
                         let new_ep =
                             tokio::task::spawn_blocking(move || sidecar.restart()).await??;
@@ -4161,18 +4338,35 @@ impl TukaApp {
                 this.openai_oauth_authorize_url = None;
                 match res {
                     Ok(Ok((status, restarted))) => {
-                        this.settings.open_ai_oauth = Some(status);
-                        this.refresh_models(cx);
-                        this.refresh_settings_and_feishu(window, cx);
-                        this.set_banner(
-                            if restarted {
-                                "已退出 ChatGPT 订阅登录，本地引擎已重启"
+                        let remaining_active = if status.connected {
+                            if !status.email.trim().is_empty() {
+                                Some(status.email.trim().to_string())
+                            } else if !status.name.trim().is_empty() {
+                                Some(status.name.trim().to_string())
                             } else {
-                                "已退出 ChatGPT 订阅登录"
-                            },
-                            false,
-                            cx,
-                        );
+                                Some("其他 ChatGPT 账号".to_string())
+                            }
+                        } else {
+                            None
+                        };
+                        this.settings.open_ai_oauth = Some(status);
+                        if restarted {
+                            this.refresh_models(cx);
+                            this.refresh_settings_and_feishu(window, cx);
+                            this.set_banner(
+                                "已退出 ChatGPT 订阅登录，本地引擎已重启",
+                                false,
+                                cx,
+                            );
+                        } else if let Some(next_label) = remaining_active {
+                            this.set_banner(
+                                format!("已退出该 ChatGPT 账号，当前使用：{next_label}"),
+                                false,
+                                cx,
+                            );
+                        } else {
+                            this.set_banner("已退出 ChatGPT 订阅登录", false, cx);
+                        }
                     }
                     Ok(Err(err)) => {
                         this.set_banner(format!("退出 ChatGPT 登录失败：{err}"), true, cx);
@@ -8647,7 +8841,7 @@ impl TukaApp {
                     },
                     move |source, cx| {
                         e10_prewarm.update(cx, |this, cx| {
-                            this.prewarm_preview_image(source, cx);
+                            this.prewarm_preview_image(source, ImageGallerySource::Session, cx);
                         });
                     },
                 )
@@ -8866,6 +9060,109 @@ impl TukaApp {
                 })
                 .into_any_element()
         };
+
+        let effective_model = if model_locked {
+            self.current_vm.model.as_str()
+        } else {
+            self.selected_model.as_str()
+        };
+        let openai_account_switcher: Option<gpui::AnyElement> =
+            if effective_model.eq_ignore_ascii_case("openai")
+                && self.default_use_openai_oauth()
+            {
+                self.settings
+                    .open_ai_oauth
+                    .as_ref()
+                    .filter(|st| st.accounts.len() > 1)
+                    .map(|oauth| {
+                        let accounts = oauth.accounts.clone();
+                        let active_acct = accounts
+                            .iter()
+                            .find(|a| a.active)
+                            .or_else(|| accounts.first())
+                            .cloned();
+                        let full_label = active_acct
+                            .as_ref()
+                            .map(OpenAiOAuthAccount::display_label)
+                            .unwrap_or_else(|| "ChatGPT 账号".to_string());
+                        let short_label = compact_account_pill_label(&full_label);
+                        let active_plan = active_acct
+                            .as_ref()
+                            .map(|a| {
+                                crate::ui::settings_view::format_openai_plan_label(&a.plan_type)
+                            })
+                            .unwrap_or_default();
+                        let tip = if active_plan.is_empty() {
+                            format!("切换 ChatGPT 订阅账号（当前：{full_label}）")
+                        } else {
+                            format!("切换 ChatGPT 订阅账号（当前：{full_label} · {active_plan}）")
+                        };
+                        let app_acct = cx.weak_entity();
+                        Button::new("chat-openai-account-selector")
+                            .accessibility_id("tuka.chat.openai-account-selector")
+                            .accessibility_label(format!("切换 ChatGPT 账号，当前：{full_label}"))
+                            .tooltip(tip)
+                            .secondary()
+                            .small()
+                            .rounded_full()
+                            .label(short_label)
+                            .dropdown_caret(true)
+                            .disabled(self.openai_oauth_busy || oauth.pending)
+                            .dropdown_menu(move |mut menu, _, _| {
+                                menu = menu
+                                    .check_side(Side::Right)
+                                    .label("ChatGPT 订阅账号")
+                                    .scrollable(true)
+                                    .max_h(px(280.));
+                                for acct in &accounts {
+                                    let acct_id = acct.id.clone();
+                                    let is_active = acct.active;
+                                    let plan = crate::ui::settings_view::format_openai_plan_label(
+                                        &acct.plan_type,
+                                    );
+                                    let mut item_label = acct.display_label();
+                                    if !plan.is_empty() {
+                                        item_label.push_str(&format!(" · {plan}"));
+                                    }
+                                    if acct.needs_reauth {
+                                        item_label.push_str("（需重登）");
+                                    } else if !acct.plan_usage_granted {
+                                        item_label.push_str("（无额度权限）");
+                                    }
+                                    let app = app_acct.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(item_label)
+                                            .checked(is_active)
+                                            .on_click(move |_, window, cx| {
+                                                if !is_active {
+                                                    let _ = app.update(cx, |this, cx| {
+                                                        this.switch_openai_oauth_account(
+                                                            acct_id.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }),
+                                    );
+                                }
+                                let app_add = app_acct.clone();
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new("添加 ChatGPT 账号…")
+                                        .icon(IconName::Plus)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = app_add.update(cx, |this, cx| {
+                                                this.start_openai_oauth(true, None, window, cx);
+                                            });
+                                        }),
+                                );
+                                menu
+                            })
+                            .into_any_element()
+                    })
+            } else {
+                None
+            };
 
         // Antigravity Composer Top Context Strip: Environment · Project Picker · Git Branch
         let project_name = self.active_project_name();
@@ -9149,7 +9446,7 @@ impl TukaApp {
                                         let prewarm_source = fallback.source.clone();
                                         cx.listener(move |this, _, _, cx| {
                                             GlobalState::suppress_text_selection(cx);
-                                            this.prewarm_preview_image(prewarm_source.clone(), cx);
+                                            this.prewarm_preview_image(prewarm_source.clone(), ImageGallerySource::Session, cx);
                                         })
                                     },
                                 )
@@ -9530,7 +9827,8 @@ impl TukaApp {
                                         cx.listener(|this, _, _, cx| this.pick_attachment(cx)),
                                     ),
                             )
-                            .child(model_selector),
+                            .child(model_selector)
+                            .when_some(openai_account_switcher, |row, el| row.child(el)),
                     )
                     .child(bottom_right),
             );
@@ -10867,7 +11165,7 @@ impl TukaApp {
             },
             move |source, cx| {
                 subagent_prewarm_entity.update(cx, |this, cx| {
-                    this.prewarm_preview_image(source, cx);
+                    this.prewarm_preview_image(source, ImageGallerySource::Subagent, cx);
                 });
             },
         );
@@ -11982,14 +12280,17 @@ impl TukaApp {
                         cx.notify();
                     }
                 },
-                |this, window, cx| {
-                    this.start_openai_oauth(window, cx);
+                |this, add_account, account_id, window, cx| {
+                    this.start_openai_oauth(add_account, account_id, window, cx);
+                },
+                |this, account_id, window, cx| {
+                    this.switch_openai_oauth_account(account_id, window, cx);
                 },
                 |this, window, cx| {
                     this.cancel_openai_oauth(window, cx);
                 },
-                |this, window, cx| {
-                    this.logout_openai_oauth(window, cx);
+                |this, account_id, window, cx| {
+                    this.logout_openai_oauth(account_id, window, cx);
                 },
                 |this, enabled, _, cx| {
                     if !this.settings_saving {
@@ -12621,6 +12922,27 @@ fn default_use_openai_oauth(settings: &PublicSettings) -> bool {
     !settings.openai.has_api_key && settings.openai.base_url.trim().is_empty()
 }
 
+fn compact_account_pill_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "ChatGPT".to_string();
+    }
+    if trimmed.chars().count() <= 20 {
+        return trimmed.to_string();
+    }
+    let candidate = trimmed
+        .split_once('@')
+        .map(|(local, _)| local)
+        .filter(|local| !local.is_empty())
+        .unwrap_or(trimmed);
+    if candidate.chars().count() <= 18 {
+        candidate.to_string()
+    } else {
+        let prefix: String = candidate.chars().take(17).collect();
+        format!("{prefix}…")
+    }
+}
+
 fn default_use_google_ai_studio(settings: &PublicSettings) -> bool {
     if settings.use_google_ai_studio {
         return true;
@@ -13243,13 +13565,19 @@ fn seed_event_image_dimensions(event: &crate::api::types::EventView, api: &ApiCl
 }
 
 fn seed_session_image_dimensions(
-    events: &[crate::api::types::EventView],
+    detail: &crate::api::types::SessionDetailResponse,
     vm: &SessionViewModel,
     workspace_root: &str,
     api: &ApiClient,
 ) {
-    for ev in events {
+    for ev in &detail.events {
         seed_event_image_dimensions(ev, api);
+    }
+    for (url, dimensions) in &detail.image_dimensions {
+        record_image_dimensions(
+            &gpui::Resource::Uri(url.clone().into()),
+            (dimensions.width, dimensions.height),
+        );
     }
 
     let items = collect_conversation_images(vm, workspace_root, api, &HashSet::new());

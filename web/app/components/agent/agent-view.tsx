@@ -78,7 +78,11 @@ import { agentImageProxyUrl } from "~/lib/agent-image-proxy";
 import type { ImageProxyUrlBuilder } from "~/lib/agent-image-proxy";
 import {
   downloadTukaAttachment,
+  isImageWithinThumbnailBucket,
   normalizePendingQuestion,
+  prewarmTukaImage,
+  type ImageDimension,
+  type ImageDimensionsMap,
   type TukaPendingQuestion,
 } from "~/lib/tuka-client";
 import type { TukaTarget } from "~/lib/tuka-targets";
@@ -341,6 +345,7 @@ export interface ToolExecutionIndex {
 export interface SessionDetail {
   session: ChatSession | null;
   events: AgentEvent[];
+  imageDimensions?: ImageDimensionsMap;
   running: boolean;
   share: SessionShare | null;
   pendingQuestion: TukaPendingQuestion | null;
@@ -374,6 +379,7 @@ export const DRAFT_KEY_PREFIX = "draft:";
 
 export interface ConversationView {
   events: AgentEvent[];
+  imageDimensions?: ImageDimensionsMap;
   running: boolean;
   shareUrl: string | null;
   error: string | null;
@@ -745,9 +751,22 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
     [];
   const shareRecord = asRecord(root?.share ?? data?.share);
   const shareToken = firstString(shareRecord, ["token"]);
+  const rawDimensions = asRecord(root?.imageDimensions ?? data?.imageDimensions);
+  const imageDimensions = rawDimensions
+    ? Object.fromEntries(Object.entries(rawDimensions).flatMap(([url, value]) => {
+        const dim = asRecord(value);
+        const width = dim?.width;
+        const height = dim?.height;
+        return typeof width === "number" && Number.isFinite(width) && width > 0 &&
+          typeof height === "number" && Number.isFinite(height) && height > 0
+          ? [[url, { width, height }] as const]
+          : [];
+      }))
+    : undefined;
 
   return {
     session,
+    imageDimensions,
     running: root?.running === true || data?.running === true,
     share: shareToken
       ? {
@@ -1911,15 +1930,21 @@ export const ImageProxyContext =
 export const TukaAssetContext = createContext<{
   target: TukaTarget | null;
   sessionId: string | null;
+  imageDimensions?: ImageDimensionsMap;
 }>({ target: null, sessionId: null });
 
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
   const proxyUrl = useContext(ImageProxyContext);
-  const { target, sessionId } = useContext(TukaAssetContext);
+  const { target, sessionId, imageDimensions } = useContext(TukaAssetContext);
   const [failed, setFailed] = useState(false);
   const [viewing, setViewing] = useState(false);
   const label = alt?.trim() || "图片";
   const rawSrc = src ?? "";
+  const dims = imageDimensions?.[rawSrc];
+  const placeholderStyle = dims
+    ? { width: dims.width, maxWidth: "100%", height: "auto", aspectRatio: `${dims.width} / ${dims.height}` }
+    : undefined;
+  const imgStyle = dims ? { height: "auto" } : undefined;
   const tukaResolved = useResolvedTukaImageSrc(
     target ? rawSrc : undefined,
     target,
@@ -1956,6 +1981,9 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
     );
   }
   if (!displaySrc) {
+    if (placeholderStyle) {
+      return <span className="agent-markdown-image" style={placeholderStyle} role="status" aria-label={`图片加载中：${label}`} />;
+    }
     return (
       <span className="agent-markdown-image-note" role="status">
         [图片加载中：{label}]
@@ -1967,6 +1995,11 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
       <button
         type="button"
         className="agent-markdown-image-button"
+        onPointerDown={(event) => {
+          if (event.button === 0 && target && !isImageWithinThumbnailBucket(dims)) {
+            prewarmTukaImage(rawSrc, target, { sessionId, original: true });
+          }
+        }}
         onClick={() => setViewing(true)}
         aria-label={`放大查看 ${label}`}
         title={label}
@@ -1975,6 +2008,9 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
           className="agent-markdown-image"
           src={displaySrc}
           alt={label}
+          width={dims?.width}
+          height={dims?.height}
+          style={imgStyle}
           loading="lazy"
           decoding="async"
           referrerPolicy="no-referrer"
@@ -2827,6 +2863,65 @@ export const IMAGE_VIEWER_MAX_SCALE = 4;
 export const IMAGE_VIEWER_SCALE_STEP = 0.25;
 const IMAGE_VIEWER_PAN_CLICK_THRESHOLD = 6;
 
+function ImageViewerImage({
+  image,
+  target,
+  sessionId,
+  dims,
+  transform,
+}: {
+  image: ViewedImageSelection["images"][number];
+  target: TukaTarget | null;
+  sessionId: string | null;
+  dims?: ImageDimension;
+  transform: string;
+}) {
+  const reuseThumbnail = isImageWithinThumbnailBucket(dims);
+  const { src, error } = useResolvedTukaImageSrc(image.src, target, {
+    sessionId,
+    thumbnailWidth: 960,
+    original: !reuseThumbnail,
+  });
+  const [imageLoaded, setImageLoaded] = useState(false);
+  const [imageFailed, setImageFailed] = useState(false);
+  const [showSpinner, setShowSpinner] = useState(false);
+  const failed = error || imageFailed;
+
+  useEffect(() => {
+    if (reuseThumbnail || imageLoaded || failed) return;
+    const timer = window.setTimeout(() => setShowSpinner(true), 200);
+    return () => window.clearTimeout(timer);
+  }, [reuseThumbnail, imageLoaded, failed]);
+
+  return (
+    <>
+      {src && !failed && (
+        <img
+          className="agent-image-viewer-image"
+          src={src}
+          alt={image.alt}
+          width={dims?.width}
+          height={dims?.height}
+          draggable={false}
+          onLoad={() => setImageLoaded(true)}
+          onError={() => setImageFailed(true)}
+          style={{
+            transform,
+            height: dims ? "auto" : undefined,
+            aspectRatio: dims ? `${dims.width} / ${dims.height}` : undefined,
+            visibility: imageLoaded || reuseThumbnail ? undefined : "hidden",
+            color: imageLoaded ? undefined : "transparent",
+          }}
+        />
+      )}
+      {failed && <span className="agent-image-viewer-status" role="status">图片加载失败</span>}
+      {!imageLoaded && !failed && showSpinner && (
+        <span className="agent-image-viewer-spinner" role="status" aria-label="正在加载原图" />
+      )}
+    </>
+  );
+}
+
 export function ImageViewer({
   selection,
   onClose,
@@ -2847,17 +2942,9 @@ export function ImageViewer({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef({ pointerId: -1, x: 0, y: 0, originX: 0, originY: 0 });
   const suppressStageClickRef = useRef(false);
-  const { target: viewerTarget, sessionId: viewerSessionId } =
+  const { target: viewerTarget, sessionId: viewerSessionId, imageDimensions } =
     useContext(TukaAssetContext);
   const image = selection.images[imageIndex] ?? selection.images[0];
-  const resolvedViewerImage = useResolvedTukaImageSrc(
-    viewerTarget && image ? image.src : undefined,
-    viewerTarget,
-    { sessionId: viewerSessionId, original: true }
-  );
-  const viewerSrc = viewerTarget
-    ? resolvedViewerImage.src ?? ""
-    : image?.src ?? "";
   const hasPrevious = imageIndex > 0;
   const hasNext = imageIndex < selection.images.length - 1;
 
@@ -3127,14 +3214,13 @@ export function ImageViewer({
         onPointerCancel={stopDragging}
         aria-label="图片查看区域，可使用滚轮缩放，放大后拖动"
       >
-        <img
-          className="agent-image-viewer-image"
-          src={viewerSrc}
-          alt={image.alt}
-          draggable={false}
-          style={{
-            transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
-          }}
+        <ImageViewerImage
+          key={JSON.stringify([viewerTarget?.id, viewerSessionId, imageIndex, image.src])}
+          image={image}
+          target={viewerTarget}
+          sessionId={viewerSessionId}
+          dims={imageDimensions?.[image.src]}
+          transform={`translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`}
         />
       </div>
       <p className="agent-image-viewer-hint">
