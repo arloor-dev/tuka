@@ -11,9 +11,9 @@ use crate::ui::a11y::{
     is_activation_key, named_id,
 };
 use crate::ui::chat_view::{
-    ChatEmptyStateContext, ChatTimelineCallbacks, ReplyUsage, abbreviate_home, format_short_url,
-    render_chat_timeline, render_empty_workbench, render_usage_inline, split_filename_dir,
-    toggle_activity_override,
+    ChatEmptyStateContext, ChatTimelineCallbacks, ReplyUsage, SubagentLiveStats, abbreviate_home,
+    format_short_url, normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench,
+    render_usage_inline, split_filename_dir, toggle_activity_override,
 };
 use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
@@ -8655,6 +8655,31 @@ impl TukaApp {
                     })
                 })
                 .collect(),
+            subagent_live_stats: self
+                .agent_steps
+                .iter()
+                .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
+                .map(|((_, inv, call), steps)| {
+                    let screenshot_paths = steps
+                        .values()
+                        .filter(|entry| is_screenshot_step(&entry.action))
+                        .filter_map(|entry| {
+                            entry
+                                .screenshot_path
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .collect();
+                    (
+                        (inv.clone(), call.clone()),
+                        SubagentLiveStats {
+                            steps_count: steps.len() as u64,
+                            screenshot_paths,
+                        },
+                    )
+                })
+                .collect(),
             subagent_usage: self
                 .agent_usage
                 .iter()
@@ -10660,9 +10685,49 @@ impl TukaApp {
             .as_ref()
             .and_then(|r| r.get("steps"))
             .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0)
             .or_else(|| {
                 (!resolved_steps.is_empty()).then_some(resolved_steps.len() as u64)
             });
+        let screenshot_paths: Vec<PathBuf> = tc
+            .result
+            .as_ref()
+            .and_then(|r| r.get("screenshots"))
+            .and_then(|v| v.as_array())
+            .map(|shots| {
+                shots
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let step_screenshots: Vec<(u64, String, PathBuf)> = resolved_steps
+            .iter()
+            .filter_map(|(n, step)| {
+                if !is_screenshot_step(&step.action) {
+                    return None;
+                }
+                let path = step.screenshot_path.as_ref()?;
+                path.exists()
+                    .then(|| (*n, step.action.clone(), path.clone()))
+            })
+            .collect();
+        let inline_shot_keys: HashSet<String> = step_screenshots
+            .iter()
+            .map(|(_, _, p)| normalize_screenshot_path_key(&p.to_string_lossy()))
+            .collect();
+        let mut seen_remaining_keys: HashSet<String> = HashSet::new();
+        let remaining_screenshot_paths: Vec<PathBuf> = screenshot_paths
+            .iter()
+            .filter(|p| {
+                let key = normalize_screenshot_path_key(&p.to_string_lossy());
+                !inline_shot_keys.contains(&key) && seen_remaining_keys.insert(key)
+            })
+            .cloned()
+            .collect();
+        let total_screenshot_count = step_screenshots.len() + remaining_screenshot_paths.len();
 
         let is_partial = tc
             .result
@@ -10744,9 +10809,11 @@ impl TukaApp {
             "浏览器子代理"
         };
         let mut header_left = h_flex()
+            .flex_1()
             .items_center()
             .gap_2()
             .min_w_0()
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
@@ -10760,14 +10827,17 @@ impl TukaApp {
             )
             .child(
                 a11y_heading("agent-detail", 2, agent_title)
+                    .min_w_0()
+                    .truncate()
                     .text_sm()
                     .font_semibold(),
             )
-            .child(status_badge);
+            .child(div().flex_shrink_0().child(status_badge));
 
         if let Some(count) = steps_count.filter(|c| *c > 0) {
             header_left = header_left.child(
                 div()
+                    .flex_shrink_0()
                     .px_1p5()
                     .py_px()
                     .rounded_sm()
@@ -10775,6 +10845,24 @@ impl TukaApp {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(format!("{count} 步")),
+            );
+        }
+        if total_screenshot_count > 0 {
+            header_left = header_left.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_sm()
+                    .bg(theme.primary.opacity(if self.is_dark { 0.16 } else { 0.10 }))
+                    .border_1()
+                    .border_color(theme.primary.opacity(if self.is_dark { 0.30 } else { 0.22 }))
+                    .text_xs()
+                    .text_color(theme.primary)
+                    .child(Icon::new(IconName::Image).xsmall().text_color(theme.primary))
+                    .child(format!("{total_screenshot_count} 张截图")),
             );
         }
 
@@ -11093,20 +11181,6 @@ impl TukaApp {
         }
 
         let agent_prefix = format!("agent:{}:{}", tc.invocation_id, tc.call_id);
-        let screenshot_paths: Vec<PathBuf> = tc
-            .result
-            .as_ref()
-            .and_then(|r| r.get("screenshots"))
-            .and_then(|v| v.as_array())
-            .map(|shots| {
-                shots
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .map(PathBuf::from)
-                    .filter(|p| p.exists())
-                    .collect()
-            })
-            .unwrap_or_default();
 
         let summary_pair = tc.result.as_ref().and_then(|result| {
             if result.get("error").is_none() {
@@ -11122,25 +11196,6 @@ impl TukaApp {
                 None
             }
         });
-
-        let step_screenshots: Vec<(u64, String, PathBuf)> = resolved_steps
-            .iter()
-            .filter_map(|(n, step)| {
-                if !is_screenshot_step(&step.action) {
-                    return None;
-                }
-                let path = step.screenshot_path.as_ref()?;
-                path.exists()
-                    .then(|| (*n, step.action.clone(), path.clone()))
-            })
-            .collect();
-        let inline_shot_paths: HashSet<&PathBuf> =
-            step_screenshots.iter().map(|(_, _, p)| p).collect();
-        let remaining_screenshot_paths: Vec<PathBuf> = screenshot_paths
-            .iter()
-            .filter(|p| !inline_shot_paths.contains(p))
-            .cloned()
-            .collect();
 
         let subagent_gallery = collect_subagent_images_with_steps(
             &agent_prefix,

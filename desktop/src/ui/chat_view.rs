@@ -37,8 +37,15 @@ pub struct ChatEmptyStateContext {
     pub dismissed_suggestions: HashSet<usize>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentLiveStats {
+    pub steps_count: u64,
+    pub screenshot_paths: Vec<String>,
+}
+
 pub struct ChatTimelineCallbacks {
     pub latest_steps: std::collections::HashMap<(String, String), String>,
+    pub subagent_live_stats: std::collections::HashMap<(String, String), SubagentLiveStats>,
     pub subagent_usage: std::collections::HashMap<(String, String), ReplyUsage>,
     pub selected_agent: Option<(String, String)>,
     pub running: bool,
@@ -2717,6 +2724,123 @@ fn tool_status_spoken(tc: &ToolCallItem, is_error: bool) -> &'static str {
     }
 }
 
+pub(crate) fn normalize_screenshot_path_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            &rest[1..]
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    };
+    without_scheme.replace('\\', "/").to_lowercase()
+}
+
+fn is_subagent_screenshot_step(action: &str) -> bool {
+    let trimmed = action.trim();
+    trimmed.eq_ignore_ascii_case("screenshot") || trimmed.eq_ignore_ascii_case("capture")
+}
+
+fn resolve_subagent_card_counts(
+    tc: &ToolCallItem,
+    live: Option<&SubagentLiveStats>,
+) -> (Option<u64>, usize) {
+    let mut merged_step_numbers: HashSet<u64> = HashSet::new();
+    let mut screenshot_keys: HashSet<String> = HashSet::new();
+
+    if let Some(live) = live {
+        for path in &live.screenshot_paths {
+            let key = normalize_screenshot_path_key(path);
+            if !key.is_empty() {
+                screenshot_keys.insert(key);
+            }
+        }
+    }
+
+    if let Some(res) = tc.result.as_ref() {
+        if let Some(records) = res.get("step_records").and_then(|v| v.as_array()) {
+            for rec in records {
+                let Some(step) = rec.get("step").and_then(|v| v.as_u64()).filter(|n| *n > 0) else {
+                    continue;
+                };
+                let action = rec
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if action.is_empty() {
+                    continue;
+                }
+                merged_step_numbers.insert(step);
+                if is_subagent_screenshot_step(action)
+                    && let Some(path) = rec
+                        .get("screenshot_path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    screenshot_keys.insert(normalize_screenshot_path_key(path));
+                }
+            }
+        }
+
+        if let Some(details) = res.get("screenshot_details").and_then(|v| v.as_array()) {
+            for item in details {
+                let kind = item
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if kind.eq_ignore_ascii_case("crop") {
+                    continue;
+                }
+                let Some(step) = item.get("step").and_then(|v| v.as_u64()).filter(|n| *n > 0) else {
+                    continue;
+                };
+                let Some(path) = item
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                merged_step_numbers.insert(step);
+                screenshot_keys.insert(normalize_screenshot_path_key(path));
+            }
+        }
+
+        if let Some(shots) = res.get("screenshots").and_then(|v| v.as_array()) {
+            for shot in shots.iter().filter_map(|v| v.as_str()) {
+                let key = normalize_screenshot_path_key(shot);
+                if !key.is_empty() {
+                    screenshot_keys.insert(key);
+                }
+            }
+        }
+    }
+
+    let steps_from_res = tc
+        .result
+        .as_ref()
+        .and_then(|r| r.get("steps"))
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0);
+    let live_steps_count = live.map(|s| s.steps_count).unwrap_or(0);
+    let fallback_steps = (merged_step_numbers.len() as u64).max(live_steps_count);
+    let steps_count = steps_from_res.or_else(|| (fallback_steps > 0).then_some(fallback_steps));
+
+    (steps_count, screenshot_keys.len())
+}
+
 fn render_subagent_card(
     a11y_key: &str,
     tc: &ToolCallItem,
@@ -2777,11 +2901,10 @@ fn render_subagent_card(
         "浏览器自动化任务"
     };
 
-    let steps_count = tc
-        .result
-        .as_ref()
-        .and_then(|r| r.get("steps"))
-        .and_then(|v| v.as_u64());
+    let live_stats = callbacks
+        .subagent_live_stats
+        .get(&(tc.invocation_id.clone(), tc.call_id.clone()));
+    let (steps_count, screenshot_count) = resolve_subagent_card_counts(tc, live_stats);
     let browser_name = res_str(tc, "browser");
     let page_title = res_str(tc, "page_title");
     let current_url = res_str(tc, "current_url");
@@ -2932,21 +3055,6 @@ fn render_subagent_card(
             render_usage_inline(format!("{a11y_key}:usage"), usage, false, false, cx),
         ));
     }
-    if let Some(count) = steps_count {
-        header_right = header_right.child(
-            div()
-                .flex_shrink_0()
-                .px_1p5()
-                .py_px()
-                .rounded_full()
-                .bg(theme.muted)
-                .border_1()
-                .border_color(card_border)
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!("{count} 步")),
-        );
-    }
     header_right = header_right
         .child(status_pill)
         .child(
@@ -3026,13 +3134,51 @@ fn render_subagent_card(
                 .child(body_preview.to_owned()),
         );
 
+    let append_count_pills = |mut meta: gpui::Div| {
+        if let Some(count) = steps_count {
+            meta = meta.child(
+                div()
+                    .px_1p5()
+                    .py_px()
+                    .rounded(px(5.))
+                    .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                    .border_1()
+                    .border_color(card_border)
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{count} 步")),
+            );
+        }
+        if screenshot_count > 0 {
+            meta = meta.child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_px()
+                    .rounded(px(5.))
+                    .bg(theme.primary.opacity(if is_dark { 0.16 } else { 0.10 }))
+                    .border_1()
+                    .border_color(theme.primary.opacity(if is_dark { 0.30 } else { 0.22 }))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme.primary)
+                    .child(Icon::new(IconName::Image).xsmall().text_color(theme.primary))
+                    .child(format!("{screenshot_count} 张截图")),
+            );
+        }
+        meta
+    };
+
     if is_computer {
         let has_computer_meta =
             !platform_name.is_empty() || !target_app.is_empty() || !target_title.is_empty();
-        if has_computer_meta {
+        if has_computer_meta || steps_count.is_some() || screenshot_count > 0 {
             let mut meta = h_flex()
                 .w_full()
                 .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .gap_1p5()
                 .pt_0p5()
@@ -3058,6 +3204,7 @@ fn render_subagent_card(
                         .child(label.to_owned()),
                 );
             }
+            meta = append_count_pills(meta);
             if !target_app.is_empty() {
                 meta = meta.child(
                     div()
@@ -3088,20 +3235,24 @@ fn render_subagent_card(
     } else {
         let has_page_meta =
             !browser_name.is_empty() || !page_title.is_empty() || !short_url.is_empty();
-        if has_page_meta {
+        if has_page_meta || steps_count.is_some() || screenshot_count > 0 {
             let mut meta = h_flex()
                 .w_full()
                 .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .gap_1p5()
                 .pt_0p5()
                 .text_xs()
                 .text_color(theme.muted_foreground);
-            meta = meta.child(
-                Icon::new(IconName::ExternalLink)
-                    .xsmall()
-                    .text_color(theme.muted_foreground),
-            );
+            if has_page_meta {
+                meta = meta.child(
+                    Icon::new(IconName::ExternalLink)
+                        .xsmall()
+                        .flex_shrink_0()
+                        .text_color(theme.muted_foreground),
+                );
+            }
             if !browser_name.is_empty() {
                 let lower = browser_name.to_ascii_lowercase();
                 let label = match lower.as_str() {
@@ -3123,6 +3274,7 @@ fn render_subagent_card(
                         .child(label.to_owned()),
                 );
             }
+            meta = append_count_pills(meta);
             if !page_title.is_empty() {
                 meta = meta.child(
                     div()
@@ -5938,5 +6090,77 @@ mod tests {
         let standalone_items = timeline_items(&standalone_vm.turns, false);
         let standalone_continuations = activity_continuation_starts(&standalone_items);
         assert!(standalone_continuations.is_empty());
+    }
+
+    #[test]
+    fn resolves_subagent_card_steps_and_deduped_screenshot_counts() {
+        use serde_json::json;
+
+        assert_eq!(
+            normalize_screenshot_path_key(
+                " file:///C:\\Users\\Arloor\\tuka\\browser-runs\\s1\\r1\\screenshots\\shot-1.PNG "
+            ),
+            "c:/users/arloor/tuka/browser-runs/s1/r1/screenshots/shot-1.png"
+        );
+
+        let running_tc = ToolCallItem {
+            invocation_id: "inv1".into(),
+            call_id: "call1".into(),
+            name: "browser_agent".into(),
+            args: Some(json!({ "task": "check kafka" })),
+            result: None,
+            completed: false,
+        };
+        let live = SubagentLiveStats {
+            steps_count: 5,
+            screenshot_paths: vec![
+                r"C:\runs\browser-runs\s1\r1\screenshots\shot-1.png".into(),
+                "C:/runs/browser-runs/s1/r1/screenshots/shot-1.png".into(),
+                r"C:\runs\browser-runs\s1\r1\screenshots\shot-2.png".into(),
+            ],
+        };
+        assert_eq!(resolve_subagent_card_counts(&running_tc, Some(&live)), (Some(5), 2));
+
+        let completed_tc = ToolCallItem {
+            invocation_id: "inv1".into(),
+            call_id: "call1".into(),
+            name: "browser_agent".into(),
+            args: Some(json!({ "task": "check kafka" })),
+            result: Some(json!({
+                "steps": 32,
+                "step_records": [
+                    { "step": 1, "action": "screenshot", "screenshot_path": "C:/runs/browser-runs/s1/r1/screenshots/shot-1.png" },
+                    { "step": 2, "action": "click" },
+                    { "step": 3, "action": "capture", "screenshot_path": "C:\\runs\\browser-runs\\s1\\r1\\screenshots\\shot-2.png" }
+                ],
+                "screenshot_details": [
+                    { "step": 1, "kind": "full", "path": "C:/runs/browser-runs/s1/r1/screenshots/shot-1.png" },
+                    { "step": 3, "kind": "crop", "path": "C:/runs/browser-runs/s1/r1/screenshots/crop-3.png" }
+                ],
+                "screenshots": [
+                    "C:\\runs\\browser-runs\\s1\\r1\\screenshots\\shot-1.png",
+                    "C:/runs/browser-runs/s1/r1/screenshots/shot-2.png",
+                    "C:/runs/browser-runs/s1/r1/screenshots/crop-3.png"
+                ]
+            })),
+            completed: true,
+        };
+        assert_eq!(resolve_subagent_card_counts(&completed_tc, Some(&live)), (Some(32), 3));
+        assert_eq!(resolve_subagent_card_counts(&completed_tc, None), (Some(32), 3));
+
+        let legacy_tc = ToolCallItem {
+            invocation_id: "inv2".into(),
+            call_id: "call2".into(),
+            name: "computer_agent".into(),
+            args: None,
+            result: Some(json!({
+                "screenshots": [
+                    "/tmp/computer-runs/s1/r2/screenshots/shot-1.png",
+                    "/tmp/computer-runs/s1/r2/screenshots/shot-2.png"
+                ]
+            })),
+            completed: true,
+        };
+        assert_eq!(resolve_subagent_card_counts(&legacy_tc, None), (None, 2));
     }
 }
