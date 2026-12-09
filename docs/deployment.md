@@ -46,7 +46,7 @@ flowchart LR
      --buildkitd-flags '--allow-insecure-entitlement=network.host'
    ```
 
-3. **Registry 缓存命名固定**：`--cache-from type=registry,ref=<image>-buildcache` 与 `--cache-to type=registry,ref=<image>-buildcache,mode=max`。
+3. **Registry 缓存命名固定**：`--cache-from type=registry,ref=<image>-buildcache` 与 `--cache-to type=registry,ref=<image>-buildcache,mode=max`（云端 `tukad` 使用 BuildKit `--mount=type=cache` 持久化 Go 模块与编译缓存，默认 `CACHE_MODE=min` 以避免反复上传 builder 中间层，按需可传 `CACHE_MODE=max` 或 `PULL=1`）。
 
 ---
 

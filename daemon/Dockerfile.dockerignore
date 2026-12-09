@@ -1,0 +1,13 @@
+# Exclude unrelated monorepo directories when building from repo root.
+*
+
+# Allow daemon sources while excluding local binaries, tests, and Dockerfile metadata.
+!daemon/
+daemon/tukad
+daemon/tukad.exe
+daemon/**/*_test.go
+daemon/Dockerfile
+daemon/Dockerfile.dockerignore
+
+# Allow builtin skills bundled into the headless runtime image.
+!builtin-skills/
