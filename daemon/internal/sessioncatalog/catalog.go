@@ -73,6 +73,23 @@ type Page struct {
 	HasMore bool
 }
 
+// IdleCandidate identifies one non-archived, non-empty session whose latest
+// conversational activity falls inside an idle compaction window.
+type IdleCandidate struct {
+	UserID     string
+	SessionID  string
+	Model      string
+	Source     string
+	ActivityAt time.Time
+}
+
+// IdleCursor marks the last candidate in a page ordered newest first.
+type IdleCursor struct {
+	ActivityAt time.Time
+	UserID     string
+	SessionID  string
+}
+
 // Store implements the product-level pagination missing from ADK's generic
 // SessionService. Desktop navigation flags are independent of chat history.
 type Store struct {
@@ -234,4 +251,65 @@ func (s *Store) List(ctx context.Context, query Query) (Page, error) {
 		}
 	}
 	return Page{Items: items, HasMore: hasMore}, nil
+}
+
+// ListIdleCandidates returns non-archived, non-empty sessions for appName
+// whose conversation activity timestamp falls within [minActivityAt, maxActivityAt],
+// ordered newest-first so recently idle sessions (closest to prompt-cache expiry)
+// are processed first.
+func (s *Store) ListIdleCandidates(ctx context.Context, appName string, minActivityAt, maxActivityAt time.Time, after *IdleCursor, limit int) ([]IdleCandidate, error) {
+	if strings.TrimSpace(appName) == "" {
+		return nil, fmt.Errorf("app name is required")
+	}
+	if limit <= 0 {
+		return nil, fmt.Errorf("limit must be positive")
+	}
+	if maxActivityAt.Before(minActivityAt) {
+		return nil, nil
+	}
+	const modelExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(s.state, '$.modelProvider') AS TEXT)), ''), '')`
+	const sourceExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(s.state, '$.source') AS TEXT)), ''), '')`
+	const sessionActivityExpr = `COALESCE(
+		CAST(json_extract(s.state, '$.` + ActivityTimeStateKey + `') AS INTEGER),
+		CAST(strftime('%s', s.update_time) AS INTEGER) * 1000 + CAST(substr(strftime('%f', s.update_time), 4, 3) AS INTEGER)
+	)`
+	statement := `SELECT s.user_id, s.id, ` + modelExpression + ` AS model, ` + sourceExpression + ` AS source, ` + sessionActivityExpr + ` AS activity_time
+		FROM sessions s
+		LEFT JOIN session_navigation n ON n.app_name = s.app_name AND n.user_id = s.user_id AND n.id = s.id
+		WHERE s.app_name = ?
+			AND COALESCE(n.archived, 0) = 0
+			AND ` + sourceExpression + ` <> 'schedule'
+			AND ` + sessionActivityExpr + ` >= ?
+			AND ` + sessionActivityExpr + ` <= ?
+			AND EXISTS (
+				SELECT 1 FROM events e
+				WHERE e.app_name = s.app_name
+					AND e.user_id = s.user_id
+					AND e.session_id = s.id
+			)`
+	args := []any{appName, minActivityAt.UnixMilli(), maxActivityAt.UnixMilli()}
+	if after != nil {
+		statement += ` AND (` + sessionActivityExpr + `, s.user_id, s.id) < (?, ?, ?)`
+		args = append(args, after.ActivityAt.UnixMilli(), after.UserID, after.SessionID)
+	}
+	statement += ` ORDER BY activity_time DESC, s.user_id DESC, s.id DESC LIMIT ?`
+	rows, err := s.db.QueryContext(ctx, statement, append(args, limit)...)
+	if err != nil {
+		return nil, fmt.Errorf("query idle compaction candidates: %w", err)
+	}
+	defer rows.Close()
+	candidates := make([]IdleCandidate, 0, min(limit, 32))
+	for rows.Next() {
+		var item IdleCandidate
+		var activityMillis int64
+		if err := rows.Scan(&item.UserID, &item.SessionID, &item.Model, &item.Source, &activityMillis); err != nil {
+			return nil, fmt.Errorf("scan idle compaction candidate: %w", err)
+		}
+		item.ActivityAt = time.UnixMilli(activityMillis).UTC()
+		candidates = append(candidates, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate idle compaction candidates: %w", err)
+	}
+	return candidates, nil
 }

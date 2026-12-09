@@ -64,6 +64,40 @@ func TestProjectStoredCompactionAndDeduplicateRepair(t *testing.T) {
 	}
 }
 
+func TestProjectStoredIdleCompactionMetadata(t *testing.T) {
+	p := newProjector()
+	ev := session.NewEvent(t.Context(), "idle-compact-1")
+	ev.ID = "ev-idle-1"
+	ev.Author = "user"
+	ev.Actions.Compaction = &session.EventCompaction{
+		StartTimestamp:   time.Unix(100, 0).UTC(),
+		EndTimestamp:     time.Unix(200, 0).UTC(),
+		CompactedContent: genai.NewContentFromText("## Handoff\nIdle summary", genai.RoleModel),
+	}
+	ev.CustomMetadata = map[string]any{
+		contracts.CompactionRecordMetadataKey: map[string]any{
+			"trigger":       contracts.CompactionTriggerIdle,
+			"budget_before": 248500,
+			"budget_after":  14500,
+			"event_count":   18,
+		},
+	}
+	view := p.project(ev)
+	if view.Author != "system" || view.Partial || len(view.Parts) != 1 {
+		t.Fatalf("unexpected idle compaction view: %+v", view)
+	}
+	details, ok := view.Parts[0].Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected result map on idle compaction part, got %#v", view.Parts[0].Result)
+	}
+	if details["trigger"] != contracts.CompactionTriggerIdle ||
+		details["budgetBefore"] != 248500 ||
+		details["budgetAfter"] != 14500 ||
+		details["eventCount"] != 18 {
+		t.Fatalf("unexpected idle compaction details: %#v", details)
+	}
+}
+
 func TestProjectLiveCompactionLifecycle(t *testing.T) {
 	p := newProjector()
 	start := session.NewEvent(t.Context(), "inv-1")

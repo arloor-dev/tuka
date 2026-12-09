@@ -1690,3 +1690,38 @@ func TestPromptInputDoesNotTokenizeEncryptedReplay(t *testing.T) {
 		previous = est
 	}
 }
+
+func TestJSONResponseFormatRespectsProviderProfile(t *testing.T) {
+	for _, profile := range []ProviderProfile{openAIProfile(), OpenAIOAuthProfile(), DeepSeekProfile(), GrokProfile()} {
+		t.Run(profile.DisplayName+"/"+profile.ID+fmt.Sprint(profile.ForceStoreFalse), func(t *testing.T) {
+			b := mustBackend(t, Config{APIKey: func(context.Context) (string, error) { return "fixture", nil }, Profile: &profile})
+			for _, mime := range []string{"application/json", ""} {
+				wire, err := b.toWireRequest(tukemodel.Request{
+					Model: "fixture", Messages: []tukemodel.Message{{Role: "user", Content: "Return JSON"}}, ResponseMIMEType: mime,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := marshalStreamingRequest(wire)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var body struct {
+					Text struct {
+						Format struct{ Type string }
+					}
+				}
+				if err := json.Unmarshal(raw, &body); err != nil {
+					t.Fatal(err)
+				}
+				want := ""
+				if profile.ID == "openai" && !profile.ForceStoreFalse && mime != "" {
+					want = "json_object"
+				}
+				if body.Text.Format.Type != want {
+					t.Fatalf("MIME=%q format=%q want=%q", mime, body.Text.Format.Type, want)
+				}
+			}
+		})
+	}
+}

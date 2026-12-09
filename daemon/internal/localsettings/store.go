@@ -61,8 +61,29 @@ type FeishuConfig struct {
 
 // MemoryConfig configures local Markdown long-term memory.
 type MemoryConfig struct {
-	Enabled bool   `json:"enabled"`
-	Model   string `json:"model,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	Model       string `json:"model,omitempty"`
+	IdleSeconds int    `json:"idleSeconds,omitempty"`
+}
+
+type MemoryUpdateRequest struct {
+	Enabled     *bool   `json:"enabled,omitempty"`
+	Model       *string `json:"model,omitempty"`
+	IdleSeconds *int    `json:"idleSeconds,omitempty"`
+}
+
+const (
+	DefaultMemoryIdleSeconds = 60
+	MinMemoryIdleSeconds     = 15
+	MaxMemoryIdleSeconds     = 3600
+)
+
+// NormalizeMemoryIdleSeconds applies the default and supported delay range.
+func NormalizeMemoryIdleSeconds(seconds int) int {
+	if seconds <= 0 {
+		return DefaultMemoryIdleSeconds
+	}
+	return min(MaxMemoryIdleSeconds, max(MinMemoryIdleSeconds, seconds))
 }
 
 // TelemetryConfig configures optional APMPlus OTLP export.
@@ -73,10 +94,63 @@ type TelemetryConfig struct {
 	TraceContent *bool  `json:"traceContent,omitempty"`
 }
 
-// ContextConfig configures ADK tail-retention context compaction.
+// ContextConfig configures ADK tail-retention and background idle context compaction.
 type ContextConfig struct {
-	TriggerRatio       float64 `json:"triggerRatio,omitempty"`
-	EventRetentionSize int     `json:"eventRetentionSize,omitempty"`
+	TriggerRatio            float64 `json:"triggerRatio,omitempty"`
+	EventRetentionSize      int     `json:"eventRetentionSize,omitempty"`
+	IdleCompactionEnabled   bool    `json:"idleCompactionEnabled,omitempty"`
+	IdleCompactionMinutes   int     `json:"idleCompactionMinutes,omitempty"`
+	IdleCompactionMinTokens int     `json:"idleCompactionMinTokens,omitempty"`
+}
+
+const (
+	DefaultIdleCompactionMinutes   = 20
+	MinIdleCompactionMinutes       = 1
+	MaxIdleCompactionMinutes       = 1440
+	DefaultIdleCompactionMinTokens = 50_000
+	MinIdleCompactionMinTokens     = 5_000
+	MaxIdleCompactionMinTokens     = 500_000
+)
+
+// NormalizeIdleCompactionMinutes clamps configured idle compaction delay minutes
+// into the supported range, falling back to DefaultIdleCompactionMinutes when unset.
+func NormalizeIdleCompactionMinutes(minutes int) int {
+	if minutes <= 0 {
+		return DefaultIdleCompactionMinutes
+	}
+	if minutes < MinIdleCompactionMinutes {
+		return MinIdleCompactionMinutes
+	}
+	if minutes > MaxIdleCompactionMinutes {
+		return MaxIdleCompactionMinutes
+	}
+	return minutes
+}
+
+// NormalizeIdleCompactionMinTokens clamps configured minimum context tokens
+// into the supported range, falling back to DefaultIdleCompactionMinTokens when unset.
+func NormalizeIdleCompactionMinTokens(tokens int) int {
+	if tokens <= 0 {
+		return DefaultIdleCompactionMinTokens
+	}
+	if tokens < MinIdleCompactionMinTokens {
+		return MinIdleCompactionMinTokens
+	}
+	if tokens > MaxIdleCompactionMinTokens {
+		return MaxIdleCompactionMinTokens
+	}
+	return tokens
+}
+
+// ContextUpdateRequest updates context compaction settings via PUT /api/chat/settings.
+// Only TriggerRatio and EventRetentionSize require a daemon restart; idle compaction
+// settings apply immediately at runtime.
+type ContextUpdateRequest struct {
+	TriggerRatio            *float64 `json:"triggerRatio,omitempty"`
+	EventRetentionSize      *int     `json:"eventRetentionSize,omitempty"`
+	IdleCompactionEnabled   *bool    `json:"idleCompactionEnabled,omitempty"`
+	IdleCompactionMinutes   *int     `json:"idleCompactionMinutes,omitempty"`
+	IdleCompactionMinTokens *int     `json:"idleCompactionMinTokens,omitempty"`
 }
 
 // RemoteAccessConfig configures optional remote Web/Android access to tukad.
@@ -182,8 +256,8 @@ type UpdateRequest struct {
 	Grok         *ProviderUpdateRequest `json:"grok,omitempty"`
 	Gemini       *ProviderUpdateRequest `json:"gemini,omitempty"`
 	Feishu       *FeishuUpdateRequest   `json:"feishu,omitempty"`
-	Memory       *MemoryConfig              `json:"memory,omitempty"`
-	Context      *ContextConfig             `json:"context,omitempty"`
+	Memory       *MemoryUpdateRequest       `json:"memory,omitempty"`
+	Context      *ContextUpdateRequest      `json:"context,omitempty"`
 	RemoteAccess *RemoteAccessUpdateRequest `json:"remoteAccess,omitempty"`
 
 	GoogleAIStudio    *ProviderUpdateRequest `json:"googleAiStudio,omitempty"`
@@ -377,6 +451,11 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	}
 	deepSeek := redactProvider(cfg.DeepSeek)
 	deepSeek.Model = deepseek.DefaultModel
+	contextView := cfg.Context
+	contextView.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(contextView.IdleCompactionMinutes)
+	contextView.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(contextView.IdleCompactionMinTokens)
+	memoryView := cfg.Memory
+	memoryView.IdleSeconds = NormalizeMemoryIdleSeconds(memoryView.IdleSeconds)
 	return PublicView{
 		DefaultModel: defaultModel,
 		WorkspaceDir: workspace,
@@ -392,8 +471,8 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 			AllowUnboundDM:      cfg.Feishu.AllowUnboundDM,
 			AllowedGroupChatIDs: groups,
 		},
-		Memory:    cfg.Memory,
-		Context:   cfg.Context,
+		Memory:    memoryView,
+		Context:   contextView,
 		Telemetry: telemetryView,
 		RemoteAccess: RemoteAccessView{
 			Enabled:        cfg.RemoteAccess.Enabled,
@@ -465,15 +544,21 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 			restartRequired = true
 		}
 	}
-	if req.Memory != nil {
-		if cfg.Memory != *req.Memory {
-			cfg.Memory = *req.Memory
+	if patch := req.Memory; patch != nil {
+		if patch.Enabled != nil && cfg.Memory.Enabled != *patch.Enabled {
+			cfg.Memory.Enabled = *patch.Enabled
 			restartRequired = true
+		}
+		if patch.Model != nil && cfg.Memory.Model != *patch.Model {
+			cfg.Memory.Model = *patch.Model
+			restartRequired = true
+		}
+		if patch.IdleSeconds != nil {
+			cfg.Memory.IdleSeconds = NormalizeMemoryIdleSeconds(*patch.IdleSeconds)
 		}
 	}
 	if req.Context != nil {
-		if cfg.Context != *req.Context {
-			cfg.Context = *req.Context
+		if applyContextUpdate(&cfg.Context, *req.Context) {
 			restartRequired = true
 		}
 	}
@@ -487,6 +572,27 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 		return false, err
 	}
 	return restartRequired, nil
+}
+
+// Memory returns the current MemoryConfig with the idle delay normalized.
+func (s *Store) Memory(ctx context.Context) (MemoryConfig, error) {
+	cfg, err := s.Load(ctx)
+	if err != nil {
+		return MemoryConfig{}, err
+	}
+	cfg.Memory.IdleSeconds = NormalizeMemoryIdleSeconds(cfg.Memory.IdleSeconds)
+	return cfg.Memory, nil
+}
+
+// Context returns the current ContextConfig with idle compaction defaults applied.
+func (s *Store) Context(ctx context.Context) (ContextConfig, error) {
+	cfg, err := s.Load(ctx)
+	if err != nil {
+		return ContextConfig{}, err
+	}
+	cfg.Context.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(cfg.Context.IdleCompactionMinutes)
+	cfg.Context.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(cfg.Context.IdleCompactionMinTokens)
+	return cfg.Context, nil
 }
 
 // RemoteAccess returns the current RemoteAccessConfig (with default addr applied).
@@ -542,6 +648,27 @@ func (s *Store) RotateRemoteToken(ctx context.Context) (RemoteAccessConfig, erro
 		return RemoteAccessConfig{}, err
 	}
 	return cfg.RemoteAccess, nil
+}
+
+func applyContextUpdate(dst *ContextConfig, patch ContextUpdateRequest) (restartRequired bool) {
+	if patch.TriggerRatio != nil && *patch.TriggerRatio != dst.TriggerRatio {
+		dst.TriggerRatio = *patch.TriggerRatio
+		restartRequired = true
+	}
+	if patch.EventRetentionSize != nil && *patch.EventRetentionSize != dst.EventRetentionSize {
+		dst.EventRetentionSize = *patch.EventRetentionSize
+		restartRequired = true
+	}
+	if patch.IdleCompactionEnabled != nil {
+		dst.IdleCompactionEnabled = *patch.IdleCompactionEnabled
+	}
+	if patch.IdleCompactionMinutes != nil {
+		dst.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(*patch.IdleCompactionMinutes)
+	}
+	if patch.IdleCompactionMinTokens != nil {
+		dst.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(*patch.IdleCompactionMinTokens)
+	}
+	return restartRequired
 }
 
 func applyRemoteAccessUpdate(dst *RemoteAccessConfig, patch RemoteAccessUpdateRequest) bool {

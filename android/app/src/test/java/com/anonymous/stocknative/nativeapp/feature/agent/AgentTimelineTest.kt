@@ -6,6 +6,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentUsage
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -458,7 +459,21 @@ class AgentTimelineTest {
         assertTrue(timeline[0] is AgentTimelineItem.UserMessage)
         val compaction = timeline[1] as AgentTimelineItem.Compaction
         assertEquals("completed", compaction.part.status)
+        assertFalse(isIdleCompaction(compaction.part))
         assertEquals("162k → 24k", formatCompactionDetail(compaction.part))
+        val idlePart = AgentPart(
+            type = "compaction",
+            callId = "c2",
+            status = "completed",
+            text = "idle handoff",
+            result = buildJsonObject {
+                put("trigger", JsonPrimitive("idle"))
+                put("budgetBefore", JsonPrimitive(248_500))
+                put("budgetAfter", JsonPrimitive(14_500))
+            },
+        )
+        assertTrue(isIdleCompaction(idlePart))
+        assertEquals("248.5k → 14.5k", formatCompactionDetail(idlePart))
         val msg = timeline[2] as AgentTimelineItem.AssistantMessage
         assertTrue(msg.isFirstInAssistantTurn)
         assertEquals(24_000, msg.aggregatedUsage?.reported?.inputTokens)

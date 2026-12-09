@@ -261,6 +261,31 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			memoryEnabled = parsed
 		}
 	}
+	memoryIdleSeconds := localsettings.NormalizeMemoryIdleSeconds(fileCfg.Memory.IdleSeconds)
+	if raw := strings.TrimSpace(getenv("TUKA_MEMORY_IDLE_SECONDS")); raw != "" {
+		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil {
+			memoryIdleSeconds = localsettings.NormalizeMemoryIdleSeconds(parsed)
+		}
+	}
+
+	idleCompactionEnabled := fileCfg.Context.IdleCompactionEnabled
+	if raw := strings.TrimSpace(getenv("TUKA_IDLE_COMPACTION_ENABLED")); raw != "" {
+		if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
+			idleCompactionEnabled = parsed
+		}
+	}
+	idleCompactionMinutes := localsettings.NormalizeIdleCompactionMinutes(fileCfg.Context.IdleCompactionMinutes)
+	if raw := strings.TrimSpace(getenv("TUKA_IDLE_COMPACTION_MINUTES")); raw != "" {
+		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed > 0 {
+			idleCompactionMinutes = localsettings.NormalizeIdleCompactionMinutes(parsed)
+		}
+	}
+	idleCompactionMinTokens := localsettings.NormalizeIdleCompactionMinTokens(fileCfg.Context.IdleCompactionMinTokens)
+	if raw := strings.TrimSpace(getenv("TUKA_IDLE_COMPACTION_MIN_TOKENS")); raw != "" {
+		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed > 0 {
+			idleCompactionMinTokens = localsettings.NormalizeIdleCompactionMinTokens(parsed)
+		}
+	}
 
 	feishuAppID := firstNonEmpty(getenv("FEISHU_APP_ID"), fileCfg.Feishu.AppID)
 	feishuAppSecret := firstNonEmpty(getenv("FEISHU_APP_SECRET"), fileCfg.Feishu.AppSecret)
@@ -315,6 +340,12 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			Enabled:   memoryEnabled,
 			Directory: filepath.Join(absDataDir, "sessions", "memory"),
 			Model:     firstNonEmpty(getenv("TUKA_MEMORY_MODEL"), fileCfg.Memory.Model),
+			IdleAfter: time.Duration(memoryIdleSeconds) * time.Second,
+		},
+		IdleCompaction: harness.IdleCompactionConfig{
+			Enabled:   idleCompactionEnabled,
+			IdleAfter: time.Duration(idleCompactionMinutes) * time.Minute,
+			MinTokens: idleCompactionMinTokens,
 		},
 		Tools: harness.ToolsConfig{
 			CurrentTime:  true,

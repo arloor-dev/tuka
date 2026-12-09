@@ -39,11 +39,12 @@ type Config struct {
 	Instruction string
 	Logger      *slog.Logger
 
-	Isolation  IsolationConfig
-	Models     []ModelConfig
-	Tools      ToolsConfig
-	Memory     MemoryConfig
-	HTTP       HTTPConfig
+	Isolation      IsolationConfig
+	Models         []ModelConfig
+	Tools          ToolsConfig
+	Memory         MemoryConfig
+	IdleCompaction IdleCompactionConfig
+	HTTP           HTTPConfig
 	Feishu     FeishuConfig
 	Limits     LimitsConfig
 	ConfigPath string
@@ -124,6 +125,15 @@ type MemoryConfig struct {
 	Enabled   bool
 	Directory string
 	Model     string
+	IdleAfter time.Duration
+}
+
+type IdleCompactionConfig struct {
+	Enabled      bool
+	IdleAfter    time.Duration
+	MinTokens    int
+	ScanInterval time.Duration
+	MaxIdleAge   time.Duration
 }
 
 type HTTPConfig struct {

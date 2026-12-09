@@ -515,3 +515,6 @@ internal fun formatCompactionDetail(part: AgentPart): String? {
         else -> null
     }
 }
+
+internal fun isIdleCompaction(part: AgentPart): Boolean =
+    part.result.asObject()?.stringField("trigger")?.trim()?.equals("idle", ignoreCase = true) == true

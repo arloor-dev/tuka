@@ -18,10 +18,40 @@ type sessionRun struct {
 	done   chan struct{}
 }
 
+type bgCommit struct {
+	done chan struct{}
+}
+
+// TryAcquireBackgroundCommit reserves an idle session for a background write.
+func (s *serializedSessionService) TryAcquireBackgroundCommit(app, user, id string) (func(), bool) {
+	key := app + "\x00" + user + "\x00" + id
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.runs[key] != nil || s.rollbacks[key] || s.bgCommits[key] != nil {
+		return nil, false
+	}
+	if s.bgCommits == nil {
+		s.bgCommits = make(map[string]*bgCommit)
+	}
+	bg := &bgCommit{done: make(chan struct{})}
+	s.bgCommits[key] = bg
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.bgCommits, key)
+		close(bg.done)
+	}, true
+}
+
 // AcquireRun coordinates HTTP and Feishu runners with history truncation.
 func (s *serializedSessionService) AcquireRun(app, user, id string, cancel context.CancelFunc) (func(), bool) {
 	key := app + "\x00" + user + "\x00" + id
 	s.mu.Lock()
+	for bg := s.bgCommits[key]; bg != nil; bg = s.bgCommits[key] {
+		s.mu.Unlock()
+		<-bg.done
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
 	if s.runs[key] != nil || s.rollbacks[key] {
 		return nil, false
@@ -64,6 +94,19 @@ func (s *serializedSessionService) CancelRun(app, user, id string) bool {
 func (s *serializedSessionService) BeginRollback(ctx context.Context, app, user, id string) (func(), error) {
 	key := app + "\x00" + user + "\x00" + id
 	s.mu.Lock()
+	for bg := s.bgCommits[key]; bg != nil; bg = s.bgCommits[key] {
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-bg.done:
+		}
+		s.mu.Lock()
+	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, err
+	}
 	if s.rollbacks[key] {
 		s.mu.Unlock()
 		return nil, ErrSessionBusy
@@ -91,9 +134,10 @@ func (s *serializedSessionService) BeginRollback(ctx context.Context, app, user,
 // events. ADK has no truncate API; this SQLite extension changes the event log
 // and its derived session state in one transaction under the service writer lock.
 func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, eventID string) error {
+	key := app + "\x00" + user + "\x00" + id
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.runs[app+"\x00"+user+"\x00"+id] != nil {
+	if s.runs[key] != nil || s.bgCommits[key] != nil {
 		return ErrSessionBusy
 	}
 	response, err := s.next.Get(ctx, &session.GetRequest{AppName: app, UserID: user, SessionID: id})

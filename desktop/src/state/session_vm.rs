@@ -72,6 +72,7 @@ pub struct CompactionStatusItem {
     pub call_id: String,
     pub status: String,
     pub summary: String,
+    pub trigger: Option<String>,
     pub budget_before: Option<i32>,
     pub budget_after: Option<i32>,
     pub event_count: Option<u64>,
@@ -91,10 +92,17 @@ impl CompactionStatusItem {
                 .and_then(Value::as_u64)
                 .filter(|&v| v > 0)
         };
+        let trigger = obj
+            .and_then(|map| map.get("trigger"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         Self {
             call_id: part.call_id.clone(),
             status: part.status.clone(),
             summary: part.text.clone(),
+            trigger,
             budget_before: read_i32("budgetBefore"),
             budget_after: read_i32("budgetAfter"),
             event_count: read_u64("eventCount"),
@@ -504,6 +512,7 @@ impl SessionViewModel {
             if stored.summary.is_empty() {
                 stored.summary = live.summary;
             }
+            stored.trigger = live.trigger.or(stored.trigger.take());
             stored.budget_before = live.budget_before.or(stored.budget_before);
             stored.budget_after = live.budget_after.or(stored.budget_after);
             stored.event_count = live.event_count.or(stored.event_count);
@@ -2049,5 +2058,27 @@ mod tests {
         vm.apply_event(&started);
         assert_eq!(vm.turns.len(), 3);
         assert_eq!(vm.active_status_label(), "正在压缩上下文…");
+    }
+
+    #[test]
+    fn idle_compaction_part_parses_trigger_and_token_budgets() {
+        let part = EventPart {
+            part_type: "compaction".into(),
+            call_id: "ev-idle-1".into(),
+            status: "completed".into(),
+            text: "## Handoff\nIdle summary".into(),
+            result: Some(serde_json::json!({
+                "trigger": "idle",
+                "budgetBefore": 248500,
+                "budgetAfter": 14500,
+                "eventCount": 18
+            })),
+            ..text_part("")
+        };
+        let item = CompactionStatusItem::from_part(&part);
+        assert_eq!(item.trigger.as_deref(), Some("idle"));
+        assert_eq!(item.budget_before, Some(248_500));
+        assert_eq!(item.budget_after, Some(14_500));
+        assert_eq!(item.event_count, Some(18));
     }
 }

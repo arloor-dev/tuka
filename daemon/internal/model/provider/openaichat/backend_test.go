@@ -380,3 +380,32 @@ func indexOf(events []tukemodel.EventType, target tukemodel.EventType) int {
 	}
 	return -1
 }
+
+func TestChatJSONResponseFormatOnWire(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Format map[string]string `json:"response_format"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Format["type"] != "json_object" {
+			t.Errorf("unexpected format=%v err=%v", payload.Format, err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"fixture\",\"choices\":[{\"delta\":{\"content\":\"{}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	b := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL, APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	stream, err := b.Stream(t.Context(), tukemodel.Request{
+		Model: "fixture", ResponseMIMEType: "application/json",
+		Messages: []tukemodel.Message{{Role: "user", Content: "Return JSON"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range stream {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}

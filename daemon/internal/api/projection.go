@@ -156,6 +156,14 @@ func compactionStatusMetadata(event *session.Event) (map[string]any, bool) {
 	return raw, ok && raw != nil
 }
 
+func compactionRecordMetadata(event *session.Event) (map[string]any, bool) {
+	if event == nil || event.CustomMetadata == nil {
+		return nil, false
+	}
+	raw, ok := event.CustomMetadata[contracts.CompactionRecordMetadataKey].(map[string]any)
+	return raw, ok && raw != nil
+}
+
 func compactionSummaryText(comp *session.EventCompaction) string {
 	if comp == nil || comp.CompactedContent == nil {
 		return ""
@@ -181,12 +189,28 @@ func (p *projector) projectStoredCompaction(event *session.Event) EventView {
 		}
 		p.lastCompactionSpan = spanKey
 	}
-	var details map[string]any
+	details := make(map[string]any, 6)
 	if !comp.StartTimestamp.IsZero() && !comp.EndTimestamp.IsZero() {
-		details = map[string]any{
-			"startTimestamp": comp.StartTimestamp.UTC().Format(time.RFC3339Nano),
-			"endTimestamp":   comp.EndTimestamp.UTC().Format(time.RFC3339Nano),
+		details["startTimestamp"] = comp.StartTimestamp.UTC().Format(time.RFC3339Nano)
+		details["endTimestamp"] = comp.EndTimestamp.UTC().Format(time.RFC3339Nano)
+	}
+	if rec, ok := compactionRecordMetadata(event); ok {
+		if trigger, _ := rec["trigger"].(string); strings.TrimSpace(trigger) != "" {
+			details["trigger"] = strings.TrimSpace(trigger)
 		}
+		if v := parseMetadataInt(rec["budget_before"]); v > 0 {
+			details["budgetBefore"] = v
+		}
+		if v := parseMetadataInt(rec["budget_after"]); v > 0 {
+			details["budgetAfter"] = v
+		}
+		if v := parseMetadataInt(rec["event_count"]); v > 0 {
+			details["eventCount"] = v
+		}
+	}
+	var result any
+	if len(details) > 0 {
+		result = details
 	}
 	return EventView{
 		ID:           event.ID,
@@ -199,7 +223,7 @@ func (p *projector) projectStoredCompaction(event *session.Event) EventView {
 			CallID: event.ID,
 			Status: contracts.CompactionStatusCompleted,
 			Text:   compactionSummaryText(comp),
-			Result: details,
+			Result: result,
 		}},
 	}
 }
@@ -220,7 +244,10 @@ func (p *projector) projectLiveCompaction(event *session.Event, raw map[string]a
 	}
 	summaryText, _ := raw["text"].(string)
 	summaryText = strings.TrimSpace(summaryText)
-	details := make(map[string]any, 4)
+	details := make(map[string]any, 5)
+	if trigger, _ := raw["trigger"].(string); strings.TrimSpace(trigger) != "" {
+		details["trigger"] = strings.TrimSpace(trigger)
+	}
 	if v := parseMetadataInt(raw["budget_before"]); v > 0 {
 		details["budgetBefore"] = v
 	}

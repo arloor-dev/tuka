@@ -172,6 +172,7 @@ type Request struct {
 	Store                           bool                   `json:"store"`
 	RequestID                       string                 `json:"request_id"`
 	PromptCacheKey                  string                 `json:"prompt_cache_key,omitempty"`
+	ResponseMIMEType                string                 `json:"response_mime_type,omitempty"`
 	PromptCacheComparisonResponseID string                 `json:"prompt_cache_comparison_response_id,omitempty"`
 	// RequestTimeout overrides the backend's default when positive.
 	RequestTimeout time.Duration `json:"-"`

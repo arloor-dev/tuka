@@ -1696,6 +1696,53 @@ export default function AgentPage() {
                 }
               } else if (event.type === "run_finished") {
                 void loadSessions(true);
+              } else if (event.type === "session_updated") {
+                void loadSessions(true);
+                const rec = asRecord(event.payload);
+                const sid = firstString(rec, ["sessionId", "session_id"]);
+                if (sid && activeSessionIdRef.current === sid) {
+                  const key = sessionKey(sid);
+                  if (
+                    !runsRef.current.has(key) &&
+                    !recoveryAbortRefs.current.has(key) &&
+                    rollbackKeyRef.current !== key &&
+                    !detailAbortRef.current
+                  ) {
+                    const currentTarget = activeTargetRef.current;
+                    const currentEpoch = targetEpochRef.current;
+                    void tukaFetch(
+                      currentTarget,
+                      `sessions/${encodeURIComponent(sid)}`,
+                      {
+                        headers: { Accept: "application/json" },
+                        signal: controller.signal,
+                      }
+                    )
+                      .then(async (resp) => {
+                        if (!resp.ok) return;
+                        const detailPayload: unknown = await resp.json();
+                        if (
+                          controller.signal.aborted ||
+                          targetEpochRef.current !== currentEpoch ||
+                          activeSessionIdRef.current !== sid ||
+                          runsRef.current.has(key) ||
+                          recoveryAbortRefs.current.has(key) ||
+                          rollbackKeyRef.current === key
+                        ) {
+                          return;
+                        }
+                        const detail = extractSessionDetail(detailPayload);
+                        updateConversationView(key, (current) => ({
+                          ...current,
+                          events: detail.events,
+                          imageDimensions: detail.imageDimensions,
+                        }));
+                      })
+                      .catch(() => {
+                        // Ignore transient refresh failures during idle sync.
+                      });
+                  }
+                }
               }
             },
             controller.signal,

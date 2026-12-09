@@ -1,0 +1,526 @@
+package contextcompact
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/genai"
+)
+
+type stubIdleSummarizer struct {
+	calls atomic.Int32
+	fn    func(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error)
+}
+
+func (s *stubIdleSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	s.calls.Add(1)
+	if s.fn != nil {
+		return s.fn(ctx, events)
+	}
+	return compaction.SummarizeResult{
+		Content: genai.NewContentFromText("## Handoff\nCompact summary", genai.RoleModel),
+	}, nil
+}
+
+func testEstimateEvents(events []*session.Event) int {
+	const baseOverhead = 1000
+	total := baseOverhead
+	for _, ev := range events {
+		if ev == nil || ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p != nil && !p.Thought {
+				total += len(p.Text)
+			}
+		}
+	}
+	return total
+}
+
+func appendTextEvent(t *testing.T, svc session.Service, sess session.Session, invID, author string, role genai.Role, text string, ts time.Time) string {
+	t.Helper()
+	ev := session.NewEvent(t.Context(), invID)
+	ev.Author = author
+	ev.Timestamp = ts
+	ev.LLMResponse = model.LLMResponse{
+		Content: genai.NewContentFromText(text, role),
+	}
+	if err := svc.AppendEvent(t.Context(), sess, ev); err != nil {
+		t.Fatalf("append event %s: %v", invID, err)
+	}
+	return ev.ID
+}
+
+func appendCompactableIdleHistory(t *testing.T, svc session.Service, sess session.Session, idleAt time.Time, earlyEventSize int) []string {
+	t.Helper()
+	appendTextEvent(t, svc, sess, "inv-1", "user", genai.RoleUser, strings.Repeat("u", earlyEventSize), idleAt.Add(-2*time.Minute))
+	appendTextEvent(t, svc, sess, "inv-1", "tuka", genai.RoleModel, strings.Repeat("m", earlyEventSize), idleAt.Add(-time.Minute))
+	return []string{
+		appendTextEvent(t, svc, sess, "inv-2", "user", genai.RoleUser, strings.Repeat("a", 1500), idleAt.Add(-3*time.Second)),
+		appendTextEvent(t, svc, sess, "inv-2", "tuka", genai.RoleModel, strings.Repeat("b", 1500), idleAt.Add(-2*time.Second)),
+		appendTextEvent(t, svc, sess, "inv-3", "user", genai.RoleUser, strings.Repeat("c", 1500), idleAt.Add(-time.Second)),
+		appendTextEvent(t, svc, sess, "inv-3", "tuka", genai.RoleModel, strings.Repeat("d", 1500), idleAt),
+	}
+}
+
+func TestIdleWorkerCompactsEligibleSessionAndIsIdempotent(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "tuka.db")
+	services, err := tukeruntime.NewPersistentServices(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = services.Close() }()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	idleAt := now.Add(-25 * time.Minute)
+
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-idle-1",
+		State: map[string]any{"modelProvider": "openai"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tailIDs := appendCompactableIdleHistory(t, services.Sessions, created.Session, idleAt, 30_000)
+
+	summarizer := &stubIdleSummarizer{}
+	var compactedEvents []IdleCompactedEvent
+
+	worker := NewIdleWorker(IdleWorkerConfig{
+		AppName:   "tuka",
+		Enabled:   false, // Starts disabled; will be hot-enabled via Apply.
+		IdleAfter: 20 * time.Minute,
+		MinTokens: 50_000,
+		Sessions:  services.Sessions,
+		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
+			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
+		},
+		ResolveModel: func(provider string) (IdleModelTarget, bool) {
+			if provider != "openai" {
+				return IdleModelTarget{}, false
+			}
+			return IdleModelTarget{
+				Provider:      "openai",
+				Summarizer:    summarizer,
+				HardThreshold: 200_000,
+				Estimate: func(_ context.Context, events []*session.Event) (int, error) {
+					return testEstimateEvents(events), nil
+				},
+			}, true
+		},
+		OnCompacted: func(evt IdleCompactedEvent) {
+			compactedEvents = append(compactedEvents, evt)
+		},
+		Now: func() time.Time { return now },
+	})
+
+	// Disabled worker must not call the summarizer.
+	if n := worker.RunOnce(ctx); n != 0 || summarizer.calls.Load() != 0 {
+		t.Fatalf("disabled worker compacted %d sessions with %d calls", n, summarizer.calls.Load())
+	}
+
+	// Hot-enable at runtime and verify one compaction lands.
+	worker.Apply(true, 20*time.Minute, 50_000)
+	if n := worker.RunOnce(ctx); n != 1 {
+		t.Fatalf("enabled worker compacted %d sessions, want 1", n)
+	}
+	if summarizer.calls.Load() != 1 {
+		t.Fatalf("summarizer calls = %d, want 1", summarizer.calls.Load())
+	}
+	if len(compactedEvents) != 1 || compactedEvents[0].SessionID != "sess-idle-1" {
+		t.Fatalf("unexpected compacted notifications: %+v", compactedEvents)
+	}
+	if compactedEvents[0].BudgetBefore < 60_000 || compactedEvents[0].BudgetAfter < 5_000 || compactedEvents[0].BudgetAfter >= 8_000 {
+		t.Fatalf("unexpected before/after budgets: %+v", compactedEvents[0])
+	}
+	if compactedEvents[0].EventCount != 2 {
+		t.Fatalf("compacted %d events, want 2", compactedEvents[0].EventCount)
+	}
+
+	// Persisted session must carry the compaction event with durable metadata
+	// and preserve the original activity timestamp.
+	reloaded, err := services.Sessions.Get(ctx, &session.GetRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-idle-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotActivity := sessionActivityTime(reloaded.Session); !gotActivity.Equal(idleAt) {
+		t.Fatalf("activity time changed after idle compaction: got %v, want %v", gotActivity, idleAt)
+	}
+	var foundCompaction *session.Event
+	for ev := range reloaded.Session.Events().All() {
+		if ev.Actions.Compaction != nil {
+			foundCompaction = ev
+		}
+	}
+	if foundCompaction == nil {
+		t.Fatal("expected persisted compaction event")
+	}
+	rec, ok := foundCompaction.CustomMetadata[contracts.CompactionRecordMetadataKey].(map[string]any)
+	if !ok || rec["trigger"] != contracts.CompactionTriggerIdle {
+		t.Fatalf("unexpected compaction record metadata: %#v", foundCompaction.CustomMetadata)
+	}
+	effective := compactionbridge.EffectiveEvents(reloaded.Session)
+	if len(effective) != 1+len(tailIDs) || effective[0].ID != foundCompaction.ID {
+		t.Fatalf("expected a summary followed by four raw events, got %d events", len(effective))
+	}
+	for i, id := range tailIDs {
+		if effective[i+1].ID != id {
+			t.Fatalf("retained event %d = %q, want %q", i, effective[i+1].ID, id)
+		}
+	}
+
+	// The retained tail still exceeds the new threshold after Apply clears the cache.
+	worker.Apply(true, 20*time.Minute, 5_000)
+	if n := worker.RunOnce(ctx); n != 0 || summarizer.calls.Load() != 1 {
+		t.Fatalf("second idle pass compacted %d sessions with %d total calls, want 0 and 1", n, summarizer.calls.Load())
+	}
+}
+
+func TestIdleWorkerDiscardsSummaryOnConcurrentActivity(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "tuka.db")
+	services, err := tukeruntime.NewPersistentServices(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = services.Close() }()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	idleAt := now.Add(-30 * time.Minute)
+
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-race",
+		State: map[string]any{"modelProvider": "openai"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendCompactableIdleHistory(t, services.Sessions, created.Session, idleAt, 30_000)
+
+	summarizer := &stubIdleSummarizer{
+		fn: func(callCtx context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+			// Simulate the user sending a new message while summarization is in flight.
+			fresh, getErr := services.Sessions.Get(callCtx, &session.GetRequest{
+				AppName: "tuka", UserID: "local", SessionID: "sess-race",
+			})
+			if getErr != nil {
+				return compaction.SummarizeResult{}, getErr
+			}
+			newEv := session.NewEvent(callCtx, "inv-2")
+			newEv.Author = "user"
+			newEv.Timestamp = now
+			newEv.LLMResponse = model.LLMResponse{
+				Content: genai.NewContentFromText("follow-up question", genai.RoleUser),
+			}
+			if appendErr := services.Sessions.AppendEvent(callCtx, fresh.Session, newEv); appendErr != nil {
+				return compaction.SummarizeResult{}, appendErr
+			}
+			return compaction.SummarizeResult{
+				Content: genai.NewContentFromText("stale summary", genai.RoleModel),
+			}, nil
+		},
+	}
+
+	worker := NewIdleWorker(IdleWorkerConfig{
+		AppName:   "tuka",
+		Enabled:   true,
+		IdleAfter: 20 * time.Minute,
+		MinTokens: 50_000,
+		Sessions:  services.Sessions,
+		ListCandidates: func(_ context.Context, _, _ time.Time, _ *IdleCursor, _ int) ([]IdleSessionCandidate, error) {
+			return []IdleSessionCandidate{{
+				UserID: "local", SessionID: "sess-race", Model: "openai", ActivityAt: idleAt,
+			}}, nil
+		},
+		ResolveModel: func(string) (IdleModelTarget, bool) {
+			return IdleModelTarget{
+				Provider: "openai", Summarizer: summarizer, HardThreshold: 200_000,
+				Estimate: func(_ context.Context, events []*session.Event) (int, error) {
+					return testEstimateEvents(events), nil
+				},
+			}, true
+		},
+		Now: func() time.Time { return now },
+	})
+
+	if n := worker.RunOnce(ctx); n != 0 {
+		t.Fatalf("raced compaction should have been discarded, got %d", n)
+	}
+	if summarizer.calls.Load() != 1 {
+		t.Fatalf("summarizer calls = %d, want 1", summarizer.calls.Load())
+	}
+	reloaded, err := services.Sessions.Get(ctx, &session.GetRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-race",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ev := range reloaded.Session.Events().All() {
+		if ev.Actions.Compaction != nil {
+			t.Fatalf("stale compaction must not be persisted after concurrent activity")
+		}
+	}
+}
+
+func TestIdleWorkerSkipsSmallOrIneffectiveCompaction(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "tuka.db")
+	services, err := tukeruntime.NewPersistentServices(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = services.Close() }()
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	idleAt := now.Add(-25 * time.Minute)
+
+	// Small session under minTokens must be skipped without calling summarizer.
+	small, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-small",
+		State: map[string]any{"modelProvider": "openai"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTextEvent(t, services.Sessions, small.Session, "inv-1", "user", genai.RoleUser, "hi", idleAt.Add(-time.Minute))
+	appendTextEvent(t, services.Sessions, small.Session, "inv-1", "tuka", genai.RoleModel, "hello", idleAt)
+
+	// Large session whose summary does not shrink by >=10% must not be persisted.
+	large, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-no-gain",
+		State: map[string]any{"modelProvider": "openai"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendCompactableIdleHistory(t, services.Sessions, large.Session, idleAt, 30_000)
+
+	summarizer := &stubIdleSummarizer{
+		fn: func(_ context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+			// Summary is just as large as the original history -> should be discarded.
+			return compaction.SummarizeResult{
+				Content: genai.NewContentFromText(strings.Repeat("s", 58_000), genai.RoleModel),
+			}, nil
+		},
+	}
+
+	worker := NewIdleWorker(IdleWorkerConfig{
+		AppName:   "tuka",
+		Enabled:   true,
+		IdleAfter: 20 * time.Minute,
+		MinTokens: 50_000,
+		Sessions:  services.Sessions,
+		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
+			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
+		},
+		ResolveModel: func(string) (IdleModelTarget, bool) {
+			return IdleModelTarget{
+				Provider: "openai", Summarizer: summarizer, HardThreshold: 200_000,
+				Estimate: func(_ context.Context, events []*session.Event) (int, error) {
+					return testEstimateEvents(events), nil
+				},
+			}, true
+		},
+		Now: func() time.Time { return now },
+	})
+
+	if n := worker.RunOnce(ctx); n != 0 {
+		t.Fatalf("expected 0 compactions, got %d", n)
+	}
+	if summarizer.calls.Load() != 1 {
+		t.Fatalf("expected summarizer called only for large session (1), got %d", summarizer.calls.Load())
+	}
+
+	// Verify activity state key is untouched for both sessions.
+	reloaded, err := services.Sessions.Get(ctx, &session.GetRequest{
+		AppName: "tuka", UserID: "local", SessionID: "sess-no-gain",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.Session.State().Get(sessioncatalog.ActivityTimeStateKey); err != nil {
+		t.Fatalf("expected activity state key preserved: %v", err)
+	}
+	for ev := range reloaded.Session.Events().All() {
+		if ev.Actions.Compaction != nil {
+			t.Fatal("ineffective compaction should not have been persisted")
+		}
+	}
+}
+
+func TestIdleWorkerFindsEligibleCandidates(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		idleAfter     time.Duration
+		candidateAge  time.Duration
+		smallSessions int
+		wantPages     int
+	}{
+		{"past the first page", 20 * time.Minute, 45 * time.Minute, 35, 2},
+		{"24 hour delay", 1440 * time.Minute, 24*time.Hour + 15*time.Minute, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer services.Close()
+
+			now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+			idleAt := now.Add(-tc.candidateAge)
+			for i := range tc.smallSessions {
+				small, err := services.Sessions.Create(ctx, &session.CreateRequest{
+					AppName: "tuka", UserID: "local", SessionID: fmt.Sprintf("small-%02d", i),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				appendTextEvent(t, services.Sessions, small.Session, "inv-1", "user", genai.RoleUser, "hi", idleAt.Add(time.Minute))
+			}
+			large, err := services.Sessions.Create(ctx, &session.CreateRequest{
+				AppName: "tuka", UserID: "local", SessionID: "eligible",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			appendCompactableIdleHistory(t, services.Sessions, large.Session, idleAt, 30_000)
+
+			summarizer := &stubIdleSummarizer{}
+			pages := 0
+			compactedSession := ""
+			worker := NewIdleWorker(IdleWorkerConfig{
+				AppName: "tuka", Enabled: true, IdleAfter: tc.idleAfter, MinTokens: 50_000,
+				Sessions: services.Sessions,
+				ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
+					pages++
+					if !minAt.Before(maxAt) || idleAt.Before(minAt) || idleAt.After(maxAt) {
+						t.Fatalf("scan window [%v, %v] does not include %v", minAt, maxAt, idleAt)
+					}
+					return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
+				},
+				ResolveModel: func(string) (IdleModelTarget, bool) {
+					return IdleModelTarget{
+						Summarizer: summarizer,
+						Estimate: func(_ context.Context, events []*session.Event) (int, error) {
+							return testEstimateEvents(events), nil
+						},
+					}, true
+				},
+				OnCompacted: func(evt IdleCompactedEvent) { compactedSession = evt.SessionID },
+				Now:         func() time.Time { return now },
+			})
+			if n := worker.RunOnce(ctx); n != 1 || summarizer.calls.Load() != 1 || compactedSession != "eligible" {
+				t.Fatalf("compacted %d sessions with %d calls, last session %q", n, summarizer.calls.Load(), compactedSession)
+			}
+			if pages != tc.wantPages {
+				t.Fatalf("listed %d pages, want %d", pages, tc.wantPages)
+			}
+		})
+	}
+}
+
+func TestEffectiveMaxIdleAgeKeepsAWindowWithAnExplicitMaximum(t *testing.T) {
+	for _, tc := range []struct {
+		scanInterval time.Duration
+		maxIdleAge   time.Duration
+		wantWindow   time.Duration
+	}{
+		{10 * time.Second, 24 * time.Hour, time.Minute},
+		{2 * time.Minute, 23 * time.Hour, 4 * time.Minute},
+	} {
+		settings := normalizeIdleSettings(true, 24*time.Hour, 50_000, tc.scanInterval, tc.maxIdleAge, 0)
+		if got := effectiveMaxIdleAge(settings) - settings.idleAfter; got != tc.wantWindow {
+			t.Errorf("maximum %v and scan interval %v yielded window %v, want %v", tc.maxIdleAge, tc.scanInterval, got, tc.wantWindow)
+		}
+	}
+}
+
+func TestIdleWorkerApplyCancelsOldScanAndDiscardsItsAttempt(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "newly-eligible",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendCompactableIdleHistory(t, services.Sessions, created.Session, now.Add(-25*time.Minute), 8_000)
+
+	summarizer := &stubIdleSummarizer{}
+	started := make(chan context.Context, 1)
+	pauseEstimate := true
+	worker := NewIdleWorker(IdleWorkerConfig{
+		AppName: "tuka", Enabled: true, IdleAfter: 20 * time.Minute, MinTokens: 50_000,
+		Sessions: services.Sessions,
+		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
+			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
+		},
+		ResolveModel: func(string) (IdleModelTarget, bool) {
+			return IdleModelTarget{
+				Summarizer: summarizer,
+				Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
+					if pauseEstimate {
+						pauseEstimate = false
+						started <- estCtx
+						<-estCtx.Done()
+						// Return a result despite cancellation so the old threshold's
+						// skip path tries to record an attempt.
+					}
+					return testEstimateEvents(events), nil
+				},
+			}, true
+		},
+		Now: func() time.Time { return now },
+	})
+
+	oldScanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan int, 1)
+	go func() { done <- worker.RunOnce(oldScanCtx) }()
+	var estimateCtx context.Context
+	select {
+	case estimateCtx = <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("old scan did not reach the estimator")
+	}
+	worker.Apply(true, 20*time.Minute, 10_000)
+	if estimateCtx.Err() != context.Canceled {
+		t.Fatal("Apply did not cancel the in-flight scan")
+	}
+	select {
+	case n := <-done:
+		if n != 0 || summarizer.calls.Load() != 0 {
+			t.Fatalf("old scan compacted %d sessions with %d calls", n, summarizer.calls.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("old scan did not exit after cancellation")
+	}
+	if len(worker.attempted) != 0 {
+		t.Fatalf("old scan recorded attempts in the new generation: %+v", worker.attempted)
+	}
+	if n := worker.RunOnce(ctx); n != 1 || summarizer.calls.Load() != 1 {
+		t.Fatalf("new scan compacted %d sessions with %d calls, want 1 and 1", n, summarizer.calls.Load())
+	}
+}

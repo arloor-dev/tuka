@@ -212,16 +212,17 @@ func cloneModels(models []tukemodel.ModelDescriptor, source string) []tukemodel.
 }
 
 type chatRequest struct {
-	Model             string          `json:"model"`
-	Messages          []chatMessage   `json:"messages"`
-	Tools             []chatTool      `json:"tools,omitempty"`
-	Stream            bool            `json:"stream"`
-	StreamOptions     map[string]bool `json:"stream_options,omitempty"`
-	MaxTokens         int64           `json:"max_tokens,omitempty"`
-	Temperature       *float32        `json:"temperature,omitempty"`
-	Thinking          map[string]any  `json:"thinking,omitempty"`
-	ReasoningEffort   string          `json:"reasoning_effort,omitempty"`
-	ParallelToolCalls bool            `json:"parallel_tool_calls,omitempty"`
+	Model             string            `json:"model"`
+	Messages          []chatMessage     `json:"messages"`
+	Tools             []chatTool        `json:"tools,omitempty"`
+	Stream            bool              `json:"stream"`
+	StreamOptions     map[string]bool   `json:"stream_options,omitempty"`
+	ResponseFormat    map[string]string `json:"response_format,omitempty"`
+	MaxTokens         int64             `json:"max_tokens,omitempty"`
+	Temperature       *float32          `json:"temperature,omitempty"`
+	Thinking          map[string]any    `json:"thinking,omitempty"`
+	ReasoningEffort   string            `json:"reasoning_effort,omitempty"`
+	ParallelToolCalls bool              `json:"parallel_tool_calls,omitempty"`
 }
 
 type chatTool struct {
@@ -284,6 +285,9 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		StreamOptions: map[string]bool{"include_usage": true},
 		MaxTokens:     req.MaxOutputTokens,
 		Temperature:   req.Temperature,
+	}
+	if req.ResponseMIMEType == "application/json" {
+		wire.ResponseFormat = map[string]string{"type": "json_object"}
 	}
 	for _, message := range req.Messages {
 		converted := chatMessage{

@@ -218,3 +218,133 @@ func TestSettingsPersistenceAndRedaction(t *testing.T) {
 		t.Fatal("switching back to Vertex AI changed saved Gemini keys")
 	}
 }
+
+func TestIdleCompactionSettingsPatchPreservesContextFieldsWithoutRestart(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := sql.Open(sqlite.DriverName, "file:"+filepath.ToSlash(filepath.Join(dir, "tuka.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	path := filepath.Join(dir, "config.json")
+	if err := SaveFile(path, FileConfig{
+		Context: ContextConfig{
+			TriggerRatio:       0.85,
+			EventRetentionSize: 12,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(ctx, dir, path, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pub, err := store.Public(ctx, dir, "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pub.Context.IdleCompactionEnabled ||
+		pub.Context.IdleCompactionMinutes != DefaultIdleCompactionMinutes ||
+		pub.Context.IdleCompactionMinTokens != DefaultIdleCompactionMinTokens {
+		t.Fatalf("unexpected default idle compaction public view: %+v", pub.Context)
+	}
+
+	enabled := true
+	minutes := 15
+	minTokens := 40_000
+	restart, err := store.Update(ctx, UpdateRequest{
+		Context: &ContextUpdateRequest{
+			IdleCompactionEnabled:   &enabled,
+			IdleCompactionMinutes:   &minutes,
+			IdleCompactionMinTokens: &minTokens,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restart {
+		t.Fatal("updating idle compaction fields must not require a daemon restart")
+	}
+
+	persisted, err := LoadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Context.TriggerRatio != 0.85 || persisted.Context.EventRetentionSize != 12 {
+		t.Fatalf("existing context fields were clobbered: %+v", persisted.Context)
+	}
+	if !persisted.Context.IdleCompactionEnabled ||
+		persisted.Context.IdleCompactionMinutes != 15 ||
+		persisted.Context.IdleCompactionMinTokens != 40_000 {
+		t.Fatalf("unexpected persisted idle compaction settings: %+v", persisted.Context)
+	}
+
+	// Out-of-range values clamp cleanly without restart.
+	tooLong := 99999
+	tooSmallTokens := 100
+	restart, err = store.Update(ctx, UpdateRequest{
+		Context: &ContextUpdateRequest{
+			IdleCompactionMinutes:   &tooLong,
+			IdleCompactionMinTokens: &tooSmallTokens,
+		},
+	})
+	if err != nil || restart {
+		t.Fatalf("clamped idle compaction update: restart=%t err=%v", restart, err)
+	}
+	ctxCfg, err := store.Context(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctxCfg.IdleCompactionMinutes != MaxIdleCompactionMinutes ||
+		ctxCfg.IdleCompactionMinTokens != MinIdleCompactionMinTokens {
+		t.Fatalf("unexpected clamped context config: %+v", ctxCfg)
+	}
+
+	// Modifying triggerRatio still requires a restart.
+	newRatio := 0.80
+	restart, err = store.Update(ctx, UpdateRequest{
+		Context: &ContextUpdateRequest{TriggerRatio: &newRatio},
+	})
+	if err != nil || !restart {
+		t.Fatalf("triggerRatio update: restart=%t err=%v, want restart=true", restart, err)
+	}
+}
+
+func TestMemoryIdleSettingsPatchAndLegacyClients(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New(t.Context(), dir, filepath.Join(dir, "config.json"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		input   string
+		want    MemoryConfig
+		restart bool
+	}{
+		{`{"memory":{"enabled":true,"model":"fixture"}}`, MemoryConfig{Enabled: true, Model: "fixture", IdleSeconds: 60}, true},
+		{`{"memory":{"idleSeconds":1}}`, MemoryConfig{Enabled: true, Model: "fixture", IdleSeconds: 15}, false},
+		{`{"memory":{"idleSeconds":9000}}`, MemoryConfig{Enabled: true, Model: "fixture", IdleSeconds: 3600}, false},
+		{`{"memory":{"enabled":true,"model":""}}`, MemoryConfig{Enabled: true, IdleSeconds: 3600}, true},
+		{`{"memory":{"idleSeconds":0}}`, MemoryConfig{Enabled: true, IdleSeconds: 60}, false},
+		{`{"memory":{"enabled":false}}`, MemoryConfig{IdleSeconds: 60}, true},
+	} {
+		var req UpdateRequest
+		if err := json.Unmarshal([]byte(tc.input), &req); err != nil {
+			t.Fatal(err)
+		}
+		restart, err := store.Update(t.Context(), req)
+		if err != nil || restart != tc.restart {
+			t.Fatalf("%s restart=%v err=%v", tc.input, restart, err)
+		}
+		mem, err := store.Memory(t.Context())
+		if err != nil || mem != tc.want {
+			t.Fatalf("%s memory=%+v want=%+v err=%v", tc.input, mem, tc.want, err)
+		}
+		view, err := store.Public(t.Context(), dir, "fixture")
+		if err != nil || view.Memory != mem {
+			t.Fatalf("%s public memory=%+v err=%v", tc.input, view.Memory, err)
+		}
+	}
+}

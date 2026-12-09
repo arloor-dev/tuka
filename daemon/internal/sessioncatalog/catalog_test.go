@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -394,5 +395,88 @@ func TestProjectFilterAppliesBeforePagination(t *testing.T) {
 		if len(page.Items) != 1 || page.HasMore || page.Items[0].ProjectID != project {
 			t.Fatalf("project %q: %#v", project, page)
 		}
+	}
+}
+
+func TestListIdleCandidatesFiltersWindowArchiveScheduleAndEmpty(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open(sqlite.DriverName, "file:idle-candidates?mode=memory&cache=shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`
+		PRAGMA foreign_keys=ON;
+		CREATE TABLE sessions (app_name TEXT, user_id TEXT, id TEXT, state TEXT, update_time TIMESTAMP, PRIMARY KEY(app_name,user_id,id));
+		CREATE TABLE events (app_name TEXT, user_id TEXT, session_id TEXT);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 9, 15, 0, 0, 0, time.UTC)
+	rows := []struct {
+		user, id, state string
+		activity        time.Time
+		hasEvent        bool
+		archived        bool
+	}{
+		{"local", "eligible-newer", fmt.Sprintf(`{"modelProvider":"openai","%s":%d}`, ActivityTimeStateKey, now.Add(-25*time.Minute).UnixMilli()), now.Add(-25 * time.Minute), true, false},
+		{"local", "eligible-newer-z", `{"modelProvider":"openai"}`, now.Add(-25 * time.Minute), true, false},
+		{"feishu:u1", "eligible-newer", `{"modelProvider":"gemini","source":"feishu"}`, now.Add(-25 * time.Minute), true, false},
+		{"feishu:u1", "eligible-older", fmt.Sprintf(`{"modelProvider":"gemini","source":"feishu","%s":%d}`, ActivityTimeStateKey, now.Add(-45*time.Minute).UnixMilli()), now.Add(-45 * time.Minute), true, false},
+		{"local", "too-fresh", fmt.Sprintf(`{"modelProvider":"openai","%s":%d}`, ActivityTimeStateKey, now.Add(-5*time.Minute).UnixMilli()), now.Add(-5 * time.Minute), true, false},
+		{"local", "too-old", fmt.Sprintf(`{"modelProvider":"openai","%s":%d}`, ActivityTimeStateKey, now.Add(-3*time.Hour).UnixMilli()), now.Add(-3 * time.Hour), true, false},
+		{"local", "archived-one", fmt.Sprintf(`{"modelProvider":"openai","%s":%d}`, ActivityTimeStateKey, now.Add(-30*time.Minute).UnixMilli()), now.Add(-30 * time.Minute), true, true},
+		{"local", "schedule-one", fmt.Sprintf(`{"modelProvider":"openai","source":"schedule","%s":%d}`, ActivityTimeStateKey, now.Add(-30*time.Minute).UnixMilli()), now.Add(-30 * time.Minute), true, false},
+		{"local", "empty-one", fmt.Sprintf(`{"modelProvider":"openai","%s":%d}`, ActivityTimeStateKey, now.Add(-30*time.Minute).UnixMilli()), now.Add(-30 * time.Minute), false, false},
+	}
+	for _, row := range rows {
+		if _, err := db.Exec(`INSERT INTO sessions VALUES('tuka',?,?,?,?)`, row.user, row.id, row.state, row.activity); err != nil {
+			t.Fatal(err)
+		}
+		if row.hasEvent {
+			if _, err := db.Exec(`INSERT INTO events VALUES('tuka',?,?)`, row.user, row.id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if row.archived {
+			yes := true
+			if err := store.UpdateNavigation(ctx, "tuka", row.user, row.id, NavigationPatch{Archived: &yes}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	minAt, maxAt := now.Add(-2*time.Hour), now.Add(-20*time.Minute)
+	got, err := store.ListIdleCandidates(ctx, "tuka", minAt, maxAt, nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []IdleCandidate{
+		{UserID: "local", SessionID: "eligible-newer-z", Model: "openai", ActivityAt: now.Add(-25 * time.Minute)},
+		{UserID: "local", SessionID: "eligible-newer", Model: "openai", ActivityAt: now.Add(-25 * time.Minute)},
+		{UserID: "feishu:u1", SessionID: "eligible-newer", Model: "gemini", Source: "feishu", ActivityAt: now.Add(-25 * time.Minute)},
+		{UserID: "feishu:u1", SessionID: "eligible-older", Model: "gemini", Source: "feishu", ActivityAt: now.Add(-45 * time.Minute)},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("unexpected idle candidates: %+v", got)
+	}
+	var after *IdleCursor
+	for _, candidate := range want {
+		page, err := store.ListIdleCandidates(ctx, "tuka", minAt, maxAt, after, 1)
+		if err != nil || len(page) != 1 || page[0] != candidate {
+			t.Fatalf("page after %+v = %+v, %v, want %+v", after, page, err, candidate)
+		}
+		after = &IdleCursor{ActivityAt: candidate.ActivityAt, UserID: candidate.UserID, SessionID: candidate.SessionID}
+	}
+	if page, err := store.ListIdleCandidates(ctx, "tuka", minAt, maxAt, after, 1); err != nil || len(page) != 0 {
+		t.Fatalf("page after the last candidate = %+v, %v", page, err)
 	}
 }

@@ -30,13 +30,19 @@ func (s *Service) AddSessionToMemory(ctx context.Context, sess session.Session) 
 	if err := u.recover(); err != nil {
 		return err
 	}
+	changed := false
 	for id, j := range u.state.Jobs {
-		if j.SessionID == sess.ID() && !u.active[id] {
+		if j.SessionID == sess.ID() && !j.Ready && !u.active[id] {
 			j.Ready = true
 			u.state.Jobs[id] = j
+			changed = true
 		}
 	}
-	return u.save()
+	if !changed {
+		return nil
+	}
+	s.notify()
+	return u.saveFast()
 }
 
 type Match struct {
@@ -44,12 +50,19 @@ type Match struct {
 	Snippet string `json:"snippet"`
 }
 
+var hanStopwords = map[string]bool{
+	"我的": true, "可以": true, "一下": true, "什么": true, "这个": true, "那个": true,
+	"请给": true, "给我": true, "帮我": true, "请问": true, "你好": true, "谢谢": true,
+	"应该": true, "觉得": true, "不是": true, "没有": true, "就是": true, "因为": true,
+	"所以": true, "如果": true, "或者": true, "我们": true, "你们": true, "他们": true,
+}
+
 func queryTerms(query string) []string {
 	fields := strings.FieldsFunc(strings.ToLower(query), func(r rune) bool { return unicode.IsSpace(r) || unicode.IsPunct(r) })
 	seen := map[string]bool{}
 	var terms []string
 	for _, f := range fields {
-		if !seen[f] {
+		if !seen[f] && !hanStopwords[f] {
 			terms = append(terms, f)
 			seen[f] = true
 		}
@@ -59,7 +72,7 @@ func queryTerms(query string) []string {
 		for i := 0; i+1 < len(runes); i++ {
 			if unicode.Is(unicode.Han, runes[i]) && unicode.Is(unicode.Han, runes[i+1]) {
 				t := string(runes[i : i+2])
-				if !seen[t] {
+				if !seen[t] && !hanStopwords[t] {
 					terms = append(terms, t)
 					seen[t] = true
 				}
@@ -69,32 +82,53 @@ func queryTerms(query string) []string {
 	return terms
 }
 
-func score(n Note, terms []string) int {
-	result := 0
-	title := strings.ToLower(n.Name + " " + n.Summary + " " + n.Scope)
-	body := strings.ToLower(n.Body)
-	for _, t := range terms {
-		if strings.Contains(title, t) {
-			result += 8
-		}
-		if strings.Contains(body, t) {
-			result++
-		}
-	}
-	return result
-}
-
 func ranked(notes []Note, query string) []Note {
 	terms := queryTerms(clip(query, 4096))
-	scores := make(map[string]int, len(notes))
+	if len(terms) == 0 {
+		return nil
+	}
+	titles, bodies := make([]string, len(notes)), make([]string, len(notes))
+	for i, n := range notes {
+		titles[i] = strings.ToLower(n.Name + " " + n.Summary + " " + n.Scope)
+		bodies[i] = strings.ToLower(n.Body)
+	}
+	scores := make(map[string]float64, len(notes))
+	matches := make([]int, len(notes))
+	for _, term := range terms {
+		df := 0
+		for i := range notes {
+			match := 0
+			if strings.Contains(titles[i], term) {
+				match += 8
+			}
+			if strings.Contains(bodies[i], term) {
+				match++
+			}
+			matches[i] = match
+			if match != 0 {
+				df++
+			}
+		}
+		weight := min(8, 1+float64(len(notes))/float64(1+df))
+		for i, match := range matches {
+			if match != 0 {
+				scores[notes[i].Path] += float64(match) * weight
+			}
+		}
+	}
 	var found []Note
 	for _, n := range notes {
-		scores[n.Path] = score(n, terms)
 		if scores[n.Path] > 0 {
 			found = append(found, n)
 		}
 	}
-	sort.SliceStable(found, func(i, j int) bool { return scores[found[i].Path] > scores[found[j].Path] })
+	sort.SliceStable(found, func(i, j int) bool {
+		a, b := scores[found[i].Path], scores[found[j].Path]
+		if a == b {
+			return found[i].Path < found[j].Path
+		}
+		return a > b
+	})
 	return found
 }
 

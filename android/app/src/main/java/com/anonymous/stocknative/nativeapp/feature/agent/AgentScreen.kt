@@ -3614,10 +3614,13 @@ private fun CompactionStatusItem(
     val canExpand = summary.isNotEmpty()
     val detail = remember(part.result) { formatCompactionDetail(part) }
 
+    val isIdle = remember(part.result) { isIdleCompaction(part) }
+
     val baseLabel = when {
         isCompacting -> "正在压缩上下文…"
         isStopped -> "上下文压缩已停止"
         isFailed -> "上下文压缩失败，继续使用完整上下文"
+        isIdle -> "空闲时已压缩上下文"
         else -> "已压缩上下文"
     }
     val fullLabel = if (detail != null) "$baseLabel · $detail" else baseLabel

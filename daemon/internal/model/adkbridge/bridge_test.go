@@ -776,3 +776,30 @@ func TestBridgePersistsPromptCacheDiagnosticsMetadata(t *testing.T) {
 		t.Fatalf("prompt cache diagnostics metadata = %#v", final.CustomMetadata[contracts.PromptCacheDiagnosticsMetadataKey])
 	}
 }
+
+func TestBridgePassesResponseMIMETypeAndExplicitCacheKey(t *testing.T) {
+	backend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventResponseStart, ResponseID: "fixture"},
+		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	}}
+	bridge := &Bridge{Backend: backend, DefaultModel: "fixture-model"}
+	invocation := cacheContext{Context: t.Context(), session: cacheSession{
+		appName: "tuke", userID: "private-user", id: "session",
+	}, agent: newCacheAgent(t, "assistant")}
+	const cacheKey = "tuke-memory-v1:fixture"
+	if fallback := promptCacheKey(WithPromptCacheKey(invocation, ""), "fixture-model"); fallback == "" || fallback != promptCacheKey(invocation, "fixture-model") {
+		t.Fatal("empty override should preserve the chat cache key")
+	}
+	ctx := WithPromptCacheKey(invocation, cacheKey)
+	for _, err := range bridge.GenerateContent(ctx, &adkmodel.LLMRequest{
+		Contents: []*genai.Content{genai.NewContentFromText("Return JSON", genai.RoleUser)},
+		Config:   &genai.GenerateContentConfig{ResponseMIMEType: "application/json"},
+	}, false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := backend.request; got.PromptCacheKey != cacheKey || got.ResponseMIMEType != "application/json" {
+		t.Fatalf("key=%q MIME type=%q", got.PromptCacheKey, got.ResponseMIMEType)
+	}
+}

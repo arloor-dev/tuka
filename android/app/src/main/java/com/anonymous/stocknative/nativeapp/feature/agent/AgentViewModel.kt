@@ -892,6 +892,11 @@ class AgentViewModel(
                                 val source = payloadObj?.get("source")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 refreshSettledExternalRun(sid, source)
                             }
+                            "session_updated" -> {
+                                loadSessions(quiet = true)
+                                val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                refreshIdleUpdatedSession(sid)
+                            }
                         }
                     }
                 if (!isActive || lastTargetSignature != expectedSig) break
@@ -2113,6 +2118,10 @@ class AgentViewModel(
      */
     private fun refreshSettledExternalRun(sessionId: String, source: String) {
         if (source != "feishu" && source != "schedule") return
+        refreshIdleUpdatedSession(sessionId)
+    }
+
+    private fun refreshIdleUpdatedSession(sessionId: String) {
         val state = _uiState.value
         val key = sessionKey(sessionId)
         if (sessionId.isBlank() ||

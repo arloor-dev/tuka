@@ -21,6 +21,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/hitl"
@@ -38,11 +39,14 @@ import (
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 	"google.golang.org/adk/v2/tuka/compactionbridge"
+	"google.golang.org/genai"
 )
 
 // App is a running local Tuka daemon: loopback HTTP/SSE handler, Feishu
@@ -59,6 +63,7 @@ type App struct {
 	feishu          *feishu.Plugin
 	scheduler       *scheduletask.Scheduler
 	memories        *usermemory.Service
+	idleCompactor   *contextcompact.IdleWorker
 	httpServer      *http.Server
 	remoteManager   *RemoteListenerManager
 	remoteInitCfg   localsettings.RemoteAccessConfig
@@ -329,7 +334,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 		memories, memErr := usermemory.New(usermemory.Config{
 			Directory: directory, AppName: cfg.AppName, AgentName: cfg.AgentName,
-			Sessions: services.Sessions, Model: stack.MemoryLLM, Logger: logger,
+			Sessions: services.Sessions, Model: stack.MemoryLLM, Logger: logger, IdleAfter: cfg.Memory.IdleAfter,
 		})
 		if memErr != nil {
 			return app, fmt.Errorf("configure memory: %w", memErr)
@@ -404,6 +409,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	browserTasks := make(map[string]*browseragent.TaskRunner)
 	computerTasks := make(map[string]*computeragent.TaskRunner)
 	modelRuntimes := make(map[string]api.ModelRuntime, len(modelStacks))
+	idleTargets := make(map[string]contextcompact.IdleModelTarget, len(modelStacks))
 	for _, provider := range providers {
 		stack := modelStacks[provider]
 		providerTools := make([]tool.Tool, 0, len(agentTools))
@@ -609,6 +615,25 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			},
 			ModelSystem: provider,
 		}
+		if stack.Compaction != nil && stack.Compaction.Summarizer != nil && stack.LLM != nil {
+			llmBridge := stack.LLM
+			modelName := stack.ModelName
+			instruction := cfg.Instruction
+			toolDecls := buildIdleToolDeclarations(providerTools)
+			retention := stack.Compaction.EventRetentionSize
+			if retention <= 0 {
+				retention = defaultEventRetentionSize
+			}
+			idleTargets[provider] = contextcompact.IdleModelTarget{
+				Provider:           provider,
+				Summarizer:         stack.Compaction.Summarizer,
+				HardThreshold:      stack.Compaction.TokenThreshold,
+				EventRetentionSize: min(retention, contextcompact.DefaultIdleEventRetentionSize),
+				Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
+					return llmBridge.EstimateBudget(estCtx, buildIdleEstimateRequest(modelName, instruction, toolDecls, events))
+				},
+			}
+		}
 	}
 
 	remoteImageFetcher, err := webtools.NewImageFetchService(webtools.FetchServiceConfig{})
@@ -713,6 +738,66 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	apiContext, cancelAPIRuns := context.WithCancel(context.Background())
 	app.cancelAPIRuns = cancelAPIRuns
+
+	if len(idleTargets) > 0 && services.Catalog != nil {
+		idleCompactor := contextcompact.NewIdleWorker(contextcompact.IdleWorkerConfig{
+			AppName:      cfg.AppName,
+			Enabled:      cfg.IdleCompaction.Enabled,
+			IdleAfter:    cfg.IdleCompaction.IdleAfter,
+			MinTokens:    cfg.IdleCompaction.MinTokens,
+			ScanInterval: cfg.IdleCompaction.ScanInterval,
+			MaxIdleAge:   cfg.IdleCompaction.MaxIdleAge,
+			Sessions:     services.Sessions,
+			ListCandidates: func(listCtx context.Context, minActivityAt, maxActivityAt time.Time, after *contextcompact.IdleCursor, limit int) ([]contextcompact.IdleSessionCandidate, error) {
+				return services.Catalog.ListIdleCandidates(listCtx, cfg.AppName, minActivityAt, maxActivityAt, after, limit)
+			},
+			IsSessionBusy: func(userID, sessionID string) bool {
+				if guard, ok := services.Sessions.(interface {
+					RunActive(string, string, string) bool
+				}); ok && guard.RunActive(cfg.AppName, userID, sessionID) {
+					return true
+				}
+				if questionBroker != nil && questionBroker.PendingForSession(userID, sessionID) != nil {
+					return true
+				}
+				return false
+			},
+			AcquireSessionCommit: func(userID, sessionID string) (func(), bool) {
+				guard, ok := services.Sessions.(interface {
+					TryAcquireBackgroundCommit(string, string, string) (func(), bool)
+				})
+				if !ok {
+					return func() {}, true
+				}
+				return guard.TryAcquireBackgroundCommit(cfg.AppName, userID, sessionID)
+			},
+			ResolveModel: func(modelProvider string) (contextcompact.IdleModelTarget, bool) {
+				id := strings.ToLower(strings.TrimSpace(modelProvider))
+				if id == "" {
+					if dm, dmErr := settingsStore.DefaultModel(context.Background(), ""); dmErr == nil && dm != "" {
+						id = dm
+					} else {
+						id = app.DefaultModel
+					}
+				}
+				target, ok := idleTargets[id]
+				return target, ok
+			},
+			ShouldSkipEvent: usermemory.IsSnapshot,
+			OnCompacted: func(evt contextcompact.IdleCompactedEvent) {
+				eventHub.PublishForUser(evt.UserID, "session_updated", map[string]any{
+					"sessionId":    evt.SessionID,
+					"reason":       "idle_compaction",
+					"budgetBefore": evt.BudgetBefore,
+					"budgetAfter":  evt.BudgetAfter,
+				})
+			},
+			Logger: logger,
+		})
+		app.idleCompactor = idleCompactor
+		app.addCloser(func(context.Context) { idleCompactor.Close() })
+	}
+
 	apiConfig := api.Config{
 		BrowserTasks:  browserTasks,
 		ComputerTasks: computerTasks,
@@ -753,10 +838,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		FeishuBind:         feishuBinder,
 		Schedules:          scheduleService,
 		Images:             imageFetcher,
-		Version:            cfg.Version,
-		Headless:           cfg.Headless,
-		OpenAIOAuth:        openAIOAuthMgr,
-		OpenAIOAuthActive:  openAIOAuthActive,
+		Version:           cfg.Version,
+		Headless:          cfg.Headless,
+		IdleCompaction:    app.idleCompactor,
+		OpenAIOAuth:       openAIOAuthMgr,
+		OpenAIOAuthActive: openAIOAuthActive,
 	}
 	if app.browserSessions != nil {
 		apiConfig.BrowserSessions = app.browserSessions
@@ -1031,6 +1117,9 @@ func (a *App) Run(ctx context.Context) error {
 	if a.memories != nil {
 		a.memories.Start(ctx)
 	}
+	if a.idleCompactor != nil {
+		a.idleCompactor.Start(ctx)
+	}
 	if a.remoteManager != nil && a.remoteInitCfg.Enabled {
 		a.remoteManager.Apply(ctx, a.remoteInitCfg)
 	}
@@ -1071,4 +1160,40 @@ func (a *App) Run(ctx context.Context) error {
 		defer cancel()
 		return httpServer.Shutdown(shutdownContext)
 	}
+}
+
+func buildIdleToolDeclarations(tools []tool.Tool) []*genai.Tool {
+	var decls []*genai.FunctionDeclaration
+	for _, candidate := range tools {
+		declarer, ok := candidate.(interface{ Declaration() *genai.FunctionDeclaration })
+		if !ok {
+			continue
+		}
+		if decl := declarer.Declaration(); decl != nil {
+			decls = append(decls, decl)
+		}
+	}
+	if len(decls) == 0 {
+		return nil
+	}
+	return []*genai.Tool{{FunctionDeclarations: decls}}
+}
+
+func buildIdleEstimateRequest(modelName, instruction string, toolDecls []*genai.Tool, events []*session.Event) *adkmodel.LLMRequest {
+	req := &adkmodel.LLMRequest{
+		Model:  modelName,
+		Config: &genai.GenerateContentConfig{Tools: toolDecls},
+	}
+	if strings.TrimSpace(instruction) != "" {
+		req.Config.SystemInstruction = genai.NewContentFromText(instruction, genai.RoleUser)
+	}
+	contents := make([]*genai.Content, 0, len(events))
+	for _, ev := range events {
+		if ev == nil || ev.Partial || ev.Content == nil || usermemory.IsSnapshot(ev) {
+			continue
+		}
+		contents = append(contents, ev.Content)
+	}
+	req.Contents = contents
+	return req
 }

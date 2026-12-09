@@ -62,9 +62,9 @@ func TestEventHubLocalAdminFiltering(t *testing.T) {
 	hub := NewEventHub()
 	defer hub.Close()
 
-	localID, localCh := hub.subscribeWithScope(ScopeLocalAdmin)
+	localID, localCh := hub.subscribeWithScope(ScopeLocalAdmin, "local")
 	defer hub.unsubscribe(localID)
-	remoteID, remoteCh := hub.subscribeWithScope(ScopeRemoteClient)
+	remoteID, remoteCh := hub.subscribeWithScope(ScopeRemoteClient, "remote")
 	defer hub.unsubscribe(remoteID)
 
 	hub.PublishLocalAdmin("openai_oauth_updated", map[string]any{"email": "secret@example.com"})
@@ -89,5 +89,39 @@ func TestEventHubLocalAdminFiltering(t *testing.T) {
 	case extra := <-remoteCh:
 		t.Fatalf("unexpected extra event on remote channel: %+v", extra)
 	default:
+	}
+}
+
+func TestEventHubPublishForUser(t *testing.T) {
+	hub := NewEventHub()
+	defer hub.Close()
+
+	_, aliceLocal := hub.subscribeWithScope(ScopeLocalAdmin, "alice")
+	_, aliceRemote := hub.subscribeWithScope(ScopeRemoteClient, "alice")
+	_, bobLocal := hub.subscribeWithScope(ScopeLocalAdmin, "bob")
+	_, bobRemote := hub.subscribeWithScope(ScopeRemoteClient, "bob")
+	_, unscoped := hub.subscribe()
+
+	hub.PublishForUser("", "session_updated", nil)
+	hub.PublishForUser(" \t ", "session_updated", nil)
+	hub.PublishForUser(" alice ", "session_updated", nil)
+	hub.PublishForUser("alice", "session_updated", map[string]any{"sessionId": "s1"})
+
+	for _, ch := range []<-chan GlobalEvent{aliceLocal, aliceRemote} {
+		select {
+		case evt := <-ch:
+			if evt.Type != "session_updated" || evt.Payload["sessionId"] != "s1" {
+				t.Fatalf("unexpected event for alice: %+v", evt)
+			}
+		default:
+			t.Fatal("alice did not receive the event")
+		}
+	}
+	for _, ch := range []<-chan GlobalEvent{aliceLocal, aliceRemote, bobLocal, bobRemote, unscoped} {
+		select {
+		case evt := <-ch:
+			t.Fatalf("unexpected extra event: %+v", evt)
+		default:
+		}
 	}
 }

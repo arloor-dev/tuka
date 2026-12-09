@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,8 +19,9 @@ type GlobalEvent struct {
 }
 
 type eventSubscriber struct {
-	ch    chan GlobalEvent
-	scope AuthScope
+	ch     chan GlobalEvent
+	scope  AuthScope
+	userID string
 }
 
 // EventHub fans out GlobalEvent messages to connected SSE clients.
@@ -36,15 +38,23 @@ func NewEventHub() *EventHub {
 
 // Publish broadcasts one event to all current subscribers without blocking.
 func (h *EventHub) Publish(eventType string, payload map[string]any) {
-	h.publish(eventType, payload, false)
+	h.publish(eventType, payload, false, "")
 }
 
 // PublishLocalAdmin broadcasts one event only to local-admin subscribers without blocking.
 func (h *EventHub) PublishLocalAdmin(eventType string, payload map[string]any) {
-	h.publish(eventType, payload, true)
+	h.publish(eventType, payload, true, "")
 }
 
-func (h *EventHub) publish(eventType string, payload map[string]any, localAdminOnly bool) {
+// PublishForUser sends one event only to subscribers for the given user.
+func (h *EventHub) PublishForUser(userID, eventType string, payload map[string]any) {
+	if strings.TrimSpace(userID) == "" {
+		return
+	}
+	h.publish(eventType, payload, false, userID)
+}
+
+func (h *EventHub) publish(eventType string, payload map[string]any, localAdminOnly bool, userID string) {
 	if h == nil {
 		return
 	}
@@ -56,7 +66,7 @@ func (h *EventHub) publish(eventType string, payload map[string]any, localAdminO
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, sub := range h.clients {
-		if localAdminOnly && sub.scope != ScopeLocalAdmin {
+		if (localAdminOnly && sub.scope != ScopeLocalAdmin) || (userID != "" && sub.userID != userID) {
 			continue
 		}
 		select {
@@ -80,10 +90,10 @@ func (h *EventHub) Close() {
 }
 
 func (h *EventHub) subscribe() (int, <-chan GlobalEvent) {
-	return h.subscribeWithScope(ScopeLocalAdmin)
+	return h.subscribeWithScope(ScopeLocalAdmin, "")
 }
 
-func (h *EventHub) subscribeWithScope(scope AuthScope) (int, <-chan GlobalEvent) {
+func (h *EventHub) subscribeWithScope(scope AuthScope, userID string) (int, <-chan GlobalEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.clients == nil {
@@ -94,7 +104,7 @@ func (h *EventHub) subscribeWithScope(scope AuthScope) (int, <-chan GlobalEvent)
 	h.nextID++
 	id := h.nextID
 	ch := make(chan GlobalEvent, 64)
-	h.clients[id] = eventSubscriber{ch: ch, scope: scope}
+	h.clients[id] = eventSubscriber{ch: ch, scope: scope, userID: userID}
 	return id, ch
 }
 
@@ -108,7 +118,8 @@ func (h *EventHub) unsubscribe(id int) {
 }
 
 func (s *Server) streamGlobalEvents(w http.ResponseWriter, request *http.Request) {
-	if _, ok := s.userID(w, request); !ok {
+	userID, ok := s.userID(w, request)
+	if !ok {
 		return
 	}
 	if s.cfg.Events == nil {
@@ -135,7 +146,7 @@ func (s *Server) streamGlobalEvents(w http.ResponseWriter, request *http.Request
 		})
 	}
 
-	id, ch := s.cfg.Events.subscribeWithScope(AuthScopeFromContext(request.Context()))
+	id, ch := s.cfg.Events.subscribeWithScope(AuthScopeFromContext(request.Context()), userID)
 	defer s.cfg.Events.unsubscribe(id)
 
 	keepalive := time.NewTicker(25 * time.Second)

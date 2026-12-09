@@ -741,3 +741,13 @@ func TestPromptInputCountsTextAndToolCallsWithoutTokenizingSignature(t *testing.
 		previous = est
 	}
 }
+
+func TestGenerateConfigPassesResponseMIMEType(t *testing.T) {
+	b := &Backend{}
+	for _, tc := range []struct{ input, want string }{{" application/json ", "application/json"}, {" ", ""}} {
+		cfg, err := b.buildGenerateConfig(tukemodel.Request{ResponseMIMEType: tc.input}, "gemini-2.5-flash", nil)
+		if err != nil || cfg.ResponseMIMEType != tc.want {
+			t.Fatalf("input=%q config=%+v err=%v", tc.input, cfg, err)
+		}
+	}
+}

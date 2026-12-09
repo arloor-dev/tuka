@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
@@ -386,4 +387,101 @@ func TestLoadConfigOpenAIChatGPTOAuthIsolationAndDefaults(t *testing.T) {
 			t.Fatalf("expected no OpenAI model in headless OAuth mode, got %+v", cfg.Models)
 		}
 	})
+}
+
+func TestLoadConfigIdleCompactionFromFileAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "ws")
+
+	t.Run("defaults when unset", func(t *testing.T) {
+		cfg, _, err := loadConfig(
+			launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"},
+			func(string) string { return "" },
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.IdleCompaction.Enabled ||
+			cfg.IdleCompaction.IdleAfter != 20*time.Minute ||
+			cfg.IdleCompaction.MinTokens != localsettings.DefaultIdleCompactionMinTokens {
+			t.Fatalf("unexpected default IdleCompaction: %+v", cfg.IdleCompaction)
+		}
+	})
+
+	t.Run("file config and env overrides", func(t *testing.T) {
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+			Context: localsettings.ContextConfig{
+				IdleCompactionEnabled:   true,
+				IdleCompactionMinutes:   30,
+				IdleCompactionMinTokens: 60_000,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(
+			launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"},
+			func(string) string { return "" },
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cfg.IdleCompaction.Enabled ||
+			cfg.IdleCompaction.IdleAfter != 30*time.Minute ||
+			cfg.IdleCompaction.MinTokens != 60_000 {
+			t.Fatalf("unexpected file IdleCompaction: %+v", cfg.IdleCompaction)
+		}
+
+		env := map[string]string{
+			"TUKA_IDLE_COMPACTION_ENABLED":    "false",
+			"TUKA_IDLE_COMPACTION_MINUTES":    "12",
+			"TUKA_IDLE_COMPACTION_MIN_TOKENS": "35000",
+		}
+		cfg, _, err = loadConfig(
+			launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"},
+			func(k string) string { return env[k] },
+			slog.Default(),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.IdleCompaction.Enabled ||
+			cfg.IdleCompaction.IdleAfter != 12*time.Minute ||
+			cfg.IdleCompaction.MinTokens != 35_000 {
+			t.Fatalf("unexpected env-overridden IdleCompaction: %+v", cfg.IdleCompaction)
+		}
+	})
+}
+
+func TestLoadConfigMemoryIdleSeconds(t *testing.T) {
+	dir := t.TempDir()
+	options := launchOptions{DataDir: dir, WorkspaceDir: filepath.Join(dir, "ws"), Token: "fixture"}
+	for _, tc := range []struct {
+		file   int
+		env    string
+		expect time.Duration
+	}{
+		{0, "", time.Minute},
+		{91, "", 91 * time.Second},
+		{91, " 24 ", 24 * time.Second},
+		{91, "1", 15 * time.Second},
+		{91, "9999", time.Hour},
+		{91, "invalid", 91 * time.Second},
+	} {
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+			Memory: localsettings.MemoryConfig{Enabled: true, IdleSeconds: tc.file},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(options, func(key string) string {
+			if key == "TUKA_MEMORY_IDLE_SECONDS" {
+				return tc.env
+			}
+			return ""
+		}, slog.Default())
+		if err != nil || !cfg.Memory.Enabled || cfg.Memory.IdleAfter != tc.expect {
+			t.Fatalf("file=%d env=%q memory=%+v err=%v", tc.file, tc.env, cfg.Memory, err)
+		}
+	}
 }

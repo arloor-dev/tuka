@@ -11,6 +11,94 @@ import (
 	"google.golang.org/genai"
 )
 
+func TestBackgroundCommitWaitsForNoRunAndDoesNotReportRunning(t *testing.T) {
+	svc := &serializedSessionService{}
+	releaseBackground, ok := svc.TryAcquireBackgroundCommit("app", "alice", "chat")
+	if !ok {
+		t.Fatal("cannot reserve background commit")
+	}
+	backgroundReleased := false
+	defer func() {
+		if !backgroundReleased {
+			releaseBackground()
+		}
+	}()
+	if svc.RunActive("app", "alice", "chat") {
+		t.Fatal("background commit was reported as a run")
+	}
+	if _, ok := svc.TryAcquireBackgroundCommit("app", "alice", "chat"); ok {
+		t.Fatal("second background commit acquired the same session")
+	}
+
+	started := make(chan struct{})
+	acquired := make(chan func(), 1)
+	go func() {
+		close(started)
+		release, _ := svc.AcquireRun("app", "alice", "chat", func() {})
+		acquired <- release
+	}()
+	<-started
+	select {
+	case release := <-acquired:
+		if release != nil {
+			release()
+		}
+		t.Fatal("AcquireRun returned before the background commit finished")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	releaseBackground()
+	backgroundReleased = true
+	select {
+	case release := <-acquired:
+		if release == nil {
+			t.Fatal("waiting run failed to acquire the session")
+		}
+		defer release()
+	case <-time.After(time.Second):
+		t.Fatal("waiting run did not acquire the session")
+	}
+	attempted := make(chan bool, 1)
+	go func() {
+		release, ok := svc.TryAcquireBackgroundCommit("app", "alice", "chat")
+		if ok {
+			release()
+		}
+		attempted <- ok
+	}()
+	select {
+	case ok := <-attempted:
+		if ok {
+			t.Fatal("background commit acquired an active session")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("background commit waited for the active run")
+	}
+}
+
+func TestBeginRollbackWaitsForBackgroundCommitAndHonorsCancellation(t *testing.T) {
+	svc := &serializedSessionService{}
+	releaseBackground, ok := svc.TryAcquireBackgroundCommit("app", "alice", "chat")
+	if !ok {
+		t.Fatal("cannot reserve background commit")
+	}
+	timed, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err := svc.BeginRollback(timed, "app", "alice", "chat")
+	releaseBackground()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("rollback waiting for background commit returned %v, want deadline exceeded", err)
+	}
+	release, err := svc.BeginRollback(t.Context(), "app", "alice", "chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, ok := svc.TryAcquireBackgroundCommit("app", "alice", "chat"); ok {
+		t.Fatal("background commit acquired a session reserved for rollback")
+	}
+}
+
 func TestBeginRollbackReservesSessionAndTimesOutWithoutTruncation(t *testing.T) {
 	services, err := NewPersistentServices(context.Background(), filepath.Join(t.TempDir(), "chat.db"))
 	if err != nil {

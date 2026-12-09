@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 )
@@ -24,6 +25,9 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 	if AuthScopeFromContext(request.Context()) == ScopeLocalAdmin && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
 		st := s.cfg.OpenAIOAuth.Status()
 		view.OpenAIOAuth = &st
+	}
+	if s.cfg.Memories != nil {
+		view.Memory.IdleSeconds = int(s.cfg.Memories.IdleAfter() / time.Second)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
 }
@@ -50,6 +54,11 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 	if hasOtherFields && !isLocalAdmin {
 		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端修改该设置")
 		return
+	}
+	updateMemoryIdle := req.Memory != nil && req.Memory.IdleSeconds != nil && s.cfg.Memories != nil
+	if updateMemoryIdle {
+		s.memorySettingsMu.Lock()
+		defer s.memorySettingsMu.Unlock()
 	}
 
 	var (
@@ -100,6 +109,20 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
+	if updateMemoryIdle {
+		if memCfg, cfgErr := s.cfg.Settings.Memory(request.Context()); cfgErr == nil {
+			s.cfg.Memories.ApplyIdleAfter(time.Duration(memCfg.IdleSeconds) * time.Second)
+		}
+	}
+	if req.Context != nil && s.cfg.IdleCompaction != nil {
+		if ctxCfg, cfgErr := s.cfg.Settings.Context(request.Context()); cfgErr == nil {
+			s.cfg.IdleCompaction.Apply(
+				ctxCfg.IdleCompactionEnabled,
+				time.Duration(ctxCfg.IdleCompactionMinutes)*time.Minute,
+				ctxCfg.IdleCompactionMinTokens,
+			)
+		}
+	}
 	if hasOtherFields && req.DefaultModel != nil {
 		candidate := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
 		if _, ok := s.cfg.Runtimes[candidate]; ok {
@@ -119,6 +142,9 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 	if isLocalAdmin && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
 		st := s.cfg.OpenAIOAuth.Status()
 		view.OpenAIOAuth = &st
+	}
+	if s.cfg.Memories != nil {
+		view.Memory.IdleSeconds = int(s.cfg.Memories.IdleAfter() / time.Second)
 	}
 	payload := map[string]any{
 		"settings":        view,

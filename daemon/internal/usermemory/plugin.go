@@ -99,11 +99,11 @@ func (s *Service) register(ctx agent.InvocationContext) error {
 		u.state.Jobs[ctx.InvocationID()] = job{InvocationID: ctx.InvocationID(), SessionID: ctx.Session().ID(), CreatedAt: time.Now().UTC()}
 	}
 	u.state.LastActivity = time.Now().UTC()
-	return u.save()
+	return u.saveFast()
 }
 
 func (s *Service) afterRun(ctx agent.InvocationContext) {
-	if !Eligible(ctx.Session().UserID()) || scheduled(ctx.Session()) {
+	if ctx.Session().AppName() != s.cfg.AppName || !Eligible(ctx.Session().UserID()) || scheduled(ctx.Session()) {
 		return
 	}
 	u, err := s.user(ctx.Session().UserID())
@@ -121,10 +121,11 @@ func (s *Service) afterRun(ctx agent.InvocationContext) {
 		j.Ready = true
 		u.state.Jobs[ctx.InvocationID()] = j
 		u.state.LastActivity = time.Now().UTC()
-		if err := u.save(); err != nil {
+		if err := u.saveFast(); err != nil {
 			s.cfg.Logger.Warn("memory release failed", "error", err)
 		}
 	}
+	s.notify()
 }
 
 // DeleteSession serializes cancellation against the extraction commit. Memories
@@ -141,6 +142,7 @@ func (s *Service) DeleteSession(ctx context.Context, userID, sessionID string) e
 	}
 	state := u.cloneState()
 	state.DeletedSessions[sessionID] = true
+	state.DeletedSessionAt[sessionID] = time.Now().UTC()
 	state.Generation++
 	for id, j := range state.Jobs {
 		if j.SessionID == sessionID {
@@ -150,6 +152,7 @@ func (s *Service) DeleteSession(ctx context.Context, userID, sessionID string) e
 	if err := u.commit(state, nil); err != nil {
 		return err
 	}
+	s.notify()
 	return s.cfg.Sessions.Delete(ctx, &session.DeleteRequest{AppName: s.cfg.AppName, UserID: userID, SessionID: sessionID})
 }
 
@@ -188,5 +191,9 @@ func (s *Service) CancelSessionLearning(ctx context.Context, userID, sessionID s
 			delete(state.Jobs, id)
 		}
 	}
-	return u.commit(state, nil)
+	if err := u.commit(state, nil); err != nil {
+		return err
+	}
+	s.notify()
+	return nil
 }

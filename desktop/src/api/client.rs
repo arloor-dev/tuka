@@ -929,57 +929,63 @@ impl ApiClient {
             return Ok(Vec::new());
         }
         let val: Value = Self::check_json(resp, None).await?;
-        if let Some(arr) = val
-            .get("entries")
-            .or_else(|| val.get("files"))
-            .and_then(|v| v.as_array())
-        {
-            let parsed: Vec<MemoryEntryView> = arr
-                .iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect();
-            return Ok(parsed);
-        }
-        Ok(Vec::new())
+        Ok(Self::parse_memory_entries(&val))
     }
 
-    pub async fn read_memory_file(&self, path: &str) -> Result<String> {
-        let resp = self
-            .request(Method::GET, &format!("/api/chat/memories/files/{path}"))
-            .send()
-            .await?;
-        let val: Value = Self::check_json(resp, None).await?;
-        Ok(val
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string())
+    fn parse_memory_entries(val: &Value) -> Vec<MemoryEntryView> {
+        ["notes", "entries", "files"]
+            .into_iter()
+            .find_map(|key| val.get(key).and_then(Value::as_array))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| serde_json::from_value(entry.clone()).ok())
+            .collect()
     }
 
-    pub async fn write_memory_file(&self, path: &str, content: &str) -> Result<()> {
+    pub async fn read_memory_file(&self, path: &str) -> Result<MemoryFileView> {
         let resp = self
-            .request(Method::PUT, &format!("/api/chat/memories/files/{path}"))
-            .json(&json!({ "content": content }))
+            .request(Method::GET, &memory_file_route(path))
             .send()
             .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "save memory failed: {}",
-                resp.text().await.unwrap_or_default()
-            ));
-        }
-        Ok(())
+        Self::check_json(resp, None).await
     }
 
-    pub async fn delete_memory_file(&self, path: &str) -> Result<()> {
+    pub async fn write_memory_file(
+        &self,
+        path: &str,
+        content: &str,
+        expected_revision: &str,
+    ) -> Result<MemoryEntryView> {
         let resp = self
-            .request(Method::DELETE, &format!("/api/chat/memories/files/{path}"))
+            .memory_mutation_request(Method::PUT, path, expected_revision, Some(content))
             .send()
             .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("delete memory failed"));
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn delete_memory_file(&self, path: &str, expected_revision: &str) -> Result<()> {
+        let resp = self
+            .memory_mutation_request(Method::DELETE, path, expected_revision, None)
+            .send()
+            .await?;
+        if resp.status().is_success() {
+            return Ok(());
         }
-        Ok(())
+        Self::check_json(resp, None).await
+    }
+
+    fn memory_mutation_request(
+        &self,
+        method: Method,
+        path: &str,
+        expected_revision: &str,
+        content: Option<&str>,
+    ) -> RequestBuilder {
+        let mut body = json!({ "expectedRevision": expected_revision });
+        if let Some(content) = content {
+            body["content"] = json!(content);
+        }
+        self.request(method, &memory_file_route(path)).json(&body)
     }
 
     pub async fn get_remote_status(&self) -> Result<RemoteRuntimeStatus> {
@@ -1055,11 +1061,106 @@ fn url_encode(input: &str) -> String {
     out
 }
 
+fn memory_file_route(path: &str) -> String {
+    let path = path
+        .split('/')
+        .map(url_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("/api/chat/memories/files/{path}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn memory_list_accepts_current_and_legacy_notes() {
+        let entries = ApiClient::parse_memory_entries(&json!({
+            "index": "MEMORY.md",
+            "notes": [{"path":"notes/coffee.md","name":"咖啡","summary":"不加糖","category":"preference","scope":"global","revision":"r1","updatedAt":"2000-01-01T00:00:00Z"}],
+            "entries": [{"path":"notes/legacy.md","title":"旧笔记"}]
+        }));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "咖啡");
+        assert_eq!(entries[0].summary, "不加糖");
+        assert_eq!(entries[0].scope, "global");
+        assert_eq!(entries[0].category, "preference");
+        assert_eq!(entries[0].revision, "r1");
+        assert_eq!(entries[0].updated_at, "2000-01-01T00:00:00Z");
+        for key in ["entries", "files"] {
+            let entries = ApiClient::parse_memory_entries(&json!({
+                (key): [{"path":"notes/legacy.md","title":"旧笔记"}]
+            }));
+            assert_eq!(entries[0].name, "旧笔记");
+            assert!(entries[0].revision.is_empty());
+        }
+        assert!(ApiClient::parse_memory_entries(&json!({"notes": null})).is_empty());
+        let settings: MemorySettings = serde_json::from_value(json!({"enabled": true})).unwrap();
+        assert_eq!(settings.idle_seconds, 60);
+
+        let file: MemoryFileView = serde_json::from_value(json!({
+            "path": "notes/coffee.md", "content": "不加糖", "revision": "r1",
+            "offset": 0, "totalBytes": 9,
+        }))
+        .unwrap();
+        assert_eq!(file.path, "notes/coffee.md");
+        assert_eq!(file.content, "不加糖");
+        assert_eq!(file.revision, "r1");
+    }
+
+    #[tokio::test]
+    async fn memory_mutations_send_revisions_and_surface_conflicts() {
+        let api = ApiClient::new(DaemonEndpoint {
+            base_url: "http://127.0.0.1:1".to_string(),
+            token: String::new(),
+            data_dir: String::new(),
+            managed: false,
+        });
+        let path = "notes/咖啡#.md";
+        for (method, content, expected) in [
+            (
+                Method::PUT,
+                Some("新内容"),
+                json!({"content":"新内容","expectedRevision":"r1"}),
+            ),
+            (Method::DELETE, None, json!({"expectedRevision":"r1"})),
+        ] {
+            let req = api
+                .memory_mutation_request(method.clone(), path, "r1", content)
+                .build()
+                .unwrap();
+            assert_eq!(req.method(), &method);
+            assert_eq!(
+                req.url().path(),
+                "/api/chat/memories/files/notes/%E5%92%96%E5%95%A1%23.md"
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(req.body().unwrap().as_bytes().unwrap()).unwrap(),
+                expected
+            );
+        }
+
+        let success = gpui::http_client::http::Response::builder()
+            .status(200)
+            .body(r#"{"path":"notes/咖啡#.md","name":"咖啡","revision":"r2"}"#)
+            .unwrap();
+        let updated = ApiClient::check_json::<MemoryEntryView>(success.into(), None)
+            .await
+            .unwrap();
+        assert_eq!(updated.revision, "r2");
+
+        let failure = gpui::http_client::http::Response::builder()
+            .status(409)
+            .body(r#"{"code":"revision_conflict","message":"请读取当前版本后重试"}"#)
+            .unwrap();
+        let err = ApiClient::check_json::<()>(failure.into(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "请读取当前版本后重试");
+    }
 
     #[tokio::test]
     async fn session_load_sends_request_id_and_counts_chunked_response_bytes() {

@@ -408,13 +408,44 @@ pub struct FeishuSettingsView {
     pub allowed_group_chat_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemorySettings {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub model: String,
+    #[serde(default = "default_memory_idle_seconds")]
+    pub idle_seconds: i32,
+}
+
+pub(crate) const fn default_memory_idle_seconds() -> i32 {
+    60
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: String::new(),
+            idle_seconds: default_memory_idle_seconds(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSettings {
+    #[serde(default)]
+    pub trigger_ratio: f64,
+    #[serde(default)]
+    pub event_retention_size: i32,
+    #[serde(default)]
+    pub idle_compaction_enabled: bool,
+    #[serde(default)]
+    pub idle_compaction_minutes: i32,
+    #[serde(default)]
+    pub idle_compaction_min_tokens: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -592,6 +623,8 @@ pub struct PublicSettings {
     #[serde(default)]
     pub memory: MemorySettings,
     #[serde(default)]
+    pub context: ContextSettings,
+    #[serde(default)]
     pub remote_access: RemoteAccessSettingsView,
 }
 
@@ -666,12 +699,26 @@ pub struct ScheduleDraft {
 #[serde(rename_all = "camelCase")]
 pub struct MemoryEntryView {
     pub path: String,
-    #[serde(default)]
-    pub title: String,
+    #[serde(default, alias = "title")]
+    pub name: String,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub revision: String,
+    #[serde(default)]
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemoryFileView {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -905,6 +952,26 @@ mod tests {
         .unwrap();
         assert_eq!(response.next_cursor, 42);
         assert!(response.running);
+    }
+
+    #[test]
+    fn public_settings_deserializes_idle_compaction_context_fields() {
+        let settings: PublicSettings = serde_json::from_str(
+            r#"{
+                "defaultModel": "openai",
+                "context": {
+                    "triggerRatio": 0.9,
+                    "eventRetentionSize": 10,
+                    "idleCompactionEnabled": true,
+                    "idleCompactionMinutes": 25,
+                    "idleCompactionMinTokens": 60000
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(settings.context.idle_compaction_enabled);
+        assert_eq!(settings.context.idle_compaction_minutes, 25);
+        assert_eq!(settings.context.idle_compaction_min_tokens, 60_000);
     }
 
     #[test]

@@ -85,6 +85,7 @@ type ProviderProfile struct {
 	SupportsPromptCacheKey         bool
 	PromptCacheSessionHeader       bool
 	SupportsPromptCacheDiagnostics bool
+	SupportsJSONObjectFormat       bool
 	SupportsEncryptedItems         bool
 	SupportsReasoningSummary       bool
 	ReasoningSummary               shared.ReasoningSummary
@@ -111,7 +112,8 @@ func openAIProfile() ProviderProfile {
 		ThinkingReplay: "encrypted_items", StrictToolSchema: tukemodel.Supported,
 		CacheWriteUsage: true, SupportsContextManagement: true,
 		SupportsPromptCacheKey: true, SupportsPromptCacheDiagnostics: true,
-		SupportsEncryptedItems: true, SupportsReasoningSummary: true, SupportsStore: true,
+		SupportsJSONObjectFormat: true,
+		SupportsEncryptedItems:   true, SupportsReasoningSummary: true, SupportsStore: true,
 	}
 }
 
@@ -124,6 +126,7 @@ func openAIProfile() ProviderProfile {
 func OpenAIOAuthProfile() ProviderProfile {
 	p := openAIProfile()
 	p.SupportsContextManagement = false
+	p.SupportsJSONObjectFormat = false
 	p.ForceStoreFalse = true
 	p.OmitMaxOutputTokens = true
 	p.OmitTemperature = true
@@ -525,6 +528,9 @@ func (b *Backend) toWireRequest(req tukemodel.Request) (responses.ResponseNewPar
 
 func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Request) (responses.ResponseNewParams, error) {
 	wire := responses.ResponseNewParams{Model: shared.ResponsesModel(req.Model)}
+	if b.profile.SupportsJSONObjectFormat && req.ResponseMIMEType == "application/json" {
+		wire.Text.Format.OfJSONObject = &shared.ResponseFormatJSONObjectParam{}
+	}
 	effectiveStore := req.Store && !b.profile.ForceStoreFalse
 	if b.profile.SupportsStore {
 		wire.Store = openai.Bool(effectiveStore)

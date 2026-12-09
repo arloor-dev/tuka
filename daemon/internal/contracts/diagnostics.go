@@ -35,10 +35,18 @@ const PromptCacheDiagnosticsMetadataKey = "tuke.prompt_cache.diagnostics"
 // completed record on session reload.
 const CompactionStatusMetadataKey = "tuke.compaction.status"
 
+// CompactionRecordMetadataKey carries durable metadata (trigger, estimated
+// token budgets before/after compaction, and compacted event count) on
+// persisted ADK compaction events (Actions.Compaction).
+const CompactionRecordMetadataKey = "tuke.compaction.record"
+
 const (
 	CompactionStatusCompacting = "compacting"
 	CompactionStatusCompleted  = "completed"
 	CompactionStatusFailed     = "failed"
+
+	CompactionTriggerThreshold = "threshold"
+	CompactionTriggerIdle      = "idle"
 )
 
 // LLMCallDiagnostics carries non-fatal provider protocol anomalies observed

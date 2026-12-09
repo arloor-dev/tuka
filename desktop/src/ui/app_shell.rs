@@ -147,7 +147,7 @@ enum DeleteTarget {
     Session(String),
     Project(String),
     Schedule(i64),
-    Memory(String),
+    Memory { path: String, revision: String },
 }
 
 #[derive(Default)]
@@ -273,9 +273,11 @@ pub struct TukaApp {
     keys_to_clear: HashSet<String>,
     memories: Vec<MemoryEntryView>,
     selected_memory_path: String,
+    selected_memory_revision: String,
     memory_saved: Option<String>,
     memory_saving: bool,
     memory_request: u64,
+    memory_list_request: u64,
     allow_unbound_dm_draft: bool,
     remote_status: RemoteRuntimeStatus,
     remote_enabled_draft: bool,
@@ -530,9 +532,11 @@ impl TukaApp {
             keys_to_clear: HashSet::new(),
             memories: Vec::new(),
             selected_memory_path: String::new(),
+            selected_memory_revision: String::new(),
             memory_saved: None,
             memory_saving: false,
             memory_request: 0,
+            memory_list_request: 0,
             allow_unbound_dm_draft: false,
             remote_status: RemoteRuntimeStatus::default(),
             remote_enabled_draft: false,
@@ -1561,6 +1565,9 @@ impl TukaApp {
                     if !this.settings_inputs.models_dirty(&this.settings, cx) {
                         this.settings_inputs.hydrate_models(&settings, window, cx);
                     }
+                    if !this.settings_inputs.context_dirty(&this.settings, cx) {
+                        this.settings_inputs.hydrate_context(&settings, window, cx);
+                    }
                     if !this.settings_inputs.feishu_dirty(&this.settings, cx)
                         && this.allow_unbound_dm_draft == this.settings.feishu.allow_unbound_dm
                     {
@@ -1572,6 +1579,16 @@ impl TukaApp {
                     {
                         this.settings_inputs.hydrate_remote(&settings, window, cx);
                         this.remote_enabled_draft = settings.remote_access.enabled;
+                    }
+                    if this
+                        .settings_inputs
+                        .memory_idle_seconds
+                        .read(cx)
+                        .value()
+                        .trim()
+                        == this.settings.memory.idle_seconds.to_string()
+                    {
+                        this.settings_inputs.hydrate_memory(&settings, window, cx);
                     }
                     let synced_default = settings.default_model.clone();
                     this.settings = settings;
@@ -1587,6 +1604,8 @@ impl TukaApp {
     }
 
     fn refresh_management_tabs(&mut self, cx: &mut Context<Self>) {
+        self.memory_list_request = self.memory_list_request.wrapping_add(1);
+        let memory_request = self.memory_list_request;
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
@@ -1602,7 +1621,9 @@ impl TukaApp {
             if let Ok((schedules, memories, f_bind, f_stat)) = res {
                 let _ = this.update(cx, |this, cx| {
                     this.schedules = schedules;
-                    this.memories = memories;
+                    if this.memory_list_request == memory_request {
+                        this.memories = memories;
+                    }
                     this.feishu_bind = f_bind;
                     this.feishu_status = f_stat;
                     cx.notify();
@@ -2080,6 +2101,7 @@ impl TukaApp {
         match self.settings_tab {
             SettingsTab::Models => {
                 self.settings_inputs.models_dirty(&self.settings, cx)
+                    || self.settings_inputs.context_dirty(&self.settings, cx)
                     || self.default_model_draft.is_some()
                     || self.gemini_mode_draft.is_some()
                     || self.openai_oauth_mode_draft.is_some()
@@ -2163,6 +2185,8 @@ impl TukaApp {
                 self.keys_to_clear.clear();
                 self.settings_inputs
                     .hydrate_models(&self.settings, window, cx);
+                self.settings_inputs
+                    .hydrate_context(&self.settings, window, cx);
             }
             SettingsTab::RemoteAccess => {
                 self.remote_enabled_draft = self.settings.remote_access.enabled;
@@ -4385,6 +4409,17 @@ impl TukaApp {
     }
 
     fn save_models_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_model_changes = self.settings_inputs.models_dirty(&self.settings, cx)
+            || self.default_model_draft.is_some()
+            || self.gemini_mode_draft.is_some()
+            || self.openai_oauth_mode_draft.is_some()
+            || self.openai_server_compaction_draft.is_some()
+            || !self.keys_to_clear.is_empty();
+        let context_dirty = self.settings_inputs.context_dirty(&self.settings, cx);
+        if !has_model_changes && context_dirty {
+            self.save_idle_compaction_settings(None, window, cx);
+            return;
+        }
         let use_google_ai_studio = self
             .gemini_mode_draft
             .unwrap_or_else(|| self.default_use_google_ai_studio());
@@ -4429,7 +4464,7 @@ impl TukaApp {
         } else {
             None
         };
-        let payload = json!({
+        let mut payload = json!({
             "defaultModel": self.default_model_draft.as_ref().unwrap_or(&self.default_model),
             "deepseek": {
                 "clearApiKey": self.keys_to_clear.contains("deepseek"),
@@ -4465,6 +4500,31 @@ impl TukaApp {
                 "model": self.settings_inputs.google_ai_studio_model.read(cx).value().to_string(),
             })),
         });
+        if has_model_changes && context_dirty {
+            let minutes = self
+                .settings_inputs
+                .idle_compaction_minutes
+                .read(cx)
+                .value();
+            let min_tokens = self
+                .settings_inputs
+                .idle_compaction_min_tokens
+                .read(cx)
+                .value();
+            let (minutes, min_tokens) =
+                match parse_idle_compaction_parameters(minutes.as_ref(), min_tokens.as_ref()) {
+                    Ok(parameters) => parameters,
+                    Err(message) => {
+                        self.set_banner(message, true, cx);
+                        return;
+                    }
+                };
+            payload["context"] = json!({
+                "idleCompactionEnabled": self.settings.context.idle_compaction_enabled,
+                "idleCompactionMinutes": minutes,
+                "idleCompactionMinTokens": min_tokens,
+            });
+        }
         if self.current_vm.running || !self.running_sessions.is_empty() {
             let entity = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |alert, _, _| {
@@ -4486,6 +4546,50 @@ impl TukaApp {
         } else {
             self.apply_settings_update(payload, window, cx);
         }
+    }
+
+    fn save_idle_compaction_settings(
+        &mut self,
+        enabled_override: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if enabled_override == Some(false) {
+            let payload = json!({
+                "context": {
+                    "idleCompactionEnabled": false,
+                }
+            });
+            self.apply_settings_update(payload, window, cx);
+            return;
+        }
+        let minutes = self
+            .settings_inputs
+            .idle_compaction_minutes
+            .read(cx)
+            .value();
+        let min_tokens = self
+            .settings_inputs
+            .idle_compaction_min_tokens
+            .read(cx)
+            .value();
+        let (minutes, min_tokens) =
+            match parse_idle_compaction_parameters(minutes.as_ref(), min_tokens.as_ref()) {
+                Ok(parameters) => parameters,
+                Err(message) => {
+                    self.set_banner(message, true, cx);
+                    return;
+                }
+            };
+        let enabled = enabled_override.unwrap_or(self.settings.context.idle_compaction_enabled);
+        let payload = json!({
+            "context": {
+                "idleCompactionEnabled": enabled,
+                "idleCompactionMinutes": minutes,
+                "idleCompactionMinTokens": min_tokens,
+            }
+        });
+        self.apply_settings_update(payload, window, cx);
     }
 
     fn save_feishu_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4602,6 +4706,15 @@ impl TukaApp {
             return;
         }
         let saved_models = payload.get("defaultModel").is_some();
+        let saved_context = payload.get("context").is_some();
+        let saved_memory_enabled = payload
+            .get("memory")
+            .and_then(|memory| memory.get("enabled"))
+            .is_some();
+        let saved_memory_idle = payload
+            .get("memory")
+            .and_then(|memory| memory.get("idleSeconds"))
+            .is_some();
         let saved_feishu = payload.get("feishu").is_some();
         let saved_remote = payload.get("remoteAccess").is_some();
         self.settings_saving = true;
@@ -4643,6 +4756,12 @@ impl TukaApp {
                             this.keys_to_clear.clear();
                             this.settings_inputs.hydrate_models(&updated, window, cx);
                         }
+                        if saved_context {
+                            this.settings_inputs.hydrate_context(&updated, window, cx);
+                        }
+                        if saved_memory_idle {
+                            this.settings_inputs.hydrate_memory(&updated, window, cx);
+                        }
                         if saved_feishu {
                             this.settings_inputs.hydrate_feishu(&updated, window, cx);
                             this.allow_unbound_dm_draft = updated.feishu.allow_unbound_dm;
@@ -4654,11 +4773,31 @@ impl TukaApp {
                             this.remote_qr_image = None;
                         }
                         this.settings = updated;
+                        if !this.settings.memory.enabled {
+                            this.memories.clear();
+                            this.selected_memory_path.clear();
+                            this.selected_memory_revision.clear();
+                            this.memory_saved = None;
+                            this.settings_inputs
+                                .memory_editor
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                        }
                         this.refresh_models(cx);
                         this.refresh_settings_and_feishu(window, cx);
+                        if saved_memory_enabled || restarted {
+                            this.refresh_management_tabs(cx);
+                        }
                         this.set_banner(
                             if restarted {
                                 "配置已保存，本地引擎已重启并生效"
+                            } else if saved_memory_idle && !saved_models && !saved_context {
+                                "静默提炼等待已保存并实时生效"
+                            } else if saved_context && !saved_models {
+                                if this.settings.context.idle_compaction_enabled {
+                                    "闲时自动压缩已启用并实时生效"
+                                } else {
+                                    "闲时自动压缩已关闭"
+                                }
                             } else {
                                 "配置已保存"
                             },
@@ -4799,7 +4938,7 @@ impl TukaApp {
                 "此项目将从项目列表中移除，本地代码文件不受影响；已有历史对话会保留目录快照。"
             }
             DeleteTarget::Schedule(_) => "任务将停止调度，已有对话结果会保留。",
-            DeleteTarget::Memory(_) => "此记忆文件将被删除，无法恢复。",
+            DeleteTarget::Memory { .. } => "此记忆文件将被删除，无法恢复。",
         };
         // Trigger a re-render and defer dialog creation until after the invoking
         // DropdownMenu/ContextMenu has finished dismissing in the current event pass.
@@ -4824,6 +4963,13 @@ impl TukaApp {
                         let target = target.clone();
                         let project_name_done = project_name_done.clone();
                         let _ = entity.update(cx, |this, cx| {
+                            if matches!(target, DeleteTarget::Memory { .. }) {
+                                if this.memory_saving {
+                                    return;
+                                }
+                                this.memory_saving = true;
+                                cx.notify();
+                            }
                             if let DeleteTarget::Session(ref id) = target {
                                 if !this.deleting_sessions.insert(id.clone()) {
                                     return;
@@ -4860,8 +5006,8 @@ impl TukaApp {
                                             DeleteTarget::Schedule(id) => {
                                                 api.delete_schedule(id).await
                                             }
-                                            DeleteTarget::Memory(path) => {
-                                                api.delete_memory_file(&path).await
+                                            DeleteTarget::Memory { path, revision } => {
+                                                api.delete_memory_file(&path, &revision).await
                                             }
                                         }
                                     })
@@ -4869,6 +5015,9 @@ impl TukaApp {
                                 let _ = this.update_in(cx, |this, window, cx| {
                                     if let DeleteTarget::Session(ref id) = target {
                                         this.deleting_sessions.remove(id);
+                                    }
+                                    if matches!(target, DeleteTarget::Memory { .. }) {
+                                        this.memory_saving = false;
                                     }
                                     match result {
                                         Ok(Ok(())) => {
@@ -4914,16 +5063,19 @@ impl TukaApp {
                                                         banner = format!("已删除项目「{name}」");
                                                     }
                                                 }
-                                                DeleteTarget::Memory(path)
-                                                    if this.selected_memory_path == path =>
-                                                {
-                                                    this.selected_memory_path.clear();
-                                                    this.memory_saved = None;
-                                                    this.settings_inputs
-                                                        .memory_editor
-                                                        .update(cx, |s, cx| {
-                                                            s.set_value("", window, cx)
-                                                        });
+                                                DeleteTarget::Memory { path, .. } => {
+                                                    this.memories
+                                                        .retain(|entry| entry.path != path);
+                                                    if this.selected_memory_path == path {
+                                                        this.selected_memory_path.clear();
+                                                        this.selected_memory_revision.clear();
+                                                        this.memory_saved = None;
+                                                        this.settings_inputs
+                                                            .memory_editor
+                                                            .update(cx, |s, cx| {
+                                                                s.set_value("", window, cx)
+                                                            });
+                                                    }
                                                 }
                                                 _ => {}
                                             }
@@ -12161,8 +12313,7 @@ impl TukaApp {
     }
 
     fn select_memory(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.memory_saving || (self.selected_memory_path == path && self.memory_saved.is_some())
-        {
+        if self.memory_saving {
             return;
         }
         let target = path.clone();
@@ -12175,6 +12326,7 @@ impl TukaApp {
         self.memory_request = self.memory_request.wrapping_add(1);
         let request_id = self.memory_request;
         self.selected_memory_path = path.clone();
+        self.selected_memory_revision.clear();
         self.memory_saved = None;
         self.settings_inputs
             .memory_editor
@@ -12191,13 +12343,15 @@ impl TukaApp {
                     return;
                 }
                 match result {
-                    Ok(Ok(content)) => {
-                        this.memory_saved = Some(content.clone());
+                    Ok(Ok(file)) if file.path == path => {
+                        this.selected_memory_revision = file.revision;
+                        this.memory_saved = Some(file.content.clone());
                         this.settings_inputs
                             .memory_editor
-                            .update(cx, |s, cx| s.set_value(content, window, cx));
+                            .update(cx, |s, cx| s.set_value(file.content, window, cx));
                         cx.notify();
                     }
+                    Ok(Ok(_)) => this.set_banner("读取记忆失败：返回的文件路径不匹配", true, cx),
                     Ok(Err(err)) => this.set_banner(format!("读取记忆失败：{err}"), true, cx),
                     Err(err) => this.set_banner(format!("读取记忆失败：{err}"), true, cx),
                 }
@@ -12316,6 +12470,7 @@ impl TukaApp {
                 self.openai_oauth_authorize_url.as_deref(),
                 self.openai_server_compaction_draft
                     .unwrap_or(self.settings.openai.server_compaction),
+                self.settings.context.idle_compaction_enabled,
                 &self.keys_to_clear,
                 cx,
                 |this, dm, _, cx| {
@@ -12356,6 +12511,12 @@ impl TukaApp {
                             (enabled != this.settings.openai.server_compaction).then_some(enabled);
                         cx.notify();
                     }
+                },
+                |this, enabled, window, cx| {
+                    this.save_idle_compaction_settings(Some(enabled), window, cx);
+                },
+                |this, window, cx| {
+                    this.save_idle_compaction_settings(None, window, cx);
                 },
                 |this, provider, _, cx| {
                     if !this.keys_to_clear.remove(provider) {
@@ -12606,6 +12767,7 @@ impl TukaApp {
             ),
             SettingsTab::Memory => render_memory_panel(
                 self.settings.memory.enabled,
+                self.settings_saving,
                 &self.memories,
                 &self.selected_memory_path,
                 self.memory_saved.is_none() || self.memory_saving,
@@ -12613,9 +12775,21 @@ impl TukaApp {
                 cx,
                 |this, enabled, window, cx| {
                     let payload = json!({
-                        "memory": { "enabled": enabled, "model": this.settings.memory.model }
+                        "memory": { "enabled": enabled }
                     });
                     this.apply_settings_update(payload, window, cx);
+                },
+                |this, window, cx| {
+                    let value = this.settings_inputs.memory_idle_seconds.read(cx).value();
+                    let Ok(seconds @ 15..=3600) = value.trim().parse::<i32>() else {
+                        this.set_banner("静默提炼等待请输入 15–3600 秒的整数", true, cx);
+                        return;
+                    };
+                    this.apply_settings_update(
+                        json!({"memory": {"idleSeconds": seconds}}),
+                        window,
+                        cx,
+                    );
                 },
                 |this, path, window, cx| this.select_memory(path, window, cx),
                 |this, _, cx| {
@@ -12630,22 +12804,35 @@ impl TukaApp {
                         .value()
                         .to_string();
                     let saved_content = content.clone();
+                    let revision = this.selected_memory_revision.clone();
                     this.memory_saving = true;
                     cx.notify();
                     let api = this.api.clone();
                     let rt = this.rt.clone();
                     cx.spawn(async move |this, cx| {
                         let res = rt
-                            .spawn(async move { api.write_memory_file(&path, &content).await })
+                            .spawn(async move {
+                                api.write_memory_file(&path, &content, &revision).await
+                            })
                             .await;
                         let _ = this.update(cx, |this, cx| {
                             this.memory_saving = false;
                             match res {
-                                Ok(Ok(())) => {
+                                Ok(Ok(updated)) => {
+                                    this.selected_memory_revision = updated.revision.clone();
                                     this.memory_saved = Some(saved_content);
+                                    if let Some(entry) = this
+                                        .memories
+                                        .iter_mut()
+                                        .find(|entry| entry.path == updated.path)
+                                    {
+                                        *entry = updated;
+                                    }
+                                    this.refresh_management_tabs(cx);
                                     this.set_banner("记忆已保存", false, cx);
                                 }
                                 Ok(Err(err)) => {
+                                    this.refresh_management_tabs(cx);
                                     this.set_banner(format!("保存记忆失败：{err}"), true, cx)
                                 }
                                 Err(err) => {
@@ -12657,9 +12844,12 @@ impl TukaApp {
                     .detach();
                 },
                 |this, window, cx| {
-                    if !this.selected_memory_path.is_empty() {
+                    if this.memory_saved.is_some() && !this.memory_saving {
                         this.confirm_delete(
-                            DeleteTarget::Memory(this.selected_memory_path.clone()),
+                            DeleteTarget::Memory {
+                                path: this.selected_memory_path.clone(),
+                                revision: this.selected_memory_revision.clone(),
+                            },
                             window,
                             cx,
                         );
@@ -12968,6 +13158,21 @@ struct CopyFeedback {
 }
 
 impl gpui::Global for CopyFeedback {}
+
+fn parse_idle_compaction_parameters(
+    minutes: &str,
+    min_tokens: &str,
+) -> Result<(i32, i32), &'static str> {
+    let minutes = match minutes.trim().parse::<i32>() {
+        Ok(value) if (1..=1440).contains(&value) => value,
+        _ => return Err("空闲时长须为 1–1440 之间的整数（分钟）"),
+    };
+    let min_tokens = match min_tokens.trim().parse::<i32>() {
+        Ok(value) if (5_000..=500_000).contains(&value) => value,
+        _ => return Err("最小上下文阈值须为 5000–500000 之间的整数（Token）"),
+    };
+    Ok((minutes, min_tokens))
+}
 
 fn default_use_openai_oauth(settings: &PublicSettings) -> bool {
     let mode = settings.openai.auth_mode.trim();
@@ -14012,6 +14217,34 @@ fn prune_nav_history_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_idle_compaction_parameters_at_both_limits() {
+        assert_eq!(
+            parse_idle_compaction_parameters(" 1 ", " 5000 "),
+            Ok((1, 5_000))
+        );
+        assert_eq!(
+            parse_idle_compaction_parameters("1440", "500000"),
+            Ok((1440, 500_000))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_idle_compaction_parameters() {
+        for minutes in ["0", "1441", "-1", "", "1.5"] {
+            assert_eq!(
+                parse_idle_compaction_parameters(minutes, "5000"),
+                Err("空闲时长须为 1–1440 之间的整数（分钟）")
+            );
+        }
+        for min_tokens in ["4999", "500001", "-1", "", "50k"] {
+            assert_eq!(
+                parse_idle_compaction_parameters("20", min_tokens),
+                Err("最小上下文阈值须为 5000–500000 之间的整数（Token）")
+            );
+        }
+    }
 
     #[test]
     fn escape_dismisses_one_layer_before_considering_stop() {

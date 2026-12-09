@@ -1092,12 +1092,15 @@ fn render_compaction_notice(
     let toggle_key = format!("compaction:{session_id}:{turn_idx}");
     let is_open = has_summary && expanded_tools.contains(&toggle_key);
 
+    let is_idle = comp.trigger.as_deref() == Some("idle");
     let title = if is_compacting {
         "正在压缩上下文…"
     } else if is_stopped {
         "上下文压缩已停止"
     } else if is_failed {
         "上下文压缩失败，继续使用完整上下文"
+    } else if is_idle {
+        "空闲时已压缩上下文"
     } else {
         "已压缩上下文"
     };

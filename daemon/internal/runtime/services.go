@@ -138,6 +138,7 @@ type serializedSessionService struct {
 	db        *sql.DB
 	runs      map[string]*sessionRun
 	rollbacks map[string]bool
+	bgCommits map[string]*bgCommit
 	mu        sync.RWMutex
 }
 

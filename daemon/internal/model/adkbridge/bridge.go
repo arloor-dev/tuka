@@ -87,6 +87,23 @@ func (b *Bridge) Name() string {
 	return "tuke/" + b.Backend.ID()
 }
 
+// EstimateBudget measures the estimated input token budget for request using
+// the same normalization and calibrated ContextEstimator as GenerateContent.
+func (b *Bridge) EstimateBudget(ctx context.Context, request *model.LLMRequest) (int, error) {
+	if b == nil || b.ContextEstimator == nil || request == nil {
+		return 0, nil
+	}
+	_, canonical, err := b.prepare(request)
+	if err != nil {
+		return 0, err
+	}
+	estimate, err := b.measure(ctx, canonical)
+	if err != nil {
+		return 0, err
+	}
+	return estimate.BudgetUsed(), nil
+}
+
 func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		if b.Backend == nil {
@@ -538,7 +555,20 @@ type promptCacheContext interface {
 	Agent() agent.Agent
 }
 
+type promptCacheKeyContextKey struct{}
+
+// WithPromptCacheKey supplies a cache key for calls outside a chat invocation.
+func WithPromptCacheKey(ctx context.Context, key string) context.Context {
+	if key == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, promptCacheKeyContextKey{}, key)
+}
+
 func promptCacheKey(ctx context.Context, modelName string) string {
+	if key, _ := ctx.Value(promptCacheKeyContextKey{}).(string); key != "" {
+		return key
+	}
 	invocation, ok := ctx.(promptCacheContext)
 	if !ok {
 		return ""
@@ -892,6 +922,7 @@ func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemode
 	out := tukemodel.Request{Model: modelName, Thinking: thinking, Store: false}
 	if request.Config != nil {
 		out.MaxOutputTokens = int64(request.Config.MaxOutputTokens)
+		out.ResponseMIMEType = request.Config.ResponseMIMEType
 		out.Temperature = request.Config.Temperature
 		if request.Config.SystemInstruction != nil {
 			systemStart := len(out.Messages)

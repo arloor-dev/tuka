@@ -2591,13 +2591,19 @@ export const CompactionStatusBanner = memo(function CompactionStatusBanner({
   const canExpand = summary.length > 0;
   const detail = readCompactionDetail(part);
 
+  const isIdle =
+    (typeof asRecord(part.result)?.trigger === "string"
+      ? (asRecord(part.result)?.trigger as string).trim().toLowerCase()
+      : "") === "idle";
   const label = isCompacting
     ? "正在压缩上下文…"
     : isStopped
       ? "上下文压缩已停止"
       : isFailed
         ? "上下文压缩失败，继续使用完整上下文"
-        : "已压缩上下文";
+        : isIdle
+          ? "空闲时已压缩上下文"
+          : "已压缩上下文";
   const fullLabel = detail ? `${label} · ${detail}` : label;
   const stateClass = isCompacting
     ? "is-compacting"

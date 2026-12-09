@@ -87,7 +87,7 @@ func (m *extractionModel) GenerateContent(ctx context.Context, req *model.LLMReq
 	}
 }
 
-func newFixture(t *testing.T, m *extractionModel) (*Service, *tukeruntime.Services) {
+func newFixture(t *testing.T, m model.LLM) (*Service, *tukeruntime.Services) {
 	t.Helper()
 	dir := t.TempDir()
 	services, err := tukeruntime.NewPersistentServices(context.Background(), filepath.Join(dir, "sessions.db"))
@@ -844,7 +844,8 @@ func TestExtractionFiltersUntrustedEventKinds(t *testing.T) {
 		}
 	}
 	state := userState{UserID: "alice", Deleted: map[string]time.Time{}, DeletedSessions: map[string]bool{}}
-	_, sources, err := s.extract(ctx, state, nil, []job{{SessionID: "chat", InvocationID: "batch"}})
+	_, evidence, err := s.extract(ctx, state, nil, []job{{SessionID: "chat", InvocationID: "batch"}})
+	sources := evidence.sourceTimes
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -112,10 +112,14 @@ pub struct SettingsInputs {
     pub sched_prompt: Entity<TextareaState>,
 
     pub memory_editor: Entity<TextareaState>,
+    pub memory_idle_seconds: Entity<InputState>,
 
     pub remote_addr: Entity<InputState>,
     pub remote_public_url: Entity<InputState>,
     pub remote_allowed_origins: Entity<TextareaState>,
+
+    pub idle_compaction_minutes: Entity<InputState>,
+    pub idle_compaction_min_tokens: Entity<InputState>,
 }
 
 impl SettingsInputs {
@@ -201,6 +205,11 @@ impl SettingsInputs {
                     .auto_grow(10, 20)
                     .placeholder("选择左侧记忆文件进行编辑...")
             }),
+            memory_idle_seconds: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(default_memory_idle_seconds().to_string())
+                    .placeholder("60")
+            }),
 
             remote_addr: cx.new(|cx| {
                 InputState::new(window, cx)
@@ -215,6 +224,17 @@ impl SettingsInputs {
                 TextareaState::new(window, cx)
                     .auto_grow(2, 5)
                     .placeholder("每行一个允许跨域的 Web Origin，如 https://tuka.arloor.com")
+            }),
+
+            idle_compaction_minutes: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value("20")
+                    .placeholder("20（范围 1–1440）")
+            }),
+            idle_compaction_min_tokens: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value("50000")
+                    .placeholder("50000（范围 5000–500000）")
             }),
         }
     }
@@ -343,6 +363,46 @@ impl SettingsInputs {
                 cx,
             )
         });
+    }
+
+    pub fn hydrate_memory(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
+        self.memory_idle_seconds.update(cx, |input, cx| {
+            input.set_value(settings.memory.idle_seconds.to_string(), window, cx)
+        });
+    }
+
+    pub fn hydrate_context(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
+        let minutes = if settings.context.idle_compaction_minutes > 0 {
+            settings.context.idle_compaction_minutes
+        } else {
+            20
+        };
+        let min_tokens = if settings.context.idle_compaction_min_tokens > 0 {
+            settings.context.idle_compaction_min_tokens
+        } else {
+            50_000
+        };
+        self.idle_compaction_minutes
+            .update(cx, |s, cx| s.set_value(minutes.to_string(), window, cx));
+        self.idle_compaction_min_tokens
+            .update(cx, |s, cx| s.set_value(min_tokens.to_string(), window, cx));
+    }
+
+    pub fn context_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
+        let saved_minutes = if settings.context.idle_compaction_minutes > 0 {
+            settings.context.idle_compaction_minutes
+        } else {
+            20
+        }
+        .to_string();
+        let saved_tokens = if settings.context.idle_compaction_min_tokens > 0 {
+            settings.context.idle_compaction_min_tokens
+        } else {
+            50_000
+        }
+        .to_string();
+        self.idle_compaction_minutes.read(cx).value().trim() != saved_minutes
+            || self.idle_compaction_min_tokens.read(cx).value().trim() != saved_tokens
     }
 
     pub fn remote_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
@@ -561,6 +621,7 @@ pub fn render_models_panel<T: 'static>(
     openai_oauth_busy: bool,
     openai_oauth_authorize_url: Option<&str>,
     openai_server_compaction: bool,
+    idle_compaction_enabled: bool,
     keys_to_clear: &std::collections::HashSet<String>,
     cx: &mut Context<T>,
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
@@ -571,6 +632,8 @@ pub fn render_models_panel<T: 'static>(
     on_cancel_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_logout_openai_oauth: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + Copy + 'static,
     on_toggle_openai_server_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_idle_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_apply_idle_compaction: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_clear_key: impl Fn(&mut T, &str, &mut Window, &mut Context<T>) + Copy + 'static,
     on_pick_gemini_file: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
@@ -798,6 +861,85 @@ pub fn render_models_panel<T: 'static>(
                 cx,
             )
             .child(default_bar),
+        )
+        .child(
+            render_section_card_with_header(
+                "models.idle-compaction",
+                "闲时自动压缩上下文",
+                "会话停止活跃一段时间后，自动在后台将长上下文压缩为高保真摘要，避免 Prompt Cache 过期后全量重算，降低后续 Token 消耗与等待时间（实时生效，无需重启引擎）。",
+                None,
+                Some(render_config_badge(
+                    idle_compaction_enabled,
+                    if idle_compaction_enabled {
+                        "已启用"
+                    } else {
+                        "未启用"
+                    },
+                    cx,
+                )),
+                cx,
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        a11y_label(
+                            "idle-compaction-enabled-label",
+                            "启用闲时自动压缩（实时生效）",
+                        )
+                        .text_sm()
+                        .font_medium(),
+                    )
+                    .child(
+                        Switch::new("idle-compaction-enabled-switch")
+                            .accessibility_label("启用闲时自动压缩（实时生效）")
+                            .checked(idle_compaction_enabled)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                on_toggle_idle_compaction(this, *checked, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_end()
+                    .child(render_labeled_input(
+                        "models.idle-compaction.minutes",
+                        "空闲时长（分钟）",
+                        "闲时自动压缩触发空闲时长（分钟）",
+                        &inputs.idle_compaction_minutes,
+                        None,
+                        cx,
+                    ))
+                    .child(render_labeled_input(
+                        "models.idle-compaction.min-tokens",
+                        "最小上下文阈值（Token）",
+                        "闲时自动压缩最小上下文 Token 阈值",
+                        &inputs.idle_compaction_min_tokens,
+                        None,
+                        cx,
+                    ))
+                    .child(
+                        Button::new("idle-compaction-apply-btn")
+                            .accessibility_id("tuka.settings.models.idle-compaction.apply")
+                            .secondary()
+                            .small()
+                            .label("应用参数")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_apply_idle_compaction(this, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                a11y_label(
+                    "idle-compaction-hint",
+                    "对使用本地压缩的模型生效（OpenAI 开启服务端压缩时自动跳过）；运行中、等待回复或已归档的会话不会被打扰。",
+                )
+                .text_xs()
+                .text_color(theme.muted_foreground),
+            ),
         )
         .child(
             render_section_card_with_header(
@@ -2210,12 +2352,14 @@ pub fn render_schedules_panel<T: 'static>(
 #[allow(clippy::too_many_arguments)]
 pub fn render_memory_panel<T: 'static>(
     memory_enabled: bool,
+    settings_saving: bool,
     entries: &[MemoryEntryView],
     selected_path: &str,
     editor_disabled: bool,
     inputs: &SettingsInputs,
     cx: &mut Context<T>,
     on_toggle_enabled: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_save_idle: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_select_entry: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_save_entry: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_delete_entry: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
@@ -2231,17 +2375,47 @@ pub fn render_memory_panel<T: 'static>(
         h_flex()
             .justify_between()
             .items_center()
-            .child(
-                a11y_label("memory-enabled-label", "启用长期记忆与后台提炼（实时生效）").text_sm(),
-            )
+            .child(a11y_label("memory-enabled-label", "启用长期记忆与后台提炼").text_sm())
             .child(
                 Switch::new("memory-enabled-switch")
-                    .accessibility_label("启用长期记忆与后台提炼（实时生效）")
+                    .accessibility_label("启用长期记忆与后台提炼")
                     .checked(memory_enabled)
+                    .disabled(settings_saving)
                     .on_click(cx.listener(move |this, checked: &bool, window, cx| {
                         on_toggle_enabled(this, *checked, window, cx);
                     })),
             ),
+    )
+    .child(
+        h_flex()
+            .gap_3()
+            .items_end()
+            .child(render_labeled_input(
+                "memory.idle-seconds",
+                "静默提炼等待（秒）",
+                "静默提炼等待秒数，范围 15 到 3600 秒",
+                &inputs.memory_idle_seconds,
+                None,
+                cx,
+            ))
+            .child(
+                Button::new("memory-idle-save")
+                    .accessibility_id("tuka.settings.memory.idle-seconds.save")
+                    .accessibility_label("保存静默提炼等待秒数")
+                    .secondary()
+                    .small()
+                    .label("保存")
+                    .disabled(settings_saving)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_save_idle(this, window, cx);
+                    })),
+            ),
+    )
+    .child(
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("范围 15–3600 秒，默认 60 秒。保存后实时生效。"),
     );
 
     let mut files_col = v_flex()
@@ -2262,11 +2436,28 @@ pub fn render_memory_panel<T: 'static>(
         for (idx, entry) in entries.iter().enumerate() {
             let p = entry.path.clone();
             let active = selected_path == entry.path;
-            let label = if entry.title.is_empty() {
+            let label = if entry.name.is_empty() {
                 entry.path.clone()
             } else {
-                entry.title.clone()
+                entry.name.clone()
             };
+            let category = match entry.category.as_str() {
+                "preference" => "偏好",
+                "feedback" => "反馈",
+                "fact" => "事实",
+                "project" => "项目",
+                other => other,
+            };
+            let scope = if entry.scope == "global" {
+                "全局"
+            } else {
+                &entry.scope
+            };
+            let details = [category, scope]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
             let mut btn = Button::new(named_id(SharedString::from(format!("mem:{idx}"))))
                 .accessibility_id(format!("tuka.settings.memory.entry.{idx}"))
                 .accessibility_label(format!("记忆文件 {label}"))
@@ -2280,9 +2471,23 @@ pub fn render_memory_panel<T: 'static>(
                     .role(Role::ListItem)
                     .aria_position_in_set(idx + 1)
                     .aria_size_of_set(entry_count)
-                    .child(btn.on_click(cx.listener(move |this, _, window, cx| {
-                        on_select_entry(this, p.clone(), window, cx);
-                    }))),
+                    .child(
+                        v_flex()
+                            .items_start()
+                            .child(btn.on_click(cx.listener(move |this, _, window, cx| {
+                                on_select_entry(this, p.clone(), window, cx);
+                            })))
+                            .when(!details.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px_2()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(details),
+                                )
+                            }),
+                    ),
             );
         }
     }

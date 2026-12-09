@@ -133,8 +133,15 @@ type Config struct {
 	Version           string
 	Headless          bool
 	Remote            RemoteController
+	IdleCompaction    IdleCompactionController
 	OpenAIOAuth       OpenAIOAuthController
 	OpenAIOAuthActive bool
+}
+
+// IdleCompactionController applies live idle context compaction configuration
+// updates without restarting the daemon.
+type IdleCompactionController interface {
+	Apply(enabled bool, idleAfter time.Duration, minTokens int)
 }
 
 type scheduleAPI interface {
@@ -153,6 +160,7 @@ type ModelRuntime struct {
 }
 
 type Server struct {
+	memorySettingsMu     sync.Mutex
 	cfg                  Config
 	defaultModelMu       sync.RWMutex
 	internalAPIKeyHash   [sha256.Size]byte

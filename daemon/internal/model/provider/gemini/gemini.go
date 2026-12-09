@@ -459,6 +459,7 @@ func ensureTrailingSlash(raw string) string {
 func (b *Backend) buildGenerateConfig(req tukemodel.Request, modelName string, systemInstruction *genai.Content) (*genai.GenerateContentConfig, error) {
 	cfg := &genai.GenerateContentConfig{
 		SystemInstruction: systemInstruction,
+		ResponseMIMEType:  strings.TrimSpace(req.ResponseMIMEType),
 	}
 
 	maxOutput := req.MaxOutputTokens
