@@ -103,7 +103,7 @@ Android 端到端真机/模拟器测试规范见 [`android/references/android-ap
 
 - **Docker 镜像构建硬约束（Windows 宿主机）**：
   - 必须在 WSL Debian **原生文件系统**（如 `~/build/...`）构建，**禁止**直接在 `/mnt/*` 路径执行 `docker buildx` 或 `cargo build`。
-  - 统一使用 `cache-builder`（`docker-container` driver + `--network host` + 继承 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），缓存固定为 `<image>-buildcache`（默认 `type=registry,mode=max`；`tukad` 配合 BuildKit cache mount 默认使用 `CACHE_MODE=min`）。
+  - 统一使用 `cache-builder`（`docker-container` driver + `--network host` + 继承 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），缓存固定为 `<image>-buildcache`（默认 `type=registry,mode=max`；`tukad` 配合 BuildKit cache mount 默认使用 `CACHE_MODE=inline` 避免双倍上传）。
 - **服务镜像与部署脚本**：
   - 云端无头 `tukad`：[`deploy/tukad-cloud/deploy-k3s.sh`](deploy/tukad-cloud/deploy-k3s.sh) → `quay.io/arloor/app:tuka` → 重启 k3s `default/tuka-agent`
   - Web：[`web/deploy.sh`](web/deploy.sh) → `docker.io/arloor/app:tuka-web` → 更新 `root@ttl.arloor.com:/opt/stock-stack/compose.yaml` 的 `web` 服务

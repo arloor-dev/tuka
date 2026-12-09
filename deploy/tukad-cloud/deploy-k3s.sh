@@ -4,7 +4,7 @@ set -euo pipefail
 
 IMAGE=${IMAGE:-quay.io/arloor/app:tuka}
 CACHE_IMAGE=${CACHE_IMAGE:-${IMAGE}-buildcache}
-CACHE_MODE=${CACHE_MODE:-min}
+CACHE_MODE=${CACHE_MODE:-inline}
 BUILDER=${BUILDER:-cache-builder}
 KUBE_CONTEXT=${KUBE_CONTEXT:-default}
 KUBE_NAMESPACE=${KUBE_NAMESPACE:-default}
@@ -47,10 +47,20 @@ BUILD_ARGS=(
   --build-arg "HTTP_PROXY=${HTTP_PROXY:-}"
   --build-arg "HTTPS_PROXY=${HTTPS_PROXY:-${HTTP_PROXY:-}}"
   --build-arg "NO_PROXY=${NO_PROXY:-localhost}"
-  --cache-from "type=registry,ref=${CACHE_IMAGE}"
-  --cache-to "type=registry,ref=${CACHE_IMAGE},mode=${CACHE_MODE}"
   --push
 )
+
+if [[ "${CACHE_MODE}" == "inline" ]]; then
+  BUILD_ARGS+=(
+    --cache-from "type=registry,ref=${IMAGE}"
+    --cache-to "type=inline"
+  )
+else
+  BUILD_ARGS+=(
+    --cache-from "type=registry,ref=${CACHE_IMAGE}"
+    --cache-to "type=registry,ref=${CACHE_IMAGE},mode=${CACHE_MODE}"
+  )
+fi
 
 if [[ "${PULL}" == "1" ]]; then
   BUILD_ARGS+=(--pull)
