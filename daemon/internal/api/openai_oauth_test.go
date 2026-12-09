@@ -138,6 +138,28 @@ func TestOpenAIOAuthRoutesSecurityAndLifecycle(t *testing.T) {
 		}
 	})
 
+	t.Run("remote handler omits openAiOAuth from settings", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/chat/settings", nil)
+		req.Header.Set("Authorization", "Bearer "+remoteToken)
+		rec := httptest.NewRecorder()
+		srv.RemoteHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("remote settings status = %d, want 200", rec.Code)
+		}
+		var payload struct {
+			Settings localsettings.PublicView `json:"settings"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("unmarshal remote settings: %v", err)
+		}
+		if payload.Settings.OpenAIOAuth != nil {
+			t.Fatalf("remote client must not receive openAiOAuth accounts, got %+v", payload.Settings.OpenAIOAuth)
+		}
+		if strings.Contains(rec.Body.String(), "dev@example.com") || strings.Contains(rec.Body.String(), "work@example.com") {
+			t.Fatalf("remote settings body leaked OAuth emails: %s", rec.Body.String())
+		}
+	})
+
 	t.Run("local admin gets settings with redacted openAiOAuth", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/chat/settings", nil)
 		req.Header.Set("Authorization", "Bearer "+localToken)

@@ -17,20 +17,34 @@ type GlobalEvent struct {
 	Payload   map[string]any `json:"payload,omitempty"`
 }
 
-// EventHub fans out GlobalEvent messages to connected desktop SSE clients.
+type eventSubscriber struct {
+	ch    chan GlobalEvent
+	scope AuthScope
+}
+
+// EventHub fans out GlobalEvent messages to connected SSE clients.
 type EventHub struct {
 	mu      sync.Mutex
 	nextID  int
-	clients map[int]chan GlobalEvent
+	clients map[int]eventSubscriber
 }
 
 // NewEventHub creates an empty SSE broadcast hub.
 func NewEventHub() *EventHub {
-	return &EventHub{clients: make(map[int]chan GlobalEvent)}
+	return &EventHub{clients: make(map[int]eventSubscriber)}
 }
 
 // Publish broadcasts one event to all current subscribers without blocking.
 func (h *EventHub) Publish(eventType string, payload map[string]any) {
+	h.publish(eventType, payload, false)
+}
+
+// PublishLocalAdmin broadcasts one event only to local-admin subscribers without blocking.
+func (h *EventHub) PublishLocalAdmin(eventType string, payload map[string]any) {
+	h.publish(eventType, payload, true)
+}
+
+func (h *EventHub) publish(eventType string, payload map[string]any, localAdminOnly bool) {
 	if h == nil {
 		return
 	}
@@ -41,9 +55,12 @@ func (h *EventHub) Publish(eventType string, payload map[string]any) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, ch := range h.clients {
+	for _, sub := range h.clients {
+		if localAdminOnly && sub.scope != ScopeLocalAdmin {
+			continue
+		}
 		select {
-		case ch <- evt:
+		case sub.ch <- evt:
 		default:
 		}
 	}
@@ -56,13 +73,17 @@ func (h *EventHub) Close() {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, ch := range h.clients {
-		close(ch)
+	for _, sub := range h.clients {
+		close(sub.ch)
 	}
 	h.clients = nil
 }
 
 func (h *EventHub) subscribe() (int, <-chan GlobalEvent) {
+	return h.subscribeWithScope(ScopeLocalAdmin)
+}
+
+func (h *EventHub) subscribeWithScope(scope AuthScope) (int, <-chan GlobalEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.clients == nil {
@@ -73,16 +94,16 @@ func (h *EventHub) subscribe() (int, <-chan GlobalEvent) {
 	h.nextID++
 	id := h.nextID
 	ch := make(chan GlobalEvent, 64)
-	h.clients[id] = ch
+	h.clients[id] = eventSubscriber{ch: ch, scope: scope}
 	return id, ch
 }
 
 func (h *EventHub) unsubscribe(id int) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ch, ok := h.clients[id]; ok {
+	if sub, ok := h.clients[id]; ok {
 		delete(h.clients, id)
-		close(ch)
+		close(sub.ch)
 	}
 }
 
@@ -114,7 +135,7 @@ func (s *Server) streamGlobalEvents(w http.ResponseWriter, request *http.Request
 		})
 	}
 
-	id, ch := s.cfg.Events.subscribe()
+	id, ch := s.cfg.Events.subscribeWithScope(AuthScopeFromContext(request.Context()))
 	defer s.cfg.Events.unsubscribe(id)
 
 	keepalive := time.NewTicker(25 * time.Second)

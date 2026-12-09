@@ -153,16 +153,18 @@ type Manager struct {
 	logger     *slog.Logger
 	now        func() time.Time
 
-	mu        sync.Mutex
-	record    Record
-	flowError string
-	pending   *pendingFlow
-	discovery *cachedDiscovery
-	jwks      *cachedJWKS
+	mu              sync.Mutex
+	record          Record
+	flowError       string
+	pending         *pendingFlow
+	discovery       *cachedDiscovery
+	jwks            *cachedJWKS
+	accountVersions map[string]uint64
 
-	// refreshMu serializes refresh_token rotation so concurrent LLM calls
-	// (main agent, title generator, subagents) and background sweeps never reuse a rotated token.
-	refreshMu sync.Mutex
+	// accountLocks serializes token refresh/logout per account ID so concurrent LLM calls
+	// and background sweeps never reuse a rotated token on the same account, while a slow
+	// backup-account refresh never blocks the active account and lock waits honor ctx cancellation.
+	accountLocks map[string]chan struct{}
 
 	bgCancel context.CancelFunc
 	bgDone   chan struct{}
@@ -239,12 +241,14 @@ func NewManager(cfg Config) (*Manager, error) {
 		return nil, err
 	}
 	mgr := &Manager{
-		cfg:        cfg,
-		storePath:  storePath,
-		httpClient: client,
-		logger:     logger,
-		now:        nowFn,
-		record:     rec,
+		cfg:             cfg,
+		storePath:       storePath,
+		httpClient:      client,
+		logger:          logger,
+		now:             nowFn,
+		record:          rec,
+		accountVersions: make(map[string]uint64),
+		accountLocks:    make(map[string]chan struct{}),
 	}
 	if cfg.BackgroundRefreshInterval > 0 {
 		mgr.startBackgroundRefresh()
@@ -677,114 +681,137 @@ func (m *Manager) Logout(ctx context.Context, resetClient bool) error {
 // LogoutAccount revokes the specified account's refresh token (best-effort) and removes it locally.
 // When accountID is empty, the currently active account is logged out.
 func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClient bool) error {
-	m.refreshMu.Lock()
-	defer m.refreshMu.Unlock()
-
 	targetReq := strings.TrimSpace(accountID)
 
-	m.mu.Lock()
-	m.record.Normalize()
-	if len(m.record.Accounts) == 0 {
-		if targetReq != "" {
+	var targetID string
+	for {
+		m.mu.Lock()
+		m.record.Normalize()
+		if len(m.record.Accounts) == 0 {
+			if targetReq != "" {
+				m.mu.Unlock()
+				return ErrAccountNotFound
+			}
+			if m.pending != nil {
+				m.stopPendingLocked(m.pending)
+			}
+			next := Record{
+				HostID:    m.record.HostID,
+				UpdatedAt: m.now().UTC(),
+			}
+			if !resetClient {
+				next.ClientID = m.record.ClientID
+			}
+			if err := SaveRecord(m.storePath, next); err != nil {
+				m.mu.Unlock()
+				return err
+			}
+			m.record = next
+			m.flowError = ""
+			status := m.statusLocked()
+			m.mu.Unlock()
+			m.notifyChange(status)
+			return nil
+		}
+
+		candidateID := targetReq
+		if candidateID == "" {
+			candidateID = m.record.ActiveAccountID
+		}
+		if _, idx := m.record.FindAccount(candidateID); idx < 0 {
 			m.mu.Unlock()
 			return ErrAccountNotFound
 		}
-		if m.pending != nil {
+		m.mu.Unlock()
+
+		unlock, err := m.acquireAccountLock(ctx, candidateID)
+		if err != nil {
+			return err
+		}
+
+		m.mu.Lock()
+		m.record.Normalize()
+		if targetReq == "" && m.record.ActiveAccountID != "" && m.record.ActiveAccountID != candidateID {
+			m.mu.Unlock()
+			unlock()
+			continue
+		}
+		targetID = candidateID
+		targetAcct, idx := m.record.FindAccount(targetID)
+		if idx < 0 {
+			m.mu.Unlock()
+			unlock()
+			return ErrAccountNotFound
+		}
+		if m.pending != nil && (m.pending.targetAccountID == targetID || len(m.record.Accounts) <= 1) {
 			m.stopPendingLocked(m.pending)
 		}
+		refreshToken := targetAcct.RefreshToken
+		clientID := targetAcct.ClientID
+		m.mu.Unlock()
+
+		defer unlock()
+
+		if refreshToken != "" && clientID != "" {
+			doc := m.getDiscovery(ctx)
+			if doc.RevocationEndpoint != "" {
+				if err := m.revokeToken(ctx, doc.RevocationEndpoint, clientID, refreshToken); err != nil {
+					m.logger.Warn("best-effort openai oauth token revocation failed", "error", err)
+				}
+			}
+		}
+
+		m.mu.Lock()
+		m.record.Normalize()
+		_, curIdx := m.record.FindAccount(targetID)
+		if curIdx < 0 {
+			status := m.statusLocked()
+			m.mu.Unlock()
+			m.notifyChange(status)
+			return nil
+		}
+		removed := m.record.Accounts[curIdx]
+		remaining := make([]AccountRecord, 0, len(m.record.Accounts)-1)
+		remaining = append(remaining, m.record.Accounts[:curIdx]...)
+		remaining = append(remaining, m.record.Accounts[curIdx+1:]...)
+
 		next := Record{
-			HostID:    m.record.HostID,
-			UpdatedAt: m.now().UTC(),
+			HostID:          m.record.HostID,
+			ActiveAccountID: m.record.ActiveAccountID,
+			Accounts:        remaining,
+			UpdatedAt:       m.now().UTC(),
 		}
-		if !resetClient {
-			next.ClientID = m.record.ClientID
+		if len(remaining) == 0 {
+			next.ActiveAccountID = ""
+			if !resetClient {
+				next.ClientID = removed.ClientID
+			}
+		} else if next.ActiveAccountID == targetID {
+			next.ActiveAccountID = ""
+			for _, candidate := range remaining {
+				if candidate.IsUsable() {
+					next.ActiveAccountID = candidate.ID
+					break
+				}
+			}
+			if next.ActiveAccountID == "" {
+				next.ActiveAccountID = remaining[0].ID
+			}
 		}
+		next.Normalize()
 		if err := SaveRecord(m.storePath, next); err != nil {
 			m.mu.Unlock()
 			return err
 		}
 		m.record = next
+		m.bumpAccountVersionLocked(targetID)
 		m.flowError = ""
 		status := m.statusLocked()
 		m.mu.Unlock()
+
 		m.notifyChange(status)
 		return nil
 	}
-
-	targetID := targetReq
-	if targetID == "" {
-		targetID = m.record.ActiveAccountID
-	}
-	targetAcct, idx := m.record.FindAccount(targetID)
-	if idx < 0 {
-		m.mu.Unlock()
-		return ErrAccountNotFound
-	}
-	if m.pending != nil && (m.pending.targetAccountID == targetID || len(m.record.Accounts) <= 1) {
-		m.stopPendingLocked(m.pending)
-	}
-	refreshToken := targetAcct.RefreshToken
-	clientID := targetAcct.ClientID
-	m.mu.Unlock()
-
-	if refreshToken != "" && clientID != "" {
-		doc := m.getDiscovery(ctx)
-		if doc.RevocationEndpoint != "" {
-			if err := m.revokeToken(ctx, doc.RevocationEndpoint, clientID, refreshToken); err != nil {
-				m.logger.Warn("best-effort openai oauth token revocation failed", "error", err)
-			}
-		}
-	}
-
-	m.mu.Lock()
-	m.record.Normalize()
-	_, curIdx := m.record.FindAccount(targetID)
-	if curIdx < 0 {
-		status := m.statusLocked()
-		m.mu.Unlock()
-		m.notifyChange(status)
-		return nil
-	}
-	removed := m.record.Accounts[curIdx]
-	remaining := make([]AccountRecord, 0, len(m.record.Accounts)-1)
-	remaining = append(remaining, m.record.Accounts[:curIdx]...)
-	remaining = append(remaining, m.record.Accounts[curIdx+1:]...)
-
-	next := Record{
-		HostID:          m.record.HostID,
-		ActiveAccountID: m.record.ActiveAccountID,
-		Accounts:        remaining,
-		UpdatedAt:       m.now().UTC(),
-	}
-	if len(remaining) == 0 {
-		next.ActiveAccountID = ""
-		if !resetClient {
-			next.ClientID = removed.ClientID
-		}
-	} else if next.ActiveAccountID == targetID {
-		next.ActiveAccountID = ""
-		for _, candidate := range remaining {
-			if candidate.IsUsable() {
-				next.ActiveAccountID = candidate.ID
-				break
-			}
-		}
-		if next.ActiveAccountID == "" {
-			next.ActiveAccountID = remaining[0].ID
-		}
-	}
-	next.Normalize()
-	if err := SaveRecord(m.storePath, next); err != nil {
-		m.mu.Unlock()
-		return err
-	}
-	m.record = next
-	m.flowError = ""
-	status := m.statusLocked()
-	m.mu.Unlock()
-
-	m.notifyChange(status)
-	return nil
 }
 
 // Token returns a valid OAuth access token for calling https://api.openai.com/v1,
@@ -842,31 +869,106 @@ func usableCachedToken(acct AccountRecord, now time.Time, refreshLead time.Durat
 	return "", false
 }
 
-func (m *Manager) refreshAccountLocked(ctx context.Context, accountID, rejectedToken string, force, background bool) (string, bool, error) {
-	m.refreshMu.Lock()
-	defer m.refreshMu.Unlock()
+func (m *Manager) bumpAccountVersionLocked(accountID string) {
+	if accountID == "" {
+		return
+	}
+	if m.accountVersions == nil {
+		m.accountVersions = make(map[string]uint64)
+	}
+	m.accountVersions[accountID]++
+}
 
-	now := m.now().UTC()
+func (m *Manager) acquireAccountLock(ctx context.Context, accountID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, contracts.ContextError("openai oauth refresh", err)
+	}
 	m.mu.Lock()
-	var (
-		target AccountRecord
-		ok     bool
-	)
-	if strings.TrimSpace(accountID) != "" {
-		var idx int
-		target, idx = m.record.FindAccount(accountID)
-		ok = idx >= 0
-	} else {
-		target, ok = m.record.ActiveAccount()
+	if m.accountLocks == nil {
+		m.accountLocks = make(map[string]chan struct{})
+	}
+	ch, ok := m.accountLocks[accountID]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		m.accountLocks[accountID] = ch
 	}
 	m.mu.Unlock()
 
-	if !ok {
-		if background {
-			return "", false, nil
-		}
-		return "", false, contracts.E(contracts.ErrAuthRequired, "尚未登录 ChatGPT 账号，请在桌面端设置中完成登录", nil)
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, contracts.ContextError("openai oauth refresh", ctx.Err())
 	}
+}
+
+func (m *Manager) refreshAccountLocked(ctx context.Context, accountID, rejectedToken string, force, background bool) (string, bool, error) {
+	requestedID := strings.TrimSpace(accountID)
+
+	var (
+		target          AccountRecord
+		expectedVersion uint64
+		unlock          func()
+	)
+	for {
+		m.mu.Lock()
+		var (
+			candidate AccountRecord
+			ok        bool
+		)
+		if requestedID != "" {
+			var idx int
+			candidate, idx = m.record.FindAccount(requestedID)
+			ok = idx >= 0
+		} else {
+			candidate, ok = m.record.ActiveAccount()
+		}
+		m.mu.Unlock()
+
+		if !ok {
+			if background {
+				return "", false, nil
+			}
+			return "", false, contracts.E(contracts.ErrAuthRequired, "尚未登录 ChatGPT 账号，请在桌面端设置中完成登录", nil)
+		}
+
+		var lockErr error
+		unlock, lockErr = m.acquireAccountLock(ctx, candidate.ID)
+		if lockErr != nil {
+			return "", false, lockErr
+		}
+
+		m.mu.Lock()
+		var idx int
+		if requestedID != "" {
+			target, idx = m.record.FindAccount(requestedID)
+			ok = idx >= 0
+		} else {
+			target, ok = m.record.ActiveAccount()
+			if ok && target.ID != candidate.ID {
+				// Active account switched while waiting for the lock; lock the newly active account instead.
+				m.mu.Unlock()
+				unlock()
+				continue
+			}
+		}
+		if ok {
+			expectedVersion = m.accountVersions[target.ID]
+		}
+		m.mu.Unlock()
+
+		if !ok {
+			unlock()
+			if background {
+				return "", false, nil
+			}
+			return "", false, contracts.E(contracts.ErrAuthRequired, "尚未登录 ChatGPT 账号，请在桌面端设置中完成登录", nil)
+		}
+		break
+	}
+	defer unlock()
+
+	now := m.now().UTC()
 	if target.NeedsReauth {
 		if background {
 			return "", false, nil
@@ -900,7 +1002,7 @@ func (m *Manager) refreshAccountLocked(ctx context.Context, accountID, rejectedT
 		if background {
 			return "", false, nil
 		}
-		m.markAccountReauthRequired(targetID, "缺少刷新令牌，请重新登录 ChatGPT", false)
+		m.markAccountReauthRequired(targetID, "缺少刷新令牌，请重新登录 ChatGPT", expectedVersion, true, false)
 		return "", false, contracts.E(contracts.ErrAuthRequired, "ChatGPT 登录已过期且无可用刷新令牌，请重新登录", nil)
 	}
 
@@ -925,7 +1027,18 @@ func (m *Manager) refreshAccountLocked(ctx context.Context, accountID, rejectedT
 	if err != nil {
 		if isTerminalRefreshError(oauthErr, statusCode) {
 			msg := formatOAuthError("刷新授权失败，请重新登录 ChatGPT", oauthErr)
-			m.markAccountReauthRequired(targetID, msg, background)
+			updatedByReauth, currentToken, usable := m.markAccountReauthRequired(targetID, msg, expectedVersion, true, background)
+			if updatedByReauth {
+				if background {
+					return "", false, nil
+				}
+				if usable && currentToken != "" {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return "", false, contracts.ContextError("openai oauth refresh", ctxErr)
+					}
+					return currentToken, false, nil
+				}
+			}
 			return "", false, contracts.E(contracts.ErrAuthRequired, msg, err)
 		}
 		return "", false, &contracts.Error{
@@ -955,7 +1068,18 @@ func (m *Manager) refreshAccountLocked(ctx context.Context, accountID, rejectedT
 	if strings.TrimSpace(tok.IDToken) != "" {
 		if acct, verifyErr := m.verifyIDToken(refreshCtx, doc, tok.IDToken, updated.ClientID, ""); verifyErr == nil {
 			if updated.Account.Sub != "" && acct.Sub != "" && acct.Sub != updated.Account.Sub {
-				m.markAccountReauthRequired(targetID, "刷新返回的 ChatGPT 账号身份不一致，请重新登录原账号", background)
+				updatedByReauth, currentToken, usable := m.markAccountReauthRequired(targetID, "刷新返回的 ChatGPT 账号身份不一致，请重新登录原账号", expectedVersion, true, background)
+				if updatedByReauth {
+					if background {
+						return "", false, nil
+					}
+					if usable && currentToken != "" {
+						if ctxErr := ctx.Err(); ctxErr != nil {
+							return "", false, contracts.ContextError("openai oauth refresh", ctxErr)
+						}
+						return currentToken, false, nil
+					}
+				}
 				return "", false, contracts.E(contracts.ErrAuthRequired, "刷新返回的 ChatGPT 账号身份不一致，请重新登录", nil)
 			}
 			if acct.ChatGPTAccountID == "" {
@@ -968,22 +1092,44 @@ func (m *Manager) refreshAccountLocked(ctx context.Context, accountID, rejectedT
 	updated.LastError = ""
 	updated.UpdatedAt = now
 
-	// Merge rotated credentials back into the target account without clobbering
-	// concurrent account switches or other accounts.
+	// Merge rotated credentials back into the target account only if its credential
+	// version has not changed while the network refresh was in flight (e.g. concurrent
+	// re-authorization reusing the same account ID).
 	m.mu.Lock()
 	m.record.Normalize()
-	_, idx := m.record.FindAccount(targetID)
-	if idx >= 0 {
-		next := m.record
-		next.Accounts = append([]AccountRecord(nil), m.record.Accounts...)
-		next.Accounts[idx] = updated
-		next.Normalize()
-		if err := SaveRecord(m.storePath, next); err != nil {
-			m.mu.Unlock()
-			return "", false, fmt.Errorf("persist refreshed openai oauth token: %w", err)
+	current, idx := m.record.FindAccount(targetID)
+	if idx < 0 {
+		m.mu.Unlock()
+		if background {
+			return "", false, nil
 		}
-		m.record = next
+		return "", false, contracts.E(contracts.ErrAuthRequired, "当前 ChatGPT 账号已退出登录，请重新登录", nil)
 	}
+	if m.accountVersions[targetID] != expectedVersion {
+		curToken := strings.TrimSpace(current.AccessToken)
+		curUsable := current.IsUsable() && curToken != ""
+		m.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return "", false, contracts.ContextError("openai oauth refresh", err)
+		}
+		if curUsable {
+			return curToken, false, nil
+		}
+		if background {
+			return "", false, nil
+		}
+		return "", false, contracts.E(contracts.ErrAuthRequired, "当前 ChatGPT 订阅授权已变更，请重新登录或重试", nil)
+	}
+	next := m.record
+	next.Accounts = append([]AccountRecord(nil), m.record.Accounts...)
+	next.Accounts[idx] = updated
+	next.Normalize()
+	if err := SaveRecord(m.storePath, next); err != nil {
+		m.mu.Unlock()
+		return "", false, fmt.Errorf("persist refreshed openai oauth token: %w", err)
+	}
+	m.record = next
+	m.bumpAccountVersionLocked(targetID)
 	m.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
@@ -1185,6 +1331,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 		return
 	}
 	m.record = next
+	m.bumpAccountVersionLocked(entry.ID)
 	m.flowError = ""
 	status := m.statusLocked()
 	m.mu.Unlock()
@@ -1292,20 +1439,31 @@ func (m *Manager) recordFailure(msg string) {
 	m.notifyChange(status)
 }
 
-func (m *Manager) markAccountReauthRequired(accountID, msg string, silent bool) {
+func (m *Manager) markAccountReauthRequired(accountID, msg string, expectedVersion uint64, checkVersion, silent bool) (versionChanged bool, currentToken string, usable bool) {
 	m.mu.Lock()
 	m.record.Normalize()
-	if _, idx := m.record.FindAccount(accountID); idx >= 0 {
-		m.record.Accounts[idx].NeedsReauth = true
-		m.record.Accounts[idx].LastError = msg
-		m.record.Accounts[idx].UpdatedAt = m.now().UTC()
-		m.record.Normalize()
-		_ = SaveRecord(m.storePath, m.record)
+	acct, idx := m.record.FindAccount(accountID)
+	if idx < 0 {
+		m.mu.Unlock()
+		return true, "", false
 	}
+	if checkVersion && m.accountVersions[accountID] != expectedVersion {
+		token := strings.TrimSpace(acct.AccessToken)
+		isUsable := acct.IsUsable() && token != ""
+		m.mu.Unlock()
+		return true, token, isUsable
+	}
+	m.record.Accounts[idx].NeedsReauth = true
+	m.record.Accounts[idx].LastError = msg
+	m.record.Accounts[idx].UpdatedAt = m.now().UTC()
+	m.record.Normalize()
+	m.bumpAccountVersionLocked(accountID)
+	_ = SaveRecord(m.storePath, m.record)
 	status := m.statusLocked()
 	status.Silent = silent
 	m.mu.Unlock()
 	m.notifyChange(status)
+	return false, "", false
 }
 
 func (m *Manager) notifyChange(status Status) {

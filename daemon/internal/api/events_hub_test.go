@@ -57,3 +57,37 @@ func TestEventHubConcurrentClose(t *testing.T) {
 	close(start)
 	wg.Wait()
 }
+
+func TestEventHubLocalAdminFiltering(t *testing.T) {
+	hub := NewEventHub()
+	defer hub.Close()
+
+	localID, localCh := hub.subscribeWithScope(ScopeLocalAdmin)
+	defer hub.unsubscribe(localID)
+	remoteID, remoteCh := hub.subscribeWithScope(ScopeRemoteClient)
+	defer hub.unsubscribe(remoteID)
+
+	hub.PublishLocalAdmin("openai_oauth_updated", map[string]any{"email": "secret@example.com"})
+	hub.Publish("run_finished", map[string]any{"sessionId": "s1"})
+
+	// Local admin receives both events in order.
+	first := <-localCh
+	if first.Type != "openai_oauth_updated" {
+		t.Fatalf("local admin first event = %q, want openai_oauth_updated", first.Type)
+	}
+	second := <-localCh
+	if second.Type != "run_finished" {
+		t.Fatalf("local admin second event = %q, want run_finished", second.Type)
+	}
+
+	// Remote client skips the local-admin-only event and receives only run_finished.
+	remoteEvt := <-remoteCh
+	if remoteEvt.Type != "run_finished" {
+		t.Fatalf("remote client received %q, want run_finished (must not receive openai_oauth_updated)", remoteEvt.Type)
+	}
+	select {
+	case extra := <-remoteCh:
+		t.Fatalf("unexpected extra event on remote channel: %+v", extra)
+	default:
+	}
+}

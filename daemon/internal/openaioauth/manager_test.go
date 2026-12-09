@@ -34,6 +34,7 @@ type mockOIDCServer struct {
 	earliestRefreshAt   int64
 	refreshCounter      atomic.Int32
 	refreshDelay        time.Duration
+	onRefresh           func(form url.Values)
 	issuedClientID      string
 	expectNonce         string
 	returnSub           string
@@ -100,6 +101,7 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 		refreshErr := m.nextRefreshError
 		earliest := m.earliestRefreshAt
 		delay := m.refreshDelay
+		onRefresh := m.onRefresh
 		nonce := m.expectNonce
 		sub := m.returnSub
 		chatgptAcctID := m.returnChatGPTAcctID
@@ -111,9 +113,15 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 		m.mu.Unlock()
 
 		if grant == "refresh_token" {
+			if onRefresh != nil {
+				onRefresh(r.Form)
+			}
 			if delay > 0 {
 				time.Sleep(delay)
 			}
+			m.mu.Lock()
+			refreshErr = m.nextRefreshError
+			m.mu.Unlock()
 			n := m.refreshCounter.Add(1)
 			if refreshErr != "" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -939,4 +947,372 @@ func TestBackgroundRefreshTickerRunsAndStopsCleanly(t *testing.T) {
 		t.Fatalf("expected background ticker to refresh expired account once, got %d", mock.refreshCounter.Load())
 	}
 	mgr.Close()
+}
+
+func TestRefreshDoesNotOverwriteConcurrentReauthCredentials(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	now := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+
+	refreshEntered := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	mock.onRefresh = func(form url.Values) {
+		close(refreshEntered)
+		<-releaseRefresh
+	}
+
+	dataDir := t.TempDir()
+	seed := Record{
+		HostID:          "urn:uuid:host-reauth-race",
+		ActiveAccountID: "acct-1",
+		Accounts: []AccountRecord{
+			{
+				ID:            "acct-1",
+				ClientID:      "oaiapp_reauth",
+				AccessToken:   "at_old",
+				RefreshToken:  "rt_old",
+				ExpiresAt:     now.Add(-time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_reauth", Email: "alice@example.com", Name: "Alice", PlanType: "pro"},
+				UpdatedAt:     now.Add(-time.Hour),
+			},
+		},
+	}
+	if err := SaveRecord(DefaultStorePath(dataDir), seed); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+
+	mgr, err := NewManager(Config{
+		DataDir: dataDir,
+		Issuer:  mock.server.URL,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// Start background refresh with the old refresh token and wait until it is in flight.
+	bgDone := make(chan int, 1)
+	go func() {
+		bgDone <- mgr.RefreshDueAccounts(context.Background())
+	}()
+	select {
+	case <-refreshEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background refresh to start")
+	}
+
+	// Complete interactive re-authorization for the same account while the old refresh is in flight.
+	mock.mu.Lock()
+	mock.returnSub = "sub_reauth"
+	mock.returnEmail = "alice@example.com"
+	mock.returnAccessToken = "at_reauthed_fresh"
+	mock.returnRefreshToken = "rt_reauthed_fresh"
+	mock.mu.Unlock()
+
+	startRes, err := mgr.StartWithOptions(context.Background(), StartOptions{AccountID: "acct-1"})
+	if err != nil {
+		t.Fatalf("StartWithOptions: %v", err)
+	}
+	authURL, err := url.Parse(startRes.AuthorizeURL)
+	if err != nil {
+		t.Fatalf("parse authorize url: %v", err)
+	}
+	q := authURL.Query()
+	mock.mu.Lock()
+	mock.expectNonce = q.Get("nonce")
+	mock.mu.Unlock()
+
+	cbURL := q.Get("redirect_uri") + "?code=code_reauth_1&state=" + url.QueryEscape(q.Get("state")) + "&client_id=oaiapp_reauth"
+	cbResp, err := http.Get(cbURL)
+	if err != nil {
+		t.Fatalf("GET callback: %v", err)
+	}
+	_ = cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("callback status=%d, want 200", cbResp.StatusCode)
+	}
+
+	// Now let the stale background refresh finish with its own rotated token.
+	close(releaseRefresh)
+	refreshed := <-bgDone
+	if refreshed != 0 {
+		t.Fatalf("stale refresh should not count as refreshed after concurrent reauth, got %d", refreshed)
+	}
+
+	tok, err := mgr.Token(context.Background())
+	if err != nil {
+		t.Fatalf("Token after race: %v", err)
+	}
+	if tok != "at_reauthed_fresh" {
+		t.Fatalf("expected re-authorized access token to be preserved, got %q", tok)
+	}
+	persisted, err := LoadRecord(DefaultStorePath(dataDir))
+	if err != nil {
+		t.Fatalf("LoadRecord: %v", err)
+	}
+	acct, idx := persisted.FindAccount("acct-1")
+	if idx < 0 {
+		t.Fatalf("expected acct-1 to exist")
+	}
+	if acct.RefreshToken != "rt_reauthed_fresh" || acct.AccessToken != "at_reauthed_fresh" {
+		t.Fatalf("stale refresh overwrote re-authorized credentials: %+v", acct)
+	}
+}
+
+func TestRefreshInvalidGrantDoesNotMarkReauthedAccountFailed(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	now := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+
+	refreshEntered := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	mock.onRefresh = func(form url.Values) {
+		close(refreshEntered)
+		<-releaseRefresh
+	}
+
+	dataDir := t.TempDir()
+	seed := Record{
+		HostID:          "urn:uuid:host-reauth-invalid-grant",
+		ActiveAccountID: "acct-1",
+		Accounts: []AccountRecord{
+			{
+				ID:            "acct-1",
+				ClientID:      "oaiapp_reauth2",
+				AccessToken:   "at_old",
+				RefreshToken:  "rt_old",
+				ExpiresAt:     now.Add(-time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_reauth2", Email: "alice@example.com", Name: "Alice", PlanType: "pro"},
+				UpdatedAt:     now.Add(-time.Hour),
+			},
+		},
+	}
+	if err := SaveRecord(DefaultStorePath(dataDir), seed); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+
+	mgr, err := NewManager(Config{
+		DataDir: dataDir,
+		Issuer:  mock.server.URL,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	bgDone := make(chan int, 1)
+	go func() {
+		bgDone <- mgr.RefreshDueAccounts(context.Background())
+	}()
+	select {
+	case <-refreshEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background refresh to start")
+	}
+
+	// Re-authorize the same account, then let the stale refresh fail with invalid_grant.
+	mock.mu.Lock()
+	mock.returnSub = "sub_reauth2"
+	mock.returnEmail = "alice@example.com"
+	mock.returnAccessToken = "at_new_ok"
+	mock.returnRefreshToken = "rt_new_ok"
+	mock.nextRefreshError = "invalid_grant"
+	mock.mu.Unlock()
+
+	startRes, err := mgr.StartWithOptions(context.Background(), StartOptions{AccountID: "acct-1"})
+	if err != nil {
+		t.Fatalf("StartWithOptions: %v", err)
+	}
+	authURL, err := url.Parse(startRes.AuthorizeURL)
+	if err != nil {
+		t.Fatalf("parse authorize url: %v", err)
+	}
+	q := authURL.Query()
+	mock.mu.Lock()
+	mock.expectNonce = q.Get("nonce")
+	mock.mu.Unlock()
+
+	cbURL := q.Get("redirect_uri") + "?code=code_reauth_2&state=" + url.QueryEscape(q.Get("state")) + "&client_id=oaiapp_reauth2"
+	cbResp, err := http.Get(cbURL)
+	if err != nil {
+		t.Fatalf("GET callback: %v", err)
+	}
+	_ = cbResp.Body.Close()
+
+	close(releaseRefresh)
+	<-bgDone
+
+	st := mgr.Status()
+	if st.NeedsReauth {
+		t.Fatalf("stale invalid_grant marked re-authorized account as NeedsReauth: %+v", st)
+	}
+	tok, err := mgr.Token(context.Background())
+	if err != nil || tok != "at_new_ok" {
+		t.Fatalf("Token after stale invalid_grant = (%q, %v), want (at_new_ok, nil)", tok, err)
+	}
+}
+
+func TestBackupAccountRefreshDoesNotBlockActiveAccount(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	now := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+
+	backupEntered := make(chan struct{})
+	releaseBackup := make(chan struct{})
+	mock.onRefresh = func(form url.Values) {
+		if form.Get("refresh_token") == "rt_backup" {
+			close(backupEntered)
+			<-releaseBackup
+		}
+	}
+
+	dataDir := t.TempDir()
+	seed := Record{
+		HostID:          "urn:uuid:host-per-acct-lock",
+		ActiveAccountID: "acct-active",
+		Accounts: []AccountRecord{
+			{
+				ID:            "acct-backup",
+				ClientID:      "oaiapp_backup",
+				AccessToken:   "at_backup_old",
+				RefreshToken:  "rt_backup",
+				ExpiresAt:     now.Add(-time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_backup", Email: "backup@example.com"},
+				UpdatedAt:     now.Add(-time.Hour),
+			},
+			{
+				ID:            "acct-active",
+				ClientID:      "oaiapp_active",
+				AccessToken:   "at_active_old",
+				RefreshToken:  "rt_active",
+				ExpiresAt:     now.Add(-time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_active", Email: "active@example.com"},
+				UpdatedAt:     now.Add(-time.Hour),
+			},
+		},
+	}
+	if err := SaveRecord(DefaultStorePath(dataDir), seed); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+
+	mgr, err := NewManager(Config{
+		DataDir: dataDir,
+		Issuer:  mock.server.URL,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// Kick off a slow background refresh specifically on the backup account.
+	bgDone := make(chan error, 1)
+	go func() {
+		_, _, err := mgr.refreshAccountLocked(context.Background(), "acct-backup", "", false, true)
+		bgDone <- err
+	}()
+	select {
+	case <-backupEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for backup refresh to start")
+	}
+
+	// While backup refresh is blocked, active account's Token() must succeed immediately.
+	activeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	tok, err := mgr.Token(activeCtx)
+	if err != nil {
+		close(releaseBackup)
+		t.Fatalf("active account Token() blocked or failed while backup refresh hung: %v", err)
+	}
+	if !strings.HasPrefix(tok, "at_refreshed_") {
+		close(releaseBackup)
+		t.Fatalf("unexpected active refreshed token: %q", tok)
+	}
+
+	close(releaseBackup)
+	if err := <-bgDone; err != nil {
+		t.Fatalf("backup refresh failed: %v", err)
+	}
+}
+
+func TestRefreshWaitHonorsContextCancellation(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	now := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	mock.onRefresh = func(form url.Values) {
+		close(firstEntered)
+		<-releaseFirst
+	}
+
+	dataDir := t.TempDir()
+	seed := Record{
+		HostID:          "urn:uuid:host-cancel-wait",
+		ActiveAccountID: "acct-1",
+		Accounts: []AccountRecord{
+			{
+				ID:            "acct-1",
+				ClientID:      "oaiapp_cancel",
+				AccessToken:   "at_old",
+				RefreshToken:  "rt_old",
+				ExpiresAt:     now.Add(-time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_cancel", Email: "cancel@example.com"},
+				UpdatedAt:     now.Add(-time.Hour),
+			},
+		},
+	}
+	if err := SaveRecord(DefaultStorePath(dataDir), seed); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+
+	mgr, err := NewManager(Config{
+		DataDir: dataDir,
+		Issuer:  mock.server.URL,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.Token(context.Background())
+		firstDone <- err
+	}()
+	select {
+	case <-firstEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first refresh to start")
+	}
+
+	// Second caller waiting on the same account's lock must exit promptly when ctx is cancelled.
+	waitCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = mgr.Token(waitCtx)
+	elapsed := time.Since(start)
+	if err == nil {
+		close(releaseFirst)
+		t.Fatal("expected cancelled waiting caller to return an error")
+	}
+	if elapsed > time.Second {
+		close(releaseFirst)
+		t.Fatalf("cancelled caller waited too long: %v", elapsed)
+	}
+	if contracts.CodeOf(err) != contracts.ErrTimeout && contracts.CodeOf(err) != contracts.ErrCancelled {
+		close(releaseFirst)
+		t.Fatalf("unexpected error code for cancelled wait: %v (code=%s)", err, contracts.CodeOf(err))
+	}
+
+	close(releaseFirst)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first refresh failed: %v", err)
+	}
 }

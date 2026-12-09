@@ -21,7 +21,7 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "load local settings", err)
 		return
 	}
-	if !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
+	if AuthScopeFromContext(request.Context()) == ScopeLocalAdmin && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
 		st := s.cfg.OpenAIOAuth.Status()
 		view.OpenAIOAuth = &st
 	}
@@ -116,7 +116,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "reload local settings", err)
 		return
 	}
-	if !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
+	if isLocalAdmin && !s.cfg.Headless && s.cfg.OpenAIOAuth != nil {
 		st := s.cfg.OpenAIOAuth.Status()
 		view.OpenAIOAuth = &st
 	}

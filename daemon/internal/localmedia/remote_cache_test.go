@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
+	"image/png"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -218,4 +221,176 @@ func TestRemoteImageDimensionsRespectJPEGOrientation(t *testing.T) {
 			t.Fatalf("%s thumbnail dimensions = %dx%d", order, w, h)
 		}
 	}
+}
+
+func TestThumbnailMemoryBudgetPlanAndCancellation(t *testing.T) {
+	// 8-bit 6000x6000 -> 1024x1024 would need ~188 MiB for Catmull-Rom scratch alone plus ~137 MiB decoded RGBA.
+	// The default 256 MiB limiter must keep the planned peak within budget by falling back to ApproxBiLinear.
+	cost, scaler, ok := defaultThumbnailLimiter.plan(6000, 6000, 1024, 1024, color.NRGBAModel)
+	if !ok {
+		t.Fatal("expected 8-bit 6000x6000 -> 1024x1024 to fit via low-memory scaler")
+	}
+	if cost > defaultThumbnailMemoryBudget {
+		t.Fatalf("planned memory cost %d exceeds default budget %d", cost, defaultThumbnailMemoryBudget)
+	}
+	if scaler == nil {
+		t.Fatal("expected non-nil scaler")
+	}
+
+	// 16-bit RGBA 6000x6000 decodes to 8 bytes/pixel (~275 MiB), exceeding the 256 MiB budget on its own.
+	if cost16, _, fits16 := defaultThumbnailLimiter.plan(6000, 6000, 1024, 1024, color.NRGBA64Model); fits16 {
+		t.Fatalf("expected 16-bit 6000x6000 PNG to exceed 256 MiB budget, got fits=true cost=%d", cost16)
+	}
+
+	// An image whose decoded pixels alone exceed the limiter budget must be rejected cleanly.
+	tinyLimiter := newThumbnailMemoryLimiter(1024)
+	if _, _, fits := tinyLimiter.plan(400, 400, 320, 320, color.NRGBAModel); fits {
+		t.Fatal("expected image larger than tiny budget to be rejected")
+	}
+
+	// Exhaust a custom limiter and verify waiting resize honors context cancellation,
+	// then succeeds once budget is released.
+	imgBytes := samplePNG(t, 640, 640)
+	needed, _, fits := defaultThumbnailLimiter.plan(640, 640, 320, 320, color.NRGBAModel)
+	if !fits {
+		t.Fatal("expected 640x640 -> 320x320 to fit")
+	}
+	limiter := newThumbnailMemoryLimiter(needed)
+	release, err := limiter.acquire(context.Background(), needed)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	out, mime, bucket, resized := resizeImageBytesWithLimiter(cancelCtx, limiter, imgBytes, "image/png", 320)
+	if resized || bucket != 0 || mime != "image/png" || !bytes.Equal(out, imgBytes) {
+		t.Fatalf("expected cancelled resize to fall back to original bytes, got resized=%v bucket=%d mime=%s", resized, bucket, mime)
+	}
+
+	// Release budget and verify resize now succeeds.
+	release()
+	out, mime, bucket, resized = resizeImageBytesWithLimiter(context.Background(), limiter, imgBytes, "image/png", 320)
+	if !resized || bucket != 320 || mime != "image/png" {
+		t.Fatalf("expected resize to succeed after budget release, got resized=%v bucket=%d mime=%s", resized, bucket, mime)
+	}
+	if w, h := probeImageDimensions(out, mime); w != 320 || h != 320 {
+		t.Fatalf("resized dimensions = %dx%d, want 320x320", w, h)
+	}
+}
+
+func TestThumbnailMemoryBudgetRejects16BitPNGOverBudget(t *testing.T) {
+	// Encode a real 16-bit RGBA PNG (image.NRGBA64 -> color.NRGBA64Model, 8 bytes/pixel).
+	src := image.NewNRGBA64(image.Rect(0, 0, 400, 400))
+	src.SetNRGBA64(0, 0, color.NRGBA64{R: 0xffff, G: 0x8000, B: 0x0000, A: 0xffff})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatalf("encode 16-bit png: %v", err)
+	}
+	raw := buf.Bytes()
+
+	// Budget comfortably fits 4 bytes/pixel (400*400*4 + 320*320*4 = ~1.05 MiB)
+	// but is smaller than 8 bytes/pixel (400*400*8 + 320*320*4 = ~1.69 MiB).
+	budgetBetween8And16Bit := int64(400*400*4+320*320*4) + (256 << 10)
+	narrowLimiter := newThumbnailMemoryLimiter(budgetBetween8And16Bit)
+
+	out, mime, bucket, resized := resizeImageBytesWithLimiter(context.Background(), narrowLimiter, raw, "image/png", 320)
+	if resized || bucket != 0 || mime != "image/png" || !bytes.Equal(out, raw) {
+		t.Fatalf("expected 16-bit PNG exceeding 8 B/px budget to skip resize, got resized=%v bucket=%d mime=%s", resized, bucket, mime)
+	}
+
+	// With enough budget for 8 bytes/pixel + dst buffer, the 16-bit PNG resizes cleanly.
+	adequateLimiter := newThumbnailMemoryLimiter(int64(400*400*8 + 320*320*4))
+	out, mime, bucket, resized = resizeImageBytesWithLimiter(context.Background(), adequateLimiter, raw, "image/png", 320)
+	if !resized || bucket != 320 || mime != "image/png" {
+		t.Fatalf("expected 16-bit PNG within 8 B/px budget to resize, got resized=%v bucket=%d mime=%s", resized, bucket, mime)
+	}
+	if w, h := probeImageDimensions(out, mime); w != 320 || h != 320 {
+		t.Fatalf("16-bit PNG thumbnail dimensions = %dx%d, want 320x320", w, h)
+	}
+}
+
+func TestTransparentWebPThumbnailPreservesAlpha(t *testing.T) {
+	// 400x400 static WebP fixtures (transparent corners, semi-transparent center):
+	// 1. VP8L lossless with alpha
+	// 2. VP8X lossy with ALPH chunk
+	// 3. VP8 opaque lossy
+	const (
+		vp8lAlphaB64  = "UklGRjgAAABXRUJQVlA4TCsAAAAvj8FjEA8Q8x8DGAw1AQhBGujfUgOr3T0R/Z8AvP87WY7z/ff+23ve/+ULAA=="
+		vp8xAlphaB64  = "UklGRp4CAABXRUJQVlA4WAoAAAAQAAAAjwEAjwEAQUxQSCYAAAABDzC0ERFCTQBCkAb6t9TAandPRP8nAO//TpbjfP+9//ae93/5AlZQOCBSAgAAEDEAnQEqkAGQAT5tNplJJCKioSK3uFiADYlnbuF3YRGAB6sSwPMBygGj/9H/6Kv9m3l3/b9QAAeomU10+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6fFC5q010+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6fEzjPL1t6HhQ8Gh4UPBoeFDwaKm99dPig17UeWmunph7BAiZTXT0NzKFzVpqyoa/8tNdPhEl+geWmuVqaXHl10+JnjQcUxc1UOifBTXT4oNe1Hlprp6X7dIoxc1aX5/+Wmunwn/ObsQHlpqrGg4pi5qodE+CmunxQa9qPLTXT0v26RRi5q0vz/8tNdPhP+c3YgPLTVWNBxTFzVQ6J8FNdPig17UeWmunpft0ijFzVpfndEFfcuIm+5cRN9y4ib7q6v/LTXT4SvZuzTeA60yXbWcbs03gOtMqaB6iZTXT4oXNWmunxQuatNdPihc1aa6fFC5q010+KFzVprp8ULmrTXT4oXNWmunxQuatNdPihc1aa6YAAA/v/rAAAAAAAAAAp//qkf3xvSz5TJgVjU/+AvQeY1ajx/8gn+B5Bub//K/wIWt/3px/OLmchUjg+IHxA+IHxA+IHxA+I0VDrBt0YlUPrylQDKYZTxrm98I0/IW7JhI1aFbmAjJBIVoJqkK0E1SFaCapCtBNUhWgmqQrQTVIVoJqkK0E1SFaCauDjLx+imR41+vergMphlPddf/Cog2LhElzQ7Degb0Degc78cWRBX0H1uEfHIQa/uAAAAAAAAAAAA"
+		vp8OpaqueB64  = "" +
+			"UklGRhgBAABXRUJQVlA4IAwBAABwGwCdASpKAUoBPm02mUmkIyKhICgAgA2JaW7h" +
+			"d2Ee3AfgAAAT2Ae+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32y" +
+			"ch77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych" +
+			"77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77" +
+			"ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZOQ99snIe+2TkPfbJyHvtk5D32ych77ZO" +
+			"Q99snIe+sAAA/v+gxf//9Js8gz5Bn5+///8/M7txftcS4NwIAAAAAAAAAAAAAAAA"
+	)
+
+	decodeFixture := func(tb *testing.T, b64 string) []byte {
+		tb.Helper()
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			tb.Fatalf("decode fixture: %v", err)
+		}
+		return raw
+	}
+
+	ctx := context.Background()
+	store, err := New(ctx, t.TempDir(), openTestDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		url  string
+		raw  []byte
+	}{
+		{name: "vp8l-alpha", url: "https://example.com/alpha-vp8l.webp", raw: decodeFixture(t, vp8lAlphaB64)},
+		{name: "vp8x-alpha", url: "https://example.com/alpha-vp8x.webp", raw: decodeFixture(t, vp8xAlphaB64)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !isAlphaWebP(tc.raw) {
+				t.Fatalf("expected isAlphaWebP=true for %s", tc.name)
+			}
+			cache := NewRemoteImageCache(store, func(context.Context, string) ([]byte, string, error) {
+				return tc.raw, "image/webp", nil
+			})
+			thumb, err := cache.FetchImageVariant(ctx, tc.url, 320)
+			if err != nil {
+				t.Fatalf("FetchImageVariant: %v", err)
+			}
+			if thumb.MIMEType != "image/png" {
+				t.Fatalf("thumbnail MIME = %q, want image/png", thumb.MIMEType)
+			}
+			decoded, err := png.Decode(bytes.NewReader(thumb.Data))
+			if err != nil {
+				t.Fatalf("png.Decode: %v", err)
+			}
+			_, _, _, cornerA := decoded.At(0, 0).RGBA()
+			if cornerA != 0 {
+				t.Fatalf("expected transparent corner alpha=0, got %d", cornerA)
+			}
+			// Second read hits disk cache and must still report image/png.
+			cached, err := cache.FetchImageVariant(ctx, tc.url, 320)
+			if err != nil || cached.MIMEType != "image/png" || !bytes.Equal(cached.Data, thumb.Data) {
+				t.Fatalf("cached thumbnail mismatch: mime=%q err=%v", cached.MIMEType, err)
+			}
+		})
+	}
+
+	t.Run("vp8-opaque-remains-jpeg", func(t *testing.T) {
+		raw := decodeFixture(t, vp8OpaqueB64)
+		if isAlphaWebP(raw) {
+			t.Fatal("expected isAlphaWebP=false for opaque VP8")
+		}
+		out, mime, bucket, resized := ResizeImageBytes(raw, "image/webp", 320)
+		if !resized || bucket != 320 || mime != "image/jpeg" {
+			t.Fatalf("opaque webp resize = (resized=%v bucket=%d mime=%q), want (true, 320, image/jpeg)", resized, bucket, mime)
+		}
+		if _, err := jpeg.Decode(bytes.NewReader(out)); err != nil {
+			t.Fatalf("jpeg.Decode: %v", err)
+		}
+	})
 }

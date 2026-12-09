@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,19 +63,21 @@ type remoteOriginal struct {
 // RemoteImageCache persists validated upstream images and derived thumbnails.
 // The store's separate media-object directory is unaffected by its capacity limits.
 type RemoteImageCache struct {
-	store      *Store
-	upstream   func(context.Context, string) ([]byte, string, error)
-	maxBytes   int64
-	maxEntries int
-	ttl        time.Duration
-	flight     singleflight.Group
-	diskMu     sync.Mutex
+	store       *Store
+	upstream    func(context.Context, string) ([]byte, string, error)
+	maxBytes    int64
+	maxEntries  int
+	ttl         time.Duration
+	flight      singleflight.Group
+	diskMu      sync.Mutex
+	thumbMemory *thumbnailMemoryLimiter
 }
 
 func NewRemoteImageCache(store *Store, upstream func(context.Context, string) ([]byte, string, error)) *RemoteImageCache {
 	return &RemoteImageCache{
 		store: store, upstream: upstream,
 		maxBytes: MaxRemoteCacheBytes, maxEntries: MaxRemoteCacheEntries, ttl: RemoteCacheTTL,
+		thumbMemory: defaultThumbnailLimiter,
 	}
 }
 
@@ -106,7 +109,9 @@ func (c *RemoteImageCache) FetchImageVariant(ctx context.Context, rawURL string,
 		}
 		key := fmt.Sprintf("%s/%s/w%d", hash, original.sha, bucket)
 		variant := c.flight.DoChan(key, func() (any, error) {
-			return c.thumbnail(hash, original, bucket), nil
+			thumbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			return c.thumbnail(thumbCtx, hash, original, bucket), nil
 		})
 		select {
 		case <-ctx.Done():
@@ -202,23 +207,28 @@ func (c *RemoteImageCache) touch(ctx context.Context, hash, accessedAt string) {
 	}
 }
 
-func (c *RemoteImageCache) thumbnail(hash string, original remoteOriginal, bucket int) CachedRemoteImage {
+func (c *RemoteImageCache) thumbnail(ctx context.Context, hash string, original remoteOriginal, bucket int) CachedRemoteImage {
 	path := c.thumbnailPath(hash, bucket)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	_, expectedMIME := thumbFormatForBytes(original.mimeType, original.data)
 	c.diskMu.Lock()
 	var sha string
 	_ = c.store.db.QueryRowContext(ctx, `SELECT content_sha256 FROM tuka_remote_image_cache WHERE url_hash = ?`, hash).Scan(&sha)
 	if sha == original.sha {
 		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
-			c.diskMu.Unlock()
-			_, mimeType := thumbFormat(original.mimeType)
-			return original.variant(data, mimeType, bucket)
+			detectedMIME := http.DetectContentType(data)
+			if detectedMIME == expectedMIME {
+				c.diskMu.Unlock()
+				return original.variant(data, detectedMIME, bucket)
+			}
 		}
 	}
 	c.diskMu.Unlock()
 
-	data, mimeType, effectiveBucket, resized := ResizeImageBytes(original.data, original.mimeType, bucket)
+	limiter := c.thumbMemory
+	if limiter == nil {
+		limiter = defaultThumbnailLimiter
+	}
+	data, mimeType, effectiveBucket, resized := resizeImageBytesWithLimiter(ctx, limiter, original.data, original.mimeType, bucket)
 	if resized && int64(len(original.data)+len(data)) <= c.maxBytes {
 		c.diskMu.Lock()
 		defer c.diskMu.Unlock()
@@ -226,12 +236,19 @@ func (c *RemoteImageCache) thumbnail(hash string, original remoteOriginal, bucke
 		var currentSHA string
 		var entryBytes int64
 		if err := c.store.db.QueryRowContext(ctx, `SELECT content_sha256, size_bytes FROM tuka_remote_image_cache WHERE url_hash = ?`, hash).
-			Scan(&currentSHA, &entryBytes); err == nil && currentSHA == original.sha && entryBytes+int64(len(data)) <= c.maxBytes {
-			if err := writeAtomic(path, data); err == nil {
-				if _, err := c.store.db.ExecContext(ctx, `UPDATE tuka_remote_image_cache SET size_bytes = size_bytes + ? WHERE url_hash = ?`, len(data), hash); err == nil {
-					c.evict(ctx)
-				} else {
-					_ = os.Remove(path)
+			Scan(&currentSHA, &entryBytes); err == nil && currentSHA == original.sha {
+			var oldThumbSize int64
+			if info, statErr := os.Stat(path); statErr == nil {
+				oldThumbSize = info.Size()
+			}
+			delta := int64(len(data)) - oldThumbSize
+			if entryBytes+delta <= c.maxBytes {
+				if err := writeAtomic(path, data); err == nil {
+					if _, err := c.store.db.ExecContext(ctx, `UPDATE tuka_remote_image_cache SET size_bytes = MAX(0, size_bytes + ?) WHERE url_hash = ?`, delta, hash); err == nil {
+						c.evict(ctx)
+					} else if oldThumbSize == 0 {
+						_ = os.Remove(path)
+					}
 				}
 			}
 		}

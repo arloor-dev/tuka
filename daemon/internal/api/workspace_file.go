@@ -129,6 +129,7 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Header.Get("If-None-Match") == etag {
 		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, no-cache")
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -145,7 +146,7 @@ func (s *Server) serveWorkspaceFile(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusRequestEntityTooLarge, "file_too_large", "文件超过 50 MiB 限制")
 			return
 		}
-		resizedBytes, outMIME, _, resized := localmedia.ResizeImageBytes(raw, mimeType, requestedWidth)
+		resizedBytes, outMIME, _, resized := localmedia.ResizeImageBytesContext(r.Context(), raw, mimeType, requestedWidth)
 		if resized {
 			mimeType = outMIME
 			bodyReader = bytes.NewReader(resizedBytes)

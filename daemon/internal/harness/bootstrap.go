@@ -264,7 +264,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 						st.RestartRequired = true
 					}
 				}
-				eventHub.Publish("openai_oauth_updated", map[string]any{
+				eventHub.PublishLocalAdmin("openai_oauth_updated", map[string]any{
 					"status":          st,
 					"restartRequired": st.RestartRequired,
 				})

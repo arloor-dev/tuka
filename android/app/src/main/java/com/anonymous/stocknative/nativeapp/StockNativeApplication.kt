@@ -25,7 +25,6 @@ class StockNativeApplication : Application(), ImageLoaderFactory {
                     .maxSizeBytes(150L * 1024 * 1024)
                     .build()
             }
-            .respectCacheHeaders(false)
             .okHttpClient {
                 OkHttpClient.Builder()
                     .addInterceptor(
