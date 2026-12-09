@@ -5,7 +5,12 @@ use crate::ui::a11y::{
 };
 use crate::ui::app_shell::copy_button;
 use crate::ui::model_icons::{model_logo_badge, model_logo_icon};
+use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
+use crate::updater::{
+    GITHUB_RELEASES_WEB_URL, UpdatePhase, UpdateReleaseInfo, UpdateSnapshot, format_bytes_human,
+    format_published_date,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
@@ -2518,6 +2523,553 @@ pub fn render_memory_panel<T: 'static>(
         .child(toggle_card)
         .child(editor_card)
         .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_update_card<T: 'static>(
+    snapshot: &UpdateSnapshot,
+    auto_check: bool,
+    auto_download: bool,
+    skipped_version: Option<&str>,
+    cx: &mut Context<T>,
+    on_check_now: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_download_and_install: impl Fn(&mut T, UpdateReleaseInfo, &mut Window, &mut Context<T>) + 'static,
+    on_install_ready: impl Fn(&mut T, UpdateReleaseInfo, std::path::PathBuf, &mut Window, &mut Context<T>)
+        + 'static,
+    on_toggle_auto_check: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_auto_download: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_skip_version: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + 'static,
+    on_dismiss_prev_error: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let quiet = crate::ui::theme::quiet_text(is_dark);
+
+    let (badge_dot, badge_bg, badge_fg, badge_border, badge_text, badge_spinning) =
+        match &snapshot.phase {
+            UpdatePhase::Idle => (
+                quiet,
+                theme.muted,
+                theme.muted_foreground,
+                crate::ui::theme::subtle_card_border(is_dark),
+                format!("当前 v{}", snapshot.current_version),
+                false,
+            ),
+            UpdatePhase::Checking => (
+                theme.primary,
+                theme.primary.opacity(if is_dark { 0.18 } else { 0.10 }),
+                theme.primary,
+                theme.primary.opacity(0.30),
+                "正在检查更新…".to_string(),
+                true,
+            ),
+            UpdatePhase::UpToDate => (
+                theme.success,
+                theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.success,
+                theme.success.opacity(0.30),
+                format!("已是最新 v{}", snapshot.current_version),
+                false,
+            ),
+            UpdatePhase::Available { release } => (
+                theme.primary,
+                theme.primary.opacity(if is_dark { 0.18 } else { 0.10 }),
+                theme.primary,
+                theme.primary.opacity(0.30),
+                format!("发现新版本 v{}", release.version),
+                false,
+            ),
+            UpdatePhase::Downloading {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let pct = total_bytes
+                    .filter(|t| *t > 0)
+                    .map(|t| ((*downloaded_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0))
+                    .map(|p| format!("下载中 {:.0}%", p))
+                    .unwrap_or_else(|| format!("下载中 {}", format_bytes_human(*downloaded_bytes)));
+                (
+                    theme.primary,
+                    theme.primary.opacity(if is_dark { 0.18 } else { 0.10 }),
+                    theme.primary,
+                    theme.primary.opacity(0.30),
+                    pct,
+                    true,
+                )
+            }
+            UpdatePhase::ReadyToInstall { release, .. } => (
+                theme.success,
+                theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.success,
+                theme.success.opacity(0.30),
+                format!("v{} 已下载就绪", release.version),
+                false,
+            ),
+            UpdatePhase::Installing { release } => (
+                theme.primary,
+                theme.primary.opacity(if is_dark { 0.18 } else { 0.10 }),
+                theme.primary,
+                theme.primary.opacity(0.30),
+                format!("正在安装 v{}…", release.version),
+                true,
+            ),
+            UpdatePhase::Error { .. } => (
+                theme.danger,
+                theme.danger.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.danger,
+                theme.danger.opacity(0.30),
+                "更新异常".to_string(),
+                false,
+            ),
+        };
+
+    let status_badge = h_flex()
+        .id("app-update-status-badge")
+        .accessibility_id("tuka.settings.update.status")
+        .role(Role::Status)
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .bg(badge_bg)
+        .border_1()
+        .border_color(badge_border)
+        .text_xs()
+        .font_medium()
+        .text_color(badge_fg)
+        .child(if badge_spinning {
+            Spinner::new().xsmall().color(badge_fg).into_any_element()
+        } else {
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(badge_dot)
+                .into_any_element()
+        })
+        .child(badge_text)
+        .into_any_element();
+
+    let leading_icon = h_flex()
+        .size(px(28.))
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(theme.primary.opacity(if is_dark { 0.18 } else { 0.10 }))
+        .child(Icon::new(IconName::Download).small().text_color(theme.primary))
+        .into_any_element();
+
+    let mut card = render_section_card_with_header(
+        "workspace.updates",
+        "应用更新",
+        "基于 GitHub Releases 自动检查更新，校验 SHA-256 后自动静默安装并重启。",
+        Some(leading_icon),
+        Some(status_badge),
+        cx,
+    );
+
+    if let Some(prev_err) = &snapshot.previous_install_error {
+        card = card.child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .bg(theme.danger.opacity(if is_dark { 0.16 } else { 0.10 }))
+                .border_1()
+                .border_color(theme.danger.opacity(0.35))
+                .child(
+                    a11y_alert(
+                        "update-prev-error",
+                        format!("上次自动安装未完成：{prev_err}"),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.danger),
+                )
+                .child(
+                    Button::new("update-dismiss-prev-error")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X).xsmall())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_dismiss_prev_error(this, window, cx);
+                        })),
+                ),
+        );
+    }
+
+    card = card.child(
+        v_flex()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                a11y_label("update-auto-check-label", "自动检查更新")
+                                    .text_sm()
+                                    .font_medium(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "当前版本 v{} · 启动后自动检查并每 4 小时定期静默检查 GitHub Releases。",
+                                        snapshot.current_version
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Switch::new("update-auto-check-switch")
+                            .accessibility_label("自动检查更新")
+                            .checked(auto_check)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                on_toggle_auto_check(this, *checked, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                a11y_label("update-auto-download-label", "发现新版本时自动后台下载")
+                                    .text_sm()
+                                    .font_medium(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if let Some(reason) = &snapshot.install_unsupported_reason {
+                                        reason.clone()
+                                    } else {
+                                        "后台静默下载并完成 SHA-256 校验，就绪后点击「立即重启并安装」即可秒级升级。".to_string()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Switch::new("update-auto-download-switch")
+                            .accessibility_label("发现新版本时自动后台下载")
+                            .checked(auto_download && snapshot.can_auto_install)
+                            .disabled(!snapshot.can_auto_install)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                on_toggle_auto_download(this, *checked, window, cx);
+                            })),
+                    ),
+            ),
+    );
+
+    if let UpdatePhase::Downloading {
+        release,
+        downloaded_bytes,
+        total_bytes,
+    } = &snapshot.phase
+    {
+        let ratio = total_bytes
+            .filter(|t| *t > 0)
+            .map(|t| (*downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let progress_label = match total_bytes.filter(|t| *t > 0) {
+            Some(total) => format!(
+                "正在下载 {} · {} / {} ({:.0}%)",
+                release.asset_name,
+                format_bytes_human(*downloaded_bytes),
+                format_bytes_human(total),
+                ratio * 100.0
+            ),
+            None => format!(
+                "正在下载 {} · {}",
+                release.asset_name,
+                format_bytes_human(*downloaded_bytes)
+            ),
+        };
+        card = card.child(
+            v_flex()
+                .gap_1p5()
+                .p_3()
+                .rounded(px(8.))
+                .bg(theme.secondary.opacity(if is_dark { 0.45 } else { 0.55 }))
+                .border_1()
+                .border_color(crate::ui::theme::subtle_card_border(is_dark))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(progress_label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(theme.muted)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(ratio))
+                                .rounded_full()
+                                .bg(theme.primary),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(release) = snapshot.available_release() {
+        let published = format_published_date(&release.published_at);
+        let meta = if published.is_empty() {
+            format!(
+                "{} · {}",
+                release.asset_name,
+                format_bytes_human(release.asset_size)
+            )
+        } else {
+            format!(
+                "发布于 {} · {} · {}",
+                published,
+                release.asset_name,
+                format_bytes_human(release.asset_size)
+            )
+        };
+        let notes_preview = summarize_release_notes(&release.notes);
+        let mut release_box = v_flex()
+            .gap_1p5()
+            .p_3()
+            .rounded(px(8.))
+            .bg(theme.secondary.opacity(if is_dark { 0.45 } else { 0.55 }))
+            .border_1()
+            .border_color(crate::ui::theme::subtle_card_border(is_dark))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child(format!("{} ({})", release.title, release.tag_name)),
+                    )
+                    .child(div().text_xs().text_color(quiet).child(meta)),
+            );
+        if !notes_preview.is_empty() {
+            release_box = release_box.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(notes_preview),
+            );
+        }
+        card = card.child(release_box);
+    }
+
+    if let UpdatePhase::Error { message, .. } = &snapshot.phase {
+        card = card.child(
+            a11y_alert("update-current-error", message.clone())
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .bg(theme.danger.opacity(if is_dark { 0.16 } else { 0.10 }))
+                .border_1()
+                .border_color(theme.danger.opacity(0.35))
+                .text_xs()
+                .text_color(theme.danger),
+        );
+    }
+
+    let is_busy = snapshot.is_busy();
+    let release_url = snapshot
+        .available_release()
+        .map(|r| r.html_url.clone())
+        .unwrap_or_else(|| GITHUB_RELEASES_WEB_URL.to_string());
+
+    let mut actions = h_flex().items_center().gap_2().flex_wrap();
+    match &snapshot.phase {
+        UpdatePhase::ReadyToInstall {
+            release,
+            downloaded_path,
+        } if snapshot.can_auto_install => {
+            let rel = release.clone();
+            let path = downloaded_path.clone();
+            actions = actions
+                .child(
+                    Button::new("update-install-ready-btn")
+                        .accessibility_id("tuka.settings.update.install")
+                        .primary()
+                        .small()
+                        .icon(Icon::new(IconName::Download).xsmall())
+                        .label(format!("立即重启并安装 v{}", release.version))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_install_ready(this, rel.clone(), path.clone(), window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("update-recheck-btn")
+                        .accessibility_id("tuka.settings.update.check")
+                        .secondary()
+                        .small()
+                        .disabled(is_busy)
+                        .label("重新检查")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_check_now(this, window, cx);
+                        })),
+                );
+        }
+        UpdatePhase::Available { release } if snapshot.can_auto_install => {
+            let rel = release.clone();
+            actions = actions
+                .child(
+                    Button::new("update-download-install-btn")
+                        .accessibility_id("tuka.settings.update.download")
+                        .primary()
+                        .small()
+                        .icon(Icon::new(IconName::Download).xsmall())
+                        .label(format!("下载并安装 v{}", release.version))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_download_and_install(this, rel.clone(), window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("update-recheck-btn")
+                        .accessibility_id("tuka.settings.update.check")
+                        .secondary()
+                        .small()
+                        .disabled(is_busy)
+                        .label("重新检查")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_check_now(this, window, cx);
+                        })),
+                );
+        }
+        UpdatePhase::Error {
+            release: Some(release),
+            ..
+        } if snapshot.can_auto_install => {
+            let rel = release.clone();
+            actions = actions
+                .child(
+                    Button::new("update-retry-download-btn")
+                        .accessibility_id("tuka.settings.update.retry")
+                        .primary()
+                        .small()
+                        .icon(Icon::new(IconName::Download).xsmall())
+                        .label(format!("重试下载并安装 v{}", release.version))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_download_and_install(this, rel.clone(), window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("update-recheck-btn")
+                        .accessibility_id("tuka.settings.update.check")
+                        .secondary()
+                        .small()
+                        .disabled(is_busy)
+                        .label("重新检查")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_check_now(this, window, cx);
+                        })),
+                );
+        }
+        _ => {
+            actions = actions.child(
+                Button::new("update-check-now-btn")
+                    .accessibility_id("tuka.settings.update.check")
+                    .primary()
+                    .small()
+                    .disabled(is_busy)
+                    .label(if matches!(snapshot.phase, UpdatePhase::Checking) {
+                        "检查中…"
+                    } else {
+                        "立即检查更新"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_check_now(this, window, cx);
+                    })),
+            );
+        }
+    }
+
+    actions = actions.child(
+        Button::new("update-open-releases-btn")
+            .accessibility_id("tuka.settings.update.open-release")
+            .secondary()
+            .small()
+            .icon(Icon::new(IconName::ExternalLink).xsmall())
+            .label("打开发布页")
+            .on_click(move |_, _, cx| {
+                cx.open_url(&release_url);
+            }),
+    );
+
+    if let Some(release) = snapshot.available_release()
+        && !is_busy
+    {
+        let is_skipped = skipped_version.is_some_and(|v| v == release.version);
+        let next_skip = if is_skipped {
+            None
+        } else {
+            Some(release.version.clone())
+        };
+        actions = actions.child(
+            Button::new("update-skip-version-btn")
+                .ghost()
+                .small()
+                .label(if is_skipped {
+                    "恢复此版本提醒"
+                } else {
+                    "跳过此版本"
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_skip_version(this, next_skip.clone(), window, cx);
+                })),
+        );
+    }
+
+    card.child(actions).into_any_element()
+}
+
+fn summarize_release_notes(raw: &str) -> String {
+    let mut lines = Vec::new();
+    let mut in_code_fence = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() || trimmed == "---" {
+            continue;
+        }
+        if trimmed.starts_with("### SHA-256") || trimmed.starts_with("## Tuka Desktop") {
+            continue;
+        }
+        lines.push(trimmed.trim_start_matches('#').trim());
+        if lines.len() >= 5 {
+            break;
+        }
+    }
+    lines.join("\n")
 }
 
 pub fn render_workspace_panel<T: 'static>(

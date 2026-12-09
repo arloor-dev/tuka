@@ -65,6 +65,9 @@ pub struct DesktopPreferences {
     pub inspector_visible: bool,
     pub tray_hint_shown: bool,
     pub browser_bridge_hint_dismissed: bool,
+    pub auto_check_updates: bool,
+    pub auto_download_updates: bool,
+    pub skipped_update_version: Option<String>,
     window: Option<WindowGeometry>,
 }
 
@@ -87,6 +90,9 @@ impl Default for DesktopPreferences {
             inspector_visible: false,
             tray_hint_shown: false,
             browser_bridge_hint_dismissed: false,
+            auto_check_updates: true,
+            auto_download_updates: true,
+            skipped_update_version: None,
             window: None,
         }
     }
@@ -174,6 +180,9 @@ mod tests {
             ui_text_smoothing: UiTextSmoothing::Grayscale,
             inspector_visible: true,
             browser_bridge_hint_dismissed: true,
+            auto_check_updates: false,
+            auto_download_updates: false,
+            skipped_update_version: Some("0.1.9".to_string()),
             ..Default::default()
         };
         prefs.capture_bounds(WindowBounds::Maximized(Bounds::new(

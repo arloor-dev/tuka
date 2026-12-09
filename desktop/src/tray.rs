@@ -10,17 +10,29 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 pub enum TrayCommand {
     ShowWindow,
     ToggleAutostart,
+    CheckUpdates,
     QuitApp,
 }
 
 pub struct TrayHandle {
     pub _tray: TrayIcon,
     autostart_item: CheckMenuItem,
+    update_item: MenuItem,
+    last_update_label: std::sync::Mutex<String>,
 }
 
 impl TrayHandle {
     pub fn set_autostart_checked(&self, checked: bool) {
         self.autostart_item.set_checked(checked);
+    }
+
+    pub fn set_update_label(&self, label: &str) {
+        let mut last = self.last_update_label.lock().unwrap();
+        if last.as_str() == label {
+            return;
+        }
+        self.update_item.set_text(label);
+        *last = label.to_string();
     }
 }
 
@@ -69,10 +81,13 @@ pub fn setup_tray(
         autostart_enabled,
         None,
     );
+    let initial_update_label = "检查更新…";
+    let update_item = MenuItem::with_id("tuka.check_updates", initial_update_label, true, None);
     let sep = PredefinedMenuItem::separator();
     let quit_item = MenuItem::with_id("tuka.quit", "完全退出 Tuka", true, quit_app_accelerator());
     let _ = menu.append(&show_item);
     let _ = menu.append(&autostart_item);
+    let _ = menu.append(&update_item);
     let _ = menu.append(&sep);
     let _ = menu.append(&quit_item);
 
@@ -104,6 +119,9 @@ pub fn setup_tray(
                     "tuka.autostart" => {
                         let _ = tx_menu.send_blocking(TrayCommand::ToggleAutostart);
                     }
+                    "tuka.check_updates" => {
+                        let _ = tx_menu.send_blocking(TrayCommand::CheckUpdates);
+                    }
                     "tuka.quit" => {
                         let _ = tx_menu.send_blocking(TrayCommand::QuitApp);
                     }
@@ -133,6 +151,8 @@ pub fn setup_tray(
     Some(TrayHandle {
         _tray: tray,
         autostart_item,
+        update_item,
+        last_update_label: std::sync::Mutex::new(initial_update_label.to_string()),
     })
 }
 

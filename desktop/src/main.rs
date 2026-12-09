@@ -9,6 +9,7 @@ mod sidecar;
 mod state;
 mod tray;
 mod ui;
+mod updater;
 
 use crate::api::client::ApiClient;
 use crate::sidecar::SidecarManager;
@@ -17,6 +18,7 @@ use crate::ui::app_shell::{
     CancelRun, CloseInspector, FocusTaskSearch, NavigateBack, NavigateForward, NewTask,
     OpenSettings, ToggleInspector, ToggleSidebar, TukaApp, WindowReopenState,
 };
+use crate::updater::{UpdateManager, UpdatePhase, UpdateSettings};
 use gpui::{
     AppContext as _, AssetSource, BorrowAppContext as _, Entity, KeyBinding, QuitMode, Result,
     SharedString, TitlebarOptions, WindowOptions, px, size,
@@ -37,7 +39,7 @@ const SIDECAR_WATCHDOG_BASE_INTERVAL: Duration = Duration::from_secs(5);
 const SIDECAR_WATCHDOG_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
-gpui::actions!(tuka, [HideToTray, CloseToTray, QuitTuka]);
+gpui::actions!(tuka, [HideToTray, CloseToTray, QuitTuka, CheckForUpdates]);
 
 struct TukaAssets;
 
@@ -169,9 +171,11 @@ struct MainWindowHost {
     rt: tokio::runtime::Handle,
     sidecar: SidecarManager,
     api: ApiClient,
+    updater: UpdateManager,
     preferences_path: PathBuf,
     has_tray: bool,
     opening_window: bool,
+    pending_open_updates: bool,
     main_window: Option<gpui::WindowHandle<Root>>,
     app_entity: Option<Entity<TukaApp>>,
     reopen_state: Option<WindowReopenState>,
@@ -289,7 +293,7 @@ fn finish_hide_to_tray(
 }
 
 fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui::App) {
-    let Some((rt, sidecar, api, preferences_path, has_tray, reopen_state)) =
+    let Some((rt, sidecar, api, updater, preferences_path, has_tray, reopen_state)) =
         cx.try_global::<MainWindowHost>().and_then(|host| {
             if host.opening_window {
                 return None;
@@ -298,6 +302,7 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
                 host.rt.clone(),
                 host.sidecar.clone(),
                 host.api.clone(),
+                host.updater.clone(),
                 host.preferences_path.clone(),
                 host.has_tray,
                 host.reopen_state.clone(),
@@ -351,6 +356,7 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
                 rt.clone(),
                 sidecar.clone(),
                 api.clone(),
+                updater.clone(),
                 preferences.clone(),
                 preferences_path.clone(),
                 window,
@@ -392,12 +398,17 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
         let _ = cx.update(|cx| match result {
             Ok(main_window) => {
                 let entity = app_entity.borrow_mut().take();
+                let mut open_updates = false;
                 if cx.has_global::<MainWindowHost>() {
                     cx.update_global::<MainWindowHost, _>(|host, _| {
                         host.opening_window = false;
                         host.main_window = Some(main_window);
-                        host.app_entity = entity;
+                        host.app_entity = entity.clone();
+                        open_updates = std::mem::take(&mut host.pending_open_updates);
                     });
+                }
+                if open_updates && let Some(view) = entity {
+                    view.update(cx, |app, cx| app.open_updates_from_external(cx));
                 }
                 if activate_after_open {
                     #[cfg(target_os = "windows")]
@@ -416,6 +427,35 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
         });
     })
     .detach();
+}
+
+fn open_updates_window(cx: &mut gpui::App) {
+    #[cfg(target_os = "macos")]
+    mac_icon::unhide_app();
+
+    let existing = cx
+        .try_global::<MainWindowHost>()
+        .map(|host| (host.main_window, host.app_entity.clone()));
+    if let Some((Some(win), Some(view))) = existing
+        && win
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                view.update(cx, |app, cx| app.open_updates_from_external(cx));
+            })
+            .is_ok()
+    {
+        #[cfg(target_os = "windows")]
+        win_window::show_main_window();
+        cx.activate(true);
+        return;
+    }
+
+    if cx.has_global::<MainWindowHost>() {
+        cx.update_global::<MainWindowHost, _>(|host, _| {
+            host.pending_open_updates = true;
+        });
+    }
+    open_main_window(false, true, cx);
 }
 
 fn open_or_activate_main_window(cx: &mut gpui::App) {
@@ -657,6 +697,17 @@ fn main() {
     });
     let endpoint = sidecar.endpoint();
     let preferences_path = std::path::Path::new(&endpoint.data_dir).join("desktop-ui.json");
+    let initial_prefs = ui::preferences::DesktopPreferences::load(&preferences_path);
+    let updater = UpdateManager::new(
+        rt_handle.clone(),
+        PathBuf::from(&endpoint.data_dir),
+        UpdateSettings {
+            auto_check: initial_prefs.auto_check_updates,
+            auto_download: initial_prefs.auto_download_updates,
+            skipped_version: initial_prefs.skipped_update_version.clone(),
+        },
+    );
+    let mut update_loop = Some(updater.spawn_background_loop());
     let api = ApiClient::new(endpoint);
 
     let mut sidecar_watchdog = spawn_sidecar_watchdog(
@@ -701,6 +752,7 @@ fn main() {
             cx.set_menus([
                 Menu::new("Tuka").items([
                     MenuItem::action("设置…", OpenSettings),
+                    MenuItem::action("检查更新…", CheckForUpdates),
                     MenuItem::separator(),
                     MenuItem::action("收起到菜单栏", HideToTray),
                     MenuItem::action("完全退出 Tuka", QuitTuka),
@@ -755,13 +807,46 @@ fn main() {
             rt: rt_handle.clone(),
             sidecar: sidecar_for_run.clone(),
             api: api.clone(),
+            updater: updater.clone(),
             preferences_path: preferences_path.clone(),
             has_tray,
             opening_window: false,
+            pending_open_updates: false,
             main_window: None,
             app_entity: None,
             reopen_state: None,
         });
+
+        // Keep tray menu update label synced with process-level UpdateManager state.
+        let mut update_tray_rx = updater.subscribe();
+        cx.spawn(async move |cx| {
+            loop {
+                let label = match &update_tray_rx.borrow().phase {
+                    UpdatePhase::Available { release } => {
+                        format!("发现新版本 v{}…", release.version)
+                    }
+                    UpdatePhase::Downloading { release, .. } => {
+                        format!("正在下载 v{}…", release.version)
+                    }
+                    UpdatePhase::ReadyToInstall { release, .. } => {
+                        format!("重启并安装 v{}…", release.version)
+                    }
+                    UpdatePhase::Installing { release } => {
+                        format!("正在安装 v{}…", release.version)
+                    }
+                    _ => "检查更新…".to_string(),
+                };
+                let _ = cx.update(|cx| {
+                    if let Some(tray) = cx.try_global::<TrayHandle>() {
+                        tray.set_update_label(&label);
+                    }
+                });
+                if update_tray_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // On macOS and Windows autostart (`--autostart`), defer window creation until the user
         // clicks the tray/menu bar/Dock icon or launches a second instance so zero GPU swapchain /
@@ -783,6 +868,12 @@ fn main() {
 
             cx.on_action(|_: &CloseToTray, cx| {
                 defer_hide_or_quit_main_window(cx);
+            });
+
+            cx.on_action(|_: &CheckForUpdates, cx| {
+                cx.defer(|cx| {
+                    open_updates_window(cx);
+                });
             });
 
             cx.on_action(|_: &QuitTuka, cx| {
@@ -837,6 +928,11 @@ fn main() {
                             }
                         });
                     }
+                    TrayCommand::CheckUpdates => {
+                        let _ = cx.update(|cx| {
+                            open_updates_window(cx);
+                        });
+                    }
                     TrayCommand::QuitApp => {
                         let _ = cx.update(|cx| {
                             let existing = cx
@@ -869,6 +965,9 @@ fn main() {
         }
     });
 
+    if let Some(handle) = update_loop.take() {
+        handle.abort();
+    }
     if let Some(handle) = sidecar_watchdog.take() {
         handle.abort();
     }

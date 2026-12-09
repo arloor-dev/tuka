@@ -16,7 +16,18 @@ const DIST_DIR = path.join(REPO_ROOT, "dist", "Tuka");
 const RELEASE_DIR = path.join(REPO_ROOT, "dist", "release");
 const TAG_PREFIX = "Windows-v";
 
+let onFailCleanup = null;
+
 function fail(message) {
+  if (onFailCleanup) {
+    const fn = onFailCleanup;
+    onFailCleanup = null;
+    try {
+      fn();
+    } catch {
+      // Best-effort cleanup on failure.
+    }
+  }
   console.error(`[release-windows] ${message}`);
   process.exit(1);
 }
@@ -501,6 +512,28 @@ function main() {
     ensureGhAuth();
   }
 
+  const filesToStage = [];
+  if (versionChanged) {
+    const hasCargoLock = fs.existsSync(DESKTOP_CARGO_LOCK);
+    const origCargoLockText = hasCargoLock ? fs.readFileSync(DESKTOP_CARGO_LOCK, "utf8") : null;
+    const nextCargoToml = replaceDesktopCargoVersion(cargoTomlText, nextVersion);
+    fs.writeFileSync(DESKTOP_CARGO_TOML, nextCargoToml, "utf8");
+    filesToStage.push("desktop/Cargo.toml");
+    if (hasCargoLock) {
+      const nextCargoLock = replaceDesktopCargoLockVersion(origCargoLockText, nextVersion);
+      fs.writeFileSync(DESKTOP_CARGO_LOCK, nextCargoLock, "utf8");
+      filesToStage.push("desktop/Cargo.lock");
+    }
+    onFailCleanup = () => {
+      fs.writeFileSync(DESKTOP_CARGO_TOML, cargoTomlText, "utf8");
+      if (hasCargoLock && origCargoLockText !== null) {
+        fs.writeFileSync(DESKTOP_CARGO_LOCK, origCargoLockText, "utf8");
+      }
+      log("Restored desktop/Cargo.toml and desktop/Cargo.lock after failure.");
+    };
+    log(`Updated desktop/Cargo.toml${hasCargoLock ? " and desktop/Cargo.lock" : ""} to ${nextVersion} before build`);
+  }
+
   if (args.skipBuild) {
     const exePath = path.join(DIST_DIR, "tuka.exe");
     if (!fs.existsSync(exePath)) {
@@ -513,7 +546,8 @@ function main() {
   }
 
   if (!args.allowDirty) {
-    const dirty = listDirtyPaths();
+    const expectedDirty = new Set(filesToStage);
+    const dirty = listDirtyPaths().filter((p) => !expectedDirty.has(p));
     if (dirty.length) {
       fail(
         `Build produced unexpected working tree changes. Commit or stash them before releasing.\n${dirty.join("\n")}`,
@@ -524,17 +558,9 @@ function main() {
   const packaged = packageRelease(nextVersion, arch);
 
   if (versionChanged) {
-    const nextCargoToml = replaceDesktopCargoVersion(cargoTomlText, nextVersion);
-    fs.writeFileSync(DESKTOP_CARGO_TOML, nextCargoToml, "utf8");
-    const filesToStage = ["desktop/Cargo.toml"];
-    if (fs.existsSync(DESKTOP_CARGO_LOCK)) {
-      const cargoLockText = fs.readFileSync(DESKTOP_CARGO_LOCK, "utf8");
-      const nextCargoLock = replaceDesktopCargoLockVersion(cargoLockText, nextVersion);
-      fs.writeFileSync(DESKTOP_CARGO_LOCK, nextCargoLock, "utf8");
-      filesToStage.push("desktop/Cargo.lock");
-    }
     run("git", ["add", "--", ...filesToStage]);
     run("git", ["commit", "-m", commitSubject(tagName)]);
+    onFailCleanup = null;
     log(`Committed shared desktop version update for ${tagName}`);
   }
 

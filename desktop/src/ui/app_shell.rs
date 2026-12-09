@@ -39,6 +39,10 @@ use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_qu
 use crate::ui::selectable_text::{begin_render_frame, selectable_text};
 use crate::ui::settings_view::*;
 use crate::ui::theme::typography;
+use crate::updater::{
+    UpdateManager, UpdatePhase, UpdateReleaseInfo, UpdateSettings, UpdateSnapshot,
+    format_bytes_human,
+};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
@@ -164,6 +168,12 @@ pub struct TukaApp {
     rt: tokio::runtime::Handle,
     sidecar: SidecarManager,
     api: ApiClient,
+    updater: UpdateManager,
+    update_snapshot: UpdateSnapshot,
+    update_banner_dismissed_tag: Option<String>,
+    auto_check_updates: bool,
+    auto_download_updates: bool,
+    skipped_update_version: Option<String>,
     focus_handle: FocusHandle,
     window_handle: gpui::AnyWindowHandle,
     opened_at: Instant,
@@ -329,6 +339,7 @@ impl TukaApp {
         rt: tokio::runtime::Handle,
         sidecar: SidecarManager,
         api: ApiClient,
+        updater: UpdateManager,
         preferences: DesktopPreferences,
         preferences_path: PathBuf,
         window: &mut Window,
@@ -424,10 +435,20 @@ impl TukaApp {
         let subagent_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
         let viewer_image_cache = TukaImageCache::new_windowed_full_res(3, image_raw_bytes.clone(), cx);
         subs.push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+        let update_snapshot = updater.snapshot();
+        let auto_check_updates = preferences.auto_check_updates;
+        let auto_download_updates = preferences.auto_download_updates;
+        let skipped_update_version = preferences.skipped_update_version.clone();
         let mut app = Self {
             rt,
             sidecar,
             api,
+            updater,
+            update_snapshot,
+            update_banner_dismissed_tag: None,
+            auto_check_updates,
+            auto_download_updates,
+            skipped_update_version,
             focus_handle,
             window_handle: window.window_handle(),
             opened_at: Instant::now(),
@@ -582,6 +603,27 @@ impl TukaApp {
         app.composer_input.focus_handle(cx).focus(window, cx);
         app.bootstrap_data(window, cx);
         app.start_global_event_listener(cx);
+        let mut update_rx = app.updater.subscribe();
+        let update_watch_task = cx.spawn(async move |this, cx| {
+            loop {
+                if update_rx.changed().await.is_err() {
+                    break;
+                }
+                let next = update_rx.borrow_and_update().clone();
+                if this
+                    .update(cx, |this, cx| {
+                        if this.update_snapshot != next {
+                            this.update_snapshot = next;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        app._bg_tasks.push(update_watch_task);
         let clock_task = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -603,6 +645,9 @@ impl TukaApp {
         next.ui_text_smoothing = self.ui_text_smoothing;
         next.sidebar_visible = self.sidebar_visible;
         next.inspector_visible = self.inspector_visible;
+        next.auto_check_updates = self.auto_check_updates;
+        next.auto_download_updates = self.auto_download_updates;
+        next.skipped_update_version = self.skipped_update_version.clone();
         next.capture_bounds(window.window_bounds());
         next
     }
@@ -2321,6 +2366,414 @@ impl TukaApp {
         }
         self.refresh_management_tabs(cx);
         cx.notify();
+    }
+
+    pub fn open_updates_from_external(&mut self, cx: &mut Context<Self>) {
+        self.open_settings_tab(SettingsTab::Workspace, cx);
+        if !self.update_snapshot.is_busy()
+            && !matches!(
+                self.update_snapshot.phase,
+                UpdatePhase::ReadyToInstall { .. }
+            )
+        {
+            self.updater.trigger_manual_check();
+        }
+    }
+
+    fn sync_updater_settings(&self) {
+        self.updater.update_settings(UpdateSettings {
+            auto_check: self.auto_check_updates,
+            auto_download: self.auto_download_updates,
+            skipped_version: self.skipped_update_version.clone(),
+        });
+    }
+
+    fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.auto_check_updates = enabled;
+        self.sync_updater_settings();
+        self.set_banner(
+            if enabled {
+                "已开启自动检查更新"
+            } else {
+                "已关闭自动检查更新（仍可随时手动检查）"
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn set_auto_download_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.auto_download_updates = enabled;
+        self.sync_updater_settings();
+        if enabled
+            && self.update_snapshot.can_auto_install
+            && let UpdatePhase::Available { release } = &self.update_snapshot.phase
+        {
+            self.updater.trigger_download(release.clone());
+        }
+        self.set_banner(
+            if enabled {
+                "已开启自动后台下载更新"
+            } else {
+                "已关闭自动后台下载更新"
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn set_skipped_update_version(&mut self, version: Option<String>, cx: &mut Context<Self>) {
+        self.skipped_update_version = version.clone();
+        self.sync_updater_settings();
+        if let Some(ver) = version {
+            self.set_banner(format!("已跳过 v{ver} 的顶部提醒"), false, cx);
+        } else {
+            self.update_banner_dismissed_tag = None;
+            self.set_banner("已恢复此版本的更新提醒", false, cx);
+        }
+        cx.notify();
+    }
+
+    fn trigger_manual_update_check(&mut self, cx: &mut Context<Self>) {
+        self.update_banner_dismissed_tag = None;
+        self.updater.trigger_manual_check();
+        cx.notify();
+    }
+
+    fn request_install_update(
+        &mut self,
+        release: UpdateReleaseInfo,
+        downloaded_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rel_for_discard = release.clone();
+        let path_for_discard = downloaded_path.clone();
+        if self.confirm_discard(
+            move |this, window, cx| {
+                this.request_install_update(
+                    rel_for_discard.clone(),
+                    path_for_discard.clone(),
+                    window,
+                    cx,
+                )
+            },
+            cx,
+        ) {
+            return;
+        }
+
+        if !self.running_sessions.is_empty() {
+            let entity = cx.entity().downgrade();
+            let ver = release.version.clone();
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let entity = entity.clone();
+                let release = release.clone();
+                let downloaded_path = downloaded_path.clone();
+                alert
+                    .title(format!("确认重启并安装 Tuka v{ver}？"))
+                    .description("当前仍有正在执行的对话任务，立即安装更新将退出并重启 Tuka。")
+                    .confirm()
+                    .ok_text("重启并安装")
+                    .ok_variant(ButtonVariant::Primary)
+                    .cancel_text("稍后再说")
+                    .on_ok(move |_, window, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.execute_install_update(
+                                release.clone(),
+                                downloaded_path.clone(),
+                                window,
+                                cx,
+                            );
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+
+        self.execute_install_update(release, downloaded_path, window, cx);
+    }
+
+    fn execute_install_update(
+        &mut self,
+        release: UpdateReleaseInfo,
+        downloaded_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_window_preferences(window, false);
+        let updater = self.updater.clone();
+        let task = self.rt.spawn(async move {
+            match downloaded_path {
+                Some(path) => updater.launch_installer_for_path(release, path).await,
+                None => updater.download_and_launch_installer(release).await,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(Ok(())) => {
+                    cx.quit();
+                }
+                Ok(Err(err)) => {
+                    this.set_banner(format!("自动安装更新失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.set_banner(format!("自动安装任务异常中止：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_update_banner(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let theme = cx.theme();
+        let is_dark = self.is_dark;
+        let can_auto_install = self.update_snapshot.can_auto_install;
+
+        match &self.update_snapshot.phase {
+            UpdatePhase::ReadyToInstall {
+                release,
+                downloaded_path,
+            } if can_auto_install => {
+                if self.skipped_update_version.as_deref() == Some(release.version.as_str())
+                    || self.update_banner_dismissed_tag.as_deref() == Some(release.tag_name.as_str())
+                {
+                    return None;
+                }
+                let rel = release.clone();
+                let path = downloaded_path.clone();
+                let tag = release.tag_name.clone();
+                let msg = format!(
+                    "Tuka v{} 已下载并校验就绪，重启后将自动完成升级",
+                    release.version
+                );
+                Some(
+                    h_flex()
+                        .id("update-banner")
+                        .accessibility_id("tuka.update.banner")
+                        .role(Role::Status)
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .bg(theme.success.opacity(if is_dark { 0.16 } else { 0.11 }))
+                        .border_b_1()
+                        .border_color(theme.success.opacity(0.28))
+                        .child(
+                            Icon::new(IconName::Download)
+                                .xsmall()
+                                .text_color(theme.success),
+                        )
+                        .child(div().flex_1().min_w_0().text_sm().child(msg))
+                        .child(
+                            Button::new("update-banner-install")
+                                .primary()
+                                .xsmall()
+                                .label("立即重启并安装")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.request_install_update(
+                                        rel.clone(),
+                                        Some(path.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("update-banner-details")
+                                .secondary()
+                                .xsmall()
+                                .label("查看详情")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings_tab(SettingsTab::Workspace, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("update-banner-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X).xsmall())
+                                .tooltip("稍后提醒")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_banner_dismissed_tag = Some(tag.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdatePhase::Downloading {
+                release,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                if self.update_banner_dismissed_tag.as_deref() == Some(release.tag_name.as_str()) {
+                    return None;
+                }
+                let progress = match total_bytes.filter(|t| *t > 0) {
+                    Some(total) => format!(
+                        "{:.0}% ({} / {})",
+                        ((*downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0),
+                        format_bytes_human(*downloaded_bytes),
+                        format_bytes_human(total)
+                    ),
+                    None => format_bytes_human(*downloaded_bytes),
+                };
+                let tag = release.tag_name.clone();
+                Some(
+                    h_flex()
+                        .id("update-banner")
+                        .accessibility_id("tuka.update.banner")
+                        .role(Role::Status)
+                        .items_center()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .bg(theme.info.opacity(if is_dark { 0.16 } else { 0.11 }))
+                        .border_b_1()
+                        .border_color(theme.info.opacity(0.25))
+                        .child(Spinner::new().xsmall().color(theme.primary))
+                        .child(div().flex_1().min_w_0().text_sm().child(format!(
+                            "正在后台下载 Tuka v{}… {}",
+                            release.version, progress
+                        )))
+                        .child(
+                            Button::new("update-banner-progress-details")
+                                .secondary()
+                                .xsmall()
+                                .label("查看进度")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings_tab(SettingsTab::Workspace, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("update-banner-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::X).xsmall())
+                                .tooltip("隐藏横幅（后台继续下载）")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_banner_dismissed_tag = Some(tag.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                )
+            }
+            UpdatePhase::Available { release } => {
+                if self.skipped_update_version.as_deref() == Some(release.version.as_str())
+                    || self.update_banner_dismissed_tag.as_deref() == Some(release.tag_name.as_str())
+                {
+                    return None;
+                }
+                let rel = release.clone();
+                let ver_skip = release.version.clone();
+                let tag = release.tag_name.clone();
+                let url = release.html_url.clone();
+                let msg = format!(
+                    "发现新版本 Tuka v{}（当前 v{}）",
+                    release.version, self.update_snapshot.current_version
+                );
+                let mut bar = h_flex()
+                    .id("update-banner")
+                    .accessibility_id("tuka.update.banner")
+                    .role(Role::Status)
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.info.opacity(if is_dark { 0.16 } else { 0.11 }))
+                    .border_b_1()
+                    .border_color(theme.info.opacity(0.25))
+                    .child(
+                        Icon::new(IconName::Download)
+                            .xsmall()
+                            .text_color(theme.primary),
+                    )
+                    .child(div().flex_1().min_w_0().text_sm().child(msg));
+                if can_auto_install {
+                    bar = bar
+                        .child(
+                            Button::new("update-banner-download-install")
+                                .primary()
+                                .xsmall()
+                                .label("下载并安装")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.request_install_update(rel.clone(), None, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("update-banner-details")
+                                .secondary()
+                                .xsmall()
+                                .label("查看详情")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings_tab(SettingsTab::Workspace, cx);
+                                })),
+                        );
+                } else {
+                    bar = bar.child(
+                        Button::new("update-banner-open-release")
+                            .secondary()
+                            .xsmall()
+                            .label("打开发布页")
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&url);
+                            }),
+                    );
+                }
+                Some(
+                    bar.child(
+                        Button::new("update-banner-skip")
+                            .ghost()
+                            .xsmall()
+                            .label("跳过")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_skipped_update_version(Some(ver_skip.clone()), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("update-banner-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::X).xsmall())
+                            .tooltip("稍后提醒")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_banner_dismissed_tag = Some(tag.clone());
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+                )
+            }
+            UpdatePhase::Installing { release } => Some(
+                h_flex()
+                    .id("update-banner")
+                    .accessibility_id("tuka.update.banner")
+                    .role(Role::Status)
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.info.opacity(if is_dark { 0.16 } else { 0.11 }))
+                    .border_b_1()
+                    .border_color(theme.info.opacity(0.25))
+                    .child(Spinner::new().xsmall().color(theme.primary))
+                    .child(div().flex_1().min_w_0().text_sm().child(format!(
+                        "正在启动 Tuka v{} 自动安装程序，即将退出并重启…",
+                        release.version
+                    )))
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
     }
 
     pub fn toggle_autostart(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -12899,8 +13352,29 @@ impl TukaApp {
         };
 
         let body = if self.settings_tab == SettingsTab::Workspace {
+            let update_card = render_update_card(
+                &self.update_snapshot,
+                self.auto_check_updates,
+                self.auto_download_updates,
+                self.skipped_update_version.as_deref(),
+                cx,
+                |this, _, cx| this.trigger_manual_update_check(cx),
+                |this, release, window, cx| this.request_install_update(release, None, window, cx),
+                |this, release, path, window, cx| {
+                    this.request_install_update(release, Some(path), window, cx)
+                },
+                |this, enabled, _, cx| this.set_auto_check_updates(enabled, cx),
+                |this, enabled, _, cx| this.set_auto_download_updates(enabled, cx),
+                |this, ver, _, cx| this.set_skipped_update_version(ver, cx),
+                |this, _, cx| {
+                    this.updater.clear_previous_install_error();
+                    this.update_snapshot = this.updater.snapshot();
+                    cx.notify();
+                },
+            );
             v_flex()
                 .gap_4()
+                .child(update_card)
                 .child(
                     render_section_card(
                         "settings-appearance",
@@ -13446,6 +13920,10 @@ impl Render for TukaApp {
             .border_color(crate::ui::theme::subtle_card_border(self.is_dark))
             .bg(cx.theme().background)
             .shadow_xs();
+
+        if let Some(update_banner) = self.render_update_banner(cx) {
+            content = content.child(update_banner);
+        }
 
         if let Some((message, action)) = self.action_banners.first().cloned() {
             let label = match action {

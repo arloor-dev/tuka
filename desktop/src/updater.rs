@@ -1,0 +1,2171 @@
+//! GitHub Releases auto-check and auto-install updater for Tuka Desktop.
+//!
+//! Because `arloor/tuka` publishes Android (`v*`), Windows (`Windows-v*`), and macOS (`macos-v*`)
+//! releases in the same repository (with Android marked as GitHub's `latest`), desktop update
+//! checks query `/repos/arloor/tuka/releases?per_page=100` and select the highest SemVer release
+//! matching the current platform tag prefix and CPU architecture.
+
+use anyhow::{Context, Result, anyhow};
+use semver::Version;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/arloor/tuka/releases";
+pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/arloor/tuka/releases";
+
+const AUTO_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(15);
+const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+const MAX_RELEASE_PAGES: usize = 3;
+const API_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+const ERROR_MARKER_FILENAME: &str = "last-install-error.txt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PlatformKind {
+    WindowsX64,
+    WindowsArm64,
+    MacOsArm64,
+    MacOsX64,
+    Unsupported,
+}
+
+impl PlatformKind {
+    pub fn current() -> Self {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            Self::WindowsX64
+        }
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        {
+            Self::WindowsArm64
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Self::MacOsArm64
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            Self::MacOsX64
+        }
+        #[cfg(not(any(
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "x86_64"),
+        )))]
+        {
+            Self::Unsupported
+        }
+    }
+
+    pub fn tag_prefix_lowercase(self) -> Option<&'static str> {
+        match self {
+            Self::WindowsX64 | Self::WindowsArm64 => Some("windows-v"),
+            Self::MacOsArm64 | Self::MacOsX64 => Some("macos-v"),
+            Self::Unsupported => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "Windows (x64)",
+            Self::WindowsArm64 => "Windows (arm64)",
+            Self::MacOsArm64 => "macOS (Apple Silicon)",
+            Self::MacOsX64 => "macOS (Intel)",
+            Self::Unsupported => "Unsupported",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallTarget {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    WindowsDir {
+        install_dir: PathBuf,
+        exe_path: PathBuf,
+    },
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MacAppBundle {
+        app_bundle: PathBuf,
+        exe_path: PathBuf,
+    },
+    Unsupported {
+        reason: String,
+    },
+}
+
+impl InstallTarget {
+    pub fn can_auto_install(&self) -> bool {
+        !matches!(self, Self::Unsupported { .. })
+    }
+
+    pub fn unsupported_reason(&self) -> Option<&str> {
+        match self {
+            Self::Unsupported { reason } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateReleaseInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub title: String,
+    pub notes: String,
+    pub html_url: String,
+    pub published_at: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_size: u64,
+    pub expected_sha256: Option<String>,
+    pub sha256sums_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        release: UpdateReleaseInfo,
+    },
+    Downloading {
+        release: UpdateReleaseInfo,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    ReadyToInstall {
+        release: UpdateReleaseInfo,
+        downloaded_path: PathBuf,
+    },
+    Installing {
+        release: UpdateReleaseInfo,
+    },
+    Error {
+        message: String,
+        release: Option<UpdateReleaseInfo>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSnapshot {
+    pub current_version: String,
+    pub can_auto_install: bool,
+    pub install_unsupported_reason: Option<String>,
+    pub phase: UpdatePhase,
+    pub last_checked_at_unix: Option<i64>,
+    pub previous_install_error: Option<String>,
+}
+
+impl UpdateSnapshot {
+    pub fn available_release(&self) -> Option<&UpdateReleaseInfo> {
+        match &self.phase {
+            UpdatePhase::Available { release }
+            | UpdatePhase::Downloading { release, .. }
+            | UpdatePhase::ReadyToInstall { release, .. }
+            | UpdatePhase::Installing { release } => Some(release),
+            UpdatePhase::Error { release, .. } => release.as_ref(),
+            UpdatePhase::Idle | UpdatePhase::Checking | UpdatePhase::UpToDate => None,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Installing { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSettings {
+    pub auto_check: bool,
+    pub auto_download: bool,
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_download: true,
+            skipped_version: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+struct UpdaterState {
+    settings: UpdateSettings,
+    etag_page1: Option<String>,
+    cached_page1_release: Option<Option<UpdateReleaseInfo>>,
+    check_in_flight: bool,
+    download_in_flight: bool,
+    last_checked_at_unix: Option<i64>,
+    previous_install_error: Option<String>,
+}
+
+struct UpdaterInner {
+    rt: tokio::runtime::Handle,
+    releases_api_url: String,
+    current_version: Version,
+    platform: PlatformKind,
+    install_target: InstallTarget,
+    updates_dir: PathBuf,
+    api_client: reqwest::Client,
+    download_client: reqwest::Client,
+    state: Mutex<UpdaterState>,
+    tx: watch::Sender<UpdateSnapshot>,
+    rx: watch::Receiver<UpdateSnapshot>,
+}
+
+/// Process-level update manager that survives main-window close-to-tray destruction.
+#[derive(Clone)]
+pub struct UpdateManager {
+    inner: Arc<UpdaterInner>,
+}
+
+impl UpdateManager {
+    pub fn new(
+        rt: tokio::runtime::Handle,
+        data_dir: PathBuf,
+        initial_settings: UpdateSettings,
+    ) -> Self {
+        let releases_api_url = std::env::var("TUKA_UPDATE_RELEASES_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| GITHUB_RELEASES_API_URL.to_string());
+        let current_version = Version::parse(CURRENT_VERSION).unwrap_or_else(|_| Version::new(0, 1, 0));
+        let platform = PlatformKind::current();
+        let install_target = detect_current_install_target(platform);
+        Self::with_config(
+            rt,
+            releases_api_url,
+            current_version,
+            platform,
+            install_target,
+            data_dir.join("updates"),
+            initial_settings,
+        )
+    }
+
+    pub(crate) fn with_config(
+        rt: tokio::runtime::Handle,
+        releases_api_url: String,
+        current_version: Version,
+        platform: PlatformKind,
+        install_target: InstallTarget,
+        updates_dir: PathBuf,
+        initial_settings: UpdateSettings,
+    ) -> Self {
+        let previous_install_error = consume_previous_install_error(&updates_dir);
+        cleanup_obsolete_cached_updates(&updates_dir, &current_version);
+
+        let user_agent = format!("TukaDesktop/{current_version}");
+        let is_local_api = releases_api_url.starts_with("http://127.0.0.1:")
+            || releases_api_url.starts_with("http://localhost:");
+        let mut api_builder = reqwest::Client::builder()
+            .user_agent(user_agent.clone())
+            .timeout(API_TIMEOUT);
+        let mut download_builder = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+            .timeout(DOWNLOAD_TIMEOUT);
+        if is_local_api {
+            api_builder = api_builder.no_proxy();
+            download_builder = download_builder.no_proxy();
+        }
+        let api_client = api_builder
+            .build()
+            .expect("build updater API reqwest client");
+        let download_client = download_builder
+            .build()
+            .expect("build updater download reqwest client");
+
+        let initial_snapshot = UpdateSnapshot {
+            current_version: current_version.to_string(),
+            can_auto_install: install_target.can_auto_install(),
+            install_unsupported_reason: install_target.unsupported_reason().map(str::to_string),
+            phase: UpdatePhase::Idle,
+            last_checked_at_unix: None,
+            previous_install_error: previous_install_error.clone(),
+        };
+        let (tx, rx) = watch::channel(initial_snapshot);
+
+        Self {
+            inner: Arc::new(UpdaterInner {
+                rt,
+                releases_api_url,
+                current_version,
+                platform,
+                install_target,
+                updates_dir,
+                api_client,
+                download_client,
+                state: Mutex::new(UpdaterState {
+                    settings: initial_settings,
+                    etag_page1: None,
+                    cached_page1_release: None,
+                    check_in_flight: false,
+                    download_in_flight: false,
+                    last_checked_at_unix: None,
+                    previous_install_error,
+                }),
+                tx,
+                rx,
+            }),
+        }
+    }
+
+    pub fn snapshot(&self) -> UpdateSnapshot {
+        self.inner.rx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<UpdateSnapshot> {
+        self.inner.rx.clone()
+    }
+
+    pub fn update_settings(&self, settings: UpdateSettings) {
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.settings = settings;
+    }
+
+    pub fn clear_previous_install_error(&self) {
+        {
+            let mut guard = self.inner.state.lock().unwrap();
+            guard.previous_install_error = None;
+        }
+        let mut snap = self.snapshot();
+        if snap.previous_install_error.is_some() {
+            snap.previous_install_error = None;
+            let _ = self.inner.tx.send(snap);
+        }
+    }
+
+    /// Spawns the process-level background auto-check timer loop.
+    pub fn spawn_background_loop(&self) -> tokio::task::JoinHandle<()> {
+        let manager = self.clone();
+        self.inner.rt.spawn(async move {
+            tokio::time::sleep(AUTO_CHECK_STARTUP_DELAY).await;
+            loop {
+                let should_check = manager.inner.state.lock().unwrap().settings.auto_check;
+                if should_check {
+                    manager.run_check_async(true).await;
+                }
+                tokio::time::sleep(AUTO_CHECK_INTERVAL).await;
+            }
+        })
+    }
+
+    /// Triggers an immediate manual update check in the background runtime.
+    pub fn trigger_manual_check(&self) {
+        let manager = self.clone();
+        self.inner.rt.spawn(async move {
+            manager.run_check_async(false).await;
+        });
+    }
+
+    /// Triggers downloading the specified release in the background runtime.
+    pub fn trigger_download(&self, release: UpdateReleaseInfo) {
+        let manager = self.clone();
+        self.inner.rt.spawn(async move {
+            let _ = manager.run_download_async(release).await;
+        });
+    }
+
+    /// Downloads the release (or reuses a verified cached file) and spawns the platform installer.
+    /// Returns `Ok(())` once the detached installer process is running and the caller should quit.
+    pub async fn download_and_launch_installer(&self, release: UpdateReleaseInfo) -> Result<()> {
+        let downloaded_path = match self.snapshot().phase {
+            UpdatePhase::ReadyToInstall {
+                release: ready_rel,
+                downloaded_path,
+            } if ready_rel.tag_name == release.tag_name && downloaded_path.is_file() => {
+                downloaded_path
+            }
+            _ => self.run_download_async(release.clone()).await?,
+        };
+        self.launch_installer_for_path(release, downloaded_path)
+            .await
+    }
+
+    /// Launches the platform installer for an already-downloaded update package.
+    /// Returns `Ok(())` once the detached installer process is running and the caller should quit.
+    pub async fn launch_installer_for_path(
+        &self,
+        release: UpdateReleaseInfo,
+        downloaded_path: PathBuf,
+    ) -> Result<()> {
+        if !self.inner.install_target.can_auto_install() {
+            let reason = self
+                .inner
+                .install_target
+                .unsupported_reason()
+                .unwrap_or("当前环境不支持应用内自动安装")
+                .to_string();
+            self.set_phase(UpdatePhase::Error {
+                message: reason.clone(),
+                release: Some(release),
+            });
+            return Err(anyhow!(reason));
+        }
+
+        // Verify SHA-256 right before spawning the installer so a corrupted or modified file
+        // on disk is never executed.
+        let expected_sha = self
+            .resolve_expected_sha256(&release)
+            .await
+            .context("校验安装包签名摘要失败")?;
+        let verify_path = downloaded_path.clone();
+        let actual_sha = tokio::task::spawn_blocking(move || compute_file_sha256(&verify_path))
+            .await
+            .context("等待 SHA-256 校验线程失败")??;
+        if actual_sha != expected_sha {
+            let _ = std::fs::remove_file(&downloaded_path);
+            let msg = format!(
+                "安装包 SHA-256 校验不匹配（预期 {}…，实际 {}…），已删除损坏文件，请重新下载。",
+                &expected_sha[..12.min(expected_sha.len())],
+                &actual_sha[..12.min(actual_sha.len())],
+            );
+            self.set_phase(UpdatePhase::Error {
+                message: msg.clone(),
+                release: Some(release),
+            });
+            return Err(anyhow!(msg));
+        }
+
+        self.set_phase(UpdatePhase::Installing {
+            release: release.clone(),
+        });
+
+        let target = self.inner.install_target.clone();
+        let updates_dir = self.inner.updates_dir.clone();
+        let tag = release.tag_name.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            spawn_platform_installer(&target, &updates_dir, &tag, &downloaded_path)
+        })
+        .await
+        .context("等待安装器启动线程失败")?;
+
+        if let Err(err) = result {
+            let msg = format!("启动自动安装失败：{err}");
+            self.set_phase(UpdatePhase::Error {
+                message: msg.clone(),
+                release: Some(release),
+            });
+            return Err(anyhow!(msg));
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn run_check_async(&self, is_background: bool) {
+        {
+            let mut guard = self.inner.state.lock().unwrap();
+            if guard.check_in_flight || guard.download_in_flight {
+                return;
+            }
+            if matches!(self.snapshot().phase, UpdatePhase::Installing { .. }) {
+                return;
+            }
+            guard.check_in_flight = true;
+        }
+
+        let prev_phase = self.snapshot().phase;
+        if !is_background || matches!(prev_phase, UpdatePhase::Idle | UpdatePhase::UpToDate) {
+            self.set_phase(UpdatePhase::Checking);
+        }
+
+        let outcome = self.fetch_latest_platform_release().await;
+        let now = unix_now();
+
+        let (auto_download_release, next_phase) = {
+            let mut guard = self.inner.state.lock().unwrap();
+            guard.check_in_flight = false;
+            match outcome {
+                Ok(Some(release)) => {
+                    guard.last_checked_at_unix = Some(now);
+                    let skipped = guard
+                        .settings
+                        .skipped_version
+                        .as_deref()
+                        .is_some_and(|v| v == release.version);
+                    let cached_path = cached_asset_path(&self.inner.updates_dir, &release);
+                    let already_ready = matches!(
+                        &prev_phase,
+                        UpdatePhase::ReadyToInstall {
+                            release: prev_rel,
+                            downloaded_path,
+                        } if prev_rel.tag_name == release.tag_name && downloaded_path.is_file()
+                    );
+                    if already_ready {
+                        (None, prev_phase)
+                    } else if cached_path.is_file() {
+                        // Will verify cached file inside run_download_async without re-downloading.
+                        if self.inner.install_target.can_auto_install()
+                            && guard.settings.auto_download
+                            && !(is_background && skipped)
+                        {
+                            (
+                                Some(release.clone()),
+                                UpdatePhase::Available { release },
+                            )
+                        } else {
+                            (None, UpdatePhase::Available { release })
+                        }
+                    } else if self.inner.install_target.can_auto_install()
+                        && guard.settings.auto_download
+                        && !(is_background && skipped)
+                    {
+                        (
+                            Some(release.clone()),
+                            UpdatePhase::Available { release },
+                        )
+                    } else {
+                        (None, UpdatePhase::Available { release })
+                    }
+                }
+                Ok(None) => {
+                    guard.last_checked_at_unix = Some(now);
+                    (None, UpdatePhase::UpToDate)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, is_background, "desktop update check failed");
+                    if is_background {
+                        // Do not disturb the user with transient network errors during background checks.
+                        let restored = match prev_phase {
+                            UpdatePhase::Checking => UpdatePhase::Idle,
+                            other => other,
+                        };
+                        (None, restored)
+                    } else {
+                        let prev_release = match prev_phase {
+                            UpdatePhase::Available { release }
+                            | UpdatePhase::ReadyToInstall { release, .. } => Some(release),
+                            _ => None,
+                        };
+                        (
+                            None,
+                            UpdatePhase::Error {
+                                message: format!("检查更新失败：{err}"),
+                                release: prev_release,
+                            },
+                        )
+                    }
+                }
+            }
+        };
+
+        self.set_phase(next_phase);
+
+        if let Some(release) = auto_download_release {
+            let _ = self.run_download_async(release).await;
+        }
+    }
+
+    pub(crate) async fn run_download_async(&self, release: UpdateReleaseInfo) -> Result<PathBuf> {
+        {
+            let mut guard = self.inner.state.lock().unwrap();
+            if guard.download_in_flight {
+                return Err(anyhow!("已有更新正在下载中"));
+            }
+            guard.download_in_flight = true;
+        }
+
+        let result = self.download_and_verify_inner(&release).await;
+
+        {
+            let mut guard = self.inner.state.lock().unwrap();
+            guard.download_in_flight = false;
+        }
+
+        match result {
+            Ok(path) => {
+                self.set_phase(UpdatePhase::ReadyToInstall {
+                    release,
+                    downloaded_path: path.clone(),
+                });
+                Ok(path)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, version = %release.version, "desktop update download failed");
+                self.set_phase(UpdatePhase::Error {
+                    message: format!("下载更新失败：{err}"),
+                    release: Some(release),
+                });
+                Err(err)
+            }
+        }
+    }
+
+    async fn download_and_verify_inner(&self, release: &UpdateReleaseInfo) -> Result<PathBuf> {
+        validate_download_url(&release.asset_url, &self.inner.releases_api_url)?;
+        let expected_sha = self.resolve_expected_sha256(release).await?;
+
+        let final_path = cached_asset_path(&self.inner.updates_dir, release);
+        if let Some(parent) = final_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建更新缓存目录失败: {}", parent.display()))?;
+        }
+
+        // Reuse an already-downloaded file if its SHA-256 matches.
+        if final_path.is_file() {
+            let check_path = final_path.clone();
+            if let Ok(Ok(existing_sha)) =
+                tokio::task::spawn_blocking(move || compute_file_sha256(&check_path)).await
+                && existing_sha == expected_sha
+            {
+                tracing::info!(
+                    version = %release.version,
+                    path = %final_path.display(),
+                    "reusing verified cached update package"
+                );
+                return Ok(final_path);
+            }
+            let _ = std::fs::remove_file(&final_path);
+        }
+
+        self.set_phase(UpdatePhase::Downloading {
+            release: release.clone(),
+            downloaded_bytes: 0,
+            total_bytes: (release.asset_size > 0).then_some(release.asset_size),
+        });
+
+        let mut resp = self
+            .inner
+            .download_client
+            .get(&release.asset_url)
+            .send()
+            .await
+            .with_context(|| format!("请求下载安装包失败: {}", release.asset_url))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(anyhow!("下载服务器返回 HTTP {}", status.as_u16()));
+        }
+
+        let total_bytes = resp
+            .content_length()
+            .or_else(|| (release.asset_size > 0).then_some(release.asset_size));
+        let part_path = final_path.with_extension(format!(
+            "{}.part",
+            final_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("bin")
+        ));
+        let _ = std::fs::remove_file(&part_path);
+
+        let mut file = std::fs::File::create(&part_path)
+            .with_context(|| format!("创建临时下载文件失败: {}", part_path.display()))?;
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut last_emit = Instant::now();
+
+        let download_result: Result<()> = async {
+            while let Some(chunk) = resp.chunk().await.context("读取安装包数据流失败")? {
+                file.write_all(&chunk).context("写入安装包临时文件失败")?;
+                hasher.update(&chunk);
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL
+                    || total_bytes.is_some_and(|total| downloaded >= total)
+                {
+                    last_emit = Instant::now();
+                    self.set_phase(UpdatePhase::Downloading {
+                        release: release.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes,
+                    });
+                }
+            }
+            file.flush().context("刷新安装包临时文件失败")?;
+            Ok(())
+        }
+        .await;
+
+        drop(file);
+
+        if let Err(err) = download_result {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(err);
+        }
+
+        let actual_sha = hex_lower(&hasher.finalize());
+        if actual_sha != expected_sha {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(anyhow!(
+                "安装包 SHA-256 校验失败（预期 {}…，实际 {}…）",
+                &expected_sha[..12.min(expected_sha.len())],
+                &actual_sha[..12.min(actual_sha.len())],
+            ));
+        }
+
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        std::fs::rename(&part_path, &final_path).with_context(|| {
+            format!(
+                "移动已校验安装包失败: {} -> {}",
+                part_path.display(),
+                final_path.display()
+            )
+        })?;
+
+        Ok(final_path)
+    }
+
+    async fn resolve_expected_sha256(&self, release: &UpdateReleaseInfo) -> Result<String> {
+        let from_sums = if let Some(sums_url) = release.sha256sums_url.as_deref() {
+            validate_download_url(sums_url, &self.inner.releases_api_url)?;
+            match self.inner.api_client.get(sums_url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let body = resp.text().await.unwrap_or_default();
+                    parse_sha256sums(&body, &release.asset_name)
+                }
+                Ok(resp) => {
+                    tracing::warn!(
+                        status = resp.status().as_u16(),
+                        url = sums_url,
+                        "failed to fetch SHA256SUMS.txt"
+                    );
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, url = sums_url, "failed to fetch SHA256SUMS.txt");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        match (release.expected_sha256.as_deref(), from_sums.as_deref()) {
+            (Some(api_sha), Some(sums_sha)) => {
+                if !api_sha.eq_ignore_ascii_case(sums_sha) {
+                    return Err(anyhow!(
+                        "GitHub API 摘要与 SHA256SUMS.txt 不一致，已中止安装"
+                    ));
+                }
+                Ok(api_sha.to_ascii_lowercase())
+            }
+            (Some(api_sha), None) => Ok(api_sha.to_ascii_lowercase()),
+            (None, Some(sums_sha)) => Ok(sums_sha.to_ascii_lowercase()),
+            (None, None) => Err(anyhow!(
+                "该发布版本缺少 SHA-256 校验信息，请前往 GitHub Releases 手动下载"
+            )),
+        }
+    }
+
+    async fn fetch_latest_platform_release(&self) -> Result<Option<UpdateReleaseInfo>> {
+        if self.inner.platform == PlatformKind::Unsupported {
+            return Ok(None);
+        }
+
+        let mut best: Option<(Version, UpdateReleaseInfo)> = None;
+        for page in 1..=MAX_RELEASE_PAGES {
+            let url = build_releases_page_url(&self.inner.releases_api_url, page);
+            let mut req = self
+                .inner
+                .api_client
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+
+            if page == 1 {
+                let etag = self.inner.state.lock().unwrap().etag_page1.clone();
+                if let Some(etag) = etag {
+                    req = req.header("If-None-Match", etag);
+                }
+            }
+
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("连接 GitHub Releases API 失败 ({url})"))?;
+            let status = resp.status();
+
+            if page == 1 && status == reqwest::StatusCode::NOT_MODIFIED {
+                if let Some(cached) = self.inner.state.lock().unwrap().cached_page1_release.clone() {
+                    return Ok(cached);
+                }
+                // Cache missing despite ETag; clear ETag and retry once without If-None-Match.
+                self.inner.state.lock().unwrap().etag_page1 = None;
+                let retry = self
+                    .inner
+                    .api_client
+                    .get(&url)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .send()
+                    .await
+                    .context("重试请求 GitHub Releases API 失败")?;
+                return self.handle_releases_response(page, retry, &mut best).await;
+            }
+
+            let count = self
+                .handle_page_response(page, resp, &mut best)
+                .await?;
+
+            // Once we've found at least one matching platform release on page 1 (or reached the
+            // last page), stop paginating to minimize GitHub API usage.
+            if best.is_some() || count < 100 {
+                break;
+            }
+        }
+
+        let result = best.map(|(_, info)| info);
+        self.inner.state.lock().unwrap().cached_page1_release = Some(result.clone());
+        Ok(result)
+    }
+
+    async fn handle_releases_response(
+        &self,
+        page: usize,
+        resp: reqwest::Response,
+        best: &mut Option<(Version, UpdateReleaseInfo)>,
+    ) -> Result<Option<UpdateReleaseInfo>> {
+        let _ = self.handle_page_response(page, resp, best).await?;
+        let result = best.take().map(|(_, info)| info);
+        self.inner.state.lock().unwrap().cached_page1_release = Some(result.clone());
+        Ok(result)
+    }
+
+    async fn handle_page_response(
+        &self,
+        page: usize,
+        resp: reqwest::Response,
+        best: &mut Option<(Version, UpdateReleaseInfo)>,
+    ) -> Result<usize> {
+        let status = resp.status();
+        if status == reqwest::StatusCode::FORBIDDEN
+            && resp
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                == Some("0")
+        {
+            return Err(anyhow!("GitHub API 请求频率已达上限，请稍后再试"));
+        }
+        if !status.is_success() {
+            return Err(anyhow!("GitHub API 返回 HTTP {}", status.as_u16()));
+        }
+
+        if page == 1
+            && let Some(etag) = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+        {
+            self.inner.state.lock().unwrap().etag_page1 = Some(etag.to_string());
+        }
+
+        let releases: Vec<GitHubRelease> = resp
+            .json()
+            .await
+            .context("解析 GitHub Releases 响应 JSON 失败")?;
+        let count = releases.len();
+
+        if let Some((ver, info)) =
+            select_best_update(&releases, &self.inner.current_version, self.inner.platform)
+        {
+            let replace = match best {
+                Some((existing_ver, _)) => ver > *existing_ver,
+                None => true,
+            };
+            if replace {
+                *best = Some((ver, info));
+            }
+        }
+
+        Ok(count)
+    }
+
+    fn set_phase(&self, phase: UpdatePhase) {
+        let (last_checked_at_unix, previous_install_error) = {
+            let guard = self.inner.state.lock().unwrap();
+            (
+                guard.last_checked_at_unix,
+                guard.previous_install_error.clone(),
+            )
+        };
+        let next = UpdateSnapshot {
+            current_version: self.inner.current_version.to_string(),
+            can_auto_install: self.inner.install_target.can_auto_install(),
+            install_unsupported_reason: self
+                .inner
+                .install_target
+                .unsupported_reason()
+                .map(str::to_string),
+            phase,
+            last_checked_at_unix,
+            previous_install_error,
+        };
+        if *self.inner.rx.borrow() != next {
+            let _ = self.inner.tx.send(next);
+        }
+    }
+}
+
+fn build_releases_page_url(base: &str, page: usize) -> String {
+    let sep = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{sep}per_page=100&page={page}")
+}
+
+fn select_best_update(
+    releases: &[GitHubRelease],
+    current_version: &Version,
+    platform: PlatformKind,
+) -> Option<(Version, UpdateReleaseInfo)> {
+    let prefix = platform.tag_prefix_lowercase()?;
+    let allow_prerelease = !current_version.pre.is_empty();
+
+    let mut best: Option<(Version, UpdateReleaseInfo)> = None;
+    for release in releases {
+        if release.draft {
+            continue;
+        }
+        let Some(version) = parse_platform_release_version(&release.tag_name, prefix) else {
+            continue;
+        };
+        if (release.prerelease || !version.pre.is_empty()) && !allow_prerelease {
+            continue;
+        }
+        if version <= *current_version {
+            continue;
+        }
+        let Some(asset) = select_platform_asset(&release.assets, &version.to_string(), platform)
+        else {
+            continue;
+        };
+        let sums_url = release
+            .assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+            .map(|a| a.browser_download_url.clone());
+        let expected_sha256 = asset
+            .digest
+            .as_deref()
+            .and_then(parse_github_asset_digest);
+
+        let title = release
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Tuka v{version}"));
+        let info = UpdateReleaseInfo {
+            version: version.to_string(),
+            tag_name: release.tag_name.clone(),
+            title,
+            notes: release.body.clone().unwrap_or_default(),
+            html_url: if release.html_url.trim().is_empty() {
+                GITHUB_RELEASES_WEB_URL.to_string()
+            } else {
+                release.html_url.clone()
+            },
+            published_at: release.published_at.clone().unwrap_or_default(),
+            asset_name: asset.name.clone(),
+            asset_url: asset.browser_download_url.clone(),
+            asset_size: asset.size,
+            expected_sha256,
+            sha256sums_url: sums_url,
+        };
+
+        let replace = match &best {
+            Some((existing, _)) => version > *existing,
+            None => true,
+        };
+        if replace {
+            best = Some((version, info));
+        }
+    }
+    best
+}
+
+fn parse_platform_release_version(tag: &str, prefix_lowercase: &str) -> Option<Version> {
+    let trimmed = tag.trim();
+    if trimmed.len() <= prefix_lowercase.len() {
+        return None;
+    }
+    let (head, tail) = trimmed.split_at(prefix_lowercase.len());
+    if !head.eq_ignore_ascii_case(prefix_lowercase) {
+        return None;
+    }
+    Version::parse(tail).ok()
+}
+
+fn select_platform_asset<'a>(
+    assets: &'a [GitHubAsset],
+    version: &str,
+    platform: PlatformKind,
+) -> Option<&'a GitHubAsset> {
+    match platform {
+        PlatformKind::WindowsX64 => {
+            let exact = format!("Tuka-Setup-{version}-windows-x64.exe");
+            assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&exact))
+                .or_else(|| {
+                    assets.iter().find(|a| {
+                        let lower = a.name.to_ascii_lowercase();
+                        lower.starts_with("tuka-setup-")
+                            && lower.contains("-windows-x64")
+                            && lower.ends_with(".exe")
+                    })
+                })
+        }
+        PlatformKind::WindowsArm64 => {
+            let exact = format!("Tuka-Setup-{version}-windows-arm64.exe");
+            assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&exact))
+                .or_else(|| {
+                    assets.iter().find(|a| {
+                        let lower = a.name.to_ascii_lowercase();
+                        lower.starts_with("tuka-setup-")
+                            && lower.contains("-windows-arm64")
+                            && lower.ends_with(".exe")
+                    })
+                })
+        }
+        PlatformKind::MacOsArm64 => {
+            let exact = format!("Tuka-v{version}-macos-arm64.zip");
+            assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&exact))
+                .or_else(|| {
+                    assets.iter().find(|a| {
+                        let lower = a.name.to_ascii_lowercase();
+                        lower.contains("-macos-arm64") && lower.ends_with(".zip")
+                    })
+                })
+        }
+        PlatformKind::MacOsX64 => {
+            let exact_x86_64 = format!("Tuka-v{version}-macos-x86_64.zip");
+            let exact_x64 = format!("Tuka-v{version}-macos-x64.zip");
+            assets
+                .iter()
+                .find(|a| {
+                    a.name.eq_ignore_ascii_case(&exact_x86_64)
+                        || a.name.eq_ignore_ascii_case(&exact_x64)
+                })
+                .or_else(|| {
+                    assets.iter().find(|a| {
+                        let lower = a.name.to_ascii_lowercase();
+                        (lower.contains("-macos-x86_64") || lower.contains("-macos-x64"))
+                            && lower.ends_with(".zip")
+                    })
+                })
+        }
+        PlatformKind::Unsupported => None,
+    }
+}
+
+pub(crate) fn parse_github_asset_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))?;
+    if is_sha256_hex(hex) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_sha256sums(content: &str, asset_name: &str) -> Option<String> {
+    let mut case_insensitive_match = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let hash = parts.next()?.trim();
+        let rest = parts.next()?.trim();
+        if !is_sha256_hex(hash) || rest.is_empty() {
+            continue;
+        }
+        let file = rest
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .trim_start_matches(".\\");
+        let basename = Path::new(file)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(file);
+        if basename == asset_name {
+            return Some(hash.to_ascii_lowercase());
+        }
+        if basename.eq_ignore_ascii_case(asset_name) && case_insensitive_match.is_none() {
+            case_insensitive_match = Some(hash.to_ascii_lowercase());
+        }
+    }
+    case_insensitive_match
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开文件以计算 SHA-256 失败: {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("读取文件以计算 SHA-256 失败: {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+fn validate_download_url(url: &str, api_base: &str) -> Result<()> {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    let api_is_local = api_base.starts_with("http://127.0.0.1:")
+        || api_base.starts_with("http://localhost:");
+    if api_is_local
+        && (lower.starts_with("http://127.0.0.1:") || lower.starts_with("http://localhost:"))
+    {
+        return Ok(());
+    }
+    Err(anyhow!("拒绝非 HTTPS 更新下载地址: {url}"))
+}
+
+fn sanitize_path_segment(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('.');
+    if trimmed.is_empty() {
+        "update".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn cached_asset_path(updates_dir: &Path, release: &UpdateReleaseInfo) -> PathBuf {
+    updates_dir
+        .join(sanitize_path_segment(&release.tag_name))
+        .join(sanitize_path_segment(&release.asset_name))
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn detect_current_install_target(platform: PlatformKind) -> InstallTarget {
+    let Ok(exe) = std::env::current_exe() else {
+        return InstallTarget::Unsupported {
+            reason: "无法确定当前 Tuka 可执行文件路径。".to_string(),
+        };
+    };
+    let cleaned = strip_windows_verbatim_prefix(&exe);
+    let allow_dev = std::env::var("TUKA_UPDATE_ALLOW_DEV_INSTALL")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    detect_install_target_from_exe(&cleaned, platform, allow_dev)
+}
+
+pub(crate) fn detect_install_target_from_exe(
+    exe_path: &Path,
+    platform: PlatformKind,
+    allow_dev_install: bool,
+) -> InstallTarget {
+    match platform {
+        PlatformKind::WindowsX64 | PlatformKind::WindowsArm64 => {
+            let Some(install_dir) = exe_path.parent().map(Path::to_path_buf) else {
+                return InstallTarget::Unsupported {
+                    reason: "无法确定当前安装目录。".to_string(),
+                };
+            };
+            if !allow_dev_install && is_cargo_dev_build_dir(&install_dir) {
+                return InstallTarget::Unsupported {
+                    reason: "当前运行于开发构建目录（target/debug 或 target/release），请使用正式安装包升级。".to_string(),
+                };
+            }
+            InstallTarget::WindowsDir {
+                install_dir,
+                exe_path: exe_path.to_path_buf(),
+            }
+        }
+        PlatformKind::MacOsArm64 | PlatformKind::MacOsX64 => {
+            if let Some(app_bundle) = find_enclosing_macos_app_bundle(exe_path) {
+                InstallTarget::MacAppBundle {
+                    app_bundle,
+                    exe_path: exe_path.to_path_buf(),
+                }
+            } else {
+                InstallTarget::Unsupported {
+                    reason: "当前未从 Tuka.app 应用包启动，请下载正式安装包手动更新。".to_string(),
+                }
+            }
+        }
+        PlatformKind::Unsupported => InstallTarget::Unsupported {
+            reason: "当前操作系统暂不支持应用内自动安装更新。".to_string(),
+        },
+    }
+}
+
+fn is_cargo_dev_build_dir(dir: &Path) -> bool {
+    if dir.join("version.txt").is_file() {
+        return false;
+    }
+    let name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let parent_name = dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        (parent_name.as_deref(), name.as_deref()),
+        (Some("target"), Some("debug" | "release"))
+    )
+}
+
+fn find_enclosing_macos_app_bundle(exe_path: &Path) -> Option<PathBuf> {
+    let macos_dir = exe_path.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    if !app_bundle
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return None;
+    }
+    if contents_dir.join("Info.plist").is_file() {
+        Some(app_bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn consume_previous_install_error(updates_dir: &Path) -> Option<String> {
+    let marker = updates_dir.join(ERROR_MARKER_FILENAME);
+    let text = std::fs::read_to_string(&marker).ok()?;
+    let _ = std::fs::remove_file(&marker);
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn cleanup_obsolete_cached_updates(updates_dir: &Path, current_version: &Version) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let parsed = parse_platform_release_version(&name, "windows-v")
+            .or_else(|| parse_platform_release_version(&name, "macos-v"));
+        if let Some(ver) = parsed
+            && ver <= *current_version
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const WINDOWS_INSTALLER_SCRIPT: &str = r#"param(
+    [int]$ParentPid,
+    [string]$InstallerPath,
+    [string]$InstallDir,
+    [string]$RelaunchExe,
+    [string]$LogPath,
+    [string]$ErrorMarkerPath
+)
+$ErrorActionPreference = "Stop"
+
+for ($i = 0; $i -lt 150; $i++) {
+    if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) {
+        break
+    }
+    Start-Sleep -Milliseconds 200
+}
+Start-Sleep -Milliseconds 400
+
+$cleanDir = $InstallDir.TrimEnd('\', '/')
+$args = @(
+    '/VERYSILENT',
+    '/SUPPRESSMSGBOXES',
+    '/NORESTART',
+    '/CLOSEAPPLICATIONS',
+    ('/DIR="' + $cleanDir + '"'),
+    ('/LOG="' + $LogPath + '"')
+)
+
+try {
+    $proc = Start-Process -FilePath $InstallerPath -ArgumentList $args -Wait -PassThru
+    if ($null -eq $proc -or $proc.ExitCode -ne 0) {
+        $code = if ($null -eq $proc) { 'unknown' } else { $proc.ExitCode }
+        $msg = "自动安装程序退出码 $code（日志：$LogPath）"
+        [System.IO.File]::WriteAllText($ErrorMarkerPath, $msg, [System.Text.UTF8Encoding]::new($false))
+    }
+} catch {
+    $msg = "启动自动安装程序失败：$($_.Exception.Message)"
+    [System.IO.File]::WriteAllText($ErrorMarkerPath, $msg, [System.Text.UTF8Encoding]::new($false))
+}
+
+if (Test-Path -LiteralPath $RelaunchExe) {
+    Start-Process -FilePath $RelaunchExe -WorkingDirectory $cleanDir
+}
+"#;
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const MACOS_INSTALLER_SCRIPT: &str = r#"#!/bin/sh
+set -u
+PARENT_PID="$1"
+STAGED_APP="$2"
+TARGET_APP="$3"
+BACKUP_APP="$4"
+CLEANUP_DIR="$5"
+ERROR_MARKER="$6"
+
+i=0
+while [ "$i" -lt 150 ]; do
+  if ! kill -0 "$PARENT_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+  i=$((i + 1))
+done
+sleep 0.3
+
+rm -rf "$BACKUP_APP"
+if ! mv "$TARGET_APP" "$BACKUP_APP" 2>/dev/null; then
+  printf '%s\n' "无法备份现有 Tuka.app，请检查应用目录写入权限" > "$ERROR_MARKER"
+  open "$TARGET_APP" >/dev/null 2>&1 || true
+  exit 1
+fi
+
+if ! mv "$STAGED_APP" "$TARGET_APP" 2>/dev/null; then
+  rm -rf "$TARGET_APP"
+  if ! ditto "$STAGED_APP" "$TARGET_APP" 2>/dev/null; then
+    rm -rf "$TARGET_APP"
+    mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+    printf '%s\n' "替换新版本 Tuka.app 失败，已自动回滚到原版本" > "$ERROR_MARKER"
+    open "$TARGET_APP" >/dev/null 2>&1 || true
+    exit 1
+  fi
+fi
+
+rm -rf "$BACKUP_APP" "$CLEANUP_DIR"
+touch "$TARGET_APP" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
+open "$TARGET_APP" >/dev/null 2>&1 || true
+"#;
+
+fn spawn_platform_installer(
+    target: &InstallTarget,
+    updates_dir: &Path,
+    tag_name: &str,
+    downloaded_path: &Path,
+) -> Result<()> {
+    match target {
+        #[cfg(target_os = "windows")]
+        InstallTarget::WindowsDir {
+            install_dir,
+            exe_path,
+        } => spawn_windows_installer(updates_dir, install_dir, exe_path, downloaded_path),
+        #[cfg(target_os = "macos")]
+        InstallTarget::MacAppBundle { app_bundle, .. } => {
+            spawn_macos_installer(updates_dir, tag_name, app_bundle, downloaded_path)
+        }
+        _ => {
+            let _ = (updates_dir, tag_name, downloaded_path);
+            Err(anyhow!("当前平台或运行方式不支持应用内自动安装"))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_installer(
+    updates_dir: &Path,
+    install_dir: &Path,
+    exe_path: &Path,
+    installer_path: &Path,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    if !installer_path.is_file() {
+        return Err(anyhow!("安装包文件不存在: {}", installer_path.display()));
+    }
+    std::fs::create_dir_all(updates_dir)
+        .with_context(|| format!("创建更新脚本目录失败: {}", updates_dir.display()))?;
+
+    let script_path = updates_dir.join("apply-update.ps1");
+    let log_path = updates_dir.join("inno-install.log");
+    let error_marker = updates_dir.join(ERROR_MARKER_FILENAME);
+    let _ = std::fs::remove_file(&error_marker);
+
+    // Write UTF-8 with BOM so Windows PowerShell 5.1 always parses non-ASCII messages cleanly.
+    let mut script_bytes = Vec::with_capacity(3 + WINDOWS_INSTALLER_SCRIPT.len());
+    script_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    script_bytes.extend_from_slice(WINDOWS_INSTALLER_SCRIPT.as_bytes());
+    std::fs::write(&script_path, script_bytes)
+        .with_context(|| format!("写入更新安装脚本失败: {}", script_path.display()))?;
+
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+    Command::new(powershell)
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-WindowStyle")
+        .arg("Hidden")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&script_path)
+        .arg("-ParentPid")
+        .arg(std::process::id().to_string())
+        .arg("-InstallerPath")
+        .arg(installer_path)
+        .arg("-InstallDir")
+        .arg(install_dir)
+        .arg("-RelaunchExe")
+        .arg(exe_path)
+        .arg("-LogPath")
+        .arg(&log_path)
+        .arg("-ErrorMarkerPath")
+        .arg(&error_marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+        .context("拉起后台自动安装进程失败")?;
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_installer(
+    updates_dir: &Path,
+    tag_name: &str,
+    app_bundle: &Path,
+    zip_path: &Path,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    if !zip_path.is_file() {
+        return Err(anyhow!("更新压缩包不存在: {}", zip_path.display()));
+    }
+    let target_parent = app_bundle
+        .parent()
+        .ok_or_else(|| anyhow!("无法确定应用包所在目录: {}", app_bundle.display()))?;
+
+    // Verify write permission before quitting the running app.
+    let probe = target_parent.join(format!(".tuka-update-probe-{}", std::process::id()));
+    std::fs::File::create(&probe).with_context(|| {
+        format!(
+            "无权写入 {}，请从发布页下载安装包手动更新",
+            target_parent.display()
+        )
+    })?;
+    let _ = std::fs::remove_file(&probe);
+
+    let tag_dir = updates_dir.join(sanitize_path_segment(tag_name));
+    let staged_dir = tag_dir.join("staged");
+    let _ = std::fs::remove_dir_all(&staged_dir);
+    std::fs::create_dir_all(&staged_dir)
+        .with_context(|| format!("创建解压暂存目录失败: {}", staged_dir.display()))?;
+
+    let unzip_status = Command::new("/usr/bin/ditto")
+        .arg("-x")
+        .arg("-k")
+        .arg(zip_path)
+        .arg(&staged_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("调用 ditto 解压更新包失败")?;
+    if !unzip_status.status.success() {
+        let stderr = String::from_utf8_lossy(&unzip_status.stderr);
+        return Err(anyhow!("解压 macOS 更新包失败: {}", stderr.trim()));
+    }
+
+    let staged_app = find_staged_macos_app(&staged_dir)
+        .ok_or_else(|| anyhow!("更新包中未找到有效的 Tuka.app 应用包"))?;
+
+    // Best-effort clear quarantine xattr on the freshly extracted app bundle.
+    let _ = Command::new("/usr/bin/xattr")
+        .arg("-dr")
+        .arg("com.apple.quarantine")
+        .arg(&staged_app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let script_path = updates_dir.join("apply-update.sh");
+    let error_marker = updates_dir.join(ERROR_MARKER_FILENAME);
+    let _ = std::fs::remove_file(&error_marker);
+    std::fs::write(&script_path, MACOS_INSTALLER_SCRIPT.as_bytes())
+        .with_context(|| format!("写入 macOS 更新脚本失败: {}", script_path.display()))?;
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("设置 macOS 更新脚本执行权限失败: {}", script_path.display()))?;
+
+    let backup_app = target_parent.join(format!(
+        ".{}.backup.{}",
+        app_bundle
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Tuka.app"),
+        std::process::id()
+    ));
+
+    Command::new("/bin/sh")
+        .arg(&script_path)
+        .arg(std::process::id().to_string())
+        .arg(&staged_app)
+        .arg(app_bundle)
+        .arg(&backup_app)
+        .arg(&tag_dir)
+        .arg(&error_marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("拉起后台更新替换脚本失败")?;
+
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn find_staged_macos_app(staged_dir: &Path) -> Option<PathBuf> {
+    let direct = staged_dir.join("Tuka.app");
+    if direct.join("Contents").join("Info.plist").is_file()
+        && direct.join("Contents").join("MacOS").join("tuka").is_file()
+    {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(staged_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            && p.join("Contents").join("Info.plist").is_file()
+            && p.join("Contents").join("MacOS").join("tuka").is_file()
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Formats byte sizes cleanly for update progress display.
+pub fn format_bytes_human(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.0} KB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats an ISO-8601 published_at timestamp (e.g. `2026-12-09T14:11:28Z`) into a concise date.
+pub fn format_published_date(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
+        trimmed[..10].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::RngCore;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let mut bytes = [0u8; 6];
+        rand::rng().fill_bytes(&mut bytes);
+        let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        std::env::temp_dir().join(format!("{prefix}-{suffix}"))
+    }
+
+    fn sample_releases() -> Vec<GitHubRelease> {
+        vec![
+            // Android release marked latest (higher semver, wrong tag prefix) — must be ignored!
+            GitHubRelease {
+                tag_name: "v1.1.20+code.214".into(),
+                name: Some("v1.1.20".into()),
+                body: Some("Android release".into()),
+                html_url: "https://github.com/arloor/tuka/releases/tag/v1.1.20+code.214".into(),
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-09T11:06:00Z".into()),
+                assets: vec![GitHubAsset {
+                    name: "release.apk".into(),
+                    browser_download_url: "https://example.com/release.apk".into(),
+                    size: 1000,
+                    digest: None,
+                }],
+            },
+            // Draft release — must be ignored!
+            GitHubRelease {
+                tag_name: "Windows-v0.2.0".into(),
+                name: Some("Draft".into()),
+                body: None,
+                html_url: "https://github.com/arloor/tuka/releases/tag/Windows-v0.2.0".into(),
+                draft: true,
+                prerelease: false,
+                published_at: Some("2026-12-10T00:00:00Z".into()),
+                assets: vec![GitHubAsset {
+                    name: "Tuka-Setup-0.2.0-windows-x64.exe".into(),
+                    browser_download_url: "https://example.com/draft.exe".into(),
+                    size: 50_000_000,
+                    digest: None,
+                }],
+            },
+            // Prerelease — ignored for stable users, accepted for prerelease users.
+            GitHubRelease {
+                tag_name: "Windows-v0.1.10-beta.1".into(),
+                name: Some("Tuka Windows v0.1.10-beta.1".into()),
+                body: Some("Beta notes".into()),
+                html_url: "https://github.com/arloor/tuka/releases/tag/Windows-v0.1.10-beta.1".into(),
+                draft: false,
+                prerelease: true,
+                published_at: Some("2026-12-10T01:00:00Z".into()),
+                assets: vec![GitHubAsset {
+                    name: "Tuka-Setup-0.1.10-beta.1-windows-x64.exe".into(),
+                    browser_download_url: "https://example.com/beta.exe".into(),
+                    size: 51_000_000,
+                    digest: Some(format!("sha256:{}", "a".repeat(64))),
+                }],
+            },
+            // Matching stable Windows release
+            GitHubRelease {
+                tag_name: "Windows-v0.1.9".into(),
+                name: Some("Tuka Windows v0.1.9".into()),
+                body: Some("## Highlights\n- Auto update".into()),
+                html_url: "https://github.com/arloor/tuka/releases/tag/Windows-v0.1.9".into(),
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-09T14:11:28Z".into()),
+                assets: vec![
+                    GitHubAsset {
+                        name: "SHA256SUMS.txt".into(),
+                        browser_download_url: "https://example.com/SHA256SUMS.txt".into(),
+                        size: 99,
+                        digest: None,
+                    },
+                    GitHubAsset {
+                        name: "Tuka-Setup-0.1.9-windows-x64.exe".into(),
+                        browser_download_url: "https://example.com/Tuka-Setup-0.1.9-windows-x64.exe"
+                            .into(),
+                        size: 51_237_458,
+                        digest: Some(format!("sha256:{}", "f".repeat(64))),
+                    },
+                ],
+            },
+            // Matching macOS arm64 release
+            GitHubRelease {
+                tag_name: "macos-v0.1.9".into(),
+                name: Some("Tuka macOS v0.1.9".into()),
+                body: Some("macOS notes".into()),
+                html_url: "https://github.com/arloor/tuka/releases/tag/macos-v0.1.9".into(),
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-09T10:39:56Z".into()),
+                assets: vec![
+                    GitHubAsset {
+                        name: "Tuka-v0.1.9-macos-arm64.dmg".into(),
+                        browser_download_url: "https://example.com/Tuka-v0.1.9-macos-arm64.dmg"
+                            .into(),
+                        size: 57_000_000,
+                        digest: None,
+                    },
+                    GitHubAsset {
+                        name: "Tuka-v0.1.9-macos-arm64.zip".into(),
+                        browser_download_url: "https://example.com/Tuka-v0.1.9-macos-arm64.zip"
+                            .into(),
+                        size: 50_469_277,
+                        digest: Some(format!("sha256:{}", "d".repeat(64))),
+                    },
+                    GitHubAsset {
+                        name: "SHA256SUMS.txt".into(),
+                        browser_download_url: "https://example.com/macos-SHA256SUMS.txt".into(),
+                        size: 188,
+                        digest: None,
+                    },
+                ],
+            },
+        ]
+    }
+
+    #[test]
+    fn selects_platform_specific_release_and_ignores_android_draft_and_prerelease() {
+        let releases = sample_releases();
+        let current = Version::parse("0.1.8").unwrap();
+
+        let (ver, win) =
+            select_best_update(&releases, &current, PlatformKind::WindowsX64).expect("win update");
+        assert_eq!(ver, Version::parse("0.1.9").unwrap());
+        assert_eq!(win.tag_name, "Windows-v0.1.9");
+        assert_eq!(win.asset_name, "Tuka-Setup-0.1.9-windows-x64.exe");
+        assert_eq!(win.expected_sha256.as_deref(), Some("f".repeat(64).as_str()));
+
+        // macOS arm64 picks the .zip asset, not .dmg
+        let (mac_ver, mac) =
+            select_best_update(&releases, &current, PlatformKind::MacOsArm64).expect("mac update");
+        assert_eq!(mac_ver, Version::parse("0.1.9").unwrap());
+        assert_eq!(mac.tag_name, "macos-v0.1.9");
+        assert_eq!(mac.asset_name, "Tuka-v0.1.9-macos-arm64.zip");
+
+        // Releases lacking the matching CPU arch asset are skipped cleanly.
+        assert!(
+            select_best_update(&releases, &current, PlatformKind::WindowsArm64).is_none()
+        );
+        assert!(select_best_update(&releases, &current, PlatformKind::MacOsX64).is_none());
+
+        // Already at 0.1.9 -> None for stable user
+        assert!(
+            select_best_update(
+                &releases,
+                &Version::parse("0.1.9").unwrap(),
+                PlatformKind::WindowsX64
+            )
+            .is_none()
+        );
+
+        // Prerelease user sees beta release
+        let (beta_ver, _) = select_best_update(
+            &releases,
+            &Version::parse("0.1.9-beta.1").unwrap(),
+            PlatformKind::WindowsX64,
+        )
+        .expect("prerelease user should see newer beta");
+        assert_eq!(beta_ver, Version::parse("0.1.10-beta.1").unwrap());
+    }
+
+    #[test]
+    fn parses_sha256sums_and_github_digest_formats() {
+        let digest = "f7333ae8adaadd90eb50d39f2047ce8f18d6126ef2ec82ce196bc159d7f7e054";
+        let sums = format!(
+            "# comment\n\
+             d3216d11441980b820ce4d07c41d76daf630f29cb1136af7858802cfb8edfc68  Tuka-v0.1.8-macos-arm64.zip\n\
+             {digest}  *./Tuka-Setup-0.1.8-windows-x64.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "Tuka-Setup-0.1.8-windows-x64.exe").as_deref(),
+            Some(digest)
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "Tuka-v0.1.8-macos-arm64.zip").as_deref(),
+            Some("d3216d11441980b820ce4d07c41d76daf630f29cb1136af7858802cfb8edfc68")
+        );
+        assert!(parse_sha256sums(&sums, "missing.exe").is_none());
+
+        assert_eq!(
+            parse_github_asset_digest(&format!("SHA256:{}", digest.to_uppercase())).as_deref(),
+            Some(digest)
+        );
+        assert!(parse_github_asset_digest("md5:1234").is_none());
+        assert!(parse_github_asset_digest("sha256:too-short").is_none());
+    }
+
+    #[test]
+    fn detects_dev_vs_installed_targets_on_windows_and_macos() {
+        let dev_win = PathBuf::from(r"C:\Users\dev\tuka\desktop\target\debug\tuka.exe");
+        let target_dev =
+            detect_install_target_from_exe(&dev_win, PlatformKind::WindowsX64, false);
+        assert!(!target_dev.can_auto_install());
+
+        let prod_win = PathBuf::from(r"C:\Users\alice\AppData\Local\Programs\Tuka\tuka.exe");
+        let target_prod =
+            detect_install_target_from_exe(&prod_win, PlatformKind::WindowsX64, false);
+        assert!(target_prod.can_auto_install());
+
+        let temp = unique_temp_dir("tuka-mac-bundle");
+        let app_dir = temp.join("Tuka.app");
+        let macos_exe = app_dir.join("Contents").join("MacOS").join("tuka");
+        std::fs::create_dir_all(macos_exe.parent().unwrap()).unwrap();
+        std::fs::write(app_dir.join("Contents").join("Info.plist"), b"<plist/>").unwrap();
+        std::fs::write(&macos_exe, b"bin").unwrap();
+
+        let mac_target =
+            detect_install_target_from_exe(&macos_exe, PlatformKind::MacOsArm64, false);
+        assert_eq!(
+            mac_target,
+            InstallTarget::MacAppBundle {
+                app_bundle: app_dir.clone(),
+                exe_path: macos_exe.clone(),
+            }
+        );
+        assert_eq!(find_staged_macos_app(&temp), Some(app_dir));
+
+        let unbundled_mac = temp.join("target").join("debug").join("tuka");
+        assert!(
+            !detect_install_target_from_exe(&unbundled_mac, PlatformKind::MacOsArm64, false)
+                .can_auto_install()
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn cleans_up_obsolete_cached_updates_and_consumes_error_marker() {
+        let dir = unique_temp_dir("tuka-updater-cleanup");
+        let old_dir = dir.join("Windows-v0.1.7");
+        let cur_dir = dir.join("Windows-v0.1.8");
+        let new_dir = dir.join("Windows-v0.1.9");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&cur_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(dir.join(ERROR_MARKER_FILENAME), "上次安装失败测试\n").unwrap();
+
+        assert_eq!(
+            consume_previous_install_error(&dir).as_deref(),
+            Some("上次安装失败测试")
+        );
+        assert!(consume_previous_install_error(&dir).is_none());
+
+        cleanup_obsolete_cached_updates(&dir, &Version::parse("0.1.8").unwrap());
+        assert!(!old_dir.exists());
+        assert!(!cur_dir.exists());
+        assert!(new_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_downloads_verifies_sha256_and_uses_etag_against_mock_server() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = unique_temp_dir("tuka-updater-e2e");
+        let updates_dir = temp.join("updates");
+
+        let payload = b"fake-tuka-installer-binary-payload-v0.1.9".to_vec();
+        let digest = hex_lower(&Sha256::digest(&payload));
+
+        let (base_url, server_handle) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let base_for_server = base.clone();
+            let payload_clone = payload.clone();
+            let digest_clone = digest.clone();
+
+            let task = tokio::spawn(async move {
+                // Handle 4 sequential requests:
+                // 1) GET /releases -> 200 JSON with ETag
+                // 2) GET /SHA256SUMS.txt -> 200 text
+                // 3) GET /Tuka-Setup-0.1.9-windows-x64.exe -> 200 bytes
+                // 4) GET /releases with If-None-Match -> 304 Not Modified
+                for _ in 0..4 {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    if path.starts_with("/releases") {
+                        if req.to_ascii_lowercase().contains("if-none-match: \"v019\"") {
+                            let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v019\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = serde_json::json!([
+                                {
+                                    "tag_name": "Windows-v0.1.9",
+                                    "name": "Tuka Windows v0.1.9",
+                                    "body": "Release notes for 0.1.9",
+                                    "html_url": "https://github.com/arloor/tuka/releases/tag/Windows-v0.1.9",
+                                    "draft": false,
+                                    "prerelease": false,
+                                    "published_at": "2026-12-10T00:00:00Z",
+                                    "assets": [
+                                        {
+                                            "name": "SHA256SUMS.txt",
+                                            "browser_download_url": format!("{base_for_server}/SHA256SUMS.txt"),
+                                            "size": 100
+                                        },
+                                        {
+                                            "name": "Tuka-Setup-0.1.9-windows-x64.exe",
+                                            "browser_download_url": format!("{base_for_server}/Tuka-Setup-0.1.9-windows-x64.exe"),
+                                            "size": payload_clone.len(),
+                                            "digest": format!("sha256:{digest_clone}")
+                                        }
+                                    ]
+                                }
+                            ])
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v019\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                    } else if path == "/SHA256SUMS.txt" {
+                        let body = format!("{digest_clone}  Tuka-Setup-0.1.9-windows-x64.exe\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if path == "/Tuka-Setup-0.1.9-windows-x64.exe" {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_clone.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(&payload_clone).await;
+                    }
+                }
+            });
+            (base, task)
+        });
+
+        let manager = UpdateManager::with_config(
+            rt.handle().clone(),
+            format!("{base_url}/releases"),
+            Version::parse("0.1.8").unwrap(),
+            PlatformKind::WindowsX64,
+            InstallTarget::WindowsDir {
+                install_dir: temp.clone(),
+                exe_path: temp.join("tuka.exe"),
+            },
+            updates_dir.clone(),
+            UpdateSettings {
+                auto_check: true,
+                auto_download: true,
+                skipped_version: None,
+            },
+        );
+
+        rt.block_on(async {
+            // 1. Check + auto-download + SHA-256 verification
+            manager.run_check_async(false).await;
+            let snap = manager.snapshot();
+            match &snap.phase {
+                UpdatePhase::ReadyToInstall {
+                    release,
+                    downloaded_path,
+                } => {
+                    assert_eq!(release.version, "0.1.9");
+                    assert!(downloaded_path.is_file());
+                    assert_eq!(std::fs::read(downloaded_path).unwrap(), payload);
+                }
+                other => panic!("expected ReadyToInstall, got {other:?}"),
+            }
+
+            // 2. Second check hits 304 Not Modified and stays ReadyToInstall
+            manager.run_check_async(false).await;
+            assert!(matches!(
+                manager.snapshot().phase,
+                UpdatePhase::ReadyToInstall { .. }
+            ));
+
+            server_handle.await.unwrap();
+        });
+
+        rt.shutdown_timeout(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn rejects_corrupted_download_on_sha256_mismatch() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let temp = unique_temp_dir("tuka-updater-badsha");
+        let updates_dir = temp.join("updates");
+
+        let (base_url, server_handle) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://{addr}");
+            let task = tokio::spawn(async move {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let body = b"tampered-bytes";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                }
+            });
+            (base, task)
+        });
+
+        let manager = UpdateManager::with_config(
+            rt.handle().clone(),
+            format!("{base_url}/releases"),
+            Version::parse("0.1.8").unwrap(),
+            PlatformKind::WindowsX64,
+            InstallTarget::WindowsDir {
+                install_dir: temp.clone(),
+                exe_path: temp.join("tuka.exe"),
+            },
+            updates_dir.clone(),
+            UpdateSettings::default(),
+        );
+
+        let release = UpdateReleaseInfo {
+            version: "0.1.9".into(),
+            tag_name: "Windows-v0.1.9".into(),
+            title: "Tuka Windows v0.1.9".into(),
+            notes: String::new(),
+            html_url: GITHUB_RELEASES_WEB_URL.into(),
+            published_at: String::new(),
+            asset_name: "Tuka-Setup-0.1.9-windows-x64.exe".into(),
+            asset_url: format!("{base_url}/Tuka-Setup-0.1.9-windows-x64.exe"),
+            asset_size: 14,
+            expected_sha256: Some("0".repeat(64)),
+            sha256sums_url: None,
+        };
+
+        rt.block_on(async {
+            let err = manager.run_download_async(release.clone()).await.unwrap_err();
+            assert!(err.to_string().contains("SHA-256"), "unexpected err: {err}");
+            assert!(!cached_asset_path(&updates_dir, &release).exists());
+            assert!(matches!(manager.snapshot().phase, UpdatePhase::Error { .. }));
+            server_handle.await.unwrap();
+        });
+
+        rt.shutdown_timeout(Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn formats_human_sizes_and_dates() {
+        assert_eq!(format_bytes_human(512), "512 B");
+        assert_eq!(format_bytes_human(1536), "2 KB");
+        assert_eq!(format_bytes_human(51_237_458), "48.9 MB");
+        assert_eq!(format_published_date("2026-12-09T14:11:28Z"), "2026-12-09");
+        assert!(WINDOWS_INSTALLER_SCRIPT.contains("/VERYSILENT"));
+        assert!(MACOS_INSTALLER_SCRIPT.contains("lsregister"));
+    }
+}
