@@ -52,6 +52,16 @@ func TestContextScopePrecedenceAndProgressiveSkills(t *testing.T) {
 	loader := workspace.Loader{Home: home}
 	c := loader.Load([]string{root, second})
 	prompt := c.Prompt()
+	for _, text := range []string{
+		"Default working directory (cwd): " + root + "\n",
+		"Additional project directories (use absolute paths):\n- " + second + "\n",
+		"Relative file paths and shell working directories resolve against cwd only.",
+		"These directories are task context, not a write allowlist.",
+	} {
+		if !strings.Contains(prompt, text) {
+			t.Errorf("workspace prompt missing %q", text)
+		}
+	}
 	orderedRules := []string{
 		"user-rule",
 		"tuka-user-rule",

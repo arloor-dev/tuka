@@ -175,11 +175,19 @@ func (l Loader) Load(roots []string) Context {
 
 func (c Context) Prompt() string {
 	var b strings.Builder
-	b.WriteString("\n\n## Local coding workspace\nThese directories belong to this task (first is the default working directory):\n")
-	for _, root := range c.Roots {
-		fmt.Fprintf(&b, "- %s\n", root)
+	b.WriteString("\n\n## Local coding workspace\n")
+	if len(c.Roots) > 0 {
+		fmt.Fprintf(&b, "Default working directory (cwd): %s\n", c.Roots[0])
+		if len(c.Roots) > 1 {
+			b.WriteString("\nAdditional project directories (use absolute paths):\n")
+			for _, root := range c.Roots[1:] {
+				fmt.Fprintf(&b, "- %s\n", root)
+			}
+		}
+		b.WriteString("\nRelative file paths and shell working directories resolve against cwd only.\n")
+		b.WriteString("These directories are task context, not a write allowlist. Access is subject to the tool's permissions.\n\n")
 	}
-	b.WriteString("Relative file paths and shell working directories resolve against the first root. Use absolute paths for other roots. Workspace roots describe task context, not an OS sandbox. Check for more specific AGENTS.md, TUKA.md, or .tuka/TUKA.md in subdirectories before modifying files there. Rules apply only within their listed scope; deeper rules override ancestors, TUKA.md and .tuka/TUKA.md override shared AGENTS.md in the same scope, and the user's current request takes precedence.\n")
+	b.WriteString("Check for more specific AGENTS.md, TUKA.md, or .tuka/TUKA.md in subdirectories before modifying files there. Rules apply only within their listed scope; deeper rules override ancestors, TUKA.md and .tuka/TUKA.md override shared AGENTS.md in the same scope, and the user's current request takes precedence.\n")
 	for _, rule := range c.Instructions {
 		fmt.Fprintf(&b, "\n### Instructions: %s (scope: %s)\n%s\n", rule.Path, rule.Scope, rule.Content)
 	}

@@ -47,6 +47,11 @@ func (*workspaceModel) GenerateContent(_ context.Context, req *model.LLMRequest,
 			yield(nil, fmt.Errorf("missing session instructions for %s", root))
 			return
 		}
+		if !strings.Contains(prompt, "Default working directory (cwd): "+root+"\n") ||
+			strings.Contains(prompt, "Additional project directories") {
+			yield(nil, fmt.Errorf("wrong single-workspace prompt for %s", root))
+			return
+		}
 		results := map[string]string{}
 		for _, content := range req.Contents {
 			for _, p := range content.Parts {

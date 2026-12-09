@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
+	"syscall"
+	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/arloor/tuka/daemon/internal/workspace"
@@ -44,192 +46,29 @@ type patchChange struct {
 	MoveTo string `json:"move_to,omitempty"`
 }
 
-type patchFile struct {
-	patchChange
-	lines  []string
-	chunks []patchChunk
-}
-
-type patchChunk struct {
-	anchor string
-	before []string
-	after  []string
-	eof    bool
-}
-
 func newApplyPatchTool(service *FileService) (adktool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name: ApplyPatchToolName,
-		Description: "Apply a multi-file Codex patch to UTF-8 text files. Start with *** Begin Patch and end with *** End Patch. " +
-			"Use *** Add File: path (prefix each new line with +), *** Delete File: path, or *** Update File: path. " +
-			"An update can start with *** Move to: new-path. Each change starts with @@ or @@ anchor, followed by " +
-			"context lines prefixed with a space, removed lines with -, and added lines with +. A final *** End of File anchors the change to EOF. " +
-			"Use enough exact context for a unique match. For repeated code, use @@ anchor with a unique preceding line. " +
-			"Do not include Markdown fences or line numbers. Relative paths resolve against the active workspace. " +
-			"Sensitive files and protected directories cannot be patched. Add and move never overwrite existing files.",
+		Description: "Apply a Codex patch to UTF-8 text files. Relative paths resolve against the active workspace. " +
+			"Sensitive files and protected directories cannot be patched.",
 	}, func(ctx agent.Context, input ApplyPatchInput) (ApplyPatchOutput, error) {
 		roots := workspace.SessionRoots(ctx.ReadonlyState(), service.workingDirectory)
 		return service.applyPatch(ctx, roots[0], input.Patch)
 	})
 }
 
-func parsePatch(text string) ([]patchFile, error) {
-	if len(text) > maxPatchBytes || !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
-		return nil, fmt.Errorf("patch must be UTF-8 text without NUL bytes and at most %d bytes", maxPatchBytes)
-	}
-	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n")), "\n")
-	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "*** Begin Patch" || lines[len(lines)-1] != "*** End Patch" {
-		return nil, fmt.Errorf("expected *** Begin Patch, at least one file operation, and *** End Patch")
-	}
-	end := len(lines) - 1
-	var files []patchFile
-	for i := 1; i < end; {
-		header := i
-		action, path, ok := strings.Cut(lines[i], ": ")
-		if !ok || strings.TrimSpace(path) == "" || len(files) >= maxPatchFiles {
-			return nil, fmt.Errorf("invalid file header or too many files at line %d", i+1)
-		}
-		file := patchFile{patchChange: patchChange{Path: path}}
-		i++
-		switch action {
-		case "*** Add File":
-			file.Action = "add"
-			for i < end && strings.HasPrefix(lines[i], "+") {
-				file.lines = append(file.lines, lines[i][1:])
-				i++
-			}
-		case "*** Delete File":
-			file.Action = "delete"
-		case "*** Update File":
-			file.Action = "update"
-			if move, ok := strings.CutPrefix(lines[i], "*** Move to: "); ok {
-				if strings.TrimSpace(move) == "" {
-					return nil, fmt.Errorf("empty move destination at line %d", i+1)
-				}
-				file.Action, file.MoveTo = "move", move
-				i++
-			}
-			hasChanges := false
-			for i < end && !strings.HasPrefix(lines[i], "*** ") {
-				hunkStart := i
-				chunk := patchChunk{}
-				if lines[i] == "@@" || strings.HasPrefix(lines[i], "@@ ") {
-					chunk.anchor = strings.TrimPrefix(lines[i], "@@")
-					chunk.anchor = strings.TrimPrefix(chunk.anchor, " ")
-					i++
-				} else if len(file.chunks) != 0 {
-					return nil, fmt.Errorf("expected @@ at line %d", i+1)
-				}
-				for i < end && len(lines[i]) > 0 && strings.ContainsRune(" +-", rune(lines[i][0])) {
-					prefix, line := lines[i][0], lines[i][1:]
-					if prefix != '+' {
-						chunk.before = append(chunk.before, line)
-					}
-					if prefix != '-' {
-						chunk.after = append(chunk.after, line)
-					}
-					hasChanges = hasChanges || prefix != ' '
-					i++
-				}
-				if len(chunk.before) == 0 && len(chunk.after) == 0 {
-					return nil, fmt.Errorf("%q: hunk %d at patch line %d needs context or changed lines", path, len(file.chunks)+1, hunkStart+1)
-				}
-				if lines[i] == "*** End of File" {
-					chunk.eof = true
-					i++
-					if i < end && strings.HasPrefix(lines[i], "@@") {
-						return nil, fmt.Errorf("EOF marker must follow the last hunk for the file at line %d", i)
-					}
-				}
-				file.chunks = append(file.chunks, chunk)
-			}
-			if !hasChanges && file.MoveTo == "" {
-				return nil, fmt.Errorf("%q: update at patch line %d has no additions or deletions", path, header+1)
-			}
-		default:
-			return nil, fmt.Errorf("unknown file operation at line %d", header+1)
-		}
-		files = append(files, file)
-	}
-	return files, nil
-}
-
-// Match hunks in original-file order, so newly added lines cannot become the
-// context for a later hunk. Context-only hunks narrow the search for subsequent
-// hunks. Require exact context and a unique match.
-func applyPatchChunks(original string, chunks []patchChunk) (string, error) {
-	if len(chunks) == 0 {
-		return original, nil
-	}
-	text, ending := modelTextView(original)
-	if ending == "mixed" {
-		return "", fmt.Errorf("mixed line endings; use Edit for a targeted replacement")
-	}
-	hasFinalNewline := strings.HasSuffix(text, "\n") || text == ""
-	var lines []string
-	if text != "" {
-		lines = strings.Split(strings.TrimSuffix(text, "\n"), "\n")
-	}
-	result := make([]string, 0, len(lines))
-	cursor, copied := 0, 0
-	// Bound work on repeated lines with long, near-matching contexts.
-	comparisonBudget := 64 << 20
-	for n, chunk := range chunks {
-		if chunk.anchor != "" {
-			anchor := slices.Index(lines[cursor:], chunk.anchor)
-			if anchor < 0 {
-				return "", fmt.Errorf("anchor not found for hunk %d", n+1)
-			}
-			cursor += anchor + 1
-		}
-		start, last := cursor, len(lines)-len(chunk.before)
-		if chunk.eof || len(chunk.before) == 0 {
-			start = max(start, last)
-		}
-		match := -1
-	search:
-		for i := start; i <= last; i++ {
-			for j, expected := range chunk.before {
-				actual := lines[i+j]
-				comparisonBudget--
-				if len(actual) == len(expected) {
-					comparisonBudget -= len(expected)
-				}
-				if comparisonBudget < 0 {
-					return "", fmt.Errorf("context search exceeded its limit for hunk %d; use an anchor or split the patch", n+1)
-				}
-				if actual != expected {
-					continue search
-				}
-			}
-			if match >= 0 {
-				return "", fmt.Errorf("context is ambiguous for hunk %d (matches at file lines %d and %d); "+
-					"add more exact surrounding lines or put a unique preceding line after @@", n+1, match+1, i+1)
-			}
-			match = i
-		}
-		if match < 0 {
-			return "", fmt.Errorf("context not found for hunk %d; check the current file contents", n+1)
-		}
-		result = append(result, lines[copied:match]...)
-		result = append(result, chunk.after...)
-		cursor = match + len(chunk.before)
-		copied = cursor
-	}
-	result = append(result, lines[copied:]...)
-	updated := strings.Join(result, "\n")
-	if len(result) > 0 && hasFinalNewline {
-		updated += "\n"
-	}
-	return materializeModelText(updated, ending), nil
+type patchPath struct {
+	path     string // Normalized spelling, used for duplicate operation detection.
+	resolved string // Referent for reads and writes.
+	entry    string // Directory entry for deletion, without following its final symlink.
 }
 
 type preparedPatchFile struct {
-	patchChange
-	source, destination string
+	patchFile
+	source, destination patchPath
+	original            [sha256.Size]byte
 	content             string
 	mode                os.FileMode
-	original            [sha256.Size]byte
 }
 
 func (s *FileService) applyPatch(ctx context.Context, root, patch string) (ApplyPatchOutput, error) {
@@ -239,7 +78,7 @@ func (s *FileService) applyPatch(ctx context.Context, root, patch string) (Apply
 	}
 	files, err := parsePatch(patch)
 	if err != nil {
-		return ApplyPatchOutput{}, toolError(ErrorInvalidArgument, operation, err.Error(), nil)
+		return ApplyPatchOutput{}, patchVerificationError(toolError(ErrorInvalidArgument, operation, err.Error(), nil))
 	}
 	root, err = canonicalExistingPath(root)
 	if err != nil {
@@ -251,8 +90,8 @@ func (s *FileService) applyPatch(ctx context.Context, root, patch string) (Apply
 	s.mutationMu.Lock()
 	defer s.mutationMu.Unlock()
 
-	// Validate the complete patch before making any changes. I/O failures during
-	// publication can still leave an applied prefix; report it to the model.
+	// Codex's custom tool verifies all source hunks before running any writes.
+	// The executor then runs them in order; move destinations are not source hunks.
 	plan := make([]preparedPatchFile, 0, len(files))
 	seen := make(map[string]bool)
 	preparedBytes := 0
@@ -260,206 +99,326 @@ func (s *FileService) applyPatch(ctx context.Context, root, patch string) (Apply
 		if err := ctx.Err(); err != nil {
 			return ApplyPatchOutput{}, contextToolError(operation, err)
 		}
-		entry := preparedPatchFile{patchChange: file.patchChange, mode: 0o600}
-		path, err := s.resolvePatchPath(root, file.Path, file.Action == "add", seen)
+		target, err := s.resolvePatchPath(root, file.Path)
 		if err != nil {
-			return ApplyPatchOutput{}, err
+			return ApplyPatchOutput{}, patchVerificationError(err)
 		}
+		key := patchPathKey(target.path)
+		if seen[key] {
+			return ApplyPatchOutput{}, patchVerificationError(toolError(ErrorInvalidArgument, operation, "invalid patch: multiple operations target "+target.path, nil))
+		}
+		seen[key] = true
+		entry := preparedPatchFile{patchFile: file}
 		if file.Action == "add" {
-			entry.destination = path
-			if len(file.lines) > 0 {
+			entry.destination = target
+			if len(file.lines) != 0 {
 				entry.content = strings.Join(file.lines, "\n") + "\n"
 			}
 		} else {
-			entry.source = path
-			raw, mode, err := readPatchFile(path)
+			entry.source = target
+			raw, mode, err := readPatchFile(target.resolved, file.Action)
 			if err != nil {
-				return ApplyPatchOutput{}, err
+				return ApplyPatchOutput{}, patchVerificationError(err)
 			}
 			entry.original, entry.mode = sha256.Sum256(raw), mode
 			if file.Action != "delete" {
-				entry.content, err = applyPatchChunks(string(raw), file.chunks)
+				entry.content, err = applyPatchChunks(string(raw), target.path, file.chunks)
 				if err != nil {
-					return ApplyPatchOutput{}, toolError(ErrorInvalidArgument, operation, fmt.Sprintf("%q: %s", file.Path, err), nil)
+					return ApplyPatchOutput{}, patchVerificationError(toolError(ErrorInvalidArgument, operation, err.Error(), nil))
 				}
 			}
 			if file.Action == "move" {
-				entry.destination, err = s.resolvePatchPath(root, file.MoveTo, true, seen)
+				entry.destination, err = s.resolvePatchPath(root, file.MoveTo)
 				if err != nil {
-					return ApplyPatchOutput{}, err
+					return ApplyPatchOutput{}, patchVerificationError(err)
 				}
 			}
 		}
 		preparedBytes += len(entry.content)
 		if preparedBytes > maxPatchPreparedBytes {
-			return ApplyPatchOutput{}, toolError(ErrorInvalidArgument, operation, "patched contents are too large; split the patch", nil)
+			return ApplyPatchOutput{}, patchVerificationError(toolError(ErrorInvalidArgument, operation, "patched contents are too large; split the patch", nil))
 		}
 		plan = append(plan, entry)
 	}
+
+	started := time.Now()
 	output := ApplyPatchOutput{Changes: make([]patchChange, 0, len(plan))}
+	if len(plan) == 0 {
+		output.Error = formatPatchExecution(started, 1, "No files were modified.\n")
+		return output, nil
+	}
+	changed := make(map[string]bool)
 	for _, file := range plan {
 		if err := ctx.Err(); err != nil {
 			return output, contextToolError(operation, err)
 		}
-		if err := s.writePatchFile(file); err != nil {
-			if len(output.Changes) == 0 {
-				return output, err
-			}
-			output.Message = fmt.Sprintf("Partially applied patch (%d of %d file operations)", len(output.Changes), len(plan))
-			output.Error = err.Error()
+		change, err := s.writePatchFile(root, file, changed)
+		if change.Action != "" {
+			output.Changes = append(output.Changes, change)
+		}
+		if err != nil {
+			output.Error = formatPatchExecution(started, 1, patchErrorDetail(err)+"\n")
 			return output, nil
 		}
-		output.Changes = append(output.Changes, file.patchChange)
 	}
-	output.Message = fmt.Sprintf("Applied patch (%d file operations)", len(output.Changes))
+	var summary strings.Builder
+	summary.WriteString("Success. Updated the following files:\n")
+	for _, code := range []byte{'A', 'M', 'D'} {
+		for _, change := range output.Changes {
+			switch {
+			case code == 'A' && change.Action == "add", code == 'M' && change.Action == "update", code == 'D' && change.Action == "delete":
+				fmt.Fprintf(&summary, "%c %s\n", code, change.Path)
+			case code == 'M' && change.Action == "move":
+				fmt.Fprintf(&summary, "M %s\n", change.MoveTo)
+			}
+		}
+	}
+	output.Message = formatPatchExecution(started, 0, summary.String())
 	return output, nil
 }
 
-func (s *FileService) resolvePatchPath(root, raw string, create bool, seen map[string]bool) (string, error) {
-	const operation = ApplyPatchToolName
-	path, err := expandHomePath(raw)
-	if err != nil {
-		return "", toolError(ErrorInvalidArgument, operation, "invalid path", err)
+func formatPatchExecution(started time.Time, code int, body string) string {
+	elapsed := time.Since(started).Round(100 * time.Millisecond).Seconds()
+	return fmt.Sprintf("Exit code: %d\nWall time: %g seconds\nOutput:\n%s", code, elapsed, body)
+}
+
+func patchVerificationError(err error) error {
+	code, _ := ErrorCodeOf(err)
+	return toolError(code, ApplyPatchToolName, "apply_patch verification failed: "+patchErrorDetail(err), err)
+}
+
+func patchErrorDetail(err error) string {
+	var typed *ToolError
+	if errors.As(err, &typed) {
+		return typed.Detail
 	}
+	return err.Error()
+}
+
+func patchPathKey(path string) string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+func (s *FileService) resolvePatchPath(root, raw string) (patchPath, error) {
+	const operation = ApplyPatchToolName
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return patchPath{}, toolError(ErrorInvalidArgument, operation, "invalid file path", nil)
+	}
+	path := raw
 	if runtime.GOOS == "windows" {
-		// Reject spellings that Windows can interpret as streams, device
-		// paths, or aliases of names checked by the sensitive-file policy.
+		// Reject device paths, streams, and aliases of sensitive names.
 		native := filepath.FromSlash(path)
 		volume := filepath.VolumeName(native)
-		if strings.HasPrefix(native, `\\?\`) || strings.HasPrefix(native, `\\.\`) || volume != "" && !filepath.IsAbs(native) {
-			return "", toolError(ErrorInvalidArgument, operation, "invalid Windows file path", nil)
+		if strings.HasPrefix(native, `\\?\`) || strings.HasPrefix(native, `\\.\`) || !filepath.IsAbs(native) && (volume != "" || strings.HasPrefix(native, `\`)) {
+			return patchPath{}, toolError(ErrorInvalidArgument, operation, "invalid Windows file path", nil)
 		}
 		for _, part := range strings.Split(native[len(volume):], `\`) {
 			if part != "" && part != "." && part != ".." && (!filepath.IsLocal(part) || strings.TrimRight(part, " .") != part) {
-				return "", toolError(ErrorInvalidArgument, operation, "invalid Windows file path", nil)
+				return patchPath{}, toolError(ErrorInvalidArgument, operation, "invalid Windows file path", nil)
 			}
 		}
 	}
 	absolute := filepath.IsAbs(path)
 	if !absolute {
 		path = filepath.Join(root, path)
-		if !pathWithin(path, root) {
-			return "", toolError(ErrorPermissionDenied, operation, "relative path escapes the working directory", nil)
+	} else {
+		path = filepath.Clean(path)
+	}
+	validate := func(path string) error {
+		if !absolute && !pathWithin(path, root) {
+			return toolError(ErrorPermissionDenied, operation, "relative path escapes the working directory", nil)
 		}
+		if s.isDeniedPath(path) || isSensitiveFile(path) {
+			return toolError(ErrorPermissionDenied, operation, "cannot patch a sensitive file or protected directory", nil)
+		}
+		return nil
 	}
-	if s.isDeniedPath(path) || isSensitiveFile(path) {
-		return "", toolError(ErrorPermissionDenied, operation, "cannot patch a sensitive file or protected directory", nil)
+	if err := validate(path); err != nil {
+		return patchPath{}, err
 	}
-	info, err := os.Lstat(path)
-	switch {
-	case err == nil && (create || !info.Mode().IsRegular()):
-		return "", toolError(ErrorInvalidArgument, operation, fmt.Sprintf("%q already exists or is not a regular file", raw), nil)
-	case err != nil && !(create && errors.Is(err, os.ErrNotExist)):
-		return "", filesystemToolError(operation, fmt.Sprintf("%q is unavailable", raw), err)
+	parent, err := canonicalPatchPath(filepath.Dir(path))
+	if err != nil {
+		return patchPath{}, filesystemToolError(operation, fmt.Sprintf("%q is unavailable", raw), err)
 	}
-	path, err = s.resolveWritePath(path, operation)
+	entry := filepath.Join(parent, filepath.Base(path))
+	if path == filepath.Dir(path) {
+		entry = path // A Windows volume root has a non-empty Base.
+	}
+	if err := validate(entry); err != nil {
+		return patchPath{}, err
+	}
+	resolved, err := canonicalPatchPath(entry)
+	if err != nil {
+		return patchPath{}, filesystemToolError(operation, fmt.Sprintf("%q is unavailable", raw), err)
+	}
+	if err := validate(resolved); err != nil {
+		return patchPath{}, err
+	}
+	return patchPath{path: path, resolved: resolved, entry: entry}, nil
+}
+
+func canonicalPatchPath(path string) (string, error) {
+	resolved, err := canonicalProspectivePath(path)
+	parent := filepath.Dir(path)
+	if !errors.Is(err, syscall.ENOTDIR) || parent == path {
+		return resolved, err
+	}
+	// A preceding Delete File may turn an existing file into a directory's
+	// future parent. Resolve the available prefix now and check it again at write time.
+	resolved, err = canonicalPatchPath(parent)
 	if err != nil {
 		return "", err
 	}
-	if !absolute && !pathWithin(path, root) {
-		return "", toolError(ErrorPermissionDenied, operation, "relative path escapes the working directory", nil)
-	}
-	if isSensitiveFile(path) {
-		return "", toolError(ErrorPermissionDenied, operation, "sensitive files cannot be patched", nil)
-	}
-	key := path
-	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
-		key = strings.ToLower(key)
-	}
-	if seen[key] {
-		return "", toolError(ErrorInvalidArgument, operation, fmt.Sprintf("%q is used more than once in the patch", raw), nil)
-	}
-	for other := range seen {
-		if pathWithin(key, other) || pathWithin(other, key) {
-			return "", toolError(ErrorInvalidArgument, operation, fmt.Sprintf("%q conflicts with another file in the patch", raw), nil)
-		}
-	}
-	seen[key] = true
-	return path, nil
+	return filepath.Join(resolved, filepath.Base(path)), nil
 }
 
-func readPatchFile(path string) ([]byte, os.FileMode, error) {
+func readPatchFile(path, action string) ([]byte, os.FileMode, error) {
 	const operation = ApplyPatchToolName
+	detail := "Failed to read file to update " + path
+	if action == "delete" {
+		detail = "Failed to read " + path
+	}
 	info, err := os.Lstat(path)
 	if err != nil {
-		return nil, 0, filesystemToolError(operation, "file is unavailable", err)
+		return nil, 0, filesystemToolError(operation, detail+": "+patchOSDetail(err), err)
 	}
 	if !info.Mode().IsRegular() || info.Size() > maxPatchFileBytes {
-		return nil, 0, toolError(ErrorInvalidArgument, operation, "target must be a regular file of at most 8 MiB", nil)
+		return nil, 0, toolError(ErrorInvalidArgument, operation, detail+": target must be a regular file of at most 8 MiB", nil)
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, 0, filesystemToolError(operation, "file could not be opened", err)
+		return nil, 0, filesystemToolError(operation, detail+": "+patchOSDetail(err), err)
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, maxPatchFileBytes+1))
 	if err != nil {
-		return nil, 0, filesystemToolError(operation, "file could not be read", err)
+		return nil, 0, filesystemToolError(operation, detail+": "+patchOSDetail(err), err)
 	}
-	if len(raw) > maxPatchFileBytes || !utf8.Valid(raw) || bytesContainNUL(raw) {
-		return nil, 0, toolError(ErrorUnsupportedEncoding, operation, "target must be UTF-8 text without NUL bytes and at most 8 MiB", nil)
+	if len(raw) > maxPatchFileBytes || !utf8.Valid(raw) {
+		return nil, 0, toolError(ErrorUnsupportedEncoding, operation, detail+": target must be UTF-8 text of at most 8 MiB", nil)
 	}
 	return raw, info.Mode().Perm(), nil
 }
 
-func (file preparedPatchFile) checkSource() error {
-	latest, mode, err := readPatchFile(file.source)
-	if err != nil {
-		return err
+func patchOSDetail(err error) string {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		text := errno.Error()
+		if r, size := utf8.DecodeRuneInString(text); size > 0 {
+			text = string(unicode.ToUpper(r)) + text[size:]
+		}
+		return fmt.Sprintf("%s (os error %d)", text, errno)
 	}
-	if sha256.Sum256(latest) != file.original || mode != file.mode {
-		return toolError(ErrorInvalidArgument, ApplyPatchToolName, fmt.Sprintf("%q changed while preparing the patch", file.Path), nil)
-	}
-	return nil
+	return err.Error()
 }
 
-func (s *FileService) writePatchFile(file preparedPatchFile) error {
+func (s *FileService) writePatchFile(root string, file preparedPatchFile, changed map[string]bool) (patchChange, error) {
 	const operation = ApplyPatchToolName
-	// A directory may have been replaced by a symlink since preflight.
-	// Do not publish into a different path from the one we validated.
-	for _, path := range []string{file.source, file.destination} {
-		if path == "" {
+	// Recheck both the lexical path and its referent before publication.
+	destRaw := file.MoveTo
+	if file.Action == "add" {
+		destRaw = file.Path
+	}
+	for _, target := range []struct {
+		raw string
+		old patchPath
+	}{{file.Path, file.source}, {destRaw, file.destination}} {
+		if target.old.path == "" {
 			continue
 		}
-		latest, err := s.resolveWritePath(path, operation)
+		latest, err := s.resolvePatchPath(root, target.raw)
 		if err != nil {
-			return err
+			return patchChange{}, err
 		}
-		if latest != path {
-			return toolError(ErrorInvalidArgument, operation, "target path changed while preparing the patch", nil)
-		}
-	}
-	if file.source != "" {
-		if err := file.checkSource(); err != nil {
-			return err
+		if latest != target.old {
+			return patchChange{}, toolError(ErrorInvalidArgument, operation, "target path changed while preparing the patch", nil)
 		}
 	}
-	var err error
+	if file.source.path != "" {
+		path := file.source.resolved
+		raw, mode, err := readPatchFile(path, file.Action)
+		if err != nil {
+			return patchChange{}, err
+		}
+		if changed[patchPathKey(path)] {
+			// A preceding move may overwrite a later hunk's source. As in Codex,
+			// verify against the initial file but apply against its current contents.
+			file.mode, file.original = mode, sha256.Sum256(raw)
+			if file.Action != "delete" {
+				file.content, err = applyPatchChunks(string(raw), file.source.path, file.chunks)
+				if err != nil {
+					return patchChange{}, err
+				}
+			}
+		} else if mode != file.mode || sha256.Sum256(raw) != file.original {
+			return patchChange{}, toolError(ErrorInvalidArgument, operation, fmt.Sprintf("%q changed while preparing the patch", file.Path), nil)
+		}
+	}
+
+	write := func(path string, mode os.FileMode, mkdir bool) error {
+		info, err := os.Lstat(path)
+		exists := err == nil
+		if exists {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("Failed to write file %s: target is not a regular file", path)
+			}
+			mode = info.Mode().Perm()
+		} else if !mkdir || !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("Failed to write file %s: %w", path, err)
+		} else if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return fmt.Errorf("Failed to create parent directories for %s: %w", path, err)
+		}
+		s.forgetAllReads(path)
+		if err := atomicWriteFile(path, []byte(file.content), mode, exists); err != nil {
+			return fmt.Errorf("Failed to write file %s: %w", path, err)
+		}
+		changed[patchPathKey(path)] = true
+		return nil
+	}
 	switch file.Action {
 	case "update":
-		s.forgetAllReads(file.source)
-		err = atomicReplaceFile(file.source, []byte(file.content), file.mode)
-	case "delete":
-		s.forgetAllReads(file.source)
-		err = os.Remove(file.source)
+		if err := write(file.source.resolved, file.mode, false); err != nil {
+			return patchChange{}, err
+		}
 	case "add", "move":
-		s.forgetAllReads(file.destination)
-		err = os.MkdirAll(filepath.Dir(file.destination), 0o700)
+		if err := write(file.destination.resolved, 0o600, true); err != nil {
+			return patchChange{}, err
+		}
+	}
+	if file.Action == "delete" || file.Action == "move" {
+		s.forgetAllReads(file.source.resolved)
+		latest, err := s.resolvePatchPath(root, file.Path)
+		if err == nil && latest != file.source {
+			err = errors.New("target path changed while applying the patch")
+		}
+		if err == nil && file.Action == "move" && patchPathKey(file.source.resolved) != patchPathKey(file.destination.resolved) {
+			var raw []byte
+			var mode os.FileMode
+			raw, mode, err = readPatchFile(file.source.resolved, file.Action)
+			if err == nil && (mode != file.mode || sha256.Sum256(raw) != file.original) {
+				err = errors.New("source changed while applying the patch")
+			}
+		}
+		var info os.FileInfo
 		if err == nil {
-			err = atomicWriteFile(file.destination, []byte(file.content), file.mode, false)
+			info, err = os.Lstat(file.source.entry)
 		}
-		if err == nil && file.Action == "move" {
-			if err = file.checkSource(); err == nil {
-				s.forgetAllReads(file.source)
-				err = os.Remove(file.source)
-			}
-			if err != nil {
-				err = errors.Join(err, os.Remove(file.destination))
+		if err == nil {
+			if info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+				err = os.Remove(file.source.entry)
+			} else {
+				err = errors.New("target is not a regular file or symlink")
 			}
 		}
+		if err != nil {
+			if file.Action == "move" {
+				return patchChange{Action: "add", Path: file.MoveTo}, fmt.Errorf("Failed to remove original %s: %w", file.source.path, err)
+			}
+			return patchChange{}, fmt.Errorf("Failed to delete file %s: %w", file.source.path, err)
+		}
 	}
-	if err != nil {
-		return filesystemToolError(operation, fmt.Sprintf("could not %s %q", file.Action, file.Path), err)
-	}
-	return nil
+	return file.patchChange, nil
 }

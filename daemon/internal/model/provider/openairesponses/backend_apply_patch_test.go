@@ -28,7 +28,7 @@ import (
 )
 
 func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
-	fallback, project := t.TempDir(), t.TempDir()
+	fallback, project, secondary := t.TempDir(), t.TempDir(), t.TempDir()
 	if err := os.WriteFile(filepath.Join(project, "existing.txt"), []byte("old\nsection\nold\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -55,8 +55,7 @@ func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
 			const upstreamGrammarSHA256 = "d6367f4826ed608c424b0a308f3d6163527df63c22513d089b91863552f8bfeb"
 			const upstreamDescription = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON."
 			return tool["name"] == "apply_patch" && tool["type"] == "custom" && tool["parameters"] == nil &&
-				strings.HasPrefix(description, upstreamDescription) && strings.Contains(description, "uniquely match each hunk") &&
-				strings.Contains(description, "@@ anchor with a unique preceding line") &&
+				description == upstreamDescription &&
 				format["type"] == "grammar" && format["syntax"] == "lark" &&
 				fmt.Sprintf("%x", sha256.Sum256([]byte(definition))) == upstreamGrammarSHA256
 		}) {
@@ -93,10 +92,9 @@ func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
 				result["type"] != "custom_tool_call_output" || result["call_id"] != "call_patch" {
 				t.Errorf("wrong replay: call=%v output=%v", call, result)
 			}
-			var output webtools.ApplyPatchOutput
 			text, _ := result["output"].(string)
-			if err := json.Unmarshal([]byte(text), &output); err != nil || output.Error != "" || len(output.Changes) != 2 {
-				t.Errorf("wrong patch result: %s (%v)", text, err)
+			if !strings.HasPrefix(text, "Exit code: 0\nWall time: ") || !strings.HasSuffix(text, "\nOutput:\nSuccess. Updated the following files:\nA hello.txt\nM existing.txt\n") {
+				t.Errorf("wrong patch result: %q", text)
 			}
 			emit("response.completed", map[string]any{"response": map[string]any{"id": "resp_done", "status": "completed", "output": []any{}}})
 		default:
@@ -121,7 +119,7 @@ func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, err := range r.Run(t.Context(), "user", "work", genai.NewContentFromText("Create hello.txt", genai.RoleUser), agent.RunConfig{}, runner.WithStateDelta(map[string]any{workspace.RootsKey: []string{project}})) {
+	for _, err := range r.Run(t.Context(), "user", "work", genai.NewContentFromText("Create hello.txt", genai.RoleUser), agent.RunConfig{}, runner.WithStateDelta(map[string]any{workspace.RootsKey: []string{project, secondary}})) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,8 +133,23 @@ func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(project, "existing.txt")); err != nil || string(raw) != "old\nsection\nnew\n" {
 		t.Fatalf("context-only hunk did not narrow the update: %q, %v", raw, err)
 	}
-	if _, err := os.Stat(filepath.Join(fallback, "hello.txt")); !os.IsNotExist(err) {
-		t.Fatalf("patch wrote into the fallback directory: %v", err)
+	for _, otherRoot := range []string{fallback, secondary} {
+		if _, err := os.Stat(filepath.Join(otherRoot, "hello.txt")); !os.IsNotExist(err) {
+			t.Fatalf("patch wrote into non-primary root %q: %v", otherRoot, err)
+		}
+	}
+}
+
+func TestCodexApplyPatchResultText(t *testing.T) {
+	for input, want := range map[string]string{
+		`{"error":"apply_patch: invalid_argument: apply_patch verification failed: invalid patch"}`: "apply_patch verification failed: invalid patch",
+		`{"error":"Exit code: 1\nOutput:\nNo files were modified.","changes":[]}`:                   "Exit code: 1\nOutput:\nNo files were modified.",
+		`{"error":"aborted by user"}`: "aborted by user",
+		`already plain text`:          "already plain text",
+	} {
+		if got := codexApplyPatchResultText(input); got != want {
+			t.Errorf("codexApplyPatchResultText(%s) = %q; want %q", input, got, want)
+		}
 	}
 }
 

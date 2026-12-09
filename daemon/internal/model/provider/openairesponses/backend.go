@@ -574,7 +574,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 					patchCallIDs[item.OfCustomToolCall.CallID] = true
 				}
 				if item.OfFunctionCallOutput != nil && patchCallIDs[message.ToolCallID] {
-					items[i] = responses.ResponseInputItemParamOfCustomToolCallOutput(message.ToolCallID, message.Content)
+					items[i] = responses.ResponseInputItemParamOfCustomToolCallOutput(message.ToolCallID, codexApplyPatchResultText(message.Content))
 				}
 			}
 		}
@@ -1156,12 +1156,11 @@ type hostedCustomTool struct {
 
 const (
 	codexApplyPatchName        = "apply_patch"
-	codexApplyPatchDescription = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON. " +
-		"Include enough exact surrounding lines to uniquely match each hunk. For repeated code, use @@ anchor with a unique preceding line from the file."
+	codexApplyPatchDescription = "The `apply_patch` tool can be used to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON."
 )
 
-// Codex's single-environment grammar, copied from openai/codex at
-// c7a95f84b389d64bce0cc6dbd2d893fd5a0577c3 (codex-rs/core/src/tools/handlers/apply_patch.lark).
+// Codex's single-environment grammar, verified against openai/codex at
+// 4c4f82e5fbd9fbbfa310010b9ac8c4871b58b258 (codex-rs/core/assets/tools/apply_patch.lark).
 // Keep the grammar verbatim, including its trailing newline. See apply_patch.LICENSE.
 //
 //go:embed apply_patch.lark
@@ -1169,6 +1168,29 @@ var codexApplyPatchGrammar string
 
 type codexApplyPatchArgs struct {
 	Patch *string `json:"patch"`
+}
+
+// ADK stores structured results, but Codex sends plain text to the model.
+func codexApplyPatchResultText(content string) string {
+	var result struct {
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if json.Unmarshal([]byte(content), &result) == nil {
+		if result.Error != "" {
+			// Strip ADK's ToolError metadata from pre-execution failures.
+			if coded, ok := strings.CutPrefix(result.Error, "apply_patch: "); ok {
+				if _, detail, ok := strings.Cut(coded, ": "); ok && strings.HasPrefix(detail, "apply_patch verification failed: ") {
+					return detail
+				}
+			}
+			return result.Error
+		}
+		if result.Message != "" {
+			return result.Message
+		}
+	}
+	return content
 }
 
 type toolAccumulator struct {
