@@ -1,18 +1,21 @@
 use gpui::{
-    App, Easing, Hsla, IntoElement, ParentElement as _, RenderOnce, Styled as _,
-    TimedTransformation, Transformation, Window, div, prelude::FluentBuilder as _, svg,
+    App, Hsla, IntoElement, ParentElement as _, RenderOnce, Styled as _, TimedTransformation,
+    Transformation, Window, div, prelude::FluentBuilder as _, svg,
 };
 use gpui_component::{Sizable, Size, resolve_icon_path};
 use gpui_kit_assets::IconName;
 use std::time::Duration;
 
-// Cap scene-driven spinner presentation to 30 fps so macOS CADisplayLink skips
-// alternate vsync ticks instead of presenting every tick and starving the GCD
-// main queue inside `-[CAMetalLayer nextDrawable]` (Zed #67699). Using
-// `Svg::with_timed_transformation` also rotates the sprite in the scene without
+// Cap scene-driven spinner presentation to 30 fps (33.3 ms — an exact divisor
+// of 60/90/120/240/480 Hz displays) so GPUI's FramePacer skips intermediate
+// vsync ticks without calling `present()` / `-[CAMetalLayer nextDrawable]`,
+// preventing macOS GCD main-queue starvation (Zed #67699) while staying above
+// the 24 fps smooth-motion threshold. The CADisplayLink itself still fires, and
+// `Svg::with_timed_transformation` advances the sprite in the scene without
 // calling `cx.notify(TukaApp)` or re-rendering the full chat timeline.
 pub(crate) const SPINNER_MAX_FPS: f32 = 30.0;
 const SPINNER_PERIOD: Duration = Duration::from_millis(800);
+const SPINNER_ICON: IconName = IconName::LoaderCircle;
 
 /// A scene-animated loading spinner that avoids triggering full-view re-renders
 /// and caps GPU presentation rate to prevent macOS main-queue starvation.
@@ -38,8 +41,9 @@ impl Spinner {
     }
 
     fn timed_transformation(&self) -> TimedTransformation {
+        // Keep the default `Easing::Linear` so rotation stays at a constant
+        // angular velocity instead of pausing at the start/end of every turn.
         TimedTransformation::rotation(self.speed, Transformation::default())
-            .with_easing(Easing::EaseInOut)
             .with_max_fps(SPINNER_MAX_FPS)
     }
 }
@@ -60,7 +64,7 @@ impl Sizable for Spinner {
 impl RenderOnce for Spinner {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let text_color = self.color.unwrap_or_else(|| window.text_style().color);
-        let path = resolve_icon_path(IconName::Loader.path(), cx);
+        let path = resolve_icon_path(SPINNER_ICON.path(), cx);
         let spin = self.timed_transformation();
 
         div().child(
@@ -85,12 +89,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spinner_timed_transformation_caps_fps_at_30() {
+    fn spinner_timed_transformation_uses_linear_30fps_rotation() {
         let expected = TimedTransformation::rotation(SPINNER_PERIOD, Transformation::default())
-            .with_easing(Easing::EaseInOut)
             .with_max_fps(30.0);
         assert_eq!(Spinner::new().timed_transformation(), expected);
         assert_eq!(SPINNER_MAX_FPS, 30.0);
+        assert_eq!(SPINNER_PERIOD, Duration::from_millis(800));
+    }
+
+    #[test]
+    fn spinner_icon_asset_is_asymmetric_and_embedded() {
+        use gpui::AssetSource as _;
+
+        assert_eq!(SPINNER_ICON, IconName::LoaderCircle);
+        let bytes = gpui_kit_assets::AllAssets
+            .load(SPINNER_ICON.path().as_ref())
+            .expect("spinner icon asset lookup should succeed")
+            .expect("spinner icon SVG should be embedded in AllAssets");
+        assert!(!bytes.is_empty());
     }
 
     #[test]
