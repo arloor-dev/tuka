@@ -38,7 +38,8 @@ Behavior:
   - --bump or --version updates desktop/Cargo.toml and desktop/Cargo.lock, then tags.
     Release the other platform at the current number first if that number should ship there.
   - Builds the portable bundle on this Windows machine (no GitHub Actions).
-  - Packages dist/release/Tuka-v<version>-windows-<arch>.zip and SHA256SUMS.txt.
+  - Compiles an Inno Setup installer, dist/release/Tuka-Setup-<version>-windows-<arch>.exe,
+    plus SHA256SUMS.txt. Requires ISCC.exe from Inno Setup 6.
   - Pushes the commit/tag and publishes a GitHub Release with gh.
     The release is not marked latest, so it does not replace the Android release.
 
@@ -325,21 +326,61 @@ function buildBundle(version) {
   }
 }
 
-function packageRelease(version, arch) {
-  const zipName = `Tuka-v${version}-windows-${arch}.zip`;
-  const zipPath = path.join(RELEASE_DIR, zipName);
-  const sumsPath = path.join(RELEASE_DIR, "SHA256SUMS.txt");
-  fs.mkdirSync(RELEASE_DIR, { recursive: true });
-  if (fs.existsSync(zipPath)) fs.rmSync(zipPath, { force: true });
-  log(`Packaging ${zipName}...`);
-  run("tar.exe", ["-a", "-cf", zipPath, "-C", path.join(REPO_ROOT, "dist"), "Tuka"]);
-  if (!fs.existsSync(zipPath)) {
-    fail(`Expected zip was not created: ${zipPath}`);
+function resolveIscc() {
+  const candidates = [];
+  const where = run("where.exe", ["ISCC.exe"], { capture: true, allowFailure: true });
+  if (where.status === 0) {
+    for (const line of (where.stdout || "").split(/\r?\n/)) {
+      const found = line.trim();
+      if (found) candidates.push(found);
+    }
   }
-  const digest = sha256File(zipPath);
-  fs.writeFileSync(sumsPath, `${digest}  ${zipName}\n`, "utf8");
-  log(`SHA-256 ${digest}  ${zipName}`);
-  return { zipName, zipPath, sumsPath, digest };
+  const roots = [
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "Programs"),
+    process.env["ProgramFiles(x86)"],
+    process.env.ProgramFiles,
+  ];
+  for (const root of roots) {
+    if (root) candidates.push(path.join(root, "Inno Setup 6", "ISCC.exe"));
+  }
+  const iscc = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!iscc) {
+    fail("Inno Setup 6 compiler (ISCC.exe) was not found. Install it from https://jrsoftware.org/isdl.php");
+  }
+  return iscc;
+}
+
+function innoArch(arch) {
+  if (arch === "arm64") return { allowed: "arm64", mode: "arm64" };
+  return { allowed: "x64compatible", mode: "x64compatible" };
+}
+
+function packageRelease(version, arch) {
+  const parsed = parseSemver(version);
+  const setupName = `Tuka-Setup-${version}-windows-${arch}.exe`;
+  const setupPath = path.join(RELEASE_DIR, setupName);
+  const sumsPath = path.join(RELEASE_DIR, "SHA256SUMS.txt");
+  const inno = innoArch(arch);
+  fs.mkdirSync(RELEASE_DIR, { recursive: true });
+  if (fs.existsSync(setupPath)) fs.rmSync(setupPath, { force: true });
+  log(`Compiling ${setupName}...`);
+  run(resolveIscc(), [
+    `/DAppVersion=${version}`,
+    `/DVersionInfoVersion=${parsed.major}.${parsed.minor}.${parsed.patch}.0`,
+    `/DSourceDir=${DIST_DIR.replace(/\\/g, "/")}`,
+    `/DOutputDir=${RELEASE_DIR.replace(/\\/g, "/")}`,
+    `/DArch=${arch}`,
+    `/DArchAllowed=${inno.allowed}`,
+    `/DArchMode=${inno.mode}`,
+    path.join(REPO_ROOT, "scripts", "inno", "tuka.iss"),
+  ]);
+  if (!fs.existsSync(setupPath)) {
+    fail(`Expected setup was not created: ${setupPath}`);
+  }
+  const digest = sha256File(setupPath);
+  fs.writeFileSync(sumsPath, `${digest}  ${setupName}\n`, "utf8");
+  log(`SHA-256 ${digest}  ${setupName}`);
+  return { setupName, setupPath, sumsPath, digest };
 }
 
 function commitSubject(tagName) {
@@ -350,16 +391,16 @@ function commitSubject(tagName) {
   return subject;
 }
 
-function buildReleaseNotes({ version, arch, zipName, digest, tagName, previousTag }) {
+function buildReleaseNotes({ version, arch, setupName, digest, tagName, previousTag }) {
   const lines = [
     `## Tuka Desktop for Windows (v${version})`,
     "",
     `### 安装包（Windows \`${arch}\`）`,
-    `- \`${zipName}\`：解压后进入 \`Tuka\` 目录，运行 \`tuka.exe\`。目录内 \`version.txt\` 为本次 Windows 发布版本。`,
+    `- \`${setupName}\`：双击安装。默认安装到 \`%LOCALAPPDATA%\\Programs\\Tuka\`（当前用户，不需要管理员），并创建开始菜单快捷方式。可在 Windows「应用」中卸载。`,
     "",
     "### SHA-256 校验",
     "```text",
-    `${digest}  ${zipName}`,
+    `${digest}  ${setupName}`,
     "```",
   ];
 
@@ -401,7 +442,6 @@ function main() {
   }
 
   ensureCommand("git");
-  ensureCommand("tar.exe");
   ensureCommand("pwsh.exe");
   if (!args.skipRelease && !args.noPush) {
     ensureCommand("gh");
@@ -427,14 +467,14 @@ function main() {
 
   const tagName = `${TAG_PREFIX}${nextVersion}`;
   const arch = windowsArch();
-  const zipName = `Tuka-v${nextVersion}-windows-${arch}.zip`;
+  const setupName = `Tuka-Setup-${nextVersion}-windows-${arch}.exe`;
   const versionChanged = nextVersion !== currentVersion;
   const publish = !args.skipRelease && !args.noPush;
 
   log(`Current desktop version: ${currentVersion}`);
   log(`Target Windows release version: ${nextVersion}`);
   log(`Git tag: ${tagName}`);
-  log(`Artifact: dist/release/${zipName}`);
+  log(`Artifact: dist/release/${setupName}`);
   log(`Update Cargo.toml/Cargo.lock: ${versionChanged ? "yes" : "no (already matches)"}`);
   if (versionChanged && !tagExistsLocally(`macos-v${currentVersion}`)) {
     log(
@@ -445,6 +485,7 @@ function main() {
   log(`Push to ${args.remote}: ${args.noPush ? "no (--no-push)" : "yes"}`);
   log(`GitHub Release: ${publish ? "yes (manual gh release create, not GitHub Actions)" : "no"}`);
 
+  log(`Inno Setup: ${resolveIscc()}`);
   if (args.dryRun) {
     log("Dry-run mode enabled. No files modified and no build, commit, tag, or push executed.");
     return;
@@ -503,7 +544,7 @@ function main() {
   if (args.noPush) {
     log("Skipped pushing and publishing (--no-push).");
     log(`  git push ${args.remote} HEAD && git push ${args.remote} ${tagName}`);
-    log(`  gh release create ${tagName} ${packaged.zipPath} ${packaged.sumsPath} --latest=false`);
+    log(`  gh release create ${tagName} ${packaged.setupPath} ${packaged.sumsPath} --latest=false`);
     return;
   }
 
@@ -522,7 +563,7 @@ function main() {
   const notesPath = buildReleaseNotes({
     version: nextVersion,
     arch,
-    zipName: packaged.zipName,
+    setupName: packaged.setupName,
     digest: packaged.digest,
     tagName,
     previousTag,
@@ -532,7 +573,7 @@ function main() {
       "release",
       "create",
       tagName,
-      packaged.zipPath,
+      packaged.setupPath,
       packaged.sumsPath,
       "--title",
       `Tuka Windows v${nextVersion}`,
