@@ -91,8 +91,6 @@
 
 ## 界面预览
 
-> 顶部主视觉已展示桌面端浅色主题工作台（[workbench-light.png](docs/images/workbench-light.png)）；下方按端分组并默认展示各端核心视图，其余页面收纳在折叠面板中，点击任意图片可查看大图。
-
 ### 桌面端（Desktop · Rust + GPUI）
 
 <table>
