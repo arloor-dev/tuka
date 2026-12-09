@@ -346,6 +346,15 @@ pub fn to_gpui_text_rendering_mode(smoothing: UiTextSmoothing) -> TextRenderingM
     }
 }
 
+// Brand violet link palette, tuned per mode so links stay clearly interactive
+// against both the warm off-white canvas and the near-black dark canvas.
+const LINK_LIGHT: u32 = 0x5b49ce;
+const LINK_LIGHT_HOVER: u32 = 0x4536b3;
+const LINK_LIGHT_ACTIVE: u32 = 0x3b2d9e;
+const LINK_DARK: u32 = 0xbcaeff;
+const LINK_DARK_HOVER: u32 = 0xd3cbff;
+const LINK_DARK_ACTIVE: u32 = 0xa898ff;
+
 pub fn apply(
     mode: ThemeMode,
     ui_scale_pct: u16,
@@ -394,6 +403,11 @@ pub fn apply(
         c.primary_active = color(0x11110f, 0xd9dce2);
         c.primary_foreground = color(0xffffff, 0x111214);
         c.ring = color(0x3b82f6, 0x60a5fa);
+        // gpui-component falls back to `primary` (near-black/white) when `link` is
+        // unset, which made prose links indistinguishable from body text.
+        c.link = color(LINK_LIGHT, LINK_DARK);
+        c.link_hover = color(LINK_LIGHT_HOVER, LINK_DARK_HOVER);
+        c.link_active = color(LINK_LIGHT_ACTIVE, LINK_DARK_ACTIVE);
         c.secondary = color(0xf5f4f0, 0x22242c);
         c.secondary_foreground = c.foreground;
         c.secondary_hover = color(0xebe9e2, 0x2b2e38);
@@ -652,5 +666,47 @@ mod tests {
             Path::new("JetBrainsMono-Bold.ttf"),
             &all_installed
         ));
+    }
+
+    #[test]
+    fn link_palette_is_readable_and_distinct_in_both_modes() {
+        fn contrast_ratio(a: u32, b: u32) -> f32 {
+            fn channel(value: u32) -> f32 {
+                let srgb = value as f32 / 255.0;
+                if srgb <= 0.04045 {
+                    srgb / 12.92
+                } else {
+                    ((srgb + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            let luminance = |color: u32| {
+                0.2126 * channel((color >> 16) & 0xff)
+                    + 0.7152 * channel((color >> 8) & 0xff)
+                    + 0.0722 * channel(color & 0xff)
+            };
+            let (l1, l2) = (luminance(a), luminance(b));
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        // Link/hover/active must stay at WCAG AA text contrast on each canvas.
+        for (fg, bg, label) in [
+            (LINK_LIGHT, 0xffffff, "light link"),
+            (LINK_LIGHT_HOVER, 0xffffff, "light link hover"),
+            (LINK_LIGHT_ACTIVE, 0xffffff, "light link active"),
+            (LINK_DARK, 0x17181c, "dark link"),
+            (LINK_DARK_HOVER, 0x17181c, "dark link hover"),
+            (LINK_DARK_ACTIVE, 0x17181c, "dark link active"),
+        ] {
+            assert!(
+                contrast_ratio(fg, bg) >= 4.5,
+                "{label} has insufficient contrast against its canvas"
+            );
+        }
+
+        // Regression guard: `link` used to inherit `primary`, making links look
+        // like plain body text. Keep a visible difference from the prose color.
+        assert!(contrast_ratio(LINK_LIGHT, 0x1b1a17) >= 1.5);
+        assert!(contrast_ratio(LINK_DARK, 0xeeeff3) >= 1.5);
     }
 }
