@@ -247,19 +247,22 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 	if !cfg.Headless {
 		mgr, oauthErr := openaioauth.NewManager(openaioauth.Config{
-			DataDir: dataDir,
-			AppName: "Tuka",
-			Logger:  logger,
+			DataDir:                   dataDir,
+			AppName:                   "Tuka",
+			Logger:                    logger,
+			BackgroundRefreshInterval: openaioauth.DefaultBackgroundRefreshInterval,
 			OnChange: func(st openaioauth.Status) {
-				if st.Connected && st.PlanUsageGranted {
-					if _, setErr := settingsStore.SetOpenAIAuthMode(context.Background(), localsettings.OpenAIAuthModeChatGPTOAuth); setErr != nil {
-						logger.Warn("persist openai chatgpt_oauth mode failed", "error", setErr)
-					}
-					if !openAIOAuthActive {
+				if !st.Silent {
+					if st.Connected && st.PlanUsageGranted {
+						if _, setErr := settingsStore.SetOpenAIAuthMode(context.Background(), localsettings.OpenAIAuthModeChatGPTOAuth); setErr != nil {
+							logger.Warn("persist openai chatgpt_oauth mode failed", "error", setErr)
+						}
+						if !openAIOAuthActive {
+							st.RestartRequired = true
+						}
+					} else if !st.Connected && openAIOAuthActive {
 						st.RestartRequired = true
 					}
-				} else if !st.Connected && openAIOAuthActive {
-					st.RestartRequired = true
 				}
 				eventHub.Publish("openai_oauth_updated", map[string]any{
 					"status":          st,

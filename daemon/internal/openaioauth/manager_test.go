@@ -776,3 +776,167 @@ func TestRefreshDoesNotClobberConcurrentAccountSwitch(t *testing.T) {
 		t.Fatalf("active token should be acct-b's token, got (%q, %v)", tok, err)
 	}
 }
+
+func TestBackgroundRefreshDueAccountsSweepsIdleAndRespectsEarliestRefreshAt(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	dataDir := t.TempDir()
+	now := time.Now().UTC()
+
+	seed := Record{
+		HostID:          "urn:uuid:host-bg",
+		ActiveAccountID: "acct-active-fresh",
+		Accounts: []AccountRecord{
+			{
+				ID:            "acct-active-fresh",
+				ClientID:      "oaiapp_active",
+				AccessToken:   "at_active_fresh",
+				RefreshToken:  "rt_active",
+				ExpiresAt:     now.Add(50 * time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_active", Email: "active@example.com"},
+				UpdatedAt:     now.Add(-10 * time.Minute),
+			},
+			{
+				ID:            "acct-backup-expired",
+				ClientID:      "oaiapp_backup_exp",
+				AccessToken:   "at_backup_old",
+				RefreshToken:  "rt_backup_exp",
+				ExpiresAt:     now.Add(-time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_exp", Email: "expired@example.com"},
+				UpdatedAt:     now.Add(-2 * time.Hour),
+			},
+			{
+				ID:            "acct-backup-stale-age",
+				ClientID:      "oaiapp_backup_age",
+				AccessToken:   "at_backup_long",
+				RefreshToken:  "rt_backup_age",
+				ExpiresAt:     now.Add(10 * 24 * time.Hour),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_age", Email: "stale@example.com"},
+				UpdatedAt:     now.Add(-4 * 24 * time.Hour),
+			},
+			{
+				ID:                "acct-backup-earliest",
+				ClientID:          "oaiapp_backup_early",
+				AccessToken:       "at_backup_early",
+				RefreshToken:      "rt_backup_early",
+				ExpiresAt:         now.Add(3 * time.Minute),
+				EarliestRefreshAt: now.Add(2 * time.Minute),
+				GrantedScopes:     []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:           Account{Sub: "sub_early", Email: "early@example.com"},
+				UpdatedAt:         now.Add(-4 * 24 * time.Hour),
+			},
+		},
+	}
+	if err := SaveRecord(DefaultStorePath(dataDir), seed); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		changes []Status
+	)
+	mgr, err := NewManager(Config{
+		DataDir:                 dataDir,
+		Issuer:                  mock.server.URL,
+		Now:                     func() time.Time { return now },
+		BackgroundRefreshMaxAge: 3 * 24 * time.Hour,
+		OnChange: func(st Status) {
+			mu.Lock()
+			changes = append(changes, st)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	refreshed := mgr.RefreshDueAccounts(context.Background())
+	if refreshed != 2 {
+		t.Fatalf("RefreshDueAccounts refreshed = %d, want 2", refreshed)
+	}
+	if mock.refreshCounter.Load() != 2 {
+		t.Fatalf("token endpoint refresh count = %d, want 2", mock.refreshCounter.Load())
+	}
+
+	reloaded, err := LoadRecord(DefaultStorePath(dataDir))
+	if err != nil {
+		t.Fatalf("LoadRecord: %v", err)
+	}
+	if reloaded.ActiveAccountID != "acct-active-fresh" {
+		t.Fatalf("ActiveAccountID changed to %q, want acct-active-fresh", reloaded.ActiveAccountID)
+	}
+	activeRec, _ := reloaded.FindAccount("acct-active-fresh")
+	if activeRec.RefreshToken != "rt_active" {
+		t.Fatalf("fresh active account should not have been refreshed: %+v", activeRec)
+	}
+	earlyRec, _ := reloaded.FindAccount("acct-backup-earliest")
+	if earlyRec.RefreshToken != "rt_backup_early" {
+		t.Fatalf("account before earliest_refresh_at should not have been refreshed: %+v", earlyRec)
+	}
+	expRec, _ := reloaded.FindAccount("acct-backup-expired")
+	if expRec.RefreshToken == "rt_backup_exp" {
+		t.Fatalf("expired backup account should have been refreshed: %+v", expRec)
+	}
+	ageRec, _ := reloaded.FindAccount("acct-backup-stale-age")
+	if ageRec.RefreshToken == "rt_backup_age" {
+		t.Fatalf("stale-age backup account should have been refreshed: %+v", ageRec)
+	}
+
+	mu.Lock()
+	if len(changes) != 1 || !changes[0].Silent {
+		t.Fatalf("expected 1 silent OnChange notification, got %+v", changes)
+	}
+	mu.Unlock()
+}
+
+func TestBackgroundRefreshTickerRunsAndStopsCleanly(t *testing.T) {
+	mock := newMockOIDCServer(t)
+	dataDir := t.TempDir()
+	now := time.Now().UTC()
+
+	seed := Record{
+		HostID:          "urn:uuid:host-ticker",
+		ActiveAccountID: "acct-exp",
+		Accounts: []AccountRecord{
+			{
+				ID:            "acct-exp",
+				ClientID:      "oaiapp_ticker",
+				AccessToken:   "at_old",
+				RefreshToken:  "rt_old",
+				ExpiresAt:     now.Add(-time.Minute),
+				GrantedScopes: []string{"openid", "offline_access", ScopeDirectPlanUsage},
+				Account:       Account{Sub: "sub_ticker", Email: "ticker@example.com"},
+				UpdatedAt:     now.Add(-time.Hour),
+			},
+		},
+	}
+	if err := SaveRecord(DefaultStorePath(dataDir), seed); err != nil {
+		t.Fatalf("SaveRecord: %v", err)
+	}
+
+	mgr, err := NewManager(Config{
+		DataDir:                       dataDir,
+		Issuer:                        mock.server.URL,
+		Now:                           func() time.Time { return now },
+		BackgroundRefreshInterval:     50 * time.Millisecond,
+		BackgroundRefreshInitialDelay: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mock.refreshCounter.Load() >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mock.refreshCounter.Load() != 1 {
+		t.Fatalf("expected background ticker to refresh expired account once, got %d", mock.refreshCounter.Load())
+	}
+	mgr.Close()
+}

@@ -1807,9 +1807,12 @@ impl TukaApp {
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(status.restart_required);
                                 let was_busy = this.openai_oauth_busy;
-                                this.openai_oauth_busy = false;
-                                if !status.pending {
-                                    this.openai_oauth_authorize_url = None;
+                                let is_silent = status.silent;
+                                if !is_silent {
+                                    this.openai_oauth_busy = false;
+                                    if !status.pending {
+                                        this.openai_oauth_authorize_url = None;
+                                    }
                                 }
                                 let ready = status.connected
                                     && status.plan_usage_granted
@@ -1823,7 +1826,7 @@ impl TukaApp {
                                     String::new()
                                 };
                                 this.settings.open_ai_oauth = Some(status);
-                                if !was_busy {
+                                if !was_busy && !is_silent {
                                     if ready {
                                         this.settings.openai.auth_mode =
                                             "chatgpt_oauth".to_string();

@@ -544,6 +544,8 @@ pub struct OpenAiOAuthStatus {
     pub last_error: String,
     #[serde(default)]
     pub restart_required: bool,
+    #[serde(default)]
+    pub silent: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub accounts: Vec<OpenAiOAuthAccount>,
 }

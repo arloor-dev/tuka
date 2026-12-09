@@ -33,6 +33,13 @@ const (
 	defaultAppNameHint  = "Tuka"
 	defaultCallbackAddr = "127.0.0.1:0"
 
+	// DefaultBackgroundRefreshInterval is the default low-frequency sweep interval
+	// for keeping active and idle/backup ChatGPT OAuth accounts fresh.
+	// Sweeps check in-memory expiry/age first and only make network calls for due accounts.
+	DefaultBackgroundRefreshInterval = 30 * time.Minute
+	defaultBackgroundInitialDelay    = 15 * time.Second
+	defaultBackgroundMaxRefreshAge   = 3 * 24 * time.Hour
+
 	PendingModeAdd    = "add"
 	PendingModeReauth = "reauth"
 )
@@ -50,6 +57,17 @@ type Config struct {
 	CallbackAddr string
 	FlowTimeout  time.Duration
 	RefreshLead  time.Duration
+	// BackgroundRefreshInterval enables a low-frequency background sweep that refreshes
+	// due/stale tokens across all signed-in accounts (including idle backup accounts).
+	// Zero or negative disables the background loop.
+	BackgroundRefreshInterval time.Duration
+	// BackgroundRefreshInitialDelay waits before the first background sweep after startup.
+	// Defaults to 15 seconds when BackgroundRefreshInterval > 0.
+	BackgroundRefreshInitialDelay time.Duration
+	// BackgroundRefreshMaxAge proactively rotates an idle account's refresh token once
+	// its UpdatedAt exceeds this age (while still honoring earliest_refresh_at).
+	// Defaults to 3 days when BackgroundRefreshInterval > 0.
+	BackgroundRefreshMaxAge time.Duration
 	HTTPClient   *http.Client
 	Logger       *slog.Logger
 	Now          func() time.Time
@@ -92,6 +110,7 @@ type Status struct {
 	FlowExpiresAt    string           `json:"flowExpiresAt,omitempty"`
 	LastError        string           `json:"lastError,omitempty"`
 	RestartRequired  bool             `json:"restartRequired,omitempty"`
+	Silent           bool             `json:"silent,omitempty"`
 	Accounts         []AccountSummary `json:"accounts,omitempty"`
 }
 
@@ -142,8 +161,11 @@ type Manager struct {
 	jwks      *cachedJWKS
 
 	// refreshMu serializes refresh_token rotation so concurrent LLM calls
-	// (main agent, title generator, subagents) never reuse a rotated token.
+	// (main agent, title generator, subagents) and background sweeps never reuse a rotated token.
 	refreshMu sync.Mutex
+
+	bgCancel context.CancelFunc
+	bgDone   chan struct{}
 }
 
 type cachedDiscovery struct {
@@ -184,6 +206,16 @@ func NewManager(cfg Config) (*Manager, error) {
 	if cfg.RefreshLead <= 0 {
 		cfg.RefreshLead = defaultRefreshLead
 	}
+	if cfg.BackgroundRefreshInterval > 0 {
+		if cfg.BackgroundRefreshInitialDelay < 0 {
+			cfg.BackgroundRefreshInitialDelay = 0
+		} else if cfg.BackgroundRefreshInitialDelay == 0 {
+			cfg.BackgroundRefreshInitialDelay = defaultBackgroundInitialDelay
+		}
+		if cfg.BackgroundRefreshMaxAge <= 0 {
+			cfg.BackgroundRefreshMaxAge = defaultBackgroundMaxRefreshAge
+		}
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
@@ -206,14 +238,18 @@ func NewManager(cfg Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{
+	mgr := &Manager{
 		cfg:        cfg,
 		storePath:  storePath,
 		httpClient: client,
 		logger:     logger,
 		now:        nowFn,
 		record:     rec,
-	}, nil
+	}
+	if cfg.BackgroundRefreshInterval > 0 {
+		mgr.startBackgroundRefresh()
+	}
+	return mgr, nil
 }
 
 // Status returns a secret-redacted snapshot of the current OAuth state.
@@ -500,13 +536,137 @@ func (m *Manager) Cancel() bool {
 	return true
 }
 
-// Close shuts down any active callback listener on daemon exit.
+// Close shuts down any active callback listener and background refresh worker on daemon exit.
 func (m *Manager) Close() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.pending != nil {
 		m.stopPendingLocked(m.pending)
 	}
+	bgCancel := m.bgCancel
+	bgDone := m.bgDone
+	m.bgCancel = nil
+	m.bgDone = nil
+	m.mu.Unlock()
+
+	if bgCancel != nil {
+		bgCancel()
+	}
+	if bgDone != nil {
+		select {
+		case <-bgDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func (m *Manager) startBackgroundRefresh() {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	m.bgCancel = cancel
+	m.bgDone = done
+
+	interval := m.cfg.BackgroundRefreshInterval
+	initialDelay := m.cfg.BackgroundRefreshInitialDelay
+	go func() {
+		defer close(done)
+		if initialDelay > 0 {
+			timer := time.NewTimer(initialDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		m.RefreshDueAccounts(ctx)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.RefreshDueAccounts(ctx)
+			}
+		}
+	}()
+}
+
+// RefreshDueAccounts sweeps all signed-in accounts (active and idle backup accounts)
+// and refreshes any account whose access token is expired/expiring or whose idle age
+// exceeds BackgroundRefreshMaxAge, while honoring earliest_refresh_at.
+// Returns the number of accounts successfully refreshed.
+func (m *Manager) RefreshDueAccounts(ctx context.Context) int {
+	if ctx.Err() != nil {
+		return 0
+	}
+	now := m.now().UTC()
+	maxAge := m.cfg.BackgroundRefreshMaxAge
+	if maxAge <= 0 {
+		maxAge = defaultBackgroundMaxRefreshAge
+	}
+
+	m.mu.Lock()
+	m.record.Normalize()
+	candidates := make([]AccountRecord, 0, len(m.record.Accounts))
+	for _, acct := range m.record.Accounts {
+		if needsBackgroundRefresh(acct, now, m.cfg.RefreshLead, maxAge) {
+			candidates = append(candidates, acct)
+		}
+	}
+	m.mu.Unlock()
+
+	refreshed := 0
+	for _, acct := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		_, didRefresh, err := m.refreshAccountLocked(ctx, acct.ID, "", false, true)
+		if err != nil {
+			m.logger.Warn("background openai oauth refresh failed",
+				"account_id", acct.ID,
+				"email", acct.Account.Email,
+				"error", err,
+			)
+			continue
+		}
+		if didRefresh {
+			refreshed++
+			m.logger.Info("background openai oauth token refreshed",
+				"account_id", acct.ID,
+				"email", acct.Account.Email,
+			)
+		}
+	}
+	if refreshed > 0 {
+		st := m.Status()
+		st.Silent = true
+		m.notifyChange(st)
+	}
+	return refreshed
+}
+
+func needsBackgroundRefresh(acct AccountRecord, now time.Time, refreshLead, maxAge time.Duration) bool {
+	if acct.NeedsReauth || !HasPlanUsageScope(acct.GrantedScopes) {
+		return false
+	}
+	if strings.TrimSpace(acct.RefreshToken) == "" || strings.TrimSpace(acct.ClientID) == "" {
+		return false
+	}
+	// Never proactively refresh in the background before server-advised earliest_refresh_at
+	// while the access token still has safety margin.
+	if !acct.EarliestRefreshAt.IsZero() && now.Before(acct.EarliestRefreshAt) &&
+		(acct.ExpiresAt.IsZero() || now.Before(acct.ExpiresAt.Add(-minExpiryBuffer))) {
+		return false
+	}
+	if _, usable := usableCachedToken(acct, now, refreshLead); !usable {
+		return true
+	}
+	if maxAge > 0 && !acct.UpdatedAt.IsZero() && now.Sub(acct.UpdatedAt) >= maxAge {
+		return true
+	}
+	return false
 }
 
 // Logout revokes the active account's refresh token (best-effort) and removes it locally.
@@ -651,14 +811,16 @@ func (m *Manager) Token(ctx context.Context) (string, error) {
 	if token, usable := usableCachedToken(active, now, m.cfg.RefreshLead); usable {
 		return token, nil
 	}
-	return m.refreshLocked(ctx, "", false)
+	token, _, err := m.refreshAccountLocked(ctx, "", "", false, false)
+	return token, err
 }
 
 // ForceRefresh forces a refresh after an HTTP 401 from OpenAI, bypassing earliest_refresh_at.
 // If another goroutine already rotated away from rejectedToken (or the user switched accounts),
 // the fresh token is returned directly.
 func (m *Manager) ForceRefresh(ctx context.Context, rejectedToken string) (string, error) {
-	return m.refreshLocked(ctx, strings.TrimSpace(rejectedToken), true)
+	token, _, err := m.refreshAccountLocked(ctx, "", strings.TrimSpace(rejectedToken), true, false)
+	return token, err
 }
 
 func usableCachedToken(acct AccountRecord, now time.Time, refreshLead time.Duration) (string, bool) {
@@ -680,40 +842,70 @@ func usableCachedToken(acct AccountRecord, now time.Time, refreshLead time.Durat
 	return "", false
 }
 
-func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force bool) (string, error) {
+func (m *Manager) refreshAccountLocked(ctx context.Context, accountID, rejectedToken string, force, background bool) (string, bool, error) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 
 	now := m.now().UTC()
 	m.mu.Lock()
-	active, ok := m.record.ActiveAccount()
+	var (
+		target AccountRecord
+		ok     bool
+	)
+	if strings.TrimSpace(accountID) != "" {
+		var idx int
+		target, idx = m.record.FindAccount(accountID)
+		ok = idx >= 0
+	} else {
+		target, ok = m.record.ActiveAccount()
+	}
 	m.mu.Unlock()
 
 	if !ok {
-		return "", contracts.E(contracts.ErrAuthRequired, "尚未登录 ChatGPT 账号，请在桌面端设置中完成登录", nil)
+		if background {
+			return "", false, nil
+		}
+		return "", false, contracts.E(contracts.ErrAuthRequired, "尚未登录 ChatGPT 账号，请在桌面端设置中完成登录", nil)
 	}
-	if active.NeedsReauth {
-		return "", contracts.E(contracts.ErrAuthRequired, "当前 ChatGPT 订阅授权已失效，请在桌面端设置中重新登录或切换其他账号", nil)
+	if target.NeedsReauth {
+		if background {
+			return "", false, nil
+		}
+		return "", false, contracts.E(contracts.ErrAuthRequired, "当前 ChatGPT 订阅授权已失效，请在桌面端设置中重新登录或切换其他账号", nil)
 	}
-	if !HasPlanUsageScope(active.GrantedScopes) {
-		return "", contracts.E(contracts.ErrPermissionDenied, "当前 ChatGPT 登录未授予订阅额度使用权限，请在设置中重新授权", nil)
+	if !HasPlanUsageScope(target.GrantedScopes) {
+		if background {
+			return "", false, nil
+		}
+		return "", false, contracts.E(contracts.ErrPermissionDenied, "当前 ChatGPT 登录未授予订阅额度使用权限，请在设置中重新授权", nil)
 	}
 	if force {
-		if cur := strings.TrimSpace(active.AccessToken); cur != "" && cur != rejectedToken && (active.ExpiresAt.IsZero() || now.Before(active.ExpiresAt.Add(-minExpiryBuffer))) {
-			return cur, nil
+		if cur := strings.TrimSpace(target.AccessToken); cur != "" && cur != rejectedToken && (target.ExpiresAt.IsZero() || now.Before(target.ExpiresAt.Add(-minExpiryBuffer))) {
+			return cur, false, nil
 		}
-	} else if token, usable := usableCachedToken(active, now, m.cfg.RefreshLead); usable {
-		return token, nil
+	} else if background {
+		maxAge := m.cfg.BackgroundRefreshMaxAge
+		if maxAge <= 0 {
+			maxAge = defaultBackgroundMaxRefreshAge
+		}
+		if !needsBackgroundRefresh(target, now, m.cfg.RefreshLead, maxAge) {
+			return strings.TrimSpace(target.AccessToken), false, nil
+		}
+	} else if token, usable := usableCachedToken(target, now, m.cfg.RefreshLead); usable {
+		return token, false, nil
 	}
 
-	targetID := active.ID
-	if strings.TrimSpace(active.RefreshToken) == "" || strings.TrimSpace(active.ClientID) == "" {
-		m.markAccountReauthRequired(targetID, "缺少刷新令牌，请重新登录 ChatGPT")
-		return "", contracts.E(contracts.ErrAuthRequired, "ChatGPT 登录已过期且无可用刷新令牌，请重新登录", nil)
+	targetID := target.ID
+	if strings.TrimSpace(target.RefreshToken) == "" || strings.TrimSpace(target.ClientID) == "" {
+		if background {
+			return "", false, nil
+		}
+		m.markAccountReauthRequired(targetID, "缺少刷新令牌，请重新登录 ChatGPT", false)
+		return "", false, contracts.E(contracts.ErrAuthRequired, "ChatGPT 登录已过期且无可用刷新令牌，请重新登录", nil)
 	}
 
 	if err := ctx.Err(); err != nil {
-		return "", contracts.ContextError("openai oauth refresh", err)
+		return "", false, contracts.ContextError("openai oauth refresh", err)
 	}
 
 	// Finish and persist refresh_token rotation even if the calling chat turn is
@@ -725,18 +917,18 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 	doc := m.getDiscovery(refreshCtx)
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", active.RefreshToken)
-	form.Set("client_id", active.ClientID)
+	form.Set("refresh_token", target.RefreshToken)
+	form.Set("client_id", target.ClientID)
 	form.Set("resource", m.cfg.Resource)
 
 	tok, oauthErr, statusCode, err := m.exchangeToken(refreshCtx, doc.TokenEndpoint, form, true)
 	if err != nil {
 		if isTerminalRefreshError(oauthErr, statusCode) {
 			msg := formatOAuthError("刷新授权失败，请重新登录 ChatGPT", oauthErr)
-			m.markAccountReauthRequired(targetID, msg)
-			return "", contracts.E(contracts.ErrAuthRequired, msg, err)
+			m.markAccountReauthRequired(targetID, msg, background)
+			return "", false, contracts.E(contracts.ErrAuthRequired, msg, err)
 		}
-		return "", &contracts.Error{
+		return "", false, &contracts.Error{
 			Code:      contracts.ErrUnavailable,
 			Message:   "刷新 ChatGPT 登录令牌失败，请稍后重试",
 			Retryable: true,
@@ -744,7 +936,7 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 		}
 	}
 
-	updated := active
+	updated := target
 	updated.AccessToken = tok.AccessToken
 	if strings.TrimSpace(tok.RefreshToken) != "" {
 		updated.RefreshToken = tok.RefreshToken
@@ -763,8 +955,8 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 	if strings.TrimSpace(tok.IDToken) != "" {
 		if acct, verifyErr := m.verifyIDToken(refreshCtx, doc, tok.IDToken, updated.ClientID, ""); verifyErr == nil {
 			if updated.Account.Sub != "" && acct.Sub != "" && acct.Sub != updated.Account.Sub {
-				m.markAccountReauthRequired(targetID, "刷新返回的 ChatGPT 账号身份不一致，请重新登录原账号")
-				return "", contracts.E(contracts.ErrAuthRequired, "刷新返回的 ChatGPT 账号身份不一致，请重新登录", nil)
+				m.markAccountReauthRequired(targetID, "刷新返回的 ChatGPT 账号身份不一致，请重新登录原账号", background)
+				return "", false, contracts.E(contracts.ErrAuthRequired, "刷新返回的 ChatGPT 账号身份不一致，请重新登录", nil)
 			}
 			if acct.ChatGPTAccountID == "" {
 				acct.ChatGPTAccountID = updated.Account.ChatGPTAccountID
@@ -788,16 +980,16 @@ func (m *Manager) refreshLocked(ctx context.Context, rejectedToken string, force
 		next.Normalize()
 		if err := SaveRecord(m.storePath, next); err != nil {
 			m.mu.Unlock()
-			return "", fmt.Errorf("persist refreshed openai oauth token: %w", err)
+			return "", false, fmt.Errorf("persist refreshed openai oauth token: %w", err)
 		}
 		m.record = next
 	}
 	m.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
-		return "", contracts.ContextError("openai oauth refresh", err)
+		return "", true, contracts.ContextError("openai oauth refresh", err)
 	}
-	return updated.AccessToken, nil
+	return updated.AccessToken, true, nil
 }
 
 func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *http.Request) {
@@ -1100,7 +1292,7 @@ func (m *Manager) recordFailure(msg string) {
 	m.notifyChange(status)
 }
 
-func (m *Manager) markAccountReauthRequired(accountID, msg string) {
+func (m *Manager) markAccountReauthRequired(accountID, msg string, silent bool) {
 	m.mu.Lock()
 	m.record.Normalize()
 	if _, idx := m.record.FindAccount(accountID); idx >= 0 {
@@ -1111,6 +1303,7 @@ func (m *Manager) markAccountReauthRequired(accountID, msg string) {
 		_ = SaveRecord(m.storePath, m.record)
 	}
 	status := m.statusLocked()
+	status.Silent = silent
 	m.mu.Unlock()
 	m.notifyChange(status)
 }
