@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/agentworker"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"google.golang.org/adk/v2/agent"
@@ -64,15 +65,21 @@ func (r *Run) Input(ctx context.Context, kind string, value any) error {
 	if !r.sessionStarted {
 		return nil
 	}
-	stored, err := r.sessions.Get(ctx, &session.GetRequest{AppName: r.appName, UserID: r.userID, SessionID: r.ID})
-	if err != nil {
-		return err
+	sess := agentworker.ModelSession(ctx)
+	if sess == nil || sess.ID() != r.ID {
+		stored, err := r.sessions.Get(ctx, &session.GetRequest{AppName: r.appName, UserID: r.userID, SessionID: r.ID})
+		if err != nil {
+			return err
+		}
+		sess = stored.Session
 	}
+	// Updating the runner's session handle keeps these same-timestamp metadata
+	// events visible to ADK's compaction freshness check on the next model call.
 	event := session.NewEvent(ctx, "metadata-subagent-input-"+r.ID)
 	event.Author = r.appName
 	event.CustomMetadata = map[string]any{"run_id": r.ID, "recorded_at": event.Timestamp, kind: value}
-	event.Timestamp = stored.Session.LastUpdateTime()
-	return r.sessions.AppendEvent(ctx, stored.Session, event)
+	event.Timestamp = sess.LastUpdateTime()
+	return r.sessions.AppendEvent(ctx, sess, event)
 }
 
 func (r *Run) Images(ctx context.Context, images []subagentvision.PreparedImage) error {

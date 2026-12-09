@@ -28,8 +28,10 @@ import (
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 )
 
@@ -95,6 +97,9 @@ macOS / Windows 只读与跨 Space / 跨虚拟桌面策略：
 
 // ToolConfig wires dependencies for the main-agent computer_agent tool.
 type ToolConfig struct {
+	Compaction       *compaction.Config
+	EstimateBudget   func(context.Context, *adkmodel.LLMRequest) (int, error)
+	OnCompaction     func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
 	WorkerExecutable string
 	ControlRuns      *controlrun.Registry
 	SessionService   session.Service
@@ -123,6 +128,7 @@ type ComputerAgentInput struct {
 
 // ComputerAgentOutput is the compact result returned to the main agent.
 type ComputerAgentOutput struct {
+	Compaction        *subagentrun.CompactionSummary    `json:"compaction,omitempty"`
 	RunID             string                            `json:"run_id,omitempty"`
 	TracePath         string                            `json:"trace_path,omitempty"`
 	TraceError        string                            `json:"trace_error,omitempty"`
@@ -142,6 +148,9 @@ type ComputerAgentOutput struct {
 }
 
 type subagentService struct {
+	compaction       *compaction.Config
+	estimateBudget   func(context.Context, *adkmodel.LLMRequest) (int, error)
+	onCompaction     func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary)
 	workerExecutable string
 	controlRuns      *controlrun.Registry
 	sessions         session.Service
@@ -220,6 +229,9 @@ func newService(cfg ToolConfig) (*subagentService, error) {
 		workerExecutable: cfg.WorkerExecutable,
 		controlRuns:      cfg.ControlRuns,
 		sessions:         cfg.SessionService,
+		compaction:       cfg.Compaction,
+		estimateBudget:   cfg.EstimateBudget,
+		onCompaction:     cfg.OnCompaction,
 		onProgress:       cfg.OnProgress,
 		onScreenshot:     cfg.OnScreenshot,
 		onUsage:          cfg.OnUsage,
@@ -356,6 +368,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		output.RunID, output.TracePath = journal.ID, journal.Path
 		output.SubagentAppName, output.SubagentSessionID = SubagentName, journal.ID
 		output.Usage = journal.Usage()
+		output.Compaction = journal.Compaction()
 		// Early cancellation/error returns must retain the evidence accumulated
 		// before interruption, even when ADK discards the parent tool response.
 		stepMu.Lock()
@@ -629,7 +642,27 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			lease.PID(pid)
 		}
 	}
-	subRunner, err := agentworker.New(subConfig, s.workerExecutable, toolCtx, subSessions, onPID)
+	compactionOptions := &agentworker.CompactionOptions{
+		Config:   s.compaction,
+		Estimate: s.estimateBudget,
+		OnEvent: func(event agentworker.CompactionEvent) {
+			summary := journal.RecordCompaction(event)
+			if lease != nil && event.Status == contracts.CompactionStatusCompacting {
+				stepMu.Lock()
+				step := steps
+				stepMu.Unlock()
+				lease.Progress(step, "正在压缩上下文", "")
+			}
+			if s.onCompaction != nil {
+				s.onCompaction(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), summary)
+			}
+		},
+		OnUsage: func(usage *genai.GenerateContentResponseUsageMetadata) {
+			journal.Record("model_usage", map[string]any{"phase": "compaction", "usage": usage})
+			journal.RecordUsage(usage, nil)
+		},
+	}
+	subRunner, err := agentworker.NewWithOptions(subConfig, s.workerExecutable, toolCtx, subSessions, onPID, compactionOptions)
 	if err != nil {
 		return output, err
 	}
@@ -1090,6 +1123,7 @@ func (s *subagentService) finalizeInterruptedSummary(
 		AppName:        SubagentName,
 		Agent:          finalizeAgent,
 		SessionService: subSessions,
+		Compaction:     compactionbridge.RunnerConfig(s.compaction),
 	})
 	if err != nil {
 		return ""

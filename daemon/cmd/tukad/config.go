@@ -20,10 +20,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
-const (
-	appName                             = "tuka"
-	defaultServerCompactionTriggerRatio = 0.80
-)
+const appName = "tuka"
 
 type launchOptions struct {
 	DataDir          string
@@ -139,28 +136,12 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		if maxInput <= 0 {
 			maxInput = openairesponses.DefaultMaxContextTokens
 		}
-		openaiServerCompaction := fileCfg.OpenAI.ServerCompaction
-		if override, err := strconv.ParseBool(getenv("OPENAI_SERVER_COMPACTION")); err == nil {
-			openaiServerCompaction = override
-		}
-		var compactThreshold int64
-		if openaiServerCompaction {
-			serverRatio := triggerRatio
-			if serverRatio == 0 {
-				serverRatio = defaultServerCompactionTriggerRatio
-			}
-			compactThreshold = int64(float64(maxInput) * serverRatio)
-		}
 		oaModel := firstNonEmpty(getenv("OPENAI_MODEL"), fileCfg.OpenAI.Model, openairesponses.DefaultModel)
 		oaBaseURL := firstNonEmpty(getenv("OPENAI_BASE_URL"), fileCfg.OpenAI.BaseURL, openairesponses.DefaultBaseURL)
 		if oaOAuthEnabled {
 			oaModel = firstNonEmpty(fileCfg.OpenAI.Model, openaioauth.DefaultModel)
 			// Never send ChatGPT OAuth tokens to a third-party proxy BaseURL.
 			oaBaseURL = openairesponses.DefaultBaseURL
-			// Sign in with ChatGPT direct plan route does not support server-side
-			// compaction; always use Tuka's local context compaction instead.
-			openaiServerCompaction = false
-			compactThreshold = 0
 		}
 		var promptCacheDiagnostics bool
 		if override, err := strconv.ParseBool(getenv("OPENAI_PROMPT_CACHE_DIAGNOSTICS")); err == nil {
@@ -174,14 +155,13 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			OpenAIOAuth:            oaOAuthEnabled,
 			PromptCacheDiagnostics: promptCacheDiagnostics,
 			BaseURL:                oaBaseURL,
-			MaxOutputTokens:       positiveOrDefault32(fileCfg.OpenAI.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
-			MaxInputTokens:        maxInput,
-			TriggerRatio:          triggerRatio,
-			EventRetentionSize:    &retention,
-			EnableLocalCompaction: !openaiServerCompaction,
-			CompactThreshold:      compactThreshold,
-			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
-			HostedTools:           []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+			MaxOutputTokens:        positiveOrDefault32(fileCfg.OpenAI.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
+			MaxInputTokens:         maxInput,
+			TriggerRatio:           triggerRatio,
+			EventRetentionSize:     &retention,
+			EnableLocalCompaction:  true,
+			Thinking:               tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
+			HostedTools:            []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
 		})
 	}
 	if grKey != "" {

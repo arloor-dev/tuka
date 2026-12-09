@@ -16,18 +16,41 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/google/uuid"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/adk/v2/tool/toolutils"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 )
 
 const Argument = "--automation-worker"
+
+type CompactionEvent struct {
+	AttemptID    string
+	Status       string
+	EventID      string
+	SummaryText  string
+	BudgetBefore int
+	BudgetAfter  int
+	Threshold    int
+	EventCount   int
+	Err          string
+}
+
+type CompactionOptions struct {
+	Config   *compaction.Config
+	Estimate func(context.Context, *model.LLMRequest) (int, error)
+	OnEvent  func(CompactionEvent)
+	OnUsage  func(*genai.GenerateContentResponseUsageMetadata)
+}
 
 type start struct {
 	Name, Description, Instruction, Model, UserID, SessionID string
@@ -35,6 +58,7 @@ type start struct {
 	Tools                                                    []*genai.FunctionDeclaration
 	Content                                                  *genai.Content
 	MaxLLMCalls                                              int
+	CompactionThreshold, CompactionRetention                 int
 }
 
 type message struct {
@@ -44,6 +68,10 @@ type message struct {
 	Responses                         []*model.LLMResponse
 	Args, Result                      map[string]any
 	Event                             *session.Event
+	Budget                            int
+	Events                            []*session.Event
+	Summary                           *compaction.SummarizeResult
+	Compaction                        *CompactionEvent
 }
 
 type runnable interface {
@@ -61,16 +89,32 @@ type Runner struct {
 	sessions   session.Service
 	onPID      func(int)
 	local      *runner.Runner
+	compaction *CompactionOptions
 }
 
 func New(cfg llmagent.Config, executable string, parent agent.Context, sessions session.Service, onPID func(int)) (*Runner, error) {
-	r := &Runner{cfg: cfg, executable: executable, parent: parent, sessions: sessions, onPID: onPID}
+	return NewWithOptions(cfg, executable, parent, sessions, onPID, nil)
+}
+
+func NewWithOptions(cfg llmagent.Config, executable string, parent agent.Context, sessions session.Service, onPID func(int), opts *CompactionOptions) (*Runner, error) {
+	if opts != nil && (opts.Config == nil || opts.Config.Summarizer == nil || opts.Estimate == nil ||
+		opts.Config.TokenThreshold <= 0 || opts.Config.EventRetentionSize <= 0) {
+		opts = nil
+	}
+	r := &Runner{cfg: cfg, executable: executable, parent: parent, sessions: sessions, onPID: onPID, compaction: opts}
 	if executable == "" {
+		var compactionCfg *compaction.Config
+		if opts != nil {
+			compactionCfg = compactionbridge.RunnerConfig(opts.Config)
+			compactionCfg.Summarizer = usageSummarizer{Summarizer: compactionCfg.Summarizer, onUsage: opts.OnUsage}
+			cfg.Model = &compactingModel{LLM: cfg.Model, options: opts, beforeModel: cfg.BeforeModelCallbacks}
+			cfg.BeforeModelCallbacks = nil
+		}
 		a, err := llmagent.New(cfg)
 		if err != nil {
 			return nil, err
 		}
-		r.local, err = runner.New(runner.Config{AppName: cfg.Name, Agent: a, SessionService: sessions})
+		r.local, err = runner.New(runner.Config{AppName: cfg.Name, Agent: a, SessionService: sessions, Compaction: compactionCfg})
 		return r, err
 	}
 	for _, t := range cfg.Tools {
@@ -91,10 +135,11 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 		cmd := exec.CommandContext(childCtx, r.executable, Argument)
 		configureCommand(cmd)
 		// No provider credentials or daemon bearer token enter the worker environment.
+		cmd.Env = []string{}
 		for _, entry := range os.Environ() {
 			key, _, _ := strings.Cut(entry, "=")
 			switch strings.ToUpper(key) {
-			case "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			case "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL":
 				cmd.Env = append(cmd.Env, entry)
 			}
 		}
@@ -122,6 +167,10 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 		}
 		enc, dec := json.NewEncoder(stdin), json.NewDecoder(stdout)
 		init := start{Name: r.cfg.Name, Description: r.cfg.Description, Instruction: r.cfg.Instruction, Model: r.cfg.Model.Name(), Config: r.cfg.GenerateContentConfig, UserID: userID, SessionID: sessionID, Content: content, MaxLLMCalls: rc.MaxLLMCalls}
+		if r.compaction != nil {
+			init.CompactionThreshold = r.compaction.Config.TokenThreshold
+			init.CompactionRetention = r.compaction.Config.EventRetentionSize
+		}
 		registered := map[string]runnable{}
 		for _, t := range r.cfg.Tools {
 			rt := t.(runnable)
@@ -158,6 +207,15 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 				continue
 			}
 			reply := message{}
+			switch req.Kind {
+			case "estimate", "summarize", "compaction_event":
+				reply = r.handleCompactionRPC(ctx, req)
+				if err = enc.Encode(reply); err != nil {
+					yield(nil, err)
+					return
+				}
+				continue
+			}
 			stored, getErr := r.sessions.Get(ctx, &session.GetRequest{AppName: r.cfg.Name, UserID: userID, SessionID: sessionID})
 			if getErr != nil {
 				yield(nil, getErr)
@@ -234,6 +292,130 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 	}
 }
 
+func (r *Runner) handleCompactionRPC(ctx context.Context, req message) (reply message) {
+	if r.compaction == nil {
+		reply.Error = "worker compaction is disabled"
+		return reply
+	}
+	var err error
+	switch req.Kind {
+	case "estimate":
+		reply.Budget, err = r.compaction.Estimate(ctx, req.Request)
+	case "summarize":
+		summarizer := usageSummarizer{Summarizer: r.compaction.Config.Summarizer, onUsage: r.compaction.OnUsage}
+		result, summarizeErr := summarizer.SummarizeEvents(ctx, req.Events)
+		reply.Summary, err = &result, summarizeErr
+	case "compaction_event":
+		if r.compaction.OnEvent != nil && req.Compaction != nil {
+			r.compaction.OnEvent(*req.Compaction)
+		}
+	}
+	if err != nil {
+		reply.Error = err.Error()
+	}
+	return reply
+}
+
+func maybeCompactBeforeModel(
+	ctx context.Context, req *model.LLMRequest, threshold int,
+	estimate func(context.Context, *model.LLMRequest) (int, error), notify func(CompactionEvent),
+) {
+	budget, err := estimate(ctx, req)
+	if err != nil {
+		return
+	}
+	if budget < threshold {
+		compactionbridge.Compact(ctx, req, budget, threshold)
+		return
+	}
+	event := CompactionEvent{BudgetBefore: budget, Threshold: threshold}
+	result := compactionbridge.CompactWithHooks(ctx, req, budget, threshold, compactionbridge.Hooks{
+		OnStart: func(eventCount int) {
+			event.AttemptID = uuid.NewString()
+			event.Status = contracts.CompactionStatusCompacting
+			event.EventCount = eventCount
+			if notify != nil {
+				notify(event)
+			}
+		},
+	})
+	recovered := false
+	if result.Compacted {
+		event.Status = contracts.CompactionStatusCompleted
+		event.EventID, event.SummaryText = result.EventID, result.SummaryText
+		if budgetAfter, err := estimate(ctx, req); err == nil {
+			event.BudgetAfter = budgetAfter
+			recovered = budgetAfter < threshold
+		}
+	} else if result.Started {
+		event.Status = contracts.CompactionStatusFailed
+		event.Err = "no compaction summary was persisted"
+		if result.Err != nil {
+			event.Err = result.Err.Error()
+		}
+	} else {
+		return
+	}
+	if notify != nil {
+		notify(event)
+	}
+	if recovered {
+		compactionbridge.Compact(ctx, req, event.BudgetAfter, threshold)
+	}
+}
+
+type usageSummarizer struct {
+	compaction.Summarizer
+	onUsage func(*genai.GenerateContentResponseUsageMetadata)
+}
+
+func (s usageSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	result, err := s.Summarizer.SummarizeEvents(ctx, events)
+	if result.Usage != nil && s.onUsage != nil {
+		s.onUsage(result.Usage)
+	}
+	return result, err
+}
+
+type compactingModel struct {
+	model.LLM
+	options     *CompactionOptions
+	beforeModel []llmagent.BeforeModelCallback
+}
+
+type modelSessionKey struct{}
+
+// ModelSession returns the live local ADK session for model callback bookkeeping.
+func ModelSession(ctx context.Context) session.Session {
+	sess, _ := ctx.Value(modelSessionKey{}).(session.Session)
+	return sess
+}
+
+func (m *compactingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		maybeCompactBeforeModel(ctx, req, m.options.Config.TokenThreshold, m.options.Estimate, m.options.OnEvent)
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
+		if len(m.beforeModel) != 0 {
+			// The subagent callbacks inject run-local steering and images.
+			// Run them after compaction, as the subprocess supervisor does.
+			ic, ok := ctx.(agent.InvocationContext)
+			if ok {
+				callbackCtx := agent.NewCallbackContext(ic.WithContext(context.WithValue(ctx, modelSessionKey{}, ic.Session())), &session.EventActions{})
+				for _, before := range m.beforeModel {
+					if response, err := before(callbackCtx, req); response != nil || err != nil {
+						yield(response, err)
+						return
+					}
+				}
+			}
+		}
+		m.LLM.GenerateContent(ctx, req, stream)(yield)
+	}
+}
+
 // callContext binds callbacks to the child session rather than the parent chat.
 type callContext struct {
 	agent.Context
@@ -290,11 +472,23 @@ type remoteModel struct {
 	name         string
 	c            *client
 	invocationID string
+	threshold    int
 }
 
 func (m *remoteModel) Name() string { return m.name }
 func (m *remoteModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
+		if m.threshold > 0 {
+			maybeCompactBeforeModel(ctx, req, m.threshold,
+				func(_ context.Context, req *model.LLMRequest) (int, error) {
+					reply, err := m.c.call(message{Kind: "estimate", Request: req})
+					return reply.Budget, err
+				},
+				func(event CompactionEvent) {
+					_, _ = m.c.call(message{Kind: "compaction_event", Compaction: &event})
+				},
+			)
+		}
 		reply, err := m.c.call(message{Kind: "model", InvocationID: m.invocationID, Request: req})
 		if err != nil {
 			yield(nil, err)
@@ -306,6 +500,16 @@ func (m *remoteModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 			}
 		}
 	}
+}
+
+type remoteSummarizer struct{ c *client }
+
+func (s remoteSummarizer) SummarizeEvents(_ context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	reply, err := s.c.call(message{Kind: "summarize", Events: events})
+	if reply.Summary != nil {
+		return *reply.Summary, err
+	}
+	return compaction.SummarizeResult{}, err
 }
 
 type remoteTool struct {
@@ -365,6 +569,14 @@ func Serve() error {
 	}()
 	c := &client{enc: json.NewEncoder(os.Stdout), in: incoming}
 	m := &remoteModel{name: init.Model, c: c}
+	var compactionCfg *compaction.Config
+	if init.CompactionThreshold > 0 && init.CompactionRetention > 0 {
+		m.threshold = init.CompactionThreshold
+		compactionCfg = compactionbridge.RunnerConfig(&compaction.Config{
+			TokenThreshold: init.CompactionThreshold, EventRetentionSize: init.CompactionRetention,
+			Summarizer: remoteSummarizer{c: c},
+		})
+	}
 	var ts []tool.Tool
 	for _, decl := range init.Tools {
 		ts = append(ts, &remoteTool{decl: decl, c: c})
@@ -380,7 +592,7 @@ func Serve() error {
 	if _, err = sessions.Create(context.Background(), &session.CreateRequest{AppName: init.Name, UserID: init.UserID, SessionID: init.SessionID}); err != nil {
 		return err
 	}
-	r, err := runner.New(runner.Config{AppName: init.Name, Agent: a, SessionService: sessions})
+	r, err := runner.New(runner.Config{AppName: init.Name, Agent: a, SessionService: sessions, Compaction: compactionCfg})
 	if err != nil {
 		return err
 	}

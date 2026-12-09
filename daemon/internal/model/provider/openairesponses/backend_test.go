@@ -585,116 +585,6 @@ func TestNativeOpenAIRejectsGrokHostedCodeInterpreter(t *testing.T) {
 	}
 }
 
-func TestResponsesServerCompactionIsCapturedPrunedAndReplayed(t *testing.T) {
-	compactionItem := json.RawMessage(`{"id":"cmp_1","type":"compaction","encrypted_content":"compact-ciphertext","created_by":"server"}`)
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		var wire map[string]any
-		if err := json.NewDecoder(request.Body).Decode(&wire); err != nil {
-			t.Errorf("decode request: %v", err)
-			return
-		}
-		management, ok := wire["context_management"].([]any)
-		if !ok || len(management) != 1 {
-			t.Fatalf("context_management = %#v", wire["context_management"])
-		}
-		entry := management[0].(map[string]any)
-		if entry["type"] != "compaction" || entry["compact_threshold"] != float64(200_000) {
-			t.Errorf("context_management entry = %#v", entry)
-		}
-
-		writer.Header().Set("Content-Type", "text/event-stream")
-		emitSSE(t, writer, "response.created", map[string]any{
-			"response": map[string]any{"id": "resp_compact", "model": "gpt-test", "status": "in_progress"},
-		})
-		emitSSE(t, writer, "response.output_item.added", map[string]any{
-			"output_index": 0,
-			// OpenAI may expose a provisional encrypted snapshot here and replace it
-			// with the complete compaction payload in output_item.done.
-			"item": map[string]any{
-				"id": "cmp_1", "type": "compaction", "encrypted_content": "provisional-ciphertext", "created_by": "server",
-			},
-		})
-		emitSSE(t, writer, "response.output_item.done", map[string]any{
-			"output_index": 0,
-			"item":         compactionItem,
-		})
-		emitSSE(t, writer, "response.completed", map[string]any{
-			"response": map[string]any{
-				"id": "resp_compact", "model": "gpt-test", "status": "completed",
-				"output": []any{
-					compactionItem,
-					map[string]any{"id": "msg_1", "type": "message", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "continued"}}},
-				},
-			},
-		})
-	}))
-	defer server.Close()
-
-	backend := mustBackend(t, Config{
-		BaseURL: server.URL, Model: "gpt-test", CompactThreshold: 200_000,
-		APIKey: func(context.Context) (string, error) { return "fixture", nil },
-	})
-	stream, err := backend.Stream(context.Background(), tukemodel.Request{
-		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "compact this"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var done *tukemodel.StreamEvent
-	for event, streamErr := range stream {
-		if streamErr != nil {
-			t.Fatal(streamErr)
-		}
-		if event.Type == tukemodel.EventResponseDone {
-			copy := event
-			done = &copy
-		}
-	}
-	if done == nil || len(done.OpaqueItems) != 1 || string(done.OpaqueItems[0]) != string(compactionItem) {
-		t.Fatalf("response done = %#v", done)
-	}
-
-	// Simulate a session persisted by an older Tuke release: replay must heal
-	// duplicate revisions of the same compaction ID by keeping the final one.
-	legacyProvisional := json.RawMessage(`{"id":"cmp_1","type":"compaction","encrypted_content":"provisional-ciphertext","created_by":"server"}`)
-	legacyOpaque := append([]json.RawMessage{legacyProvisional}, done.OpaqueItems...)
-	rawItems, err := json.Marshal(legacyOpaque)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire, err := backend.toWireRequest(tukemodel.Request{
-		Model: "gpt-test",
-		Messages: []tukemodel.Message{
-			{Role: "system", Content: "stable system"},
-			{Role: "user", Content: "old user content must be pruned"},
-			{Role: "assistant", Content: "old answer must be pruned"},
-			{Role: "assistant", Content: "continued", RawItems: rawItems},
-			{Role: "user", Content: "next question"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawWire, err := json.Marshal(wire)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(rawWire), "old user content") || strings.Contains(string(rawWire), "old answer") {
-		t.Fatalf("request retained content before latest compaction: %s", rawWire)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(rawWire, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	input := decoded["input"].([]any)
-	if len(input) != 4 || input[0].(map[string]any)["role"] != "system" ||
-		input[1].(map[string]any)["type"] != "compaction" ||
-		input[1].(map[string]any)["encrypted_content"] != "compact-ciphertext" ||
-		input[1].(map[string]any)["created_by"] != "server" {
-		t.Fatalf("replayed input = %#v", input)
-	}
-}
-
 func TestResponsesToleratesMissingItemIDsInCompletedResponse(t *testing.T) {
 	reasoningWithID := json.RawMessage(`{"id":"rs_compat","type":"reasoning","summary":[],"encrypted_content":"ciphertext","status":"completed"}`)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
@@ -820,17 +710,7 @@ func TestResponsesToleratesTerminalOnlyFunctionCallWithoutItemID(t *testing.T) {
 	}
 }
 
-func TestResponsesRejectsNegativeCompactThreshold(t *testing.T) {
-	_, err := New(Config{
-		Model: "gpt-test", CompactThreshold: -1,
-		APIKey: func(context.Context) (string, error) { return "fixture", nil },
-	})
-	if contracts.CodeOf(err) != contracts.ErrInvalidArgument {
-		t.Fatalf("error = %v, code = %s", err, contracts.CodeOf(err))
-	}
-}
-
-func TestResponsesOmitsContextManagementWhenCompactThresholdUnset(t *testing.T) {
+func TestResponsesOmitsContextManagement(t *testing.T) {
 	backend := mustBackend(t, Config{
 		Model:  "gpt-test",
 		APIKey: func(context.Context) (string, error) { return "fixture", nil },
@@ -851,6 +731,65 @@ func TestResponsesOmitsContextManagementWhenCompactThresholdUnset(t *testing.T) 
 	}
 	if _, ok := decoded["context_management"]; ok {
 		t.Fatalf("context_management should be omitted, got %#v from %s", decoded["context_management"], raw)
+	}
+}
+
+func TestResponsesIgnoresLegacyCompactionReplay(t *testing.T) {
+	for _, profile := range []ProviderProfile{openAIProfile(), OpenAIOAuthProfile()} {
+		backend := mustBackend(t, Config{
+			Model: "gpt-test", Profile: &profile, APIKey: func(context.Context) (string, error) { return "fixture", nil },
+		})
+		req := tukemodel.Request{Model: "gpt-test", Messages: []tukemodel.Message{
+			{Role: "user", Content: "earlier user message"},
+			{Role: "assistant", RawItems: json.RawMessage(`[{"type":"compaction","id":"legacy","encrypted_content":"old-ciphertext"},{"type":"reasoning","id":"rs_1","encrypted_content":"reasoning-ciphertext"}]`)},
+			{Role: "user", Content: "follow-up"},
+		}}
+		wire, err := backend.toWireRequest(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "old-ciphertext") || !strings.Contains(string(raw), "reasoning-ciphertext") ||
+			!strings.Contains(string(raw), "earlier user message") {
+			t.Fatalf("unexpected continuation request: %s", raw)
+		}
+		counted, err := backend.PromptInput(req)
+		if err != nil || len(counted.Messages) != 3 || counted.Messages[1].OpaqueReplay != 1 {
+			t.Fatalf("prompt counting disagrees with replay: %+v, err=%v", counted.Messages, err)
+		}
+	}
+}
+
+func TestResponsesIgnoresUnexpectedCompactionOutput(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		item := map[string]any{"type": "compaction", "id": "legacy", "encrypted_content": "ignored"}
+		emitSSE(t, w, "response.output_item.added", map[string]any{"output_index": 0, "item": item})
+		emitSSE(t, w, "response.output_item.done", map[string]any{"output_index": 0, "item": item})
+		emitSSE(t, w, "response.output_text.delta", map[string]any{
+			"item_id": "msg-1", "output_index": 1, "content_index": 0, "delta": "valid answer",
+		})
+		emitSSE(t, w, "response.completed", map[string]any{"response": map[string]any{
+			"id": "resp-1", "status": "completed", "output": []any{item, map[string]any{
+				"type": "message", "id": "msg-1", "role": "assistant",
+				"content": []any{map[string]any{"type": "output_text", "text": "valid answer"}},
+			}},
+		}})
+	}))
+	defer server.Close()
+	backend := mustBackend(t, Config{
+		BaseURL: server.URL, Model: "gpt-test",
+		APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	turn := streamTurn(t, t.Context(), backend, tukemodel.Request{
+		Model: "gpt-test", Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+		Thinking: tukemodel.ThinkingRequest{PreserveItems: true},
+	})
+	if turn.text != "valid answer" || len(turn.opaque) != 0 {
+		t.Fatalf("unexpected decoded response: %+v", turn)
 	}
 }
 

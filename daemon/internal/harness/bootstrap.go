@@ -419,6 +419,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	idleTargets := make(map[string]contextcompact.IdleModelTarget, len(modelStacks))
 	for _, provider := range providers {
 		stack := modelStacks[provider]
+		stack.SubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
 		providerTools := make([]tool.Tool, 0, len(agentTools))
 		for _, candidate := range agentTools {
 			if candidate.Name() != webtools.ApplyPatchToolName || stack.EnableApplyPatch {
@@ -455,10 +456,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			additional = append(additional, inspectTool)
 		}
 		if app.browserSessions != nil {
-			subLLM := stack.SubagentLLM
-			if subLLM == nil {
-				subLLM = stack.LLM
-			}
 			browserConfig := browseragent.ToolConfig{
 				WorkerExecutable: workerExecutable,
 				ControlRuns:      controlRuns,
@@ -485,7 +482,14 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 						"usage":        usage,
 					})
 				},
-				Model:            subLLM,
+				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
+					eventHub.Publish("browser_agent_compaction", map[string]any{
+						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
+					})
+				},
+				Compaction:       stack.SubagentCompaction,
+				EstimateBudget:   stack.SubagentLLM.EstimateBudget,
+				Model:            stack.SubagentLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
 				Steer:            steerBroker,
@@ -504,10 +508,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			browserTasks[provider] = taskRunner
 		}
 		if app.computerCtl != nil {
-			subLLM := stack.SubagentLLM
-			if subLLM == nil {
-				subLLM = stack.LLM
-			}
 			computerConfig := computeragent.ToolConfig{
 				WorkerExecutable: workerExecutable,
 				ControlRuns:      controlRuns,
@@ -535,7 +535,14 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 						"usage":        usage,
 					})
 				},
-				Model:            subLLM,
+				OnCompaction: func(sessionID, invocationID, callID string, info subagentrun.CompactionSummary) {
+					eventHub.Publish("computer_agent_compaction", map[string]any{
+						"sessionId": sessionID, "invocationId": invocationID, "callId": callID, "compaction": info,
+					})
+				},
+				Compaction:       stack.SubagentCompaction,
+				EstimateBudget:   stack.SubagentLLM.EstimateBudget,
+				Model:            stack.SubagentLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
 				Steer:            steerBroker,

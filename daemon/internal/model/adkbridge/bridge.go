@@ -1151,7 +1151,8 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 		}
 	}
 
-	// A server-side compaction response can be opaque-only. Preserve its
+	// A provider response can carry opaque continuation items without
+	// displayable thinking or text. Preserve its
 	// ThoughtSignature even when there is no displayable thinking or text.
 	hasRegularContent := message.Content != "" || message.Thinking != "" || len(message.ToolCalls) > 0 || len(message.RawItems) > 0 || len(message.Images) > 0 || len(message.Files) > 0
 	if len(toolMessages) == 0 {

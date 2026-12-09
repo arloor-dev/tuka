@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/agentworker"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/agent"
@@ -33,6 +34,16 @@ type UsageSummary struct {
 	CacheHitInputTokens  int64 `json:"cacheHitInputTokens,omitempty"`
 	CacheHitCachedTokens int64 `json:"cacheHitCachedTokens,omitempty"`
 	CacheHitEstimated    bool  `json:"cacheHitEstimated,omitempty"`
+}
+
+type CompactionSummary struct {
+	Count        int    `json:"count"`
+	Status       string `json:"status,omitempty"`
+	BudgetBefore int    `json:"budgetBefore,omitempty"`
+	BudgetAfter  int    `json:"budgetAfter,omitempty"`
+	Threshold    int    `json:"threshold,omitempty"`
+	EventCount   int    `json:"eventCount,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // ContextKey carries run-local artifacts through ADK contexts without
@@ -78,6 +89,8 @@ type Run struct {
 	usage                   UsageSummary
 	usageCount              int
 	onUsage                 func(UsageSummary)
+	compactions             int
+	compaction              *CompactionSummary
 	pending                 map[string]pendingRunTool
 }
 
@@ -145,6 +158,10 @@ func New(root, userID, sessionID string) (*Run, error) {
 func (r *Run) Record(kind string, data map[string]any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.recordLocked(kind, data)
+}
+
+func (r *Run) recordLocked(kind string, data map[string]any) {
 	if r.err != nil {
 		return
 	}
@@ -155,6 +172,40 @@ func (r *Run) Record(kind string, data map[string]any) {
 		return
 	}
 	r.err = r.file.Sync()
+}
+
+func (r *Run) RecordCompaction(evt agentworker.CompactionEvent) CompactionSummary {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	kind := "compaction_end"
+	switch evt.Status {
+	case contracts.CompactionStatusCompacting:
+		kind = "compaction_start"
+	case contracts.CompactionStatusCompleted:
+		r.compactions++
+	}
+	errText := truncateUTF8(evt.Err, 512)
+	summary := CompactionSummary{
+		Count: r.compactions, Status: evt.Status, BudgetBefore: evt.BudgetBefore,
+		BudgetAfter: evt.BudgetAfter, Threshold: evt.Threshold, EventCount: evt.EventCount, Error: errText,
+	}
+	r.compaction = &summary
+	r.recordLocked(kind, map[string]any{
+		"attempt_id": evt.AttemptID, "status": evt.Status, "event_id": evt.EventID,
+		"budget_before_tokens": evt.BudgetBefore, "budget_after_tokens": evt.BudgetAfter,
+		"threshold_tokens": evt.Threshold, "event_count": evt.EventCount, "error": errText,
+	})
+	return summary
+}
+
+func (r *Run) Compaction() *CompactionSummary {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.compaction == nil {
+		return nil
+	}
+	summary := *r.compaction
+	return &summary
 }
 
 func (r *Run) Close() error {
@@ -412,7 +463,7 @@ func hasHostedToolStatuses(metadata map[string]any) bool {
 func (r *Run) Counts() map[string]any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return map[string]any{"tool_calls": r.toolCalls, "command_attempts": r.commands, "model_calls": r.modelCalls}
+	return map[string]any{"tool_calls": r.toolCalls, "command_attempts": r.commands, "model_calls": r.modelCalls, "compactions": r.compactions}
 }
 
 func truncateUTF8(s string, maxBytes int) string {

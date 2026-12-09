@@ -56,7 +56,6 @@ type Config struct {
 	OnAuthRejected               func(ctx context.Context, rejectedKey string) (string, error)
 	HTTPClient                   *http.Client
 	Model                        string
-	CompactThreshold             int64
 	MaxContextTokens             int64
 	MaxOutputTokens              int64
 	MaxBody                      int64
@@ -81,7 +80,6 @@ type ProviderProfile struct {
 	ThinkingReplay                 string
 	StrictToolSchema               tukemodel.SupportLevel
 	CacheWriteUsage                bool
-	SupportsContextManagement      bool
 	SupportsPromptCacheKey         bool
 	PromptCacheSessionHeader       bool
 	SupportsPromptCacheDiagnostics bool
@@ -110,7 +108,7 @@ func openAIProfile() ProviderProfile {
 			tukemodel.ThinkingHigh, tukemodel.ThinkingXHigh, tukemodel.ThinkingMax,
 		},
 		ThinkingReplay: "encrypted_items", StrictToolSchema: tukemodel.Supported,
-		CacheWriteUsage: true, SupportsContextManagement: true,
+		CacheWriteUsage:        true,
 		SupportsPromptCacheKey: true, SupportsPromptCacheDiagnostics: true,
 		SupportsJSONObjectFormat: true,
 		SupportsEncryptedItems:   true, SupportsReasoningSummary: true, SupportsStore: true,
@@ -119,13 +117,12 @@ func openAIProfile() ProviderProfile {
 
 // OpenAIOAuthProfile configures OpenAI Responses API requests authenticated via
 // "Sign in with ChatGPT" (chatgpt.tokens.use.direct), which enforces store=false,
-// local compaction (no context_management), developer roles in input (instead of
+// developer roles in input (instead of
 // system messages or top-level instructions, which GPT-6.2 appends after input
 // and never caches), sticky session_id routing header mirroring prompt_cache_key,
 // and omits max_output_tokens and temperature.
 func OpenAIOAuthProfile() ProviderProfile {
 	p := openAIProfile()
-	p.SupportsContextManagement = false
 	p.SupportsJSONObjectFormat = false
 	p.ForceStoreFalse = true
 	p.OmitMaxOutputTokens = true
@@ -237,13 +234,6 @@ func New(cfg Config) (*Backend, error) {
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = defaultRequestTimeout
 	}
-	if cfg.CompactThreshold < 0 {
-		return nil, contracts.E(contracts.ErrInvalidArgument, profile.DisplayName+" compact threshold must not be negative", nil)
-	}
-	if cfg.CompactThreshold > 0 && !profile.SupportsContextManagement {
-		return nil, contracts.E(contracts.ErrUnsupportedCapability, profile.DisplayName+" does not support Responses context management", nil)
-	}
-
 	capabilities := tukemodel.Capabilities{
 		Protocol:          tukemodel.ProtocolOpenAIResponses,
 		Streaming:         true,
@@ -458,7 +448,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			return tool.Name == codexApplyPatchName
 		})
 		return b.decode(requestCtx, cancel, response, key, req.PromptCacheKey, comparisonResponseID,
-			b.cfg.CompactThreshold <= 0 && req.Continuation.ProviderResponseID == "", allowApplyPatch), nil
+			req.Continuation.ProviderResponseID == "", allowApplyPatch), nil
 	}
 }
 
@@ -535,15 +525,6 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	if b.profile.SupportsStore {
 		wire.Store = openai.Bool(effectiveStore)
 	}
-	// CompactThreshold <= 0 leaves ContextManagement unset. The SDK tag is
-	// omitzero, so the request omits context_management entirely; it is not
-	// sent as an empty policy or compact_threshold=0.
-	if b.cfg.CompactThreshold > 0 {
-		wire.ContextManagement = []responses.ResponseNewParamsContextManagement{{
-			Type:             "compaction",
-			CompactThreshold: openai.Int(b.cfg.CompactThreshold),
-		}}
-	}
 	if req.PromptCacheKey != "" && b.profile.SupportsPromptCacheKey {
 		wire.PromptCacheKey = openai.String(req.PromptCacheKey)
 	}
@@ -557,19 +538,11 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	if req.MaxOutputTokens > 0 && !b.profile.OmitMaxOutputTokens {
 		wire.MaxOutputTokens = openai.Int(req.MaxOutputTokens)
 	}
-	messages := req.Messages
-	if b.profile.SupportsContextManagement {
-		var err error
-		messages, err = pruneBeforeLatestCompaction(messages)
-		if err != nil {
-			return responses.ResponseNewParams{}, err
-		}
-	}
 	var patchCallIDs map[string]bool
 	if b.profile.SupportsCodexApplyPatch {
 		patchCallIDs = make(map[string]bool)
 	}
-	for _, message := range messages {
+	for _, message := range req.Messages {
 		items, err := b.responseInputItems(ctx, message)
 		if err != nil {
 			return responses.ResponseNewParams{}, err
@@ -767,10 +740,7 @@ func (b *Backend) normalizedReplay(rawItems json.RawMessage) ([]responses.Respon
 				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
 			}
 		case "compaction":
-			if !b.profile.SupportsContextManagement || item.EncryptedContent == "" {
-				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
-			}
-			payloadKey = item.Type + "\x00" + item.EncryptedContent
+			continue
 		case "web_search_call":
 			if item.ID == "" {
 				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid "+b.profile.DisplayName+" continuation item", nil)
@@ -998,16 +968,9 @@ func omitReasoningReplayStatus(raw json.RawMessage) (json.RawMessage, error) {
 	return json.Marshal(fields)
 }
 
-// PromptInput uses the same pruning and replay deduplication as the wire encoder.
+// PromptInput uses the same replay deduplication as the wire encoder.
 // Ciphertext is represented by a fixed reserve, not fed to the tokenizer.
 func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) {
-	if b.profile.SupportsContextManagement {
-		var err error
-		req.Messages, err = pruneBeforeLatestCompaction(req.Messages)
-		if err != nil {
-			return tukemodel.Request{}, err
-		}
-	}
 	req.Messages = slices.Clone(req.Messages)
 	for i := range req.Messages {
 		msg := &req.Messages[i]
@@ -1041,45 +1004,6 @@ func (b *Backend) PromptInput(req tukemodel.Request) (tukemodel.Request, error) 
 		}
 	}
 	return req, nil
-}
-
-// pruneBeforeLatestCompaction applies OpenAI's stateless chaining guidance:
-// the latest opaque compaction item supersedes older conversation items. Tuke
-// keeps its stable system prefix and the complete tail beginning with the
-// assistant event that carries the compaction item. Persisted Session Events
-// remain untouched; this only reduces the current provider request.
-func pruneBeforeLatestCompaction(messages []tukemodel.Message) ([]tukemodel.Message, error) {
-	latest := -1
-	for index, message := range messages {
-		if len(message.RawItems) == 0 {
-			continue
-		}
-		var opaque []json.RawMessage
-		if err := json.Unmarshal(message.RawItems, &opaque); err != nil {
-			return nil, contracts.E(contracts.ErrInvalidArgument, "decode OpenAI continuation items", err)
-		}
-		for _, raw := range opaque {
-			var kind struct {
-				Type string `json:"type"`
-			}
-			if !json.Valid(raw) || json.Unmarshal(raw, &kind) != nil {
-				return nil, contracts.E(contracts.ErrInvalidArgument, "invalid OpenAI continuation item", nil)
-			}
-			if kind.Type == "compaction" {
-				latest = index
-			}
-		}
-	}
-	if latest <= 0 {
-		return messages, nil
-	}
-	pruned := make([]tukemodel.Message, 0, len(messages)-latest+1)
-	for _, message := range messages[:latest] {
-		if message.Role == "system" {
-			pruned = append(pruned, message)
-		}
-	}
-	return append(pruned, messages[latest:]...), nil
 }
 
 func classifyStatus(status int) (contracts.ErrorCode, bool) {
@@ -1445,7 +1369,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			_, isHostedCustomCall := hostedCustomToolName(item.Name, item.CallID)
 			isHostedCustomCall = item.Type == "custom_tool_call" && isHostedCustomCall
 			switch item.Type {
-			case "message", "reasoning", "function_call":
+			case "message", "reasoning", "function_call", "compaction":
 			default:
 				// Unknown output is not evidence of a clean initial prompt.
 				ranHostedTool = ranHostedTool || !isPatchCall(item)
@@ -1461,15 +1385,10 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 			}
 			captureReasoning := item.Type == "reasoning" && ((b.profile.SupportsEncryptedItems && item.EncryptedContent != "") ||
 				(b.profile.ExposeReasoningText && item.ID != "" && rawItemHasReplayPayload(raw)))
-			captureCompaction := item.Type == "compaction" && b.profile.SupportsContextManagement && item.EncryptedContent != ""
-			if captureReasoning || captureCompaction ||
+			if captureReasoning ||
 				((item.Type == "web_search_call" || item.Type == "x_search_call" ||
 					item.Type == "code_interpreter_call" || isHostedCustomCall) && item.ID != "") {
-				// A streamed output item is a mutable snapshot. OpenAI can emit a short
-				// encrypted compaction payload in output_item.added and replace it with
-				// the complete payload in output_item.done/response.completed. Keep one
-				// continuation item per resolved output slot and let later snapshots win.
-				//
+				// Later snapshots replace earlier ones for the same output slot.
 				// Compatible gateways may strip the ID only from response.completed. If
 				// that terminal copy is otherwise identical, retain the earlier ID-bearing
 				// representation so stateless replay remains maximally compatible.
@@ -2079,8 +1998,7 @@ func (b *Backend) decode(ctx context.Context, cancel context.CancelFunc, respons
 						return
 					}
 				case "compaction":
-					// An empty compaction item contributes no continuation state, but it
-					// must not discard otherwise valid text or tool output from the run.
+					// Ignore legacy output from compatible gateways.
 				case "function_call":
 					if !finishTool(index, item, payload.Type) {
 						return

@@ -11,9 +11,10 @@ use crate::ui::a11y::{
     is_activation_key, named_id,
 };
 use crate::ui::chat_view::{
-    ChatEmptyStateContext, ChatTimelineCallbacks, ReplyUsage, SubagentLiveStats, abbreviate_home,
-    format_short_url, normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench,
-    render_usage_inline, split_filename_dir, toggle_activity_override,
+    ChatEmptyStateContext, ChatTimelineCallbacks, ReplyUsage, SubagentCompactionStatus,
+    SubagentLiveStats, abbreviate_home, format_short_url, normalize_screenshot_path_key,
+    render_chat_timeline, render_empty_workbench, render_usage_inline, split_filename_dir,
+    toggle_activity_override,
 };
 use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
@@ -219,7 +220,6 @@ pub struct TukaApp {
     openai_oauth_mode_draft: Option<bool>,
     openai_oauth_busy: bool,
     openai_oauth_authorize_url: Option<String>,
-    openai_server_compaction_draft: Option<bool>,
     current_vm: SessionViewModel,
     run_notices: HashMap<String, (String, bool)>,
     expanded_thinking: HashSet<String>,
@@ -244,6 +244,7 @@ pub struct TukaApp {
     collapsed_projects: HashSet<String>,
     agent_steps: HashMap<(String, String, String), BTreeMap<u64, AgentStepEntry>>,
     agent_usage: HashMap<(String, String, String), ReplyUsage>,
+    agent_compaction: HashMap<(String, String, String), SubagentCompactionStatus>,
     selected_agent: Option<(String, String, String)>,
     workspace_context: WorkspaceContext,
     workspace_loading: bool,
@@ -482,7 +483,6 @@ impl TukaApp {
             openai_oauth_mode_draft: None,
             openai_oauth_busy: false,
             openai_oauth_authorize_url: None,
-            openai_server_compaction_draft: None,
             current_vm: SessionViewModel::default(),
             run_notices: HashMap::new(),
             expanded_thinking: HashSet::new(),
@@ -505,6 +505,7 @@ impl TukaApp {
             collapsed_projects: HashSet::new(),
             agent_steps: HashMap::new(),
             agent_usage: HashMap::new(),
+            agent_compaction: HashMap::new(),
             selected_agent: None,
             workspace_context: WorkspaceContext::default(),
             workspace_loading: false,
@@ -1357,6 +1358,8 @@ impl TukaApp {
         });
         self.agent_steps.retain(|(sid, _, _), _| sid != session_id);
         self.agent_usage.retain(|(sid, _, _), _| sid != session_id);
+        self.agent_compaction
+            .retain(|(sid, _, _), _| sid != session_id);
         if self
             .selected_agent
             .as_ref()
@@ -1767,6 +1770,22 @@ impl TukaApp {
                                     .insert((sid.into(), inv.into(), call.into()), usage);
                             }
                         }
+                        "browser_agent_compaction" | "computer_agent_compaction" => {
+                            let field = |key: &str| {
+                                evt.payload.get(key).and_then(serde_json::Value::as_str)
+                            };
+                            if let (Some(sid), Some(inv), Some(call), Some(compaction)) = (
+                                field("sessionId"),
+                                field("invocationId"),
+                                field("callId"),
+                                evt.payload
+                                    .get("compaction")
+                                    .and_then(SubagentCompactionStatus::from_json),
+                            ) {
+                                this.agent_compaction
+                                    .insert((sid.into(), inv.into(), call.into()), compaction);
+                            }
+                        }
                         "tool_completed" => {
                             let field = |key: &str| {
                                 evt.payload.get(key).and_then(serde_json::Value::as_str)
@@ -2105,7 +2124,6 @@ impl TukaApp {
                     || self.default_model_draft.is_some()
                     || self.gemini_mode_draft.is_some()
                     || self.openai_oauth_mode_draft.is_some()
-                    || self.openai_server_compaction_draft.is_some()
                     || !self.keys_to_clear.is_empty()
             }
             SettingsTab::RemoteAccess => {
@@ -2181,7 +2199,6 @@ impl TukaApp {
                 self.default_model_draft = None;
                 self.gemini_mode_draft = None;
                 self.openai_oauth_mode_draft = None;
-                self.openai_server_compaction_draft = None;
                 self.keys_to_clear.clear();
                 self.settings_inputs
                     .hydrate_models(&self.settings, window, cx);
@@ -4413,7 +4430,6 @@ impl TukaApp {
             || self.default_model_draft.is_some()
             || self.gemini_mode_draft.is_some()
             || self.openai_oauth_mode_draft.is_some()
-            || self.openai_server_compaction_draft.is_some()
             || !self.keys_to_clear.is_empty();
         let context_dirty = self.settings_inputs.context_dirty(&self.settings, cx);
         if !has_model_changes && context_dirty {
@@ -4426,9 +4442,6 @@ impl TukaApp {
         let use_openai_oauth = self
             .openai_oauth_mode_draft
             .unwrap_or_else(|| self.default_use_openai_oauth());
-        let openai_server_compaction = self
-            .openai_server_compaction_draft
-            .unwrap_or(self.settings.openai.server_compaction);
         let google_ai_studio_key = self.settings_inputs.google_ai_studio_key.read(cx).value();
         let openai_key = self.settings_inputs.openai_key.read(cx).value();
         let openai_base = self.settings_inputs.openai_base.read(cx).value();
@@ -4477,7 +4490,6 @@ impl TukaApp {
                 "apiKey": if use_openai_oauth || self.keys_to_clear.contains("openai") { String::new() } else { openai_key.to_string() },
                 "baseUrl": if use_openai_oauth { self.settings.openai.base_url.clone() } else { openai_base.to_string() },
                 "model": self.settings_inputs.openai_model.read(cx).value().to_string(),
-                "serverCompaction": openai_server_compaction,
             },
             "grok": {
                 "clearApiKey": self.keys_to_clear.contains("grok"),
@@ -4752,7 +4764,6 @@ impl TukaApp {
                             this.default_model_draft = None;
                             this.gemini_mode_draft = None;
                             this.openai_oauth_mode_draft = None;
-                            this.openai_server_compaction_draft = None;
                             this.keys_to_clear.clear();
                             this.settings_inputs.hydrate_models(&updated, window, cx);
                         }
@@ -8838,6 +8849,12 @@ impl TukaApp {
                 .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
                 .map(|((_, inv, call), usage)| ((inv.clone(), call.clone()), usage.clone()))
                 .collect(),
+            subagent_compaction: self
+                .agent_compaction
+                .iter()
+                .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
+                .map(|((_, inv, call), status)| ((inv.clone(), call.clone()), status.clone()))
+                .collect(),
             selected_agent,
             running: self.current_vm.running,
             copied_key: cx.global::<CopyFeedback>().copied_key.clone(),
@@ -12468,8 +12485,6 @@ impl TukaApp {
                     .unwrap_or_else(|| self.default_use_openai_oauth()),
                 self.openai_oauth_busy,
                 self.openai_oauth_authorize_url.as_deref(),
-                self.openai_server_compaction_draft
-                    .unwrap_or(self.settings.openai.server_compaction),
                 self.settings.context.idle_compaction_enabled,
                 &self.keys_to_clear,
                 cx,
@@ -12504,13 +12519,6 @@ impl TukaApp {
                 },
                 |this, account_id, window, cx| {
                     this.logout_openai_oauth(account_id, window, cx);
-                },
-                |this, enabled, _, cx| {
-                    if !this.settings_saving {
-                        this.openai_server_compaction_draft =
-                            (enabled != this.settings.openai.server_compaction).then_some(enabled);
-                        cx.notify();
-                    }
                 },
                 |this, enabled, window, cx| {
                     this.save_idle_compaction_settings(Some(enabled), window, cx);

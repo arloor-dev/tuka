@@ -22,16 +22,6 @@ import (
 func TestOpenAIOAuthProfileWireCompatibility(t *testing.T) {
 	profile := OpenAIOAuthProfile()
 
-	// Server compaction must be rejected by New() under SIWC profile.
-	if _, err := New(Config{
-		Model:            "gpt-6.2-sol",
-		APIKey:           func(context.Context) (string, error) { return "tok", nil },
-		Profile:          &profile,
-		CompactThreshold: 100_000,
-	}); contracts.CodeOf(err) != contracts.ErrUnsupportedCapability {
-		t.Fatalf("expected ErrUnsupportedCapability when CompactThreshold > 0 with SIWC profile, got %v", err)
-	}
-
 	var captured map[string]any
 	var capturedHeaders http.Header
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

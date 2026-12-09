@@ -14,73 +14,12 @@ import (
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
-func TestLoadConfigOpenAIServerCompaction(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		file     bool
-		env      string
-		maxInput int64
-		ratio    float64
-		want     bool
-	}{
-		{name: "defaults to local"},
-		{name: "enabled in file", file: true, want: true},
-		{name: "environment enables", env: "1", maxInput: 500_000, ratio: 0.75, want: true},
-		{name: "environment disables", file: true, env: "false"},
-		{name: "invalid environment follows file", file: true, env: "invalid", want: true},
-		{name: "invalid ratio uses server default", file: true, ratio: 0.96, want: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
-				OpenAI:  localsettings.ProviderConfig{APIKey: "fixture", ServerCompaction: tc.file, MaxInputTokens: tc.maxInput},
-				Context: localsettings.ContextConfig{TriggerRatio: tc.ratio},
-			}); err != nil {
-				t.Fatal(err)
-			}
-			env := map[string]string{"OPENAI_SERVER_COMPACTION": tc.env}
-			cfg, file, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"},
-				func(key string) string { return env[key] }, slog.Default())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(cfg.Models) != 1 || cfg.Models[0].Provider != harness.ProviderOpenAI {
-				t.Fatalf("unexpected provider configuration: %+v", cfg.Models)
-			}
-			m := cfg.Models[0]
-			wantRatio, wantInput := tc.ratio, tc.maxInput
-			if wantRatio > 0.95 {
-				wantRatio = 0
-			}
-			if wantInput == 0 {
-				wantInput = openairesponses.DefaultMaxContextTokens
-			}
-			var wantThreshold int64
-			if tc.want {
-				serverRatio := wantRatio
-				if serverRatio == 0 {
-					serverRatio = 0.80
-				}
-				wantThreshold = int64(float64(wantInput) * serverRatio)
-			}
-			if m.EnableLocalCompaction != !tc.want || m.CompactThreshold != wantThreshold ||
-				m.TriggerRatio != wantRatio || m.MaxInputTokens != wantInput {
-				t.Fatalf("local=%t threshold=%d ratio=%v input=%d, want local=%t threshold=%d ratio=%v input=%d",
-					m.EnableLocalCompaction, m.CompactThreshold, m.TriggerRatio, m.MaxInputTokens,
-					!tc.want, wantThreshold, wantRatio, wantInput)
-			}
-			if file.OpenAI.ServerCompaction != tc.file {
-				t.Fatal("effective environment override changed the file configuration")
-			}
-		})
-	}
-}
-
 func TestLoadConfigLocalCompactionRatioAppliesToAllProviders(t *testing.T) {
 	dir := t.TempDir()
 	env := map[string]string{
 		"OPENAI_API_KEY": "fixture", "DEEPSEEK_API_KEY": "fixture",
-		"GROK_API_KEY": "fixture", "VERTEX_API_KEY": "fixture",
+		"OPENAI_SERVER_COMPACTION": "true",
+		"GROK_API_KEY":             "fixture", "VERTEX_API_KEY": "fixture",
 	}
 	for _, tc := range []struct {
 		name  string
@@ -319,10 +258,9 @@ func TestLoadConfigOpenAIChatGPTOAuthIsolationAndDefaults(t *testing.T) {
 	configPath := filepath.Join(dir, "config.json")
 	if err := localsettings.SaveFile(configPath, localsettings.FileConfig{
 		OpenAI: localsettings.ProviderConfig{
-			AuthMode:         localsettings.OpenAIAuthModeChatGPTOAuth,
-			APIKey:           "sk-should-not-be-used",
-			BaseURL:          "https://evil-proxy.example/v1",
-			ServerCompaction: true,
+			AuthMode: localsettings.OpenAIAuthModeChatGPTOAuth,
+			APIKey:   "sk-should-not-be-used",
+			BaseURL:  "https://evil-proxy.example/v1",
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -337,10 +275,10 @@ func TestLoadConfigOpenAIChatGPTOAuthIsolationAndDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := map[string]string{
-		"OPENAI_API_KEY":           "sk-env-ignored",
-		"OPENAI_BASE_URL":          "https://env-proxy.example/v1",
-		"OPENAI_MODEL":                   "env-model-ignored",
-		"OPENAI_SERVER_COMPACTION":       "true",
+		"OPENAI_API_KEY":                  "sk-env-ignored",
+		"OPENAI_BASE_URL":                 "https://env-proxy.example/v1",
+		"OPENAI_MODEL":                    "env-model-ignored",
+		"OPENAI_SERVER_COMPACTION":        "true",
 		"OPENAI_PROMPT_CACHE_DIAGNOSTICS": "true",
 	}
 
@@ -369,8 +307,8 @@ func TestLoadConfigOpenAIChatGPTOAuthIsolationAndDefaults(t *testing.T) {
 		if m.BaseURL != openairesponses.DefaultBaseURL {
 			t.Fatalf("BaseURL = %q, want %q", m.BaseURL, openairesponses.DefaultBaseURL)
 		}
-		if !m.EnableLocalCompaction || m.CompactThreshold != 0 {
-			t.Fatalf("SIWC must force local compaction and zero CompactThreshold, got local=%t threshold=%d", m.EnableLocalCompaction, m.CompactThreshold)
+		if !m.EnableLocalCompaction {
+			t.Fatal("SIWC must use local compaction with the legacy environment setting")
 		}
 	})
 

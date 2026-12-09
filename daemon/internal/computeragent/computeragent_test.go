@@ -18,13 +18,17 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentworker"
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
@@ -379,11 +383,12 @@ type recordingScriptedModel struct {
 	scriptedModel
 	imagesPerCall  []int
 	headersPerCall []string
+	requestTexts   []string
 }
 
 func (m *recordingScriptedModel) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	count := 0
-	var headers []string
+	var headers, texts []string
 	for _, c := range req.Contents {
 		if c == nil {
 			continue
@@ -392,6 +397,7 @@ func (m *recordingScriptedModel) GenerateContent(ctx context.Context, req *adkmo
 			if p == nil {
 				continue
 			}
+			texts = append(texts, p.Text)
 			if p.InlineData != nil {
 				count++
 			}
@@ -400,6 +406,7 @@ func (m *recordingScriptedModel) GenerateContent(ctx context.Context, req *adkmo
 			}
 		}
 	}
+	m.requestTexts = append(m.requestTexts, strings.Join(texts, "\n"))
 	m.imagesPerCall = append(m.imagesPerCall, count)
 	m.headersPerCall = append(m.headersPerCall, strings.Join(headers, "\n"))
 	return m.scriptedModel.GenerateContent(ctx, req, stream)
@@ -430,6 +437,8 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 		return os.WriteFile(p, buf.Bytes(), 0o600)
 	}
 
+	steer := hitl.NewSteerBroker()
+	const steering = "Verify the window title before any further action."
 	mgr := NewManager(ManagerConfig{
 		goos:       "windows",
 		ControlBin: fakeBin,
@@ -442,6 +451,9 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 						}
 					}
 				}
+				if _, err := steer.Enqueue("u1", "s-vision", steering); err != nil {
+					t.Errorf("enqueue desktop steering: %v", err)
+				}
 				return cliExecResult{Stdout: `{"width":800,"height":600}`}, nil
 			}
 			return cliExecResult{Stdout: `{"ok":true}`}, nil
@@ -451,6 +463,9 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 	subModel := &recordingScriptedModel{
 		scriptedModel: scriptedModel{
 			responses: []*adkmodel.LLMResponse{
+				{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					genai.NewPartFromFunctionCall("computer_ctl", map[string]any{"args": []any{"snapshot", "--window", "999"}}),
+				}}},
 				{
 					Content: &genai.Content{
 						Role: genai.RoleModel,
@@ -486,7 +501,37 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 	t.Cleanup(func() { _ = persistent.Close() })
 	parentSessions := persistent.Sessions
 
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statuses []subagentrun.CompactionSummary
 	compTool, err := NewTool(ToolConfig{SessionService: parentSessions, RunLogDir: t.TempDir(),
+		WorkerExecutable: exe,
+		MaxLLMCalls:      3,
+		Steer:            steer,
+		Compaction:       &compaction.Config{TokenThreshold: 100, EventRetentionSize: 2, Summarizer: desktopVisionSummarizer{}},
+		EstimateBudget: func(_ context.Context, req *adkmodel.LLMRequest) (int, error) {
+			if subModel.calls == 2 {
+				for _, content := range req.Contents {
+					for _, part := range content.Parts {
+						if call := part.FunctionCall; call != nil {
+							raw, _ := json.Marshal(call.Args)
+							if strings.Contains(string(raw), "snapshot") {
+								return 128, nil
+							}
+						}
+					}
+				}
+			}
+			return 24, nil
+		},
+		OnCompaction: func(sid, inv, call string, info subagentrun.CompactionSummary) {
+			if sid != "s-vision" || inv == "" || call == "" {
+				t.Errorf("unexpected desktop callback identity: %s %s %s", sid, inv, call)
+			}
+			statuses = append(statuses, info)
+		},
 		Manager: mgr,
 		Model:   subModel,
 	})
@@ -532,19 +577,64 @@ func TestComputerSubagentEphemeralVisionAttachment(t *testing.T) {
 		t.Fatalf("runner.New error: %v", err)
 	}
 
-	for _, runErr := range r.Run(context.Background(), "u1", "s-vision", genai.NewContentFromText("test", genai.RoleUser), agent.RunConfig{}) {
+	var output ComputerAgentOutput
+	for event, runErr := range r.Run(context.Background(), "u1", "s-vision", genai.NewContentFromText("test", genai.RoleUser), agent.RunConfig{}) {
 		if runErr != nil {
 			t.Fatalf("runner.Run error: %v", runErr)
 		}
+		if event != nil && event.Content != nil {
+			for _, part := range event.Content.Parts {
+				if res := part.FunctionResponse; res != nil && res.Name == ToolName {
+					raw, _ := json.Marshal(res.Response)
+					if err := json.Unmarshal(raw, &output); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
 	}
 
-	wantImages := []int{0, 1, 0}
+	wantImages := []int{0, 0, 1, 0}
 	if !slices.Equal(subModel.imagesPerCall, wantImages) {
 		t.Fatalf("imagesPerCall = %v, want %v (ephemeral tail attachment)", subModel.imagesPerCall, wantImages)
 	}
-	if !strings.Contains(subModel.headersPerCall[1], "viewport (window logical px): 800x600") {
-		t.Fatalf("call 2 missing window logical px viewport metadata: %q", subModel.headersPerCall[1])
+	if !strings.Contains(subModel.headersPerCall[2], "viewport (window logical px): 800x600") {
+		t.Fatalf("call 2 missing window logical px viewport metadata: %q", subModel.headersPerCall[2])
 	}
+	if len(statuses) != 2 || statuses[0].Status != contracts.CompactionStatusCompacting ||
+		statuses[1].Status != contracts.CompactionStatusCompleted || output.Compaction == nil ||
+		*output.Compaction != statuses[1] || output.Compaction.Count != 1 || output.Compaction.BudgetAfter != 24 {
+		t.Fatalf("desktop compaction output=%+v callbacks=%+v", output.Compaction, statuses)
+	}
+	if output.Usage == nil || output.Usage.TotalTokens != 25 {
+		t.Fatalf("missing compaction usage: %+v", output.Usage)
+	}
+	if !strings.Contains(subModel.requestTexts[2], steering) || !strings.Contains(subModel.requestTexts[2], "desktop compacted handoff") {
+		t.Fatal("desktop compacted request lost steering or the handoff")
+	}
+	if !output.Partial || output.StopReason != "max_llm_calls_exceeded" ||
+		!strings.Contains(output.Summary, "已完成桌面截图与点击") ||
+		!strings.Contains(subModel.requestTexts[3], "desktop compacted handoff") {
+		t.Fatalf("desktop interrupted finalization did not use the persisted summary: %+v", output)
+	}
+	raw, err := os.ReadFile(output.TracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"type":"compaction_start"`, `"type":"compaction_end"`, `"budget_after_tokens":24`} {
+		if !bytes.Contains(raw, []byte(want)) {
+			t.Errorf("missing desktop journal record %s", want)
+		}
+	}
+}
+
+type desktopVisionSummarizer struct{}
+
+func (desktopVisionSummarizer) SummarizeEvents(_ context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+	return compaction.SummarizeResult{
+		Content: genai.NewContentFromText("desktop compacted handoff", genai.RoleModel),
+		Usage:   &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 20, CandidatesTokenCount: 5, TotalTokenCount: 25},
+	}, nil
 }
 
 type fakeOverlayHandle struct {

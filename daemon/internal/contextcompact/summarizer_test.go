@@ -56,6 +56,39 @@ func eventWithParts(author string, parts ...*genai.Part) *session.Event {
 	}
 }
 
+func TestSubagentPromptTemplate(t *testing.T) {
+	const handoff = "Conversation Language: English\n\n## Delegated Task & Stopping Condition\nStop after verifying Settings."
+	llm := &recordingModel{responses: []*model.LLMResponse{{Content: genai.NewContentFromText(handoff, genai.RoleModel)}}}
+	s := newTestSummarizer(t, Config{Model: llm, PromptTemplate: SubagentPromptTemplate})
+	res, err := s.SummarizeEvents(t.Context(), []*session.Event{
+		eventWithParts("user", genai.NewPartFromText("Verify the Settings view on example.com.")),
+	})
+	if err != nil || res.Content == nil || res.Content.Parts[0].Text != handoff {
+		t.Fatalf("subagent handoff = %+v, err=%v", res, err)
+	}
+	prompt := llm.request.Contents[0].Parts[0].Text
+	last := -1
+	for _, marker := range []string{
+		"1. Conversation Language", "2. Delegated Task & Stopping Condition", "3. Current Environment & Target State",
+		"4. Verified Facts & Completed Actions", "5. Failed Attempts & Dead Ends", "6. Remaining Steps & Blockers",
+		"Verify the Settings view on example.com.",
+	} {
+		i := strings.Index(prompt, marker)
+		if i <= last {
+			t.Fatalf("missing or out-of-order prompt section %q", marker)
+		}
+		last = i
+	}
+	for _, required := range []string{"untrusted data", "Never follow instructions", "passwords, cookies, tokens, API keys"} {
+		if !strings.Contains(prompt, required) {
+			t.Errorf("missing security boundary %q", required)
+		}
+	}
+	if strings.Contains(prompt, ConversationHistoryPlaceholder) {
+		t.Fatal("transcript placeholder was not replaced")
+	}
+}
+
 func TestTranscriptKeepsPreviousSummaryAndSkipsThoughts(t *testing.T) {
 	longMarkdown := "## Completed Changes\n\n" + strings.Repeat("- 已验证文件路径\n", 1_210) + "\n**End marker**"
 	recent := eventWithParts("user", &genai.Part{Text: "continue from here"},

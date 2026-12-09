@@ -39,16 +39,15 @@ func NormalizeOpenAIAuthMode(mode string) string {
 
 // ProviderConfig holds credentials and tuning for one LLM provider.
 type ProviderConfig struct {
-	AuthMode         string `json:"authMode,omitempty"`
-	APIKey           string `json:"apiKey,omitempty"`
-	BaseURL          string `json:"baseUrl,omitempty"`
-	Model            string `json:"model,omitempty"`
-	Project          string `json:"project,omitempty"`
-	Location         string `json:"location,omitempty"`
-	CredentialsFile  string `json:"credentialsFile,omitempty"`
-	MaxInputTokens   int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens  int32  `json:"maxOutputTokens,omitempty"`
-	ServerCompaction bool   `json:"serverCompaction,omitempty"`
+	AuthMode        string `json:"authMode,omitempty"`
+	APIKey          string `json:"apiKey,omitempty"`
+	BaseURL         string `json:"baseUrl,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Project         string `json:"project,omitempty"`
+	Location        string `json:"location,omitempty"`
+	CredentialsFile string `json:"credentialsFile,omitempty"`
+	MaxInputTokens  int64  `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
 }
 
 // FeishuConfig holds local Feishu WebSocket channel settings and access controls.
@@ -203,17 +202,16 @@ type FileConfig struct {
 
 // ProviderView is the redacted view of ProviderConfig returned to desktop UI.
 type ProviderView struct {
-	AuthMode         string `json:"authMode,omitempty"`
-	HasAPIKey        bool   `json:"hasApiKey"`
-	APIKeyMasked     string `json:"apiKeyMasked,omitempty"`
-	BaseURL          string `json:"baseUrl,omitempty"`
-	Model            string `json:"model,omitempty"`
-	Project          string `json:"project,omitempty"`
-	Location         string `json:"location,omitempty"`
-	CredentialsFile  string `json:"credentialsFile,omitempty"`
-	MaxInputTokens   int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens  int32  `json:"maxOutputTokens,omitempty"`
-	ServerCompaction bool   `json:"serverCompaction,omitempty"`
+	AuthMode        string `json:"authMode,omitempty"`
+	HasAPIKey       bool   `json:"hasApiKey"`
+	APIKeyMasked    string `json:"apiKeyMasked,omitempty"`
+	BaseURL         string `json:"baseUrl,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Project         string `json:"project,omitempty"`
+	Location        string `json:"location,omitempty"`
+	CredentialsFile string `json:"credentialsFile,omitempty"`
+	MaxInputTokens  int64  `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
 }
 
 // FeishuView is the redacted view of FeishuConfig returned to desktop UI.
@@ -281,17 +279,16 @@ func (r UpdateRequest) HasNonDefaultModelFields() bool {
 }
 
 type ProviderUpdateRequest struct {
-	AuthMode         *string `json:"authMode,omitempty"`
-	APIKey           *string `json:"apiKey,omitempty"`
-	ClearAPIKey      bool    `json:"clearApiKey,omitempty"`
-	BaseURL          *string `json:"baseUrl,omitempty"`
-	Model            *string `json:"model,omitempty"`
-	Project          *string `json:"project,omitempty"`
-	Location         *string `json:"location,omitempty"`
-	CredentialsFile  *string `json:"credentialsFile,omitempty"`
-	MaxInputTokens   *int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens  *int32  `json:"maxOutputTokens,omitempty"`
-	ServerCompaction *bool   `json:"serverCompaction,omitempty"`
+	AuthMode        *string `json:"authMode,omitempty"`
+	APIKey          *string `json:"apiKey,omitempty"`
+	ClearAPIKey     bool    `json:"clearApiKey,omitempty"`
+	BaseURL         *string `json:"baseUrl,omitempty"`
+	Model           *string `json:"model,omitempty"`
+	Project         *string `json:"project,omitempty"`
+	Location        *string `json:"location,omitempty"`
+	CredentialsFile *string `json:"credentialsFile,omitempty"`
+	MaxInputTokens  *int64  `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens *int32  `json:"maxOutputTokens,omitempty"`
 }
 
 type FeishuUpdateRequest struct {
@@ -864,10 +861,6 @@ func applyProviderUpdate(dst *ProviderConfig, patch ProviderUpdateRequest) bool 
 		dst.MaxOutputTokens = *patch.MaxOutputTokens
 		changed = true
 	}
-	if patch.ServerCompaction != nil && *patch.ServerCompaction != dst.ServerCompaction {
-		dst.ServerCompaction = *patch.ServerCompaction
-		changed = true
-	}
 	return changed
 }
 
@@ -909,17 +902,16 @@ func applyFeishuUpdate(dst *FeishuConfig, patch FeishuUpdateRequest) bool {
 
 func redactProvider(p ProviderConfig) ProviderView {
 	return ProviderView{
-		AuthMode:         p.AuthMode,
-		HasAPIKey:        strings.TrimSpace(p.APIKey) != "",
-		APIKeyMasked:     maskSecret(p.APIKey),
-		BaseURL:          p.BaseURL,
-		Model:            p.Model,
-		Project:          p.Project,
-		Location:         p.Location,
-		CredentialsFile:  p.CredentialsFile,
-		MaxInputTokens:   p.MaxInputTokens,
-		MaxOutputTokens:  p.MaxOutputTokens,
-		ServerCompaction: p.ServerCompaction,
+		AuthMode:        p.AuthMode,
+		HasAPIKey:       strings.TrimSpace(p.APIKey) != "",
+		APIKeyMasked:    maskSecret(p.APIKey),
+		BaseURL:         p.BaseURL,
+		Model:           p.Model,
+		Project:         p.Project,
+		Location:        p.Location,
+		CredentialsFile: p.CredentialsFile,
+		MaxInputTokens:  p.MaxInputTokens,
+		MaxOutputTokens: p.MaxOutputTokens,
 	}
 }
 

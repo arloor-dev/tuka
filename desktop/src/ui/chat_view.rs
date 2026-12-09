@@ -43,10 +43,69 @@ pub struct SubagentLiveStats {
     pub screenshot_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentCompactionStatus {
+    count: u32,
+    status: String,
+    budget_before: u64,
+    budget_after: u64,
+    threshold: u64,
+    event_count: u32,
+    error: Option<String>,
+}
+
+impl SubagentCompactionStatus {
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let status = value.get("status")?.as_str()?;
+        if !matches!(status, "compacting" | "completed" | "failed") {
+            return None;
+        }
+        let number = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let count = |key| u32::try_from(number(key)).unwrap_or(u32::MAX);
+        Some(Self {
+            count: count("count"),
+            status: status.into(),
+            budget_before: number("budgetBefore"),
+            budget_after: number("budgetAfter"),
+            threshold: number("threshold"),
+            event_count: count("eventCount"),
+            error: value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .filter(|error| !error.is_empty())
+                .map(str::to_owned),
+        })
+    }
+
+    fn label(&self, running: bool) -> String {
+        match self.status.as_str() {
+            "compacting" if running => "压缩上下文中…".into(),
+            "compacting" => "上下文压缩已中断".into(),
+            "failed" => "压缩失败".into(),
+            _ if self.budget_before > 0 && self.budget_after > 0 => {
+                let tokens = |count| format_compact_tokens(i32::try_from(count).unwrap_or(i32::MAX));
+                format!(
+                    "已压缩 {} 次 · {}→{}",
+                    self.count,
+                    tokens(self.budget_before),
+                    tokens(self.budget_after)
+                )
+            }
+            _ => format!("已压缩 {} 次", self.count),
+        }
+    }
+}
+
 pub struct ChatTimelineCallbacks {
     pub latest_steps: std::collections::HashMap<(String, String), String>,
     pub subagent_live_stats: std::collections::HashMap<(String, String), SubagentLiveStats>,
     pub subagent_usage: std::collections::HashMap<(String, String), ReplyUsage>,
+    pub subagent_compaction: HashMap<(String, String), SubagentCompactionStatus>,
     pub selected_agent: Option<(String, String)>,
     pub running: bool,
     pub copied_key: Option<String>,
@@ -3058,6 +3117,37 @@ fn render_subagent_card(
             render_usage_inline(format!("{a11y_key}:usage"), usage, false, false, cx),
         ));
     }
+    let live_compaction = callbacks
+        .subagent_compaction
+        .get(&(tc.invocation_id.clone(), tc.call_id.clone()));
+    let persisted_compaction = tc
+        .result
+        .as_ref()
+        .and_then(|result| result.get("compaction"))
+        .and_then(SubagentCompactionStatus::from_json);
+    let compaction = if done {
+        persisted_compaction.as_ref().or(live_compaction)
+    } else {
+        live_compaction.or(persisted_compaction.as_ref())
+    };
+    if let Some(compaction) = compaction {
+        let label = compaction.label(!done);
+        let color = match compaction.status.as_str() {
+            "compacting" if !done => theme.primary,
+            "failed" => theme.warning,
+            _ => theme.muted_foreground,
+        };
+        header_right = header_right.child(
+            a11y_label(format!("{a11y_key}:compaction"), label)
+                .flex_shrink_0()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(color.opacity(0.10))
+                .text_xs()
+                .text_color(color),
+        );
+    }
     header_right = header_right
         .child(status_pill)
         .child(
@@ -5318,6 +5408,37 @@ mod tests {
         assert_eq!(session.reported.cached_tokens, 12_000);
         // Hosted call contributes 5_000/5_000 (estimated), plain call contributes 4_000/15_000 => 9_000/20_000 = 45% (预估)
         assert_eq!(session.cache_hit_pct(), Some((45, true)));
+    }
+
+    #[test]
+    fn subagent_compaction_parses_and_formats_status() {
+        use serde_json::json;
+
+        let completed = SubagentCompactionStatus::from_json(&json!({
+            "count": 1,
+            "status": "completed",
+            "budgetBefore": 128_000,
+            "budgetAfter": 24_000,
+            "threshold": 120_000,
+            "eventCount": 18
+        }))
+        .unwrap();
+        assert_eq!(completed.threshold, 120_000);
+        assert_eq!(completed.event_count, 18);
+        assert_eq!(completed.label(false), "已压缩 1 次 · 128.0k→24.0k");
+
+        let compacting =
+            SubagentCompactionStatus::from_json(&json!({"status": "compacting"})).unwrap();
+        assert_eq!(compacting.label(true), "压缩上下文中…");
+        assert_eq!(compacting.label(false), "上下文压缩已中断");
+        let failed = SubagentCompactionStatus::from_json(&json!({
+            "status": "failed", "error": "summary unavailable"
+        }))
+        .unwrap();
+        assert_eq!(failed.error.as_deref(), Some("summary unavailable"));
+        assert_eq!(failed.label(false), "压缩失败");
+        assert!(SubagentCompactionStatus::from_json(&json!({"status": ""})).is_none());
+        assert!(SubagentCompactionStatus::from_json(&json!(null)).is_none());
     }
 
     #[test]

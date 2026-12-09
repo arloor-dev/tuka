@@ -620,7 +620,6 @@ pub fn render_models_panel<T: 'static>(
     use_openai_oauth: bool,
     openai_oauth_busy: bool,
     openai_oauth_authorize_url: Option<&str>,
-    openai_server_compaction: bool,
     idle_compaction_enabled: bool,
     keys_to_clear: &std::collections::HashSet<String>,
     cx: &mut Context<T>,
@@ -631,7 +630,6 @@ pub fn render_models_panel<T: 'static>(
     on_switch_openai_oauth: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_cancel_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_logout_openai_oauth: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + Copy + 'static,
-    on_toggle_openai_server_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_idle_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_apply_idle_compaction: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_clear_key: impl Fn(&mut T, &str, &mut Window, &mut Context<T>) + Copy + 'static,
@@ -935,7 +933,7 @@ pub fn render_models_panel<T: 'static>(
             .child(
                 a11y_label(
                     "idle-compaction-hint",
-                    "对使用本地压缩的模型生效（OpenAI 开启服务端压缩时自动跳过）；运行中、等待回复或已归档的会话不会被打扰。",
+                    "运行中、等待回复或已归档的会话不会被打扰。",
                 )
                 .text_xs()
                 .text_color(theme.muted_foreground),
@@ -1522,44 +1520,6 @@ pub fn render_models_panel<T: 'static>(
                     Some(InputContentType::Url),
                     cx,
                 ))
-            })
-            .when(!use_openai_oauth, |card| {
-                card.child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    a11y_label(
-                                        "openai-server-compaction-label",
-                                        "启用服务端压缩（Responses API）",
-                                    )
-                                    .text_sm()
-                                    .font_medium(),
-                                )
-                                .child(
-                                    a11y_label(
-                                        "openai-server-compaction-hint",
-                                        "开启后关闭本地压缩，由 OpenAI 服务端按上下文阈值自动压缩；仅官方 API Key 或支持 context_management.compaction 的兼容网关可用，保存后需重启引擎。",
-                                    )
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground),
-                                ),
-                        )
-                        .child(
-                            Switch::new("openai-server-compaction-switch")
-                                .accessibility_label("启用服务端压缩（Responses API）")
-                                .checked(openai_server_compaction)
-                                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                                    on_toggle_openai_server_compaction(this, *checked, window, cx);
-                                })),
-                        ),
-                )
             }),
         )
         .child(

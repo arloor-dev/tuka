@@ -46,48 +46,14 @@ func TestDeepSeekSettingsReportFlashWithoutPersistingAModelOverride(t *testing.T
 	}
 }
 
-func TestOpenAIServerCompactionUpdateAndPersistence(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	db, err := sql.Open(sqlite.DriverName, "file:"+filepath.ToSlash(filepath.Join(dir, "tuka.db")))
-	if err != nil {
+func TestLoadLegacyOpenAIConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"openai":{"serverCompaction":true,"model":"gpt-test"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	store, err := New(ctx, dir, filepath.Join(dir, "config.json"), db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, step := range []struct {
-		request string
-		enabled bool
-		restart bool
-	}{
-		{request: `{"openai":{"serverCompaction":true}}`, enabled: true, restart: true},
-		{request: `{"openai":{"serverCompaction":true}}`, enabled: true},
-		{request: `{"openai":{}}`, enabled: true},
-		{request: `{"openai":{"serverCompaction":false}}`, restart: true},
-	} {
-		var update UpdateRequest
-		if err := json.Unmarshal([]byte(step.request), &update); err != nil {
-			t.Fatal(err)
-		}
-		restart, err := store.Update(ctx, update)
-		if err != nil || restart != step.restart {
-			t.Fatalf("%s: restart = %t, err = %v, want restart = %t", step.request, restart, err, step.restart)
-		}
-		persisted, err := LoadFile(store.ConfigPath())
-		if err != nil {
-			t.Fatal(err)
-		}
-		view, err := store.Public(ctx, dir, "openai")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if persisted.OpenAI.ServerCompaction != step.enabled || view.OpenAI.ServerCompaction != step.enabled {
-			t.Fatalf("%s: serverCompaction file=%t, view=%t, want %t",
-				step.request, persisted.OpenAI.ServerCompaction, view.OpenAI.ServerCompaction, step.enabled)
-		}
+	cfg, err := LoadFile(path)
+	if err != nil || cfg.OpenAI.Model != "gpt-test" {
+		t.Fatalf("load legacy OpenAI settings: model=%q err=%v", cfg.OpenAI.Model, err)
 	}
 }
 

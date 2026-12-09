@@ -202,6 +202,15 @@ func TestModelStacksUseSharedLocalCompactionRatio(t *testing.T) {
 				t.Fatalf("config threshold = %d, bridge threshold = %d, want both %d",
 					stack.Compaction.TokenThreshold, stack.LLM.CompactionThreshold, tc.want)
 			}
+			if cfg := stack.SubagentCompaction; cfg == nil || cfg.TokenThreshold != tc.want ||
+				cfg.EventRetentionSize != stack.Compaction.EventRetentionSize || cfg.Summarizer == stack.Compaction.Summarizer {
+				t.Fatalf("unexpected subagent compaction config: %+v", cfg)
+			}
+			if stack.SubagentLLM.CompactionThreshold != 0 || stack.SubagentLLM.ContextEstimator == nil ||
+				stack.SubagentLLM.ContextEstimator == stack.LLM.ContextEstimator {
+				t.Fatal("subagent should estimate independently and leave compaction to the worker")
+			}
+
 		})
 	}
 }
@@ -276,28 +285,18 @@ func TestMemoryModelDoesNotRetryHTTPFailures(t *testing.T) {
 	}
 }
 
-func TestOpenAICompactionSelectionOnWire(t *testing.T) {
-	for _, local := range []bool{true, false} {
-		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {
-			const threshold = 400_000
+func TestOpenAILocalCompactionOnWire(t *testing.T) {
+	for _, oauth := range []bool{false, true} {
+		t.Run(fmt.Sprintf("oauth=%t", oauth), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					ContextManagement []struct {
-						Type             string `json:"type"`
-						CompactThreshold int64  `json:"compact_threshold"`
-					} `json:"context_management"`
-				}
+				var req map[string]json.RawMessage
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Errorf("decode OpenAI request: %v", err)
 					http.Error(w, "invalid request", http.StatusBadRequest)
 					return
 				}
-				if local {
-					if req.ContextManagement != nil {
-						t.Errorf("local compaction sent context_management: %+v", req.ContextManagement)
-					}
-				} else if got := req.ContextManagement; len(got) != 1 || got[0].Type != "compaction" || got[0].CompactThreshold != threshold {
-					t.Errorf("expected server compaction with threshold %d, got %+v", threshold, got)
+				if policy, present := req["context_management"]; present {
+					t.Errorf("unexpected context_management: %s", policy)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"model\":\"gpt-test\",\"output\":[]}}\n\n")
@@ -305,13 +304,13 @@ func TestOpenAICompactionSelectionOnWire(t *testing.T) {
 			defer server.Close()
 			stack, err := buildModelStack(t.Context(), ModelConfig{
 				Provider: ProviderOpenAI, Model: "gpt-test", BaseURL: server.URL, APIKey: "fixture",
-				MaxInputTokens: 500_000, EnableLocalCompaction: local, CompactThreshold: threshold,
+				MaxInputTokens: 500_000, EnableLocalCompaction: true, OpenAIOAuth: oauth,
 			}, server.Client(), nil, slog.Default())
 			if err != nil {
 				t.Fatal(err)
 			}
-			if (stack.Compaction != nil) != local {
-				t.Fatalf("local compaction config = %+v, enabled=%t", stack.Compaction, local)
+			if stack.Compaction == nil || stack.SubagentCompaction == nil {
+				t.Fatal("missing local compaction config")
 			}
 			request := &adkmodel.LLMRequest{
 				Contents: []*genai.Content{genai.NewContentFromText("Hello", genai.RoleUser)},

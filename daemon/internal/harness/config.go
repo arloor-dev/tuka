@@ -68,29 +68,28 @@ type IsolationConfig struct {
 
 // ModelConfig describes one locked conversation provider.
 type ModelConfig struct {
-	ID                    string
-	Provider              string
-	Model                 string
-	APIKey                string
+	ID                     string
+	Provider               string
+	Model                  string
+	APIKey                 string
 	APIKeyResolver         func(context.Context) (string, error)
 	OnAuthRejected         func(ctx context.Context, rejectedKey string) (string, error)
 	OpenAIOAuth            bool
 	PromptCacheDiagnostics bool
 	BaseURL                string
-	GeminiAIStudio        bool
-	Project               string
-	Location              string
-	CredentialsFile       string
-	MaxOutputTokens       int32
-	MaxInputTokens        int64
-	CompactThreshold      int64
-	TriggerRatio          float64 // Local compaction ratio; zero uses the common default.
-	EventRetentionSize    *int
-	EnableLocalCompaction bool
-	Thinking              tukemodel.ThinkingRequest
-	HostedTools           []tukemodel.HostedToolDefinition
-	WebSearchModel        string
-	MediaReader           func(ctx context.Context, uri string) ([]byte, string, error)
+	GeminiAIStudio         bool
+	Project                string
+	Location               string
+	CredentialsFile        string
+	MaxOutputTokens        int32
+	MaxInputTokens         int64
+	TriggerRatio           float64 // Local compaction ratio; zero uses the common default.
+	EventRetentionSize     *int
+	EnableLocalCompaction  bool
+	Thinking               tukemodel.ThinkingRequest
+	HostedTools            []tukemodel.HostedToolDefinition
+	WebSearchModel         string
+	MediaReader            func(ctx context.Context, uri string) ([]byte, string, error)
 }
 
 type ToolsConfig struct {

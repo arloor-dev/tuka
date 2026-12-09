@@ -28,9 +28,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/subagentrun"
 	"github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/gorilla/websocket"
 	"google.golang.org/adk/v2/agent"
@@ -38,6 +40,7 @@ import (
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
@@ -2163,10 +2166,12 @@ func TestBrowserSubagentStopsImmediatelyOnCancel(t *testing.T) {
 }
 
 type visionCaptureSubagentModel struct {
-	calls          int
-	imagesPerCall  []int
-	headersPerCall []string
-	lastShotPath   string
+	calls            int
+	imagesPerCall    []int
+	headersPerCall   []string
+	lastShotPath     string
+	requestTexts     []string
+	repeatScreenshot bool
 }
 
 func (m *visionCaptureSubagentModel) Name() string { return "vision-capture-sub" }
@@ -2175,7 +2180,7 @@ func (m *visionCaptureSubagentModel) GenerateContent(_ context.Context, req *adk
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		m.calls++
 		imgCount := 0
-		var headers []string
+		var headers, texts []string
 		for _, c := range req.Contents {
 			if c == nil {
 				continue
@@ -2184,6 +2189,7 @@ func (m *visionCaptureSubagentModel) GenerateContent(_ context.Context, req *adk
 				if p == nil {
 					continue
 				}
+				texts = append(texts, p.Text)
 				if p.InlineData != nil {
 					imgCount++
 				}
@@ -2193,10 +2199,12 @@ func (m *visionCaptureSubagentModel) GenerateContent(_ context.Context, req *adk
 				if p.FunctionResponse != nil && p.FunctionResponse.Name == "agent_browser" {
 					if sp, ok := p.FunctionResponse.Response["screenshot_path"].(string); ok && sp != "" {
 						m.lastShotPath = sp
+						texts = append(texts, sp)
 					}
 				}
 			}
 		}
+		m.requestTexts = append(m.requestTexts, strings.Join(texts, "\n"))
 		m.imagesPerCall = append(m.imagesPerCall, imgCount)
 		m.headersPerCall = append(m.headersPerCall, strings.Join(headers, "\n"))
 
@@ -2214,20 +2222,14 @@ func (m *visionCaptureSubagentModel) GenerateContent(_ context.Context, req *adk
 				TurnComplete: true,
 			}, nil)
 		case 2:
+			part := genai.NewPartFromFunctionCall("agent_browser", map[string]any{"args": []any{"screenshot"}})
+			if !m.repeatScreenshot {
+				part = genai.NewPartFromFunctionCall("crop_screenshot", map[string]any{
+					"path": m.lastShotPath, "x": 200, "y": 300, "width": 300, "height": 150, "grid": true,
+				})
+			}
 			yield(&adkmodel.LLMResponse{
-				Content: &genai.Content{
-					Role: genai.RoleModel,
-					Parts: []*genai.Part{
-						genai.NewPartFromFunctionCall("crop_screenshot", map[string]any{
-							"path":   m.lastShotPath,
-							"x":      200,
-							"y":      300,
-							"width":  300,
-							"height": 150,
-							"grid":   true,
-						}),
-					},
-				},
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}},
 				TurnComplete: true,
 			}, nil)
 		case 3:
@@ -2251,7 +2253,31 @@ func (m *visionCaptureSubagentModel) GenerateContent(_ context.Context, req *adk
 	}
 }
 
+type browserVisionSummarizer struct{}
+
+func (browserVisionSummarizer) SummarizeEvents(_ context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+	return compaction.SummarizeResult{
+		Content: genai.NewContentFromText("browser compacted handoff", genai.RoleModel),
+		Usage:   &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 20, CandidatesTokenCount: 5, TotalTokenCount: 25},
+	}, nil
+}
+
 func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
+	testSubagentEphemeralVisionWorkflow(t, 10, false)
+}
+
+func TestBrowserSubagentCompactionPreservesEphemeralVision(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+	}{{"completed", 10}, {"interrupted", 3}} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSubagentEphemeralVisionWorkflow(t, tc.limit, true)
+		})
+	}
+}
+
+func testSubagentEphemeralVisionWorkflow(t *testing.T, limit int, compact bool) {
 	home := t.TempDir()
 	edgeBin := filepath.Join(home, "edge")
 	abBin := filepath.Join(home, "agent-browser")
@@ -2313,7 +2339,7 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 	})
 	defer m.Close(context.Background())
 
-	subModel := &visionCaptureSubagentModel{}
+	subModel := &visionCaptureSubagentModel{repeatScreenshot: compact}
 	logDir := t.TempDir()
 	databasePath := filepath.Join(t.TempDir(), "sessions.db")
 	persistent, err := tukaruntime.NewPersistentServices(context.Background(), databasePath)
@@ -2322,11 +2348,52 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = persistent.Close() })
 	parentSessions := persistent.Sessions
+	steer := hitl.NewSteerBroker()
+	var compactions []subagentrun.CompactionSummary
+	const steering = "Use the cropped screenshot to confirm the label."
+	var compactCfg *compaction.Config
+	if compact {
+		compactCfg = &compaction.Config{TokenThreshold: 100, EventRetentionSize: 2, Summarizer: browserVisionSummarizer{}}
+	}
 	browserTool, err := NewTool(ToolConfig{SessionService: parentSessions,
 		Manager:     m,
 		Model:       subModel,
-		MaxLLMCalls: 10,
-		RunLogDir:   logDir,
+		MaxLLMCalls: limit,
+		Steer:       steer,
+		Compaction:  compactCfg,
+		EstimateBudget: func(_ context.Context, req *adkmodel.LLMRequest) (int, error) {
+			if subModel.calls == 2 {
+				oldScreenshot := false
+				for _, content := range req.Contents {
+					for _, part := range content.Parts {
+						if strings.Contains(part.Text, "browser compacted handoff") {
+							return 24, nil
+						}
+						if part.FunctionResponse != nil && part.FunctionResponse.Name == "agent_browser" {
+							oldScreenshot = true
+						}
+					}
+				}
+				if oldScreenshot {
+					return 128, nil
+				}
+			}
+			return 24, nil
+		},
+		OnScreenshot: func(_, _, _ string, step int, _, _ string) {
+			if compact && step == 2 {
+				if _, err := steer.Enqueue("alice", "conv-vision", steering); err != nil {
+					t.Errorf("enqueue steering: %v", err)
+				}
+			}
+		},
+		OnCompaction: func(sid, invocation, call string, summary subagentrun.CompactionSummary) {
+			if sid != "conv-vision" || invocation == "" || call != "parent-br-call" {
+				t.Errorf("unexpected callback identity: %s %s %s", sid, invocation, call)
+			}
+			compactions = append(compactions, summary)
+		},
+		RunLogDir: logDir,
 	})
 	if err != nil {
 		t.Fatalf("NewTool: %v", err)
@@ -2373,11 +2440,7 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 		}
 	}
 
-	// Scheme A verification:
-	// Call 1 (initial): 0 images
-	// Call 2 (after screenshot): 1 image (full viewport screenshot with CSS viewport metadata)
-	// Call 3 (after crop_screenshot): 1 image (zoomed crop only — Call 2 image NOT retained!)
-	// Call 4 (after click): 0 images (pure text prefix — no lingering images!)
+	// Each screenshot or crop appears only in the next model request.
 	wantImages := []int{0, 1, 1, 0}
 	if !slices.Equal(subModel.imagesPerCall, wantImages) {
 		t.Fatalf("imagesPerCall = %v, want %v", subModel.imagesPerCall, wantImages)
@@ -2385,11 +2448,11 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 	if !strings.Contains(subModel.headersPerCall[1], "viewport (CSS viewport px): 1000x500") {
 		t.Fatalf("call 2 missing CSS viewport metadata: %q", subModel.headersPerCall[1])
 	}
-	if !strings.Contains(subModel.headersPerCall[2], "crop (CSS viewport px): x=200, y=300, width=300, height=150") {
+	if !compact && !strings.Contains(subModel.headersPerCall[2], "crop (CSS viewport px): x=200, y=300, width=300, height=150") {
 		t.Fatalf("call 3 missing CSS crop metadata: %q", subModel.headersPerCall[2])
 	}
 	if len(toolOutput.Screenshots) != 2 {
-		t.Fatalf("expected 2 recorded screenshots (full + crop), got %v", toolOutput.Screenshots)
+		t.Fatalf("expected 2 recorded screenshots, got %v", toolOutput.Screenshots)
 	}
 	if len(toolOutput.ScreenshotDetails) != 2 {
 		t.Fatalf("expected 2 screenshot_details records, got %+v", toolOutput.ScreenshotDetails)
@@ -2400,15 +2463,39 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 		toolOutput.ScreenshotDetails[0].Step != 1 {
 		t.Fatalf("unexpected screenshot_details[0]: %+v", toolOutput.ScreenshotDetails[0])
 	}
-	if toolOutput.ScreenshotDetails[1].Kind != "crop" {
+	if !compact && toolOutput.ScreenshotDetails[1].Kind != "crop" {
 		t.Fatalf("unexpected screenshot_details[1]: %+v", toolOutput.ScreenshotDetails[1])
 	}
 	if toolOutput.RunID == "" || toolOutput.TracePath == "" || toolOutput.TraceError != "" {
 		t.Fatalf("missing durable run identity: %+v", toolOutput)
 	}
 	events := readRunLog(t, toolOutput.TracePath)
+	if compact {
+		if len(compactions) != 2 || compactions[0].Status != contracts.CompactionStatusCompacting ||
+			compactions[1].Status != contracts.CompactionStatusCompleted || toolOutput.Compaction == nil ||
+			*toolOutput.Compaction != compactions[1] || toolOutput.Compaction.Count != 1 ||
+			toolOutput.Compaction.BudgetBefore != 128 || toolOutput.Compaction.BudgetAfter != 24 {
+			t.Fatalf("compaction output=%+v callbacks=%+v", toolOutput.Compaction, compactions)
+		}
+		if toolOutput.Usage == nil || toolOutput.Usage.TotalTokens != 25 {
+			t.Fatalf("summary usage missing from tool output: %+v", toolOutput.Usage)
+		}
+		if !strings.Contains(subModel.requestTexts[2], "browser compacted handoff") || !strings.Contains(subModel.requestTexts[2], steering) {
+			t.Fatal("post-compaction model request lost the summary or user steering")
+		}
+	}
+	var starts, ends int
 	var toolNames []string
 	for _, event := range events {
+		switch event.Type {
+		case "compaction_start":
+			starts++
+		case "compaction_end":
+			ends++
+			if event.Data["event_id"] == "" || event.Data["budget_after_tokens"] != float64(24) {
+				t.Fatalf("missing compaction metrics: %+v", event)
+			}
+		}
 		if event.Type == "tool_end" {
 			toolNames = append(toolNames, event.Data["tool"].(string))
 			if event.Data["duration_ms"] == nil {
@@ -2416,12 +2503,35 @@ func TestSubagentEphemeralVisionAndCropWorkflow(t *testing.T) {
 			}
 		}
 	}
-	if !slices.Equal(toolNames, []string{"agent_browser", "crop_screenshot", "agent_browser"}) {
+	secondTool := "crop_screenshot"
+	if compact {
+		secondTool = "agent_browser"
+	}
+	if !slices.Equal(toolNames, []string{"agent_browser", secondTool, "agent_browser"}) {
 		t.Fatalf("missing auxiliary tool in journal: %v", toolNames)
 	}
+	if compact && (starts != 1 || ends != 1) {
+		t.Fatalf("expected one start/end pair, got %d/%d", starts, ends)
+	}
 	end := events[len(events)-1]
-	if end.Type != "run_end" || end.Data["status"] != "completed" || end.Data["model_calls"] != float64(4) || end.Data["command_attempts"] != float64(5) {
+	if limit == 3 {
+		if !toolOutput.Partial || toolOutput.StopReason != "max_llm_calls_exceeded" ||
+			!strings.Contains(toolOutput.Summary, "视觉确认完成并已点击") ||
+			!strings.Contains(subModel.requestTexts[3], "browser compacted handoff") ||
+			strings.Contains(subModel.requestTexts[3], toolOutput.Screenshots[0]) {
+			t.Fatalf("interrupted finalization did not use the persisted summary: %+v", toolOutput)
+		}
+		return
+	}
+	wantCommands := float64(5)
+	if compact {
+		wantCommands = 7
+	}
+	if end.Type != "run_end" || end.Data["status"] != "completed" || end.Data["model_calls"] != float64(4) || end.Data["command_attempts"] != wantCommands {
 		t.Fatalf("unexpected run metrics: %+v", end)
+	}
+	if compact {
+		return
 	}
 	firstOutput := toolOutput
 	originals := make(map[string][]byte)

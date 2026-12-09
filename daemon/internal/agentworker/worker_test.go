@@ -2,17 +2,24 @@ package agentworker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
@@ -30,9 +37,10 @@ func TestMain(m *testing.M) {
 }
 
 type workerTestModel struct {
-	calls   atomic.Int32
-	block   bool
-	entered chan struct{}
+	calls    atomic.Int32
+	block    bool
+	entered  chan struct{}
+	twoSteps bool
 }
 
 func (m *workerTestModel) Name() string { return "worker-test" }
@@ -44,11 +52,195 @@ func (m *workerTestModel) GenerateContent(ctx context.Context, req *model.LLMReq
 			yield(nil, ctx.Err())
 			return
 		}
-		if m.calls.Add(1) == 1 {
+		switch call := m.calls.Add(1); {
+		case call == 1:
 			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("probe", map[string]any{"value": "hello"})}}}, nil)
-		} else {
+		case call == 2 && m.twoSteps:
+			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("probe", map[string]any{"value": "retained result"})}}}, nil)
+		default:
 			yield(&model.LLMResponse{Content: genai.NewContentFromText("finished", "model")}, nil)
 		}
+	}
+}
+
+type compactionTestSessions struct {
+	session.Service
+	order *[]string
+}
+
+func (s compactionTestSessions) AppendEvent(ctx context.Context, sess session.Session, event *session.Event) error {
+	if err := s.Service.AppendEvent(ctx, sess, event); err != nil {
+		return err
+	}
+	if event.Actions.Compaction != nil {
+		*s.order = append(*s.order, "append")
+	}
+	return nil
+}
+
+type compactionTestSummarizer struct {
+	order *[]string
+	fail  bool
+}
+
+func (s compactionTestSummarizer) SummarizeEvents(_ context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	*s.order = append(*s.order, fmt.Sprintf("summarize:%d", len(events)))
+	result := compaction.SummarizeResult{Usage: &genai.GenerateContentResponseUsageMetadata{TotalTokenCount: 17}}
+	if s.fail {
+		return result, errors.New("fixture summarizer unavailable")
+	}
+	result.Content = genai.NewContentFromText("compacted handoff", genai.RoleModel)
+	return result, nil
+}
+
+func TestWorkerCompaction(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, executable string
+		fail             bool
+	}{
+		{name: "subprocess", executable: exe},
+		{name: "subprocess_failure", executable: exe, fail: true},
+		{name: "in_process"},
+		{name: "in_process_failure", fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			store, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			var order []string
+			sessions := compactionTestSessions{Service: store.Sessions, order: &order}
+			get := &session.GetRequest{AppName: "worker_compaction", UserID: "u", SessionID: "s"}
+			if _, err := sessions.Create(ctx, &session.CreateRequest{AppName: get.AppName, UserID: get.UserID, SessionID: get.SessionID}); err != nil {
+				t.Fatal(err)
+			}
+			probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(_ agent.Context, args struct {
+				Value string `json:"value"`
+			}) (map[string]any, error) {
+				return map[string]any{"echo": args.Value}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			llm := &workerTestModel{twoSteps: true}
+			var notifications []CompactionEvent
+			opts := &CompactionOptions{
+				Config: &compaction.Config{TokenThreshold: 100, EventRetentionSize: 2, Summarizer: compactionTestSummarizer{order: &order, fail: tc.fail}},
+				Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
+					order = append(order, "estimate")
+					var old, ephemeral bool
+					for _, content := range req.Contents {
+						for _, part := range content.Parts {
+							old = old || part.FunctionResponse != nil && part.FunctionResponse.Response["echo"] == "hello"
+							ephemeral = ephemeral || part.Text == "request-only note"
+						}
+					}
+					if ephemeral {
+						t.Error("compaction estimated the request after the model callback")
+					}
+					if llm.calls.Load() == 2 && old {
+						return 128, nil
+					}
+					return 24, nil
+				},
+				OnEvent: func(event CompactionEvent) {
+					order = append(order, event.Status)
+					notifications = append(notifications, event)
+				},
+				OnUsage: func(usage *genai.GenerateContentResponseUsageMetadata) {
+					order = append(order, fmt.Sprintf("usage:%d", usage.TotalTokenCount))
+				},
+			}
+			r, err := NewWithOptions(llmagent.Config{
+				Name: get.AppName, Model: llm, Tools: []tool.Tool{probe},
+				BeforeModelCallbacks: []llmagent.BeforeModelCallback{func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+					order = append(order, "model")
+					if llm.calls.Load() == 2 {
+						var summary, old, retained, task bool
+						for _, content := range req.Contents {
+							for _, part := range content.Parts {
+								summary = summary || strings.Contains(part.Text, "compacted handoff")
+								task = task || part.Text == "delegated task"
+								if r := part.FunctionResponse; r != nil {
+									old = old || r.Response["echo"] == "hello"
+									retained = retained || r.Response["echo"] == "retained result"
+								}
+							}
+						}
+						if summary == tc.fail || old != tc.fail || !retained || !task {
+							t.Errorf("model history: summary=%t old=%t retained=%t task=%t", summary, old, retained, task)
+						}
+					}
+					req.Contents = append(req.Contents, genai.NewContentFromText("request-only note", genai.RoleUser))
+					return nil, nil
+				}},
+			}, tc.executable, nil, sessions, nil, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var finished bool
+			for event, err := range r.Run(ctx, get.UserID, get.SessionID, genai.NewContentFromText("delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if event.Content != nil {
+					for _, part := range event.Content.Parts {
+						finished = finished || part.Text == "finished"
+					}
+				}
+			}
+			if !finished || llm.calls.Load() != 3 {
+				t.Fatal("worker did not complete the delegated task")
+			}
+			want := []string{"estimate", "model", "estimate", "model", "estimate", "compacting", "summarize:2", "usage:17"}
+			if tc.fail {
+				want = append(want, "failed", "model")
+			} else {
+				want = append(want, "append", "estimate", "completed", "model")
+			}
+			if !slices.Equal(order, want) {
+				t.Fatalf("order = %v, want %v", order, want)
+			}
+			start, end := notifications[0], notifications[1]
+			if start.AttemptID == "" || start.AttemptID != end.AttemptID || start.Status != contracts.CompactionStatusCompacting ||
+				start.BudgetBefore != 128 || start.Threshold != 100 || start.EventCount != 2 {
+				t.Fatalf("compaction notifications: %+v", notifications)
+			}
+			if tc.fail {
+				if end.Status != contracts.CompactionStatusFailed || end.Err != "fixture summarizer unavailable" || end.EventID != "" {
+					t.Fatalf("failure notification: %+v", end)
+				}
+			} else if end.Status != contracts.CompactionStatusCompleted || end.EventID == "" || end.SummaryText != "compacted handoff" || end.BudgetAfter != 24 {
+				t.Fatalf("completion notification: %+v", end)
+			}
+			stored, err := sessions.Get(ctx, get)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var persisted int
+			for event := range stored.Session.Events().All() {
+				if comp := event.Actions.Compaction; comp != nil {
+					persisted++
+					if event.ID != end.EventID || comp.StartTimestamp.IsZero() || comp.EndTimestamp.Before(comp.StartTimestamp) {
+						t.Errorf("invalid persisted summary: %+v", event)
+					}
+				}
+			}
+			wantPersisted := 1
+			if tc.fail {
+				wantPersisted = 0
+			}
+			if persisted != wantPersisted {
+				t.Fatalf("persisted %d compactions, want %d", persisted, wantPersisted)
+			}
+		})
 	}
 }
 func TestWorkerRoundTripPersistsToolHistory(t *testing.T) {

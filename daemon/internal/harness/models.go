@@ -24,17 +24,18 @@ import (
 )
 
 type configuredModelStack struct {
-	EnableApplyPatch bool
-	ModelName        string
-	LLM              *adkbridge.Bridge
-	CompactionLLM    adkmodel.LLM
-	AuxiliaryLLM     adkmodel.LLM
-	MemoryLLM        adkmodel.LLM
-	SearchLLM        adkmodel.LLM
-	SubagentLLM      adkmodel.LLM
-	WebSearchModel   string
-	MaxOutputTokens  int32
-	Compaction       *compaction.Config
+	EnableApplyPatch   bool
+	ModelName          string
+	LLM                *adkbridge.Bridge
+	CompactionLLM      adkmodel.LLM
+	AuxiliaryLLM       adkmodel.LLM
+	MemoryLLM          adkmodel.LLM
+	SearchLLM          adkmodel.LLM
+	SubagentLLM        *adkbridge.Bridge
+	WebSearchModel     string
+	MaxOutputTokens    int32
+	Compaction         *compaction.Config
+	SubagentCompaction *compaction.Config
 }
 
 func buildModelStack(
@@ -81,8 +82,6 @@ func buildModelStack(
 		if modelCfg.OpenAIOAuth {
 			profile := openairesponses.OpenAIOAuthProfile()
 			openAICfg.Profile = &profile
-		} else if !modelCfg.EnableLocalCompaction {
-			openAICfg.CompactThreshold = modelCfg.CompactThreshold
 		}
 		value, err := openairesponses.New(openAICfg)
 		if err != nil {
@@ -221,6 +220,7 @@ func buildModelStack(
 	}
 	subagentLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
+		ContextEstimator: &contextusage.Estimator{},
 		// Gemini validates thought signatures on function calls during tool replay.
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: providerID == ProviderGemini},
 	}
@@ -229,14 +229,23 @@ func buildModelStack(
 		return configuredModelStack{}, err
 	}
 	mainLLM.ContextEstimator = &contextusage.Estimator{}
+	var subagentCompactionCfg *compaction.Config
 	if compactionCfg != nil {
 		mainLLM.CompactionThreshold = compactionCfg.TokenThreshold
+		summarizer, err := contextcompact.NewSummarizer(compactionSummarizerConfig(modelCfg, compactionLLM, logger, contextcompact.SubagentPromptTemplate))
+		if err != nil {
+			return configuredModelStack{}, err
+		}
+		subagentCompaction := *compactionCfg
+		subagentCompaction.Summarizer = summarizer
+		subagentCompactionCfg = &subagentCompaction
 	}
 	return configuredModelStack{
 		EnableApplyPatch: modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth,
 		ModelName:        modelName, LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
 		SearchLLM: searchLLM, SubagentLLM: subagentLLM, WebSearchModel: modelCfg.WebSearchModel,
 		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg, CompactionLLM: compactionLLM,
+		SubagentCompaction: subagentCompactionCfg,
 	}, nil
 }
 
@@ -267,11 +276,7 @@ func nativeCompactionConfig(modelCfg ModelConfig, compactionLLM adkmodel.LLM, lo
 	if retention <= 0 {
 		return nil, fmt.Errorf("context compaction EventRetentionSize must be at least 1")
 	}
-	// Clamp before multiplying so a large configured token budget cannot overflow.
-	maxTranscriptChars := int(min(max(modelCfg.MaxInputTokens, 100_000), 600_000)) * 2
-	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{
-		Model: compactionLLM, MaxTranscriptChars: maxTranscriptChars, Timeout: defaultCompactionTimeout, Logger: logger,
-	})
+	summarizer, err := contextcompact.NewSummarizer(compactionSummarizerConfig(modelCfg, compactionLLM, logger, contextcompact.DefaultPromptTemplate))
 	if err != nil {
 		return nil, err
 	}
@@ -280,6 +285,14 @@ func nativeCompactionConfig(modelCfg ModelConfig, compactionLLM adkmodel.LLM, lo
 		EventRetentionSize: retention,
 		Summarizer:         summarizer,
 	}, nil
+}
+
+func compactionSummarizerConfig(modelCfg ModelConfig, llm adkmodel.LLM, logger *slog.Logger, promptTemplate string) contextcompact.Config {
+	// Clamp before multiplying so a large configured token budget cannot overflow.
+	maxTranscriptChars := int(min(max(modelCfg.MaxInputTokens, 100_000), 600_000)) * 2
+	return contextcompact.Config{
+		Model: llm, MaxTranscriptChars: maxTranscriptChars, Timeout: defaultCompactionTimeout, Logger: logger, PromptTemplate: promptTemplate,
+	}
 }
 
 func newModelHTTPClient() (*http.Client, error) {

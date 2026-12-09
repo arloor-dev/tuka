@@ -389,8 +389,6 @@ pub struct ProviderView {
     pub max_input_tokens: i64,
     #[serde(default)]
     pub max_output_tokens: i32,
-    #[serde(default)]
-    pub server_compaction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

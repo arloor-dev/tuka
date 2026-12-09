@@ -532,8 +532,8 @@ func TestBridgeKeepsCachePrefixAndToolOrderStableAcrossCalls(t *testing.T) {
 	}
 }
 
-func TestBridgePersistsAndReplaysOpaqueProviderCompaction(t *testing.T) {
-	opaque := json.RawMessage(`{"id":"cmp_1","type":"compaction","encrypted_content":"ciphertext","created_by":"server"}`)
+func TestBridgePersistsAndReplaysOpaqueProviderReasoning(t *testing.T) {
+	opaque := json.RawMessage(`{"id":"rs_1","type":"reasoning","encrypted_content":"ciphertext"}`)
 	backend := &recordingBackend{events: []tukemodel.StreamEvent{
 		{Type: tukemodel.EventResponseStart, ResponseID: "resp-openai", Model: "gpt-test-2026"},
 		{Type: tukemodel.EventToolCallEnd, ToolCall: &tukemodel.ToolCall{
@@ -589,11 +589,11 @@ func TestBridgePersistsAndReplaysOpaqueProviderCompaction(t *testing.T) {
 	}
 }
 
-func TestBridgePreservesOpaqueOnlyCompactionWithoutVisibleText(t *testing.T) {
-	opaque := json.RawMessage(`{"id":"cmp_only","type":"compaction","encrypted_content":"ciphertext"}`)
+func TestBridgePreservesOpaqueReasoningWithoutVisibleText(t *testing.T) {
+	opaque := json.RawMessage(`{"id":"rs_only","type":"reasoning","encrypted_content":"ciphertext"}`)
 	backend := &recordingBackend{events: []tukemodel.StreamEvent{
-		{Type: tukemodel.EventResponseStart, ResponseID: "resp-compact-only"},
-		{Type: tukemodel.EventResponseDone, ResponseID: "resp-compact-only",
+		{Type: tukemodel.EventResponseStart, ResponseID: "resp-opaque-only"},
+		{Type: tukemodel.EventResponseDone, ResponseID: "resp-opaque-only",
 			Finish: &tukemodel.Finish{Reason: "stop"}, OpaqueItems: []json.RawMessage{opaque}},
 	}}
 	bridge := &Bridge{
@@ -603,7 +603,7 @@ func TestBridgePreservesOpaqueOnlyCompactionWithoutVisibleText(t *testing.T) {
 
 	var final *adkmodel.LLMResponse
 	for response, err := range bridge.GenerateContent(context.Background(), &adkmodel.LLMRequest{
-		Contents: []*genai.Content{genai.NewContentFromText("compact", genai.RoleUser)},
+		Contents: []*genai.Content{genai.NewContentFromText("reason", genai.RoleUser)},
 	}, false) {
 		if err != nil {
 			t.Fatal(err)
