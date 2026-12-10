@@ -190,9 +190,9 @@ npm run release:macos -- --dry-run
 
 也可直接在 GitHub Actions 页面手动触发 `Release macOS`（`workflow_dispatch`），默认仅构建并上传 Actions Artifact，勾选 `publish_release` 才会创建/更新 GitHub Release。可选填写 `release_notes`（Markdown），或预先设置仓库变量 `MACOS_RELEASE_NOTES`；自定义说明会插在安装包介绍之后、SHA-256 之前。
 
-可选 GitHub Repository Secrets（未配置时 CI 会使用临时自签证书完成构建）：
-- `MACOS_SIGN_P12_BASE64` / `MACOS_SIGN_P12_PASSWORD`（及可选 `MACOS_SIGN_IDENTITY`）：持久化签名证书（可导出本机 `Tuka Local Code Signing` `.p12` 以跨版本保留 TCC 权限，或配置 Apple `Developer ID Application` 证书）。
+可选 GitHub Repository Secrets（当前 self-hosted 发版**不再使用 P12**，直接用本机登录钥匙串里的 `Tuka Local Code Signing`，无需解锁独立钥匙串）：
 - `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD`：仅在使用 `Developer ID Application` 证书时自动执行 Apple Notarization 与 `stapler`。
+- 旧的 `MACOS_SIGN_P12_BASE64` / `MACOS_SIGN_P12_PASSWORD` 已不再读取，可从仓库 Secrets 里删掉。
 
 ---
 
