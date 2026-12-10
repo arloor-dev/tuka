@@ -24,7 +24,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -52,6 +51,7 @@ import com.anonymous.stocknative.nativeapp.ui.BannerTone
 import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.Card
 import com.anonymous.stocknative.nativeapp.ui.CardVariant
+import com.anonymous.stocknative.nativeapp.ui.LoadingSpinner
 import com.anonymous.stocknative.nativeapp.ui.NoticeBanner
 import com.anonymous.stocknative.nativeapp.ui.PageHorizontalPadding
 import com.anonymous.stocknative.nativeapp.ui.Primary
@@ -267,7 +267,7 @@ internal fun AskUserPanel(
             ) {
                 if (submitting) {
                     Box(modifier = Modifier.size(16.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(
+                        LoadingSpinner(
                             modifier = Modifier.size(14.dp),
                             strokeWidth = 2.dp,
                             color = MaterialTheme.colorScheme.onPrimary,

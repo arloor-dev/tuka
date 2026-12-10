@@ -32,7 +32,6 @@ import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -73,6 +72,7 @@ import com.anonymous.stocknative.nativeapp.ui.BannerTone
 import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.Card
 import com.anonymous.stocknative.nativeapp.ui.Danger
+import com.anonymous.stocknative.nativeapp.ui.LoadingSpinner
 import com.anonymous.stocknative.nativeapp.ui.NoticeBanner
 import com.anonymous.stocknative.nativeapp.ui.Primary
 import com.anonymous.stocknative.nativeapp.ui.PrimaryContainer
@@ -154,7 +154,7 @@ fun TukaTargetManagerSheet(
                     modifier = Modifier.testTag("tuka.target.refreshHealth"),
                 ) {
                     if (anyChecking) {
-                        CircularProgressIndicator(
+                        LoadingSpinner(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
                             color = Primary,
@@ -507,7 +507,7 @@ private fun TukaTargetEditorDialog(
                         modifier = Modifier.testTag("tuka.target.test"),
                     ) {
                         if (testing) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            LoadingSpinner(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(6.dp))
                         }
                         Text("测试连接")

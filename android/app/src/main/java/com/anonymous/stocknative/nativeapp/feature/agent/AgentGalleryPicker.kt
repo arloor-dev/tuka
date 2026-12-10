@@ -50,7 +50,6 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -101,6 +100,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.anonymous.stocknative.nativeapp.ui.LoadingSpinner
 import com.anonymous.stocknative.nativeapp.ui.Primary
 import com.anonymous.stocknative.nativeapp.ui.SpacingMd
 import com.anonymous.stocknative.nativeapp.ui.SpacingSm
@@ -322,7 +322,7 @@ internal fun AgentGalleryPicker(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center,
                         ) {
-                            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
+                            LoadingSpinner(modifier = Modifier.size(28.dp), strokeWidth = 2.dp)
                         }
                         visibleImages.isEmpty() -> Box(
                             modifier = Modifier.fillMaxSize().padding(SpacingMd),

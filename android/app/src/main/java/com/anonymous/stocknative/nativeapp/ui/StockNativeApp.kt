@@ -39,10 +39,13 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -50,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -95,6 +99,7 @@ import com.anonymous.stocknative.nativeapp.feature.stockmanager.StockManagerView
 import com.anonymous.stocknative.nativeapp.feature.stockrank.StockRankScreen
 import com.anonymous.stocknative.nativeapp.feature.stockrank.StockRankViewModel
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 private data class NavItem(
     val route: String,
@@ -206,6 +211,17 @@ fun StockNativeApp(container: AppContainer) {
     } else {
         Modifier.fillMaxWidth(0.84f)
     }
+    var drawerWidthPx by remember { mutableIntStateOf(0) }
+    val drawerVisible by remember(drawerState) {
+        derivedStateOf {
+            val offset = drawerState.currentOffset
+            val draggedIntoView = drawerWidthPx > 0 && offset.isFinite() && abs(offset) < drawerWidthPx - 0.5f
+            drawerState.isOpen ||
+                drawerState.targetValue != DrawerValue.Closed ||
+                drawerState.isAnimationRunning ||
+                draggedIntoView
+        }
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -214,12 +230,13 @@ fun StockNativeApp(container: AppContainer) {
             // 始终挂载 ModalDrawerSheet，保证未登录时也测量正确宽度（Closed 偏移为 -width），
             // 避免登录瞬间宽度从 0 突变为 84% 时抽屉偏移停留在 0f 而误弹出。
             ModalDrawerSheet(
-                modifier = drawerModifier,
+                modifier = drawerModifier.onSizeChanged { drawerWidthPx = it.width },
                 drawerContainerColor = Card,
                 drawerContentColor = TextPrimary,
             ) {
                 AgentDrawerSheetContent(
                     viewModel = agentViewModel,
+                    drawerVisible = drawerVisible,
                     onCloseDrawer = { scope.launch { drawerState.close() } },
                 )
             }

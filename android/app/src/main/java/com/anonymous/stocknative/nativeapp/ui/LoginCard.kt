@@ -11,7 +11,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -181,7 +180,7 @@ fun LoginCard(
                 onClick = ::submitLogin,
             ) {
                 if (authenticating) {
-                    CircularProgressIndicator(
+                    LoadingSpinner(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
                         color = LocalContentColor.current,

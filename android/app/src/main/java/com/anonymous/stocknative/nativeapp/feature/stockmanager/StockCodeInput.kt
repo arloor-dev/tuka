@@ -15,7 +15,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -32,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.anonymous.stocknative.nativeapp.core.model.StockSearchResult
 import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.CardCornerRadius
+import com.anonymous.stocknative.nativeapp.ui.LoadingSpinner
 import com.anonymous.stocknative.nativeapp.ui.MinTouchTargetSize
 import com.anonymous.stocknative.nativeapp.ui.SpacingMd
 import com.anonymous.stocknative.nativeapp.ui.SpacingXs
@@ -148,7 +148,7 @@ private fun StockCodeSuggestionStatus(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (loading) {
-            CircularProgressIndicator(
+            LoadingSpinner(
                 modifier = Modifier.size(18.dp),
                 strokeWidth = 2.dp,
             )

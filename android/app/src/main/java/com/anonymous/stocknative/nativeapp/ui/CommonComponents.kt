@@ -1,5 +1,8 @@
 package com.anonymous.stocknative.nativeapp.ui
 
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.withInfiniteAnimationFrameNanos
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -15,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -22,27 +26,34 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ProgressIndicatorDefaults
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LongState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -145,8 +156,146 @@ fun NoticeBanner(
     }
 }
 
+internal data class SpinnerArc(
+    val startAngle: Float,
+    val sweepAngle: Float,
+)
+
+private const val SPINNER_ROTATION_DURATION_MS = 1332L
+private const val SPINNER_ROTATIONS_PER_CYCLE = 5
+private const val SPINNER_START_ANGLE_OFFSET = -90f
+private const val SPINNER_BASE_ROTATION_ANGLE = 286f
+private const val SPINNER_JUMP_ROTATION_ANGLE = 290f
+private const val SPINNER_ROTATION_ANGLE_OFFSET =
+    (SPINNER_BASE_ROTATION_ANGLE + SPINNER_JUMP_ROTATION_ANGLE) % 360f
+private const val SPINNER_MIN_SWEEP_ANGLE = 24f
+private const val SPINNER_MAX_EXTRA_SWEEP_ANGLE = 270f
+private val SpinnerCircularEasing = CubicBezierEasing(0.4f, 0f, 0.2f, 1f)
+
+internal fun computeSpinnerArc(elapsedMillis: Long): SpinnerArc {
+    val safeElapsed = elapsedMillis.coerceAtLeast(0L)
+    val rotationIndex = ((safeElapsed / SPINNER_ROTATION_DURATION_MS) % SPINNER_ROTATIONS_PER_CYCLE).toInt()
+    val phase = (safeElapsed % SPINNER_ROTATION_DURATION_MS).toFloat() / SPINNER_ROTATION_DURATION_MS.toFloat()
+    val baseRotation = phase * SPINNER_BASE_ROTATION_ANGLE
+    val headAngle = if (phase < 0.5f) {
+        SpinnerCircularEasing.transform(phase * 2f) * SPINNER_JUMP_ROTATION_ANGLE
+    } else {
+        SPINNER_JUMP_ROTATION_ANGLE
+    }
+    val tailAngle = if (phase < 0.5f) {
+        0f
+    } else {
+        SpinnerCircularEasing.transform((phase - 0.5f) * 2f) * SPINNER_JUMP_ROTATION_ANGLE
+    }
+    val rawSweep = (headAngle - tailAngle).coerceAtLeast(0f)
+    val sweep = SPINNER_MIN_SWEEP_ANGLE +
+        rawSweep * (SPINNER_MAX_EXTRA_SWEEP_ANGLE / SPINNER_JUMP_ROTATION_ANGLE)
+    val rotationOffset = (rotationIndex * SPINNER_ROTATION_ANGLE_OFFSET) % 360f
+    val startAngle = SPINNER_START_ANGLE_OFFSET + rotationOffset + baseRotation + tailAngle
+    return SpinnerArc(startAngle = startAngle, sweepAngle = sweep)
+}
+
+internal fun computePulseAlpha(
+    elapsedMillis: Long,
+    durationMillis: Int,
+    delayMillis: Int = 0,
+    minAlpha: Float = 0.25f,
+    maxAlpha: Float = 1f,
+): Float {
+    if (durationMillis <= 0) return maxAlpha
+    val shifted = elapsedMillis - delayMillis.toLong()
+    if (shifted <= 0L) return minAlpha
+    val halfCycle = durationMillis.toLong()
+    val fullCycle = halfCycle * 2L
+    val inCycle = shifted % fullCycle
+    val fraction = if (inCycle <= halfCycle) {
+        inCycle.toFloat() / halfCycle.toFloat()
+    } else {
+        (fullCycle - inCycle).toFloat() / halfCycle.toFloat()
+    }
+    return minAlpha + (maxAlpha - minAlpha) * fraction
+}
+
+/**
+ * 基于 [withInfiniteAnimationFrameNanos] 的连续计时器（毫秒）。
+ *
+ * Material 3 的 `CircularProgressIndicator` 与 `rememberInfiniteTransition` 会响应系统
+ * `animator_duration_scale`：当设备在开发者选项、省电模式或无障碍设置中关闭系统动画（缩放为 0）时，
+ * `InfiniteTransition` 会直接执行 `skipToEnd()` 并挂起，导致转圈指示器退化为静止圆点。
+ * 使用帧回调直接驱动后，即使系统动画被关闭，进行中的状态仍能顺滑旋转，且应用退后台时会随帧时钟自动暂停。
+ */
 @Composable
-fun LoadingState(text: String) {
+fun rememberContinuousElapsedMillis(active: Boolean = true): LongState {
+    val elapsedMillis = remember { mutableLongStateOf(0L) }
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
+        val baseElapsed = elapsedMillis.longValue
+        val startNanos = withInfiniteAnimationFrameNanos { it }
+        while (true) {
+            withInfiniteAnimationFrameNanos { frameNanos ->
+                elapsedMillis.longValue =
+                    baseElapsed + ((frameNanos - startNanos) / 1_000_000L).coerceAtLeast(0L)
+            }
+        }
+    }
+    return elapsedMillis
+}
+
+@Composable
+fun LoadingSpinner(
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    strokeWidth: Dp = ProgressIndicatorDefaults.CircularStrokeWidth,
+    trackColor: Color = Color.Transparent,
+    strokeCap: StrokeCap = StrokeCap.Round,
+    animating: Boolean = true,
+) {
+    val elapsedMillis = rememberContinuousElapsedMillis(active = animating)
+    val stroke = with(LocalDensity.current) {
+        Stroke(width = strokeWidth.toPx(), cap = strokeCap)
+    }
+    Canvas(
+        modifier = modifier
+            .progressSemantics()
+            .size(40.dp),
+    ) {
+        val diameter = size.minDimension
+        if (diameter <= 0f) return@Canvas
+        val strokePx = stroke.width.coerceAtMost(diameter / 2f)
+        val arcSize = Size(diameter - strokePx, diameter - strokePx)
+        val topLeft = Offset(
+            x = (size.width - arcSize.width) / 2f,
+            y = (size.height - arcSize.height) / 2f,
+        )
+        if (trackColor != Color.Transparent) {
+            drawArc(
+                color = trackColor,
+                startAngle = 0f,
+                sweepAngle = 360f,
+                useCenter = false,
+                topLeft = topLeft,
+                size = arcSize,
+                style = stroke,
+            )
+        }
+        val arc = computeSpinnerArc(elapsedMillis.longValue)
+        drawArc(
+            color = color,
+            startAngle = arc.startAngle,
+            sweepAngle = arc.sweepAngle,
+            useCenter = false,
+            topLeft = topLeft,
+            size = arcSize,
+            style = stroke,
+        )
+    }
+}
+
+@Composable
+fun LoadingState(
+    text: String,
+    animating: Boolean = true,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -154,7 +303,7 @@ fun LoadingState(text: String) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(SpacingSm),
     ) {
-        CircularProgressIndicator()
+        LoadingSpinner(animating = animating)
         Text(text = text, color = TextMuted)
     }
 }

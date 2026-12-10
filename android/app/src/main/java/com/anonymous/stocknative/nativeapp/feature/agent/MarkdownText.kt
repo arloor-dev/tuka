@@ -20,12 +20,10 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -33,7 +31,6 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,13 +55,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
@@ -74,6 +74,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.ImageDimension
 import com.anonymous.stocknative.nativeapp.core.agent.TukaTarget
 import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.CardVariant
+import com.anonymous.stocknative.nativeapp.ui.LoadingSpinner
 import com.anonymous.stocknative.nativeapp.ui.LocalStockColors
 import com.anonymous.stocknative.nativeapp.ui.Primary
 import com.anonymous.stocknative.nativeapp.ui.TextPrimary
@@ -367,8 +368,10 @@ private fun MarkdownImageView(
         },
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(max = MARKDOWN_IMAGE_MAX_HEIGHT)
-            .then(aspectRatio?.let { Modifier.aspectRatio(it, matchHeightConstraintsFirst = false) } ?: Modifier)
+            .boundedAspectRatioHeight(
+                aspectRatio = aspectRatio,
+                maxHeight = MARKDOWN_IMAGE_MAX_HEIGHT,
+            )
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .border(width = 1.dp, color = MaterialTheme.colorScheme.outlineVariant, shape = shape)
@@ -392,6 +395,65 @@ private fun MarkdownImageView(
     )
 }
 
+internal fun computeClampedAspectHeightPx(
+    widthPx: Int,
+    aspectRatio: Float,
+    minHeightPx: Int,
+    maxHeightPx: Int,
+): Int {
+    val safeMin = minHeightPx.coerceAtLeast(0)
+    val safeMax = maxHeightPx.coerceAtLeast(safeMin)
+    if (widthPx <= 0 || !aspectRatio.isFinite() || aspectRatio <= 0f) {
+        return safeMin
+    }
+    val ideal = widthPx.toDouble() / aspectRatio.toDouble()
+    if (!ideal.isFinite() || ideal >= safeMax.toDouble()) return safeMax
+    if (ideal <= safeMin.toDouble()) return safeMin
+    return ideal.roundToInt().coerceIn(safeMin, safeMax)
+}
+
+/**
+ * 在父级给定宽度下按 [aspectRatio] 计算高度，并严格钳制在 [minHeight]..[maxHeight] 内，
+ * 避免 `fillMaxWidth().heightIn(...).aspectRatio(...)` 在长图场景下因宽高约束冲突
+ * 导致 `aspectRatio` 回退到无约束测量、绘制溢出并遮挡相邻元素。
+ */
+internal fun Modifier.boundedAspectRatioHeight(
+    aspectRatio: Float?,
+    minHeight: Dp = 0.dp,
+    maxHeight: Dp = Dp.Unspecified,
+): Modifier = this.layout { measurable, constraints ->
+    val minH = if (minHeight.isSpecified) minHeight.roundToPx().coerceAtLeast(0) else 0
+    val maxH = if (maxHeight.isSpecified) maxHeight.roundToPx().coerceAtLeast(minH) else Int.MAX_VALUE
+    val effectiveMinH = minH.coerceIn(constraints.minHeight, constraints.maxHeight)
+    val effectiveMaxH = maxH.coerceIn(effectiveMinH, constraints.maxHeight)
+
+    val childConstraints = if (
+        aspectRatio != null &&
+        aspectRatio.isFinite() &&
+        aspectRatio > 0f &&
+        constraints.hasBoundedWidth
+    ) {
+        val targetWidth = constraints.maxWidth
+        val targetHeight = computeClampedAspectHeightPx(
+            widthPx = targetWidth,
+            aspectRatio = aspectRatio,
+            minHeightPx = effectiveMinH,
+            maxHeightPx = effectiveMaxH,
+        )
+        Constraints.fixed(width = targetWidth, height = targetHeight)
+    } else {
+        constraints.copy(
+            minHeight = effectiveMinH,
+            maxHeight = effectiveMaxH,
+        )
+    }
+
+    val placeable = measurable.measure(childConstraints)
+    layout(placeable.width, placeable.height) {
+        placeable.placeRelative(0, 0)
+    }
+}
+
 @Composable
 internal fun DelayedAgentImageSpinner() {
     var visible by remember { mutableStateOf(false) }
@@ -400,7 +462,7 @@ internal fun DelayedAgentImageSpinner() {
         visible = true
     }
     if (visible) {
-        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+        LoadingSpinner(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
     }
 }
 

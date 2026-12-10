@@ -134,4 +134,57 @@ class SubagentSupportTest {
         assertEquals(1, dedupBlocks.size)
         assertEquals(1, dedupBlocks[0].images.size)
     }
+
+    @Test
+    fun clampedAspectHeightNeverExceedsMaxForTallScreenshots() {
+        // Long vertical full-page screenshot (e.g. 720x4800, ratio = 0.15) at 900px width
+        assertEquals(
+            660,
+            computeClampedAspectHeightPx(
+                widthPx = 900,
+                aspectRatio = 0.15f,
+                minHeightPx = 300,
+                maxHeightPx = 660,
+            ),
+        )
+        // Normal 16:9 screenshot keeps proportional height within [300, 660]
+        assertEquals(
+            506,
+            computeClampedAspectHeightPx(
+                widthPx = 900,
+                aspectRatio = 16f / 9f,
+                minHeightPx = 300,
+                maxHeightPx = 660,
+            ),
+        )
+        // Ultra-wide image respects minimum height
+        assertEquals(
+            300,
+            computeClampedAspectHeightPx(
+                widthPx = 900,
+                aspectRatio = 6f,
+                minHeightPx = 300,
+                maxHeightPx = 660,
+            ),
+        )
+        // Degenerate aspect ratios remain safe and never overflow
+        assertEquals(
+            660,
+            computeClampedAspectHeightPx(
+                widthPx = 900,
+                aspectRatio = 1e-20f,
+                minHeightPx = 300,
+                maxHeightPx = 660,
+            ),
+        )
+        assertEquals(
+            300,
+            computeClampedAspectHeightPx(
+                widthPx = 900,
+                aspectRatio = Float.NaN,
+                minHeightPx = 300,
+                maxHeightPx = 660,
+            ),
+        )
+    }
 }

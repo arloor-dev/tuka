@@ -36,7 +36,6 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -98,6 +97,7 @@ import com.anonymous.stocknative.nativeapp.ui.Card
 import com.anonymous.stocknative.nativeapp.ui.CardCornerRadius
 import com.anonymous.stocknative.nativeapp.ui.Danger
 import com.anonymous.stocknative.nativeapp.ui.DangerBorder
+import com.anonymous.stocknative.nativeapp.ui.LoadingSpinner
 import com.anonymous.stocknative.nativeapp.ui.NoticeBanner
 import com.anonymous.stocknative.nativeapp.ui.PageHorizontalPadding
 import com.anonymous.stocknative.nativeapp.ui.Primary
@@ -412,7 +412,7 @@ fun SettingsScreen(
                         onClick = { modelPickerOpen = true },
                         trailing = {
                             if (uiState.modelLoading || uiState.modelSaving) {
-                                CircularProgressIndicator(
+                                LoadingSpinner(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
                                 )
@@ -461,7 +461,7 @@ fun SettingsScreen(
                         },
                         trailing = {
                             if (uiState.feishuLoading || uiState.feishuUnbinding) {
-                                CircularProgressIndicator(
+                                LoadingSpinner(
                                     modifier = Modifier.size(16.dp),
                                     strokeWidth = 2.dp,
                                 )
@@ -560,7 +560,7 @@ fun SettingsScreen(
                             },
                             trailing = {
                                 if (uiState.checkingUpdate) {
-                                    CircularProgressIndicator(
+                                    LoadingSpinner(
                                         modifier = Modifier.size(16.dp),
                                         strokeWidth = 2.dp,
                                     )
@@ -1056,7 +1056,7 @@ private fun FeishuBindSheet(
                             .padding(vertical = SpacingXl),
                         horizontalArrangement = Arrangement.Center,
                     ) {
-                        CircularProgressIndicator(
+                        LoadingSpinner(
                             modifier = Modifier.size(22.dp),
                             strokeWidth = 2.dp,
                         )
@@ -1140,7 +1140,7 @@ private fun FeishuBindSheet(
                         border = BorderStroke(1.dp, DangerBorder),
                     ) {
                         if (unbinding) {
-                            CircularProgressIndicator(
+                            LoadingSpinner(
                                 modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
                                 color = Danger,

@@ -12,11 +12,6 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -104,7 +99,6 @@ import androidx.compose.material.pullrefresh.pullRefresh
 import androidx.compose.material.pullrefresh.rememberPullRefreshState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -217,6 +211,7 @@ import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.Card
 import com.anonymous.stocknative.nativeapp.ui.CardVariant
 import com.anonymous.stocknative.nativeapp.ui.Danger
+import com.anonymous.stocknative.nativeapp.ui.LoadingSpinner
 import com.anonymous.stocknative.nativeapp.ui.LoadingState
 import com.anonymous.stocknative.nativeapp.ui.LocalStockColors
 import com.anonymous.stocknative.nativeapp.ui.LoginCard
@@ -234,6 +229,8 @@ import com.anonymous.stocknative.nativeapp.ui.TextMuted
 import com.anonymous.stocknative.nativeapp.ui.TextPrimary
 import com.anonymous.stocknative.nativeapp.ui.TextSubtle
 import com.anonymous.stocknative.nativeapp.ui.agentModelIconTint
+import com.anonymous.stocknative.nativeapp.ui.computePulseAlpha
+import com.anonymous.stocknative.nativeapp.ui.rememberContinuousElapsedMillis
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -247,6 +244,7 @@ import java.io.File
 @Composable
 fun AgentDrawerSheetContent(
     viewModel: AgentViewModel,
+    drawerVisible: Boolean = true,
     onCloseDrawer: () -> Unit,
 ) {
     val uiState by viewModel.uiState.collectState()
@@ -257,6 +255,7 @@ fun AgentDrawerSheetContent(
 
     AgentSessionDrawer(
         uiState = uiState,
+        drawerVisible = drawerVisible,
         onNewChat = {
             viewModel.startNewConversation()
             onCloseDrawer()
@@ -636,6 +635,7 @@ private fun receivePastedImages(
 @Composable
 private fun AgentSessionDrawer(
     uiState: AgentUiState,
+    drawerVisible: Boolean,
     onNewChat: () -> Unit,
     onRefresh: () -> Unit,
     onRetryConnection: () -> Unit,
@@ -728,7 +728,7 @@ private fun AgentSessionDrawer(
         ) {
             when {
                 uiState.sessionsLoading && uiState.sessions.isEmpty() -> {
-                    LoadingState("正在加载会话...")
+                    LoadingState("正在加载会话...", animating = drawerVisible)
                 }
                 uiState.sessions.isEmpty() &&
                     (uiState.connectionState == TukaConnectionState.OFFLINE ||
@@ -790,6 +790,7 @@ private fun AgentSessionDrawer(
                                 session = session,
                                 active = session.id == uiState.activeSessionId,
                                 running = session.id in uiState.runningSessionIds,
+                                animateSpinner = drawerVisible,
                                 onClick = { onSelect(session.id) },
                                 onRename = { onRename(session) },
                                 onDelete = { onDelete(session) },
@@ -808,7 +809,11 @@ private fun AgentSessionDrawer(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     if (uiState.sessionsLoadingMore) {
-                                        CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                                        LoadingSpinner(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            animating = drawerVisible,
+                                        )
                                     } else {
                                         TextButton(onClick = onLoadMore) {
                                             Text("加载更多")
@@ -970,6 +975,7 @@ private fun SessionRow(
     session: ChatSession,
     active: Boolean,
     running: Boolean,
+    animateSpinner: Boolean,
     onClick: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
@@ -986,10 +992,11 @@ private fun SessionRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (running) {
-            CircularProgressIndicator(
+            LoadingSpinner(
                 modifier = Modifier.size(16.dp),
                 color = Primary,
                 strokeWidth = 2.dp,
+                animating = animateSpinner,
             )
         } else if (session.starred) {
             Icon(
@@ -1737,7 +1744,7 @@ private fun AgentChatContent(
 				verticalAlignment = Alignment.CenterVertically,
 				horizontalArrangement = Arrangement.spacedBy(SpacingSm),
 			) {
-				CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+				LoadingSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
 				Text("附件上传中，完成后即可发送", style = MaterialTheme.typography.labelSmall, color = TextSubtle)
 			}
 		}
@@ -2939,7 +2946,7 @@ private fun ActivityGroupItem(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (isActive) {
-                CircularProgressIndicator(
+                LoadingSpinner(
                     modifier = Modifier.size(13.dp),
                     color = Primary,
                     strokeWidth = 1.6.dp,
@@ -3589,7 +3596,7 @@ private fun HostedToolStatusPart(part: AgentPart) {
             color = TextSubtle,
         )
         if (!terminal) {
-            CircularProgressIndicator(
+            LoadingSpinner(
                 modifier = Modifier.size(12.dp),
                 color = accent,
                 strokeWidth = 1.5.dp,
@@ -3668,7 +3675,7 @@ private fun CompactionStatusItem(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 when {
-                    isCompacting -> CircularProgressIndicator(
+                    isCompacting -> LoadingSpinner(
                         modifier = Modifier.size(12.dp),
                         color = accent,
                         strokeWidth = 1.5.dp,
@@ -3827,7 +3834,7 @@ private fun CompactToolCallStepRow(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             when {
-                inProgress -> CircularProgressIndicator(
+                inProgress -> LoadingSpinner(
                     modifier = Modifier.size(12.dp),
                     color = Primary,
                     strokeWidth = 1.5.dp,
@@ -4075,22 +4082,21 @@ private fun UsageMetricsRow(
 
 @Composable
 private fun TypingIndicator() {
-    val transition = rememberInfiniteTransition(label = "typing")
+    val elapsedMillis = rememberContinuousElapsedMillis()
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         repeat(3) { index ->
-            val alpha by transition.animateFloat(
-                initialValue = 0.25f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 600, delayMillis = index * 200),
-                    repeatMode = RepeatMode.Reverse,
-                ),
-                label = "dot-$index",
-            )
             Box(
                 modifier = Modifier
                     .size(6.dp)
-                    .alpha(alpha)
+                    .graphicsLayer {
+                        alpha = computePulseAlpha(
+                            elapsedMillis = elapsedMillis.longValue,
+                            durationMillis = 600,
+                            delayMillis = index * 200,
+                            minAlpha = 0.25f,
+                            maxAlpha = 1f,
+                        )
+                    }
                     .background(TextSubtle, CircleShape),
             )
         }
@@ -4099,20 +4105,18 @@ private fun TypingIndicator() {
 
 @Composable
 private fun LiveDot() {
-    val transition = rememberInfiniteTransition(label = "live-dot")
-    val alpha by transition.animateFloat(
-        initialValue = 0.3f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "live-dot-alpha",
-    )
+    val elapsedMillis = rememberContinuousElapsedMillis()
     Box(
         modifier = Modifier
             .size(6.dp)
-            .alpha(alpha)
+            .graphicsLayer {
+                alpha = computePulseAlpha(
+                    elapsedMillis = elapsedMillis.longValue,
+                    durationMillis = 700,
+                    minAlpha = 0.3f,
+                    maxAlpha = 1f,
+                )
+            }
             .background(Primary, CircleShape),
     )
 }

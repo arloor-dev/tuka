@@ -12,11 +12,9 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,7 +34,6 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,6 +71,7 @@ import com.anonymous.stocknative.nativeapp.ui.Border
 import com.anonymous.stocknative.nativeapp.ui.Card
 import com.anonymous.stocknative.nativeapp.ui.CardVariant
 import com.anonymous.stocknative.nativeapp.ui.Danger
+import com.anonymous.stocknative.nativeapp.ui.LoadingSpinner
 import com.anonymous.stocknative.nativeapp.ui.LocalStockColors
 import com.anonymous.stocknative.nativeapp.ui.Primary
 import com.anonymous.stocknative.nativeapp.ui.PrimaryContainer
@@ -677,7 +675,7 @@ private fun SubagentStatusPill(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         when (status) {
-            SubagentStatus.RUNNING -> CircularProgressIndicator(
+            SubagentStatus.RUNNING -> LoadingSpinner(
                 modifier = Modifier.size(10.dp),
                 strokeWidth = 1.5.dp,
                 color = tint,
@@ -1204,12 +1202,15 @@ private fun SubagentScreenshotThumbnail(
         contentDescription = contentDescription,
         contentScale = ContentScale.Fit,
         onIntrinsicAspectRatio = { ratio ->
-            aspectRatio = ratio.coerceIn(0.45f, 3.2f)
+            aspectRatio = ratio.takeIf { it.isFinite() && it > 0f }
         },
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 100.dp, max = 220.dp)
-            .then(aspectRatio?.let { Modifier.aspectRatio(it, matchHeightConstraintsFirst = false) } ?: Modifier)
+            .boundedAspectRatioHeight(
+                aspectRatio = aspectRatio,
+                minHeight = 100.dp,
+                maxHeight = 220.dp,
+            )
             .clip(shape)
             .background(CardVariant)
             .border(1.dp, Border, shape)
