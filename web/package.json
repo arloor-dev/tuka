@@ -2,6 +2,9 @@
   "name": "tuka-web",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
   "scripts": {
     "build": "react-router build",
     "dev": "react-router dev --host 0.0.0.0",
@@ -11,34 +14,39 @@
   },
   "dependencies": {
     "@heroicons/react": "^2.2.0",
-    "@react-router/node": "^7.5.3",
-    "@react-router/serve": "^7.5.3",
+    "@react-router/node": "^7.18.7",
+    "@react-router/serve": "^7.18.7",
     "@types/bcrypt": "^5.0.2",
     "bcrypt": "^6.0.0",
     "date-fns": "^4.1.0",
     "date-fns-tz": "^3.2.0",
     "dotenv": "^17.2.0",
     "isbot": "^5.1.27",
-    "mermaid": "^11.16.1",
-    "mysql2": "^3.14.1",
+    "mermaid": "^11.17.2",
+    "mysql2": "^3.26.5",
     "react": "^19.1.0",
     "react-day-picker": "^9.7.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",
-    "react-router": "^7.5.3",
+    "react-router": "^7.18.7",
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
-    "@react-router/dev": "^7.5.3",
+    "@react-router/dev": "^7.18.7",
     "@tailwindcss/vite": "^4.1.4",
-    "@types/node": "^20",
+    "@types/node": "^26",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "tailwindcss": "^4.1.4",
     "tsx": "^4.20.3",
     "typescript": "^5.8.3",
-    "vite": "^6.3.3",
+    "vite": "^6.4.6",
     "vite-plugin-devtools-json": "^0.1.0",
     "vite-tsconfig-paths": "^5.1.4"
+  },
+  "allowScripts": {
+    "bcrypt@6.0.0": true,
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true
   }
 }

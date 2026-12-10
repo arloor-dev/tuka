@@ -1,27 +1,27 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:22.23.4-alpine AS development-dependencies-env
+FROM node:26.15.0-alpine AS development-dependencies-env
 
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=tuka-web-npm,target=/root/.npm \
     npm ci
 
-FROM node:22.23.4-alpine AS production-dependencies-env
+FROM node:26.15.0-alpine AS production-dependencies-env
 
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=tuka-web-npm,target=/root/.npm \
     npm ci --omit=dev
 
-FROM node:22.23.4-alpine AS build-env
+FROM node:26.15.0-alpine AS build-env
 
 WORKDIR /app
 COPY --from=development-dependencies-env /app/node_modules ./node_modules
 COPY . .
 RUN npm run build
 
-FROM node:22.23.4-alpine AS runtime
+FROM node:26.15.0-alpine AS runtime
 
 WORKDIR /app
 ENV TZ=Asia/Shanghai \

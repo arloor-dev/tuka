@@ -43,6 +43,7 @@ Web 路由注册在 `app/routes.ts`，当前服务端接口包括：
 
 - React Router 7（含服务端能力）
 - React 19
+- Node.js 26
 - MySQL（`mysql2`）
 - Tailwind CSS（Web UI）
 

@@ -6,6 +6,8 @@ MySQL 若要求 SSL，用 `.env` 里的 `DB_SSL_MODE`，说明见 [MYSQL_SSL_CON
 
 ## 本地开发
 
+需要 Node.js 26+。
+
 ```bash
 cd web
 npm install

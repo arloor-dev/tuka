@@ -835,7 +835,6 @@ export function SkillsManager({ skills, loadError }: SkillsManagerProps) {
                     ref={folderInputRef}
                     type="file"
                     className="hidden"
-                    // @ts-expect-error 非标准属性，Chromium/Firefox/Safari 均支持
                     webkitdirectory=""
                     multiple
                     disabled={busy}

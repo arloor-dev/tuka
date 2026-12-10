@@ -54,7 +54,7 @@ export async function uploadAgentMedia(
   const body = new FormData();
   body.append(
     "file",
-    new Blob([media.bytes], { type: media.mimeType }),
+    new Blob([Buffer.from(media.bytes)], { type: media.mimeType }),
     media.name
   );
   const response = await fetch(new URL("v1/media", baseURL), {
