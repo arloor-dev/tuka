@@ -471,12 +471,29 @@ fn render_section_card_with_header(
     if let Some(badge) = badge {
         header_row = header_row.child(badge);
     }
-    v_flex()
+    let has_subtitle = !subtitle.is_empty();
+    let mut header = v_flex()
+        .when(has_subtitle, |el| el.pb_3())
+        .when(!has_subtitle, |el| el.pb_2p5())
+        .border_b_1()
+        .border_color(theme.border.opacity(0.7))
+        .gap_1()
+        .child(header_row);
+    if has_subtitle {
+        header = header.child(
+            a11y_label(
+                named_id(format!("settings-card:{id}:subtitle")),
+                subtitle.to_string(),
+            )
+            .text_size(typography::SETTINGS_LABEL)
+            .text_color(theme.muted_foreground),
+        );
+    }
+    let mut card = v_flex()
         .id(named_id(format!("settings-card:{id}")))
         .accessibility_id(format!("tuka.settings.{id}"))
         .role(Role::Region)
         .aria_label(title.to_string())
-        .aria_description(subtitle.to_string())
         .w_full()
         .rounded(px(14.))
         .border_1()
@@ -484,23 +501,11 @@ fn render_section_card_with_header(
         .bg(theme.popover)
         .shadow_xs()
         .p_5()
-        .gap_4()
-        .child(
-            v_flex()
-                .pb_3()
-                .border_b_1()
-                .border_color(theme.border.opacity(0.7))
-                .gap_1()
-                .child(header_row)
-                .child(
-                    a11y_label(
-                        named_id(format!("settings-card:{id}:subtitle")),
-                        subtitle.to_string(),
-                    )
-                    .text_size(typography::SETTINGS_LABEL)
-                    .text_color(theme.muted_foreground),
-                ),
-        )
+        .gap_4();
+    if has_subtitle {
+        card = card.aria_description(subtitle.to_string());
+    }
+    card.child(header)
 }
 
 fn render_config_badge(configured: bool, text: &str, cx: &App) -> AnyElement {
@@ -3885,7 +3890,12 @@ pub fn render_macos_permissions_content<T: 'static>(
     id_prefix: &'static str,
     status: &crate::macos_permissions::MacOsPermissionStatus,
     highlight_restart: bool,
-    on_open_settings: fn(&mut T, crate::macos_permissions::PermissionPane, &mut Context<T>),
+    on_open_settings: fn(
+        &mut T,
+        crate::macos_permissions::PermissionPane,
+        &mut Window,
+        &mut Context<T>,
+    ),
     on_refresh: fn(&mut T, &mut Context<T>),
     on_reset: fn(&mut T, &mut Context<T>),
     on_relaunch: fn(&mut T, &mut Window, &mut Context<T>),
@@ -3894,22 +3904,19 @@ pub fn render_macos_permissions_content<T: 'static>(
     use crate::macos_permissions::PermissionPane;
 
     let theme = cx.theme();
-    let muted = theme.muted_foreground;
-    let mut content = v_flex().gap_3();
-    for (pane, key, granted, title, detail) in [
+    let mut content = v_flex().gap_1();
+    for (pane, key, granted, title) in [
         (
             PermissionPane::Accessibility,
             "accessibility",
             status.accessibility,
-            "辅助功能（Accessibility）",
-            "用于读取窗口控件树与后台点击/输入",
+            "辅助功能",
         ),
         (
             PermissionPane::ScreenRecording,
             "screen-recording",
             status.screen_recording,
-            "屏幕录制（Screen Recording）",
-            "用于后台捕获应用窗口截图（macOS 授权后通常需重启 Tuka 生效）",
+            "屏幕录制",
         ),
     ] {
         let color = if granted {
@@ -3918,72 +3925,72 @@ pub fn render_macos_permissions_content<T: 'static>(
             theme.warning
         };
         content = content.child(
-            v_flex()
-                .gap_2()
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .py_1p5()
                 .border_b_1()
-                .border_color(theme.border)
-                .pb_3()
+                .border_color(theme.border.opacity(0.6))
                 .child(
                     h_flex()
-                        .flex_wrap()
+                        .items_center()
                         .gap_2()
-                        .child(div().font_semibold().child(title))
+                        .min_w_0()
+                        .child(div().text_sm().font_medium().child(title))
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_prefix}-{key}")))
                                 .role(Role::Status)
                                 .rounded_full()
                                 .px_2()
+                                .py_0p5()
                                 .text_xs()
                                 .bg(color.opacity(0.12))
                                 .text_color(color)
                                 .child(if granted { "已授权" } else { "未授权" }),
                         ),
                 )
-                .child(div().text_sm().text_color(muted).child(detail))
                 .child(
-                    h_flex().child(
-                        Button::new(SharedString::from(format!("{id_prefix}-{key}-settings")))
-                            .small()
-                            .when(granted, |button| button.secondary())
-                            .when(!granted, |button| button.primary())
-                            .label("打开设置")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                on_open_settings(this, pane, cx);
-                            })),
-                    ),
+                    Button::new(SharedString::from(format!("{id_prefix}-{key}-settings")))
+                        .small()
+                        .when(granted, |button| button.secondary())
+                        .when(!granted, |button| button.primary())
+                        .label("打开设置")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_open_settings(this, pane, window, cx);
+                        })),
                 ),
         );
     }
 
-    content
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-refresh")))
-                        .small()
-                        .secondary()
-                        .label("重新检测")
-                        .on_click(cx.listener(move |this, _, _, cx| on_refresh(this, cx))),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-reset")))
-                        .small()
-                        .secondary()
-                        .label("重置旧权限记录")
-                        .on_click(cx.listener(move |this, _, _, cx| on_reset(this, cx))),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-relaunch")))
-                        .small()
-                        .label("重启 Tuka 生效")
-                        .when(highlight_restart, |button| button.primary())
-                        .on_click(cx.listener(move |this, _, window, cx| on_relaunch(this, window, cx))),
-                ),
-        )
-        .child(div().text_xs().text_color(muted).child(
-            "点击「打开设置」后，系统设置窗口下方会浮现一条 Tuka.app 拖拽横条，按住横条直接拖入列表即可。若开关已开但仍报无权限，请先点「重置旧权限记录」再重新拖入并重启 Tuka。",
-        ))
+    content.child(
+        h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .pt_2()
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-refresh")))
+                    .small()
+                    .secondary()
+                    .label("重新检测")
+                    .on_click(cx.listener(move |this, _, _, cx| on_refresh(this, cx))),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-reset")))
+                    .small()
+                    .secondary()
+                    .label("撤销授权")
+                    .on_click(cx.listener(move |this, _, _, cx| on_reset(this, cx))),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-macos-permissions-relaunch")))
+                    .small()
+                    .label("重启 Tuka 生效")
+                    .when(highlight_restart, |button| button.primary())
+                    .on_click(cx.listener(move |this, _, window, cx| on_relaunch(this, window, cx))),
+            ),
+    )
 }
