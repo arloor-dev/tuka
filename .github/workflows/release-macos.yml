@@ -26,8 +26,9 @@ concurrency:
 jobs:
   build-and-release-macos:
     name: Build macOS (arm64)
-    runs-on: macos-15
-    timeout-minutes: 45
+    # Temporary: local self-hosted Mac. Restore macos-15 or disable this workflow after the run.
+    runs-on: [self-hosted, tuka-local-macos]
+    timeout-minutes: 90
 
     steps:
       - name: Checkout repository
@@ -151,6 +152,7 @@ jobs:
               EXISTING_KEYCHAINS+=("$kc")
             fi
           done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+          printf '%s\n' "${EXISTING_KEYCHAINS[@]}" > "${RUNNER_TEMP}/tuka-original-keychains.txt"
           security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
 
           P12_PATH="${RUNNER_TEMP}/tuka-sign.p12"
@@ -382,8 +384,21 @@ jobs:
         env:
           KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain_path }}
         run: |
+          ORIGINAL_LIST="${RUNNER_TEMP}/tuka-original-keychains.txt"
           if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || rm -f "$KEYCHAIN_PATH"
+          fi
+          if [ -f "$ORIGINAL_LIST" ]; then
+            RESTORE_KEYCHAINS=()
+            while IFS= read -r kc; do
+              if [ -n "$kc" ]; then
+                RESTORE_KEYCHAINS+=("$kc")
+              fi
+            done < "$ORIGINAL_LIST"
+            if [ "${#RESTORE_KEYCHAINS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${RESTORE_KEYCHAINS[@]}"
+            fi
+            rm -f "$ORIGINAL_LIST"
           fi
           rm -f "${RUNNER_TEMP}/tuka-sign.p12"
           rm -rf "${RUNNER_TEMP}/ci-cert"

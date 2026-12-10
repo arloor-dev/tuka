@@ -123,11 +123,11 @@ npm run release:apk -- --bump-version patch   # 或 minor / major
 
 ### 3.5 Desktop 桌面端打包与发布（`desktop/`）
 
-macOS 与 Windows 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml) 里的桌面版本号，但发布动作按平台分开。当前版本是 `0.1.8`，已有标签 `macos-v0.1.8`，还没有 `Windows-v0.1.8`。
+macOS 与 Windows 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml) 里的桌面版本号，但发布动作按平台分开。当前版本是 `0.1.9`，已有标签 `Windows-v0.1.9` 和 `macos-v0.1.8`。
 
 | 平台 | Git 标签 | 如何发布 |
 | --- | --- | --- |
-| macOS | `macos-vX.Y.Z` | 本地脚本推送标签。自动构建工作流当前已禁用 |
+| macOS | `macos-vX.Y.Z` | 推送标签触发 GitHub Actions；当前临时跑在本机 self-hosted runner（`tuka-local-macos`） |
 | Windows | `Windows-vX.Y.Z` | 仅在 Windows 本机手动执行，不使用 GitHub Actions |
 
 不带 `--bump` 时，只给**当前版本**补打本平台还没有的标签，不改版本号。因此可以先发 Mac、以后再发同一个版本的 Windows，或反过来。`--bump` 才会把共享版本号往后推；如果另一平台还没发过当前版本，脚本会警告，避免把那个版本号跳过去。
@@ -171,11 +171,11 @@ npm run release:windows -- --dry-run
 4. 版本有变化时提交 `chore(windows): release Windows-vX.Y.Z`，创建 annotated tag 并推送到 `origin`；
 5. 调用 `gh release create` 上传安装包。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；带 `-` 的版本号标记为 prerelease。
 
-#### macOS GitHub Actions 自动发布（已禁用）
+#### macOS GitHub Actions 自动发布（临时启用，本机 self-hosted）
 
-发布工作流保存在 [`.github/workflows/release-macos.yml.disabled`](../.github/workflows/release-macos.yml.disabled)。禁用期间，推送 `macos-v*` 标签不会触发该工作流，也不能在 Actions 页面手动运行。请使用上面的本地打包命令，不要运行 `npm run release:macos` 推送发布标签。
+发布工作流为 [`.github/workflows/release-macos.yml`](../.github/workflows/release-macos.yml)，`runs-on` 当前为 `[self-hosted, tuka-local-macos]`。推送 `macos-v*` 标签或在 Actions 页面手动运行前，需要本机已注册并在线的 GitHub Actions runner。
 
-如需恢复自动发布，先将文件名改回 `release-macos.yml` 并将变更合入默认分支，再在仓库根目录执行：
+在仓库根目录执行：
 
 ```bash
 # 首次发布（直接基于 desktop/Cargo.toml 当前版本打 macos-v<version> 并推送触发 CI）
