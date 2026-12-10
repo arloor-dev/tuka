@@ -683,6 +683,11 @@ fn main() {
         None
     };
 
+    // First-install Gatekeeper: after the user has allowed this launch (仍要打开 /
+    // 右键打开), strip quarantine before spawning bundled helpers such as tukad.
+    #[cfg(target_os = "macos")]
+    updater::maybe_clear_running_macos_app_quarantine();
+
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

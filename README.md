@@ -250,6 +250,12 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
   open /Applications/Tuka.app
   ```
 
+  从 [GitHub Releases](https://github.com/arloor/tuka/releases) 下载 `.dmg` / `.zip` 时，将 `Tuka.app` 拖入 `/Applications` 即可。当前构建使用本地自签证书、未经 Apple 公证：首次打开若被 Gatekeeper 拦截，请在弹窗点「完成」后前往「系统设置 → 隐私与安全性」点「仍要打开」（旧版 macOS 也可在访达中右键 `Tuka.app` 选择「打开」）。成功启动后 Tuka 会自动清除隔离属性，之后可直接双击；应用内点击「立即重启并安装」时也会自动清理，失败则回滚。若仍无法打开，再在终端执行：
+
+  ```bash
+  xattr -dr com.apple.quarantine /Applications/Tuka.app
+  ```
+
 - **Windows**：自动内置固定版本 `rg.exe`、经 SHA-256 校验的原生 `agent-browser.exe`、`tukad.exe` 与 `win-ctl.exe`，并在打包前执行无外部 PATH 的回归检查：
 
   ```powershell

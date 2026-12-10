@@ -279,7 +279,7 @@ jobs:
             echo "- \`${ZIP_NAME}\`：免挂载压缩包，解压后可将 \`Tuka.app\` 移至 \`/Applications\`。"
             echo ""
             if [ "$NOTARIZED" != "true" ]; then
-              echo "> **签名提示**：当前构建未经过 Apple 公证（签名模式：\`${SIGNING_MODE}\`）。首次打开若被 macOS Gatekeeper 拦截，请在终端执行："
+              echo "> **签名提示**：当前构建未经过 Apple 公证（签名模式：\`${SIGNING_MODE}\`）。首次打开若被 macOS Gatekeeper 拦截，请在弹窗点「完成」后前往「系统设置 → 隐私与安全性」点「仍要打开」（旧版 macOS 也可在访达中右键 \`Tuka.app\` 选择「打开」）。成功启动后 Tuka 会自动清除隔离属性，之后可直接双击。若仍无法打开，再在终端执行："
               echo "> \`\`\`bash"
               echo "> xattr -dr com.apple.quarantine /Applications/Tuka.app"
               echo "> \`\`\`"

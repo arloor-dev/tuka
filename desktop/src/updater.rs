@@ -1310,6 +1310,11 @@ pub(crate) fn detect_install_target_from_exe(
         }
         PlatformKind::MacOsArm64 | PlatformKind::MacOsX64 => {
             if let Some(app_bundle) = find_enclosing_macos_app_bundle(exe_path) {
+                if is_translocated_macos_app_bundle(&app_bundle) {
+                    return InstallTarget::Unsupported {
+                        reason: "当前正从 macOS 临时隔离路径运行，请先将 Tuka.app 移入「应用程序」目录后再重新打开。".to_string(),
+                    };
+                }
                 InstallTarget::MacAppBundle {
                     app_bundle,
                     exe_path: exe_path.to_path_buf(),
@@ -1626,6 +1631,137 @@ fn macos_quarantine_fix_command_for_target(
     Some(format_macos_quarantine_fix_command(bundle))
 }
 
+fn is_translocated_macos_app_bundle(app_bundle: &Path) -> bool {
+    app_bundle
+        .components()
+        .any(|component| component.as_os_str() == "AppTranslocation")
+}
+
+/// Best-effort: if this process is running from `Tuka.app` and Gatekeeper stamped
+/// `com.apple.quarantine` on it, strip the xattr so later double-clicks work.
+///
+/// This cannot bypass the first Gatekeeper prompt (the app must already be allowed
+/// to launch), but it covers first install after 「仍要打开 / 右键打开」 without
+/// requiring the user to run `xattr` in Terminal.
+#[cfg(target_os = "macos")]
+pub fn maybe_clear_running_macos_app_quarantine() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(app_bundle) = find_enclosing_macos_app_bundle(&exe) else {
+        return;
+    };
+    if clear_macos_app_quarantine_if_needed(&app_bundle) {
+        let _ = std::thread::Builder::new()
+            .name("tuka-macos-lsregister".into())
+            .spawn(move || refresh_macos_app_bundle(&app_bundle));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_path_has_quarantine(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn getxattr(
+            path: *const std::ffi::c_char,
+            name: *const std::ffi::c_char,
+            value: *mut std::ffi::c_void,
+            size: usize,
+            position: u32,
+            options: std::ffi::c_int,
+        ) -> isize;
+    }
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: Both strings are NUL-terminated and a null buffer queries the size.
+    unsafe {
+        getxattr(
+            c_path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        ) >= 0
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_bundle_has_quarantine(app_bundle: &Path) -> bool {
+    macos_path_has_quarantine(app_bundle)
+        || [
+            "Contents/MacOS/tuka",
+            "Contents/MacOS/tukad",
+            "Contents/MacOS/agent-browser",
+            "Contents/MacOS/rg",
+            "Contents/Helpers/mac-ctl",
+        ]
+        .into_iter()
+        .any(|path| macos_path_has_quarantine(&app_bundle.join(path)))
+}
+
+#[cfg(target_os = "macos")]
+fn clear_macos_quarantine_xattr(path: &Path) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "macos")]
+fn refresh_macos_app_bundle(app_bundle: &Path) {
+    use std::process::{Command, Stdio};
+    const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    let _ = Command::new("/usr/bin/touch")
+        .arg(app_bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new(LSREGISTER)
+        .arg("-f")
+        .arg(app_bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "macos")]
+fn clear_macos_app_quarantine_if_needed(app_bundle: &Path) -> bool {
+    if is_translocated_macos_app_bundle(app_bundle) {
+        tracing::info!(
+            path = %app_bundle.display(),
+            "skipping quarantine clear for translocated macOS app bundle"
+        );
+        return false;
+    }
+    if !macos_app_bundle_has_quarantine(app_bundle) {
+        return false;
+    }
+    if !clear_macos_quarantine_xattr(app_bundle) {
+        tracing::warn!(
+            path = %app_bundle.display(),
+            "failed to clear com.apple.quarantine from macOS app bundle"
+        );
+        return false;
+    }
+    tracing::info!(
+        path = %app_bundle.display(),
+        "cleared com.apple.quarantine from running macOS app bundle"
+    );
+    true
+}
+
 fn shell_quote_posix_if_needed(raw: &str) -> String {
     if !raw.is_empty()
         && raw
@@ -1786,14 +1922,7 @@ fn spawn_macos_installer(
         .ok_or_else(|| anyhow!("更新包中未找到有效的 Tuka.app 应用包"))?;
 
     // Best-effort clear quarantine xattr on the freshly extracted app bundle.
-    let _ = Command::new("/usr/bin/xattr")
-        .arg("-dr")
-        .arg("com.apple.quarantine")
-        .arg(&staged_app)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = clear_macos_quarantine_xattr(&staged_app);
 
     let script_path = updates_dir.join("apply-update.sh");
     let error_marker = updates_dir.join(ERROR_MARKER_FILENAME);
@@ -2514,6 +2643,94 @@ mod tests {
             ),
             Some("xattr -dr com.apple.quarantine /Users/test/Applications/Tuka.app".into())
         );
+    }
+
+    #[test]
+    fn skips_translocated_macos_app_bundles() {
+        assert!(is_translocated_macos_app_bundle(Path::new(
+            "/private/var/folders/ab/cd/T/AppTranslocation/ABCDEF/d/Tuka.app"
+        )));
+        assert!(!is_translocated_macos_app_bundle(Path::new(
+            "/Applications/Tuka.app"
+        )));
+        assert!(!is_translocated_macos_app_bundle(Path::new(
+            "/Users/me/Applications/Tuka.app"
+        )));
+    }
+
+    #[test]
+    fn rejects_translocated_macos_install_target() {
+        let temp = unique_temp_dir("tuka-translocated-bundle");
+        let app = temp.join("AppTranslocation/ABCDEF/d/Tuka.app");
+        let exe = app.join("Contents/MacOS/tuka");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        std::fs::write(&exe, b"bin").unwrap();
+
+        let platform = PlatformKind::MacOsArm64;
+        let target = detect_install_target_from_exe(&exe, platform, false);
+        assert_eq!(
+            target,
+            InstallTarget::Unsupported {
+                reason: "当前正从 macOS 临时隔离路径运行，请先将 Tuka.app 移入「应用程序」目录后再重新打开。".to_string(),
+            }
+        );
+        assert_eq!(
+            macos_quarantine_fix_command_for_target(platform, &target).as_deref(),
+            Some("xattr -dr com.apple.quarantine /Applications/Tuka.app")
+        );
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clears_quarantine_xattr_on_installed_app_bundle() {
+        use std::process::Command;
+
+        let translocated =
+            Path::new("/private/var/folders/ab/cd/T/AppTranslocation/ABCDEF/d/Tuka.app");
+        assert!(!clear_macos_app_quarantine_if_needed(translocated));
+
+        let temp = unique_temp_dir("tuka-quarantine-clear");
+        let app = temp.join("Tuka.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), b"<plist/>").unwrap();
+
+        let stamp_quarantine = |path: &Path| {
+            let stamped = Command::new("/usr/bin/xattr")
+                .args([
+                    "-w",
+                    "com.apple.quarantine",
+                    "0081;0;Safari;00000000-0000-0000-0000-000000000000",
+                ])
+                .arg(path)
+                .status()
+                .expect("stamp quarantine xattr");
+            assert!(stamped.success());
+        };
+        stamp_quarantine(&app);
+        assert!(macos_path_has_quarantine(&app));
+        assert!(clear_macos_app_quarantine_if_needed(&app));
+        assert!(!macos_path_has_quarantine(&app));
+        assert!(!clear_macos_app_quarantine_if_needed(&app));
+
+        let tukad = app.join("Contents/MacOS/tukad");
+        let mac_ctl = app.join("Contents/Helpers/mac-ctl");
+        std::fs::create_dir_all(mac_ctl.parent().unwrap()).unwrap();
+        for path in [&tukad, &mac_ctl] {
+            std::fs::write(path, b"bin").unwrap();
+            stamp_quarantine(path);
+            assert!(macos_path_has_quarantine(path));
+        }
+        assert!(!macos_path_has_quarantine(&app));
+        assert!(macos_app_bundle_has_quarantine(&app));
+        assert!(clear_macos_app_quarantine_if_needed(&app));
+        assert!(!macos_path_has_quarantine(&tukad));
+        assert!(!macos_path_has_quarantine(&mac_ctl));
+        assert!(!clear_macos_app_quarantine_if_needed(&app));
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[cfg(target_os = "macos")]

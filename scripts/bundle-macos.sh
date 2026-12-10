@@ -367,6 +367,8 @@ if [ "$HARDENED_RUNTIME" -eq 1 ]; then
   CODESIGN_ARGS+=(--options runtime --timestamp)
 fi
 
+/usr/bin/xattr -dr com.apple.quarantine "$APP_DIR" >/dev/null 2>&1 || true
+
 echo "Signing $APP_DIR (version $APP_VERSION / build $APP_BUILD_NUMBER) with identity: $SIGN_IDENTITY"
 for binary in tukad rg agent-browser; do
   codesign "${CODESIGN_ARGS[@]}" --identifier "com.arloor.tuka.$binary" "$APP_DIR/Contents/MacOS/$binary"
@@ -427,6 +429,7 @@ if [ "$INSTALL_APP" -eq 1 ]; then
   rm -rf "$TARGET_APP"
   ditto "$APP_DIR" "$TARGET_APP"
   codesign --verify --deep --strict "$TARGET_APP"
+  /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
   touch "$TARGET_APP"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
   echo "Installed: $TARGET_APP"

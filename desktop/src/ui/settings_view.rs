@@ -2808,7 +2808,7 @@ pub fn render_update_card<T: 'static>(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child("当前 macOS 版本未使用 Apple Developer 公证，因此不会后台静默替换应用；点击「立即重启并安装」时会自动清理隔离属性，若新版本启动失败将自动回滚到原版本。若更新或手动安装后仍被系统拦截无法打开，请在终端执行以下命令解除隔离属性："),
+                        .child("当前 macOS 版本未使用 Apple Developer 公证，因此不会后台静默替换应用。首次成功打开以及点击「立即重启并安装」时都会自动清理隔离属性；若新版本启动失败将自动回滚。若仍被系统拦截无法打开，请到「系统设置 → 隐私与安全性」点「仍要打开」（旧版 macOS 也可在访达中右键选择「打开」），或在终端执行："),
                 )
                 .child(
                     h_flex()
