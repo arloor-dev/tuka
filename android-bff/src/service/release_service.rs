@@ -10,9 +10,9 @@ use url::Url;
 
 use crate::app::error::{ApiError, AppResult};
 use crate::domain::release::{
-    compare_semver, extract_semver, pick_apk_asset, pick_apk_asset_api_url, pick_release_version,
-    pick_release_version_code, AppReleaseCheckResult, GithubApiRelease, GithubReleaseAsset,
-    ReleaseBinary,
+    compare_semver, extract_semver, is_android_release_tag, pick_apk_asset, pick_apk_asset_api_url,
+    pick_release_version, pick_release_version_code, AppReleaseCheckResult, GithubApiRelease,
+    GithubReleaseAsset, ReleaseBinary,
 };
 
 #[async_trait]
@@ -156,10 +156,7 @@ impl ReleaseService {
             .filter(|r| {
                 r.tag_name
                     .as_deref()
-                    .map(|t| {
-                        t.to_lowercase()
-                            .starts_with(&self.config.tag_prefix.to_lowercase())
-                    })
+                    .map(|t| is_android_release_tag(t, &self.config.tag_prefix))
                     .unwrap_or(false)
             })
             .collect();

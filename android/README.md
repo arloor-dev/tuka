@@ -46,10 +46,10 @@ npm run release:apk
 
 默认行为：
 
-1. 读取 `version.properties`，默认仅递增 `versionCode`，保持 `versionName` 不变
+1. 读取 `desktop/Cargo.toml` 的共享 SemVer，默认仅递增 `versionCode`，并把 `versionName` 同步为该 SemVer
 2. 构建 `assembleProdRelease`
 3. 复制 APK 到 `dist/release.apk`
-4. 创建 `vX.Y.Z+code.N` 格式的 GitHub Release tag；客户端更新判断优先使用其中的 `versionCode`
+4. 创建 `vX.Y.Z+android.code.N` 格式的 GitHub Release tag；客户端更新判断优先使用其中的 `versionCode`
 
 需要同时递增语义化版本时显式传参：
 
@@ -64,9 +64,11 @@ npm run release:apk -- --bump-version major
 版本文件示例：
 
 ```properties
-versionCode = 37
-versionName = 1.0.40
+versionCode = 216
+versionName = 0.1.10
 ```
+
+`versionName` 只是 Cargo.toml 的同步副本；Gradle 构建时直接读取 `desktop/Cargo.toml`。
 
 ## 签名
 

@@ -79,7 +79,7 @@
   - `currentVersion` (string, required)
   - `currentVersionCode` (integer, optional; preferred comparison input for new Android clients)
   - `latestVersion` (string, required)
-  - `latestVersionCode` (integer, optional; extracted from `vX.Y.Z+code.N` release tags)
+  - `latestVersionCode` (integer, optional; extracted from `vX.Y.Z+android.code.N` or legacy `vX.Y.Z+code.N` release tags)
   - `latestTagName` (string, required)
   - `releaseName` (string, required)
   - `releasePageUrl` (string, required)

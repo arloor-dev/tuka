@@ -3,6 +3,7 @@ name: Release macOS
 on:
   push:
     tags:
+      - "v*+macos"
       - "macos-v*"
   workflow_dispatch:
     inputs:
@@ -11,7 +12,7 @@ on:
         required: false
         type: string
       publish_release:
-        description: "是否创建/更新 GitHub Release（勾选后将发布 macos-v<version>）"
+        description: "是否创建/更新 GitHub Release（勾选后将发布 v<version>+macos）"
         required: false
         default: false
         type: boolean
@@ -53,12 +54,25 @@ jobs:
 
           if [ "$REF_TYPE" = "tag" ]; then
             TAG_NAME="$REF_NAME"
-            APP_VERSION="${TAG_NAME#macos-v}"
+            case "$TAG_NAME" in
+              macos-v*)
+                APP_VERSION="${TAG_NAME#macos-v}"
+                ;;
+              v*+macos)
+                APP_VERSION="${TAG_NAME#v}"
+                APP_VERSION="${APP_VERSION%+macos}"
+                ;;
+              *)
+                echo "Error: unsupported macOS tag: $TAG_NAME" >&2
+                exit 1
+                ;;
+            esac
             SHOULD_PUBLISH="true"
           else
             if [ -n "$INPUT_VERSION" ]; then
               APP_VERSION="${INPUT_VERSION#macos-v}"
               APP_VERSION="${APP_VERSION#v}"
+              APP_VERSION="${APP_VERSION%+macos}"
             else
               APP_VERSION="$(awk -F'"' '
                 /^\[package\]/ { in_pkg = 1; next }
@@ -66,7 +80,7 @@ jobs:
                 in_pkg && /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
               ' desktop/Cargo.toml)"
             fi
-            TAG_NAME="macos-v${APP_VERSION}"
+            TAG_NAME="v${APP_VERSION}+macos"
             SHOULD_PUBLISH="${INPUT_PUBLISH:-false}"
           fi
 
@@ -279,7 +293,7 @@ jobs:
             echo '```'
           } > "$NOTES_FILE"
 
-          PREV_TAG="$(git tag --list 'macos-v*' --sort=-version:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
+          PREV_TAG="$(git tag --list 'v*+macos' 'macos-v*' --sort=-version:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
           GEN_ARGS=(-f "tag_name=${TAG_NAME}")
           if [ -n "$PREV_TAG" ]; then
             GEN_ARGS+=(-f "previous_tag_name=${PREV_TAG}")

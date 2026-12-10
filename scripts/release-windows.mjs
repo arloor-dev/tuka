@@ -14,7 +14,10 @@ const DESKTOP_CARGO_TOML = path.join(REPO_ROOT, "desktop", "Cargo.toml");
 const DESKTOP_CARGO_LOCK = path.join(REPO_ROOT, "desktop", "Cargo.lock");
 const DIST_DIR = path.join(REPO_ROOT, "dist", "Tuka");
 const RELEASE_DIR = path.join(REPO_ROOT, "dist", "release");
-const TAG_PREFIX = "Windows-v";
+
+function windowsReleaseTag(version) {
+  return `v${version}+windows`;
+}
 
 let onFailCleanup = null;
 
@@ -43,11 +46,11 @@ Usage:
   node scripts/release-windows.mjs [options]
 
 Behavior:
-  - Uses the shared desktop version in desktop/Cargo.toml, the same source as macOS.
-  - Without --bump/--version, publishes Windows-v<current> when that tag is absent.
-    Ship macOS and Windows at different times without giving them different numbers.
+  - Uses the shared SemVer in desktop/Cargo.toml, the same source as macOS and Android.
+  - Without --bump/--version, publishes v<current>+windows when that tag is absent.
+    Ship platforms at different times without giving them different numbers.
   - --bump or --version updates desktop/Cargo.toml and desktop/Cargo.lock, then tags.
-    Release the other platform at the current number first if that number should ship there.
+    Release the other platforms at the current number first if that number should ship there.
   - Builds the portable bundle on this Windows machine (no GitHub Actions).
   - Compiles an Inno Setup installer, dist/release/Tuka-Setup-<version>-windows-<arch>.exe,
     plus SHA256SUMS.txt. Requires ISCC.exe from Inno Setup 6.
@@ -115,7 +118,11 @@ function parseArgs(argv) {
     if (arg === "--version") {
       const value = argv[i + 1];
       if (!value) fail("--version requires a semver value, e.g. 0.1.0");
-      args.version = value.replace(/^Windows-v/, "").replace(/^windows-v/, "").replace(/^v/, "");
+      args.version = value
+        .replace(/^Windows-v/i, "")
+        .replace(/^windows-v/i, "")
+        .replace(/^v/, "")
+        .replace(/\+windows$/i, "");
       i += 1;
       continue;
     }
@@ -283,7 +290,10 @@ function ensureGhAuth() {
 }
 
 function fetchWindowsTags(remote) {
-  run("git", ["fetch", remote, "refs/tags/Windows-v*:refs/tags/Windows-v*"]);
+  run("git", ["fetch", remote, "refs/tags/Windows-v*:refs/tags/Windows-v*"], {
+    allowFailure: true,
+  });
+  run("git", ["fetch", remote, "refs/tags/v*:refs/tags/v*"], { allowFailure: true });
 }
 
 function tagExistsLocally(tagName) {
@@ -295,13 +305,19 @@ function tagExistsLocally(tagName) {
 }
 
 function previousWindowsTag(tagName) {
-  const result = run("git", ["tag", "--list", "Windows-v*", "--sort=-version:refname"], {
-    capture: true,
-  });
-  return (result.stdout || "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line && line !== tagName) || "";
+  const result = run(
+    "git",
+    ["tag", "--list", "v*+windows", "Windows-v*", "--sort=-version:refname"],
+    {
+      capture: true,
+    },
+  );
+  return (
+    (result.stdout || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line && line !== tagName) || ""
+  );
 }
 
 function sha256File(filePath) {
@@ -476,7 +492,7 @@ function main() {
     nextVersion = currentVersion;
   }
 
-  const tagName = `${TAG_PREFIX}${nextVersion}`;
+  const tagName = windowsReleaseTag(nextVersion);
   const arch = windowsArch();
   const setupName = `Tuka-Setup-${nextVersion}-windows-${arch}.exe`;
   const versionChanged = nextVersion !== currentVersion;
@@ -487,9 +503,13 @@ function main() {
   log(`Git tag: ${tagName}`);
   log(`Artifact: dist/release/${setupName}`);
   log(`Update Cargo.toml/Cargo.lock: ${versionChanged ? "yes" : "no (already matches)"}`);
-  if (versionChanged && !tagExistsLocally(`macos-v${currentVersion}`)) {
+  if (
+    versionChanged &&
+    !tagExistsLocally(`v${currentVersion}+macos`) &&
+    !tagExistsLocally(`macos-v${currentVersion}`)
+  ) {
     log(
-      `Warning: macos-v${currentVersion} does not exist. Bumping skips a macOS release at ${currentVersion}. Run npm run release:macos without --bump first if that version should ship.`,
+      `Warning: macOS tag for ${currentVersion} does not exist. Bumping skips a macOS release at ${currentVersion}. Run npm run release:macos without --bump first if that version should ship.`,
     );
   }
   log(`Build bundle: ${args.skipBuild ? "no (--skip-build)" : "yes"}`);

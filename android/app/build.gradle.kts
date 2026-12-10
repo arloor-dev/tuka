@@ -22,6 +22,26 @@ fun configValue(name: String): String? =
 val apiBaseUrl = configValue("API_BASE_URL")?.removeSuffix("/")
     ?: "https://tuke.arloor.com/mobile-api"
 
+fun readDesktopCargoVersion(): String {
+    val cargoToml = rootProject.file("../desktop/Cargo.toml")
+    check(cargoToml.exists()) { "Missing desktop/Cargo.toml at ${cargoToml.absolutePath}" }
+    var inPackage = false
+    cargoToml.forEachLine { raw ->
+        val line = raw.trim()
+        when {
+            line == "[package]" -> inPackage = true
+            line.startsWith("[") -> inPackage = false
+            inPackage -> {
+                val match = Regex("""^version\s*=\s*"([^"]+)"""").find(line)
+                if (match != null) {
+                    return match.groupValues[1]
+                }
+            }
+        }
+    }
+    error("Could not find [package] version in ${cargoToml.absolutePath}")
+}
+
 val versionPropsFile = rootProject.file("version.properties")
 check(versionPropsFile.exists()) { "Missing version.properties at ${versionPropsFile.absolutePath}" }
 val versionProps = Properties().apply {
@@ -31,8 +51,7 @@ val appVersionCode = (versionProps.getProperty("versionCode") ?: error("version.
     .trim()
     .toIntOrNull()
     ?: error("version.properties versionCode must be an integer")
-val appVersionName = (versionProps.getProperty("versionName") ?: error("version.properties missing versionName"))
-    .trim()
+val appVersionName = readDesktopCargoVersion()
 
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties()

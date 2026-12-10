@@ -10,7 +10,10 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 const DESKTOP_CARGO_TOML = path.join(REPO_ROOT, "desktop", "Cargo.toml");
 const DESKTOP_CARGO_LOCK = path.join(REPO_ROOT, "desktop", "Cargo.lock");
-const TAG_PREFIX = "macos-v";
+
+function macosReleaseTag(version) {
+  return `v${version}+macos`;
+}
 
 function fail(message) {
   console.error(`[release-macos] ${message}`);
@@ -28,11 +31,11 @@ Usage:
   node scripts/release-macos.mjs [options]
 
 Behavior:
-  - Reads the shared desktop version from desktop/Cargo.toml. Windows releases use the same file.
-  - Without --bump/--version, tags macos-v<current> when that tag does not exist, so one platform can catch up later.
-  - Creates and pushes git tag "${TAG_PREFIX}<version>" to trigger the GitHub Actions macOS release workflow.
+  - Reads the shared SemVer from desktop/Cargo.toml (also used by Windows and Android).
+  - Without --bump/--version, tags v<current>+macos when that tag does not exist, so one platform can catch up later.
+  - Creates and pushes git tag "v<version>+macos" to trigger the GitHub Actions macOS release workflow.
   - If --bump or --version changes desktop/Cargo.toml, updates desktop/Cargo.lock and commits before tagging.
-    Release Windows at the current number first if that number should ship there too.
+    Release Windows/Android at the current number first if that number should ship there too.
 
 Options:
   --bump <type>      Bump semver before tagging (patch | minor | major)
@@ -83,7 +86,10 @@ function parseArgs(argv) {
     if (arg === "--version") {
       const value = argv[i + 1];
       if (!value) fail("--version requires a semver value, e.g. 0.1.0");
-      args.version = value.replace(/^v/, "").replace(/^macos-v/, "");
+      args.version = value
+        .replace(/^macos-v/i, "")
+        .replace(/^v/, "")
+        .replace(/\+macos$/i, "");
       i += 1;
       continue;
     }
@@ -243,7 +249,7 @@ function main() {
     nextVersion = currentVersion;
   }
 
-  const tagName = `${TAG_PREFIX}${nextVersion}`;
+  const tagName = macosReleaseTag(nextVersion);
   if (tagExistsLocally(tagName)) {
     fail(
       `Local tag already exists: ${tagName}. Use --bump patch|minor|major or --version <X.Y.Z>.`,
@@ -255,9 +261,13 @@ function main() {
   log(`Target macOS release version: ${nextVersion}`);
   log(`Git tag: ${tagName}`);
   log(`Update Cargo.toml/Cargo.lock: ${versionChanged ? "yes" : "no (already matches)"}`);
-  if (versionChanged && !tagExistsLocally(`Windows-v${currentVersion}`)) {
+  if (
+    versionChanged &&
+    !tagExistsLocally(`v${currentVersion}+windows`) &&
+    !tagExistsLocally(`Windows-v${currentVersion}`)
+  ) {
     log(
-      `Warning: Windows-v${currentVersion} does not exist. Bumping skips a Windows release at ${currentVersion}. Run npm run release:windows without --bump first if that version should ship.`,
+      `Warning: Windows tag for ${currentVersion} does not exist. Bumping skips a Windows release at ${currentVersion}. Run npm run release:windows without --bump first if that version should ship.`,
     );
   }
   log(`Push to ${args.remote}: ${args.noPush ? "no (--no-push)" : "yes"}`);

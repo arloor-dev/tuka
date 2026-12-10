@@ -37,7 +37,7 @@ Android App（android/app/）
 
 - `npm run android:build:prod:debug` / `android:build:prod:release`：构建 APK
 - `npm run android:debug:device`：安装到真机并自动拉起（多设备时用 `ANDROID_SERIAL` 指定）
-- `npm run release:apk`：发布正式版（默认仅递增 `version.properties` 的 `versionCode`，保持 `versionName` 不变 → 构建 `assembleProdRelease` → 复制到 `android/dist/release.apk` → 在 `tuka` 仓库创建 tag & GitHub Release）；需要递增语义化版本时传 `--bump-version patch|minor|major`
+- `npm run release:apk`：发布正式版（默认仅递增 `version.properties` 的 `versionCode`，`versionName` 取自 `desktop/Cargo.toml` → 构建 `assembleProdRelease` → 复制到 `android/dist/release.apk` → 在 `tuka` 仓库创建 `vX.Y.Z+android.code.N` tag & GitHub Release）；需要递增共享语义化版本时传 `--bump-version patch|minor|major`
 
 默认使用安卓虚拟机启动；如果 adb 有连接真实设备，则会优先在真实设备上运行。
 

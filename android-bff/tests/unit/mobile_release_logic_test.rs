@@ -1,6 +1,7 @@
 use android_bff::domain::release::{
-    compare_semver, extract_semver, extract_version_code, pick_apk_asset, pick_apk_asset_api_url,
-    pick_release_version, pick_release_version_code, GithubApiRelease, GithubApiReleaseAsset,
+    compare_semver, extract_semver, extract_version_code, is_android_release_tag, pick_apk_asset,
+    pick_apk_asset_api_url, pick_release_version, pick_release_version_code, GithubApiRelease,
+    GithubApiReleaseAsset,
 };
 
 #[test]
@@ -18,8 +19,23 @@ fn compare_semver_orders_versions() {
 #[test]
 fn extracts_version_code_from_release_tag() {
     assert_eq!(extract_version_code("v1.2.3+code.123"), Some(123));
+    assert_eq!(
+        extract_version_code("v0.1.10+android.code.216"),
+        Some(216)
+    );
     assert_eq!(extract_version_code("v1.2.3"), None);
     assert_eq!(extract_version_code("v1.2.3+code.invalid"), None);
+    assert_eq!(extract_version_code("v0.1.10+macos"), None);
+}
+
+#[test]
+fn android_release_tag_requires_code_metadata() {
+    assert!(is_android_release_tag("v1.1.20+code.214", "v"));
+    assert!(is_android_release_tag("v0.1.10+android.code.216", "v"));
+    assert!(!is_android_release_tag("v0.1.10+macos", "v"));
+    assert!(!is_android_release_tag("v0.1.10+windows", "v"));
+    assert!(!is_android_release_tag("macos-v0.1.10", "v"));
+    assert!(!is_android_release_tag("v0.1.10", "v"));
 }
 
 #[test]

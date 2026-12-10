@@ -26,7 +26,8 @@ const DEFAULT_APK_PATH = path.join(
 const DIST_DIR = path.join(NATIVE_DIR, "dist");
 const DIST_APK_PATH = path.join(DIST_DIR, "release.apk");
 
-const TAG_PREFIX = "v";
+const DESKTOP_CARGO_TOML = path.join(REPO_ROOT, "desktop", "Cargo.toml");
+const DESKTOP_CARGO_LOCK = path.join(REPO_ROOT, "desktop", "Cargo.lock");
 const RELEASE_ASSET_NAME = "release.apk";
 
 function fail(message) {
@@ -139,15 +140,15 @@ Usage:
   node scripts/release-native.js [options]
 
 Default behavior:
-  1) Increment versionCode and keep versionName unchanged in version.properties
+  1) Increment versionCode in version.properties; versionName follows desktop/Cargo.toml
   2) Build Android prod release APK (assembleProdRelease)
   3) Copy APK to android/dist/release.apk
-  4) git commit + git tag (vX.Y.Z+code.N)
+  4) git commit + git tag (vX.Y.Z+android.code.N); title includes the versionCode
   5) git push commit and tag
-  6) gh release create vX.Y.Z+code.N and upload release.apk
+  6) gh release create vX.Y.Z+android.code.N and upload release.apk
 
 Options:
-  --bump-version <type>  Also bump versionName (patch | minor | major)
+  --bump-version <type>  Also bump the shared SemVer in desktop/Cargo.toml (patch | minor | major)
   --apk <path>         APK path to upload (defaults to app-prod-release.apk output path)
   --notes-file <path>  Use custom release notes file
   --remote <name>      Git remote name (default: origin)
@@ -209,11 +210,18 @@ function writeText(filePath, content) {
 }
 
 function parseSemver(version) {
-  const match = String(version).trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+  const match = String(version)
+    .trim()
+    .match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);
   if (!match) {
     return null;
   }
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] || null,
+  };
 }
 
 function bumpVersion(currentVersion, bumpType) {
@@ -221,7 +229,7 @@ function bumpVersion(currentVersion, bumpType) {
   if (!parsed) {
     fail(`Current version is not valid semver: ${currentVersion}`);
   }
-  let [major, minor, patch] = parsed;
+  let { major, minor, patch } = parsed;
 
   if (bumpType === "major") {
     major += 1;
@@ -235,6 +243,59 @@ function bumpVersion(currentVersion, bumpType) {
   }
 
   return `${major}.${minor}.${patch}`;
+}
+
+function readDesktopCargoVersion(cargoTomlText) {
+  const match = cargoTomlText.match(
+    /(\[package\][\s\S]*?^\s*version\s*=\s*")([^"]+)(")/m,
+  );
+  if (!match) {
+    fail(`Could not find [package] version in ${DESKTOP_CARGO_TOML}`);
+  }
+  return match[2];
+}
+
+function replaceDesktopCargoVersion(cargoTomlText, nextVersion) {
+  let replaced = false;
+  const updated = cargoTomlText.replace(
+    /(\[package\][\s\S]*?^\s*version\s*=\s*")([^"]+)(")/m,
+    (_, prefix, _old, suffix) => {
+      replaced = true;
+      return `${prefix}${nextVersion}${suffix}`;
+    },
+  );
+  if (!replaced) {
+    fail(`Failed to update [package] version in ${DESKTOP_CARGO_TOML}`);
+  }
+  return updated;
+}
+
+function replaceDesktopCargoLockVersion(cargoLockText, nextVersion) {
+  let replaced = false;
+  const updated = cargoLockText.replace(
+    /(name\s*=\s*"tuka-desktop"\r?\nversion\s*=\s*")([^"]+)(")/,
+    (_, prefix, _old, suffix) => {
+      replaced = true;
+      return `${prefix}${nextVersion}${suffix}`;
+    },
+  );
+  if (!replaced) {
+    fail(`Failed to update tuka-desktop version in ${DESKTOP_CARGO_LOCK}`);
+  }
+  return updated;
+}
+
+function tagExistsLocally(tagName) {
+  const res = run("git", ["rev-parse", "-q", "--verify", `refs/tags/${tagName}`], {
+    capture: true,
+    allowFailure: true,
+    cwd: REPO_ROOT,
+  });
+  return res.status === 0;
+}
+
+function androidReleaseTag(version, versionCode) {
+  return `v${version}+android.code.${versionCode}`;
 }
 
 function parseVersionCodeFromProperties(content) {
@@ -278,12 +339,7 @@ function replaceVersionInProperties(content, versionName, versionCode) {
 function readReleaseVersionFromProperties(filePath) {
   ensureFileExists(filePath, "Version file");
   const versionPropertiesText = readText(filePath);
-  const versionName = String(parseVersionNameFromProperties(versionPropertiesText) || "").trim();
   const versionCode = parseVersionCodeFromProperties(versionPropertiesText);
-
-  if (!parseSemver(versionName)) {
-    fail(`versionName in version.properties is not semver: ${versionName || "(empty)"}`);
-  }
 
   if (!Number.isInteger(versionCode) || versionCode < 1) {
     fail("versionCode in version.properties must be an integer >= 1");
@@ -291,7 +347,6 @@ function readReleaseVersionFromProperties(filePath) {
 
   return {
     versionPropertiesText,
-    versionName,
     versionCode,
   };
 }
@@ -507,7 +562,11 @@ function main() {
   }
 
   const releaseVersion = readReleaseVersionFromProperties(VERSION_PROPERTIES_PATH);
-  const currentVersion = releaseVersion.versionName;
+  const cargoTomlText = readText(DESKTOP_CARGO_TOML);
+  const currentVersion = readDesktopCargoVersion(cargoTomlText);
+  if (!parseSemver(currentVersion)) {
+    fail(`Invalid current version in desktop/Cargo.toml: ${currentVersion}`);
+  }
   const currentVersionCode = releaseVersion.versionCode;
   const versionPropertiesText = releaseVersion.versionPropertiesText;
 
@@ -515,8 +574,9 @@ function main() {
     ? bumpVersion(currentVersion, args.bumpVersion)
     : currentVersion;
   const nextVersionCode = currentVersionCode + 1;
-  const tagName = `${TAG_PREFIX}${nextVersion}+code.${nextVersionCode}`;
-  const releaseTitle = `${TAG_PREFIX}${nextVersion}`;
+  const versionChanged = nextVersion !== currentVersion;
+  const tagName = androidReleaseTag(nextVersion, nextVersionCode);
+  const releaseTitle = `Tuka Android v${nextVersion} (code ${nextVersionCode})`;
   const apkPath = resolvePathMaybeRelative(args.apkPath);
   const notesFilePath = args.notesFile ? resolvePathMaybeRelative(args.notesFile) : null;
 
@@ -536,9 +596,27 @@ function main() {
   log(`Next version: ${nextVersion} (${nextVersionCode})`);
   log(
     args.bumpVersion
-      ? `Semantic version bump: ${args.bumpVersion}`
+      ? `Semantic version bump: ${args.bumpVersion} (shared desktop/Cargo.toml)`
       : "Semantic version unchanged (versionCode-only release)",
   );
+  if (
+    versionChanged &&
+    !tagExistsLocally(`v${currentVersion}+macos`) &&
+    !tagExistsLocally(`macos-v${currentVersion}`)
+  ) {
+    log(
+      `Warning: macOS tag for ${currentVersion} does not exist. Bumping skips a macOS release at ${currentVersion}.`,
+    );
+  }
+  if (
+    versionChanged &&
+    !tagExistsLocally(`v${currentVersion}+windows`) &&
+    !tagExistsLocally(`Windows-v${currentVersion}`)
+  ) {
+    log(
+      `Warning: Windows tag for ${currentVersion} does not exist. Bumping skips a Windows release at ${currentVersion}.`,
+    );
+  }
   log(`Tag: ${tagName}`);
   log(`APK source path: ${apkPath}`);
   log(`APK dist path: ${DIST_APK_PATH}`);
@@ -553,6 +631,18 @@ function main() {
   }
 
   ensureNoForbiddenLocalConfig();
+
+  const filesToStage = [normalizeRelativePathForGit(VERSION_PROPERTIES_PATH)];
+  if (versionChanged) {
+    writeText(DESKTOP_CARGO_TOML, replaceDesktopCargoVersion(cargoTomlText, nextVersion));
+    filesToStage.push("desktop/Cargo.toml");
+    if (fs.existsSync(DESKTOP_CARGO_LOCK)) {
+      const cargoLockText = readText(DESKTOP_CARGO_LOCK);
+      writeText(DESKTOP_CARGO_LOCK, replaceDesktopCargoLockVersion(cargoLockText, nextVersion));
+      filesToStage.push("desktop/Cargo.lock");
+    }
+    log(`Updated desktop/Cargo.toml to ${nextVersion}`);
+  }
 
   const nextVersionPropertiesText = replaceVersionInProperties(
     versionPropertiesText,
@@ -575,7 +665,7 @@ function main() {
 
   const relativeVersionProperties = normalizeRelativePathForGit(VERSION_PROPERTIES_PATH);
 
-  run("git", ["add", relativeVersionProperties], { cwd: REPO_ROOT });
+  run("git", ["add", ...filesToStage], { cwd: REPO_ROOT });
   run("git", ["commit", "-m", `chore(android): release ${tagName}`], { cwd: REPO_ROOT });
   run("git", ["tag", tagName], { cwd: REPO_ROOT });
   log("Created commit and tag");
@@ -590,7 +680,15 @@ function main() {
 
   const tempCopy = createReleaseApkTempCopy(DIST_APK_PATH);
   try {
-    const ghArgs = ["release", "create", tagName, tempCopy.tempApkPath, "--title", releaseTitle];
+    const ghArgs = [
+      "release",
+      "create",
+      tagName,
+      tempCopy.tempApkPath,
+      "--title",
+      releaseTitle,
+      "--latest",
+    ];
     if (notesFilePath) {
       ghArgs.push("--notes-file", notesFilePath);
     } else {

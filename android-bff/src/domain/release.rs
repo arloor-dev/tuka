@@ -107,12 +107,31 @@ pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+/// Parse Android `versionCode` from SemVer build metadata.
+///
+/// Supported tags:
+/// - legacy: `v1.1.20+code.215`
+/// - unified: `v0.1.10+android.code.216`
+///
+/// The numeric code MUST be the last `code.N` identifier so platform metadata
+/// (`android`) can sit in front of it. SemVer only allows one `+`, so this is
+/// `.code.N` rather than a second `+code.N`.
 pub fn extract_version_code(tag_name: &str) -> Option<u64> {
-    let (_, value) = tag_name.rsplit_once("+code.")?;
+    let (_, value) = tag_name.rsplit_once("code.")?;
     if value.is_empty() || !value.chars().all(|ch| ch.is_ascii_digit()) {
         return None;
     }
     value.parse().ok()
+}
+
+/// Android GitHub releases are identified by a trailing `code.N` metadata
+/// identifier, not merely a `v` prefix. This keeps `vX.Y.Z+macos` /
+/// `vX.Y.Z+windows` out of APK update checks.
+pub fn is_android_release_tag(tag_name: &str, tag_prefix: &str) -> bool {
+    let tag = tag_name.to_ascii_lowercase();
+    let prefix = tag_prefix.to_ascii_lowercase();
+    let prefix_ok = prefix.is_empty() || tag.starts_with(&prefix);
+    prefix_ok && extract_version_code(&tag).is_some()
 }
 
 pub fn pick_release_version(release: &GithubApiRelease) -> Option<String> {

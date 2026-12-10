@@ -1,12 +1,13 @@
 //! GitHub Releases auto-check and auto-install updater for Tuka Desktop.
 //!
-//! Because `arloor/tuka` publishes Android (`v*`), Windows (`Windows-v*`), and macOS (`macos-v*`)
-//! releases in the same repository (with Android marked as GitHub's `latest`), desktop update
-//! checks query `/repos/arloor/tuka/releases?per_page=100` and select the highest SemVer release
-//! matching the current platform tag prefix and CPU architecture.
+//! `arloor/tuka` publishes Android (`vX.Y.Z+android.code.N`), Windows (`vX.Y.Z+windows`), and
+//! macOS (`vX.Y.Z+macos`) from the same SemVer in `desktop/Cargo.toml`. Legacy tags (`vX.Y.Z+code.N`,
+//! `Windows-v*`, `macos-v*`) are still recognized. Desktop update checks query
+//! `/repos/arloor/tuka/releases?per_page=100` and select the highest SemVer matching the current
+//! platform metadata and CPU architecture.
 
 use anyhow::{Context, Result, anyhow};
-use semver::Version;
+use semver::{BuildMetadata, Version};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -71,6 +72,14 @@ impl PlatformKind {
         match self {
             Self::WindowsX64 | Self::WindowsArm64 => Some("windows-v"),
             Self::MacOsArm64 | Self::MacOsX64 => Some("macos-v"),
+            Self::Unsupported => None,
+        }
+    }
+
+    pub fn release_build_metadata(self) -> Option<&'static str> {
+        match self {
+            Self::WindowsX64 | Self::WindowsArm64 => Some("windows"),
+            Self::MacOsArm64 | Self::MacOsX64 => Some("macos"),
             Self::Unsupported => None,
         }
     }
@@ -955,7 +964,6 @@ fn select_best_update(
     current_version: &Version,
     platform: PlatformKind,
 ) -> Option<(Version, UpdateReleaseInfo)> {
-    let prefix = platform.tag_prefix_lowercase()?;
     let allow_prerelease = !current_version.pre.is_empty();
 
     let mut best: Option<(Version, UpdateReleaseInfo)> = None;
@@ -963,16 +971,18 @@ fn select_best_update(
         if release.draft {
             continue;
         }
-        let Some(version) = parse_platform_release_version(&release.tag_name, prefix) else {
+        let Some(version) = parse_platform_release_version(&release.tag_name, platform) else {
             continue;
         };
         if (release.prerelease || !version.pre.is_empty()) && !allow_prerelease {
             continue;
         }
-        if version <= *current_version {
+        let comparable = version_without_build(&version);
+        if comparable <= *current_version {
             continue;
         }
-        let Some(asset) = select_platform_asset(&release.assets, &version.to_string(), platform)
+        let version_label = comparable.to_string();
+        let Some(asset) = select_platform_asset(&release.assets, &version_label, platform)
         else {
             continue;
         };
@@ -992,9 +1002,9 @@ fn select_best_update(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("Tuka v{version}"));
+            .unwrap_or_else(|| format!("Tuka v{version_label}"));
         let info = UpdateReleaseInfo {
-            version: version.to_string(),
+            version: version_label,
             tag_name: release.tag_name.clone(),
             title,
             notes: release.body.clone().unwrap_or_default(),
@@ -1012,26 +1022,54 @@ fn select_best_update(
         };
 
         let replace = match &best {
-            Some((existing, _)) => version > *existing,
+            Some((existing, _)) => comparable > *existing,
             None => true,
         };
         if replace {
-            best = Some((version, info));
+            best = Some((comparable, info));
         }
     }
     best
 }
 
-fn parse_platform_release_version(tag: &str, prefix_lowercase: &str) -> Option<Version> {
+fn parse_platform_release_version(tag: &str, platform: PlatformKind) -> Option<Version> {
     let trimmed = tag.trim();
-    if trimmed.len() <= prefix_lowercase.len() {
+    if let Some(prefix) = platform.tag_prefix_lowercase() {
+        if let Some(version) = parse_legacy_prefixed_version(trimmed, prefix) {
+            return Some(version);
+        }
+    }
+    parse_semver_metadata_version(trimmed, platform.release_build_metadata()?)
+}
+
+fn parse_legacy_prefixed_version(tag: &str, prefix_lowercase: &str) -> Option<Version> {
+    if tag.len() <= prefix_lowercase.len() {
         return None;
     }
-    let (head, tail) = trimmed.split_at(prefix_lowercase.len());
+    let (head, tail) = tag.split_at(prefix_lowercase.len());
     if !head.eq_ignore_ascii_case(prefix_lowercase) {
         return None;
     }
     Version::parse(tail).ok()
+}
+
+fn parse_semver_metadata_version(tag: &str, expected_meta: &str) -> Option<Version> {
+    let rest = tag.strip_prefix('v')?;
+    let parsed = Version::parse(rest).ok().or_else(|| {
+        let (core, meta) = rest.rsplit_once('_')?;
+        Version::parse(&format!("{core}+{meta}")).ok()
+    })?;
+    if parsed.build.as_str().eq_ignore_ascii_case(expected_meta) {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+fn version_without_build(version: &Version) -> Version {
+    let mut version = version.clone();
+    version.build = BuildMetadata::EMPTY;
+    version
 }
 
 fn select_platform_asset<'a>(
@@ -1346,8 +1384,8 @@ fn cleanup_obsolete_cached_updates(updates_dir: &Path, current_version: &Version
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
         };
-        let parsed = parse_platform_release_version(&name, "windows-v")
-            .or_else(|| parse_platform_release_version(&name, "macos-v"));
+        let parsed = parse_platform_release_version(&name, PlatformKind::WindowsX64)
+            .or_else(|| parse_platform_release_version(&name, PlatformKind::MacOsArm64));
         if let Some(ver) = parsed
             && ver <= *current_version
         {
@@ -1707,7 +1745,7 @@ mod tests {
 
     fn sample_releases() -> Vec<GitHubRelease> {
         vec![
-            // Android release marked latest (higher semver, wrong tag prefix) — must be ignored!
+            // Android release marked latest (higher semver, wrong metadata) — must be ignored!
             GitHubRelease {
                 tag_name: "v1.1.20+code.214".into(),
                 name: Some("v1.1.20".into()),
@@ -1719,6 +1757,22 @@ mod tests {
                 assets: vec![GitHubAsset {
                     name: "release.apk".into(),
                     browser_download_url: "https://example.com/release.apk".into(),
+                    size: 1000,
+                    digest: None,
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v0.1.11+android.code.300".into(),
+                name: Some("Tuka Android v0.1.11".into()),
+                body: Some("Unified Android tag".into()),
+                html_url: "https://github.com/arloor/tuka/releases/tag/v0.1.11+android.code.300"
+                    .into(),
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-10T08:00:00Z".into()),
+                assets: vec![GitHubAsset {
+                    name: "release.apk".into(),
+                    browser_download_url: "https://example.com/release-new.apk".into(),
                     size: 1000,
                     digest: None,
                 }],
@@ -1812,7 +1866,87 @@ mod tests {
                     },
                 ],
             },
+            GitHubRelease {
+                tag_name: "v0.1.10+windows".into(),
+                name: Some("Tuka Windows v0.1.10".into()),
+                body: Some("Unified Windows tag".into()),
+                html_url: "https://github.com/arloor/tuka/releases/tag/v0.1.10+windows".into(),
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-10T09:00:00Z".into()),
+                assets: vec![
+                    GitHubAsset {
+                        name: "SHA256SUMS.txt".into(),
+                        browser_download_url: "https://example.com/win-new-SHA256SUMS.txt".into(),
+                        size: 99,
+                        digest: None,
+                    },
+                    GitHubAsset {
+                        name: "Tuka-Setup-0.1.10-windows-x64.exe".into(),
+                        browser_download_url:
+                            "https://example.com/Tuka-Setup-0.1.10-windows-x64.exe".into(),
+                        size: 52_000_000,
+                        digest: Some(format!("sha256:{}", "c".repeat(64))),
+                    },
+                ],
+            },
+            GitHubRelease {
+                tag_name: "v0.1.10+macos".into(),
+                name: Some("Tuka macOS v0.1.10".into()),
+                body: Some("Unified macOS tag".into()),
+                html_url: "https://github.com/arloor/tuka/releases/tag/v0.1.10+macos".into(),
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-10T09:30:00Z".into()),
+                assets: vec![
+                    GitHubAsset {
+                        name: "Tuka-v0.1.10-macos-arm64.zip".into(),
+                        browser_download_url: "https://example.com/Tuka-v0.1.10-macos-arm64.zip"
+                            .into(),
+                        size: 51_000_000,
+                        digest: Some(format!("sha256:{}", "b".repeat(64))),
+                    },
+                    GitHubAsset {
+                        name: "SHA256SUMS.txt".into(),
+                        browser_download_url: "https://example.com/macos-new-SHA256SUMS.txt".into(),
+                        size: 188,
+                        digest: None,
+                    },
+                ],
+            },
         ]
+    }
+
+    #[test]
+    fn parses_legacy_and_semver_metadata_platform_tags() {
+        let win = parse_platform_release_version("Windows-v0.1.9", PlatformKind::WindowsX64)
+            .expect("legacy windows");
+        assert_eq!(win, Version::parse("0.1.9").unwrap());
+
+        let mac = parse_platform_release_version("macos-v0.1.9", PlatformKind::MacOsArm64)
+            .expect("legacy macos");
+        assert_eq!(mac, Version::parse("0.1.9").unwrap());
+
+        let win_meta = parse_platform_release_version("v0.1.10+windows", PlatformKind::WindowsX64)
+            .expect("windows metadata");
+        assert_eq!(version_without_build(&win_meta), Version::parse("0.1.10").unwrap());
+
+        let mac_meta = parse_platform_release_version("v0.1.10+macos", PlatformKind::MacOsArm64)
+            .expect("macos metadata");
+        assert_eq!(version_without_build(&mac_meta), Version::parse("0.1.10").unwrap());
+
+        let cache_dir = parse_platform_release_version("v0.1.10_macos", PlatformKind::MacOsArm64)
+            .expect("sanitized cache dir");
+        assert_eq!(version_without_build(&cache_dir), Version::parse("0.1.10").unwrap());
+
+        assert!(
+            parse_platform_release_version("v0.1.11+android.code.300", PlatformKind::MacOsArm64)
+                .is_none()
+        );
+        assert!(
+            parse_platform_release_version("v0.1.10+macos", PlatformKind::WindowsX64).is_none()
+        );
+        assert!(parse_platform_release_version("v1.1.20+code.214", PlatformKind::WindowsX64).is_none());
     }
 
     #[test]
@@ -1822,17 +1956,19 @@ mod tests {
 
         let (ver, win) =
             select_best_update(&releases, &current, PlatformKind::WindowsX64).expect("win update");
-        assert_eq!(ver, Version::parse("0.1.9").unwrap());
-        assert_eq!(win.tag_name, "Windows-v0.1.9");
-        assert_eq!(win.asset_name, "Tuka-Setup-0.1.9-windows-x64.exe");
-        assert_eq!(win.expected_sha256.as_deref(), Some("f".repeat(64).as_str()));
+        assert_eq!(ver, Version::parse("0.1.10").unwrap());
+        assert_eq!(win.tag_name, "v0.1.10+windows");
+        assert_eq!(win.version, "0.1.10");
+        assert_eq!(win.asset_name, "Tuka-Setup-0.1.10-windows-x64.exe");
+        assert_eq!(win.expected_sha256.as_deref(), Some("c".repeat(64).as_str()));
 
         // macOS arm64 picks the .zip asset, not .dmg
         let (mac_ver, mac) =
             select_best_update(&releases, &current, PlatformKind::MacOsArm64).expect("mac update");
-        assert_eq!(mac_ver, Version::parse("0.1.9").unwrap());
-        assert_eq!(mac.tag_name, "macos-v0.1.9");
-        assert_eq!(mac.asset_name, "Tuka-v0.1.9-macos-arm64.zip");
+        assert_eq!(mac_ver, Version::parse("0.1.10").unwrap());
+        assert_eq!(mac.tag_name, "v0.1.10+macos");
+        assert_eq!(mac.version, "0.1.10");
+        assert_eq!(mac.asset_name, "Tuka-v0.1.10-macos-arm64.zip");
 
         // Releases lacking the matching CPU arch asset are skipped cleanly.
         assert!(
@@ -1840,24 +1976,24 @@ mod tests {
         );
         assert!(select_best_update(&releases, &current, PlatformKind::MacOsX64).is_none());
 
-        // Already at 0.1.9 -> None for stable user
+        // Already at 0.1.10 -> None for stable user
         assert!(
             select_best_update(
                 &releases,
-                &Version::parse("0.1.9").unwrap(),
+                &Version::parse("0.1.10").unwrap(),
                 PlatformKind::WindowsX64
             )
             .is_none()
         );
 
-        // Prerelease user sees beta release
-        let (beta_ver, _) = select_best_update(
+        // Prerelease user sees the newer stable 0.1.10 (higher than 0.1.10-beta.1)
+        let (newer_ver, _) = select_best_update(
             &releases,
             &Version::parse("0.1.9-beta.1").unwrap(),
             PlatformKind::WindowsX64,
         )
-        .expect("prerelease user should see newer beta");
-        assert_eq!(beta_ver, Version::parse("0.1.10-beta.1").unwrap());
+        .expect("prerelease user should see newer stable");
+        assert_eq!(newer_ver, Version::parse("0.1.10").unwrap());
     }
 
     #[test]
