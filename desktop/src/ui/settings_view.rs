@@ -2545,6 +2545,7 @@ pub fn render_update_card<T: 'static>(
     on_toggle_auto_download: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_skip_version: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + 'static,
     on_dismiss_prev_error: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_copy_fix_command: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
@@ -2669,7 +2670,7 @@ pub fn render_update_card<T: 'static>(
     let mut card = render_section_card_with_header(
         "workspace.updates",
         "应用更新",
-        "基于 GitHub Releases 自动检查更新，校验 SHA-256 后自动静默安装并重启。",
+        "基于 GitHub Releases 检查更新，校验 SHA-256 后由你手动确认重启并安装（不会后台静默替换应用）。",
         Some(leading_icon),
         Some(status_badge),
         cx,
@@ -2690,7 +2691,7 @@ pub fn render_update_card<T: 'static>(
                 .child(
                     a11y_alert(
                         "update-prev-error",
-                        format!("上次自动安装未完成：{prev_err}"),
+                        format!("上次更新安装未完成：{prev_err}"),
                     )
                     .flex_1()
                     .min_w_0()
@@ -2768,7 +2769,7 @@ pub fn render_update_card<T: 'static>(
                                     .child(if let Some(reason) = &snapshot.install_unsupported_reason {
                                         reason.clone()
                                     } else {
-                                        "后台静默下载并完成 SHA-256 校验，就绪后点击「立即重启并安装」即可秒级升级。".to_string()
+                                        "仅后台静默下载并完成 SHA-256 校验，不会自动替换当前应用；需手动点击「立即重启并安装」后才执行升级。".to_string()
                                     }),
                             ),
                     )
@@ -2783,6 +2784,66 @@ pub fn render_update_card<T: 'static>(
                     ),
             ),
     );
+
+    if let Some(fix_cmd) = &snapshot.macos_quarantine_fix_command {
+        let cmd_to_copy = fix_cmd.clone();
+        card = card.child(
+            v_flex()
+                .id("update-macos-quarantine-tip")
+                .accessibility_id("tuka.settings.update.macos-quarantine-tip")
+                .gap_2()
+                .p_3()
+                .rounded(px(8.))
+                .bg(theme.warning.opacity(if is_dark { 0.14 } else { 0.08 }))
+                .border_1()
+                .border_color(theme.warning.opacity(if is_dark { 0.34 } else { 0.28 }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child("macOS 未公证签名说明与修复命令"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("当前 macOS 版本未使用 Apple Developer 公证，因此不会后台静默替换应用；点击「立即重启并安装」时会自动清理隔离属性，若新版本启动失败将自动回滚到原版本。若更新或手动安装后仍被系统拦截无法打开，请在终端执行以下命令解除隔离属性："),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .bg(theme.background.opacity(if is_dark { 0.65 } else { 0.85 }))
+                        .border_1()
+                        .border_color(crate::ui::theme::subtle_card_border(is_dark))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.foreground)
+                                .child(fix_cmd.clone()),
+                        )
+                        .child(
+                            Button::new("update-copy-macos-fix-cmd")
+                                .accessibility_id("tuka.settings.update.copy-macos-fix-cmd")
+                                .secondary()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Copy).xsmall())
+                                .label("复制命令")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_copy_fix_command(this, cmd_to_copy.clone(), window, cx);
+                                })),
+                        ),
+                ),
+        );
+    }
 
     if let UpdatePhase::Downloading {
         release,

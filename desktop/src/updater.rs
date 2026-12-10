@@ -172,6 +172,7 @@ pub struct UpdateSnapshot {
     pub current_version: String,
     pub can_auto_install: bool,
     pub install_unsupported_reason: Option<String>,
+    pub macos_quarantine_fix_command: Option<String>,
     pub phase: UpdatePhase,
     pub last_checked_at_unix: Option<i64>,
     pub previous_install_error: Option<String>,
@@ -334,6 +335,10 @@ impl UpdateManager {
             current_version: current_version.to_string(),
             can_auto_install: install_target.can_auto_install(),
             install_unsupported_reason: install_target.unsupported_reason().map(str::to_string),
+            macos_quarantine_fix_command: macos_quarantine_fix_command_for_target(
+                platform,
+                &install_target,
+            ),
             phase: UpdatePhase::Idle,
             last_checked_at_unix: None,
             previous_install_error: previous_install_error.clone(),
@@ -944,6 +949,10 @@ impl UpdateManager {
                 .install_target
                 .unsupported_reason()
                 .map(str::to_string),
+            macos_quarantine_fix_command: macos_quarantine_fix_command_for_target(
+                self.inner.platform,
+                &self.inner.install_target,
+            ),
             phase,
             last_checked_at_unix,
             previous_install_error,
@@ -1421,11 +1430,64 @@ for ($i = 0; $i -lt 150; $i++) {
 Start-Sleep -Milliseconds 400
 
 $cleanDir = $InstallDir.TrimEnd('\', '/')
+$prefix = [System.IO.Path]::GetFullPath($cleanDir).TrimEnd('\', '/') + '\'
+$targetBins = @('tuka.exe', 'tukad.exe', 'agent-browser.exe', 'win-ctl.exe', 'rg.exe')
+
+function Get-InstallDirProcessIds([string[]]$Names) {
+    $pids = New-Object System.Collections.Generic.HashSet[int]
+    try {
+        foreach ($p in (Get-CimInstance Win32_Process -ErrorAction Stop)) {
+            $exe = $p.ExecutablePath
+            if (-not $exe) { continue }
+            $full = [System.IO.Path]::GetFullPath($exe)
+            if (-not $full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            $leaf = [System.IO.Path]::GetFileName($full).ToLowerInvariant()
+            if ($Names -contains $leaf) { [void]$pids.Add([int]$p.ProcessId) }
+        }
+    } catch {
+        $baseNames = $Names | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) }
+        foreach ($p in (Get-Process -Name $baseNames -ErrorAction SilentlyContinue)) {
+            $exe = $p.Path
+            if (-not $exe) { continue }
+            $full = [System.IO.Path]::GetFullPath($exe)
+            if ($full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { [void]$pids.Add([int]$p.Id) }
+        }
+    }
+    return @($pids)
+}
+
+function Stop-ProcessTreeById([int]$ProcessId) {
+    if ($ProcessId -le 0 -or $ProcessId -eq $PID) { return }
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        & taskkill.exe /T /F /PID $ProcessId 2>$null | Out-Null
+        Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+    } catch {
+        # Ignore race when target process already exited.
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+}
+
+# Clean up any lingering bundled background helpers under $cleanDir (such as tukad or detached
+# agent-browser daemons) so Inno Setup never hits file-in-use errors during silent updates.
+try {
+    for ($attempt = 0; $attempt -lt 15; $attempt++) {
+        $remaining = @(Get-InstallDirProcessIds $targetBins)
+        if ($remaining.Count -eq 0) { break }
+        foreach ($id in $remaining) { Stop-ProcessTreeById $id }
+        Start-Sleep -Milliseconds 300
+    }
+} catch {
+    # Best-effort pre-cleanup; Inno Setup PrepareToInstall also cleans up under {app}.
+}
+
 $args = @(
     '/VERYSILENT',
     '/SUPPRESSMSGBOXES',
     '/NORESTART',
-    '/CLOSEAPPLICATIONS',
+    '/NOCLOSEAPPLICATIONS',
     ('/DIR="' + $cleanDir + '"'),
     ('/LOG="' + $LogPath + '"')
 )
@@ -1456,6 +1518,7 @@ TARGET_APP="$3"
 BACKUP_APP="$4"
 CLEANUP_DIR="$5"
 ERROR_MARKER="$6"
+FIX_CMD="$7"
 
 i=0
 while [ "$i" -lt 150 ]; do
@@ -1485,11 +1548,95 @@ if ! mv "$STAGED_APP" "$TARGET_APP" 2>/dev/null; then
   fi
 fi
 
-rm -rf "$BACKUP_APP" "$CLEANUP_DIR"
+/usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
 touch "$TARGET_APP" 2>/dev/null || true
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
-open "$TARGET_APP" >/dev/null 2>&1 || true
+
+TARGET_EXEC="$TARGET_APP/Contents/MacOS/tuka"
+REAL_TARGET_APP="$(cd "$TARGET_APP" 2>/dev/null && pwd -P || printf '%s' "$TARGET_APP")"
+REAL_TARGET_EXEC="$REAL_TARGET_APP/Contents/MacOS/tuka"
+
+is_target_running() {
+  ps -ax -o command= 2>/dev/null | awk -v a="$TARGET_EXEC" -v b="$REAL_TARGET_EXEC" '
+    $0 == a || index($0, a " ") == 1 || $0 == b || index($0, b " ") == 1 { found = 1; exit }
+    END { exit !found }
+  '
+}
+
+rollback_and_relaunch() {
+  REASON="$1"
+  rm -rf "$TARGET_APP"
+  mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+  /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
+  touch "$TARGET_APP" 2>/dev/null || true
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
+  printf '%s\n' "$REASON" > "$ERROR_MARKER"
+  rm -rf "$CLEANUP_DIR"
+  open "$TARGET_APP" >/dev/null 2>&1 || true
+  exit 1
+}
+
+if ! open "$TARGET_APP" >/dev/null 2>&1; then
+  rollback_and_relaunch "新版本 Tuka.app 启动失败，已自动回滚到原版本。若系统拦截未公证应用，请在终端执行：${FIX_CMD}"
+fi
+
+LAUNCHED=0
+j=0
+while [ "$j" -lt 25 ]; do
+  if is_target_running; then
+    sleep 0.5
+    if is_target_running; then
+      LAUNCHED=1
+      break
+    fi
+  fi
+  sleep 0.2
+  j=$((j + 1))
+done
+
+if [ "$LAUNCHED" -ne 1 ]; then
+  rollback_and_relaunch "新版本 Tuka.app 启动超时或被系统拦截，已自动回滚到原版本。若系统拦截未公证应用，请在终端执行：${FIX_CMD}"
+fi
+
+rm -rf "$BACKUP_APP" "$CLEANUP_DIR"
 "#;
+
+pub fn format_macos_quarantine_fix_command(app_bundle: Option<&Path>) -> String {
+    let raw_path = app_bundle
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("/Applications/Tuka.app");
+    format!(
+        "xattr -dr com.apple.quarantine {}",
+        shell_quote_posix_if_needed(raw_path)
+    )
+}
+
+fn macos_quarantine_fix_command_for_target(
+    platform: PlatformKind,
+    install_target: &InstallTarget,
+) -> Option<String> {
+    if !matches!(platform, PlatformKind::MacOsArm64 | PlatformKind::MacOsX64) {
+        return None;
+    }
+    let bundle = match install_target {
+        InstallTarget::MacAppBundle { app_bundle, .. } => Some(app_bundle.as_path()),
+        _ => None,
+    };
+    Some(format_macos_quarantine_fix_command(bundle))
+}
+
+fn shell_quote_posix_if_needed(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+    {
+        raw.to_string()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
 
 fn spawn_platform_installer(
     target: &InstallTarget,
@@ -1665,6 +1812,8 @@ fn spawn_macos_installer(
         std::process::id()
     ));
 
+    let fix_cmd = format_macos_quarantine_fix_command(Some(app_bundle));
+
     Command::new("/bin/sh")
         .arg(&script_path)
         .arg(std::process::id().to_string())
@@ -1673,6 +1822,7 @@ fn spawn_macos_installer(
         .arg(&backup_app)
         .arg(&tag_dir)
         .arg(&error_marker)
+        .arg(&fix_cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2302,6 +2452,270 @@ mod tests {
         assert_eq!(format_bytes_human(51_237_458), "48.9 MB");
         assert_eq!(format_published_date("2026-12-09T14:11:28Z"), "2026-12-09");
         assert!(WINDOWS_INSTALLER_SCRIPT.contains("/VERYSILENT"));
+        assert!(WINDOWS_INSTALLER_SCRIPT.contains("/NOCLOSEAPPLICATIONS"));
+        assert!(!WINDOWS_INSTALLER_SCRIPT.contains("'/CLOSEAPPLICATIONS'"));
+        assert!(WINDOWS_INSTALLER_SCRIPT.contains("tukad.exe"));
+        assert!(WINDOWS_INSTALLER_SCRIPT.contains("agent-browser.exe"));
         assert!(MACOS_INSTALLER_SCRIPT.contains("lsregister"));
+        assert!(MACOS_INSTALLER_SCRIPT.contains("/usr/bin/xattr -dr com.apple.quarantine"));
+        assert!(MACOS_INSTALLER_SCRIPT.contains("rollback_and_relaunch"));
+        let rm_backup_pos = MACOS_INSTALLER_SCRIPT
+            .rfind("rm -rf \"$BACKUP_APP\"")
+            .expect("final backup cleanup");
+        let open_pos = MACOS_INSTALLER_SCRIPT
+            .find("if ! open \"$TARGET_APP\"")
+            .expect("open launch check");
+        assert!(
+            rm_backup_pos > open_pos,
+            "backup app must only be deleted after new app launch succeeds"
+        );
+    }
+
+    #[test]
+    fn formats_macos_quarantine_fix_command_for_paths_and_platforms() {
+        assert_eq!(
+            format_macos_quarantine_fix_command(None),
+            "xattr -dr com.apple.quarantine /Applications/Tuka.app"
+        );
+        assert_eq!(
+            format_macos_quarantine_fix_command(Some(Path::new("/Applications/Tuka.app"))),
+            "xattr -dr com.apple.quarantine /Applications/Tuka.app"
+        );
+        assert_eq!(
+            format_macos_quarantine_fix_command(Some(Path::new("/Users/me/My Apps/Tuka.app"))),
+            "xattr -dr com.apple.quarantine '/Users/me/My Apps/Tuka.app'"
+        );
+        assert_eq!(
+            macos_quarantine_fix_command_for_target(
+                PlatformKind::WindowsX64,
+                &InstallTarget::WindowsDir {
+                    install_dir: PathBuf::from(r"C:\Tuka"),
+                    exe_path: PathBuf::from(r"C:\Tuka\tuka.exe"),
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            macos_quarantine_fix_command_for_target(
+                PlatformKind::MacOsArm64,
+                &InstallTarget::Unsupported {
+                    reason: "dev".into()
+                }
+            ),
+            Some("xattr -dr com.apple.quarantine /Applications/Tuka.app".into())
+        );
+        assert_eq!(
+            macos_quarantine_fix_command_for_target(
+                PlatformKind::MacOsArm64,
+                &InstallTarget::MacAppBundle {
+                    app_bundle: PathBuf::from("/Users/test/Applications/Tuka.app"),
+                    exe_path: PathBuf::from("/Users/test/Applications/Tuka.app/Contents/MacOS/tuka"),
+                }
+            ),
+            Some("xattr -dr com.apple.quarantine /Users/test/Applications/Tuka.app".into())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_installer_script_rolls_back_when_open_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let temp = unique_temp_dir("tuka-macos-rollback");
+        let bin_dir = temp.join("bin");
+        let cleanup_dir = temp.join("cleanup");
+        let staged_app = cleanup_dir.join("Tuka.app");
+        let target_app = temp.join("Tuka.app");
+        let backup_app = temp.join(".Tuka.app.backup");
+        let error_marker = temp.join("install-error.txt");
+        let script_path = temp.join("apply-update.sh");
+
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(staged_app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+        std::fs::write(staged_app.join("Contents/version.txt"), "new-version").unwrap();
+        std::fs::write(target_app.join("Contents/version.txt"), "old-version").unwrap();
+
+        let stub_open = bin_dir.join("open");
+        std::fs::write(&stub_open, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&stub_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(&script_path, MACOS_INSTALLER_SCRIPT.as_bytes()).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fix_cmd = format_macos_quarantine_fix_command(Some(&target_app));
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let status = Command::new("/bin/sh")
+            .env("PATH", path_env)
+            .arg(&script_path)
+            .arg("999999")
+            .arg(&staged_app)
+            .arg(&target_app)
+            .arg(&backup_app)
+            .arg(&cleanup_dir)
+            .arg(&error_marker)
+            .arg(&fix_cmd)
+            .status()
+            .unwrap();
+
+        assert!(!status.success(), "expected non-zero exit on rollback");
+        assert_eq!(
+            std::fs::read_to_string(target_app.join("Contents/version.txt")).unwrap(),
+            "old-version"
+        );
+        let err_text = std::fs::read_to_string(&error_marker).unwrap();
+        assert!(
+            err_text.contains(&fix_cmd),
+            "error marker should include fix command, got: {err_text}"
+        );
+        assert!(!backup_app.exists());
+        assert!(!cleanup_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_installer_script_commits_and_cleans_backup_after_launch_verified() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let temp = unique_temp_dir("tuka-macos-commit");
+        let bin_dir = temp.join("bin");
+        let cleanup_dir = temp.join("cleanup");
+        let staged_app = cleanup_dir.join("Tuka.app");
+        let target_app = temp.join("Tuka.app");
+        let backup_app = temp.join(".Tuka.app.backup");
+        let error_marker = temp.join("install-error.txt");
+        let script_path = temp.join("apply-update.sh");
+
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(staged_app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+        std::fs::write(staged_app.join("Contents/version.txt"), "new-version").unwrap();
+        std::fs::write(target_app.join("Contents/version.txt"), "old-version").unwrap();
+
+        // Copy a real Mach-O binary (/bin/sleep) and ad-hoc sign it so Apple Silicon AMFI allows
+        // execution and `ps -ax -o command=` reports the exact bundle executable path.
+        let fake_tuka = staged_app.join("Contents/MacOS/tuka");
+        std::fs::copy("/bin/sleep", &fake_tuka).unwrap();
+        std::fs::set_permissions(&fake_tuka, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sign_status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&fake_tuka)
+            .status()
+            .unwrap();
+        assert!(sign_status.success(), "ad-hoc codesign failed");
+
+        // Stub `open` that launches Contents/MacOS/tuka in the background.
+        let stub_open = bin_dir.join("open");
+        std::fs::write(
+            &stub_open,
+            "#!/bin/sh\n\"$1/Contents/MacOS/tuka\" 2 >/dev/null 2>&1 &\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(&script_path, MACOS_INSTALLER_SCRIPT.as_bytes()).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fix_cmd = format_macos_quarantine_fix_command(Some(&target_app));
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let status = Command::new("/bin/sh")
+            .env("PATH", path_env)
+            .arg(&script_path)
+            .arg("999999")
+            .arg(&staged_app)
+            .arg(&target_app)
+            .arg(&backup_app)
+            .arg(&cleanup_dir)
+            .arg(&error_marker)
+            .arg(&fix_cmd)
+            .status()
+            .unwrap();
+
+        assert!(status.success(), "expected zero exit on healthy launch");
+        assert_eq!(
+            std::fs::read_to_string(target_app.join("Contents/version.txt")).unwrap(),
+            "new-version"
+        );
+        assert!(!backup_app.exists(), "backup should be removed after verified launch");
+        assert!(!cleanup_dir.exists(), "cleanup dir should be removed");
+        assert!(!error_marker.exists(), "no error marker expected");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_installer_script_rolls_back_when_launched_app_exits_immediately() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let temp = unique_temp_dir("tuka-macos-crash-rollback");
+        let bin_dir = temp.join("bin");
+        let cleanup_dir = temp.join("cleanup");
+        let staged_app = cleanup_dir.join("Tuka.app");
+        let target_app = temp.join("Tuka.app");
+        let backup_app = temp.join(".Tuka.app.backup");
+        let error_marker = temp.join("install-error.txt");
+        let script_path = temp.join("apply-update.sh");
+
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(staged_app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(target_app.join("Contents/MacOS")).unwrap();
+        std::fs::write(staged_app.join("Contents/version.txt"), "new-version").unwrap();
+        std::fs::write(target_app.join("Contents/version.txt"), "old-version").unwrap();
+
+        // Stub `open` returns 0 (simulating Gatekeeper / immediate crash where the app never stays alive).
+        let stub_open = bin_dir.join("open");
+        std::fs::write(&stub_open, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(&script_path, MACOS_INSTALLER_SCRIPT.as_bytes()).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let fix_cmd = format_macos_quarantine_fix_command(Some(&target_app));
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let status = Command::new("/bin/sh")
+            .env("PATH", path_env)
+            .arg(&script_path)
+            .arg("999999")
+            .arg(&staged_app)
+            .arg(&target_app)
+            .arg(&backup_app)
+            .arg(&cleanup_dir)
+            .arg(&error_marker)
+            .arg(&fix_cmd)
+            .status()
+            .unwrap();
+
+        assert!(!status.success(), "expected non-zero exit when app never stays running");
+        assert_eq!(
+            std::fs::read_to_string(target_app.join("Contents/version.txt")).unwrap(),
+            "old-version"
+        );
+        let err_text = std::fs::read_to_string(&error_marker).unwrap();
+        assert!(
+            err_text.contains(&fix_cmd),
+            "error marker should include fix command, got: {err_text}"
+        );
+        assert!(!backup_app.exists());
+        assert!(!cleanup_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

@@ -2945,10 +2945,10 @@ impl TukaApp {
                     cx.quit();
                 }
                 Ok(Err(err)) => {
-                    this.set_banner(format!("自动安装更新失败：{err}"), true, cx);
+                    this.set_banner(format!("安装更新失败：{err}"), true, cx);
                 }
                 Err(err) => {
-                    this.set_banner(format!("自动安装任务异常中止：{err}"), true, cx);
+                    this.set_banner(format!("更新安装任务异常中止：{err}"), true, cx);
                 }
             });
         })
@@ -2974,7 +2974,7 @@ impl TukaApp {
                 let path = downloaded_path.clone();
                 let tag = release.tag_name.clone();
                 let msg = format!(
-                    "Tuka v{} 已下载并校验就绪，重启后将自动完成升级",
+                    "Tuka v{} 已下载并校验就绪，点击「立即重启并安装」完成升级",
                     release.version
                 );
                 Some(
@@ -3190,7 +3190,7 @@ impl TukaApp {
                     .border_color(theme.info.opacity(0.25))
                     .child(Spinner::new().xsmall().color(theme.primary))
                     .child(div().flex_1().min_w_0().text_sm().child(format!(
-                        "正在启动 Tuka v{} 自动安装程序，即将退出并重启…",
+                        "正在启动 Tuka v{} 更新安装程序，即将退出并重启…",
                         release.version
                     )))
                     .into_any_element(),
@@ -13827,6 +13827,14 @@ impl TukaApp {
                     this.updater.clear_previous_install_error();
                     this.update_snapshot = this.updater.snapshot();
                     cx.notify();
+                },
+                |this, cmd, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                    this.set_banner(
+                        "已复制 macOS 隔离属性修复命令，请在终端中粘贴执行",
+                        false,
+                        cx,
+                    );
                 },
             );
             v_flex()
