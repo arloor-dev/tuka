@@ -3,7 +3,9 @@ name: Release macOS
 on:
   push:
     tags:
-      - "v*+macos"
+      # GitHub glob treats `+` as a quantifier, so `v*+macos` never matches
+      # `v0.1.10+macos`. Match the suffix instead, plus legacy `macos-v*` tags.
+      - "*macos"
       - "macos-v*"
   workflow_dispatch:
     inputs:
