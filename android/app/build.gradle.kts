@@ -26,7 +26,9 @@ fun readDesktopCargoVersion(): String {
     val cargoToml = rootProject.file("../desktop/Cargo.toml")
     check(cargoToml.exists()) { "Missing desktop/Cargo.toml at ${cargoToml.absolutePath}" }
     var inPackage = false
+    var version: String? = null
     cargoToml.forEachLine { raw ->
+        if (version != null) return@forEachLine
         val line = raw.trim()
         when {
             line == "[package]" -> inPackage = true
@@ -34,12 +36,12 @@ fun readDesktopCargoVersion(): String {
             inPackage -> {
                 val match = Regex("""^version\s*=\s*"([^"]+)"""").find(line)
                 if (match != null) {
-                    return match.groupValues[1]
+                    version = match.groupValues[1]
                 }
             }
         }
     }
-    error("Could not find [package] version in ${cargoToml.absolutePath}")
+    return version ?: error("Could not find [package] version in ${cargoToml.absolutePath}")
 }
 
 val versionPropsFile = rootProject.file("version.properties")
