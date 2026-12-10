@@ -15,6 +15,10 @@ on:
         required: false
         default: false
         type: boolean
+      release_notes:
+        description: "自定义 Release Note（可选，Markdown；插入安装说明之后。也可用仓库变量 MACOS_RELEASE_NOTES）"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -311,6 +315,7 @@ jobs:
           ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
           SIGNING_MODE: ${{ steps.signing.outputs.mode }}
           NOTARIZED: ${{ steps.notarize.outputs.notarized || 'false' }}
+          RELEASE_NOTES: ${{ inputs.release_notes || vars.MACOS_RELEASE_NOTES || '' }}
         run: |
           set -euo pipefail
 
@@ -327,6 +332,12 @@ jobs:
               echo "> \`\`\`bash"
               echo "> xattr -dr com.apple.quarantine /Applications/Tuka.app"
               echo "> \`\`\`"
+              echo ""
+            fi
+            if [ -n "${RELEASE_NOTES}" ]; then
+              echo "### 更新说明"
+              echo ""
+              printf '%s\n' "${RELEASE_NOTES}"
               echo ""
             fi
             echo "### SHA-256 校验"
