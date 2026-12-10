@@ -39,7 +39,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -118,10 +118,12 @@ jobs:
           echo "Resolved macOS release: tag=${TAG_NAME}, version=${APP_VERSION}, build=${RUN_NUMBER}, arch=${ARCH_NAME}, publish=${SHOULD_PUBLISH}"
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: daemon/go.mod
-          cache-dependency-path: daemon/go.sum
+          # Local self-hosted runner already persists ~/go/pkg/mod (read-only 0444);
+          # remote cache restore downloads ~1.3 GB and fails tar unlink on existing files.
+          cache: false
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -132,7 +134,7 @@ jobs:
           workspaces: desktop
 
       - name: Cache bundled tools (ripgrep, agent-browser)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: desktop/target/bundle-tools
           key: tuka-bundle-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/bundle-macos.sh') }}
@@ -140,7 +142,7 @@ jobs:
             tuka-bundle-tools-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Cache Swift mac-ctl build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: computer-use/macos/.build
           key: tuka-mac-ctl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('computer-use/macos/Package.swift', 'computer-use/macos/Sources/**') }}
@@ -243,7 +245,7 @@ jobs:
           )
 
       - name: Upload workflow build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tuka-macos-${{ steps.meta.outputs.app_version }}-${{ steps.meta.outputs.arch }}
           path: ${{ steps.meta.outputs.release_dir }}/*
