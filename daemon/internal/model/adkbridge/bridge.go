@@ -121,7 +121,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		var preview, delivered []hitl.SteerMessage
 		candidate := request
 		ic, _ := ctx.(agent.InvocationContext)
-		if b.Steering != nil && ic != nil && ic.Session() != nil {
+		if b.Steering != nil && !hitl.TurnInterruptSteer(ctx) && ic != nil && ic.Session() != nil {
 			sess := ic.Session()
 			preview = b.Steering.ForInvocation(sess.UserID(), sess.ID(), ic.InvocationID())
 			if len(preview) > 0 {
@@ -184,7 +184,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			yield(nil, contracts.ContextError("model request", err))
 			return
 		}
-		if b.Steering != nil && ic != nil && ic.Session() != nil {
+		if b.Steering != nil && !hitl.TurnInterruptSteer(ctx) && ic != nil && ic.Session() != nil {
 			sess := ic.Session()
 			delivered, _ = b.Steering.ConsumeForInvocation(sess.UserID(), sess.ID(), ic.InvocationID(), "main")
 			hitl.InjectSteeringIntoRequest(request, delivered)

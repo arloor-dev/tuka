@@ -41,6 +41,17 @@ impl ToolCallItem {
         {
             return true;
         }
+        if res
+            .get("stop_reason")
+            .and_then(|v| v.as_str())
+            .is_some_and(|reason| {
+                reason.eq_ignore_ascii_case("cancelled")
+                    || reason.eq_ignore_ascii_case("user_steer")
+                    || reason.eq_ignore_ascii_case("human_takeover")
+            })
+        {
+            return true;
+        }
         let Some(err) = res.get("error").and_then(|v| v.as_str()) else {
             return false;
         };
@@ -1451,6 +1462,12 @@ mod tests {
         assert!(make_tc(json!({
             "error": "browser_agent: cancelled: browser subagent cancelled",
             "error_code": "cancelled"
+        }))
+        .is_interrupted_result());
+        assert!(make_tc(json!({
+            "partial": true,
+            "stop_reason": "cancelled",
+            "summary": "interrupted by user steering"
         }))
         .is_interrupted_result());
         assert!(!make_tc(json!({

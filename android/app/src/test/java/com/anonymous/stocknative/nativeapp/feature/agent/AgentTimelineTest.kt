@@ -15,6 +15,34 @@ import org.junit.Test
 class AgentTimelineTest {
 
     @Test
+    fun countsInterruptedToolResultsAsStopped() {
+        for (reason in listOf("CANCELLED", "User_Steer", "human_takeover")) {
+            val execution = ToolExecution(
+                call = null,
+                result = AgentPart(
+                    type = "tool_result",
+                    name = "browser_agent",
+                    result = buildJsonObject {
+                        put("stop_reason", JsonPrimitive(reason))
+                        put("error", JsonPrimitive("Stopped by the user"))
+                    },
+                ),
+                callLocation = null,
+                resultLocation = null,
+            )
+            assertTrue(toolExecutionIsInterrupted(execution))
+            assertFalse(toolExecutionHasError(execution))
+            val summary = summarizeActivity(listOf(ActivityStep.ToolCall(reason, execution)), running = true)
+            assertEquals(1, summary.stopped)
+            assertEquals(0, summary.failures)
+            assertEquals(
+                SubagentStatus.INTERRUPTED,
+                buildSubagentExecutionView(execution, liveSteps = null, sessionRunning = true).status,
+            )
+        }
+    }
+
+    @Test
     fun collapsesConsecutiveThinkingAndToolCallsAcrossTurnsAndAggregatesUsage() {
         val events = listOf(
             AgentEvent(

@@ -4411,7 +4411,7 @@ fn render_shell_tool_card(
 
     let exit_spoken = if !tc.completed && running {
         "运行中".to_string()
-    } else if !tc.completed {
+    } else if !tc.completed || tc.is_interrupted_result() {
         "已停止".to_string()
     } else if timed_out {
         "执行超时".to_string()
@@ -4434,6 +4434,8 @@ fn render_shell_tool_card(
             .child(Spinner::new().xsmall().color(theme.primary))
             .child("运行中")
             .into_any_element()
+    } else if tc.is_interrupted_result() {
+        render_tool_status_badge(tc, is_err, running, cx)
     } else if timed_out {
         div()
             .px_1p5()

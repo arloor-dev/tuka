@@ -204,6 +204,12 @@ export function toolExecutionIsInterrupted(execution: ToolExecution): boolean {
   const resObj = asRecord(execution.result?.result);
   if (!resObj) return false;
   if (
+    typeof resObj.stop_reason === "string" &&
+    ["cancelled", "user_steer", "human_takeover"].includes(resObj.stop_reason.toLowerCase())
+  ) {
+    return true;
+  }
+  if (
     typeof resObj.error_code === "string" &&
     resObj.error_code.trim().toLowerCase() === "cancelled"
   ) {

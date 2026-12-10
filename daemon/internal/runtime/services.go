@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/feishubind"
 	"github.com/arloor/tuka/daemon/internal/feishuselection"
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
@@ -189,6 +191,15 @@ func (s *serializedSessionService) Delete(ctx context.Context, request *session.
 }
 
 func (s *serializedSessionService) AppendEvent(ctx context.Context, current session.Session, event *session.Event) error {
+	// When a turn is interrupted by mid-run user steering, ADK still needs to
+	// persist the interrupted tool's FunctionResponse (or in-flight user event)
+	// before the next steering turn starts. Detach cancellation for a bounded
+	// write window so SQLite does not reject the cleanup write with context.Canceled.
+	if errors.Is(context.Cause(ctx), hitl.ErrSteerInterrupted) {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		ctx = persistCtx
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	trackSessionActivity(current, event)

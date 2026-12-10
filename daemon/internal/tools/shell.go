@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/hostenv"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
 	"google.golang.org/adk/v2/agent"
@@ -376,6 +377,28 @@ func (s *ShellService) run(ctx context.Context, input ShellInput, additionalEnvi
 		killShellProcess(cmd)
 		waitErr := s.waitForStoppedProcess(waitResult)
 		if ctx.Err() != nil {
+			if errors.Is(context.Cause(ctx), hitl.ErrSteerInterrupted) {
+				if ac, ok := ctx.(agent.Context); ok {
+					partialOut := shellOutput(stdout, stderr, commandExitCode(waitErr), false)
+					if partialOut.Stdout != "" || partialOut.Stderr != "" {
+						recorded := map[string]any{
+							"error":          SteerInterruptedToolMessage,
+							"error_code":     string(ErrorCancelled),
+							"interrupted_by": "steer",
+						}
+						if partialOut.Stdout != "" {
+							recorded["stdout"] = partialOut.Stdout
+						}
+						if partialOut.Stderr != "" {
+							recorded["stderr"] = partialOut.Stderr
+						}
+						if partialOut.Truncated {
+							recorded["truncated"] = true
+						}
+						hitl.RecordTurnToolResult(ctx, ac.FunctionCallID(), recorded)
+					}
+				}
+			}
 			return ShellOutput{}, contextToolError("shell", ctx.Err())
 		}
 		return shellOutput(stdout, stderr, commandExitCode(waitErr), true), nil

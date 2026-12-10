@@ -591,7 +591,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		if ctx.Err() != nil {
 			return nil, contextErr(ToolName, ctx.Err())
 		}
-		if s.steer != nil {
+		if s.steer != nil && !hitl.TurnInterruptSteer(toolCtx) {
 			allSteers, freshSteers := s.steer.ConsumeForInvocation(userID, parentSessionID, subSteerKey, ToolName)
 			if len(freshSteers) > 0 {
 				journal.Record("user_steer", map[string]any{"messages": freshSteers})
@@ -687,6 +687,11 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	) {
 		if runErr != nil {
 			if toolCtx.Err() != nil {
+				if errors.Is(context.Cause(toolCtx), hitl.ErrSteerInterrupted) {
+					stopReason = "cancelled"
+					stopDetail = tools.SteerInterruptedToolMessage
+					break
+				}
 				return output, contextErr(ToolName, toolCtx.Err())
 			}
 			stepMu.Lock()
@@ -711,6 +716,11 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			continue
 		}
 		if toolCtx.Err() != nil {
+			if errors.Is(context.Cause(toolCtx), hitl.ErrSteerInterrupted) {
+				stopReason = "cancelled"
+				stopDetail = tools.SteerInterruptedToolMessage
+				break
+			}
 			return output, contextErr(ToolName, toolCtx.Err())
 		}
 		if event.ErrorCode != "" || event.ErrorMessage != "" {
@@ -736,8 +746,13 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		}
 	}
 
-	if toolCtx.Err() != nil {
+	steerInterrupted := toolCtx.Err() != nil && errors.Is(context.Cause(toolCtx), hitl.ErrSteerInterrupted)
+	if toolCtx.Err() != nil && !steerInterrupted {
 		return output, contextErr(ToolName, toolCtx.Err())
+	}
+	if steerInterrupted && stopReason == "" {
+		stopReason = "cancelled"
+		stopDetail = tools.SteerInterruptedToolMessage
 	}
 
 	stepMu.Lock()
@@ -1263,6 +1278,8 @@ func stopReasonLabel(reason string) string {
 		return "模型请求异常中断"
 	case "subagent_error":
 		return "子代理返回错误"
+	case "cancelled":
+		return "用户实时引导中断"
 	case "empty_summary":
 		return "未返回最终文本总结"
 	default:

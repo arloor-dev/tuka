@@ -15,6 +15,10 @@ import (
 // stopped before the tool returned. The tool may already have had side effects.
 const InterruptedToolCallMessage = "interrupted: the turn was stopped before this tool returned; its outcome is unknown and it may have partially run"
 
+// SteerInterruptedToolCallMessage is the tool result recorded when a running
+// tool is interrupted by mid-run user steering before it returns.
+const SteerInterruptedToolCallMessage = "interrupted: cancelled by user steering guidance"
+
 // interruptedTailWindow bounds how much recent history is read. The open calls
 // sit at most a few response and metadata events from the end of the session.
 const interruptedTailWindow = 64
@@ -34,25 +38,50 @@ const interruptedTailWindow = 64
 // Long-running calls and tool confirmations are legitimately pending and are
 // never closed. It returns the number of calls closed.
 func CloseInterruptedToolCalls(ctx context.Context, sessions session.Service, appName, userID, sessionID string) (int, error) {
+	_, closed, err := CloseInterruptedToolCallsEvent(ctx, sessions, appName, userID, sessionID, InterruptedToolCallMessage, nil, nil)
+	return closed, err
+}
+
+// CloseInterruptedToolCallsEvent closes unanswered trailing tool calls using
+// per-call override payloads (when available) or the provided error message and
+// optional extra response fields, returning the appended FunctionResponse event
+// so live SSE streams can broadcast it too.
+func CloseInterruptedToolCallsEvent(ctx context.Context, sessions session.Service, appName, userID, sessionID, message string, extra map[string]any, overrides map[string]map[string]any) (*session.Event, int, error) {
+	if strings.TrimSpace(message) == "" {
+		message = InterruptedToolCallMessage
+	}
 	response, err := sessions.Get(ctx, &session.GetRequest{
 		AppName: appName, UserID: userID, SessionID: sessionID, NumRecentEvents: interruptedTailWindow,
 	})
 	if errors.Is(err, session.ErrNotFound) {
-		return 0, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	stored := response.Session
 	callEvent, open := openTailToolCalls(slices.Collect(stored.Events().All()))
 	if len(open) == 0 {
-		return 0, nil
+		return nil, 0, nil
 	}
 	parts := make([]*genai.Part, 0, len(open))
 	for _, call := range open {
+		var payload map[string]any
+		if override := overrides[call.ID]; len(override) > 0 {
+			payload = make(map[string]any, len(override))
+			for k, v := range override {
+				payload[k] = v
+			}
+		} else {
+			payload = make(map[string]any, 1+len(extra))
+			for k, v := range extra {
+				payload[k] = v
+			}
+			payload["error"] = message
+		}
 		parts = append(parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{
 			ID: call.ID, Name: call.Name,
-			Response: map[string]any{"error": InterruptedToolCallMessage},
+			Response: payload,
 		}})
 	}
 	event := session.NewEvent(ctx, callEvent.InvocationID)
@@ -61,9 +90,9 @@ func CloseInterruptedToolCalls(ctx context.Context, sessions session.Service, ap
 	event.IsolationScope = callEvent.IsolationScope
 	event.LLMResponse = model.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: parts}}
 	if err := sessions.AppendEvent(ctx, stored, event); err != nil {
-		return 0, err
+		return nil, 0, err
 	}
-	return len(open), nil
+	return event, len(open), nil
 }
 
 // openTailToolCalls walks back from the newest event over response-only and

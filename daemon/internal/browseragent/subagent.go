@@ -660,7 +660,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		if ctx.Err() != nil {
 			return nil, contextErr(ToolName, ctx.Err())
 		}
-		if s.steer != nil {
+		if s.steer != nil && !hitl.TurnInterruptSteer(toolCtx) {
 			allSteers, freshSteers := s.steer.ConsumeForInvocation(userID, parentSessionID, subSteerKey, ToolName)
 			if len(freshSteers) > 0 {
 				if err := journal.Input(ctx, "user_steer", freshSteers); err != nil {
@@ -757,6 +757,11 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		if runErr != nil {
 			// Respect parent/user cancellation immediately.
 			if toolCtx.Err() != nil {
+				if errors.Is(context.Cause(toolCtx), hitl.ErrSteerInterrupted) {
+					stopReason = "cancelled"
+					stopDetail = tools.SteerInterruptedToolMessage
+					break
+				}
 				return output, contextErr(ToolName, toolCtx.Err())
 			}
 			stepMu.Lock()
@@ -781,6 +786,11 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 			continue
 		}
 		if toolCtx.Err() != nil {
+			if errors.Is(context.Cause(toolCtx), hitl.ErrSteerInterrupted) {
+				stopReason = "cancelled"
+				stopDetail = tools.SteerInterruptedToolMessage
+				break
+			}
 			return output, contextErr(ToolName, toolCtx.Err())
 		}
 		if event.ErrorCode != "" || event.ErrorMessage != "" {
@@ -806,15 +816,23 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		}
 	}
 
-	if toolCtx.Err() != nil {
+	steerInterrupted := toolCtx.Err() != nil && errors.Is(context.Cause(toolCtx), hitl.ErrSteerInterrupted)
+	if toolCtx.Err() != nil && !steerInterrupted {
 		return output, contextErr(ToolName, toolCtx.Err())
 	}
-
-	probeBaseCtx := runCtx
-	if probeBaseCtx.Err() != nil && toolCtx.Err() == nil {
-		probeBaseCtx = context.WithValue(toolCtx, subagentrun.ContextKey{}, journal)
+	if steerInterrupted && stopReason == "" {
+		stopReason = "cancelled"
+		stopDetail = tools.SteerInterruptedToolMessage
 	}
-	currentURL, pageTitle := s.probePageMeta(probeBaseCtx, sess, abBin)
+
+	var currentURL, pageTitle string
+	if !steerInterrupted {
+		probeBaseCtx := runCtx
+		if probeBaseCtx.Err() != nil && toolCtx.Err() == nil {
+			probeBaseCtx = context.WithValue(toolCtx, subagentrun.ContextKey{}, journal)
+		}
+		currentURL, pageTitle = s.probePageMeta(probeBaseCtx, sess, abBin)
+	}
 
 	stepMu.Lock()
 	totalSteps := steps
@@ -1403,6 +1421,8 @@ func stopReasonLabel(reason string) string {
 		return "模型请求异常中断"
 	case "subagent_error":
 		return "子代理返回错误"
+	case "cancelled":
+		return "用户实时引导中断"
 	case "empty_summary":
 		return "未返回最终文本总结"
 	default:

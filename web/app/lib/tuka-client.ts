@@ -727,6 +727,16 @@ export async function downloadTukaAttachment(
 export function normalizePendingQuestion(value: unknown): TukaPendingQuestion | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
+  // Global SSE wraps the pending question as { sessionId, requestId, question }.
+  // Desktop/Android already read payload.question; unwrap here so every web
+  // caller (live events, session detail, GET /questions) accepts both shapes.
+  if (!Array.isArray(record.questions)) {
+    const nested = record.question ?? record.pendingQuestion;
+    if (nested && typeof nested === "object") {
+      const fromNested = normalizePendingQuestion(nested);
+      if (fromNested) return fromNested;
+    }
+  }
   const requestId =
     typeof record.requestId === "string"
       ? record.requestId.trim()

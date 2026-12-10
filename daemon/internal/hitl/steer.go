@@ -1,8 +1,10 @@
 package hitl
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +23,106 @@ const (
 var (
 	ErrInvalidSteer = errors.New("invalid steer message")
 	ErrSteerFull    = errors.New("too many queued steer messages")
+	// ErrSteerInterrupted is used as a context cancel cause when a mid-run user
+	// steering message interrupts the active turn (running tools or in-flight LLM
+	// call) so the session can immediately persist the steering message and
+	// resume with the user's new direction.
+	ErrSteerInterrupted = errors.New("interrupted by user steering")
 )
+
+type turnInterruptSteerKey struct{}
+
+type turnToolResults struct {
+	mu      sync.Mutex
+	results map[string]map[string]any
+}
+
+// WithTurnInterruptSteer marks ctx as owned by a turn-level steer-interrupt loop
+// (such as api.Server.runSSE). When set, intermediate model/subagent callbacks
+// leave queued steers in the broker so the turn loop can interrupt active tools,
+// persist the steering message as a visible user event, and start the next turn.
+// It also attaches a per-turn tool-result cache so completed parallel tool calls,
+// partial shell output, or subagent progress survive ADK's cancelled emit path.
+func WithTurnInterruptSteer(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, turnInterruptSteerKey{}, &turnToolResults{})
+}
+
+// TurnInterruptSteer reports whether ctx belongs to a turn-level steer-interrupt loop.
+func TurnInterruptSteer(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	store, _ := ctx.Value(turnInterruptSteerKey{}).(*turnToolResults)
+	return store != nil
+}
+
+// RecordTurnToolResult stores a tool's structured result for callID on the
+// current steer-interruptible turn so turn-end repair can persist rich tool
+// output (e.g., subagent partial steps/screenshots, completed parallel sibling
+// calls, or captured shell output) if ADK's cancelled workflow skips emitting
+// the merged FunctionResponse event.
+func RecordTurnToolResult(ctx context.Context, callID string, result map[string]any) {
+	if ctx == nil || len(result) == 0 {
+		return
+	}
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return
+	}
+	store, _ := ctx.Value(turnInterruptSteerKey{}).(*turnToolResults)
+	if store == nil {
+		return
+	}
+	cloned := make(map[string]any, len(result))
+	for k, v := range result {
+		cloned[k] = v
+	}
+	store.mu.Lock()
+	if store.results == nil {
+		store.results = make(map[string]map[string]any)
+	}
+	store.results[callID] = cloned
+	store.mu.Unlock()
+}
+
+// TurnToolResult returns a shallow copy of the recorded result for callID.
+func TurnToolResult(ctx context.Context, callID string) map[string]any {
+	if ctx == nil {
+		return nil
+	}
+	store, _ := ctx.Value(turnInterruptSteerKey{}).(*turnToolResults)
+	if store == nil {
+		return nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return maps.Clone(store.results[strings.TrimSpace(callID)])
+}
+
+// TakeTurnToolResults returns a snapshot of all recorded tool results for the
+// current steer-interruptible turn.
+func TakeTurnToolResults(ctx context.Context) map[string]map[string]any {
+	if ctx == nil {
+		return nil
+	}
+	store, _ := ctx.Value(turnInterruptSteerKey{}).(*turnToolResults)
+	if store == nil {
+		return nil
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.results) == 0 {
+		return nil
+	}
+	out := make(map[string]map[string]any, len(store.results))
+	for k, v := range store.results {
+		out[k] = v
+	}
+	return out
+}
 
 // SteerMessage is a mid-run user guidance note queued for an active session.
 type SteerMessage struct {

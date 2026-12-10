@@ -146,6 +146,9 @@ private fun JsonObject.stringField(key: String): String? {
 
 internal fun toolExecutionIsInterrupted(execution: ToolExecution): Boolean {
     val resObj = execution.result?.result.asObject() ?: return false
+    when (resObj.stringField("stop_reason")?.lowercase()) {
+        "cancelled", "user_steer", "human_takeover" -> return true
+    }
     val errorCode = resObj.stringField("error_code")
     if (errorCode != null && errorCode.equals("cancelled", ignoreCase = true)) {
         return true

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckIcon, QuestionMarkCircleIcon } from "@heroicons/react/24/outline";
 
 import type {
@@ -24,6 +24,8 @@ export function AskUserCard({
   const [selectedMap, setSelectedMap] = useState<Record<string, string[]>>({});
   const [customMap, setCustomMap] = useState<Record<string, string>>({});
 
+  const customInputs = useRef<(HTMLInputElement | null)[]>([]);
+
   useEffect(() => {
     setSelectedMap({});
     setCustomMap({});
@@ -47,20 +49,16 @@ export function AskUserCard({
     });
   };
 
-  const hasAnyAnswer = question.questions.some((item) => {
-    const picked = selectedMap[item.id] || [];
-    const custom = (customMap[item.id] || "").trim();
-    return picked.length > 0 || custom.length > 0;
-  });
+  const answers: TukaQuestionAnswer[] = question.questions.map((item) => ({
+    questionId: item.id,
+    question: item.question,
+    selected: selectedMap[item.id] || [],
+    customText: (customMap[item.id] || "").trim() || undefined,
+  })).filter((answer) => answer.selected.length > 0 || answer.customText);
+  const hasAnyAnswer = answers.length > 0;
 
   const handleSubmit = () => {
     if (submitting || !hasAnyAnswer) return;
-    const answers: TukaQuestionAnswer[] = question.questions.map((item) => ({
-      questionId: item.id,
-      question: item.question,
-      selected: selectedMap[item.id] || [],
-      customText: (customMap[item.id] || "").trim() || undefined,
-    }));
     onSubmit(answers);
   };
 
@@ -148,6 +146,9 @@ export function AskUserCard({
 
               <input
                 type="text"
+                ref={(input) => {
+                  customInputs.current[qIdx] = input;
+                }}
                 value={customValue}
                 disabled={submitting}
                 data-testid={`agent.askUser.custom.${qIdx}`}
@@ -155,9 +156,13 @@ export function AskUserCard({
                   setCustomMap((prev) => ({ ...prev, [item.id]: e.target.value }))
                 }
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key !== "Enter" || e.shiftKey) return;
+                  e.preventDefault();
+                  if (question.questions.length === 1 || answers.length === question.questions.length) {
                     handleSubmit();
+                  } else if (qIdx + 1 < question.questions.length) {
+                    customInputs.current[qIdx + 1]?.focus();
                   }
                 }}
                 placeholder={item.placeholder || "补充说明或输入自定义回答（可选）"}

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -254,9 +255,18 @@ type runRegistry struct {
 	runs map[string]*activeRun
 }
 
+type EarlyToolResult struct {
+	InvocationID string `json:"invocationId,omitempty"`
+	CallID       string `json:"callId"`
+	Name         string `json:"name,omitempty"`
+	Result       any    `json:"result,omitempty"`
+}
+
 type activeRun struct {
-	cancel context.CancelFunc
-	events []EventView
+	earlyToolResults []EarlyToolResult
+	cancel           context.CancelFunc
+	turnCancel       context.CancelCauseFunc
+	events           []EventView
 }
 
 func (r *runRegistry) register(userID, sessionID string, cancel context.CancelFunc) (unregister func()) {
@@ -283,7 +293,7 @@ func (r *runRegistry) registerStream(userID, sessionID string, cancel context.Ca
 	appendEvent = func(event EventView) {
 		r.mu.Lock()
 		if r.runs[key] == run {
-			run.events = append(run.events, event)
+			run.appendEvent(event)
 		}
 		r.mu.Unlock()
 	}
@@ -299,6 +309,30 @@ func (r *runRegistry) cancel(userID, sessionID string) bool {
 		return false
 	}
 	run.cancel()
+	return true
+}
+
+func (r *runRegistry) setTurnCancel(userID, sessionID string, cancel context.CancelCauseFunc) {
+	key := userID + "\x00" + sessionID
+	r.mu.Lock()
+	if run := r.runs[key]; run != nil {
+		run.turnCancel = cancel
+	}
+	r.mu.Unlock()
+}
+
+func (r *runRegistry) interruptTurn(userID, sessionID string, cause error) bool {
+	key := userID + "\x00" + sessionID
+	r.mu.Lock()
+	var cancel context.CancelCauseFunc
+	if run := r.runs[key]; run != nil {
+		cancel = run.turnCancel
+	}
+	r.mu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel(cause)
 	return true
 }
 
@@ -321,8 +355,56 @@ func (r *runRegistry) appendEvent(userID, sessionID string, event EventView) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if run := r.runs[key]; run != nil {
-		run.events = append(run.events, event)
+		run.appendEvent(event)
 	}
+}
+
+// appendEvent is called with the registry lock held.
+func (run *activeRun) appendEvent(event EventView) {
+	run.events = append(run.events, event)
+	for _, part := range event.Parts {
+		if part.Type == "tool_result" && part.CallID != "" {
+			run.earlyToolResults = slices.DeleteFunc(run.earlyToolResults, func(item EarlyToolResult) bool {
+				return item.CallID == part.CallID && (item.InvocationID == "" || event.InvocationID == "" || item.InvocationID == event.InvocationID)
+			})
+		}
+	}
+}
+
+func (r *runRegistry) recordEarlyToolResult(userID, sessionID string, item EarlyToolResult) {
+	item.CallID = strings.TrimSpace(item.CallID)
+	item.InvocationID = strings.TrimSpace(item.InvocationID)
+	if item.CallID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	run := r.runs[userID+"\x00"+sessionID]
+	if run == nil {
+		return
+	}
+	for i, existing := range run.earlyToolResults {
+		if existing.InvocationID == item.InvocationID && existing.CallID == item.CallID {
+			run.earlyToolResults[i] = item
+			return
+		}
+	}
+	run.earlyToolResults = append(run.earlyToolResults, item)
+}
+
+func (r *runRegistry) earlyToolResultsSnapshot(userID, sessionID string) []EarlyToolResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if run := r.runs[userID+"\x00"+sessionID]; run != nil && len(run.earlyToolResults) > 0 {
+		return slices.Clone(run.earlyToolResults)
+	}
+	return nil
+}
+
+func (s *Server) RecordEarlyToolResult(userID, sessionID, invocationID, callID, name string, result any) {
+	s.runs.recordEarlyToolResult(userID, sessionID, EarlyToolResult{
+		InvocationID: invocationID, CallID: callID, Name: name, Result: result,
+	})
 }
 
 func (r *runRegistry) eventsAfter(userID, sessionID string, cursor uint64) ([]EventView, uint64, bool) {
@@ -869,6 +951,9 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
+	if early := s.runs.earlyToolResultsSnapshot(userID, sessionID); len(early) > 0 {
+		payload["earlyToolResults"] = early
+	}
 	if s.cfg.Questions != nil {
 		if pending := s.cfg.Questions.PendingForSession(userID, stored.ID()); pending != nil {
 			payload["pendingQuestion"] = pending
@@ -919,6 +1004,9 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 	}
 	payload := map[string]any{
 		"events": events, "nextCursor": nextCursor, "running": running,
+	}
+	if early := s.runs.earlyToolResultsSnapshot(userID, sessionID); len(early) > 0 {
+		payload["earlyToolResults"] = early
 	}
 	if s.cfg.Questions != nil {
 		if pending := s.cfg.Questions.PendingForSession(userID, sessionID); pending != nil {
@@ -1133,10 +1221,10 @@ func (s *Server) findInvocationUserEvent(userID, sessionID, invocationID string)
 	return nil
 }
 
-// steerRun queues a live mid-run guidance message for an active session.
-// Active subagents (browser_agent / computer_agent) and the main agent inject
-// queued messages before their next model call; messages arriving after the
-// final tool call trigger an immediate follow-up turn on the same run.
+// steerRun queues a live mid-run guidance message for an active session and
+// immediately interrupts the in-flight turn (running tools or model stream)
+// so the steering message is persisted visibly into the conversation and
+// processed right away.
 func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
 	userID, ok := s.userID(w, request)
 	if !ok {
@@ -1177,6 +1265,7 @@ func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
 		}
 		return
 	}
+	s.runs.interruptTurn(userID, sessionID, hitl.ErrSteerInterrupted)
 	writeJSON(w, http.StatusAccepted, map[string]any{"steer": msg})
 }
 
@@ -1219,6 +1308,29 @@ func (s *Server) closeInterruptedToolCalls(ctx context.Context, userID, sessionI
 	if closed > 0 {
 		s.cfg.Logger.InfoContext(ctx, "closed interrupted tool calls", "session_id", sessionID, "calls", closed)
 	}
+}
+
+func (s *Server) closeSteerInterruptedToolCalls(ctx context.Context, userID, sessionID string, overrides map[string]map[string]any) *session.Event {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	ev, closed, err := tukeruntime.CloseInterruptedToolCallsEvent(
+		ctx,
+		s.cfg.Sessions,
+		s.cfg.AppName,
+		userID,
+		sessionID,
+		tukeruntime.SteerInterruptedToolCallMessage,
+		map[string]any{"error_code": "cancelled", "interrupted_by": "steer"},
+		overrides,
+	)
+	if err != nil {
+		s.cfg.Logger.WarnContext(ctx, "close steer-interrupted tool calls", "session_id", sessionID, "error", err)
+		return nil
+	}
+	if closed > 0 {
+		s.cfg.Logger.InfoContext(ctx, "closed steer-interrupted tool calls", "session_id", sessionID, "calls", closed)
+	}
+	return ev
 }
 
 func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
@@ -1566,12 +1678,38 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 
 	currentContent := content
 	currentOptions := options
+	turnIdx := 0
 	for {
-		events := modelRuntime.Runner.Run(runContext, userID, sessionID, currentContent, agent.RunConfig{
+		turnCtx, turnCancel := context.WithCancelCause(hitl.WithTurnInterruptSteer(runContext))
+		s.runs.setTurnCancel(userID, sessionID, turnCancel)
+		if turnIdx > 0 && s.cfg.Steer != nil {
+			if extra := s.cfg.Steer.Drain(userID, sessionID, "main"); len(extra) > 0 {
+				var merged []string
+				for _, p := range currentContent.Parts {
+					if p != nil && p.Text != "" {
+						merged = append(merged, p.Text)
+					}
+				}
+				for _, item := range extra {
+					merged = append(merged, item.Text)
+				}
+				currentContent = genai.NewContentFromText(strings.Join(merged, "\n\n"), genai.RoleUser)
+			}
+		}
+		events := modelRuntime.Runner.Run(turnCtx, userID, sessionID, currentContent, agent.RunConfig{
 			StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
 		}, currentOptions...)
+		openPartials := make(map[string]EventView)
+		turnInterruptedBySteer := false
+		sawAnyEvent := false
 		for event, err := range events {
 			if err != nil {
+				if runContext.Err() == nil && errors.Is(context.Cause(turnCtx), hitl.ErrSteerInterrupted) {
+					turnInterruptedBySteer = true
+					break
+				}
+				s.runs.setTurnCancel(userID, sessionID, nil)
+				turnCancel(nil)
 				runErr = err
 				view := classifyError(err)
 				s.cfg.Logger.ErrorContext(runContext, "Agent run failed",
@@ -1588,6 +1726,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				return
 			}
 			if event != nil {
+				sawAnyEvent = true
 				if usage := event.UsageMetadata; usage != nil {
 					runTokens += int64(usage.TotalTokenCount)
 				}
@@ -1602,14 +1741,61 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			if len(view.Parts) == 0 && view.Error == nil && view.Usage == nil && !view.Reset {
 				continue
 			}
-			s.runs.appendEvent(userID, sessionID, view)
-			if stream.isGone() {
-				continue
+			respKey := view.ResponseID
+			if respKey == "" {
+				respKey = view.InvocationID + "|" + view.Author
 			}
-			_ = stream.writeEvent("event", view)
+			if view.Partial {
+				if view.Reset {
+					delete(openPartials, respKey)
+				} else {
+					openPartials[respKey] = view
+				}
+			} else {
+				delete(openPartials, respKey)
+			}
+			s.runs.appendEvent(userID, sessionID, view)
+			if !stream.isGone() {
+				_ = stream.writeEvent("event", view)
+			}
+			if event.Author == "user" && !event.Partial && s.cfg.Steer != nil && len(s.cfg.Steer.Pending(userID, sessionID)) > 0 {
+				turnCancel(hitl.ErrSteerInterrupted)
+			}
 		}
+		s.runs.setTurnCancel(userID, sessionID, nil)
+		if !turnInterruptedBySteer && runContext.Err() == nil && errors.Is(context.Cause(turnCtx), hitl.ErrSteerInterrupted) {
+			turnInterruptedBySteer = true
+		}
+		turnCancel(nil)
 		if runContext.Err() != nil || s.cfg.Steer == nil {
 			break
+		}
+		if turnInterruptedBySteer {
+			for _, partialView := range openPartials {
+				resetView := EventView{
+					ID:           "reset-" + platform.NewUUID(runContext),
+					ResponseID:   partialView.ResponseID,
+					InvocationID: partialView.InvocationID,
+					Author:       partialView.Author,
+					Partial:      true,
+					Reset:        true,
+					Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
+					Parts:        []EventPart{},
+				}
+				s.runs.appendEvent(userID, sessionID, resetView)
+				if !stream.isGone() {
+					_ = stream.writeEvent("event", resetView)
+				}
+			}
+			if closedEvent := s.closeSteerInterruptedToolCalls(runContext, userID, sessionID, hitl.TakeTurnToolResults(turnCtx)); closedEvent != nil {
+				closedView := projection.project(closedEvent)
+				if len(closedView.Parts) > 0 {
+					s.runs.appendEvent(userID, sessionID, closedView)
+					if !stream.isGone() {
+						_ = stream.writeEvent("event", closedView)
+					}
+				}
+			}
 		}
 		followups := s.cfg.Steer.Drain(userID, sessionID, "main")
 		if len(followups) == 0 {
@@ -1619,8 +1805,19 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		for _, item := range followups {
 			parts = append(parts, item.Text)
 		}
-		currentContent = genai.NewContentFromText(strings.Join(parts, "\n\n"), genai.RoleUser)
 		currentOptions = []runner.RunOption{runner.WithYieldUserMessage()}
+		if turnInterruptedBySteer && !sawAnyEvent {
+			// Keep user parts when steer interrupts the turn before it can persist them.
+			cloned := &genai.Content{Role: genai.RoleUser, Parts: append([]*genai.Part(nil), currentContent.Parts...)}
+			cloned.Parts = append(cloned.Parts, genai.NewPartFromText(strings.Join(parts, "\n\n")))
+			currentContent = cloned
+			if turnIdx == 0 {
+				currentOptions = options
+			}
+		} else {
+			currentContent = genai.NewContentFromText(strings.Join(parts, "\n\n"), genai.RoleUser)
+		}
+		turnIdx++
 	}
 	stopKeepalive()
 	s.waitForAsyncTitle(titleDone, titleApplyWait)

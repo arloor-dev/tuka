@@ -171,6 +171,15 @@ pub struct ImageDimension {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EarlyToolResult {
+    pub invocation_id: String,
+    pub call_id: String,
+    pub name: String,
+    pub result: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
@@ -183,6 +192,8 @@ pub struct SessionDetailResponse {
     pub running: bool,
     #[serde(default)]
     pub pending_question: Option<PendingQuestion>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub early_tool_results: Vec<EarlyToolResult>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pending_steers: Vec<SteerMessage>,
 }
@@ -198,6 +209,8 @@ pub struct RunEventsResponse {
     pub running: bool,
     #[serde(default)]
     pub pending_question: Option<PendingQuestion>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub early_tool_results: Vec<EarlyToolResult>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pending_steers: Vec<SteerMessage>,
 }

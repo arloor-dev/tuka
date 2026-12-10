@@ -6,12 +6,17 @@ import {
   parseUsage,
   resolveActivitySegmentRunningState,
   summarizeActivity,
+  toolExecutionHasError,
+  toolExecutionIsInterrupted,
 } from "~/components/agent/agent-timeline";
 import {
   buildToolExecutionIndex,
+  extractRunEventsDetail,
+  extractSessionDetail,
   formatUsageTokens,
   type AgentEvent,
 } from "~/components/agent/agent-view";
+import { buildSubagentExecutionView } from "~/components/agent/subagent-utils";
 
 describe("cache hit rate", () => {
   const hostedCall: AgentEvent = {
@@ -72,6 +77,29 @@ describe("cache hit rate", () => {
 });
 
 describe("agent-timeline activity running state", () => {
+  for (const stopReason of ["cancelled", "user_steer", "human_takeover"]) {
+    it(`counts ${stopReason} tool results as stopped`, () => {
+      for (const reason of [stopReason, stopReason.toUpperCase()]) {
+        const execution = {
+          call: null,
+          result: {
+            type: "tool_result" as const,
+            name: "browser_agent",
+            result: { stop_reason: reason, error: "Stopped by the user" },
+          },
+          callLocation: null,
+          resultLocation: null,
+        };
+        assert.equal(toolExecutionIsInterrupted(execution), true);
+        assert.equal(toolExecutionHasError(execution), false);
+        const summary = summarizeActivity([{ kind: "tool_call", key: reason, execution }], true);
+        assert.equal(summary.stopped, 1);
+        assert.equal(summary.failures, 0);
+        assert.equal(buildSubagentExecutionView(execution, undefined, true).status, "interrupted");
+      }
+    });
+  }
+
   it("keeps pending tool_call running when the same tail event also emits prose", () => {
     const events: AgentEvent[] = [
       {
@@ -378,5 +406,48 @@ describe("agent-timeline activity running state", () => {
     assert.equal(blocks[2].segments[0]?.kind, "activity");
     assert.equal(blocks[2].segments[1]?.kind, "compaction");
     assert.equal(blocks[2].segments[1].part.status, "compacting");
+  });
+});
+
+describe("early tool results", () => {
+  const calls: AgentEvent = {
+    id: "calls", invocationId: "inv", author: "assistant", partial: false,
+    parts: [
+      { type: "tool_call", name: "ask_user", callId: "ask" },
+      { type: "tool_call", name: "shell", callId: "shell", args: { command: "pwd" } },
+    ],
+  };
+  const answer = { status: "answered", answers: [{ customText: "Use a temporary database" }] };
+  const early = [{ invocationId: "inv", callId: "ask", name: "ask_user", result: answer }];
+
+  it("shows the parallel shell command as active after ask_user completes early", () => {
+    const index = buildToolExecutionIndex([calls], early);
+    const [block] = buildAgentTimeline([calls], index, true);
+    assert.equal(block?.kind, "assistant");
+    const [activity] = block.segments;
+    assert.equal(activity?.kind, "activity");
+    assert.equal(summarizeActivity(activity.steps, true).activeTitle, "正在执行命令 · pwd");
+    assert.deepEqual(index.byCallLocation.get("0:0")?.result?.result, answer);
+  });
+
+  it("prefers the canonical response and keeps invocation IDs isolated", () => {
+    const canonical: AgentEvent = {
+      ...calls, id: "canonical",
+      parts: [{ type: "tool_result", callId: "ask", result: { status: "dismissed" } }],
+    };
+    const index = buildToolExecutionIndex([calls, canonical], early);
+    assert.deepEqual(index.byCallLocation.get("0:0")?.result, canonical.parts[0]);
+    assert.equal(buildToolExecutionIndex(
+      [{ ...calls, invocationId: "other" }], early
+    ).byCallLocation.get("0:0")?.result, null);
+  });
+
+  it("decodes early results from session and run-event payloads", () => {
+    assert.deepEqual(extractSessionDetail({ running: true, earlyToolResults: early }).earlyToolResults, early);
+    assert.deepEqual(extractRunEventsDetail({ data: { running: true, earlyToolResults: [
+      { invocation_id: "inv", call_id: "ask", name: "ask_user", result: answer },
+      { call_id: " " },
+    ] } }).earlyToolResults, early);
+    assert.deepEqual(extractRunEventsDetail({}).earlyToolResults, []);
   });
 });

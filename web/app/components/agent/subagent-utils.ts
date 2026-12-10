@@ -544,6 +544,7 @@ export function buildSubagentExecutionView(
   const interrupted =
     (done && !completed) ||
     stopReason === "cancelled" ||
+    stopReason === "user_steer" ||
     stopReason === "human_takeover" ||
     Boolean(
       errorText &&

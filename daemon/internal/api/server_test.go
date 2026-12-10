@@ -25,11 +25,15 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/glebarez/sqlite"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	adktool "google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
 	"gorm.io/gorm"
 )
@@ -2363,5 +2367,643 @@ func TestDeleteSessionPublishesDeletedEvent(t *testing.T) {
 	server.ServeHTTP(secondRec, secondReq)
 	if secondRec.Code != http.StatusNotFound {
 		t.Fatalf("second delete status = %d, want 404, body = %s", secondRec.Code, secondRec.Body.String())
+	}
+}
+
+type steerToolInterruptModel struct {
+	calls int
+}
+
+func (m *steerToolInterruptModel) Name() string { return "steer-tool-interrupt-model" }
+
+func (m *steerToolInterruptModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, contracts.ContextError("model request", err))
+			return
+		}
+		m.calls++
+		if m.calls == 1 {
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "call-slow-1",
+							Name: "slow_tool",
+							Args: map[string]any{"label": "long-job"},
+						},
+					}},
+				},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		var sawSteer bool
+		var sawInterruptedTool bool
+		for _, c := range req.Contents {
+			if c == nil {
+				continue
+			}
+			for _, p := range c.Parts {
+				if p == nil {
+					continue
+				}
+				if strings.Contains(p.Text, "别等了，直接改用新方案") {
+					sawSteer = true
+				}
+				if p.FunctionResponse != nil && p.FunctionResponse.ID == "call-slow-1" {
+					if errStr, _ := p.FunctionResponse.Response["error"].(string); strings.Contains(errStr, "interrupted:") {
+						sawInterruptedTool = true
+					}
+				}
+			}
+		}
+		reply := fmt.Sprintf("steered-reply sawSteer=%v sawInterruptedTool=%v", sawSteer, sawInterruptedTool)
+		yield(&model.LLMResponse{
+			Content:      genai.NewContentFromText(reply, genai.RoleModel),
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestSteerImmediatelyInterruptsRunningToolAndPersistsVisibleUserMessage(t *testing.T) {
+	persistent, err := runtime.NewPersistentServices(context.Background(), filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+
+	toolStarted := make(chan struct{}, 1)
+	toolCancelled := make(chan struct{}, 1)
+	type slowInput struct {
+		Label string `json:"label"`
+	}
+	type slowOutput struct {
+		Status string `json:"status"`
+	}
+	slowTool, err := functiontool.New(functiontool.Config{
+		Name:        "slow_tool",
+		Description: "Blocks until cancelled.",
+	}, func(ctx agent.Context, _ slowInput) (slowOutput, error) {
+		select {
+		case toolStarted <- struct{}{}:
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			select {
+			case toolCancelled <- struct{}{}:
+			default:
+			}
+			return slowOutput{}, ctx.Err()
+		case <-time.After(15 * time.Second):
+			return slowOutput{Status: "completed-without-interrupt"}, nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rootAgent, err := llmagent.New(llmagent.Config{
+		Name:                 "tuke_agent",
+		Model:                &steerToolInterruptModel{},
+		Tools:                []adktool.Tool{slowTool},
+		OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{tools.RecoverToolError},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adkRunner, err := runner.New(runner.Config{
+		AppName:           "tuke",
+		Agent:             rootAgent,
+		SessionService:    persistent.Sessions,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerBroker := hitl.NewSteerBroker()
+	server, err := NewServer(Config{
+		AppName:        "tuke",
+		Runner:         adkRunner,
+		Sessions:       persistent.Sessions,
+		InternalAPIKey: testInternalAPIKey,
+		Steer:          steerBroker,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistent.Sessions.Create(context.Background(), &session.CreateRequest{
+		AppName: "tuke", UserID: "alice", SessionID: "sess-steer-tool",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runRec := httptest.NewRecorder()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"sess-steer-tool","message":"run slow tool"}`))
+		setTestIdentity(req, "alice")
+		server.ServeHTTP(runRec, req)
+	}()
+
+	select {
+	case <-toolStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow_tool to start")
+	}
+
+	const steerText = "别等了，直接改用新方案"
+	steerReq := httptest.NewRequest(http.MethodPost, "/api/chat/sessions/sess-steer-tool/steer", strings.NewReader(`{"message":"`+steerText+`"}`))
+	setTestIdentity(steerReq, "alice")
+	steerRec := httptest.NewRecorder()
+	server.ServeHTTP(steerRec, steerReq)
+	if steerRec.Code != http.StatusAccepted {
+		t.Fatalf("steer status=%d body=%s", steerRec.Code, steerRec.Body.String())
+	}
+
+	select {
+	case <-toolCancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("steer did not immediately interrupt the running slow_tool")
+	}
+
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for steered run to finish")
+	}
+
+	sseBody := runRec.Body.String()
+	if strings.Contains(sseBody, "event: error\n") {
+		t.Fatalf("unexpected error event in SSE body:\n%s", sseBody)
+	}
+	if !strings.Contains(sseBody, `"interrupted_by":"steer"`) {
+		t.Fatalf("expected interrupted tool_result in SSE body:\n%s", sseBody)
+	}
+	if !strings.Contains(sseBody, steerText) {
+		t.Fatalf("expected steer user message to be emitted on SSE stream:\n%s", sseBody)
+	}
+	if !strings.Contains(sseBody, "steered-reply sawSteer=true sawInterruptedTool=true") {
+		t.Fatalf("expected follow-up model reply with steer and interrupted tool result:\n%s", sseBody)
+	}
+	if !strings.Contains(sseBody, "event: done\n") {
+		t.Fatalf("expected done event in SSE body:\n%s", sseBody)
+	}
+
+	// Reload persisted session history via GET /api/chat/sessions/{id} and verify
+	// both the interrupted tool result and the visible user steer message survived.
+	getReq := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/sess-steer-tool", nil)
+	setTestIdentity(getReq, "alice")
+	getRec := httptest.NewRecorder()
+	server.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("get session status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	var detail struct {
+		Events []EventView `json:"events"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode session detail: %v", err)
+	}
+	var sawPersistedSteerUser bool
+	var sawPersistedInterruptedTool bool
+	for _, ev := range detail.Events {
+		if ev.Author == "user" {
+			for _, p := range ev.Parts {
+				if p.Type == "text" && p.Text == steerText {
+					sawPersistedSteerUser = true
+				}
+			}
+		}
+		for _, p := range ev.Parts {
+			if p.Type == "tool_result" && p.CallID == "call-slow-1" {
+				if m, ok := p.Result.(map[string]any); ok {
+					if m["error_code"] == "cancelled" && m["interrupted_by"] == "steer" {
+						sawPersistedInterruptedTool = true
+					}
+				}
+			}
+		}
+	}
+	if !sawPersistedSteerUser {
+		t.Fatalf("persisted session events missing visible user steer message: %+v", detail.Events)
+	}
+	if !sawPersistedInterruptedTool {
+		t.Fatalf("persisted session events missing interrupted tool result: %+v", detail.Events)
+	}
+}
+
+type steerStreamingModel struct {
+	calls       int
+	partialSent chan struct{}
+	interrupted chan struct{}
+	finalPrompt []*genai.Content
+}
+
+func (m *steerStreamingModel) Name() string { return "steer-streaming-model" }
+
+func (m *steerStreamingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		m.calls++
+		if m.calls == 1 {
+			if !yield(&model.LLMResponse{
+				Content: genai.NewContentFromText("partial wrong draft...", genai.RoleModel),
+				Partial: true,
+			}, nil) {
+				return
+			}
+			select {
+			case m.partialSent <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				select {
+				case m.interrupted <- struct{}{}:
+				default:
+				}
+				yield(nil, contracts.ContextError("model request", ctx.Err()))
+				return
+			case <-time.After(15 * time.Second):
+				yield(&model.LLMResponse{
+					Content:      genai.NewContentFromText("partial wrong draft... finished", genai.RoleModel),
+					TurnComplete: true,
+				}, nil)
+				return
+			}
+		}
+		m.finalPrompt = req.Contents
+		yield(&model.LLMResponse{
+			Content:      genai.NewContentFromText("clean steered answer", genai.RoleModel),
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestSteerInterruptsStreamingModelAndResetsUnfinalizedPartial(t *testing.T) {
+	persistent, err := runtime.NewPersistentServices(context.Background(), filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+
+	streamModel := &steerStreamingModel{
+		partialSent: make(chan struct{}, 1),
+		interrupted: make(chan struct{}, 1),
+	}
+	rootAgent, err := llmagent.New(llmagent.Config{
+		Name:  "tuke_agent",
+		Model: streamModel,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adkRunner, err := runner.New(runner.Config{
+		AppName:           "tuke",
+		Agent:             rootAgent,
+		SessionService:    persistent.Sessions,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Config{
+		AppName:        "tuke",
+		Runner:         adkRunner,
+		Sessions:       persistent.Sessions,
+		InternalAPIKey: testInternalAPIKey,
+		Steer:          hitl.NewSteerBroker(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistent.Sessions.Create(context.Background(), &session.CreateRequest{
+		AppName: "tuke", UserID: "alice", SessionID: "sess-steer-stream",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runRec := httptest.NewRecorder()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"sess-steer-stream","message":"initial prompt"}`))
+		setTestIdentity(req, "alice")
+		server.ServeHTTP(runRec, req)
+	}()
+
+	select {
+	case <-streamModel.partialSent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streaming partial")
+	}
+
+	const steerText = "改一下方向"
+	steerReq := httptest.NewRequest(http.MethodPost, "/api/chat/sessions/sess-steer-stream/steer", strings.NewReader(`{"message":"`+steerText+`"}`))
+	setTestIdentity(steerReq, "alice")
+	steerRec := httptest.NewRecorder()
+	server.ServeHTTP(steerRec, steerReq)
+	if steerRec.Code != http.StatusAccepted {
+		t.Fatalf("steer status=%d body=%s", steerRec.Code, steerRec.Body.String())
+	}
+
+	select {
+	case <-streamModel.interrupted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("steer did not immediately interrupt the streaming model call")
+	}
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for steered stream run to finish")
+	}
+
+	body := runRec.Body.String()
+	if !strings.Contains(body, `"partial":true,"reset":true`) {
+		t.Fatalf("expected partial reset event to drop aborted draft:\n%s", body)
+	}
+	if !strings.Contains(body, steerText) || !strings.Contains(body, "clean steered answer") {
+		t.Fatalf("expected steer user message and new answer in SSE:\n%s", body)
+	}
+	if strings.Contains(body, "event: error\n") {
+		t.Fatalf("unexpected error event in SSE:\n%s", body)
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/sess-steer-stream", nil)
+	setTestIdentity(getReq, "alice")
+	getRec := httptest.NewRecorder()
+	server.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("get session status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	if strings.Contains(getRec.Body.String(), "partial wrong draft") {
+		t.Fatalf("aborted partial draft should not be persisted: %s", getRec.Body.String())
+	}
+	if !strings.Contains(getRec.Body.String(), steerText) {
+		t.Fatalf("expected persisted steer message in session detail: %s", getRec.Body.String())
+	}
+}
+
+type steerBeforeUserAppendService struct {
+	session.Service
+	blockedText   string
+	appendStarted chan struct{}
+}
+
+func (s *steerBeforeUserAppendService) AppendEvent(ctx context.Context, sess session.Session, event *session.Event) error {
+	if event.Author == "user" && event.Content != nil && len(event.Content.Parts) == 1 &&
+		event.Content.Parts[0].Text == s.blockedText {
+		close(s.appendStarted)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+			return errors.New("timed out waiting for second steer before user append")
+		}
+	}
+	return s.Service.AppendEvent(ctx, sess, event)
+}
+
+func TestConsecutiveSteersPreserveUnpersistedFollowup(t *testing.T) {
+	const (
+		sessionID   = "sess-consecutive-steer"
+		firstSteer  = "first steering message"
+		secondSteer = "second steering message"
+	)
+	service := &steerBeforeUserAppendService{
+		Service:       session.InMemoryService(),
+		blockedText:   firstSteer,
+		appendStarted: make(chan struct{}),
+	}
+	if _, err := service.Create(context.Background(), &session.CreateRequest{
+		AppName: "tuke", UserID: "alice", SessionID: sessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	streamModel := &steerStreamingModel{
+		partialSent: make(chan struct{}, 1),
+		interrupted: make(chan struct{}, 1),
+	}
+	rootAgent, err := llmagent.New(llmagent.Config{Name: "tuke_agent", Model: streamModel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := serverWithAgent(t, rootAgent, service, func(cfg *Config) {
+		cfg.Steer = hitl.NewSteerBroker()
+	})
+
+	runRec := httptest.NewRecorder()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"`+sessionID+`","message":"initial prompt"}`))
+		setTestIdentity(req, "alice")
+		server.ServeHTTP(runRec, req)
+	}()
+	for _, step := range []struct {
+		ready   <-chan struct{}
+		message string
+	}{
+		{streamModel.partialSent, firstSteer},
+		{service.appendStarted, secondSteer},
+	} {
+		select {
+		case <-step.ready:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting to send %q", step.message)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/sessions/"+sessionID+"/steer", strings.NewReader(`{"message":"`+step.message+`"}`))
+		setTestIdentity(req, "alice")
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("steer status=%d body=%s", rec.Code, rec.Body.String())
+		}
+	}
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for consecutive steers to finish")
+	}
+	if streamModel.calls != 2 || len(streamModel.finalPrompt) == 0 {
+		t.Fatalf("expected initial and final model calls, got %d:\n%s", streamModel.calls, runRec.Body.String())
+	}
+	last := streamModel.finalPrompt[len(streamModel.finalPrompt)-1]
+	if last.Role != genai.RoleUser || len(last.Parts) != 2 ||
+		last.Parts[0].Text != firstSteer || last.Parts[1].Text != secondSteer {
+		t.Fatalf("expected both steers in order in the final model request, got %+v:\n%s", last, runRec.Body.String())
+	}
+}
+
+type steerShellInterruptModel struct {
+	calls int
+}
+
+func (m *steerShellInterruptModel) Name() string { return "steer-shell-interrupt-model" }
+
+func (m *steerShellInterruptModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, contracts.ContextError("model request", err))
+			return
+		}
+		m.calls++
+		if m.calls == 1 {
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "call-shell-1",
+							Name: "shell",
+							Args: map[string]any{"command": "echo partial-before-steer; echo stderr-before-steer >&2; sleep 30"},
+						},
+					}},
+				},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		var sawPartialStdout bool
+		var sawPartialStderr bool
+		var sawSteer bool
+		for _, c := range req.Contents {
+			if c == nil {
+				continue
+			}
+			for _, p := range c.Parts {
+				if p == nil {
+					continue
+				}
+				if strings.Contains(p.Text, "停掉命令，直接总结") {
+					sawSteer = true
+				}
+				if p.FunctionResponse != nil && p.FunctionResponse.ID == "call-shell-1" {
+					if out, _ := p.FunctionResponse.Response["stdout"].(string); strings.Contains(out, "partial-before-steer") {
+						sawPartialStdout = true
+					}
+					if out, _ := p.FunctionResponse.Response["stderr"].(string); strings.Contains(out, "stderr-before-steer") {
+						sawPartialStderr = true
+					}
+				}
+			}
+		}
+		yield(&model.LLMResponse{
+			Content:      genai.NewContentFromText(fmt.Sprintf("shell-steered sawSteer=%v sawPartialStdout=%v sawPartialStderr=%v", sawSteer, sawPartialStdout, sawPartialStderr), genai.RoleModel),
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testing.T) {
+	persistent, err := runtime.NewPersistentServices(context.Background(), filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = persistent.Close() })
+
+	shellTool, err := tools.NewShellTool(tools.ShellServiceConfig{
+		WorkingDirectory: t.TempDir(),
+		LocalEnvironment: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shellStarted := make(chan struct{}, 1)
+	rootAgent, err := llmagent.New(llmagent.Config{
+		Name:  "tuke_agent",
+		Model: &steerShellInterruptModel{},
+		Tools: []adktool.Tool{shellTool},
+		BeforeToolCallbacks: []llmagent.BeforeToolCallback{
+			func(_ agent.Context, _ adktool.Tool, _ map[string]any) (map[string]any, error) {
+				select {
+				case shellStarted <- struct{}{}:
+				default:
+				}
+				return nil, nil
+			},
+		},
+		OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{tools.RecoverToolError},
+		AfterToolCallbacks: []llmagent.AfterToolCallback{
+			func(ctx agent.Context, _ adktool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
+				if callID := ctx.FunctionCallID(); callID != "" && toolErr == nil && len(result) > 0 {
+					hitl.RecordTurnToolResult(ctx, callID, result)
+				}
+				return nil, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adkRunner, err := runner.New(runner.Config{
+		AppName:           "tuke",
+		Agent:             rootAgent,
+		SessionService:    persistent.Sessions,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Config{
+		AppName:        "tuke",
+		Runner:         adkRunner,
+		Sessions:       persistent.Sessions,
+		InternalAPIKey: testInternalAPIKey,
+		Steer:          hitl.NewSteerBroker(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistent.Sessions.Create(context.Background(), &session.CreateRequest{
+		AppName: "tuke", UserID: "alice", SessionID: "sess-steer-shell",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	startedAt := time.Now()
+	runRec := httptest.NewRecorder()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"sess-steer-shell","message":"run shell"}`))
+		setTestIdentity(req, "alice")
+		server.ServeHTTP(runRec, req)
+	}()
+
+	select {
+	case <-shellStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for shell tool to start")
+	}
+	// Give the shell child process a brief moment to emit stdout before entering sleep 30.
+	time.Sleep(150 * time.Millisecond)
+
+	steerReq := httptest.NewRequest(http.MethodPost, "/api/chat/sessions/sess-steer-shell/steer", strings.NewReader(`{"message":"停掉命令，直接总结"}`))
+	setTestIdentity(steerReq, "alice")
+	steerRec := httptest.NewRecorder()
+	server.ServeHTTP(steerRec, steerReq)
+	if steerRec.Code != http.StatusAccepted {
+		t.Fatalf("steer status=%d body=%s", steerRec.Code, steerRec.Body.String())
+	}
+
+	select {
+	case <-runDone:
+	case <-time.After(4 * time.Second):
+		t.Fatal("steer failed to interrupt running shell process promptly")
+	}
+	if elapsed := time.Since(startedAt); elapsed > 4*time.Second {
+		t.Fatalf("expected steer to kill 30s shell promptly, took %v", elapsed)
+	}
+
+	body := runRec.Body.String()
+	if !strings.Contains(body, "shell-steered sawSteer=true sawPartialStdout=true sawPartialStderr=true") {
+		t.Fatalf("expected follow-up turn to see steer and partial shell stdout/stderr:\n%s", body)
+	}
+	if !strings.Contains(body, "停掉命令，直接总结") {
+		t.Fatalf("expected steer message on SSE stream:\n%s", body)
 	}
 }

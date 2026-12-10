@@ -339,6 +339,7 @@ internal fun buildSubagentExecutionView(
     val stopReason = resObj?.stringField("stop_reason").orEmpty()
     val interrupted = (done && !completed) ||
         stopReason.equals("cancelled", ignoreCase = true) ||
+        stopReason.equals("user_steer", ignoreCase = true) ||
         stopReason.equals("human_takeover", ignoreCase = true) ||
         (errorText != null && (errorText.contains("cancelled", ignoreCase = true) || errorText.contains("canceled", ignoreCase = true)))
     val isError = !interrupted && errorText != null

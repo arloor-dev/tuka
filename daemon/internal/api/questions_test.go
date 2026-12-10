@@ -15,24 +15,30 @@ import (
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/tools"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	adktool "google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
 )
 
 type askUserTestModel struct {
-	step atomic.Int32
+	step         atomic.Int32
+	parallelTool bool
+	modelResumed chan struct{}
+	finishModel  chan struct{}
 }
 
 func (m *askUserTestModel) Name() string { return "ask-user-test-model" }
 
-func (m *askUserTestModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+func (m *askUserTestModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		n := m.step.Add(1)
 		if n == 1 {
-			yield(&model.LLMResponse{
+			response := &model.LLMResponse{
 				Content: &genai.Content{
 					Role: genai.RoleModel,
 					Parts: []*genai.Part{
@@ -58,8 +64,23 @@ func (m *askUserTestModel) GenerateContent(_ context.Context, req *model.LLMRequ
 					},
 				},
 				TurnComplete: true,
-			}, nil)
+			}
+			if m.parallelTool {
+				response.Content.Parts = append(response.Content.Parts, &genai.Part{
+					FunctionCall: &genai.FunctionCall{ID: "call-parallel", Name: "blocking_tool", Args: map[string]any{}},
+				})
+			}
+			yield(response, nil)
 			return
+		}
+
+		if m.modelResumed != nil {
+			close(m.modelResumed)
+			select {
+			case <-m.finishModel:
+			case <-ctx.Done():
+				return
+			}
 		}
 
 		// Second turn: inspect tool response and echo user's choice.
@@ -88,16 +109,58 @@ func (m *askUserTestModel) GenerateContent(_ context.Context, req *model.LLMRequ
 }
 
 func TestAskUserEndToEndOverAPI(t *testing.T) {
+	testAskUserEndToEndOverAPI(t, false)
+}
+
+func TestAskUserEarlyResultWhileParallelToolIsRunning(t *testing.T) {
+	testAskUserEndToEndOverAPI(t, true)
+}
+
+func testAskUserEndToEndOverAPI(t *testing.T, parallel bool) {
+	t.Helper()
 	broker := hitl.NewBroker()
 	askTool, err := tools.NewAskUserTool(broker)
 	if err != nil {
 		t.Fatalf("NewAskUserTool: %v", err)
 	}
 	testModel := &askUserTestModel{}
-	ag, err := agentapp.New(agentapp.Config{
-		Model: testModel,
-		Tools: []adktool.Tool{askTool},
-	})
+	var srv *Server
+	agentConfig := agentapp.Config{Model: testModel, Tools: []adktool.Tool{askTool}}
+	releaseTool := make(chan struct{})
+	toolStarted := make(chan struct{})
+	askCompleted := make(chan struct{})
+	if parallel {
+		testModel.parallelTool = true
+		testModel.modelResumed = make(chan struct{})
+		testModel.finishModel = make(chan struct{})
+		blockingTool, err := functiontool.New(functiontool.Config{
+			Name: "blocking_tool", Description: "Waits for the test to release it.",
+		}, func(ctx agent.Context, _ struct{}) (map[string]any, error) {
+			close(toolStarted)
+			select {
+			case <-releaseTool:
+				return map[string]any{"status": "done"}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentConfig.Tools = append(agentConfig.Tools, blockingTool)
+		agentConfig.AfterToolCallbacks = []llmagent.AfterToolCallback{
+			func(ctx agent.Context, tool adktool.Tool, _ map[string]any, result map[string]any, err error) (map[string]any, error) {
+				if err == nil {
+					srv.RecordEarlyToolResult(ctx.UserID(), ctx.SessionID(), ctx.InvocationID(), ctx.FunctionCallID(), tool.Name(), result)
+					if tool.Name() == tools.AskUserToolName {
+						close(askCompleted)
+					}
+				}
+				return nil, nil
+			},
+		}
+	}
+	ag, err := agentapp.New(agentConfig)
 	if err != nil {
 		t.Fatalf("agentapp.New: %v", err)
 	}
@@ -111,7 +174,7 @@ func TestAskUserEndToEndOverAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)
 	}
-	srv, err := NewServer(Config{
+	srv, err = NewServer(Config{
 		AppName:        "tuke",
 		Runner:         r,
 		Sessions:       sessions,
@@ -129,33 +192,19 @@ func TestAskUserEndToEndOverAPI(t *testing.T) {
 		},
 	})
 
-	httpSrv := httptest.NewServer(srv)
-	defer httpSrv.Close()
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
 
-	// Start SSE run in background.
-	type sseOutcome struct {
-		status int
-		body   string
-		err    error
-	}
-	sseDone := make(chan sseOutcome, 1)
+	// Run the SSE handler in the background so the session can be inspected
+	// and the question answered while the handler is still running.
+	sseDone := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		req, err := http.NewRequest(http.MethodPost, httpSrv.URL+"/api/chat/run_sse", bytes.NewBufferString(`{"message":"set up storage"}`))
-		if err != nil {
-			sseDone <- sseOutcome{err: err}
-			return
-		}
+		req := httptest.NewRequestWithContext(runCtx, http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"message":"set up storage"}`))
 		setTestIdentity(req, "local")
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := httpSrv.Client().Do(req)
-		if err != nil {
-			sseDone <- sseOutcome{err: err}
-			return
-		}
-		defer resp.Body.Close()
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(resp.Body)
-		sseDone <- sseOutcome{status: resp.StatusCode, body: buf.String()}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		sseDone <- rec
 	}()
 
 	var pending hitl.PendingQuestion
@@ -166,73 +215,133 @@ func TestAskUserEndToEndOverAPI(t *testing.T) {
 	}
 
 	// Verify GET /api/chat/questions exposes the pending question.
-	listReq, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/api/chat/questions", nil)
+	listReq := httptest.NewRequest(http.MethodGet, "/api/chat/questions", nil)
 	setTestIdentity(listReq, "local")
-	listResp, err := httpSrv.Client().Do(listReq)
-	if err != nil {
-		t.Fatalf("GET /api/chat/questions: %v", err)
-	}
+	listResp := httptest.NewRecorder()
+	srv.ServeHTTP(listResp, listReq)
 	var listBody struct {
 		Questions []hitl.PendingQuestion `json:"questions"`
 	}
-	if err := json.NewDecoder(listResp.Body).Decode(&listBody); err != nil {
-		t.Fatalf("decode questions: %v", err)
+	if err := json.Unmarshal(listResp.Body.Bytes(), &listBody); err != nil || listResp.Code != http.StatusOK {
+		t.Fatalf("GET questions: status %d, decode %v, body %s", listResp.Code, err, listResp.Body)
 	}
-	_ = listResp.Body.Close()
 	if len(listBody.Questions) != 1 || listBody.Questions[0].RequestID != pending.RequestID {
 		t.Fatalf("unexpected pending list: %+v", listBody.Questions)
 	}
 
 	// Verify GET /api/chat/sessions/{id} includes pendingQuestion while blocked.
-	sessReq, _ := http.NewRequest(http.MethodGet, httpSrv.URL+"/api/chat/sessions/"+pending.SessionID, nil)
+	sessReq := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+pending.SessionID, nil)
 	setTestIdentity(sessReq, "local")
-	sessResp, err := httpSrv.Client().Do(sessReq)
-	if err != nil {
-		t.Fatalf("GET session: %v", err)
-	}
+	sessResp := httptest.NewRecorder()
+	srv.ServeHTTP(sessResp, sessReq)
 	var sessBody struct {
 		Running         bool                  `json:"running"`
 		PendingQuestion *hitl.PendingQuestion `json:"pendingQuestion"`
 	}
-	if err := json.NewDecoder(sessResp.Body).Decode(&sessBody); err != nil {
-		t.Fatalf("decode session: %v", err)
+	if err := json.Unmarshal(sessResp.Body.Bytes(), &sessBody); err != nil || sessResp.Code != http.StatusOK {
+		t.Fatalf("GET session: status %d, decode %v, body %s", sessResp.Code, err, sessResp.Body)
 	}
-	_ = sessResp.Body.Close()
 	if !sessBody.Running || sessBody.PendingQuestion == nil || sessBody.PendingQuestion.RequestID != pending.RequestID {
 		t.Fatalf("expected running session with pendingQuestion, got %+v", sessBody)
 	}
 
 	// Submit the user's answer.
 	answerPayload := `{"status":"answered","answers":[{"questionId":"q_db","selected":["SQLite (Recommended)"]}]}`
-	ansReq, _ := http.NewRequest(
+	expectedAnswer := "SQLite (Recommended)"
+	if parallel {
+		select {
+		case <-toolStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for parallel tool")
+		}
+		expectedAnswer = "Use a temporary database"
+		answerPayload = `{"status":"answered","answers":[{"questionId":"q_db","customText":"Use a temporary database"}]}`
+	}
+	ansReq := httptest.NewRequest(
 		http.MethodPost,
-		httpSrv.URL+"/api/chat/sessions/"+pending.SessionID+"/questions/"+pending.RequestID+"/answer",
-		bytes.NewBufferString(answerPayload),
+		"/api/chat/sessions/"+pending.SessionID+"/questions/"+pending.RequestID+"/answer",
+		strings.NewReader(answerPayload),
 	)
 	setTestIdentity(ansReq, "local")
 	ansReq.Header.Set("Content-Type", "application/json")
-	ansResp, err := httpSrv.Client().Do(ansReq)
-	if err != nil {
-		t.Fatalf("POST answer: %v", err)
+	ansResp := httptest.NewRecorder()
+	srv.ServeHTTP(ansResp, ansReq)
+	if ansResp.Code != http.StatusOK {
+		t.Fatalf("answer status = %d, want 200, body %s", ansResp.Code, ansResp.Body)
 	}
-	_ = ansResp.Body.Close()
-	if ansResp.StatusCode != http.StatusOK {
-		t.Fatalf("answer status = %d, want 200", ansResp.StatusCode)
+
+	if parallel {
+		select {
+		case <-askCompleted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ask_user completion callback")
+		}
+		checkSnapshots := func(wantEarly bool) {
+			t.Helper()
+			for _, suffix := range []string{"", "/run_events"} {
+				req := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+pending.SessionID+suffix, nil)
+				setTestIdentity(req, "local")
+				rec := httptest.NewRecorder()
+				srv.ServeHTTP(rec, req)
+				var detail struct {
+					Running          bool
+					PendingQuestion  *hitl.PendingQuestion
+					EarlyToolResults []EarlyToolResult
+					Events           []EventView
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil || rec.Code != http.StatusOK {
+					t.Fatalf("GET session%s: status %d, decode %v, body %s", suffix, rec.Code, err, rec.Body)
+				}
+				if !detail.Running || detail.PendingQuestion != nil {
+					t.Fatalf("GET session%s: expected running with no pending question, got %+v", suffix, detail)
+				}
+				if wantEarly {
+					items := detail.EarlyToolResults
+					if len(items) != 1 || items[0].CallID != pending.CallID || items[0].Name != tools.AskUserToolName {
+						t.Fatalf("GET session%s: unexpected early results %+v", suffix, items)
+					}
+					result, err := json.Marshal(items[0].Result)
+					if err != nil || !strings.Contains(string(result), expectedAnswer) {
+						t.Fatalf("GET session%s: missing custom answer in %s (%v)", suffix, result, err)
+					}
+					continue
+				}
+				if len(detail.EarlyToolResults) != 0 {
+					t.Fatalf("GET session%s: expected early results to be cleared, got %+v", suffix, detail.EarlyToolResults)
+				}
+				found := false
+				for _, event := range detail.Events {
+					for _, part := range event.Parts {
+						found = found || (part.Type == "tool_result" && part.CallID == pending.CallID)
+					}
+				}
+				if !found {
+					t.Fatalf("GET session%s: missing canonical ask_user result", suffix)
+				}
+			}
+		}
+		checkSnapshots(true)
+		close(releaseTool)
+		select {
+		case <-testModel.modelResumed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for model to resume")
+		}
+		checkSnapshots(false)
+		close(testModel.finishModel)
 	}
 
 	select {
 	case out := <-sseDone:
-		if out.err != nil {
-			t.Fatalf("SSE error: %v", out.err)
+		if out.Code != http.StatusOK {
+			t.Fatalf("SSE status = %d, want 200", out.Code)
 		}
-		if out.status != http.StatusOK {
-			t.Fatalf("SSE status = %d, want 200", out.status)
+		body := out.Body.String()
+		if !strings.Contains(body, "Got your answer:") || !strings.Contains(body, expectedAnswer) {
+			t.Fatalf("expected final SSE answer to echo user's choice, body:\n%s", body)
 		}
-		if !strings.Contains(out.body, "SQLite (Recommended)") {
-			t.Fatalf("expected final SSE answer to echo user's choice, body:\n%s", out.body)
-		}
-		if !strings.Contains(out.body, "event: done") {
-			t.Fatalf("expected done SSE event, body:\n%s", out.body)
+		if !strings.Contains(body, "event: done") {
+			t.Fatalf("expected done SSE event, body:\n%s", body)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for SSE completion after answering question")

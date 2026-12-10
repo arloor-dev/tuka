@@ -2968,6 +2968,13 @@ impl TukaApp {
                         this.selected_project = detail.session.project_id.clone();
                         this.pending_read = Some(detail.session.updated_at);
                         this.current_vm = vm;
+                        for item in &detail.early_tool_results {
+                            this.current_vm.apply_early_tool_result(
+                                &item.invocation_id,
+                                &item.call_id,
+                                item.result.clone(),
+                            );
+                        }
                         if let Some(pq) = detail.pending_question {
                             this.pending_questions.insert(sid.clone(), pq);
                         } else if let Some(old) = this.pending_questions.remove(&sid) {
@@ -3171,6 +3178,13 @@ impl TukaApp {
                             seed_event_image_dimensions(ev, &this.api);
                             this.current_vm.apply_event(ev);
                         }
+                        for item in &page.early_tool_results {
+                            changed |= this.current_vm.apply_early_tool_result(
+                                &item.invocation_id,
+                                &item.call_id,
+                                item.result.clone(),
+                            );
+                        }
                         if this.current_vm.running != still_running {
                             this.current_vm.running = still_running;
                             changed = true;
@@ -3362,6 +3376,9 @@ impl TukaApp {
             let _ = this.update(cx, |this, cx| match res {
                 Ok(Ok(SteerRunOutcome::Queued(steer))) => {
                     this.message_queue.remove(&sid, id);
+                    if this.current_vm.session_id == sid {
+                        this.follow_output = true;
+                    }
                     let entry = this.pending_steers.entry(sid.clone()).or_default();
                     if !entry.iter().any(|m| m.id == steer.id) {
                         entry.push(steer);
@@ -10966,7 +10983,7 @@ impl TukaApp {
                             .border_color(theme.border)
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("实时引导（等待注入）：")
+                            .child("实时引导（正在切换）：")
                             .child(
                                 div()
                                     .text_color(theme.foreground)

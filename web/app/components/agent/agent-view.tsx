@@ -345,6 +345,13 @@ export interface ToolExecutionIndex {
   matchedResultLocations: Set<string>;
 }
 
+export interface EarlyToolResult {
+  invocationId?: string;
+  callId: string;
+  name?: string;
+  result?: unknown;
+}
+
 export interface SessionDetail {
   session: ChatSession | null;
   events: AgentEvent[];
@@ -352,6 +359,7 @@ export interface SessionDetail {
   running: boolean;
   share: SessionShare | null;
   pendingQuestion: TukaPendingQuestion | null;
+  earlyToolResults: EarlyToolResult[];
 }
 
 export interface SessionShare {
@@ -365,6 +373,7 @@ export interface RunEventsDetail {
   nextCursor: number;
   running: boolean;
   pendingQuestion: TukaPendingQuestion | null;
+  earlyToolResults: EarlyToolResult[];
 }
 
 export interface StreamPacket {
@@ -741,6 +750,24 @@ export function normalizeEvent(value: unknown, fallbackId: string): AgentEvent |
   });
 }
 
+export function normalizeEarlyToolResult(value: unknown): EarlyToolResult | null {
+  const record = asRecord(value);
+  const callId = firstString(record, ["callId", "call_id"]);
+  if (!callId) return null;
+  return {
+    invocationId: firstString(record, ["invocationId", "invocation_id"]),
+    callId,
+    name: firstString(record, ["name"]),
+    result: record?.result,
+  };
+}
+
+function normalizeEarlyToolResults(value: unknown): EarlyToolResult[] {
+  return Array.isArray(value)
+    ? value.map(normalizeEarlyToolResult).filter((item) => item !== null)
+    : [];
+}
+
 export function extractSessionDetail(payload: unknown): SessionDetail {
   const root = asRecord(payload);
   const data = asRecord(root?.data);
@@ -778,6 +805,9 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
           createdAt: firstString(shareRecord, ["createdAt", "created_at"]),
         }
       : null,
+    earlyToolResults: normalizeEarlyToolResults(
+      root?.earlyToolResults ?? data?.earlyToolResults
+    ),
     pendingQuestion: normalizePendingQuestion(
       root?.pendingQuestion ?? data?.pendingQuestion
     ),
@@ -810,6 +840,9 @@ export function extractRunEventsDetail(payload: unknown): RunEventsDetail {
       .filter((event): event is AgentEvent => event !== null),
     nextCursor,
     running: root?.running === true || data?.running === true,
+    earlyToolResults: normalizeEarlyToolResults(
+      root?.earlyToolResults ?? data?.earlyToolResults
+    ),
     pendingQuestion: normalizePendingQuestion(
       root?.pendingQuestion ?? data?.pendingQuestion
     ),
@@ -860,7 +893,10 @@ export function toolInvocationKey(event: AgentEvent, part: AgentPart): string | 
   return `${event.invocationId}\u0000${part.callId}`;
 }
 
-export function buildToolExecutionIndex(events: AgentEvent[]): ToolExecutionIndex {
+export function buildToolExecutionIndex(
+  events: AgentEvent[],
+  earlyToolResults?: readonly EarlyToolResult[]
+): ToolExecutionIndex {
   const byCallLocation = new Map<string, ToolExecution>();
   const unmatchedResults = new Map<string, ToolExecution>();
   const matchedResultLocations = new Set<string>();
@@ -915,6 +951,27 @@ export function buildToolExecutionIndex(events: AgentEvent[]): ToolExecutionInde
       }
     });
   });
+
+  if (earlyToolResults?.length) {
+    for (const execution of byCallLocation.values()) {
+      if (execution.result !== null) continue;
+      const callId = execution.call?.callId;
+      const invocationId = execution.invocationId;
+      const early = earlyToolResults.find(
+        (item) => item.callId === callId && item.invocationId === invocationId
+      ) ?? earlyToolResults.find(
+        (item) => item.callId === callId && (!invocationId || !item.invocationId)
+      );
+      if (early) {
+        execution.result = {
+          type: "tool_result",
+          name: early.name || execution.call?.name,
+          callId: early.callId,
+          result: early.result,
+        };
+      }
+    }
+  }
 
   return { byCallLocation, unmatchedResults, matchedResultLocations };
 }

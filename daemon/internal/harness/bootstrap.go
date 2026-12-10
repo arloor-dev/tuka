@@ -186,6 +186,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	home, _ := os.UserHomeDir()
 	workspaceLoader := workspace.Loader{Home: home, Fallback: workspaceDir, Denied: toolDeniedDirectories}
 	eventHub := api.NewEventHub()
+	var recordEarlyToolResult func(userID, sessionID, invocationID, callID, name string, result any)
 	app.eventHub = eventHub
 	controlRuns := controlrun.New()
 	app.controlRuns = controlRuns
@@ -567,30 +568,45 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		stack.LLM.Steering = steerBroker
 		stack.LLM.ContextEstimator.PDFPages = mediaStore.PDFPages
 		afterMainToolPublish := func(ctx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
-			if ctx == nil || eventHub == nil {
+			if ctx == nil {
 				return nil, nil
 			}
 			callID := strings.TrimSpace(ctx.FunctionCallID())
+			if callID != "" && toolErr == nil && len(result) > 0 {
+				hitl.RecordTurnToolResult(ctx, callID, result)
+			}
 			sessionID := strings.TrimSpace(ctx.SessionID())
 			if callID == "" || sessionID == "" {
 				return nil, nil
 			}
-			payload := map[string]any{
-				"sessionId":    sessionID,
-				"invocationId": strings.TrimSpace(ctx.InvocationID()),
-				"callId":       callID,
-			}
+			invocationID := strings.TrimSpace(ctx.InvocationID())
+			var toolName string
 			if t != nil {
-				payload["name"] = t.Name()
+				toolName = t.Name()
 			}
+			var resultPayload any
 			if toolErr != nil {
-				payload["result"] = map[string]any{"error": toolErr.Error()}
+				resultPayload = map[string]any{"error": toolErr.Error()}
 			} else if result != nil {
 				if raw, err := json.Marshal(result); err == nil && len(raw) <= 64<<10 {
-					payload["result"] = result
+					resultPayload = result
 				}
 			}
-			eventHub.Publish("tool_completed", payload)
+			if recordEarlyToolResult != nil {
+				recordEarlyToolResult(strings.TrimSpace(ctx.UserID()), sessionID, invocationID, callID, toolName, resultPayload)
+			}
+			if eventHub != nil {
+				payload := map[string]any{
+					"sessionId": sessionID, "invocationId": invocationID, "callId": callID,
+				}
+				if t != nil {
+					payload["name"] = toolName
+				}
+				if resultPayload != nil {
+					payload["result"] = resultPayload
+				}
+				eventHub.Publish("tool_completed", payload)
+			}
 			return nil, nil
 		}
 		agentCfg := agentapp.Config{
@@ -852,11 +868,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		FeishuBind:         feishuBinder,
 		Schedules:          scheduleService,
 		Images:             imageFetcher,
-		Version:           cfg.Version,
-		Headless:          cfg.Headless,
-		IdleCompaction:    app.idleCompactor,
-		OpenAIOAuth:       openAIOAuthMgr,
-		OpenAIOAuthActive: openAIOAuthActive,
+		Version:            cfg.Version,
+		Headless:           cfg.Headless,
+		IdleCompaction:     app.idleCompactor,
+		OpenAIOAuth:        openAIOAuthMgr,
+		OpenAIOAuthActive:  openAIOAuthActive,
 	}
 	if app.browserSessions != nil {
 		apiConfig.BrowserSessions = app.browserSessions
@@ -865,6 +881,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if err != nil {
 		return app, err
 	}
+	recordEarlyToolResult = productAPI.RecordEarlyToolResult
 	if app.feishu != nil {
 		app.feishu.SetRunObserver(productAPI.ObserveExternalRun)
 	}
@@ -1179,7 +1196,9 @@ func (a *App) Run(ctx context.Context) error {
 func buildIdleToolDeclarations(tools []tool.Tool) []*genai.Tool {
 	var decls []*genai.FunctionDeclaration
 	for _, candidate := range tools {
-		declarer, ok := candidate.(interface{ Declaration() *genai.FunctionDeclaration })
+		declarer, ok := candidate.(interface {
+			Declaration() *genai.FunctionDeclaration
+		})
 		if !ok {
 			continue
 		}
