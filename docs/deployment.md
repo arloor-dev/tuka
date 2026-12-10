@@ -127,7 +127,7 @@ macOS、Windows 与 Android 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml)
 
 | 平台 | Git 标签 | 如何发布 |
 | --- | --- | --- |
-| macOS | `vX.Y.Z+macos`（兼容旧 `macos-vX.Y.Z`） | 推送标签触发 GitHub Actions；当前临时跑在本机 self-hosted runner（`tuka-local-macos`） |
+| macOS | `vX.Y.Z+macos`（兼容旧 `macos-vX.Y.Z`） | 推送标签触发 GitHub Actions；当前临时跑在本机 self-hosted runner（`local-macos`） |
 | Windows | `vX.Y.Z+windows`（兼容旧 `Windows-vX.Y.Z`） | 仅在 Windows 本机手动执行，不使用 GitHub Actions |
 | Android | `vX.Y.Z+android.code.N`（兼容旧 `vX.Y.Z+code.N`） | `npm run release:apk`；升级检查用 `versionCode` |
 
@@ -174,7 +174,7 @@ npm run release:windows -- --dry-run
 
 #### macOS GitHub Actions 自动发布（临时启用，本机 self-hosted）
 
-发布工作流为 [`.github/workflows/release-macos.yml`](../.github/workflows/release-macos.yml)，`runs-on` 当前为 `[self-hosted, tuka-local-macos]`。推送 `v*+macos`（及旧 `macos-v*`）标签或在 Actions 页面手动运行前，需要本机已注册并在线的 GitHub Actions runner。
+发布工作流为 [`.github/workflows/release-macos.yml`](../.github/workflows/release-macos.yml)，`runs-on` 当前为 `[self-hosted, local-macos]`。推送 `v*+macos`（及旧 `macos-v*`）标签或在 Actions 页面手动运行前，需要本机已注册并在线的 GitHub Actions runner。
 
 在仓库根目录执行：
 

@@ -34,7 +34,7 @@ jobs:
   build-and-release-macos:
     name: Build macOS (arm64)
     # Temporary: local self-hosted Mac. Restore macos-15 or disable this workflow after the run.
-    runs-on: [self-hosted, tuka-local-macos]
+    runs-on: [self-hosted, local-macos]
     timeout-minutes: 90
 
     steps:
