@@ -173,8 +173,24 @@ func buildModelStack(
 	}
 
 	providerID := backend.ID()
-	rawBackend := backend
-	retryingBackend, err := resilience.NewRetryBackend(backend, resilience.RetryConfig{
+	guardedBackend, err := resilience.NewRepetitionGuardBackend(backend, resilience.RepetitionGuardConfig{
+		OnDetected: func(event resilience.RepetitionEvent) {
+			logger.Warn("aborted repetitive model stream",
+				"provider", event.Provider,
+				"model", event.Model,
+				"response_id", event.ResponseID,
+				"stream_kind", event.Match.StreamKind,
+				"unit_runes", event.Match.UnitRunes,
+				"repeats", event.Match.Repeats,
+				"sample", event.Match.Sample,
+			)
+		},
+	})
+	if err != nil {
+		return configuredModelStack{}, fmt.Errorf("configure %s repetition guard: %w", modelCfg.Provider, err)
+	}
+	rawBackend := guardedBackend
+	retryingBackend, err := resilience.NewRetryBackend(guardedBackend, resilience.RetryConfig{
 		MaxAttempts:             3,
 		InitialBackoff:          time.Second,
 		MaxBackoff:              4 * time.Second,

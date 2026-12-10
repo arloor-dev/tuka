@@ -4046,6 +4046,7 @@ impl TukaApp {
         self.follow_output = true;
         let epoch = self.view_epoch;
         self.run_stream_gen += 1;
+        let stream_gen = self.run_stream_gen;
         self.banner_message = None;
         cx.notify();
 
@@ -4133,7 +4134,7 @@ impl TukaApp {
         cx.spawn(async move |this, cx| {
             while let Ok(msg) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
-                    if this.view_epoch != epoch {
+                    if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
                         return;
                     }
                     match msg {
@@ -4224,7 +4225,10 @@ impl TukaApp {
                 });
             }
             let _ = this.update(cx, |this, cx| {
-                if this.view_epoch == epoch && this.current_vm.running {
+                if this.view_epoch == epoch
+                    && this.run_stream_gen == stream_gen
+                    && this.current_vm.running
+                {
                     this.current_vm.running = false;
                     let sid = this.current_vm.session_id.clone();
                     this.running_sessions.remove(&sid);

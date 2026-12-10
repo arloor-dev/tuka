@@ -29,6 +29,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/model/resilience"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
@@ -2077,7 +2078,10 @@ func classifyError(err error) ErrorView {
 		case contracts.ErrOutputLimit:
 			view.Message = "回答达到模型输出上限，请缩小问题范围后重试。"
 		case contracts.ErrProviderProtocol:
-			if view.Retryable {
+			if resilience.IsRepetitionLoopError(err) {
+				view.Message = "模型输出陷入重复循环，已自动中止，请重试或换个表述继续。"
+				view.Retryable = true
+			} else if view.Retryable {
 				view.Message = "模型上游响应流意外中断，请稍后重试。"
 			} else {
 				view.Message = "模型上游返回了无法识别的响应。"
