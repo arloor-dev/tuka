@@ -57,7 +57,7 @@ Designed for **Antigravity**, **Tuka**, **Codex**, **Claude Code**, and any loca
 
 ## Build and use on macOS
 
-The source is maintained in this Tuka repository under `computer-use/macos/`. A bundled Tuka installation includes the controller at `/Applications/Tuka.app/Contents/MacOS/mac-ctl`; no separate global skill installation is needed for Tuka.
+The source is maintained in this Tuka repository under `computer-use/macos/`. A bundled Tuka installation includes the controller at `/Applications/Tuka.app/Contents/Helpers/mac-ctl`; no separate global skill installation is needed for Tuka.
 
 To build a standalone binary from this repository:
 
@@ -72,7 +72,7 @@ cd /path/to/tuka/computer-use
 All commands return compact text for agents, including errors. Repeated labels and internal AX paths/actions are omitted; coordinates are included only when requested for snapshots. There are no JSON output switches. MCP still uses JSON-RPC framing, with compact text in tool content and inline PNGs for screenshots. Snapshot caches remain JSON internally.
 
 ```bash
-MAC_CTL="/Applications/Tuka.app/Contents/MacOS/mac-ctl"
+MAC_CTL="/Applications/Tuka.app/Contents/Helpers/mac-ctl"
 
 # Discover windows
 "$MAC_CTL" windows --app Calculator

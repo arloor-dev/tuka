@@ -12,7 +12,7 @@
   ```
 - **macOS（原生 Swift + AXUIElement / ScreenCaptureKit）**：
   ```bash
-  MAC_CTL="/Applications/Tuka.app/Contents/MacOS/mac-ctl"
+  MAC_CTL="/Applications/Tuka.app/Contents/Helpers/mac-ctl"
   ```
 
 ## 三层后台优先执行策略

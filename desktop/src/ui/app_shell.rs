@@ -1,6 +1,7 @@
 use crate::api::client::{ApiClient, MAX_MEDIA_BYTES, SessionHttpTiming};
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
+use crate::macos_permissions::{self, MacOsPermissionStatus};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::sidecar::SidecarManager;
 use crate::state::message_queue::MessageQueue;
@@ -183,6 +184,11 @@ pub struct TukaApp {
 
     active_page: ActivePage,
     settings_tab: SettingsTab,
+    macos_permissions: MacOsPermissionStatus,
+    permission_guide_open: bool,
+    permission_guide_dismissed: bool,
+    permission_guide_focus: FocusHandle,
+    permission_restart_highlighted: bool,
     settings_tab_focus: Vec<FocusHandle>,
     is_dark: bool,
     ui_scale_pct: u16,
@@ -358,7 +364,14 @@ impl TukaApp {
         });
 
         let mut subs = Vec::new();
-        subs.push(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.macos_permissions.supported {
+                macos_permissions::hide_floating_drag_bar();
+                this.refresh_macos_permissions(cx);
+            } else {
+                cx.notify();
+            }
+        }));
         subs.push(cx.subscribe_in(
             &project_name,
             window,
@@ -454,6 +467,11 @@ impl TukaApp {
             opened_at: Instant::now(),
             active_page: ActivePage::Chat,
             settings_tab: SettingsTab::Models,
+            macos_permissions: macos_permissions::check_permissions(),
+            permission_guide_open: false,
+            permission_guide_dismissed: false,
+            permission_guide_focus: cx.focus_handle(),
+            permission_restart_highlighted: false,
             settings_tab_focus: SettingsTab::all()
                 .iter()
                 .map(|_| cx.focus_handle())
@@ -1780,6 +1798,11 @@ impl TukaApp {
                             let field = |key: &str| {
                                 evt.payload.get(key).and_then(serde_json::Value::as_str)
                             };
+                            if evt.event_type == "computer_agent_progress"
+                                && let Some(action) = field("action")
+                            {
+                                this.maybe_prompt_macos_permissions_for_text(action, cx);
+                            }
                             if let (Some(sid), Some(inv), Some(call), Some(step), Some(action)) = (
                                 field("sessionId"),
                                 field("invocationId"),
@@ -1835,14 +1858,17 @@ impl TukaApp {
                             let field = |key: &str| {
                                 evt.payload.get(key).and_then(serde_json::Value::as_str)
                             };
+                            let result = evt.payload.get("result");
+                            if this.macos_permissions.supported && let Some(result) = result {
+                                this.maybe_prompt_macos_permissions_for_text(&result.to_string(), cx);
+                            }
                             if let (Some(sid), Some(call_id)) =
                                 (field("sessionId"), field("callId"))
                             {
                                 if this.current_vm.session_id == sid {
                                     let inv = field("invocationId").unwrap_or("");
-                                    let result = evt.payload.get("result").cloned();
                                     this.current_vm
-                                        .apply_early_tool_result(inv, call_id, result);
+                                        .apply_early_tool_result(inv, call_id, result.cloned());
                                 }
                             }
                         }
@@ -2350,7 +2376,229 @@ impl TukaApp {
         cx.notify();
     }
 
+    fn refresh_macos_permissions(&mut self, cx: &mut Context<Self>) {
+        let status = macos_permissions::check_permissions();
+        self.permission_restart_highlighted |=
+            status.missing_count() < self.macos_permissions.missing_count();
+        self.macos_permissions = status;
+        cx.notify();
+    }
+
+    fn maybe_prompt_macos_permissions_for_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.macos_permissions.supported
+            || !macos_permissions::payload_indicates_macos_permission_error(text)
+        {
+            return;
+        }
+        self.refresh_macos_permissions(cx);
+        if !self.macos_permissions.all_granted() && !self.permission_guide_dismissed {
+            self.permission_guide_open = true;
+            cx.notify();
+        }
+    }
+
+    fn open_macos_permission_settings(
+        &mut self,
+        pane: macos_permissions::PermissionPane,
+        cx: &mut Context<Self>,
+    ) {
+        if pane == macos_permissions::PermissionPane::ScreenRecording {
+            self.permission_restart_highlighted = true;
+        }
+        macos_permissions::open_settings_pane(pane);
+        if let Some(app_path) = self.macos_permissions.app_bundle_path.clone() {
+            macos_permissions::show_floating_drag_bar(&app_path, pane);
+            let rt = self.rt.clone();
+            cx.spawn(async move |this, cx| {
+                for delay in [350, 600] {
+                    if rt
+                        .spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if this
+                        .update(cx, |_, _| {
+                            macos_permissions::reposition_floating_drag_bar();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn reset_macos_permissions(&mut self, cx: &mut Context<Self>) {
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn_blocking(macos_permissions::reset_stale_permissions)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.permission_restart_highlighted = true;
+                this.refresh_macos_permissions(cx);
+                match res {
+                    Ok(Ok(())) => this.set_banner(
+                        "已重置旧权限记录，请点「打开设置」，拖入 Tuka.app 并打开开关后重启。",
+                        false,
+                        cx,
+                    ),
+                    Ok(Err(err)) => this.set_banner(format!("重置旧权限记录失败：{err}"), true, cx),
+                    Err(err) => this.set_banner(format!("重置旧权限记录失败：{err}"), true, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn relaunch_macos_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_discard(Self::relaunch_macos_app, cx) {
+            return;
+        }
+        if macos_permissions::relaunch_app(self.macos_permissions.app_bundle_path.as_deref()) {
+            macos_permissions::hide_floating_drag_bar();
+            self.save_window_preferences(window, false);
+            cx.quit();
+        } else {
+            self.set_banner("无法重启 Tuka", true, cx);
+        }
+    }
+
+    fn dismiss_permission_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.permission_guide_open = false;
+        self.permission_guide_dismissed = true;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn render_macos_permissions(
+        &self,
+        id_prefix: &'static str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        render_macos_permissions_content(
+            id_prefix,
+            &self.macos_permissions,
+            self.permission_restart_highlighted,
+            Self::open_macos_permission_settings,
+            Self::refresh_macos_permissions,
+            Self::reset_macos_permissions,
+            Self::relaunch_macos_app,
+            cx,
+        )
+    }
+
+    fn render_permission_guide(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if !window.has_active_dialog(cx)
+            && !self.permission_guide_focus.contains_focused(window, cx)
+        {
+            self.permission_guide_focus.focus(window, cx);
+        }
+
+        let granted = self.macos_permissions.all_granted();
+        let title = if granted {
+            "权限已就绪"
+        } else {
+            "需要 macOS 桌面操控权限"
+        };
+        let theme = cx.theme();
+        let title_color = if granted {
+            theme.success
+        } else {
+            theme.foreground
+        };
+        let icon = if granted {
+            IconName::Check
+        } else {
+            IconName::Shield
+        };
+
+        div()
+            .id("macos-permission-guide")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .track_focus(&self.permission_guide_focus)
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .occlude()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(gpui::black().opacity(0.55))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.dismiss_permission_guide(window, cx);
+                        }),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("macos-permission-guide-card")
+                    .occlude()
+                    .w_full()
+                    .max_w(px(560.))
+                    .max_h_full()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .gap_4()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow_lg()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_color(title_color)
+                            .child(Icon::new(icon).small())
+                            .child(div().flex_1().font_semibold().child(title))
+                            .child(
+                                Button::new("close-permission-guide")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::X)
+                                    .label("关闭")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_permission_guide(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(self.render_macos_permissions("modal", cx))
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("defer-permission-guide")
+                                .secondary()
+                                .small()
+                                .label("稍后处理")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_permission_guide(window, cx);
+                                })),
+                        ),
+                    ),
+            )
+    }
+
     fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if tab == SettingsTab::Workspace && self.macos_permissions.supported {
+            self.refresh_macos_permissions(cx);
+        }
         if self.active_page == ActivePage::Settings && self.settings_tab == tab {
             return;
         }
@@ -3740,6 +3988,18 @@ impl TukaApp {
                         }
                         RunStreamMessage::Event(ev) => {
                             seed_event_image_dimensions(&ev, &this.api);
+                            if this.macos_permissions.supported {
+                                for part in &ev.parts {
+                                    if part.part_type == "tool_result"
+                                        && let Some(result) = &part.result
+                                    {
+                                        this.maybe_prompt_macos_permissions_for_text(
+                                            &result.to_string(),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
                             this.current_vm.apply_event(&ev);
                         }
                         RunStreamMessage::Done => {
@@ -3956,6 +4216,11 @@ impl TukaApp {
     }
 
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.permission_guide_open && !window.has_active_dialog(cx) {
+            self.dismiss_permission_guide(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.image_viewer.is_none() && self.pending_viewer_open.is_some() {
             self.cancel_pending_viewer_open();
             self.viewer_image_cache
@@ -13392,6 +13657,17 @@ impl TukaApp {
             v_flex()
                 .gap_4()
                 .child(update_card)
+                .when(self.macos_permissions.supported, |body| {
+                    body.child(
+                        render_section_card(
+                            "workspace.macos-permissions",
+                            "macOS 桌面操控权限",
+                            "桌面操控子代理（computer_agent）需要 macOS 辅助功能与屏幕录制权限，只需授权主应用 Tuka 即可。",
+                            cx,
+                        )
+                        .child(self.render_macos_permissions("settings", cx)),
+                    )
+                })
                 .child(
                     render_section_card(
                         "settings-appearance",
@@ -14312,6 +14588,10 @@ impl Render for TukaApp {
                 window,
                 cx,
             ));
+        }
+
+        if self.permission_guide_open && self.macos_permissions.supported {
+            shell = shell.child(self.render_permission_guide(window, cx));
         }
 
         shell

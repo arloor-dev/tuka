@@ -186,6 +186,9 @@ func (m *Manager) ResolveBinary() (string, error) {
 	candidates := make([]string, 0, 12)
 	if exe, exeErr := m.cfg.executablePath(); exeErr == nil && strings.TrimSpace(exe) != "" {
 		exeDir := filepath.Dir(exe)
+		if m.cfg.goos == "darwin" {
+			candidates = append(candidates, darwinHelperBinaryCandidates(exeDir, binName)...)
+		}
 		candidates = append(candidates,
 			filepath.Join(exeDir, binName),
 			filepath.Join(exeDir, "..", "Resources", binName),
@@ -249,6 +252,15 @@ func (m *Manager) ResolveBinary() (string, error) {
 			"native computer-use binary %q not found; build it via scripts/bundle-windows.ps1 (or scripts/bundle-macos.sh) or set TUKA_COMPUTER_CTL_BIN",
 			binName,
 		),
+	}
+}
+
+func darwinHelperBinaryCandidates(exeDir, binName string) []string {
+	helperApp := binName + ".app"
+	return []string{
+		filepath.Join(exeDir, "..", "Helpers", binName),
+		filepath.Join(exeDir, "..", "Helpers", helperApp, "Contents", "MacOS", binName),
+		filepath.Join(exeDir, helperApp, "Contents", "MacOS", binName),
 	}
 }
 

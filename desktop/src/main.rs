@@ -4,6 +4,7 @@ mod api;
 mod autostart;
 mod http;
 mod instance;
+mod macos_permissions;
 mod markdown;
 mod sidecar;
 mod state;

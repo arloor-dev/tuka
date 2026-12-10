@@ -264,12 +264,17 @@ public enum CursorOverlayClient {
 
 // MARK: - Native Floating Virtual Cursor Overlay Host
 
+private final class OverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 public enum CursorOverlayHost {
     @MainActor
     public static func run(idleTimeoutSeconds: Double = 180.0) {
         let app = NSApplication.shared
-        // Accessory CLI processes can activate implicitly on app.run(). This
-        // display-only overlay must never become the user's foreground app.
+        // Accessory/UIElement CLI processes can activate implicitly on app.run().
+        // This display-only overlay must never become the user's foreground app.
         app.setActivationPolicy(.prohibited)
 
         let controller = OverlayWindowController(idleTimeoutSeconds: max(5.0, idleTimeoutSeconds))
@@ -362,7 +367,7 @@ private final class OverlayWindowController: NSObject {
 
     func setupWindow() {
         let unionFrame = Self.desktopUnionFrame()
-        let p = NSPanel(
+        let p = OverlayPanel(
             contentRect: unionFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -374,6 +379,8 @@ private final class OverlayWindowController: NSObject {
         p.ignoresMouseEvents = true
         p.hidesOnDeactivate = false
         p.isFloatingPanel = true
+        p.becomesKeyOnlyIfNeeded = true
+        p.isExcludedFromWindowsMenu = true
         p.level = .screenSaver
         p.sharingType = .none
         p.collectionBehavior = [

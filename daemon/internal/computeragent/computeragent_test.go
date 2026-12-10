@@ -114,6 +114,79 @@ func TestResolveBinaryPrefersAdjacentExecutable(t *testing.T) {
 	}
 }
 
+func TestResolveBinaryPrefersDarwinBareHelper(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	macosDir := filepath.Join(root, "Contents", "MacOS")
+	helperBin := filepath.Join(root, "Contents", "Helpers", "mac-ctl")
+	legacyBin := filepath.Join(root, "Contents", "Helpers", "mac-ctl.app", "Contents", "MacOS", "mac-ctl")
+	sibling := filepath.Join(macosDir, "mac-ctl")
+	if err := os.MkdirAll(filepath.Dir(legacyBin), 0o755); err != nil {
+		t.Fatalf("mkdir helper: %v", err)
+	}
+	if err := os.MkdirAll(macosDir, 0o755); err != nil {
+		t.Fatalf("mkdir MacOS: %v", err)
+	}
+	if err := os.WriteFile(legacyBin, []byte("legacy"), 0o600); err != nil {
+		t.Fatalf("write legacy helper: %v", err)
+	}
+	if err := os.WriteFile(helperBin, []byte("helper"), 0o600); err != nil {
+		t.Fatalf("write helper: %v", err)
+	}
+	if err := os.WriteFile(sibling, []byte("sibling"), 0o600); err != nil {
+		t.Fatalf("write sibling: %v", err)
+	}
+
+	mgr := NewManager(ManagerConfig{
+		goos:           "darwin",
+		executablePath: func() (string, error) { return filepath.Join(macosDir, "tukad"), nil },
+		homeDir:        func() (string, error) { return t.TempDir(), nil },
+		workingDir:     func() (string, error) { return t.TempDir(), nil },
+		lookPath:       func(string) (string, error) { return "", os.ErrNotExist },
+	})
+	resolved, err := mgr.ResolveBinary()
+	if err != nil {
+		t.Fatalf("ResolveBinary error: %v", err)
+	}
+	want, err := filepath.Abs(helperBin)
+	if err != nil {
+		t.Fatalf("abs helper: %v", err)
+	}
+	if resolved != want {
+		t.Fatalf("resolved = %q, want helper %q", resolved, want)
+	}
+}
+
+func TestResolveBinaryFallsBackToAdjacentDarwinBinary(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "mac-ctl")
+	if err := os.WriteFile(fakeBin, []byte("stub"), 0o600); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+
+	mgr := NewManager(ManagerConfig{
+		goos:           "darwin",
+		executablePath: func() (string, error) { return filepath.Join(dir, "tukad"), nil },
+		homeDir:        func() (string, error) { return t.TempDir(), nil },
+		workingDir:     func() (string, error) { return t.TempDir(), nil },
+		lookPath:       func(string) (string, error) { return "", os.ErrNotExist },
+	})
+	resolved, err := mgr.ResolveBinary()
+	if err != nil {
+		t.Fatalf("ResolveBinary error: %v", err)
+	}
+	want, err := filepath.Abs(fakeBin)
+	if err != nil {
+		t.Fatalf("abs stub: %v", err)
+	}
+	if resolved != want {
+		t.Fatalf("resolved = %q, want adjacent %q", resolved, want)
+	}
+}
+
 type scriptedModel struct {
 	mu        sync.Mutex
 	responses []*adkmodel.LLMResponse

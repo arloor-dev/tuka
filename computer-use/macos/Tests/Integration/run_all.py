@@ -115,6 +115,7 @@ def verify_source_contracts():
     # Structural contracts complement runtime probes without pressing global modifier keys.
     injector = (MAC/'Sources/MacCtlCore/EventInjector.swift').read_text()
     overlay = (MAC/'Sources/MacCtlCore/CursorOverlay.swift').read_text()
+    bundle = (REPO/'scripts/bundle-macos.sh').read_text()
     contracts = []
     contracts.append(dict(scenario='S2.3', name='private event sources', pass_=('.privateState' in injector and 'EventSource: nil' not in injector and 'Event2Source: nil' not in injector),
                           detail='Require private-state event sources for mouse, key, Unicode and wheel; source audit, no physical modifier synthesis.'))
@@ -126,6 +127,13 @@ def verify_source_contracts():
     contracts.append(dict(scenario='S3.2', name='background virtual cursor suppression (source contract)',
                           pass_='hideCursorImmediately()' in branch and 'return' in branch,
                           detail='Background branch hides cursor before return; actual overlay subprocess is monitored separately. Pixel rendering is not asserted.'))
+    contracts.append(dict(scenario='S3.2', name='overlay hides dock icon (source contract)',
+                          pass_=('setActivationPolicy(.prohibited)' in overlay and 'let p = OverlayPanel(' in overlay
+                                 and 'canBecomeKey: Bool { false }' in overlay and 'canBecomeMain: Bool { false }' in overlay
+                                 and 'cp "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "$APP_DIR/Contents/Helpers/mac-ctl"' in bundle
+                                 and '"$APP_DIR/Contents/MacOS/mac-ctl"' not in bundle
+                                 and 'mac-ctl.app' not in bundle),
+                          detail='Require prohibited overlay activation, a non-key and non-main panel, and mac-ctl packaged as a bare executable in Contents/Helpers.'))
     for c in contracts:
         c['pass'] = c.pop('pass_')
         print(('PASS' if c['pass'] else 'FAIL')+' '+c['scenario']+' '+c['name'])

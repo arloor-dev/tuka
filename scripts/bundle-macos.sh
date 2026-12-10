@@ -310,14 +310,19 @@ echo "[5/6] Building release tuka (Rust GPUI desktop)..."
 
 echo "[6/6] Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources" "$APP_DIR/Contents/Helpers"
 
 cp "$ROOT_DIR/desktop/target/release/tuka" "$APP_DIR/Contents/MacOS/tuka"
 cp "$ROOT_DIR/daemon/tukad" "$APP_DIR/Contents/MacOS/tukad"
 cp "$TOOLS_DIR/bin/rg" "$APP_DIR/Contents/MacOS/rg"
 cp "$TOOLS_DIR/bin/agent-browser" "$APP_DIR/Contents/MacOS/agent-browser"
-cp "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "$APP_DIR/Contents/MacOS/mac-ctl"
 cp "$ROOT_DIR/desktop/assets/tuka.icns" "$APP_DIR/Contents/Resources/tuka.icns"
+
+# A bare helper in Contents/Helpers avoids inheriting the Foreground Dock
+# identity of Tuka.app from Contents/MacOS. Without a nested app bundle,
+# macOS TCC attributes Accessibility and Screen Recording to Tuka.app.
+cp "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "$APP_DIR/Contents/Helpers/mac-ctl"
+chmod 755 "$APP_DIR/Contents/Helpers/mac-ctl"
 cp -R "$ROOT_DIR/builtin-skills" "$APP_DIR/Contents/Resources/builtin-skills"
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 
@@ -363,14 +368,15 @@ if [ "$HARDENED_RUNTIME" -eq 1 ]; then
 fi
 
 echo "Signing $APP_DIR (version $APP_VERSION / build $APP_BUILD_NUMBER) with identity: $SIGN_IDENTITY"
-for binary in tukad mac-ctl rg agent-browser; do
+for binary in tukad rg agent-browser; do
   codesign "${CODESIGN_ARGS[@]}" --identifier "com.arloor.tuka.$binary" "$APP_DIR/Contents/MacOS/$binary"
 done
+codesign "${CODESIGN_ARGS[@]}" --identifier "com.arloor.tuka.mac-ctl" "$APP_DIR/Contents/Helpers/mac-ctl"
 codesign "${CODESIGN_ARGS[@]}" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 # Validate every TCC-relevant executable, including the worker (tukad).
-for signed_path in "$APP_DIR" "$APP_DIR/Contents/MacOS/tukad" "$APP_DIR/Contents/MacOS/mac-ctl"; do
+for signed_path in "$APP_DIR" "$APP_DIR/Contents/MacOS/tukad" "$APP_DIR/Contents/Helpers/mac-ctl"; do
   DESIGNATED_REQ="$(codesign -d -r- "$signed_path" 2>&1)"
   if printf '%s\n' "$DESIGNATED_REQ" | grep -q 'cdhash H"'; then
     echo "Error: unstable designated requirement for $signed_path:" >&2
@@ -382,6 +388,7 @@ done
 (cd "$ROOT_DIR/daemon" && PATH="$APP_DIR/Contents/MacOS:$PATH" TUKA_REQUIRE_BUNDLED_AGENT_BROWSER=1 go test -gcflags="all=-N -l" ./internal/browseragent -run '^TestManagerUsesBundledAgentBrowserWithoutPATH$' -count=1)
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/rg" --version
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/MacOS/agent-browser" --version
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin "$APP_DIR/Contents/Helpers/mac-ctl" --help >/dev/null
 touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
