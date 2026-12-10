@@ -854,9 +854,47 @@ fn build_reply_footer_data(
     Some(ReplyFooterData { key, usage })
 }
 
+#[derive(Default)]
+pub struct TimelinePlanCache {
+    key: Option<(String, u64, usize, bool)>,
+    last_user_idx: Option<usize>,
+    items: Vec<TimelineItem>,
+    show_headers: Vec<bool>,
+    request_numbers: Vec<usize>,
+    activity_continuations: HashSet<ActivitySegmentRef>,
+    tail_item_idx: Option<usize>,
+}
+
+impl TimelinePlanCache {
+    fn sync(&mut self, vm: &SessionViewModel, running: bool) {
+        let revision = vm.revision();
+        let turn_count = vm.turns.len();
+        let hit = self.key.as_ref().is_some_and(|(sid, rev, len, run)| {
+            sid == &vm.session_id && *rev == revision && *len == turn_count && *run == running
+        });
+        if hit {
+            return;
+        }
+        let items = timeline_items(&vm.turns, running);
+        self.last_user_idx = vm.turns.iter().rposition(DisplayTurn::is_user);
+        self.show_headers = timeline_assistant_headers(&items);
+        self.request_numbers = model_request_numbers(&vm.turns);
+        self.activity_continuations = activity_continuation_starts(&items);
+        self.tail_item_idx = items.iter().rposition(|item| {
+            !matches!(
+                item,
+                TimelineItem::RequestUsage(_) | TimelineItem::ReplyUsageFooter(_)
+            )
+        });
+        self.items = items;
+        self.key = Some((vm.session_id.clone(), revision, turn_count, running));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_chat_timeline(
     vm: &SessionViewModel,
+    plan_cache: &mut TimelinePlanCache,
     api: &ApiClient,
     empty_ctx: &ChatEmptyStateContext,
     expanded_thinking: &HashSet<String>,
@@ -884,17 +922,13 @@ pub fn render_chat_timeline(
         .first()
         .map(String::as_str)
         .unwrap_or(&empty_ctx.primary_root);
-    let last_user_idx = vm.turns.iter().rposition(DisplayTurn::is_user);
-    let items = timeline_items(&vm.turns, callbacks.running);
-    let show_headers = timeline_assistant_headers(&items);
-    let request_numbers = model_request_numbers(&vm.turns);
-    let activity_continuations = activity_continuation_starts(&items);
-    let tail_item_idx = items.iter().rposition(|item| {
-        !matches!(
-            item,
-            TimelineItem::RequestUsage(_) | TimelineItem::ReplyUsageFooter(_)
-        )
-    });
+    plan_cache.sync(vm, callbacks.running);
+    let last_user_idx = plan_cache.last_user_idx;
+    let items = &plan_cache.items;
+    let show_headers = &plan_cache.show_headers;
+    let request_numbers = &plan_cache.request_numbers;
+    let activity_continuations = &plan_cache.activity_continuations;
+    let tail_item_idx = plan_cache.tail_item_idx;
     let mut item_idx = 0;
     while item_idx < items.len() {
         let item = &items[item_idx];
@@ -6288,5 +6322,54 @@ mod tests {
             completed: true,
         };
         assert_eq!(resolve_subagent_card_counts(&legacy_tc, None), (None, 2));
+    }
+
+    #[test]
+    fn timeline_plan_cache_reuses_plan_and_invalidates_on_revision_or_running() {
+        use crate::api::types::{EventPart, EventView};
+
+        let mut vm = SessionViewModel::new("s-cache");
+        let ev1 = EventView {
+            id: "e1".into(),
+            invocation_id: "i1".into(),
+            author: "user".into(),
+            parts: vec![EventPart {
+                part_type: "text".into(),
+                text: "hello".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        vm.apply_event(&ev1);
+        let rev1 = vm.revision();
+        assert!(rev1 > 0);
+
+        let mut cache = TimelinePlanCache::default();
+        cache.sync(&vm, false);
+        assert_eq!(cache.items.len(), 1);
+        let key1 = cache.key.clone();
+
+        // Calling sync again with same revision/running hits cache cleanly.
+        cache.sync(&vm, false);
+        assert_eq!(cache.key, key1);
+
+        // Mutating vm bumps revision and invalidates cache.
+        let ev2 = EventView {
+            id: "e2".into(),
+            invocation_id: "i1".into(),
+            response_id: "r1".into(),
+            author: "assistant".into(),
+            parts: vec![EventPart {
+                part_type: "text".into(),
+                text: "world".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        vm.apply_event(&ev2);
+        assert!(vm.revision() > rev1);
+        cache.sync(&vm, true);
+        assert_eq!(cache.items.len(), 2);
+        assert_ne!(cache.key, key1);
     }
 }

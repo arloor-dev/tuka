@@ -291,9 +291,19 @@ pub struct SessionViewModel {
     tool_index: HashMap<(String, String), (usize, usize)>,
     /// Maps `response_id` -> index in `turns` of the active partial preview.
     partial_by_response: HashMap<String, usize>,
+    /// Monotonic revision bumped on every mutation to `turns` or tool results.
+    revision: u64,
 }
 
 impl SessionViewModel {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
@@ -326,9 +336,13 @@ impl SessionViewModel {
 
     /// Drops any unfinished local partial previews before reconnecting via `run_events`.
     pub fn drop_partial_previews(&mut self) {
+        let before = self.turns.len();
         self.turns.retain(|t| !t.partial);
         self.partial_by_response.clear();
         self.rebuild_tool_index();
+        if self.turns.len() != before {
+            self.bump_revision();
+        }
     }
 
     /// Returns files modified or written by the agent during this session in order of first touch.
@@ -459,6 +473,7 @@ impl SessionViewModel {
         if !event.id.is_empty() {
             if self.seen_event_ids.contains(&event.id) {
                 self.reconcile_stored_compaction(event);
+                self.bump_revision();
                 return;
             }
             if !event.partial {
@@ -470,6 +485,7 @@ impl SessionViewModel {
         if event.reset && event.partial {
             if !event.response_id.is_empty() {
                 self.drop_partial_response(&event.response_id);
+                self.bump_revision();
             }
             return;
         }
@@ -482,6 +498,7 @@ impl SessionViewModel {
 
         if is_pure_tool_response {
             self.apply_tool_results(&event.invocation_id, &event.parts);
+            self.bump_revision();
             return;
         }
 
@@ -490,6 +507,7 @@ impl SessionViewModel {
         } else {
             self.apply_canonical(event);
         }
+        self.bump_revision();
     }
 
     fn reconcile_stored_compaction(&mut self, event: &EventView) {
@@ -742,6 +760,7 @@ impl SessionViewModel {
                                 tool.result = result;
                             }
                             tool.completed = true;
+                            self.bump_revision();
                             return true;
                         }
                         return false;
@@ -757,6 +776,7 @@ impl SessionViewModel {
                             tool.result = result;
                         }
                         tool.completed = true;
+                        self.bump_revision();
                         return true;
                     }
                     return false;

@@ -13,9 +13,9 @@ use crate::ui::a11y::{
 };
 use crate::ui::chat_view::{
     ChatEmptyStateContext, ChatTimelineCallbacks, ReplyUsage, SubagentCompactionStatus,
-    SubagentLiveStats, abbreviate_home, format_short_url, normalize_screenshot_path_key,
-    render_chat_timeline, render_empty_workbench, render_usage_inline, split_filename_dir,
-    toggle_activity_override,
+    SubagentLiveStats, TimelinePlanCache, abbreviate_home, format_short_url,
+    normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench, render_usage_inline,
+    split_filename_dir, toggle_activity_override,
 };
 use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
@@ -70,7 +70,15 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Coalescing interval for high-frequency partial SSE streaming deltas (~20 fps).
+/// First token and non-partial/control events still flush immediately with 0 ms delay.
+const STREAM_UI_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+/// Polling interval for `attach_running_session_stream` while the window is occluded/hidden.
+const HIDDEN_RUN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 actions!(
     tuka,
@@ -255,6 +263,14 @@ pub struct TukaApp {
     timeline_scroll: ScrollHandle,
     follow_output: bool,
     timeline_scrollbar_used: Rc<std::cell::Cell<bool>>,
+    timeline_plan_cache: TimelinePlanCache,
+    window_visible: bool,
+    window_visible_flag: Arc<AtomicBool>,
+    window_visible_notify: Arc<tokio::sync::Notify>,
+    hidden_ui_dirty: bool,
+    hidden_refresh_sessions: bool,
+    hidden_refresh_git: bool,
+    hidden_refresh_mgmt: bool,
 
     // Projects, Workspace & Git inspector state
     projects: Vec<Project>,
@@ -453,6 +469,12 @@ impl TukaApp {
         let subagent_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
         let viewer_image_cache = TukaImageCache::new_windowed_full_res(3, image_raw_bytes.clone(), cx);
         subs.push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
+        subs.push(cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            this.handle_window_visibility_change(visibility.is_visible(), cx);
+        }));
+        let window_visible = window.is_visible();
+        let window_visible_flag = Arc::new(AtomicBool::new(window_visible));
+        let window_visible_notify = Arc::new(tokio::sync::Notify::new());
         let update_snapshot = updater.snapshot();
         let auto_check_updates = preferences.auto_check_updates;
         let auto_download_updates = preferences.auto_download_updates;
@@ -546,6 +568,14 @@ impl TukaApp {
             timeline_scroll: ScrollHandle::new(),
             follow_output: true,
             timeline_scrollbar_used: Rc::new(std::cell::Cell::new(false)),
+            timeline_plan_cache: TimelinePlanCache::default(),
+            window_visible,
+            window_visible_flag,
+            window_visible_notify,
+            hidden_ui_dirty: false,
+            hidden_refresh_sessions: false,
+            hidden_refresh_git: false,
+            hidden_refresh_mgmt: false,
             projects: Vec::new(),
             selected_project: String::new(),
             collapsed_projects: HashSet::new(),
@@ -645,7 +675,7 @@ impl TukaApp {
                     .update(cx, |this, cx| {
                         if this.update_snapshot != next {
                             this.update_snapshot = next;
-                            cx.notify();
+                            this.notify_if_visible(cx);
                         }
                     })
                     .is_err()
@@ -660,13 +690,71 @@ impl TukaApp {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |this, cx| this.notify_if_visible(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
         });
         app._bg_tasks.push(clock_task);
         app
+    }
+
+    fn notify_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.window_visible {
+            cx.notify();
+        } else {
+            self.hidden_ui_dirty = true;
+        }
+    }
+
+    fn refresh_sessions_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.window_visible {
+            self.refresh_sessions(cx);
+        } else {
+            self.hidden_refresh_sessions = true;
+        }
+    }
+
+    fn refresh_git_status_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.window_visible {
+            self.refresh_git_status(cx);
+        } else {
+            self.hidden_refresh_git = true;
+        }
+    }
+
+    fn refresh_management_tabs_if_visible(&mut self, cx: &mut Context<Self>) {
+        if self.window_visible {
+            self.refresh_management_tabs(cx);
+        } else {
+            self.hidden_refresh_mgmt = true;
+        }
+    }
+
+    fn handle_window_visibility_change(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.window_visible == visible {
+            return;
+        }
+        self.window_visible = visible;
+        self.window_visible_flag.store(visible, Ordering::Relaxed);
+        if visible {
+            self.window_visible_notify.notify_waiters();
+            if std::mem::take(&mut self.hidden_refresh_sessions) {
+                self.refresh_sessions(cx);
+            }
+            if std::mem::take(&mut self.hidden_refresh_git) {
+                self.refresh_git_status(cx);
+            }
+            if std::mem::take(&mut self.hidden_refresh_mgmt) {
+                self.refresh_management_tabs(cx);
+            }
+            if std::mem::take(&mut self.hidden_ui_dirty) {
+                cx.notify();
+            }
+        }
     }
 
     fn current_preferences(&self, window: &Window) -> DesktopPreferences {
@@ -1720,9 +1808,18 @@ impl TukaApp {
 
         let control_api = api.clone();
         let control_tx = tx.clone();
+        let bridge_visible = self.window_visible_flag.clone();
+        let bridge_wake = self.window_visible_notify.clone();
         let bridge_handle = rt.spawn(async move {
             let mut previous = None;
             loop {
+                if !bridge_visible.load(Ordering::Relaxed) {
+                    let notified = bridge_wake.notified();
+                    if !bridge_visible.load(Ordering::Relaxed) {
+                        notified.await;
+                    }
+                    continue;
+                }
                 let (kind, payload) = match control_api.browser_bridge_connected().await {
                     Ok(v) => ("browser_bridge_status", json!(v)),
                     Err(_) => ("browser_bridge_status_unavailable", serde_json::json!({})),
@@ -1777,11 +1874,14 @@ impl TukaApp {
             while let Ok(evt) = rx.recv().await {
                 if this
                     .update(cx, |this, cx| {
+                    let mut changed = false;
                     if !matches!(
                         evt.event_type.as_str(),
                         "browser_bridge_status" | "browser_bridge_status_unavailable" | "global_disconnected"
-                    ) {
+                    ) && this.global_reconnecting
+                    {
                         this.global_reconnecting = false;
+                        changed = true;
                     }
                     match evt.event_type.as_str() {
                         "global_disconnected" => {
@@ -1789,6 +1889,7 @@ impl TukaApp {
                                 return;
                             }
                             this.global_reconnecting = true;
+                            changed = true;
                         }
                         "browser_bridge_status" => {
                             let connected = evt.payload.as_bool();
@@ -1799,12 +1900,14 @@ impl TukaApp {
                             }
                             this.browser_bridge_connected = connected;
                             this.browser_bridge_status_unavailable = false;
+                            changed = true;
                         }
                         "browser_bridge_status_unavailable" => {
                             if this.browser_bridge_status_unavailable {
                                 return;
                             }
                             this.browser_bridge_status_unavailable = true;
+                            changed = true;
                         }
 
                         "browser_agent_progress" | "computer_agent_progress" => {
@@ -1833,6 +1936,9 @@ impl TukaApp {
                                     .entry((sid.into(), inv.into(), call.into()))
                                     .or_default();
                                 record_agent_progress_step(entry_map, step, action, screenshot_path);
+                                if this.current_vm.session_id == sid {
+                                    changed = true;
+                                }
                             }
                         }
                         "browser_agent_usage" | "computer_agent_usage" => {
@@ -1849,6 +1955,9 @@ impl TukaApp {
                             ) {
                                 this.agent_usage
                                     .insert((sid.into(), inv.into(), call.into()), usage);
+                                if this.current_vm.session_id == sid {
+                                    changed = true;
+                                }
                             }
                         }
                         "browser_agent_compaction" | "computer_agent_compaction" => {
@@ -1865,6 +1974,9 @@ impl TukaApp {
                             ) {
                                 this.agent_compaction
                                     .insert((sid.into(), inv.into(), call.into()), compaction);
+                                if this.current_vm.session_id == sid {
+                                    changed = true;
+                                }
                             }
                         }
                         "tool_completed" => {
@@ -1880,8 +1992,11 @@ impl TukaApp {
                             {
                                 if this.current_vm.session_id == sid {
                                     let inv = field("invocationId").unwrap_or("");
-                                    this.current_vm
-                                        .apply_early_tool_result(inv, call_id, result.cloned());
+                                    if this.current_vm
+                                        .apply_early_tool_result(inv, call_id, result.cloned())
+                                    {
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -1898,7 +2013,11 @@ impl TukaApp {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            this.feishu_status = FeishuRuntimeStatus { state, error: err };
+                            let next = FeishuRuntimeStatus { state, error: err };
+                            if this.feishu_status != next {
+                                this.feishu_status = next;
+                                changed = true;
+                            }
                         }
                         "default_model_updated" => {
                             if let Some(dm) = evt
@@ -1907,13 +2026,16 @@ impl TukaApp {
                                 .and_then(|v| v.as_str())
                             {
                                 this.apply_synced_default_model(dm);
+                                changed = true;
                             }
                         }
                         "remote_status" => {
                             if let Ok(status) =
                                 serde_json::from_value::<RemoteRuntimeStatus>(evt.payload.clone())
+                                && this.remote_status != status
                             {
                                 this.remote_status = status;
+                                changed = true;
                             }
                         }
                         "openai_oauth_updated" => {
@@ -1950,6 +2072,7 @@ impl TukaApp {
                                     String::new()
                                 };
                                 this.settings.open_ai_oauth = Some(status);
+                                changed = true;
                                 if !was_busy && !is_silent {
                                     if ready {
                                         this.settings.openai.auth_mode =
@@ -1991,7 +2114,8 @@ impl TukaApp {
                                 format!("收到飞书配对请求，配对码 {code}"),
                                 BannerAction::ApproveFeishu(code.to_owned()),
                             );
-                            this.refresh_management_tabs(cx);
+                            this.refresh_management_tabs_if_visible(cx);
+                            changed = true;
                         }
                         "run_started" => {
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
@@ -2004,7 +2128,8 @@ impl TukaApp {
                                     this.attach_running_session_stream(sid.to_string(), cx);
                                 }
                             }
-                            this.refresh_sessions(cx);
+                            this.refresh_sessions_if_visible(cx);
+                            changed = true;
                         }
                         "session_title_updated" => {
                             if let (Some(sid), Some(title)) = (
@@ -2019,7 +2144,8 @@ impl TukaApp {
                                     this.apply_session_title_locally(sid, title);
                                 }
                             }
-                            this.refresh_sessions(cx);
+                            this.refresh_sessions_if_visible(cx);
+                            changed = true;
                         }
                         "session_deleted" => {
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
@@ -2027,7 +2153,8 @@ impl TukaApp {
                                 this.deleting_sessions.remove(sid);
                                 this.remove_session_locally(sid, cx);
                             }
-                            this.refresh_sessions(cx);
+                            this.refresh_sessions_if_visible(cx);
+                            changed = true;
                         }
                         "run_finished" | "session_updated" => {
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
@@ -2054,8 +2181,9 @@ impl TukaApp {
                                     this.reload_session(sid.to_string(), None, cx);
                                 }
                             }
-                            this.refresh_sessions(cx);
-                            this.refresh_git_status(cx);
+                            this.refresh_sessions_if_visible(cx);
+                            this.refresh_git_status_if_visible(cx);
+                            changed = true;
                         }
                         "run_steered" => {
                             if let Some(raw_s) = evt.payload.get("steer") {
@@ -2066,6 +2194,7 @@ impl TukaApp {
                                     let entry = this.pending_steers.entry(sid).or_default();
                                     if !entry.iter().any(|m| m.id == steer.id) {
                                         entry.push(steer);
+                                        changed = true;
                                     }
                                 }
                             }
@@ -2084,6 +2213,7 @@ impl TukaApp {
                                     })
                                     .unwrap_or_default();
                                 if let Some(queue) = this.pending_steers.get_mut(sid) {
+                                    let before = queue.len();
                                     if ids.is_empty() {
                                         queue.clear();
                                     } else {
@@ -2091,6 +2221,9 @@ impl TukaApp {
                                     }
                                     if queue.is_empty() {
                                         this.pending_steers.remove(sid);
+                                    }
+                                    if before > 0 {
+                                        changed = true;
                                     }
                                 }
                             }
@@ -2102,6 +2235,7 @@ impl TukaApp {
                                 {
                                     let sid = pq.session_id.clone();
                                     this.pending_questions.insert(sid.clone(), pq);
+                                    changed = true;
                                     if this.current_vm.session_id != sid
                                         || this.active_page != ActivePage::Chat
                                     {
@@ -2145,9 +2279,12 @@ impl TukaApp {
                                     if let Some(old) = this.pending_questions.remove(sid) {
                                         this.question_drafts.remove(&old.request_id);
                                     }
+                                    changed = true;
                                 }
-                            } else if !req_id.is_empty() {
-                                this.question_drafts.remove(req_id);
+                            } else if !req_id.is_empty()
+                                && this.question_drafts.remove(req_id).is_some()
+                            {
+                                changed = true;
                             }
                         }
                         "schedule_finished" => {
@@ -2166,12 +2303,15 @@ impl TukaApp {
                                 status == "error",
                                 cx,
                             );
-                            this.refresh_sessions(cx);
-                            this.refresh_management_tabs(cx);
+                            this.refresh_sessions_if_visible(cx);
+                            this.refresh_management_tabs_if_visible(cx);
+                            changed = true;
                         }
                         _ => {}
                     }
-                    cx.notify();
+                    if changed {
+                        this.notify_if_visible(cx);
+                    }
                 })
                 .is_err()
                 {
@@ -3500,6 +3640,8 @@ impl TukaApp {
     fn attach_running_session_stream(&mut self, session_id: String, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let rt = self.rt.clone();
+        let visible_flag = self.window_visible_flag.clone();
+        let visible_wake = self.window_visible_notify.clone();
         self.current_vm.running = true;
         self.current_vm.drop_partial_previews();
         let epoch = self.view_epoch;
@@ -3631,7 +3773,7 @@ impl TukaApp {
                             changed = true;
                         }
                         if changed {
-                            cx.notify();
+                            this.notify_if_visible(cx);
                         }
                         true
                     })
@@ -3648,13 +3790,27 @@ impl TukaApp {
                         this.cancelling_sessions.remove(&session_id);
                         this.pending_steers.remove(&session_id);
                         this.reload_session(session_id.clone(), None, cx);
-                        this.refresh_git_status(cx);
+                        this.refresh_git_status_if_visible(cx);
                     });
                     return;
                 }
-                rt.spawn(async { tokio::time::sleep(Duration::from_millis(250)).await })
-                    .await
-                    .ok();
+                let vf = visible_flag.clone();
+                let vw = visible_wake.clone();
+                rt.spawn(async move {
+                    if vf.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    } else {
+                        let notified = vw.notified();
+                        if !vf.load(Ordering::Relaxed) {
+                            tokio::select! {
+                                _ = tokio::time::sleep(HIDDEN_RUN_POLL_INTERVAL) => {}
+                                _ = notified => {}
+                            }
+                        }
+                    }
+                })
+                .await
+                .ok();
             }
         })
         .detach();
@@ -4132,96 +4288,153 @@ impl TukaApp {
         });
 
         cx.spawn(async move |this, cx| {
-            while let Ok(msg) = rx.recv().await {
+            let mut pending: Vec<RunStreamMessage> = Vec::new();
+            let mut last_flush: Option<Instant> = None;
+            let mut channel_closed = false;
+
+            while !channel_closed || !pending.is_empty() {
+                if pending.is_empty() {
+                    match rx.recv().await {
+                        Ok(msg) => pending.push(msg),
+                        Err(_) => break,
+                    }
+                }
+                loop {
+                    match rx.try_recv() {
+                        Ok(msg) => pending.push(msg),
+                        Err(async_channel::TryRecvError::Empty) => break,
+                        Err(async_channel::TryRecvError::Closed) => {
+                            channel_closed = true;
+                            break;
+                        }
+                    }
+                }
+
+                let has_urgent = pending.iter().any(|m| !is_coalesceable_stream_msg(m));
+                let flush_due = channel_closed
+                    || has_urgent
+                    || last_flush.is_none_or(|t| t.elapsed() >= STREAM_UI_FLUSH_INTERVAL);
+
+                if !flush_due {
+                    let remaining = STREAM_UI_FLUSH_INTERVAL
+                        .saturating_sub(last_flush.expect("checked above").elapsed());
+                    let recv_fut = std::pin::pin!(rx.recv());
+                    let timer_fut = std::pin::pin!(cx.background_executor().timer(remaining));
+                    match futures_util::future::select(recv_fut, timer_fut).await {
+                        futures_util::future::Either::Left((Ok(msg), _)) => {
+                            pending.push(msg);
+                            continue;
+                        }
+                        futures_util::future::Either::Left((Err(_), _)) => {
+                            channel_closed = true;
+                        }
+                        futures_util::future::Either::Right((_, _)) => {}
+                    }
+                    loop {
+                        match rx.try_recv() {
+                            Ok(msg) => pending.push(msg),
+                            Err(async_channel::TryRecvError::Empty) => break,
+                            Err(async_channel::TryRecvError::Closed) => {
+                                channel_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                let batch = std::mem::take(&mut pending);
+                last_flush = Some(Instant::now());
                 let _ = this.update(cx, |this, cx| {
                     if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
                         return;
                     }
-                    match msg {
-                        RunStreamMessage::Session(ev) => {
-                            let title_only_update = !ev.session_id.is_empty()
-                                && this.current_vm.session_id == ev.session_id
-                                && !ev.is_new;
-                            if !ev.session_id.is_empty() {
-                                if this.current_vm.session_id.is_empty() {
-                                    this.composer_session = ev.session_id.clone();
+                    for msg in batch {
+                        match msg {
+                            RunStreamMessage::Session(ev) => {
+                                let title_only_update = !ev.session_id.is_empty()
+                                    && this.current_vm.session_id == ev.session_id
+                                    && !ev.is_new;
+                                if !ev.session_id.is_empty() {
+                                    if this.current_vm.session_id.is_empty() {
+                                        this.composer_session = ev.session_id.clone();
+                                    }
+                                    this.current_vm.session_id = ev.session_id.clone();
+                                    this.running_sessions.insert(ev.session_id.clone());
                                 }
-                                this.current_vm.session_id = ev.session_id.clone();
-                                this.running_sessions.insert(ev.session_id.clone());
+                                if !ev.title.is_empty() {
+                                    this.current_vm.title = ev.title.clone();
+                                    this.apply_session_title_locally(&ev.session_id, &ev.title);
+                                }
+                                if !ev.model.is_empty() {
+                                    this.current_vm.model = ev.model.clone();
+                                    this.selected_model = ev.model;
+                                }
+                                this.refresh_sessions_if_visible(cx);
+                                if !title_only_update {
+                                    this.refresh_workspace(cx);
+                                }
                             }
-                            if !ev.title.is_empty() {
-                                this.current_vm.title = ev.title.clone();
-                                this.apply_session_title_locally(&ev.session_id, &ev.title);
-                            }
-                            if !ev.model.is_empty() {
-                                this.current_vm.model = ev.model.clone();
-                                this.selected_model = ev.model;
-                            }
-                            this.refresh_sessions(cx);
-                            if !title_only_update {
-                                this.refresh_workspace(cx);
-                            }
-                        }
-                        RunStreamMessage::Event(ev) => {
-                            seed_event_image_dimensions(&ev, &this.api);
-                            if this.macos_permissions.supported {
-                                for part in &ev.parts {
-                                    if part.part_type == "tool_result"
-                                        && let Some(result) = &part.result
-                                    {
-                                        this.maybe_prompt_macos_permissions_for_text(
-                                            &result.to_string(),
-                                            cx,
-                                        );
+                            RunStreamMessage::Event(ev) => {
+                                seed_event_image_dimensions(&ev, &this.api);
+                                if this.macos_permissions.supported {
+                                    for part in &ev.parts {
+                                        if part.part_type == "tool_result"
+                                            && let Some(result) = &part.result
+                                        {
+                                            this.maybe_prompt_macos_permissions_for_text(
+                                                &result.to_string(),
+                                                cx,
+                                            );
+                                        }
                                     }
                                 }
+                                this.current_vm.apply_event(&ev);
                             }
-                            this.current_vm.apply_event(&ev);
-                        }
-                        RunStreamMessage::Done => {
-                            this.current_vm.running = false;
-                            let sid = this.current_vm.session_id.clone();
-                            this.running_sessions.remove(&sid);
-                            this.cancelling_sessions.remove(&sid);
-                            this.pending_steers.remove(&sid);
-                            if let Some(old) = this.pending_questions.remove(&sid) {
-                                this.question_drafts.remove(&old.request_id);
+                            RunStreamMessage::Done => {
+                                this.current_vm.running = false;
+                                let sid = this.current_vm.session_id.clone();
+                                this.running_sessions.remove(&sid);
+                                this.cancelling_sessions.remove(&sid);
+                                this.pending_steers.remove(&sid);
+                                if let Some(old) = this.pending_questions.remove(&sid) {
+                                    this.question_drafts.remove(&old.request_id);
+                                }
+                                if !sid.is_empty() && !this.session_loading {
+                                    this.reload_session(sid, None, cx);
+                                }
+                                this.refresh_sessions_if_visible(cx);
+                                this.refresh_git_status_if_visible(cx);
                             }
-                            if !sid.is_empty() && !this.session_loading {
-                                this.reload_session(sid, None, cx);
+                            RunStreamMessage::Error(err) => {
+                                this.current_vm.running = false;
+                                let sid = this.current_vm.session_id.clone();
+                                let was_cancelled = err.code == "cancelled";
+                                this.running_sessions.remove(&sid);
+                                this.cancelling_sessions.remove(&sid);
+                                this.pending_steers.remove(&sid);
+                                if let Some(old) = this.pending_questions.remove(&sid) {
+                                    this.question_drafts.remove(&old.request_id);
+                                }
+                                if was_cancelled && !sid.is_empty() && !this.session_loading {
+                                    this.reload_session(sid, None, cx);
+                                }
+                                this.run_notices.insert(
+                                    this.current_vm.session_id.clone(),
+                                    (
+                                        if was_cancelled {
+                                            "任务已停止".into()
+                                        } else {
+                                            err.message
+                                        },
+                                        was_cancelled,
+                                    ),
+                                );
+                                this.refresh_sessions_if_visible(cx);
+                                this.refresh_git_status_if_visible(cx);
                             }
-                            this.refresh_sessions(cx);
-                            this.refresh_git_status(cx);
-                        }
-                        RunStreamMessage::Error(err) => {
-                            this.current_vm.running = false;
-                            let sid = this.current_vm.session_id.clone();
-                            let was_cancelled = err.code == "cancelled";
-                            this.running_sessions.remove(&sid);
-                            this.cancelling_sessions.remove(&sid);
-                            this.pending_steers.remove(&sid);
-                            if let Some(old) = this.pending_questions.remove(&sid) {
-                                this.question_drafts.remove(&old.request_id);
-                            }
-                            if was_cancelled && !sid.is_empty() && !this.session_loading {
-                                this.reload_session(sid, None, cx);
-                            }
-                            this.run_notices.insert(
-                                this.current_vm.session_id.clone(),
-                                (
-                                    if was_cancelled {
-                                        "任务已停止".into()
-                                    } else {
-                                        err.message
-                                    },
-                                    was_cancelled,
-                                ),
-                            );
-                            this.refresh_sessions(cx);
-                            this.refresh_git_status(cx);
                         }
                     }
-                    cx.notify();
+                    this.notify_if_visible(cx);
                 });
             }
             let _ = this.update(cx, |this, cx| {
@@ -4237,8 +4450,8 @@ impl TukaApp {
                     if !sid.is_empty() && !this.session_loading {
                         this.reload_session(sid, None, cx);
                     }
-                    this.refresh_git_status(cx);
-                    cx.notify();
+                    this.refresh_git_status_if_visible(cx);
+                    this.notify_if_visible(cx);
                 }
             });
         })
@@ -11169,6 +11382,7 @@ impl TukaApp {
                                             .min_w_0()
                                             .child(render_chat_timeline(
                                                 &self.current_vm,
+                                                &mut self.timeline_plan_cache,
                                                 &self.api,
                                                 &empty_ctx,
                                                 &self.expanded_thinking,
@@ -14180,9 +14394,24 @@ fn default_use_google_ai_studio(settings: &PublicSettings) -> bool {
     !vertex_configured
 }
 
+fn is_coalesceable_stream_msg(msg: &RunStreamMessage) -> bool {
+    matches!(msg, RunStreamMessage::Event(ev) if ev.partial)
+}
+
 pub(crate) fn copy_button(
     key: impl Into<SharedString>,
-    text: String,
+    text: impl Into<SharedString>,
+    description: &str,
+    label: Option<&str>,
+    cx: &App,
+) -> Button {
+    let text = text.into();
+    copy_button_lazy(key, move || text.to_string(), description, label, cx)
+}
+
+pub(crate) fn copy_button_lazy(
+    key: impl Into<SharedString>,
+    build_text: impl Fn() -> String + 'static,
     description: &str,
     label: Option<&str>,
     cx: &App,
@@ -14208,12 +14437,13 @@ pub(crate) fn copy_button(
         .accessibility_label(hint.to_owned())
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
+            let text = build_text();
             if let Some(target) = &target {
                 let _ = target.update(cx, |this, cx| {
-                    this.copy_with_feedback(key.to_string(), text.clone(), cx)
+                    this.copy_with_feedback(key.to_string(), text, cx)
                 });
             } else {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
         });
     if let Some(label) = label {
@@ -15611,6 +15841,82 @@ mod tests {
         assert!(!should_skip_redundant_session_load(true, Some("s1"), "s2"));
         assert!(!should_skip_redundant_session_load(false, Some("s1"), "s1"));
         assert!(!should_skip_redundant_session_load(true, None, "s1"));
+    }
+
+    #[test]
+    fn only_partial_stream_events_are_coalesced() {
+        let partial = RunStreamMessage::Event(EventView {
+            partial: true,
+            ..Default::default()
+        });
+        let canonical = RunStreamMessage::Event(EventView {
+            partial: false,
+            ..Default::default()
+        });
+        let session = RunStreamMessage::Session(SessionSSEEvent {
+            session_id: "s1".into(),
+            title: String::new(),
+            model: String::new(),
+            is_new: false,
+        });
+        let done = RunStreamMessage::Done;
+        let err = RunStreamMessage::Error(ErrorView {
+            code: "err".into(),
+            message: "boom".into(),
+            retryable: false,
+        });
+        assert!(is_coalesceable_stream_msg(&partial));
+        assert!(!is_coalesceable_stream_msg(&canonical));
+        assert!(!is_coalesceable_stream_msg(&session));
+        assert!(!is_coalesceable_stream_msg(&done));
+        assert!(!is_coalesceable_stream_msg(&err));
+    }
+
+    #[test]
+    fn visibility_gate_pauses_polling_while_hidden_and_wakes_on_restore() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let visible = Arc::new(AtomicBool::new(false));
+            let wake = Arc::new(tokio::sync::Notify::new());
+            let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+            let v = visible.clone();
+            let w = wake.clone();
+            let p = polls.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    if !v.load(Ordering::Relaxed) {
+                        let notified = w.notified();
+                        if !v.load(Ordering::Relaxed) {
+                            notified.await;
+                        }
+                        continue;
+                    }
+                    p.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(polls.load(Ordering::Relaxed), 0);
+
+            visible.store(true, Ordering::Relaxed);
+            wake.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            let after_visible = polls.load(Ordering::Relaxed);
+            assert!(after_visible >= 1, "expected polling to resume on visible");
+
+            visible.store(false, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let frozen = polls.load(Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert_eq!(polls.load(Ordering::Relaxed), frozen);
+
+            handle.abort();
+        });
     }
 }
 

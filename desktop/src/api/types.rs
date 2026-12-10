@@ -215,7 +215,7 @@ pub struct RunEventsResponse {
     pub pending_steers: Vec<SteerMessage>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EventPart {
     #[serde(rename = "type")]
@@ -282,7 +282,7 @@ pub struct ErrorView {
     pub retryable: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EventView {
     #[serde(default)]
@@ -476,7 +476,7 @@ pub struct RemoteAccessSettingsView {
     pub allowed_origins: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteRuntimeStatus {
     #[serde(default)]
@@ -660,7 +660,7 @@ pub struct PendingPairingCode {
     pub expires_at: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FeishuRuntimeStatus {
     #[serde(default)]

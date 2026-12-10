@@ -1,5 +1,8 @@
 use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::Arc;
 
+use gpui::SharedString;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,6 +24,14 @@ pub enum CellAlign {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeTokenKind {
+    Comment,
+    String,
+    Keyword,
+    Number,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MdBlock {
     Heading {
@@ -32,7 +43,9 @@ pub enum MdBlock {
     },
     CodeBlock {
         language: String,
-        code: String,
+        code: SharedString,
+        line_count: usize,
+        tokens: Arc<[(Range<usize>, CodeTokenKind)]>,
     },
     BlockQuote {
         blocks: Vec<MdBlock>,
@@ -42,11 +55,165 @@ pub enum MdBlock {
         items: Vec<Vec<MdBlock>>,
     },
     Table {
-        headers: Vec<Vec<InlineSpan>>,
-        alignments: Vec<CellAlign>,
-        rows: Vec<Vec<Vec<InlineSpan>>>,
+        headers: Arc<[Vec<InlineSpan>]>,
+        alignments: Arc<[CellAlign]>,
+        rows: Arc<[Vec<Vec<InlineSpan>>]>,
+        col_weights: Arc<[f32]>,
     },
     ThematicBreak,
+}
+
+pub fn tokenize_code_block(code: &str, language: &str) -> Arc<[(Range<usize>, CodeTokenKind)]> {
+    let lang_lower = language.trim().to_ascii_lowercase();
+    if matches!(lang_lower.as_str(), "diff" | "patch") {
+        return Arc::from([]);
+    }
+    let mut chars = code.char_indices().peekable();
+    let mut tokens = Vec::new();
+    let hash_comment = matches!(
+        lang_lower.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "shell"
+            | "python"
+            | "py"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "powershell"
+            | "ps1"
+    );
+    while let Some((start, ch)) = chars.next() {
+        let kind = if (ch == '#' && hash_comment)
+            || (ch == '/' && !hash_comment && chars.peek().is_some_and(|(_, next)| *next == '/'))
+        {
+            while chars.peek().is_some_and(|(_, next)| *next != '\n') {
+                chars.next();
+            }
+            CodeTokenKind::Comment
+        } else if matches!(ch, '"' | '\'' | '`') {
+            let mut escape = false;
+            while let Some((_, next)) = chars.next() {
+                if !escape && next == ch {
+                    break;
+                }
+                escape = !escape && next == '\\';
+            }
+            CodeTokenKind::String
+        } else if ch.is_alphabetic() || ch == '_' {
+            while chars
+                .peek()
+                .is_some_and(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+            {
+                chars.next();
+            }
+            let end = chars.peek().map_or(code.len(), |(i, _)| *i);
+            if !matches!(
+                &code[start..end],
+                "as" | "async"
+                    | "await"
+                    | "break"
+                    | "case"
+                    | "class"
+                    | "const"
+                    | "continue"
+                    | "def"
+                    | "else"
+                    | "enum"
+                    | "export"
+                    | "false"
+                    | "fn"
+                    | "for"
+                    | "from"
+                    | "func"
+                    | "if"
+                    | "impl"
+                    | "import"
+                    | "in"
+                    | "interface"
+                    | "let"
+                    | "match"
+                    | "mod"
+                    | "mut"
+                    | "new"
+                    | "nil"
+                    | "None"
+                    | "null"
+                    | "package"
+                    | "pub"
+                    | "return"
+                    | "struct"
+                    | "switch"
+                    | "throw"
+                    | "trait"
+                    | "true"
+                    | "type"
+                    | "use"
+                    | "var"
+                    | "while"
+            ) {
+                continue;
+            }
+            CodeTokenKind::Keyword
+        } else if ch.is_ascii_digit() {
+            while chars
+                .peek()
+                .is_some_and(|(_, ch)| ch.is_ascii_digit() || *ch == '_' || *ch == '.')
+            {
+                chars.next();
+            }
+            CodeTokenKind::Number
+        } else {
+            continue;
+        };
+        let end = chars.peek().map_or(code.len(), |(i, _)| *i);
+        tokens.push((start..end, kind));
+    }
+    Arc::from(tokens)
+}
+
+/// Estimates relative column display weights so long columns receive more horizontal
+/// breathing room instead of forcing rigid equal-width splits.
+pub fn estimate_table_column_weights(
+    headers: &[Vec<InlineSpan>],
+    rows: &[Vec<Vec<InlineSpan>>],
+) -> Arc<[f32]> {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+        .max(1);
+    let mut weights = vec![1.0_f32; col_count];
+    let display_len = |spans: &[InlineSpan]| -> usize {
+        spans
+            .iter()
+            .map(|span| match span {
+                InlineSpan::Text(text)
+                | InlineSpan::Strong(text)
+                | InlineSpan::Emphasis(text)
+                | InlineSpan::Strikethrough(text)
+                | InlineSpan::Code(text)
+                | InlineSpan::Link { label: text, .. }
+                | InlineSpan::Image { alt: text, .. } => text
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                    .sum(),
+                InlineSpan::LineBreak => 1,
+            })
+            .sum()
+    };
+    for col in 0..col_count {
+        let mut score = headers.get(col).map(|h| display_len(h)).unwrap_or(4);
+        for row in rows.iter().take(12) {
+            if let Some(cell) = row.get(col) {
+                score = score.max(display_len(cell).min(48));
+            }
+        }
+        // Softly compress the ratio into [0.85, 2.8] so short labels stay readable
+        // while wide columns get ~2.5x–3x space and wrap cleanly.
+        let normalized = ((score as f32).sqrt() / 2.6).clamp(0.85, 2.8);
+        weights[col] = normalized;
+    }
+    Arc::from(weights)
 }
 
 /// Incremental block-level Markdown document.
@@ -523,7 +690,14 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                 }
                 TagEnd::CodeBlock => {
                     if let Some((language, code)) = code_block.take() {
-                        blocks.push(MdBlock::CodeBlock { language, code });
+                        let line_count = code.lines().count();
+                        let tokens = tokenize_code_block(&code, &language);
+                        blocks.push(MdBlock::CodeBlock {
+                            language,
+                            code: SharedString::from(code),
+                            line_count,
+                            tokens,
+                        });
                     }
                 }
                 TagEnd::TableCell => row.push(std::mem::take(&mut spans)),
@@ -531,10 +705,12 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                 TagEnd::TableRow => table.2.push(std::mem::take(&mut row)),
                 TagEnd::Table => {
                     let (headers, alignments, rows) = std::mem::take(&mut table);
+                    let col_weights = estimate_table_column_weights(&headers, &rows);
                     blocks.push(MdBlock::Table {
-                        headers,
-                        alignments,
-                        rows,
+                        headers: Arc::from(headers),
+                        alignments: Arc::from(alignments),
+                        rows: Arc::from(rows),
+                        col_weights,
                     });
                 }
                 TagEnd::Strong => strong = strong.saturating_sub(1),
@@ -690,7 +866,7 @@ mod tests {
         // Ensure GFM table parsed into native Table block.
         assert!(streamed.iter().any(|b| matches!(
             b,
-            MdBlock::Table { headers, rows, .. } if headers == &vec![vec![InlineSpan::Text("指标".into())], vec![InlineSpan::Text("数值".into())]] && rows.len() == 2
+            MdBlock::Table { headers, rows, .. } if headers.as_ref() == [vec![InlineSpan::Text("指标".into())], vec![InlineSpan::Text("数值".into())]] && rows.len() == 2
         )));
     }
 
@@ -725,13 +901,15 @@ mod tests {
                 spans: vec![InlineSpan::Code(format!("![行内代码]({path})"))]
             }
         );
-        assert_eq!(
-            blocks[4],
+        assert!(matches!(
+            &blocks[4],
             MdBlock::CodeBlock {
-                language: "md".into(),
-                code: format!("![代码块]({path})\n"),
-            }
-        );
+                language,
+                code,
+                line_count: 1,
+                ..
+            } if language == "md" && code.as_ref() == format!("![代码块]({path})\n")
+        ));
 
         // Streaming must match oneshot parsing identically.
         let mut doc = IncrementalMarkdownDoc::new();
@@ -740,5 +918,26 @@ mod tests {
         }
         doc.finalize();
         assert_eq!(doc.all_blocks().cloned().collect::<Vec<_>>(), blocks);
+    }
+
+    #[test]
+    fn code_block_precomputes_tokens_and_skips_diff_lexing() {
+        let blocks = parse_blocks("```rust\n// note\nlet x = 42;\nlet s = \"hi\";\n```\n\n```diff\n+let y = 1;\n```\n");
+        let MdBlock::CodeBlock {
+            line_count, tokens, ..
+        } = &blocks[0]
+        else {
+            panic!("expected rust code block");
+        };
+        assert_eq!(*line_count, 3);
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::Comment));
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::Keyword));
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::Number));
+        assert!(tokens.iter().any(|(_, k)| *k == CodeTokenKind::String));
+
+        let MdBlock::CodeBlock { tokens: diff_tokens, .. } = &blocks[1] else {
+            panic!("expected diff code block");
+        };
+        assert!(diff_tokens.is_empty());
     }
 }

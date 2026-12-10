@@ -1,7 +1,9 @@
 use crate::api::client::ApiClient;
-use crate::markdown::incremental::{CellAlign, IncrementalMarkdownDoc, InlineSpan, MdBlock};
+use crate::markdown::incremental::{
+    CellAlign, CodeTokenKind, IncrementalMarkdownDoc, InlineSpan, MdBlock,
+};
 use crate::ui::a11y::{a11y_label_with, a11y_status, is_activation_key, named_id};
-use crate::ui::app_shell::copy_button;
+use crate::ui::app_shell::{copy_button, copy_button_lazy};
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{
     ImagePreviewItem, OnPreviewImage, resolve_markdown_image_source,
@@ -19,8 +21,12 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use reqwest::Url;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineKind {
@@ -459,7 +465,12 @@ fn render_block(
                 )
             }))
             .into_any_element(),
-        MdBlock::CodeBlock { language, code } => {
+        MdBlock::CodeBlock {
+            language,
+            code,
+            line_count,
+            tokens,
+        } => {
             let lang_lower = language.trim().to_ascii_lowercase();
             let lang_label = if lang_lower.is_empty() {
                 "code".to_string()
@@ -482,9 +493,24 @@ fn render_block(
             let body_id = SharedString::from(format!("{id}:body"));
 
             let code_body = if is_diff {
-                render_unified_diff_view(body_id, code, None, cx)
+                render_unified_diff_view(body_id, code.as_ref(), None, cx)
             } else {
                 let code_sel_id = format!("{body_id}:sel");
+                let highlights = tokens.iter().map(|(range, kind)| {
+                    let color = match kind {
+                        CodeTokenKind::Comment => theme.muted_foreground,
+                        CodeTokenKind::String => theme.success,
+                        CodeTokenKind::Keyword => theme.link,
+                        CodeTokenKind::Number => theme.warning,
+                    };
+                    (
+                        range.clone(),
+                        HighlightStyle {
+                            color: Some(color),
+                            ..Default::default()
+                        },
+                    )
+                });
                 HorizontalViewport {
                     id: body_id.clone(),
                     content: div()
@@ -500,15 +526,14 @@ fn render_block(
                         .whitespace_nowrap()
                         .child(
                             SelectableRichText::new(named_id(code_sel_id), code.clone())
-                                .with_highlights(code_highlights(code, &lang_lower, cx)),
+                                .with_highlights(highlights),
                         )
                         .into_any_element(),
                 }
                 .into_any_element()
             };
 
-            let line_count = code.lines().count();
-            let code_header_text = if line_count > 1 {
+            let code_header_text = if *line_count > 1 {
                 format!("{lang_label} · {line_count} 行")
             } else {
                 lang_label.clone()
@@ -627,11 +652,13 @@ fn render_block(
             headers,
             alignments,
             rows,
+            col_weights,
         } => render_native_table(
             id,
             headers,
             alignments,
             rows,
+            col_weights,
             workspace_root,
             api,
             compact,
@@ -649,159 +676,6 @@ fn render_block(
             .bg(theme.border)
             .into_any_element(),
     }
-}
-
-fn code_highlights(code: &str, language: &str, cx: &App) -> Vec<(Range<usize>, HighlightStyle)> {
-    let theme = cx.theme();
-    let mut chars = code.char_indices().peekable();
-    let mut highlights = Vec::new();
-    let hash_comment = matches!(
-        language,
-        "sh" | "bash"
-            | "zsh"
-            | "shell"
-            | "python"
-            | "py"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "powershell"
-            | "ps1"
-    );
-    while let Some((start, ch)) = chars.next() {
-        let color = if (ch == '#' && hash_comment)
-            || (ch == '/' && !hash_comment && chars.peek().is_some_and(|(_, next)| *next == '/'))
-        {
-            while chars.peek().is_some_and(|(_, next)| *next != '\n') {
-                chars.next();
-            }
-            theme.muted_foreground
-        } else if matches!(ch, '"' | '\'' | '`') {
-            let mut escape = false;
-            while let Some((_, next)) = chars.next() {
-                if !escape && next == ch {
-                    break;
-                }
-                escape = !escape && next == '\\';
-            }
-            theme.success
-        } else if ch.is_alphabetic() || ch == '_' {
-            while chars
-                .peek()
-                .is_some_and(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
-            {
-                chars.next();
-            }
-            let end = chars.peek().map_or(code.len(), |(i, _)| *i);
-            if !matches!(
-                &code[start..end],
-                "as" | "async"
-                    | "await"
-                    | "break"
-                    | "case"
-                    | "class"
-                    | "const"
-                    | "continue"
-                    | "def"
-                    | "else"
-                    | "enum"
-                    | "export"
-                    | "false"
-                    | "fn"
-                    | "for"
-                    | "from"
-                    | "func"
-                    | "if"
-                    | "impl"
-                    | "import"
-                    | "in"
-                    | "interface"
-                    | "let"
-                    | "match"
-                    | "mod"
-                    | "mut"
-                    | "new"
-                    | "nil"
-                    | "None"
-                    | "null"
-                    | "package"
-                    | "pub"
-                    | "return"
-                    | "struct"
-                    | "switch"
-                    | "throw"
-                    | "trait"
-                    | "true"
-                    | "type"
-                    | "use"
-                    | "var"
-                    | "while"
-            ) {
-                continue;
-            }
-            theme.link
-        } else if ch.is_ascii_digit() {
-            while chars
-                .peek()
-                .is_some_and(|(_, ch)| ch.is_ascii_digit() || *ch == '_' || *ch == '.')
-            {
-                chars.next();
-            }
-            theme.warning
-        } else {
-            continue;
-        };
-        let end = chars.peek().map_or(code.len(), |(i, _)| *i);
-        highlights.push((
-            start..end,
-            HighlightStyle {
-                color: Some(color),
-                ..Default::default()
-            },
-        ));
-    }
-    highlights
-}
-
-/// Estimates relative column display weights so long columns receive more horizontal
-/// breathing room instead of forcing rigid equal-width splits.
-fn estimate_table_column_weights(
-    headers: &[Vec<InlineSpan>],
-    rows: &[Vec<Vec<InlineSpan>>],
-    col_count: usize,
-) -> Vec<f32> {
-    let mut weights = vec![1.0_f32; col_count];
-    let display_len = |spans: &[InlineSpan]| -> usize {
-        spans
-            .iter()
-            .map(|span| match span {
-                InlineSpan::Text(text)
-                | InlineSpan::Strong(text)
-                | InlineSpan::Emphasis(text)
-                | InlineSpan::Strikethrough(text)
-                | InlineSpan::Code(text)
-                | InlineSpan::Link { label: text, .. }
-                | InlineSpan::Image { alt: text, .. } => text
-                    .chars()
-                    .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-                    .sum(),
-                InlineSpan::LineBreak => 1,
-            })
-            .sum()
-    };
-    for col in 0..col_count {
-        let mut score = headers.get(col).map(|h| display_len(h)).unwrap_or(4);
-        for row in rows.iter().take(12) {
-            if let Some(cell) = row.get(col) {
-                score = score.max(display_len(cell).min(48));
-            }
-        }
-        // Softly compress the ratio into [0.85, 2.8] so short labels stay readable
-        // while wide columns get ~2.5x–3x space and wrap cleanly.
-        let normalized = ((score as f32).sqrt() / 2.6).clamp(0.85, 2.8);
-        weights[col] = normalized;
-    }
-    weights
 }
 
 fn escape_table_cell_text(text: &str) -> String {
@@ -958,11 +832,13 @@ pub(crate) fn format_table_as_markdown(
 }
 
 /// Renders a standard GFM pipe table as a native GPUI grid table component.
+#[allow(clippy::too_many_arguments)]
 fn render_native_table(
     id: SharedString,
-    headers: &[Vec<InlineSpan>],
-    alignments: &[CellAlign],
-    rows: &[Vec<Vec<InlineSpan>>],
+    headers: &Arc<[Vec<InlineSpan>]>,
+    alignments: &Arc<[CellAlign]>,
+    rows: &Arc<[Vec<Vec<InlineSpan>>]>,
+    col_weights: &Arc<[f32]>,
     workspace_root: &str,
     api: &ApiClient,
     compact: bool,
@@ -970,15 +846,13 @@ fn render_native_table(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let col_count = headers
+    let raw_col_count = headers
         .len()
-        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
-        .max(1);
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+    let col_count = raw_col_count.max(1);
     let has_header = !headers.is_empty();
     let total_rows = rows.len() + usize::from(has_header);
-    let col_weights = estimate_table_column_weights(headers, rows, col_count);
-    let table_markdown = format_table_as_markdown(headers, alignments, rows);
-    let has_copy = !table_markdown.is_empty();
+    let has_copy = raw_col_count > 0;
     let copy_id = SharedString::from(format!("{id}:copy"));
     let copy_inset = if compact { px(4.) } else { px(6.) };
     let copy_reserved_right = if compact { px(34.) } else { px(40.) };
@@ -1152,6 +1026,9 @@ fn render_native_table(
         });
 
     if has_copy {
+        let headers_for_copy = headers.clone();
+        let alignments_for_copy = alignments.clone();
+        let rows_for_copy = rows.clone();
         wrapper = wrapper.child(
             div()
                 .id(named_id(format!("{id}:copy-wrap")))
@@ -1168,8 +1045,20 @@ fn render_native_table(
                     cx.stop_propagation();
                 })
                 .child(
-                    copy_button(copy_id, table_markdown, "复制表格", None, cx)
-                        .accessibility_id(format!("tuka.md.{id}.copy")),
+                    copy_button_lazy(
+                        copy_id,
+                        move || {
+                            format_table_as_markdown(
+                                &headers_for_copy,
+                                &alignments_for_copy,
+                                &rows_for_copy,
+                            )
+                        },
+                        "复制表格",
+                        None,
+                        cx,
+                    )
+                    .accessibility_id(format!("tuka.md.{id}.copy")),
                 ),
         );
     }
@@ -1218,10 +1107,46 @@ fn aligned_cell(align: CellAlign) -> gpui::Div {
     }
 }
 
+const WORKSPACE_URL_CACHE_MAX: usize = 512;
+const WORKSPACE_URL_MISS_TTL: Duration = Duration::from_secs(3);
+
+thread_local! {
+    static WORKSPACE_FILE_URL_CACHE: RefCell<HashMap<(String, String), (Option<Url>, Instant)>> =
+        RefCell::new(HashMap::new());
+}
+
 pub(crate) fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
     if root.is_empty() || reference.is_empty() || reference.starts_with(['#', '?']) {
         return None;
     }
+    let now = Instant::now();
+    let cache_key = (root.to_string(), reference.to_string());
+    let cached = WORKSPACE_FILE_URL_CACHE.with(|cache| {
+        let map = cache.borrow();
+        map.get(&cache_key).and_then(|(url, ts)| {
+            if url.is_some() || now.duration_since(*ts) < WORKSPACE_URL_MISS_TTL {
+                Some(url.clone())
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(hit) = cached {
+        return hit;
+    }
+
+    let resolved = resolve_workspace_file_url(root, reference);
+    WORKSPACE_FILE_URL_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= WORKSPACE_URL_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(cache_key, (resolved.clone(), now));
+    });
+    resolved
+}
+
+fn resolve_workspace_file_url(root: &str, reference: &str) -> Option<Url> {
     let base = Url::from_directory_path(root).ok()?;
     let url = if Path::new(reference).is_absolute() {
         Url::from_file_path(reference).ok()?
@@ -1727,6 +1652,7 @@ mod tests {
             headers,
             alignments,
             rows,
+            ..
         }) = doc
             .committed_blocks()
             .first()
@@ -1751,6 +1677,7 @@ mod tests {
             headers: h2,
             alignments: a2,
             rows: r2,
+            ..
         }) = reparsed
             .committed_blocks()
             .first()
