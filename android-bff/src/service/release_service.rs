@@ -45,7 +45,7 @@ impl ReleaseConfig {
 
         Self {
             repo_owner: std::env::var("RN_RELEASE_REPO_OWNER")
-                .unwrap_or_else(|_| "arloor".to_string()),
+                .unwrap_or_else(|_| "arloor-dev".to_string()),
             repo_name: std::env::var("RN_RELEASE_REPO_NAME")
                 .unwrap_or_else(|_| "tuka".to_string()),
             tag_prefix: std::env::var("RN_RELEASE_TAG_PREFIX").unwrap_or_else(|_| "v".to_string()),

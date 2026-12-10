@@ -17,7 +17,7 @@ flowchart LR
     Web -->|wg0| K3sTuka["k3s: default/tuka-agent\n192.168.5.16:18790\nquay.io/arloor/app:tuka"]
     Web -->|wg0 兼容| K3sTuke["k3s: default/tuke-agent\n192.168.5.16:8080"]
     BFF -->|wg0| K3sTuka
-    BFF -->|GitHub API| GH["GitHub Releases\narloor/tuka (release.apk)"]
+    BFF -->|GitHub API| GH["GitHub Releases\narloor-dev/tuka (release.apk)"]
     BFF -->|wg0 兼容| K3sTuke
 ```
 
@@ -93,7 +93,7 @@ tar -C /mnt/c/Users/arloor/tuka/android-bff --exclude=target -cf - . | tar -C "$
 
 - 镜像：`quay.io/arloor/app:tuka-android-bff`（入口二进制 `/android-bff`）
 - 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull android-bff && docker compose -f /opt/stock-stack/compose.yaml up -d android-bff"`
-- 关键环境变量：`RN_RELEASE_REPO_NAME=tuka`（从 `arloor/tuka` 拉取 Android GitHub Release）、`TUKA_DEFAULT_URL=http://192.168.5.16:18790`（`compose.yaml`）与 `TUKA_DEFAULT_TOKEN`（存放于服务器 `/etc/stock-stack/stock-mobile-api.env`，供 `/api/agent/tuka/*` 登录态代理转发）
+- 关键环境变量：`RN_RELEASE_REPO_OWNER=arloor-dev`、`RN_RELEASE_REPO_NAME=tuka`（从 `arloor-dev/tuka` 拉取 Android GitHub Release）、`TUKA_DEFAULT_URL=http://192.168.5.16:18790`（`compose.yaml`）与 `TUKA_DEFAULT_TOKEN`（存放于服务器 `/etc/stock-stack/stock-mobile-api.env`，供 `/api/agent/tuka/*` 登录态代理转发）
 - 验收：
   - `curl -fsS https://tuke.arloor.com/mobile-api/healthz` → `{"ok":true}`
   - `curl -fsS "https://tuke.arloor.com/mobile-api/api/mobile/app-release?currentVersion=0.1.10&currentVersionCode=1"` → 应返回最新 `vX.Y.Z+android.code.N`（兼容历史 `vX.Y.Z+code.N`）与 `release.apk` 下载地址。

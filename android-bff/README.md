@@ -50,7 +50,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 | `TLS_CERT_PATH` / `TLS_KEY_PATH` | TLS 开启时必填 | 无 | PEM |
 | `API_PUB_URL_BASE` | 否 | 无 | 拼 APK 下载链接的公网前缀 |
 | `GITHUB_RELEASES_PAT` | 否 | 也认 `GITHUB_TOKEN` / `GH_TOKEN` | 拉 GitHub Release |
-| `RN_RELEASE_REPO_OWNER` | 否 | `arloor` | Release 仓库 owner |
+| `RN_RELEASE_REPO_OWNER` | 否 | `arloor-dev` | Release 仓库 owner |
 | `RN_RELEASE_REPO_NAME` | 否 | `tuka` | Release 仓库名 |
 | `RN_RELEASE_TAG_PREFIX` | 否 | `v` | tag 前缀；还会要求能解析出末尾 `code.N`（`vX.Y.Z+android.code.N` 或旧 `vX.Y.Z+code.N`），以排除 macOS/Windows |
 | `RN_RELEASE_APK_ASSET_NAME` | 否 | `release.apk` | 要匹配的 asset 名 |
