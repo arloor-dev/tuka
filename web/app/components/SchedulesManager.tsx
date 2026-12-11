@@ -261,7 +261,7 @@ export function SchedulesManager({
   const openCreate = () => {
     setEditingId(null);
     setTimeEdited(false);
-    setForm({ ...emptyForm(), enabled: feishuBound });
+    setForm(emptyForm());
     setFormOpen(true);
   };
 
@@ -288,7 +288,7 @@ export function SchedulesManager({
       scheduleKind: item.scheduleKind,
       timeOfDay: item.timeOfDay,
       weekday: item.weekday ?? 1,
-      enabled: feishuBound && item.enabled,
+      enabled: item.enabled,
     });
     setFormOpen(true);
   };
@@ -312,10 +312,6 @@ export function SchedulesManager({
     if (submitting) return;
     if (!form.name.trim() || !form.prompt.trim()) {
       addToast({ title: "请填写任务名称和指令", type: "error" });
-      return;
-    }
-    if (form.enabled && !feishuBound) {
-      addToast({ title: "启用定时任务前请先绑定飞书", type: "error" });
       return;
     }
     setSubmitting(true);
@@ -349,10 +345,7 @@ export function SchedulesManager({
   };
 
   const toggleEnabled = async (item: ScheduleItem, enabled: boolean) => {
-    if (togglingId || (enabled && !feishuBound)) {
-      if (enabled && !feishuBound) {
-        addToast({ title: "请先绑定飞书，结果会发送到飞书私聊。", type: "error" });
-      }
+    if (togglingId) {
       return;
     }
     setTogglingId(item.id);
@@ -390,10 +383,6 @@ export function SchedulesManager({
 
   const runNow = async (item: ScheduleItem) => {
     if (runningIds.includes(item.id) || item.lastStatus === "running") return;
-    if (!feishuBound) {
-      addToast({ title: "请先绑定飞书，结果会发送到飞书私聊。", type: "error" });
-      return;
-    }
     setRunningIds((current) => current.includes(item.id) ? current : [...current, item.id]);
     try {
       const response = await tukaFetch(activeTarget, `schedules/${item.id}/run`, {
@@ -409,7 +398,12 @@ export function SchedulesManager({
         });
         return;
       }
-      addToast({ title: "已开始执行，完成后会发到飞书。", type: "success" });
+      addToast({
+        title: feishuBound
+          ? "已开始执行，完成后会写入会话并推送到飞书。"
+          : "已开始执行，完成后可在会话列表中查看结果。",
+        type: "success",
+      });
       refresh();
       for (let attempt = 0; attempt < 120; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 5000));
@@ -477,7 +471,7 @@ export function SchedulesManager({
         <div>
           <h2 className="text-lg font-semibold text-slate-900">定时任务</h2>
           <p className="mt-1 text-sm text-slate-500">
-            到点后自动运行 AI 助手，结果发送到已绑定的飞书私聊。
+            到点后自动运行 AI 助手并写入会话列表；若已绑定飞书，结果会同步推送到飞书私聊。
           </p>
         </div>
         <button
@@ -496,7 +490,7 @@ export function SchedulesManager({
           className="mt-4 rounded-2xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-sm text-amber-800"
           data-testid="schedules.unbound"
         >
-          尚未绑定飞书。可先保存为关闭状态的草稿；启用前请在飞书私聊发送{" "}
+          尚未绑定飞书。任务仍可正常启用和执行，结果会保存在会话列表中；如需同步推送到飞书私聊，请在飞书私聊发送{" "}
           <code className="rounded bg-amber-100 px-1 font-mono text-xs">/bind</code>。
         </div>
       )}
@@ -636,7 +630,7 @@ export function SchedulesManager({
               {editing ? "编辑定时任务" : "新建定时任务"}
             </h2>
             <p className="mt-1 text-sm text-slate-500">
-              运行结果会以飞书卡片发送到绑定账号的私聊。
+              运行结果会写入会话列表；若已绑定飞书，会以飞书卡片同步发送到私聊。
             </p>
             <label className="mt-5 block text-sm font-medium text-slate-800">
               名称
@@ -725,7 +719,9 @@ export function SchedulesManager({
                   {editing ? "启用任务" : "创建后立即启用"}
                 </p>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  {feishuBound ? "启用后会按时间自动推送到飞书。" : "未绑定飞书时只能先保存为草稿。"}
+                  {feishuBound
+                    ? "启用后会按时间自动执行，并同步推送到飞书。"
+                    : "启用后会按时间自动执行，结果保存在会话列表中。"}
                 </p>
               </div>
               <ToggleSwitch
@@ -773,7 +769,7 @@ export function SchedulesManager({
           >
             <h2 className="text-base font-semibold text-slate-900">删除定时任务</h2>
             <p className="mt-2 text-sm leading-6 text-slate-600">
-              确定删除「{deleteTarget.name}」？此操作不会删除已经发送到飞书的消息。
+              确定删除「{deleteTarget.name}」？已生成的会话记录和已发送到飞书的消息不会被删除。
             </p>
             <div className="mt-5 flex justify-end gap-2">
               <button

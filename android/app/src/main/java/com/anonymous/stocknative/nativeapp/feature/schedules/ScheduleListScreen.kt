@@ -169,7 +169,7 @@ fun ScheduleListScreen(
                 ) {
                     item {
                         Text(
-                            "到点后自动运行，也可立即执行；结果发送到已绑定的飞书私聊。",
+                            "到点后自动运行，也可立即执行；结果会写入会话列表，已绑定飞书时同步推送到飞书私聊。",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextMuted,
                         )
@@ -178,7 +178,7 @@ fun ScheduleListScreen(
         if (!uiState.feishuBound && uiState.loaded) {
             item {
                 NoticeBanner(
-                    text = "尚未绑定飞书。可先保存为关闭状态的草稿；启用前请在飞书私聊发送 /bind。",
+                    text = "尚未绑定飞书。任务仍可正常启用和执行，结果会保存在会话列表中；如需同步推送到飞书私聊，请在飞书私聊发送 /bind。",
                     tone = BannerTone.Info,
                 )
             }
@@ -224,7 +224,7 @@ fun ScheduleListScreen(
                     ) {
                         Text("还没有定时任务", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "可以安排每个工作日的早报，或收盘后自动复盘。结果会发到已绑定的飞书私聊。",
+                            "可以安排每个工作日的早报，或收盘后自动复盘。结果会写入会话列表，已绑定飞书时同步推送到飞书私聊。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = TextMuted,
                         )
@@ -280,7 +280,7 @@ fun ScheduleListScreen(
         AlertDialog(
             onDismissRequest = { viewModel.cancelDelete() },
             title = { Text("删除定时任务") },
-            text = { Text("确定删除「${target.name}」？已经发送到飞书的消息不会被撤回。") },
+            text = { Text("确定删除「${target.name}」？已生成的会话记录和已发送到飞书的消息不会被删除。") },
             confirmButton = {
                 TextButton(
                     onClick = { viewModel.confirmDelete() },
@@ -475,7 +475,7 @@ private fun ScheduleFormSheet(
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                "运行结果会以飞书卡片发送到绑定账号的私聊。",
+                "运行结果会写入会话列表；若已绑定飞书，会以飞书卡片同步发送到私聊。",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextMuted,
             )
@@ -533,7 +533,11 @@ private fun ScheduleFormSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(if (uiState.editingId == null) "创建后立即启用" else "启用任务")
                     Text(
-                        if (uiState.feishuBound) "启用后会按时间自动推送到飞书。" else "未绑定飞书时只能先保存为草稿。",
+                        if (uiState.feishuBound) {
+                            "启用后会按时间自动执行，并同步推送到飞书。"
+                        } else {
+                            "启用后会按时间自动执行，结果保存在会话列表中。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextMuted,
                     )

@@ -122,20 +122,19 @@ class ScheduleListViewModel(
                     loaded = list.isSuccess,
                     schedules = list.getOrNull()?.schedules ?: current.schedules,
                     feishuBound = bind.getOrNull()?.bound == true,
-                    error = list.exceptionOrNull()?.message ?: bind.exceptionOrNull()?.message,
+                    error = list.exceptionOrNull()?.message,
                 )
             }
         }
     }
 
     fun openCreate() {
-        val bound = _uiState.value.feishuBound
         _uiState.update {
             it.copy(
                 formOpen = true,
                 formEpoch = it.formEpoch + 1,
                 editingId = null,
-                form = ScheduleFormState(enabled = bound, timeOfDay = nextMinuteTimeOfDay()),
+                form = ScheduleFormState(enabled = true, timeOfDay = nextMinuteTimeOfDay()),
                 formError = null,
             )
         }
@@ -162,7 +161,6 @@ class ScheduleListViewModel(
     }
 
     fun openCopy(item: AgentSchedule) {
-        val bound = _uiState.value.feishuBound
         _uiState.update {
             it.copy(
                 formOpen = true,
@@ -174,7 +172,7 @@ class ScheduleListViewModel(
                     scheduleKind = item.scheduleKind,
                     timeOfDay = item.timeOfDay,
                     weekday = item.weekday ?: 1,
-                    enabled = bound && item.enabled,
+                    enabled = item.enabled,
                     timeEdited = true,
                 ),
                 formError = null,
@@ -204,10 +202,6 @@ class ScheduleListViewModel(
         val prompt = state.form.prompt.trim()
         if (name.isEmpty() || prompt.isEmpty()) {
             _uiState.update { it.copy(formError = "请填写任务名称和指令") }
-            return
-        }
-        if (state.form.enabled && !state.feishuBound) {
-            _uiState.update { it.copy(formError = "启用前请先绑定飞书") }
             return
         }
         val draft = AgentScheduleDraft(
@@ -245,10 +239,6 @@ class ScheduleListViewModel(
     fun toggleEnabled(item: AgentSchedule, enabled: Boolean) {
         val state = _uiState.value
         if (state.togglingId != null) return
-        if (enabled && !state.feishuBound) {
-            _uiState.update { it.copy(error = "请先绑定飞书，结果会发送到飞书私聊") }
-            return
-        }
         viewModelScope.launch {
             _uiState.update { it.copy(togglingId = item.id, error = null) }
             runCatching {
@@ -275,10 +265,6 @@ class ScheduleListViewModel(
     fun runNow(item: AgentSchedule) {
         val state = _uiState.value
         if (state.runningId != null || item.lastStatus == "running") return
-        if (!state.feishuBound) {
-            _uiState.update { it.copy(error = "请先绑定飞书，结果会发送到飞书私聊") }
-            return
-        }
         viewModelScope.launch {
             _uiState.update { it.copy(runningId = item.id, error = null, notice = null) }
             try {
@@ -288,7 +274,11 @@ class ScheduleListViewModel(
                         schedules = current.schedules.map { schedule ->
                             if (schedule.id == started.id) started else schedule
                         },
-                        notice = "已开始执行「${item.name}」，完成后会发到飞书",
+                        notice = if (current.feishuBound) {
+                            "已开始执行「${item.name}」，完成后会写入会话并推送到飞书"
+                        } else {
+                            "已开始执行「${item.name}」，完成后可在会话列表中查看"
+                        },
                     )
                 }
                 repeat(120) {

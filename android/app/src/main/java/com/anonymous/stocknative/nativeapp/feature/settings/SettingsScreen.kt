@@ -437,7 +437,7 @@ fun SettingsScreen(
                     SettingsRow(
                         title = "定时任务",
                         modifier = Modifier.testTag("settings.schedules"),
-                        subtitle = "到点自动运行，结果发到飞书",
+                        subtitle = "到点自动运行，已绑定飞书时同步推送",
                         showChevron = true,
                         onClick = onOpenSchedules,
                     )
