@@ -1604,6 +1604,11 @@ if [ "$LAUNCHED" -ne 1 ]; then
 fi
 
 rm -rf "$BACKUP_APP" "$CLEANUP_DIR"
+if [ "${TUKA_SKIP_DOCK_REFRESH:-0}" != "1" ]; then
+  if defaults read com.apple.dock persistent-apps 2>/dev/null | grep -q 'com.arloor.tuka'; then
+    killall Dock >/dev/null 2>&1 || true
+  fi
+fi
 "#;
 
 pub fn format_macos_quarantine_fix_command(app_bundle: Option<&Path>) -> String {
@@ -2871,6 +2876,28 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&stub_open, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        // Stub `defaults` and `killall` so the test verifies Dock refresh without touching the
+        // host's real Dock process.
+        let dock_refresh_marker = temp.join("killall-args.txt");
+        let stub_defaults = bin_dir.join("defaults");
+        std::fs::write(
+            &stub_defaults,
+            "#!/bin/sh\nprintf '\"bundle-identifier\" = \"com.arloor.tuka\";\\n'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_defaults, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_killall = bin_dir.join("killall");
+        std::fs::write(
+            &stub_killall,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                dock_refresh_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub_killall, std::fs::Permissions::from_mode(0o755)).unwrap();
+
         std::fs::write(&script_path, MACOS_INSTALLER_SCRIPT.as_bytes()).unwrap();
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -2901,6 +2928,12 @@ mod tests {
         assert!(!backup_app.exists(), "backup should be removed after verified launch");
         assert!(!cleanup_dir.exists(), "cleanup dir should be removed");
         assert!(!error_marker.exists(), "no error marker expected");
+        assert_eq!(
+            std::fs::read_to_string(&dock_refresh_marker)
+                .expect("pinned Dock tile should trigger killall Dock after commit")
+                .trim(),
+            "Dock"
+        );
 
         let _ = std::fs::remove_dir_all(&temp);
     }

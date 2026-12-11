@@ -22,7 +22,7 @@ use crate::ui::app_shell::{
 use crate::updater::{UpdateManager, UpdatePhase, UpdateSettings};
 use gpui::{
     AppContext as _, AssetSource, BorrowAppContext as _, Entity, KeyBinding, QuitMode, Result,
-    SharedString, TitlebarOptions, WindowOptions, px, size,
+    SharedString, TitlebarOptions, WindowOptions, point, px, size,
 };
 use gpui_component::{Root, ThemeMode};
 use std::borrow::Cow;
@@ -332,27 +332,56 @@ fn mark_host_quitting(cx: &mut gpui::App) {
 #[cfg(target_os = "macos")]
 fn schedule_macos_hide_after_window_close(cx: &mut gpui::App) {
     // Defer past `win.update()` so `MacWindow::drop()` enqueues `[window close]` on the
-    // foreground executor first, then spawn our hide pass strictly after `[window close]`
-    // (and after AppKit's synchronous close on the red close button).
+    // foreground executor first, then spawn our hide pass strictly after `[window close]`.
+    // On the red close button (`windowShouldClose:`), AppKit finishes closing the window
+    // right after the delegate returns `YES`, so poll briefly if GPUI hasn't dropped the
+    // window from `cx.windows()` on the very first turn yet.
     cx.defer(|cx| {
         cx.spawn(async move |cx| {
-            let _ = cx.update(|cx| {
-                let should_hide = cx.try_global::<MainWindowHost>().is_some_and(|host| {
-                    host.hiding_to_tray
-                        && host.main_window.is_none()
-                        && !host.opening_window
-                        && !host.showing_tray_hint
-                        && !host.quitting
-                });
-                if should_hide && cx.windows().is_empty() {
-                    cx.hide();
-                }
-                if cx.has_global::<MainWindowHost>() {
-                    cx.update_global::<MainWindowHost, _>(|host, _| {
-                        host.hiding_to_tray = false;
+            for attempt in 0..4 {
+                let done = cx
+                    .update(|cx| {
+                        let should_hide = cx.try_global::<MainWindowHost>().is_some_and(|host| {
+                            host.hiding_to_tray
+                                && host.main_window.is_none()
+                                && !host.opening_window
+                                && !host.showing_tray_hint
+                                && !host.quitting
+                        });
+                        if !should_hide {
+                            if cx.has_global::<MainWindowHost>() {
+                                cx.update_global::<MainWindowHost, _>(|host, _| {
+                                    host.hiding_to_tray = false;
+                                });
+                            }
+                            return true;
+                        }
+                        if cx.windows().is_empty() {
+                            cx.hide();
+                            if cx.has_global::<MainWindowHost>() {
+                                cx.update_global::<MainWindowHost, _>(|host, _| {
+                                    host.hiding_to_tray = false;
+                                });
+                            }
+                            return true;
+                        }
+                        if attempt == 3 {
+                            if cx.has_global::<MainWindowHost>() {
+                                cx.update_global::<MainWindowHost, _>(|host, _| {
+                                    host.hiding_to_tray = false;
+                                });
+                            }
+                            return true;
+                        }
+                        false
                     });
+                if done {
+                    break;
                 }
-            });
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
         })
         .detach();
     });
@@ -515,8 +544,8 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
         focus: !start_hidden,
         titlebar: Some(TitlebarOptions {
             title: Some("Tuka".into()),
-            appears_transparent: cfg!(target_os = "windows"),
-            traffic_light_position: None,
+            appears_transparent: cfg!(any(target_os = "windows", target_os = "macos")),
+            traffic_light_position: cfg!(target_os = "macos").then_some(point(px(14.), px(14.))),
         }),
         ..Default::default()
     };

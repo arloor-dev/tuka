@@ -418,6 +418,10 @@ fi
 
 if [ "$INSTALL_APP" -eq 1 ]; then
   TARGET_APP="$INSTALL_DIR/$APP_NAME"
+  HAD_EXISTING_APP=0
+  if [ -d "$TARGET_APP" ]; then
+    HAD_EXISTING_APP=1
+  fi
   echo "Installing $APP_DIR -> $TARGET_APP..."
   mkdir -p "$INSTALL_DIR"
   rm -rf "$TARGET_APP"
@@ -426,5 +430,12 @@ if [ "$INSTALL_APP" -eq 1 ]; then
   /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" >/dev/null 2>&1 || true
   touch "$TARGET_APP"
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
+  # Replacing an existing .app bundle under a running Dock can leave a pinned Dock tile
+  # referencing stale bundle state so clicks stop forwarding reopen/activate events.
+  if [ "$HAD_EXISTING_APP" -eq 1 ] && [ "${TUKA_SKIP_DOCK_REFRESH:-0}" != "1" ]; then
+    if defaults read com.apple.dock persistent-apps 2>/dev/null | grep -q 'com.arloor.tuka'; then
+      killall Dock >/dev/null 2>&1 || true
+    fi
+  fi
   echo "Installed: $TARGET_APP"
 fi

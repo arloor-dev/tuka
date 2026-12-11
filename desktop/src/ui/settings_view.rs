@@ -20,7 +20,6 @@ use gpui::{
 use gpui_base::Selectable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
-use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
@@ -52,6 +51,20 @@ impl SettingsTab {
         ]
     }
 
+    pub fn preference_tabs() -> &'static [SettingsTab] {
+        &[
+            SettingsTab::Models,
+            SettingsTab::Browser,
+            SettingsTab::RemoteAccess,
+            SettingsTab::Feishu,
+            SettingsTab::Workspace,
+        ]
+    }
+
+    pub fn is_standalone_workspace(self) -> bool {
+        matches!(self, SettingsTab::Schedules | SettingsTab::Memory)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             SettingsTab::Models => "模型与密钥",
@@ -60,7 +73,7 @@ impl SettingsTab {
             SettingsTab::Feishu => "飞书长连接",
             SettingsTab::Schedules => "定时任务",
             SettingsTab::Memory => "长期记忆",
-            SettingsTab::Workspace => "工作区与存储",
+            SettingsTab::Workspace => "通用与存储",
         }
     }
 
@@ -137,14 +150,14 @@ impl SettingsInputs {
             deepseek_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("留空保持现有密钥")
+                    .placeholder("输入 DeepSeek API Key")
             }),
             deepseek_base: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://api.deepseek.com")),
             openai_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("留空保持现有密钥")
+                    .placeholder("输入 OpenAI API Key")
             }),
             openai_base: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://api.openai.com/v1")),
@@ -154,14 +167,14 @@ impl SettingsInputs {
             grok_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("留空保持现有密钥")
+                    .placeholder("输入 Grok API Key")
             }),
             grok_base: cx.new(|cx| InputState::new(window, cx).placeholder("https://api.x.ai/v1")),
             grok_model: cx.new(|cx| InputState::new(window, cx).placeholder("grok-4.6")),
             gemini_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("Vertex AI API Key（留空保持现有密钥或走 GCP 项目凭证）")
+                    .placeholder("输入 Vertex AI API Key（或留空走 GCP 项目凭证）")
             }),
             gemini_model: cx.new(|cx| InputState::new(window, cx).placeholder("gemini-4-hydrogen")),
             gemini_project: cx.new(|cx| {
@@ -188,7 +201,7 @@ impl SettingsInputs {
             feishu_app_secret: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("留空保持现有 Secret")
+                    .placeholder("输入 App Secret")
             }),
             feishu_pairing_code: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("输入飞书 /bind 返回的 6 位配对码")
@@ -206,18 +219,21 @@ impl SettingsInputs {
             sched_prompt: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .auto_grow(2, 5)
-                    .placeholder("输入定时任务指令...")
+                    .placeholder("输入定时任务指令…")
             }),
 
             memory_editor: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("支持 Markdown，写下需要 AI 记住的具体内容。")
+                    .rows(6)
+                    .placeholder("支持 Markdown，写下需要 AI 记住的具体内容…")
             }),
-            memory_name: cx.new(|cx| InputState::new(window, cx).placeholder("例如：回答语言偏好")),
+            memory_name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("输入记忆标题，例如：回答语言偏好")
+            }),
             memory_summary: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("一句话说明，AI 检索时会优先看到摘要")
+                InputState::new(window, cx).placeholder("一句话概括要点，AI 检索时会优先读取")
             }),
-            memory_scope: cx.new(|cx| InputState::new(window, cx).placeholder("global")),
+            memory_scope: cx.new(|cx| InputState::new(window, cx).placeholder("global 或项目名")),
             memory_search: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("搜索名称、摘要、范围或正文…")
             }),
@@ -289,20 +305,65 @@ impl SettingsInputs {
         self.google_ai_studio_model.update(cx, |s, cx| {
             s.set_value(settings.google_ai_studio.model.clone(), window, cx)
         });
-        for key in [
-            &self.deepseek_key,
-            &self.openai_key,
-            &self.grok_key,
-            &self.gemini_key,
-            &self.google_ai_studio_key,
+        for (key, placeholder) in [
+            (
+                &self.deepseek_key,
+                if settings.deepseek.has_api_key {
+                    "留空保持现有密钥"
+                } else {
+                    "输入 DeepSeek API Key"
+                },
+            ),
+            (
+                &self.openai_key,
+                if settings.openai.has_api_key {
+                    "留空保持现有密钥"
+                } else {
+                    "输入 OpenAI API Key"
+                },
+            ),
+            (
+                &self.grok_key,
+                if settings.grok.has_api_key {
+                    "留空保持现有密钥"
+                } else {
+                    "输入 Grok API Key"
+                },
+            ),
+            (
+                &self.gemini_key,
+                if settings.gemini.has_api_key {
+                    "留空保持现有密钥或走 GCP 项目凭证"
+                } else {
+                    "输入 Vertex AI API Key（或留空走 GCP 项目凭证）"
+                },
+            ),
+            (
+                &self.google_ai_studio_key,
+                if settings.google_ai_studio.has_api_key {
+                    "留空保持现有密钥"
+                } else {
+                    "输入 Google AI Studio API Key"
+                },
+            ),
         ] {
-            key.update(cx, |s, cx| s.set_value("", window, cx));
+            key.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.set_placeholder(placeholder, window, cx);
+            });
         }
     }
 
     pub fn hydrate_feishu(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
-        self.feishu_app_secret
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        let secret_placeholder = if settings.feishu.has_app_secret {
+            "留空保持现有 Secret"
+        } else {
+            "输入 App Secret"
+        };
+        self.feishu_app_secret.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(secret_placeholder, window, cx);
+        });
         self.feishu_app_id.update(cx, |s, cx| {
             s.set_value(settings.feishu.app_id.clone(), window, cx)
         });
@@ -615,9 +676,14 @@ pub fn render_labeled_input(
         .aria_label(aria_label.to_string());
     if let Some(ct) = content_type {
         if matches!(ct, InputContentType::Password) {
+            // Do not set native InputContentType::Password on API key / App Secret fields:
+            // macOS maps it to NSTextContentTypePassword and spawns SafariPlatformSupport's
+            // persistent "AutoFill (Tuka)" helper popup. InputState::masked(true) alone still
+            // exposes Role::PasswordInput for screen readers & redacted accessibility reads.
             input = input.mask_toggle();
+        } else {
+            input = input.content_type(ct);
         }
-        input = input.content_type(ct);
     }
     v_flex()
         .gap_1()
@@ -633,6 +699,88 @@ pub fn render_labeled_input(
         )
         .child(input)
         .into_any_element()
+}
+
+fn render_radio_group<V: 'static>(
+    group_id: &'static str,
+    options: &[&'static str],
+    selected_index: usize,
+    on_change: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+    cx: &Context<V>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let primary = theme.primary;
+    let foreground = theme.foreground;
+    let muted = theme.muted_foreground;
+    let border = theme.input;
+    let ring = theme.ring;
+    let bg = theme.background;
+    let on_change = std::rc::Rc::new(on_change);
+
+    let mut group = h_flex()
+        .id(named_id(group_id))
+        .accessibility_id(group_id)
+        .role(Role::RadioGroup)
+        .items_center()
+        .gap_5();
+
+    let total = options.len();
+    for (idx, label) in options.iter().enumerate() {
+        let selected = idx == selected_index;
+        let on_click_cb = on_change.clone();
+        let on_key_cb = on_change.clone();
+        group = group.child(
+            h_flex()
+                .id(named_id(format!("{group_id}:{idx}")))
+                .accessibility_id(format!("{group_id}.{idx}"))
+                .role(Role::RadioButton)
+                .aria_label(*label)
+                .aria_selected(selected)
+                .aria_position_in_set(idx + 1)
+                .aria_size_of_set(total)
+                .focusable()
+                .tab_stop(true)
+                .items_center()
+                .gap_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .focus_visible(move |s| s.border_color(ring))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_click_cb(this, idx, window, cx);
+                }))
+                .on_key_down(cx.listener(move |this, event, window, cx| {
+                    if is_activation_key(event) {
+                        cx.stop_propagation();
+                        on_key_cb(this, idx, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .size(px(16.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .bg(bg)
+                        .border_1()
+                        .border_color(if selected { primary } else { border })
+                        .when(selected, |el| {
+                            el.child(div().size(px(8.)).rounded_full().bg(primary))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .when(selected, |el| el.font_medium())
+                        .text_color(if selected { foreground } else { muted })
+                        .child(*label),
+                ),
+        );
+    }
+
+    group.into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,7 +925,7 @@ pub fn render_models_panel<T: 'static>(
         let clearing = keys_to_clear.contains(provider);
         Button::new(named_id(format!("clear-key:{provider}")))
             .ghost()
-            .xsmall()
+            .small()
             .label(if clearing {
                 "撤销清除密钥"
             } else {
@@ -886,85 +1034,6 @@ pub fn render_models_panel<T: 'static>(
         )
         .child(
             render_section_card_with_header(
-                "models.idle-compaction",
-                "闲时自动压缩上下文",
-                "会话停止活跃一段时间后，自动在后台将长上下文压缩为高保真摘要，避免 Prompt Cache 过期后全量重算，降低后续 Token 消耗与等待时间（实时生效，无需重启引擎）。",
-                None,
-                Some(render_config_badge(
-                    idle_compaction_enabled,
-                    if idle_compaction_enabled {
-                        "已启用"
-                    } else {
-                        "未启用"
-                    },
-                    cx,
-                )),
-                cx,
-            )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        a11y_label(
-                            "idle-compaction-enabled-label",
-                            "启用闲时自动压缩（实时生效）",
-                        )
-                        .text_sm()
-                        .font_medium(),
-                    )
-                    .child(
-                        Switch::new("idle-compaction-enabled-switch")
-                            .accessibility_label("启用闲时自动压缩（实时生效）")
-                            .checked(idle_compaction_enabled)
-                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                                on_toggle_idle_compaction(this, *checked, window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_end()
-                    .child(render_labeled_input(
-                        "models.idle-compaction.minutes",
-                        "空闲时长（分钟）",
-                        "闲时自动压缩触发空闲时长（分钟）",
-                        &inputs.idle_compaction_minutes,
-                        None,
-                        cx,
-                    ))
-                    .child(render_labeled_input(
-                        "models.idle-compaction.min-tokens",
-                        "最小上下文阈值（Token）",
-                        "闲时自动压缩最小上下文 Token 阈值",
-                        &inputs.idle_compaction_min_tokens,
-                        None,
-                        cx,
-                    ))
-                    .child(
-                        Button::new("idle-compaction-apply-btn")
-                            .accessibility_id("tuka.settings.models.idle-compaction.apply")
-                            .secondary()
-                            .small()
-                            .label("应用参数")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_apply_idle_compaction(this, window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                a11y_label(
-                    "idle-compaction-hint",
-                    "运行中、等待回复或已归档的会话不会被打扰。",
-                )
-                .text_xs()
-                .text_color(theme.muted_foreground),
-            ),
-        )
-        .child(
-            render_section_card_with_header(
                 "models.deepseek",
                 "DeepSeek (deepseek-flash)",
                 &ds_hint,
@@ -983,6 +1052,7 @@ pub fn render_models_panel<T: 'static>(
             .child(
                 h_flex()
                     .gap_3()
+                    .items_end()
                     .child(render_labeled_input(
                         "models.deepseek.key",
                         "API Key",
@@ -1021,15 +1091,15 @@ pub fn render_models_panel<T: 'static>(
                 )),
                 cx,
             )
-            .child(
-                RadioGroup::horizontal("tuka.settings.models.openai.mode")
-                    .child("Sign in with ChatGPT（订阅额度）")
-                    .child("API Key")
-                    .selected_index(Some(usize::from(!use_openai_oauth)))
-                    .on_change(cx.listener(move |this, index: &usize, window, cx| {
-                        on_select_openai_mode(this, *index == 0, window, cx);
-                    })),
-            )
+            .child(render_radio_group(
+                "tuka.settings.models.openai.mode",
+                &["Sign in with ChatGPT（订阅额度）", "API Key"],
+                usize::from(!use_openai_oauth),
+                move |this, index, window, cx| {
+                    on_select_openai_mode(this, index == 0, window, cx);
+                },
+                cx,
+            ))
             .when(use_openai_oauth, |card| {
                 let auth_url_copy = openai_oauth_authorize_url.map(str::to_string);
                 let accounts = openai_oauth.accounts.clone();
@@ -1518,6 +1588,7 @@ pub fn render_models_panel<T: 'static>(
                 card.child(
                     h_flex()
                         .gap_3()
+                        .items_end()
                         .child(render_labeled_input(
                             "models.openai.key",
                             "API Key",
@@ -1566,6 +1637,7 @@ pub fn render_models_panel<T: 'static>(
             .child(
                 h_flex()
                     .gap_3()
+                    .items_end()
                     .child(render_labeled_input(
                         "models.grok.key",
                         "API Key",
@@ -1610,15 +1682,15 @@ pub fn render_models_panel<T: 'static>(
                 )),
                 cx,
             )
-            .child(
-                RadioGroup::horizontal("tuka.settings.models.gemini.mode")
-                    .child("Google AI Studio")
-                    .child("Vertex AI")
-                    .selected_index(Some(usize::from(!use_google_ai_studio)))
-                    .on_change(cx.listener(move |this, index: &usize, window, cx| {
-                        on_select_gemini_mode(this, *index == 0, window, cx);
-                    })),
-            )
+            .child(render_radio_group(
+                "tuka.settings.models.gemini.mode",
+                &["Google AI Studio", "Vertex AI"],
+                usize::from(!use_google_ai_studio),
+                move |this, index, window, cx| {
+                    on_select_gemini_mode(this, index == 0, window, cx);
+                },
+                cx,
+            ))
             .when(use_google_ai_studio, |card| {
                 card.child(
                     h_flex()
@@ -1645,6 +1717,7 @@ pub fn render_models_panel<T: 'static>(
                 card.child(
                     h_flex()
                         .gap_3()
+                        .items_end()
                         .child(render_labeled_input(
                             "models.gemini.key",
                             "Vertex AI API Key（可选）",
@@ -1686,6 +1759,7 @@ pub fn render_models_panel<T: 'static>(
                 .child(
                     h_flex()
                         .gap_3()
+                        .items_end()
                         .child(render_labeled_input(
                             "models.gemini.credentials-file",
                             "服务账号 / ADC JSON 路径（可选）",
@@ -1697,7 +1771,7 @@ pub fn render_models_panel<T: 'static>(
                         .child(
                             Button::new("gemini-pick-file")
                                 .secondary()
-                                .xsmall()
+                                .small()
                                 .label("选择 JSON")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     on_pick_gemini_file(this, window, cx)
@@ -1713,6 +1787,93 @@ pub fn render_models_panel<T: 'static>(
                         )),
                 )
             }),
+        )
+        .child(
+            div()
+                .pt_2()
+                .text_xs()
+                .font_semibold()
+                .text_color(theme.muted_foreground)
+                .child("上下文策略 · 独立实时生效（无需点击底部保存）"),
+        )
+        .child(
+            render_section_card_with_header(
+                "models.idle-compaction",
+                "闲时自动压缩上下文",
+                "会话停止活跃一段时间后，自动在后台将长上下文压缩为高保真摘要，避免 Prompt Cache 过期后全量重算，降低后续 Token 消耗与等待时间。",
+                None,
+                Some(render_config_badge(
+                    idle_compaction_enabled,
+                    if idle_compaction_enabled {
+                        "已启用"
+                    } else {
+                        "未启用"
+                    },
+                    cx,
+                )),
+                cx,
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        a11y_label(
+                            "idle-compaction-enabled-label",
+                            "启用闲时自动压缩（开关实时生效）",
+                        )
+                        .text_sm()
+                        .font_medium(),
+                    )
+                    .child(
+                        Switch::new("idle-compaction-enabled-switch")
+                            .accessibility_label("启用闲时自动压缩（实时生效）")
+                            .checked(idle_compaction_enabled)
+                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                on_toggle_idle_compaction(this, *checked, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_end()
+                    .child(render_labeled_input(
+                        "models.idle-compaction.minutes",
+                        "空闲时长（分钟）",
+                        "闲时自动压缩触发空闲时长（分钟）",
+                        &inputs.idle_compaction_minutes,
+                        None,
+                        cx,
+                    ))
+                    .child(render_labeled_input(
+                        "models.idle-compaction.min-tokens",
+                        "最小上下文阈值（Token）",
+                        "闲时自动压缩最小上下文 Token 阈值",
+                        &inputs.idle_compaction_min_tokens,
+                        None,
+                        cx,
+                    ))
+                    .child(
+                        Button::new("idle-compaction-apply-btn")
+                            .accessibility_id("tuka.settings.models.idle-compaction.apply")
+                            .secondary()
+                            .small()
+                            .label("立即应用")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_apply_idle_compaction(this, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                a11y_label(
+                    "idle-compaction-hint",
+                    "此卡片参数修改后点击「立即应用」即时生效，运行中、等待回复或已归档的会话不会被打扰。",
+                )
+                .text_xs()
+                .text_color(theme.muted_foreground),
+            ),
         )
         .into_any_element()
 }
@@ -1776,10 +1937,17 @@ pub fn render_feishu_panel<T: 'static>(
             ),
         };
 
+    let creds_configured =
+        !settings.feishu.app_id.trim().is_empty() && settings.feishu.has_app_secret;
+
     let mut bind_card = render_section_card(
         "feishu.pairing",
         "飞书账号安全配对（6 位配对码）",
-        "为保护本机 Shell 与文件工具，未配对的飞书私聊默认拒绝执行。请在飞书私聊机器人发送 /bind 获取 6 位配对码后在此确认。",
+        if creds_configured || bind.bound {
+            "为保护本机 Shell 与文件工具，未配对的飞书私聊默认拒绝执行。请在飞书私聊机器人发送 /bind 获取 6 位配对码后在此确认。"
+        } else {
+            "请先在上方填写并保存 App ID 与 App Secret，连接建立后再在飞书私聊发送 /bind 获取 6 位配对码。"
+        },
         cx,
     );
 
@@ -1839,6 +2007,7 @@ pub fn render_feishu_panel<T: 'static>(
                         .accessibility_id("tuka.settings.feishu.confirm-code")
                         .accessibility_label("确认飞书配对")
                         .primary()
+                        .disabled(!creds_configured)
                         .label("确认配对")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let code = code_input.read(cx).value().to_string();
@@ -1967,80 +2136,79 @@ pub fn render_feishu_panel<T: 'static>(
         );
     }
 
-    v_flex()
-        .w_full()
-        .gap_4()
-        .child(status_card)
-        .child(bind_card)
-        .child(
-            render_section_card(
-                "feishu.credentials",
-                "飞书应用凭据与安全策略",
-                &secret_hint,
-                cx,
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(render_labeled_input(
-                        "feishu.app-id",
-                        "App ID",
-                        "飞书 App ID",
-                        &inputs.feishu_app_id,
-                        None,
-                        cx,
-                    ))
-                    .child(render_labeled_input(
-                        "feishu.app-secret",
-                        "App Secret",
-                        "飞书 App Secret",
-                        &inputs.feishu_app_secret,
-                        Some(InputContentType::Password),
-                        cx,
-                    )),
-            )
+    let creds_card = render_section_card(
+        "feishu.credentials",
+        "飞书应用凭据与安全策略",
+        &secret_hint,
+        cx,
+    )
+    .child(
+        h_flex()
+            .gap_3()
             .child(render_labeled_input(
-                "feishu.allowed-groups",
-                "允许的群聊 Chat ID 白名单",
-                "允许的群聊 Chat ID 白名单",
-                &inputs.feishu_allowed_groups,
+                "feishu.app-id",
+                "App ID",
+                "飞书 App ID",
+                &inputs.feishu_app_id,
                 None,
                 cx,
             ))
+            .child(render_labeled_input(
+                "feishu.app-secret",
+                "App Secret",
+                "飞书 App Secret",
+                &inputs.feishu_app_secret,
+                Some(InputContentType::Password),
+                cx,
+            )),
+    )
+    .child(render_labeled_input(
+        "feishu.allowed-groups",
+        "允许的群聊 Chat ID 白名单",
+        "允许的群聊 Chat ID 白名单",
+        &inputs.feishu_allowed_groups,
+        None,
+        cx,
+    ))
+    .child(
+        h_flex()
+            .justify_between()
+            .items_center()
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        a11y_label(
-                            "feishu-allow-unbound-label",
-                            "允许未配对飞书私聊直接访问（保存后生效）",
-                        )
-                        .text_xs()
-                        .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        Switch::new("feishu-allow-unbound")
-                            .accessibility_label("允许未配对飞书私聊直接访问（保存后生效）")
-                            .checked(allow_unbound_dm)
-                            .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                                on_toggle_unbound(this, *checked, window, cx);
-                            })),
-                    ),
+                a11y_label(
+                    "feishu-allow-unbound-label",
+                    "允许未配对飞书私聊直接访问（保存后生效）",
+                )
+                .text_xs()
+                .text_color(theme.muted_foreground),
             )
             .child(
-                h_flex().justify_end().child(
-                    Button::new("save-feishu-btn")
-                        .accessibility_id("tuka.settings.feishu.save")
-                        .accessibility_label("保存飞书配置并重连")
-                        .primary()
-                        .label("保存飞书配置并重连")
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| on_save_creds(this, window, cx)),
-                        ),
-                ),
+                Switch::new("feishu-allow-unbound")
+                    .accessibility_label("允许未配对飞书私聊直接访问（保存后生效）")
+                    .checked(allow_unbound_dm)
+                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                        on_toggle_unbound(this, *checked, window, cx);
+                    })),
             ),
-        )
+    )
+    .child(
+        h_flex().justify_end().child(
+            Button::new("save-feishu-btn")
+                .accessibility_id("tuka.settings.feishu.save")
+                .accessibility_label("保存飞书配置并重连")
+                .primary()
+                .label("保存飞书配置并重连")
+                .on_click(cx.listener(move |this, _, window, cx| on_save_creds(this, window, cx))),
+        ),
+    );
+
+    let mut page = v_flex().w_full().gap_4().child(status_card);
+    if creds_configured || bind.bound {
+        page = page.child(bind_card).child(creds_card);
+    } else {
+        page = page.child(creds_card).child(bind_card);
+    }
+    page
         .into_any_element()
 }
 
@@ -2339,6 +2507,7 @@ pub fn render_update_card<T: 'static>(
     auto_check: bool,
     auto_download: bool,
     skipped_version: Option<&str>,
+    quarantine_tip_expanded: bool,
     cx: &mut Context<T>,
     on_check_now: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_download_and_install: impl Fn(&mut T, UpdateReleaseInfo, &mut Window, &mut Context<T>) + 'static,
@@ -2349,6 +2518,7 @@ pub fn render_update_card<T: 'static>(
     on_skip_version: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + 'static,
     on_dismiss_prev_error: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_copy_fix_command: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
+    on_toggle_quarantine_tip: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
@@ -2590,23 +2760,63 @@ pub fn render_update_card<T: 'static>(
 
     if let Some(fix_cmd) = &snapshot.macos_quarantine_fix_command {
         let cmd_to_copy = fix_cmd.clone();
-        card = card.child(
-            v_flex()
-                .id("update-macos-quarantine-tip")
-                .accessibility_id("tuka.settings.update.macos-quarantine-tip")
-                .gap_2()
-                .p_3()
-                .rounded(px(8.))
-                .bg(theme.warning.opacity(if is_dark { 0.14 } else { 0.08 }))
-                .border_1()
-                .border_color(theme.warning.opacity(if is_dark { 0.34 } else { 0.28 }))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.foreground)
-                        .child("macOS 未公证签名说明与修复命令"),
-                )
+        let force_expand = snapshot.previous_install_error.is_some()
+            || matches!(snapshot.phase, UpdatePhase::Error { .. });
+        let expanded = quarantine_tip_expanded || force_expand;
+        let mut tip_box = v_flex()
+            .id("update-macos-quarantine-tip")
+            .accessibility_id("tuka.settings.update.macos-quarantine-tip")
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(8.))
+            .bg(theme.warning.opacity(if is_dark { 0.12 } else { 0.07 }))
+            .border_1()
+            .border_color(theme.warning.opacity(if is_dark { 0.28 } else { 0.22 }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .xsmall()
+                                    .text_color(theme.warning),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(theme.foreground)
+                                    .child("macOS 未公证签名说明与隔离修复命令"),
+                            ),
+                    )
+                    .child(
+                        Button::new("update-toggle-macos-fix-tip")
+                            .accessibility_id("tuka.settings.update.toggle-macos-fix-tip")
+                            .ghost()
+                            .xsmall()
+                            .icon(
+                                Icon::new(if expanded {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .xsmall(),
+                            )
+                            .label(if expanded { "收起" } else { "查看" })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_toggle_quarantine_tip(this, window, cx);
+                            })),
+                    ),
+            );
+        if expanded {
+            tip_box = tip_box
                 .child(
                     div()
                         .text_xs()
@@ -2644,8 +2854,9 @@ pub fn render_update_card<T: 'static>(
                                     on_copy_fix_command(this, cmd_to_copy.clone(), window, cx);
                                 })),
                         ),
-                ),
-        );
+                );
+        }
+        card = card.child(tip_box);
     }
 
     if let UpdatePhase::Downloading {
@@ -3041,14 +3252,14 @@ pub fn render_workspace_panel<T: 'static>(
                             .accessibility_label(if cfg!(target_os = "windows") {
                                 "在资源管理器中打开工作区目录"
                             } else {
-                                "在 Finder 中打开工作区目录"
+                                "在访达中打开工作区目录"
                             })
                             .secondary()
                             .icon(Icon::new(IconName::ExternalLink).xsmall())
                             .label(if cfg!(target_os = "windows") {
                                 "在资源管理器中打开"
                             } else {
-                                "在 Finder 中打开"
+                                "在访达中打开"
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_open_dir(this, ws.clone(), window, cx)
@@ -3059,7 +3270,7 @@ pub fn render_workspace_panel<T: 'static>(
         .child(
             render_section_card(
                 "workspace.data-dir",
-                "本地数据存储目录（零 MySQL / 零对象存储）",
+                "本地数据存储目录",
                 "包含 tuka.db（SQLite WAL）、media/blobs/、memory/、browser-extension/ 与 config.json。",
                 cx,
             )
@@ -3083,14 +3294,14 @@ pub fn render_workspace_panel<T: 'static>(
                             .accessibility_label(if cfg!(target_os = "windows") {
                                 "在资源管理器中打开本地数据存储目录"
                             } else {
-                                "在 Finder 中打开本地数据存储目录"
+                                "在访达中打开本地数据存储目录"
                             })
                             .secondary()
                             .icon(Icon::new(IconName::ExternalLink).xsmall())
                             .label(if cfg!(target_os = "windows") {
                                 "在资源管理器中打开数据目录"
                             } else {
-                                "在 Finder 中打开数据目录"
+                                "在访达中打开数据目录"
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_open_dir(this, dd.clone(), window, cx)
@@ -3152,7 +3363,7 @@ pub fn render_remote_panel<T: 'static>(
     let config_card = render_section_card(
         "remote.listener",
         "远程客户端接入",
-        "开启独立远程监听器供 stock-vite Web 与 stock-android-native 客户端连接。保存即时生效，不影响桌面端连接与运行中任务。",
+        "开启独立远程监听器供 Tuka Web 与 Android 客户端连接。保存即时生效，不影响桌面端连接与运行中任务。",
         cx,
     )
     .child(
@@ -3274,7 +3485,7 @@ pub fn render_remote_panel<T: 'static>(
     let mut token_card = render_section_card(
         "remote.pairing",
         "访问凭据与配对链接",
-        "复制下方配对链接粘贴到 stock-vite Web 或 Android 客户端「添加目标」即可一键接入。",
+        "复制下方配对链接粘贴到 Tuka Web 或 Android 客户端「添加目标」即可一键接入。",
         cx,
     );
 
@@ -3468,9 +3679,11 @@ pub fn render_browser_panel<T: 'static>(
     data_dir: &str,
     bridge_connected: Option<bool>,
     bridge_status_unavailable: bool,
+    guide_expanded: bool,
     cx: &mut Context<T>,
-    on_open_dir: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
+    on_open_dir: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static + Clone,
     on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
+    on_toggle_guide: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
@@ -3592,6 +3805,9 @@ pub fn render_browser_panel<T: 'static>(
         )
         .into_any_element();
 
+    let is_connected = bridge_connected == Some(true) && !bridge_status_unavailable;
+    let show_steps = !is_connected || guide_expanded;
+
     let mut card = render_section_card_with_header(
         "browser.bridge",
         "Tuka Browser Bridge 浏览器扩展",
@@ -3604,56 +3820,86 @@ pub fn render_browser_panel<T: 'static>(
         a11y_status("browser-bridge-status-hint", status_hint, status_hint)
             .text_xs()
             .text_color(theme.muted_foreground),
-    )
-    .child(render_guide_step(
-        "1",
-        "在浏览器中打开扩展管理页并开启「开发人员模式」",
-        "浏览器出于安全策略限制外部直接跳转内部页面，请复制地址并在浏览器地址栏粘贴回车。",
-        Some(step1_extra),
-        cx,
-    ));
+    );
 
-    if !ext_dir.is_empty() {
-        let open_dir_val = ext_dir.clone();
-        let copy_dir_val = ext_dir.clone();
-        let on_copy_path = on_copy_text;
-        let step2_extra = v_flex()
-            .gap_2()
-            .child(render_copyable_path_box(
-                "browser-ext-dir-path",
-                "tuka.settings.browser.ext-path",
-                ext_dir.clone(),
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("browser-copy-ext-btn")
-                            .accessibility_id("tuka.settings.browser.copy-ext-path")
-                            .accessibility_label("复制浏览器扩展目录路径")
-                            .primary()
-                            .small()
-                            .icon(Icon::new(IconName::Copy).xsmall())
-                            .label("复制扩展路径")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_copy_path(
-                                    this,
-                                    copy_dir_val.clone(),
-                                    "已复制扩展目录路径".into(),
-                                    window,
-                                    cx,
-                                )
-                            })),
-                    )
-                    .child(
+    if is_connected {
+        let mut quick_actions = h_flex().gap_2().flex_wrap().items_center();
+        if !ext_dir.is_empty() {
+            let open_dir_quick = ext_dir.clone();
+            let on_open_quick = on_open_dir.clone();
+            quick_actions = quick_actions.child(
+                Button::new("browser-open-ext-quick-btn")
+                    .accessibility_id("tuka.settings.browser.open-ext-dir")
+                    .accessibility_label(if cfg!(target_os = "windows") {
+                        "在资源管理器中打开浏览器扩展目录"
+                    } else {
+                        "在访达中打开浏览器扩展目录"
+                    })
+                    .secondary()
+                    .small()
+                    .icon(Icon::new(IconName::FolderOpen).xsmall())
+                    .label(if cfg!(target_os = "windows") {
+                        "打开扩展目录"
+                    } else {
+                        "在访达中打开扩展目录"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_open_quick(this, open_dir_quick.clone(), window, cx)
+                    })),
+            );
+        }
+        quick_actions = quick_actions.child(
+            Button::new("browser-toggle-guide-btn")
+                .accessibility_id("tuka.settings.browser.toggle-guide")
+                .ghost()
+                .small()
+                .icon(
+                    Icon::new(if show_steps {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .xsmall(),
+                )
+                .label(if show_steps {
+                    "收起安装与重装步骤"
+                } else {
+                    "查看安装与重装步骤"
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_toggle_guide(this, window, cx)
+                })),
+        );
+        card = card.child(quick_actions);
+    }
+
+    if show_steps {
+        card = card.child(render_guide_step(
+            "1",
+            "在浏览器中打开扩展管理页并开启「开发人员模式」",
+            "浏览器出于安全策略限制外部直接跳转内部页面，请复制地址并在浏览器地址栏粘贴回车。",
+            Some(step1_extra),
+            cx,
+        ));
+
+        if !ext_dir.is_empty() {
+            let open_dir_val = ext_dir.clone();
+            let step2_extra = v_flex()
+                .gap_2()
+                .child(render_copyable_path_box(
+                    "browser-ext-dir-path",
+                    "tuka.settings.browser.ext-path",
+                    ext_dir.clone(),
+                    cx,
+                ))
+                .child(
+                    h_flex().gap_2().flex_wrap().child(
                         Button::new("browser-open-ext-btn")
-                            .accessibility_id("tuka.settings.browser.open-ext-dir")
+                            .accessibility_id("tuka.settings.browser.open-ext-dir-step")
                             .accessibility_label(if cfg!(target_os = "windows") {
                                 "在资源管理器中打开浏览器扩展目录"
                             } else {
-                                "在 Finder 中打开浏览器扩展目录"
+                                "在访达中打开浏览器扩展目录"
                             })
                             .secondary()
                             .small()
@@ -3661,29 +3907,30 @@ pub fn render_browser_panel<T: 'static>(
                             .label(if cfg!(target_os = "windows") {
                                 "打开目录"
                             } else {
-                                "在 Finder 中打开"
+                                "在访达中打开"
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 on_open_dir(this, open_dir_val.clone(), window, cx)
                             })),
                     ),
-            )
-            .into_any_element();
+                )
+                .into_any_element();
 
-        card = card.child(render_guide_step(
-            "2",
-            "加载解压缩的扩展并选择下方目录",
-            "点击浏览器中的「加载解压缩的扩展」（Chrome 为「加载已解压的扩展程序」），粘贴路径选择该目录即可（请勿删除该目录）。",
-            Some(step2_extra),
-            cx,
-        ));
-    } else {
-        card = card.child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("当前未获取到本机数据目录路径（若连接到远端引擎，请在本地桌面端安装扩展）。"),
-        );
+            card = card.child(render_guide_step(
+                "2",
+                "加载解压缩的扩展并选择下方目录",
+                "点击浏览器中的「加载解压缩的扩展」（Chrome 为「加载已解压的扩展程序」），粘贴路径选择该目录即可（请勿删除该目录）。",
+                Some(step2_extra),
+                cx,
+            ));
+        } else {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("当前未获取到本机数据目录路径（若连接到远端引擎，请在本地桌面端安装扩展）。"),
+            );
+        }
     }
 
     card = card.child(

@@ -21,6 +21,7 @@ use gpui::{
 use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use reqwest::Url;
@@ -29,12 +30,9 @@ use std::rc::Rc;
 
 pub struct ChatEmptyStateContext {
     pub primary_root: String,
-    pub project_name: String,
-    pub is_git_repo: bool,
     pub has_models: bool,
     pub models_loading: bool,
     pub show_browser_bridge_hint: bool,
-    pub dismissed_suggestions: HashSet<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -123,9 +121,6 @@ pub struct ChatTimelineCallbacks {
     pub on_open_browser_guide: Rc<dyn Fn(&mut App)>,
     pub on_dismiss_browser_hint: Rc<dyn Fn(&mut App)>,
     pub on_inspect_file: Rc<dyn Fn(String, &mut App)>,
-    pub on_pick_suggestion: Rc<dyn Fn(String, &mut App)>,
-    #[allow(dead_code)]
-    pub on_dismiss_suggestion: Rc<dyn Fn(usize, &mut App)>,
     pub on_preview_image: OnPreviewImage,
 }
 
@@ -390,6 +385,11 @@ fn timeline_items(turns: &[DisplayTurn], running: bool) -> Vec<TimelineItem> {
         }
         if turn.is_compaction() {
             flush_activity_segments(&mut items, &mut pending, turns);
+            if has_usage {
+                items.push(TimelineItem::ReplyUsageFooter(reply_start..idx));
+                has_usage = false;
+                reply_start = idx + 1;
+            }
             items.push(TimelineItem::Compaction(idx));
             continue;
         }
@@ -1317,113 +1317,15 @@ pub fn render_empty_workbench(
 ) -> AnyElement {
     let theme = cx.theme();
     let is_dark = theme.mode.is_dark();
-    let ring = theme.ring;
-    let card_border = crate::ui::theme::subtle_card_border(is_dark);
-    let hover_border = crate::ui::theme::focused_card_border(is_dark);
 
-    let third_suggestion = if ctx.is_git_repo {
-        (
-            2,
-            IconName::GitBranch,
-            theme.warning,
-            "审查 Git 未提交改动",
-            "逐行检查当前 Diff，指出风险与优化建议",
-            "请查看当前仓库的 git status 和未提交 diff，帮我做一次细致的代码审查并指出潜在问题。",
-        )
-    } else {
-        (
-            2,
-            IconName::Terminal,
-            theme.warning,
-            "检查环境或执行本机任务",
-            "查看目录文件、运行命令或协助处理本机事务",
-            "请先查看当前工作区内的文件与环境状态，告诉我接下来可以怎么协助你处理任务。",
-        )
-    };
-
-    let suggestions: [(usize, IconName, gpui::Hsla, &str, &str, &str); 3] = [
-        (
-            0,
-            IconName::Compass,
-            theme.info,
-            "梳理项目结构",
-            "快速掌握目录架构、核心模块与构建方式",
-            "请快速分析当前工作区项目的目录结构、核心模块、技术栈以及常用构建测试命令。",
-        ),
-        (
-            1,
-            IconName::Sparkles,
-            theme.primary,
-            "排查问题或开发新特性",
-            "定位报错原因、理清调用链路并推进实现",
-            "请先检查当前工作区环境与最近状态，准备好协助我排查问题或实现新特性。",
-        ),
-        third_suggestion,
-    ];
-
-    let visible_suggestions: Vec<_> = suggestions
-        .into_iter()
-        .filter(|(idx, ..)| !ctx.dismissed_suggestions.contains(idx))
-        .collect();
-
-    let workspace_badge = if ctx.primary_root.trim().is_empty() {
+    let empty_subtitle = ctx.primary_root.trim().is_empty().then(|| {
         div()
             .max_w(px(560.))
             .truncate()
             .text_sm()
             .text_color(theme.muted_foreground)
             .child("输入任务指令、贴入报错，或直接让 Tuka 检查本地项目")
-            .into_any_element()
-    } else {
-        let short_root = abbreviate_home(&ctx.primary_root);
-        let project_label = if ctx.project_name.trim().is_empty() {
-            "默认工作区".to_string()
-        } else {
-            ctx.project_name.clone()
-        };
-        h_flex()
-            .max_w(px(560.))
-            .items_center()
-            .gap_1p5()
-            .px_3()
-            .py_1()
-            .rounded_full()
-            .bg(crate::ui::theme::subtle_pill_bg(is_dark))
-            .border_1()
-            .border_color(card_border)
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(
-                Icon::new(if ctx.is_git_repo {
-                    IconName::GitBranch
-                } else {
-                    IconName::FolderOpen
-                })
-                .xsmall()
-                .text_color(theme.muted_foreground),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .font_medium()
-                    .text_color(theme.foreground.opacity(0.82))
-                    .child(project_label),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(theme.muted_foreground.opacity(0.55))
-                    .child("·"),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(theme.mono_font_family.clone())
-                    .child(short_root),
-            )
-            .into_any_element()
-    };
+    });
 
     let mut inner = v_flex()
         .id("chat-empty-workbench")
@@ -1448,7 +1350,7 @@ pub fn render_empty_workbench(
                         .font_semibold()
                         .text_color(theme.foreground),
                 )
-                .child(workspace_badge),
+                .children(empty_subtitle),
         )
         .child(div().w_full().child(composer));
 
@@ -1589,98 +1491,6 @@ pub fn render_empty_workbench(
                         ),
                 ),
         );
-    }
-
-    // Clean elevated quick-start suggestion cards below the composer
-    if !visible_suggestions.is_empty() {
-        let mut suggestion_grid = h_flex()
-            .id("empty-suggestions")
-            .role(Role::List)
-            .aria_label("快捷开始建议")
-            .w_full()
-            .flex_wrap()
-            .gap_2p5();
-        for (idx, icon_name, icon_color, title, desc, prompt) in visible_suggestions {
-            let pick_cb = callbacks.on_pick_suggestion.clone();
-            let pick_key_cb = callbacks.on_pick_suggestion.clone();
-            let prompt_click = prompt.to_string();
-            let prompt_key = prompt.to_string();
-
-            let card_group: SharedString = format!("sugg-card:{idx}").into();
-            suggestion_grid = suggestion_grid.child(
-                v_flex()
-                    .id(named_id(format!("suggestion:{idx}")))
-                    .group(card_group.clone())
-                    .role(Role::Button)
-                    .aria_label(title)
-                    .focusable()
-                    .tab_stop(true)
-                    .flex_1()
-                    .min_w(px(208.))
-                    .gap_2()
-                    .p_3p5()
-                    .rounded(px(12.))
-                    .bg(theme.popover)
-                    .border_1()
-                    .border_color(card_border)
-                    .shadow_xs()
-                    .focus_visible(move |s| s.border_color(ring))
-                    .hover(move |s| s.bg(theme.muted.opacity(0.65)).border_color(hover_border))
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| pick_cb(prompt_click.clone(), cx))
-                    .on_key_down(move |event, _, cx| {
-                        if is_activation_key(event) {
-                            cx.stop_propagation();
-                            pick_key_cb(prompt_key.clone(), cx);
-                        }
-                    })
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .size(px(26.))
-                                    .flex_shrink_0()
-                                    .justify_center()
-                                    .items_center()
-                                    .rounded(px(8.))
-                                    .bg(icon_color.opacity(0.11))
-                                    .child(Icon::new(icon_name).xsmall().text_color(icon_color)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(typography::CARD_TITLE)
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .opacity(0.0)
-                                    .group_hover(card_group, |s| s.opacity(0.75))
-                                    .child(
-                                        Icon::new(IconName::ChevronRight)
-                                            .xsmall()
-                                            .text_color(theme.muted_foreground),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(typography::CARD_BODY)
-                            .line_height(typography::CARD_BODY_LINE_HEIGHT)
-                            .text_color(theme.muted_foreground)
-                            .line_clamp(2)
-                            .child(desc),
-                    ),
-            );
-        }
-        inner = inner.child(suggestion_grid);
     }
 
     v_flex()
@@ -1876,6 +1686,77 @@ pub fn render_usage_inline(
     cx: &App,
 ) -> AnyElement {
     render_usage_inline_inner(id, reply_usage, wrap, show_total, None, cx)
+}
+
+pub fn render_usage_compact_pill(
+    id: impl Into<SharedString>,
+    reply_usage: &ReplyUsage,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let quiet = crate::ui::theme::quiet_text(is_dark);
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let display = UsageInlineDisplay::from_usage(reply_usage, true, None);
+    let total_label = display
+        .total
+        .clone()
+        .unwrap_or_else(|| format!("{} {}", display.input, display.output));
+    let mut detail_parts = Vec::new();
+    if let Some(total) = &display.total {
+        detail_parts.push(format!("总计 {total}"));
+    }
+    detail_parts.push(format!("{} {}", display.input, display.output));
+    if let Some(thinking) = &display.thinking {
+        detail_parts.push(thinking.clone());
+    }
+    detail_parts.push(match &display.cache_hit_badge {
+        Some((pct, _)) => format!("{} ({pct})", display.cached),
+        None => display.cached.clone(),
+    });
+    let tooltip_text = detail_parts.join(" · ");
+
+    let mut pill = h_flex()
+        .id(named_id(id.into()))
+        .role(Role::Status)
+        .aria_label(display.aria_label)
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .h(px(26.))
+        .px_2()
+        .gap_1p5()
+        .flex_shrink_0()
+        .items_center()
+        .rounded_full()
+        .bg(theme.popover.opacity(0.65))
+        .border_1()
+        .border_color(card_border.opacity(0.8))
+        .text_size(typography::META)
+        .text_color(quiet)
+        .child(total_label);
+
+    if let Some((badge_text, highlight_success)) = display.cache_hit_badge {
+        pill = pill.child(
+            div()
+                .px_1p5()
+                .py_px()
+                .rounded_full()
+                .bg(if highlight_success {
+                    theme.success.opacity(0.12)
+                } else {
+                    crate::ui::theme::subtle_pill_bg(is_dark)
+                })
+                .text_size(rems(11. / typography::REM_BASE_PX))
+                .font_medium()
+                .text_color(if highlight_success {
+                    theme.success
+                } else {
+                    quiet
+                })
+                .child(badge_text),
+        );
+    }
+
+    pill.into_any_element()
 }
 
 fn render_reply_usage_inline(footer: &ReplyFooterData, cx: &App) -> AnyElement {
@@ -2267,42 +2148,55 @@ fn render_turn(
             let copy_key = format!("copy-turn:{turn_id}");
             let is_copied = callbacks.copied_key.as_deref() == Some(copy_key.as_str());
             let on_copy = callbacks.on_copy_text.clone();
+            let is_final_reply = reply_footer.is_some();
+            let mut copy_btn = Button::new(named_id(SharedString::from(copy_key.clone())))
+                .accessibility_id(a11y_copy_id)
+                .accessibility_label(if is_copied {
+                    "已复制本轮回答"
+                } else if is_final_reply {
+                    "复制本轮回答"
+                } else {
+                    "复制此段文本"
+                })
+                .tooltip(if is_copied {
+                    "已复制"
+                } else if is_final_reply {
+                    "复制本轮回答"
+                } else {
+                    "复制此段文本"
+                })
+                .ghost()
+                .xsmall()
+                .icon(
+                    Icon::new(if is_copied {
+                        IconName::CircleCheck
+                    } else {
+                        IconName::Copy
+                    })
+                    .xsmall()
+                    .text_color(if is_copied {
+                        theme.success
+                    } else {
+                        theme.muted_foreground
+                    }),
+                )
+                .on_click(move |_, _, cx| {
+                    on_copy(copy_key.clone(), copy_text.clone(), cx);
+                });
+            if is_final_reply || is_copied {
+                copy_btn = copy_btn.label(if is_copied { "已复制" } else { "复制回答" });
+            }
             let actions = h_flex().items_center().gap_1().child(
                 div()
-                    .opacity(if is_copied { 1.0 } else { 0.72 })
+                    .opacity(if is_copied {
+                        1.0
+                    } else if is_final_reply {
+                        0.76
+                    } else {
+                        0.45
+                    })
                     .hover(|s| s.opacity(1.0))
-                    .child(
-                        Button::new(named_id(SharedString::from(copy_key.clone())))
-                            .accessibility_id(a11y_copy_id)
-                            .accessibility_label(if is_copied {
-                                "已复制本轮回答"
-                            } else {
-                                "复制本轮回答"
-                            })
-                            .ghost()
-                            .xsmall()
-                            .icon(
-                                Icon::new(if is_copied {
-                                    IconName::CircleCheck
-                                } else {
-                                    IconName::Copy
-                                })
-                                .xsmall()
-                                .text_color(if is_copied {
-                                    theme.success
-                                } else {
-                                    theme.muted_foreground
-                                }),
-                            )
-                            .label(if is_copied {
-                                "已复制"
-                            } else {
-                                "复制回答"
-                            })
-                            .on_click(move |_, _, cx| {
-                                on_copy(copy_key.clone(), copy_text.clone(), cx);
-                            }),
-                    ),
+                    .child(copy_btn),
             );
             footer = footer.child(actions);
         }
@@ -6177,6 +6071,30 @@ mod tests {
             vec![false, false, true, false]
         );
         assert_eq!(model_request_numbers(&vm.turns), vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn idle_compaction_after_reply_flushes_usage_before_compaction() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"汇报状态"}]},
+            {"id":"a1","invocationId":"inv1","author":"assistant","parts":[
+                {"type":"text","text":"已完成核对。"}
+            ],"usage":{"inputTokens":283200,"outputTokens":511,"cachedTokens":281900,"totalTokens":283711}},
+            {"id":"c1","invocationId":"idle1","author":"system","parts":[
+                {"type":"compaction","callId":"c1","trigger":"idle","status":"completed","text":"idle handoff"}
+            ]}
+        ]));
+        let items = timeline_items(&vm.turns, false);
+        assert_eq!(
+            items,
+            vec![
+                TimelineItem::UserTurn(0),
+                body(1, 0, true, false, true),
+                TimelineItem::ReplyUsageFooter(1..2),
+                TimelineItem::Compaction(2),
+            ]
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled, Window, div, px,
+    StatefulInteractiveElement as _, Styled, Window, div, px, relative,
 };
 use gpui_base::Selectable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -21,6 +21,7 @@ use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex,
 };
@@ -145,7 +146,6 @@ pub struct MemoryWorkspaceState {
     pub conflict_notice: Option<String>,
     pub list_scroll: ScrollHandle,
     pub preview_scroll: ScrollHandle,
-    pub editor_scroll: ScrollHandle,
     /// Cached edit metrics refreshed on InputEvent::Change / state transitions so render()
     /// never clones up to 32 KiB of body text or rebuilds YAML frontmatter every frame.
     pub edit_dirty: bool,
@@ -182,7 +182,6 @@ impl MemoryWorkspaceState {
             conflict_notice: None,
             list_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
-            editor_scroll: ScrollHandle::new(),
             edit_dirty: false,
             edit_byte_len: 0,
             edit_scope_invalid: false,
@@ -1218,6 +1217,8 @@ fn render_memory_sidebar<T: 'static>(
         .role(Role::List)
         .aria_label("记忆列表")
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap_1()
         .p_2();
 
@@ -1398,6 +1399,8 @@ fn render_creating_draft_row<T: 'static>(
     v_flex()
         .id("memory-creating-draft-row")
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap_1()
         .px_2p5()
         .py_2()
@@ -1477,6 +1480,8 @@ fn render_memory_row<T: 'static>(
         .focusable()
         .tab_stop(true)
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap_1()
         .px_2p5()
         .py_2()
@@ -1546,6 +1551,8 @@ fn render_memory_row<T: 'static>(
         row = row.child(
             div()
                 .w_full()
+                .min_w_0()
+                .pr_1()
                 .text_size(typography::META)
                 .text_color(muted)
                 .truncate()
@@ -2516,14 +2523,26 @@ fn render_editing_detail<T: 'static>(
             )
             .into_any_element();
     } else {
-        let mut category_row = h_flex().items_center().gap_1().flex_wrap();
-        for (value, label, _) in MEMORY_CATEGORIES {
+        let shell_bg = crate::ui::theme::composer_shell_bg(is_dark);
+        let card_bg = crate::ui::theme::composer_card_bg(is_dark);
+        let card_border = crate::ui::theme::subtle_card_border(is_dark);
+
+        let mut category_row = h_flex()
+            .items_center()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_lg()
+            .bg(shell_bg)
+            .border_1()
+            .border_color(card_border);
+        for (value, label, hint) in MEMORY_CATEGORIES {
             let on_set = callbacks.on_set_category.clone();
             let value_owned = (*value).to_string();
             let selected = props.workspace.category_draft == *value;
             category_row = category_row.child(
                 Button::new(named_id(format!("mem-cat:{value}")))
                     .accessibility_id(format!("tuka.settings.memory.category.{value}"))
+                    .tooltip(*hint)
                     .xsmall()
                     .label(*label)
                     .when(selected, |btn| btn.secondary().selected(true))
@@ -2535,92 +2554,118 @@ fn render_editing_detail<T: 'static>(
         }
 
         let is_project = props.workspace.category_draft == "project";
+        let is_preference = props.workspace.category_draft == "preference";
         let scope_invalid = props.workspace.edit_scope_invalid;
         let cat_hint = memory_category_hint(&props.workspace.category_draft);
+        let scope_value = props.inputs.memory_scope.read(cx).value().trim().to_string();
+        let is_global_scope = scope_value.is_empty() || scope_value == "global";
+        let scope_help_tooltip = "决定这条记忆在哪些对话里生效：\n• global：跨项目全局生效（「偏好 + global」会直接注入每次对话）\n• 项目名（如 tuka）：仅在对应项目或场景下参考";
+        let meta_hint = if scope_invalid {
+            "项目类记忆必须填写具体项目或场景名（不能使用 global）".to_string()
+        } else if is_preference && is_global_scope {
+            format!("{cat_hint} · 全局核心偏好，每次新对话自动注入")
+        } else if is_global_scope {
+            format!("{cat_hint} · 范围 global 表示对所有对话生效")
+        } else {
+            format!("{cat_hint} · 仅在「{scope_value}」项目或场景下生效")
+        };
+
+        let scope_reset_input = props.inputs.memory_scope.clone();
 
         return root
             .child(
-                div()
-                    .relative()
+                v_flex()
+                    .id("memory-editor-form")
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_hidden()
+                    .max_w(px(820.))
+                    .mx_auto()
+                    .px_8()
+                    .pt_5()
+                    .pb_5()
+                    .gap_3p5()
+                    // 1. Borderless editorial title matching viewing mode
                     .child(
                         div()
-                            .id("memory-editor-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&props.workspace.editor_scroll)
+                            .flex_shrink_0()
+                            .w_full()
+                            .pb_2()
+                            .border_b_1()
+                            .border_color(border.opacity(0.65))
+                            .child(
+                                Input::new(&props.inputs.memory_name)
+                                    .accessibility_id("tuka.settings.memory.form.name")
+                                    .aria_label("记忆名称")
+                                    .appearance(false)
+                                    .px_0()
+                                    .py_0p5()
+                                    .h(px(36.))
+                                    .text_size(typography::HEADING_1)
+                                    .font_semibold(),
+                            ),
+                    )
+                    // 2. Unified compact properties card: Category + Scope + Summary
+                    .child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .w_full()
+                            .gap_2p5()
+                            .px_4()
+                            .py_3()
+                            .rounded_xl()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(card_border)
                             .child(
                                 v_flex()
-                                    .id("memory-editor-form")
-                                    .min_h_full()
                                     .w_full()
-                                    .max_w(px(760.))
-                                    .mx_auto()
-                                    .px_8()
-                                    .pt_4()
-                                    .pb_5()
-                                    .gap_3()
-                                    // 1. Document-style title input
+                                    .gap_1p5()
                                     .child(
-                                        v_flex()
-                                            .flex_shrink_0()
-                                            .gap_1()
-                                            .child(
-                                                a11y_label("memory-form-name-label", "名称")
-                                                    .text_size(typography::META)
-                                                    .font_medium()
-                                                    .text_color(quiet),
-                                            )
-                                            .child(
-                                                Input::new(&props.inputs.memory_name)
-                                                    .accessibility_id(
-                                                        "tuka.settings.memory.form.name",
-                                                    )
-                                                    .aria_label("记忆名称")
-                                                    .large(),
-                                            ),
-                                    )
-                                    // 2. Single-row compact metadata strip: Category + Scope
-                                    .child(
-                                        v_flex()
-                                            .flex_shrink_0()
-                                            .gap_1()
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .flex_wrap()
                                             .child(
                                                 h_flex()
-                                                    .w_full()
                                                     .items_center()
-                                                    .justify_between()
-                                                    .gap_3()
-                                                    .flex_wrap()
+                                                    .gap_2p5()
                                                     .child(
-                                                        h_flex()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(
-                                                                a11y_label(
-                                                                    "memory-form-category-label",
-                                                                    "类别",
-                                                                )
-                                                                .text_size(typography::META)
-                                                                .font_medium()
-                                                                .text_color(quiet),
-                                                            )
-                                                            .child(category_row),
+                                                        a11y_label(
+                                                            "memory-form-category-label",
+                                                            "类别",
+                                                        )
+                                                        .w(px(48.))
+                                                        .flex_shrink_0()
+                                                        .text_size(typography::META)
+                                                        .font_medium()
+                                                        .text_color(quiet),
                                                     )
+                                                    .child(category_row),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
                                                     .child(
                                                         h_flex()
+                                                            .id("memory-form-scope-help")
                                                             .items_center()
-                                                            .gap_2()
+                                                            .gap_1()
+                                                            .cursor_default()
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(scope_help_tooltip)
+                                                                    .build(window, cx)
+                                                            })
                                                             .child(
                                                                 a11y_label(
                                                                     "memory-form-scope-label",
                                                                     if is_project {
-                                                                        "范围 *"
+                                                                        "生效范围 *"
                                                                     } else {
-                                                                        "范围"
+                                                                        "生效范围"
                                                                     },
                                                                 )
                                                                 .text_size(typography::META)
@@ -2632,23 +2677,65 @@ fn render_editing_detail<T: 'static>(
                                                                 }),
                                                             )
                                                             .child(
-                                                                div().w(px(190.)).child(
-                                                                    Input::new(
-                                                                        &props.inputs.memory_scope,
-                                                                    )
-                                                                    .accessibility_id(
-                                                                        "tuka.settings.memory.form.scope",
-                                                                    )
-                                                                    .aria_label(if is_project {
-                                                                        "填写具体项目名称，例如 tuka"
+                                                                Icon::new(IconName::Globe)
+                                                                    .xsmall()
+                                                                    .text_color(if scope_invalid {
+                                                                        warning
                                                                     } else {
-                                                                        "global 表示对所有对话生效"
-                                                                    })
-                                                                    .small(),
-                                                                ),
+                                                                        quiet.opacity(0.75)
+                                                                    }),
                                                             ),
-                                                    ),
-                                            )
+                                                    )
+                                                    .child(
+                                                        div().w(px(164.)).child(
+                                                            Input::new(&props.inputs.memory_scope)
+                                                                .accessibility_id(
+                                                                    "tuka.settings.memory.form.scope",
+                                                                )
+                                                                .aria_label(if is_project {
+                                                                    "填写具体项目名称，例如 tuka"
+                                                                } else {
+                                                                    "global 表示对所有对话生效，或填写具体项目名"
+                                                                })
+                                                                .small(),
+                                                        ),
+                                                    )
+                                                    .when(!is_project && !is_global_scope, |row| {
+                                                        row.child(
+                                                            Button::new("memory-scope-reset-global")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .tooltip("恢复为 global（所有对话通用）")
+                                                                .label("全局")
+                                                                .on_click(move |_, window, cx| {
+                                                                    scope_reset_input.update(
+                                                                        cx,
+                                                                        |input, cx| {
+                                                                            input.set_value(
+                                                                                "global".to_string(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .pl(px(58.))
+                                            .when(scope_invalid, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::CircleAlert)
+                                                        .xsmall()
+                                                        .text_color(warning),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .text_size(typography::META)
@@ -2657,81 +2744,109 @@ fn render_editing_detail<T: 'static>(
                                                     } else {
                                                         quiet
                                                     })
-                                                    .child(if scope_invalid {
-                                                        "项目类记忆需要填写具体项目或场景名（不能使用 global）"
-                                                    } else {
-                                                        cat_hint
-                                                    }),
+                                                    .child(meta_hint),
                                             ),
-                                    )
-                                    // 3. Summary input
+                                    ),
+                            )
+                            .child(div().w_full().h(px(1.)).bg(border.opacity(0.5)))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2p5()
                                     .child(
-                                        v_flex()
+                                        a11y_label("memory-form-summary-label", "摘要")
+                                            .w(px(48.))
                                             .flex_shrink_0()
-                                            .gap_1()
-                                            .child(
-                                                a11y_label(
-                                                    "memory-form-summary-label",
-                                                    "摘要 · AI 优先读取",
-                                                )
-                                                .text_size(typography::META)
-                                                .font_medium()
-                                                .text_color(quiet),
-                                            )
-                                            .child(
-                                                Input::new(&props.inputs.memory_summary)
-                                                    .accessibility_id(
-                                                        "tuka.settings.memory.form.summary",
-                                                    )
-                                                    .aria_label("一句话说明，AI 会先看到摘要"),
-                                            ),
+                                            .text_size(typography::META)
+                                            .font_medium()
+                                            .text_color(quiet),
                                     )
-                                    // 4. Markdown body editor filling remaining height cleanly;
-                                    // scrolls smoothly on short viewports without clipping.
                                     .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_h(px(220.))
-                                            .w_full()
-                                            .gap_1p5()
-                                            .child(
-                                                h_flex()
-                                                    .flex_shrink_0()
-                                                    .w_full()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        a11y_label(
-                                                            "memory-form-body-label",
-                                                            "正文（支持 Markdown）",
-                                                        )
-                                                        .text_size(typography::META)
-                                                        .font_medium()
-                                                        .text_color(quiet),
-                                                    )
-                                                    .when(existing_has_sources, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .text_size(typography::META)
-                                                                .text_color(quiet)
-                                                                .child("手动保存后将清空来源对话记录"),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div().flex_1().min_h(px(190.)).w_full().child(
-                                                    Textarea::new(&props.inputs.memory_editor)
-                                                        .accessibility_id(
-                                                            "tuka.settings.memory.editor",
-                                                        )
-                                                        .aria_label("记忆正文，支持 Markdown")
-                                                        .h_full(),
-                                                ),
-                                            ),
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&props.inputs.memory_summary)
+                                                .accessibility_id(
+                                                    "tuka.settings.memory.form.summary",
+                                                )
+                                                .aria_label("一句话说明，AI 会先看到摘要")
+                                                .small(),
+                                        ),
                                     ),
                             ),
                     )
-                    .vertical_scrollbar(&props.workspace.editor_scroll),
+                    // 3. Full-height Markdown writing canvas card with internal scrolling
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h(px(220.))
+                            .w_full()
+                            .rounded_xl()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(card_border)
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .h(px(34.))
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .px_4()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .bg(shell_bg)
+                                    .border_b_1()
+                                    .border_color(card_border)
+                                    .child(
+                                        a11y_label(
+                                            "memory-form-body-label",
+                                            "正文 · Markdown",
+                                        )
+                                        .text_size(typography::META)
+                                        .font_medium()
+                                        .text_color(quiet),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .when(existing_has_sources, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(typography::META)
+                                                        .text_color(quiet)
+                                                        .child("手动保存后将清空来源对话记录"),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(typography::META)
+                                                    .text_color(quiet.opacity(0.75))
+                                                    .child(format!("{save_shortcut} 保存")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .px_2()
+                                    .py_1p5()
+                                    .child(
+                                        Textarea::new(&props.inputs.memory_editor)
+                                            .accessibility_id("tuka.settings.memory.editor")
+                                            .aria_label("记忆正文，支持 Markdown")
+                                            .appearance(false)
+                                            .text_size(typography::COMPOSER)
+                                            .line_height(typography::BODY_LINE_HEIGHT)
+                                            .h(relative(1.))
+                                            .flex_1()
+                                            .w_full()
+                                            .min_h_0(),
+                                    ),
+                            ),
+                    ),
             )
             .into_any_element();
     }
