@@ -69,6 +69,29 @@ class AgentModelsTest {
     }
 
     @Test
+    fun `session list preserves projectId and project helpers`() {
+        val response = json.decodeFromString<SessionListResponse>(
+            """
+            {
+              "sessions": [{
+                "id": "session-1",
+                "title": "实现项目选择",
+                "projectId": "proj-tuka"
+              }]
+            }
+            """.trimIndent(),
+        )
+        assertEquals("proj-tuka", response.sessions[0].projectId)
+        val projects = json.decodeFromString<AgentProjectListResponse>(
+            """{"projects":[{"id":"proj-tuka","name":"tuka","roots":["/Users/arloor/tuka","/tmp/extra"]}]}""",
+        ).projects
+        assertEquals("tuka", projectDisplayName(projects, "proj-tuka"))
+        assertEquals(DEFAULT_PROJECT_NAME, projectDisplayName(projects, null))
+        assertEquals("未知项目", projectDisplayName(projects, "missing"))
+        assertEquals("tuka · 2 个文件夹", projects[0].rootHint())
+    }
+
+    @Test
     fun `session detail decodes typed parts and usage`() {
         val detail = json.decodeFromString<SessionDetailResponse>(
             """

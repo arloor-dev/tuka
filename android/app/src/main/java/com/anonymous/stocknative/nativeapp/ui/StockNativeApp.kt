@@ -154,6 +154,7 @@ fun StockNativeApp(container: AppContainer) {
             agentRepository = container.agentRepository,
             keepAlive = container.agentStreamKeepAlive,
             json = container.json,
+            appPreferences = container.appPreferences,
         )
     }
 

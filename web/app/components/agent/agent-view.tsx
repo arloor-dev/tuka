@@ -124,6 +124,55 @@ export function AgentModelLogo({ model }: { model: AgentModel }) {
   return <DeepSeekLogo />;
 }
 
+export const DEFAULT_PROJECT_LABEL = "默认工作区";
+
+export interface TukaProject {
+  id: string;
+  name: string;
+  roots?: string[];
+  updatedAt?: string;
+}
+
+export function projectRootHint(project: TukaProject): string {
+  const roots = (project.roots || []).map((root) => root.trim()).filter(Boolean);
+  if (roots.length === 0) return "";
+  const first = roots[0].replace(/[\\/]+$/, "");
+  const base = first.split(/[\\/]/).filter(Boolean).pop() || first;
+  return roots.length > 1 ? `${base} · ${roots.length} 个文件夹` : base;
+}
+
+export function projectDisplayName(
+  projects: readonly TukaProject[],
+  projectId?: string | null,
+): string {
+  const id = (projectId || "").trim();
+  if (!id) return DEFAULT_PROJECT_LABEL;
+  return projects.find((project) => project.id === id)?.name || "未知项目";
+}
+
+export function extractProjects(payload: unknown): TukaProject[] {
+  const root = asRecord(payload);
+  const raw = root?.projects;
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item) => {
+    const record = asRecord(item);
+    const id = firstString(record, ["id"]);
+    const name = firstString(record, ["name"]);
+    if (!id || !name) return [];
+    const roots = Array.isArray(record?.roots)
+      ? record.roots.filter((value): value is string => typeof value === "string")
+      : [];
+    return [
+      {
+        id,
+        name,
+        roots,
+        updatedAt: firstString(record, ["updatedAt", "updated_at"]),
+      },
+    ];
+  });
+}
+
 export interface ChatSession {
   id: string;
   title: string;
@@ -131,6 +180,7 @@ export interface ChatSession {
   updatedAt?: string;
   model?: AgentModel;
   starred?: boolean;
+  projectId?: string;
 }
 
 export interface SessionListPage {
@@ -587,6 +637,9 @@ export function normalizeSession(value: unknown): ChatSession | null {
     firstString(record, ["model", "modelProvider", "model_provider"]) ||
     firstString(state, ["model", "modelProvider", "model_provider"]);
   const source = firstString(record, ["source"]) || firstString(state, ["source"]);
+  const projectId =
+    firstString(record, ["projectId", "project_id"]) ||
+    firstString(state, ["projectId", "project_id"]);
   return {
     id,
     title,
@@ -599,6 +652,7 @@ export function normalizeSession(value: unknown): ChatSession | null {
     starred:
       firstBoolean(record, ["pinned", "starred"]) ||
       firstBoolean(state, ["pinned", "starred"]),
+    projectId: projectId || undefined,
   };
 }
 

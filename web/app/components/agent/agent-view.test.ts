@@ -4,10 +4,15 @@ import { describe, it } from "node:test";
 import {
   assertHostedToolStatusFixtures,
   completeResponseEvent,
+  DEFAULT_PROJECT_LABEL,
+  extractProjects,
   extractRunEventsDetail,
   extractSessionDetail,
   lightboxNeighborIndices,
   mergeIncomingEvent,
+  normalizeSession,
+  projectDisplayName,
+  projectRootHint,
   type AgentEvent,
   type AgentPart,
 } from "~/components/agent/agent-view";
@@ -127,5 +132,40 @@ describe("lightboxNeighborIndices", () => {
     assert.deepEqual(lightboxNeighborIndices(2, 3), [1]);
     assert.deepEqual(lightboxNeighborIndices(-1, 3), []);
     assert.deepEqual(lightboxNeighborIndices(3, 3), []);
+  });
+});
+
+describe("project helpers", () => {
+  it("extracts projects and formats names", () => {
+    const projects = extractProjects({
+      projects: [
+        { id: "p1", name: "tuka", roots: ["/Users/arloor/tuka", "/tmp/extra"] },
+        { id: "", name: "skip" },
+        { name: "missing-id" },
+      ],
+    });
+    assert.equal(projects.length, 1);
+    assert.equal(projects[0].id, "p1");
+    assert.equal(projectRootHint(projects[0]), "tuka · 2 个文件夹");
+    assert.equal(projectDisplayName(projects, ""), DEFAULT_PROJECT_LABEL);
+    assert.equal(projectDisplayName(projects, "p1"), "tuka");
+    assert.equal(projectDisplayName(projects, "missing"), "未知项目");
+  });
+
+  it("preserves projectId on session summaries", () => {
+    const session = normalizeSession({
+      id: "s1",
+      title: "实现项目选择",
+      projectId: "p1",
+      source: "desktop",
+    });
+    assert.equal(session?.projectId, "p1");
+    assert.equal(normalizeSession({ id: "s2", title: "默认" })?.projectId, undefined);
+    const detail = extractSessionDetail({
+      session: { id: "s3", title: "存量", projectId: "p1" },
+      events: [],
+      running: false,
+    });
+    assert.equal(detail.session?.projectId, "p1");
   });
 });

@@ -278,6 +278,16 @@ class AgentRepository(
         json.decodeFromString<SessionDetailResponse>(body)
     }
 
+    suspend fun listProjects(target: TukaTarget = requireTarget()): List<AgentProject> =
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url("${target.baseUrl}/api/chat/projects")
+                .withTukaAuth(target)
+                .get()
+                .build()
+            json.decodeFromString<AgentProjectListResponse>(execute(request)).projects
+        }
+
     suspend fun getSettings(target: TukaTarget = requireTarget()): AgentSettings = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("${target.baseUrl}/api/chat/models")
@@ -686,6 +696,7 @@ class AgentRepository(
         sessionId: String?,
         message: String,
         model: String? = null,
+        projectId: String? = null,
         images: List<AgentImageInput> = emptyList(),
         files: List<AgentFileInput> = emptyList(),
     ): Flow<AgentStreamPacket> = callbackFlow {
@@ -699,6 +710,7 @@ class AgentRepository(
             sessionId?.let { put("sessionId", it) }
             put("message", message)
             model?.let { put("model", it) }
+            projectId?.takeIf { it.isNotBlank() && sessionId == null }?.let { put("projectId", it) }
             if (images.isNotEmpty()) {
                 putJsonArray("images") {
                     images.forEach { image ->

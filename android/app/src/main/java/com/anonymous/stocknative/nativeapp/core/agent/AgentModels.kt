@@ -36,6 +36,35 @@ fun ChatSession.sourceLabel(): String? = when (source) {
     else -> null
 }
 
+const val DEFAULT_PROJECT_NAME = "默认工作区"
+
+@Serializable
+data class AgentProject(
+    val id: String,
+    val name: String,
+    val roots: List<String> = emptyList(),
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class AgentProjectListResponse(
+    val projects: List<AgentProject> = emptyList(),
+)
+
+fun projectDisplayName(projects: List<AgentProject>, projectId: String?): String {
+    val id = projectId?.trim().orEmpty()
+    if (id.isEmpty()) return DEFAULT_PROJECT_NAME
+    return projects.firstOrNull { it.id == id }?.name ?: "未知项目"
+}
+
+fun AgentProject.rootHint(): String {
+    val cleaned = roots.map { it.trim() }.filter { it.isNotEmpty() }
+    if (cleaned.isEmpty()) return ""
+    val first = cleaned.first().trimEnd('/', '\\')
+    val base = first.substringAfterLast('/').substringAfterLast('\\').ifBlank { first }
+    return if (cleaned.size > 1) "$base · ${cleaned.size} 个文件夹" else base
+}
+
 const val AGENT_MODEL_DEEPSEEK = "deepseek"
 const val AGENT_MODEL_OPENAI = "openai"
 const val AGENT_MODEL_GROK = "grok"

@@ -22,4 +22,16 @@ class AppPreferences(context: Context) {
         set(value) {
             prefs.edit().putString("home_tab", value.route).apply()
         }
+
+    fun selectedProjectId(targetId: String): String =
+        prefs.getString("selected_project:$targetId", "") ?: ""
+
+    fun setSelectedProjectId(targetId: String, projectId: String) {
+        val key = "selected_project:$targetId"
+        if (projectId.isBlank()) {
+            prefs.edit().remove(key).apply()
+        } else {
+            prefs.edit().putString(key, projectId).apply()
+        }
+    }
 }

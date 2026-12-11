@@ -9,6 +9,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentImageInput
 import com.anonymous.stocknative.nativeapp.core.agent.AgentModelInfo
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPendingQuestion
+import com.anonymous.stocknative.nativeapp.core.agent.AgentProject
 import com.anonymous.stocknative.nativeapp.core.agent.AgentQuestionAnswer
 import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
 import com.anonymous.stocknative.nativeapp.core.agent.AgentSettings
@@ -38,6 +39,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.shouldRefreshOnlineHealth
 import com.anonymous.stocknative.nativeapp.core.agent.tukaTargetHealthKey
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.data.AuthState
+import com.anonymous.stocknative.nativeapp.core.data.AppPreferences
 import com.anonymous.stocknative.nativeapp.core.network.ApiException
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -122,8 +124,9 @@ data class AgentUiState(
     val imageUploadError: String? = null,
     /** 从其他页面（如人气股票「问 AI」）带入的新对话预填草稿，消费后清空。 */
     val pendingComposerPrompt: String? = null,
-    /** 浏览器/桌面子代理实时执行步骤（来自全局 SSE browser_agent_progress / computer_agent_progress）。 */
     val subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>> = emptyMap(),
+    val projects: List<AgentProject> = emptyList(),
+    val selectedProjectId: String = "",
 ) {
     val activeSession: ChatSession? get() = sessions.firstOrNull { it.id == activeSessionId }
 
@@ -136,6 +139,11 @@ data class AgentUiState(
 
     val modelSelectorEnabled: Boolean
         get() = showModelDropdown && !modelSettingsLoading
+
+    val projectEditable: Boolean get() = modelEditable
+
+    val composerProjectId: String
+        get() = activeSession?.projectId ?: selectedProjectId
 
     val filteredSessions: List<ChatSession> get() = sessions
 
@@ -251,6 +259,7 @@ class AgentViewModel(
     private val agentRepository: AgentRepository,
     private val keepAlive: AgentStreamKeepAlive,
     private val json: Json,
+    private val appPreferences: AppPreferences,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(
         AgentUiState(
@@ -265,6 +274,7 @@ class AgentViewModel(
     private var sessionListJob: Job? = null
     private var sessionRetryJob: Job? = null
     private var modelSettingsJob: Job? = null
+    private var projectsJob: Job? = null
     private var globalEventsJob: Job? = null
     private var targetConnectJob: Job? = null
     private var healthRecoveryJob: Job? = null
@@ -528,6 +538,8 @@ class AgentViewModel(
                 authRestoring = awaitingAuthRestore,
                 requiresLogin = needsLogin,
                 capabilities = null,
+                projects = emptyList(),
+                selectedProjectId = appPreferences.selectedProjectId(target.id),
                 sessions = emptyList(),
                 sessionsLoading = canConnect || awaitingAuthRestore,
                 sessionsLoadingMore = false,
@@ -676,6 +688,7 @@ class AgentViewModel(
                 if (!_uiState.value.modelSettingsInitialized || wasOffline) {
                     loadModelSettings(target)
                 }
+                loadProjects(target)
                 if (
                     sessionsLoadedSignature != expectedSig ||
                     (reloadSessionsOnOnline && wasOffline)
@@ -1190,6 +1203,48 @@ class AgentViewModel(
         }
     }
 
+    fun selectProject(projectId: String) {
+        val current = _uiState.value
+        if (!current.projectEditable) return
+        val next = projectId.trim()
+        appPreferences.setSelectedProjectId(current.activeTarget.id, next)
+        _uiState.update { it.copy(selectedProjectId = next) }
+    }
+
+    private fun loadProjects(target: TukaTarget = targetStore.currentTarget()) {
+        if (!hasTargetConfigured()) return
+        val expectedSig = lastTargetSignature
+        projectsJob?.cancel()
+        projectsJob = viewModelScope.launch {
+            val result = try {
+                Result.success(agentRepository.listProjects(target = target))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (err: Throwable) {
+                Result.failure(err)
+            }
+            if (lastTargetSignature != expectedSig) return@launch
+            result
+                .onSuccess { projects ->
+                    val stored = appPreferences.selectedProjectId(target.id)
+                    val validStored = stored.isBlank() || projects.any { it.id == stored }
+                    val nextSelected = if (validStored) stored else ""
+                    if (!validStored) {
+                        appPreferences.setSelectedProjectId(target.id, "")
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            projects = projects,
+                            selectedProjectId = if (state.projectEditable) nextSelected else state.selectedProjectId,
+                        )
+                    }
+                }
+                .onFailure {
+                    _uiState.update { it.copy(projects = emptyList()) }
+                }
+        }
+    }
+
     fun loadMoreSessions() {
         if (!hasTargetConfigured()) return
         val state = _uiState.value
@@ -1381,8 +1436,15 @@ class AgentViewModel(
         val key = sessionKey(sessionId)
         val hasLiveState = sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
         activateConversation(key, sessionId, loading = !hasLiveState)
-        current.sessions.firstOrNull { it.id == sessionId }?.model?.takeIf { it.isNotBlank() }?.let { model ->
-            _uiState.update { it.copy(selectedModel = model) }
+        current.sessions.firstOrNull { it.id == sessionId }?.let { session ->
+            val projectId = session.projectId.orEmpty()
+            appPreferences.setSelectedProjectId(current.activeTarget.id, projectId)
+            _uiState.update {
+                it.copy(
+                    selectedModel = session.model?.takeIf { model -> model.isNotBlank() } ?: it.selectedModel,
+                    selectedProjectId = projectId,
+                )
+            }
         }
         if (hasLiveState) {
             detailJob = null
@@ -1676,6 +1738,7 @@ class AgentViewModel(
                     sessionId = sessionId,
                     message = message,
                     model = selectedModel.takeIf { sessionId == null },
+                    projectId = _uiState.value.selectedProjectId.takeIf { sessionId == null && it.isNotBlank() },
                     images = imageInputs,
                     files = fileInputs,
                 ).collect { packet ->
@@ -2027,6 +2090,7 @@ class AgentViewModel(
                 model = packet.model ?: existing?.model ?: _uiState.value.selectedModel,
                 starred = existing?.isPinned ?: false,
                 pinned = existing?.isPinned ?: false,
+                projectId = existing?.projectId ?: _uiState.value.selectedProjectId.takeIf { it.isNotBlank() },
             )
             state.copy(
                 sessionsLoading = false,
@@ -2078,6 +2142,10 @@ class AgentViewModel(
                     }
                 } ?: state.sessions,
                 selectedModel = detail.session?.model?.takeIf { it.isNotBlank() } ?: state.selectedModel,
+                selectedProjectId = detail.session?.projectId?.let { id ->
+                    appPreferences.setSelectedProjectId(state.activeTarget.id, id)
+                    id
+                } ?: state.selectedProjectId,
             )
         }
         if (!detail.running) drainQueuedMessage(key)

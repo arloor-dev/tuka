@@ -201,6 +201,10 @@ import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolStatusSucce
 import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolStatusTerminal
 import com.anonymous.stocknative.nativeapp.core.agent.agentImageMimeType
 import com.anonymous.stocknative.nativeapp.core.agent.ChatSession
+import com.anonymous.stocknative.nativeapp.core.agent.AgentProject
+import com.anonymous.stocknative.nativeapp.core.agent.DEFAULT_PROJECT_NAME
+import com.anonymous.stocknative.nativeapp.core.agent.projectDisplayName
+import com.anonymous.stocknative.nativeapp.core.agent.rootHint
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelIcon
 import com.anonymous.stocknative.nativeapp.core.agent.sourceLabel
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelLabel
@@ -513,6 +517,7 @@ fun AgentScreen(
         onRollback = viewModel::rollbackTurn,
         onDismissError = viewModel::dismissStreamError,
         onSelectModel = viewModel::selectModel,
+        onSelectProject = viewModel::selectProject,
         onAttachImage = { galleryPickerVisible = true },
         onPasteImages = handleAttachmentsSelected,
         onAttachFile = {
@@ -1138,6 +1143,7 @@ private fun AgentChatContent(
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
     onSelectModel: (String) -> Unit,
+    onSelectProject: (String) -> Unit,
     onAttachImage: () -> Unit,
     onPasteImages: (List<Uri>) -> Unit,
     onAttachFile: () -> Unit,
@@ -1361,6 +1367,24 @@ private fun AgentChatContent(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                 }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.FolderOpen,
+                        contentDescription = null,
+                        tint = TextSubtle,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        text = projectDisplayName(uiState.projects, uiState.composerProjectId),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 val dotColor = when {
                     uiState.connectionState == TukaConnectionState.ONLINE -> Success
                     uiState.connectionState == TukaConnectionState.CHECKING || uiState.connectionReconnecting -> Color(0xFFD97706)
@@ -1494,6 +1518,10 @@ private fun AgentChatContent(
                 }
                 uiState.events.isEmpty() -> {
                     AgentEmptyState(
+                        projects = uiState.projects,
+                        selectedProjectId = uiState.composerProjectId,
+                        projectEditable = uiState.projectEditable,
+                        onSelectProject = onSelectProject,
                         onQuickPrompt = { prompt ->
                             followOutput = true
                             onSend(prompt)
@@ -1792,6 +1820,7 @@ private fun AgentChatContent(
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = SpacingSm),
         ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2060,6 +2089,7 @@ private fun AgentChatContent(
             onDismiss = { viewedImages = null },
         )
     }
+}
 }
 
 @Composable
@@ -2372,6 +2402,182 @@ private fun AgentModelSelector(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
+@Composable
+private fun AgentProjectSelector(
+    projects: List<AgentProject>,
+    selectedProjectId: String,
+    locked: Boolean,
+    compact: Boolean,
+    onSelectProject: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val label = projectDisplayName(projects, selectedProjectId)
+    val selected = projects.firstOrNull { it.id == selectedProjectId }
+    val hint = when {
+        selectedProjectId.isBlank() -> "使用当前 Tuka 实例的默认目录"
+        selected != null -> selected.rootHint().takeIf { it.isNotBlank() && it != selected.name }
+        else -> null
+    }
+    val options = buildList {
+        add(Triple("", DEFAULT_PROJECT_NAME, "使用当前 Tuka 实例的默认目录"))
+        projects.forEach { project ->
+            add(
+                Triple(
+                    project.id,
+                    project.name,
+                    project.rootHint().takeIf { it.isNotBlank() && it != project.name }.orEmpty(),
+                ),
+            )
+        }
+    }
+    Column(horizontalAlignment = if (compact) Alignment.Start else Alignment.CenterHorizontally) {
+        if (!compact) {
+            Text(
+                text = "在哪个项目里开始？",
+                style = MaterialTheme.typography.titleSmall,
+                color = TextPrimary,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "对话会绑定到所选项目，开始后不能再切换。",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSubtle,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+        Row(
+            modifier = Modifier
+                .then(if (compact) Modifier else Modifier.fillMaxWidth())
+                .clip(RoundedCornerShape(if (compact) 999.dp else 16.dp))
+                .background(Card)
+                .border(1.dp, Border, RoundedCornerShape(if (compact) 999.dp else 16.dp))
+                .clickable {
+                    when {
+                        locked -> Toast.makeText(context, "已有对话不能切换项目", Toast.LENGTH_SHORT).show()
+                        else -> expanded = true
+                    }
+                }
+                .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = if (compact) 7.dp else 12.dp)
+                .testTag("agent.project.picker")
+                .semantics { testTagsAsResourceId = true },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Filled.FolderOpen,
+                contentDescription = null,
+                tint = Primary,
+                modifier = Modifier.size(if (compact) 16.dp else 20.dp),
+            )
+            Column(modifier = Modifier.then(if (compact) Modifier else Modifier.weight(1f))) {
+                Text(
+                    text = label,
+                    style = if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyLarge,
+                    color = TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!compact && !hint.isNullOrBlank()) {
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (!locked) {
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowDown,
+                    contentDescription = "选择项目",
+                    tint = TextSubtle,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+    if (expanded) {
+        ModalBottomSheet(
+            onDismissRequest = { expanded = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = Card,
+            contentWindowInsets = { WindowInsets.statusBars },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = "选择项目",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextPrimary,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                options.forEach { (id, name, optionHint) ->
+                    val isSelected = id == selectedProjectId
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                expanded = false
+                                onSelectProject(id)
+                            }
+                            .padding(horizontal = 20.dp, vertical = 13.dp)
+                            .testTag(if (id.isBlank()) "agent.project.option.default" else "agent.project.option.$id")
+                            .semantics { testTagsAsResourceId = true },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.FolderOpen,
+                            contentDescription = null,
+                            tint = if (isSelected) Primary else TextSubtle,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = name,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (isSelected) Primary else TextPrimary,
+                            )
+                            if (optionHint.isNotBlank()) {
+                                Text(
+                                    text = optionHint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSubtle,
+                                )
+                            }
+                        }
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = Primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "项目目录请在桌面端创建与管理",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSubtle,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
 private data class ConversationScrollPosition(
     val index: Int,
     val offset: Int,
@@ -2496,6 +2702,10 @@ private val QUICK_START_PROMPTS = listOf(
 
 @Composable
 private fun AgentEmptyState(
+    projects: List<AgentProject>,
+    selectedProjectId: String,
+    projectEditable: Boolean,
+    onSelectProject: (String) -> Unit,
     onQuickPrompt: (String) -> Unit = {},
 ) {
     Column(
@@ -2524,6 +2734,14 @@ private fun AgentEmptyState(
             style = MaterialTheme.typography.bodySmall,
             color = TextMuted,
             textAlign = TextAlign.Center,
+        )
+        Spacer(modifier = Modifier.height(SpacingMd))
+        AgentProjectSelector(
+            projects = projects,
+            selectedProjectId = selectedProjectId,
+            locked = !projectEditable,
+            compact = false,
+            onSelectProject = onSelectProject,
         )
         Spacer(modifier = Modifier.height(SpacingLg))
         Column(

@@ -335,7 +335,7 @@
   position: relative;
   display: flex;
   align-items: center;
-  min-height: 58px;
+  min-height: 64px;
   margin-bottom: 3px;
   overflow: hidden;
   border: 1px solid transparent;
@@ -755,6 +755,27 @@
   font-size: 11px;
 }
 
+.agent-chat-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-chat-meta .agent-chat-project {
+  flex: 0 1 auto;
+}
+
+.agent-chat-meta .agent-chat-status {
+  min-width: 0;
+}
+
+.agent-chat-meta .agent-chat-status::before {
+  content: "·";
+  margin-right: 8px;
+  color: #c5cad6;
+}
+
 .agent-online-dot {
   width: 6px;
   height: 6px;
@@ -1116,10 +1137,321 @@
 
 .agent-empty-lead {
   width: min(500px, 100%);
-  margin: 14px auto 25px;
+  margin: 14px auto 18px;
   color: #616a7e;
   font-size: 12px;
   line-height: 1.75;
+}
+
+.agent-project-picker {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.agent-project-picker.is-hero {
+  width: min(480px, 100%);
+  margin: 0 auto 8px;
+  text-align: left;
+}
+
+.agent-project-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 10px;
+}
+
+.agent-project-kicker {
+  color: #7869d0;
+  font-size: 10px;
+  font-weight: 780;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+.agent-project-hero-copy strong {
+  color: #242a3a;
+  font-size: 15px;
+  font-weight: 680;
+}
+
+.agent-project-hero-copy p {
+  margin: 0;
+  color: #6d7588;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.agent-project-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+  border: 1px solid #e2e0f3;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #fff, #f8f6ff);
+  color: #303748;
+  padding: 8px 10px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    background 150ms ease;
+}
+
+.agent-project-picker.is-compact .agent-project-trigger {
+  width: auto;
+  max-width: min(280px, 100%);
+  height: 32px;
+  border-radius: 999px;
+  padding: 0 10px 0 8px;
+  background: #f6f5fb;
+}
+
+.agent-project-trigger:hover {
+  border-color: #c9c2ee;
+  box-shadow: 0 6px 18px rgba(88, 69, 198, 0.08);
+}
+
+.agent-project-picker.is-open .agent-project-trigger,
+.agent-project-trigger:focus-visible {
+  border-color: #a99cec;
+  box-shadow: 0 0 0 3px rgba(105, 87, 232, 0.12);
+  outline: none;
+}
+
+.agent-project-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  border-radius: 9px;
+  background: #ece7ff;
+  color: #6556cf;
+}
+
+.agent-project-picker.is-compact .agent-project-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: transparent;
+}
+
+.agent-project-icon svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.8;
+}
+
+.agent-project-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+
+.agent-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.agent-project-hint,
+.agent-project-option-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #6d7588;
+  font-size: 11px;
+  font-weight: 450;
+}
+
+.agent-project-trigger > svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  color: #70798c;
+  transition: transform 150ms ease;
+}
+
+.agent-project-picker.is-open .agent-project-trigger > svg {
+  transform: rotate(180deg);
+}
+
+.agent-project-lock-notice {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 31;
+  border-radius: 8px;
+  background: #303748;
+  padding: 7px 10px;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 7px 22px rgba(30, 34, 47, 0.2);
+  pointer-events: none;
+}
+
+.agent-project-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 8px);
+  z-index: 32;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 260px;
+  max-height: min(360px, 50vh);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid #e3e5ec;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow:
+    0 14px 38px rgba(34, 39, 57, 0.16),
+    0 2px 6px rgba(34, 39, 57, 0.06);
+}
+
+.agent-project-picker.is-compact .agent-project-menu {
+  right: auto;
+  bottom: calc(100% + 8px);
+  top: auto;
+}
+
+.agent-project-menu-label,
+.agent-project-menu-footnote {
+  margin: 0;
+  padding: 6px 8px;
+  color: #8b93a5;
+  font-size: 11px;
+}
+
+.agent-project-menu-footnote {
+  border-top: 1px solid #eef0f5;
+  margin-top: 4px;
+  padding-top: 8px;
+}
+
+.agent-project-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  padding: 8px;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-project-option:hover,
+.agent-project-option.is-selected {
+  background: #f4f1ff;
+}
+
+.agent-project-option-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 1px;
+}
+
+.agent-project-option-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.agent-project-option-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #6d7588;
+  font-size: 11px;
+  font-weight: 450;
+  max-width: 100%;
+}
+
+.agent-project-option > svg {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: #6556cf;
+}
+
+.agent-composer-context {
+  width: min(850px, 100%);
+  margin: 0 auto 8px;
+  display: flex;
+  align-items: center;
+}
+
+.agent-session-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  color: #6d7588;
+  font-size: 10.5px;
+  font-weight: 520;
+  line-height: 1.2;
+}
+
+.agent-session-project small {
+  color: var(--agent-purple);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.agent-chat-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  color: #6d7588;
+  font-size: 10.5px;
+  font-weight: 520;
+  line-height: 1.2;
+}
+
+.agent-session-project svg,
+.agent-chat-project svg {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+  color: #7b70c8;
+}
+
+.agent-session-project span,
+.agent-chat-project span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-chat-title .agent-chat-project {
+  margin-top: 1px;
 }
 
 .agent-conversation-loading {
@@ -2388,6 +2720,7 @@
 .agent-pending-images,
 .agent-pending-files,
 .agent-queue-panel,
+.agent-composer-context,
 .agent-composer-hint {
   width: min(850px, 100%);
   margin-right: auto;
@@ -3684,8 +4017,16 @@
   }
 
   .agent-empty-lead {
-    margin-bottom: 20px;
+    margin-bottom: 16px;
     font-size: 11px;
+  }
+
+  .agent-project-picker.is-hero {
+    width: 100%;
+  }
+
+  .agent-composer-context {
+    margin-bottom: 8px;
   }
 
   .agent-message-column {

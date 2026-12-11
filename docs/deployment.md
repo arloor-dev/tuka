@@ -66,18 +66,18 @@ flowchart LR
 
 ### 3.2 Web 端（`web/`）
 
-在 WSL Debian 原生文件系统同步 `web/` 后执行 [`web/deploy.sh`](../web/deploy.sh)：
+在开发机执行 [`web/deploy.sh`](../web/deploy.sh)。脚本会先本机 `npm ci` / `npm run build`，再安装 linux/amd64 musl 的 production `node_modules`，最后把产物 `COPY` 进 runtime 镜像（生产机不再编译）：
 
 ```bash
-BUILD_DIR="$HOME/build/tuka-web"
-rm -rf "$BUILD_DIR" && mkdir -p "$BUILD_DIR"
-tar -C /mnt/c/Users/arloor/tuka/web --exclude=node_modules --exclude=build --exclude=.react-router -cf - . | tar -C "$BUILD_DIR" -xf -
-"$BUILD_DIR/deploy.sh"
+./web/deploy.sh
 ```
+
+本机没有 Docker 时，脚本把已编译产物拷到 `root@ttl.arloor.com` 后只 `docker build` runtime Dockerfile、`docker push`，再更新 Compose。
 
 - 镜像：`docker.io/arloor/app:tuka-web`
 - 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull web && docker compose -f /opt/stock-stack/compose.yaml up -d web"`
 - 验收：`curl -fsSI https://tuke.arloor.com/tuka.svg` 与访问 `https://tuke.arloor.com/login`。
+- 生产路径不得再使用带 `npm ci` / `npm run build` 的多阶段 Dockerfile。
 
 ### 3.3 Android BFF（`android-bff/`）
 

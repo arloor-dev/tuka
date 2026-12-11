@@ -1,6 +1,8 @@
 package com.anonymous.stocknative.nativeapp.feature.agent
 
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
+import com.anonymous.stocknative.nativeapp.core.agent.DEFAULT_PROJECT_NAME
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,5 +36,28 @@ class AgentModelUiStateTest {
 
         assertFalse(state.showModelDropdown)
         assertFalse(state.modelSelectorEnabled)
+    }
+
+    @Test
+    fun `new conversation can edit project while existing conversation is locked`() {
+        val draft = AgentUiState(modelSettingsInitialized = true, selectedProjectId = "p1")
+        assertTrue(draft.projectEditable)
+        assertEquals("p1", draft.composerProjectId)
+
+        val existing = AgentUiState(
+            events = listOf(AgentEvent()),
+            sessions = listOf(
+                com.anonymous.stocknative.nativeapp.core.agent.ChatSession(
+                    id = "s1",
+                    title = "对话",
+                    projectId = "p2",
+                ),
+            ),
+            activeSessionId = "s1",
+            selectedProjectId = "p1",
+        )
+        assertFalse(existing.projectEditable)
+        assertEquals("p2", existing.composerProjectId)
+        assertEquals(DEFAULT_PROJECT_NAME, AgentUiState().composerProjectId.ifBlank { DEFAULT_PROJECT_NAME })
     }
 }

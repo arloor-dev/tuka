@@ -49,6 +49,7 @@ import {
   CubeTransparentIcon,
   DocumentMagnifyingGlassIcon,
   ExclamationTriangleIcon,
+  FolderIcon,
   GlobeAltIcon,
   MagnifyingGlassIcon,
   MinusIcon,
@@ -74,6 +75,7 @@ import { AskUserCard } from "~/components/agent/AskUserCard";
 import { SubagentDetailSidebar } from "~/components/agent/SubagentDetailSidebar";
 import { TukaAssetImage } from "~/components/agent/TukaAssetImage";
 import { TukaTargetManagerModal } from "~/components/agent/TukaTargetManagerModal";
+import { AgentProjectPicker } from "~/components/agent/ProjectPicker";
 import {
   recordSubagentProgressStep,
   subagentProgressKey,
@@ -128,6 +130,10 @@ import {
   useTukaTargets,
   type TukaTarget,
 } from "~/lib/tuka-targets";
+import {
+  readStoredProjectId,
+  writeStoredProjectId,
+} from "~/lib/tuka-projects";
 import { getAuthenticatedAgentUserId } from "~/lib/tuke-agent.server";
 import "./agent.css";
 
@@ -195,9 +201,12 @@ import {
   emptyConversationView,
   extractRunEventsDetail,
   extractSessionDetail,
+  extractProjects,
+  projectDisplayName,
   normalizeEarlyToolResult,
   type EarlyToolResult,
   type SessionDetail,
+  type TukaProject,
   extractSessionPage,
   firstString,
   formatAgentError,
@@ -362,6 +371,12 @@ export default function AgentPage() {
   const [selectedModel, setSelectedModel] = useState<AgentModel>("deepseek");
   const selectedModelRef = useRef(selectedModel);
   selectedModelRef.current = selectedModel;
+  const [projects, setProjects] = useState<TukaProject[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState(() =>
+    readStoredProjectId(targetState.activeTarget.id),
+  );
+  const selectedProjectIdRef = useRef(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [sessionsLoadingMore, setSessionsLoadingMore] = useState(false);
   const [sessionsHasMore, setSessionsHasMore] = useState(false);
@@ -459,6 +474,8 @@ export default function AgentPage() {
   const sessionsLoadedEpochRef = useRef(-1);
   const modelsLoadedEpochRef = useRef(-1);
   const modelsAbortRef = useRef<AbortController | null>(null);
+  const projectsAbortRef = useRef<AbortController | null>(null);
+  const projectsLoadedEpochRef = useRef(-1);
   const targetProbeAbortRef = useRef<AbortController | null>(null);
   const healthRetryTimerRef = useRef<number | null>(null);
   const targetConnectStartedAtRef = useRef<number>(0);
@@ -530,6 +547,10 @@ export default function AgentPage() {
   const composerModel = activeSession?.model || selectedModel;
   const composerModelRef = useRef(composerModel);
   composerModelRef.current = composerModel;
+  const composerProjectId = activeSession
+    ? activeSession.projectId || ""
+    : selectedProjectId;
+  const projectEditable = modelEditable;
 
   const applyComposerModel = useCallback(
     (model: AgentModel) => {
@@ -570,6 +591,17 @@ export default function AgentPage() {
       }
     },
     [applyComposerModel],
+  );
+
+  const applySelectedProject = useCallback(
+    (projectId: string, options?: { persist?: boolean }) => {
+      const next = projectId.trim();
+      setSelectedProjectId(next);
+      if (options?.persist !== false) {
+        writeStoredProjectId(activeTargetRef.current.id, next);
+      }
+    },
+    [],
   );
 
   const refreshModels = useCallback(
@@ -670,6 +702,55 @@ export default function AgentPage() {
       }
     },
     [applyDefaultModelSync],
+  );
+
+  const refreshProjects = useCallback(
+    async (target: TukaTarget, epoch: number) => {
+      projectsAbortRef.current?.abort();
+      const controller = new AbortController();
+      projectsAbortRef.current = controller;
+      try {
+        const response = await tukaFetch(target, "projects", {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+        });
+        if (
+          controller.signal.aborted ||
+          targetEpochRef.current !== epoch
+        ) {
+          return;
+        }
+        if (!response.ok) {
+          setProjects([]);
+          return;
+        }
+        const nextProjects = extractProjects(await response.json());
+        projectsLoadedEpochRef.current = epoch;
+        setProjects(nextProjects);
+        const stored = readStoredProjectId(target.id);
+        const validStored =
+          !stored || nextProjects.some((project) => project.id === stored);
+        if (modelEditableRef.current) {
+          applySelectedProject(validStored ? stored : "", { persist: validStored });
+        }
+      } catch (error) {
+        if (
+          !isAbortError(error) &&
+          !controller.signal.aborted &&
+          targetEpochRef.current === epoch
+        ) {
+          setProjects([]);
+        }
+      } finally {
+        if (projectsAbortRef.current === controller) {
+          projectsAbortRef.current = null;
+        }
+      }
+    },
+    [applySelectedProject],
   );
 
   useEffect(() => {
@@ -1243,6 +1324,7 @@ export default function AgentPage() {
         }
         sessionListAbortRef.current?.abort();
         modelsAbortRef.current?.abort();
+        projectsAbortRef.current?.abort();
         clearSessionRetryTimer();
         setSessionsLoading(false);
         setSidebarError(null);
@@ -1259,6 +1341,7 @@ export default function AgentPage() {
       if (entry.status === "offline") {
         sessionListAbortRef.current?.abort();
         modelsAbortRef.current?.abort();
+        projectsAbortRef.current?.abort();
         clearSessionRetryTimer();
         clearHealthRetryTimer();
         setSessionsLoading(false);
@@ -1290,6 +1373,9 @@ export default function AgentPage() {
       if (modelsLoadedEpochRef.current !== epoch || wasOffline) {
         void refreshModels(target, epoch);
       }
+      if (projectsLoadedEpochRef.current !== epoch || wasOffline) {
+        void refreshProjects(target, epoch);
+      }
 
       const needsSessionLoad =
         sessionsLoadedEpochRef.current !== epoch ||
@@ -1310,6 +1396,7 @@ export default function AgentPage() {
       clearSessionRetryTimer,
       loadSessions,
       refreshModels,
+      refreshProjects,
       refreshPendingQuestions,
     ],
   );
@@ -1413,12 +1500,15 @@ export default function AgentPage() {
     lastAppliedHealthRef.current = null;
     sessionsLoadedEpochRef.current = -1;
     modelsLoadedEpochRef.current = -1;
+    projectsLoadedEpochRef.current = -1;
     clearSessionRetryTimer();
     clearHealthRetryTimer();
     sessionListAbortRef.current?.abort();
     sessionListAbortRef.current = null;
     modelsAbortRef.current?.abort();
     modelsAbortRef.current = null;
+    projectsAbortRef.current?.abort();
+    projectsAbortRef.current = null;
     targetProbeAbortRef.current?.abort();
     targetProbeAbortRef.current = null;
 
@@ -1455,6 +1545,8 @@ export default function AgentPage() {
       setRunningSessionIds(new Set());
       setEarlyToolResultsBySession(new Map());
       setCapabilities(null);
+      setProjects([]);
+      applySelectedProject(readStoredProjectId(activeTarget.id), { persist: false });
       updatePendingQuestion(null);
       setQuestionError(null);
       setPendingImages([]);
@@ -2639,6 +2731,9 @@ export default function AgentPage() {
         }
         const detail = extractSessionDetail(payload);
         updateEarlyToolResults(sessionId, detail.running ? detail.earlyToolResults : null);
+        if (detail.session) {
+          applySelectedProject(detail.session.projectId || "");
+        }
         if (activeSessionIdRef.current === sessionId) {
           updatePendingQuestion(detail.pendingQuestion);
           setQuestionError(null);
@@ -2703,6 +2798,7 @@ export default function AgentPage() {
     },
     [
       applyActiveView,
+      applySelectedProject,
       persistActiveConversationScroll,
       queueConversationScroll,
       recoverConversation,
@@ -2781,6 +2877,10 @@ export default function AgentPage() {
             title,
             updatedAt: new Date().toISOString(),
             model: model || existing?.model,
+            projectId:
+              existing?.projectId ||
+              selectedProjectIdRef.current ||
+              undefined,
           };
           return [
             nextSession,
@@ -3390,7 +3490,14 @@ export default function AgentPage() {
       };
       const sessionId = sessionIdFromKey(key);
       const serializedPayload = JSON.stringify({
-        ...(sessionId ? { sessionId } : { model: composerModel }),
+        ...(sessionId
+          ? { sessionId }
+          : {
+              model: composerModel,
+              ...(selectedProjectIdRef.current
+                ? { projectId: selectedProjectIdRef.current }
+                : {}),
+            }),
         message,
         ...(images.length > 0
           ? {
@@ -4124,7 +4231,10 @@ export default function AgentPage() {
                         <button
                           type="button"
                           className="agent-session-main"
-                          onClick={() => navigate(sessionPath(session.id))}
+                          onClick={() => {
+                            applySelectedProject(session.projectId || "");
+                            navigate(sessionPath(session.id));
+                          }}
                         >
                           {session.starred ? (
                             <StarSolidIcon aria-hidden="true" />
@@ -4140,9 +4250,15 @@ export default function AgentPage() {
                                 </span>
                               ) : null}
                             </span>
-                            {runningSessionIds.has(session.id) && (
-                              <small>正在生成…</small>
-                            )}
+                            <span className="agent-session-project">
+                              <FolderIcon aria-hidden="true" />
+                              <span>
+                                {projectDisplayName(projects, session.projectId)}
+                              </span>
+                              {runningSessionIds.has(session.id) ? (
+                                <small>正在生成…</small>
+                              ) : null}
+                            </span>
                           </span>
                           <time>{formatSessionTime(session.updatedAt)}</time>
                         </button>
@@ -4261,7 +4377,17 @@ export default function AgentPage() {
                 ) : null}
                 <strong>{activeSession?.title || EMPTY_SESSION_TITLE}</strong>
               </span>
-              <span className="agent-chat-status">
+              <span className="agent-chat-meta">
+                <span className="agent-chat-project">
+                  <FolderIcon aria-hidden="true" />
+                  <span>
+                    {projectDisplayName(
+                      projects,
+                      activeSession ? activeSession.projectId : selectedProjectId,
+                    )}
+                  </span>
+                </span>
+                <span className="agent-chat-status">
                 <span
                   className={`agent-online-dot ${
                     targetStatus === "offline" || targetStatus === "auth_error"
@@ -4283,6 +4409,7 @@ export default function AgentPage() {
                       : running
                         ? "正在处理你的请求"
                         : "随时可以开始"}
+              </span>
               </span>
             </div>
             {activeSessionId && capabilities?.features?.share && (
@@ -4453,6 +4580,13 @@ export default function AgentPage() {
                 <p className="agent-empty-lead">
                   我可以思考复杂问题、搜索实时信息、阅读网页，并将结果整理成清晰的答案。
                 </p>
+                <AgentProjectPicker
+                  projects={projects}
+                  selectedProjectId={composerProjectId}
+                  locked={!projectEditable}
+                  variant="hero"
+                  onSelect={applySelectedProject}
+                />
               </section>
             ) : (
               <div className="agent-message-column">
@@ -4524,7 +4658,7 @@ export default function AgentPage() {
               if (
                 target instanceof Element &&
                 target.closest(
-                  "button, input, select, .agent-model-select, .agent-queue-panel"
+                  "button, input, select, .agent-model-select, .agent-project-picker, .agent-queue-panel"
                 )
               ) {
                 return;
@@ -4734,6 +4868,17 @@ export default function AgentPage() {
                     );
                   })}
                 </ol>
+              </div>
+            )}
+            {(activeSessionId || events.length > 0) && (
+              <div className="agent-composer-context">
+                <AgentProjectPicker
+                  projects={projects}
+                  selectedProjectId={composerProjectId}
+                  locked={!projectEditable}
+                  variant="compact"
+                  onSelect={applySelectedProject}
+                />
               </div>
             )}
             <form
