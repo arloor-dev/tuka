@@ -252,6 +252,45 @@ test('trusted handover click unblocks input before notifying the extension', () 
   assert.equal(requests, 1);
 });
 
+test('handover overlay is excluded from accessibility snapshots and avoids stealing focus', () => {
+  const page = overlayPage();
+  assert.equal(page.host.getAttribute('aria-hidden'), 'true');
+  assert.equal(page.root.getAttribute('aria-hidden'), 'true');
+  assert.equal(page.capsule.getAttribute('aria-hidden'), 'true');
+  assert.equal(page.button.getAttribute('aria-hidden'), 'true');
+  assert.equal(page.button.tabIndex, -1);
+  assert.equal(page.fire('mousedown', { isTrusted: true, fromButton: true }).prevented, true);
+  assert.equal(page.fire('mousedown', { isTrusted: false, fromButton: true }).prevented, false);
+});
+
+test('agent CDP input bypass disables handover hit-testing and ignores clicks on handover button', () => {
+  const page = overlayPage();
+  page.overlay.setInputShield(true);
+  let requests = 0;
+  page.onHandover(() => { requests++; });
+
+  page.overlay.setInputBypass(true);
+  assert.equal(page.root.classes.has('is-input-bypass'), true);
+  assert.equal(page.button.style['pointer-events'], 'none');
+  page.fire('click', { isTrusted: true, fromButton: true });
+  assert.equal(requests, 0);
+  assert.equal(page.button.disabled, undefined);
+
+  // Restored on explicit release and on TTL expiry.
+  page.overlay.setInputBypass(false);
+  assert.equal(page.root.classes.has('is-input-bypass'), false);
+  assert.equal(page.button.style['pointer-events'], undefined);
+
+  page.overlay.setInputBypass(true);
+  page.advance(1500);
+  assert.equal(page.root.classes.has('is-input-bypass'), false);
+  assert.equal(page.button.style['pointer-events'], undefined);
+
+  // A subsequent real human click still triggers takeover normally.
+  page.fire('click', { isTrusted: true, fromButton: true });
+  assert.equal(requests, 1);
+});
+
 test('preview is visual only and cursor preference is independent of handover and screenshots', () => {
   const page = overlayPage();
   assert.equal(page.overlay.runDemo(), true);

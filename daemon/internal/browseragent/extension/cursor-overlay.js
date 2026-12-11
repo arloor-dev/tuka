@@ -57,6 +57,7 @@
 
   const host = document.createElement("div");
   host.setAttribute(HOST_ATTR, "1");
+  host.setAttribute("aria-hidden", "true");
   host.style.cssText = [
     "all: initial",
     "position: fixed",
@@ -408,6 +409,10 @@
       cursor: default;
     }
 
+    .tuka-root.is-input-bypass .tuka-handover-button {
+      pointer-events: none;
+    }
+
     @media (prefers-reduced-motion: reduce) {
       .tuka-frame, .tuka-dot {
         animation: none !important;
@@ -420,6 +425,7 @@
 
   const root = document.createElement("div");
   root.className = "tuka-root";
+  root.setAttribute("aria-hidden", "true");
 
   const frame = document.createElement("div");
   frame.className = "tuka-frame";
@@ -491,6 +497,7 @@
 
   const handover = document.createElement("div");
   handover.className = "tuka-handover";
+  handover.setAttribute("aria-hidden", "true");
   handover.hidden = true;
   const handoverDot = document.createElement("span");
   handoverDot.className = "tuka-dot";
@@ -500,6 +507,8 @@
   const handoverButton = document.createElement("button");
   handoverButton.className = "tuka-handover-button";
   handoverButton.type = "button";
+  handoverButton.tabIndex = -1;
+  handoverButton.setAttribute("aria-hidden", "true");
   handoverButton.textContent = "我要接管";
   handover.appendChild(handoverDot);
   handover.appendChild(handoverStatus);
@@ -564,12 +573,24 @@
   function setInputBypass(active) {
     clearTimeout(inputBypassTimer);
     inputBypass = Boolean(active);
+    root.classList.toggle("is-input-bypass", inputBypass);
+    if (inputBypass) {
+      handoverButton.style.setProperty("pointer-events", "none", "important");
+    } else {
+      handoverButton.style.removeProperty("pointer-events");
+    }
     inputBypassTimer = inputBypass ? setTimeout(() => setInputBypass(false), INPUT_BYPASS_TTL_MS) : null;
     return true;
   }
 
+  handoverButton.addEventListener("mousedown", (event) => {
+    if (event.isTrusted) {
+      event.preventDefault();
+    }
+  });
+
   handoverButton.addEventListener("click", (event) => {
-    if (!event.isTrusted || !inputShield || handoverPending) return;
+    if (!event.isTrusted || !inputShield || inputBypass || handoverPending) return;
     event.stopPropagation();
     handoverPending = true;
     setInputShield(false);
