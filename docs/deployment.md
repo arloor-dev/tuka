@@ -127,7 +127,7 @@ macOS、Windows 与 Android 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml)
 
 | 平台 | Git 标签 | 如何发布 |
 | --- | --- | --- |
-| macOS | `vX.Y.Z+macos`（兼容旧 `macos-vX.Y.Z`） | 推送标签触发 GitHub Actions；当前临时跑在本机 self-hosted runner（`local-macos`） |
+| macOS | `vX.Y.Z+macos`（兼容旧 `macos-vX.Y.Z`） | 仅在 macOS 本机执行 `npm run release:macos`，不使用 GitHub Actions |
 | Windows | `vX.Y.Z+windows`（兼容旧 `Windows-vX.Y.Z`） | 仅在 Windows 本机手动执行，不使用 GitHub Actions |
 | Android | `vX.Y.Z+android.code.N`（兼容旧 `vX.Y.Z+code.N`） | `npm run release:apk`；升级检查用 `versionCode` |
 
@@ -172,28 +172,30 @@ npm run release:windows -- --dry-run
 4. 版本有变化时提交 `chore(windows): release vX.Y.Z+windows`，创建 annotated tag 并推送到 `origin`；
 5. 调用 `gh release create` 上传安装包。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；带 `-` 的版本号标记为 prerelease。
 
-#### macOS GitHub Actions 自动发布（临时启用，本机 self-hosted）
+#### macOS 本地发布（不使用 GitHub Actions）
 
-发布工作流为 [`.github/workflows/release-macos.yml`](../.github/workflows/release-macos.yml)，`runs-on` 当前为 `[self-hosted, local-macos]`。推送 `v*+macos`（及旧 `macos-v*`）标签或在 Actions 页面手动运行前，需要本机已注册并在线的 GitHub Actions runner。
-
-在仓库根目录执行：
+在 macOS 上、仓库根目录执行。需要工作区干净、`gh auth status` 已登录，且本机登录钥匙串中已有签名证书（默认 `Tuka Local Code Signing`，由 `scripts/bundle-macos.sh` 自动维护并校验固定指纹）。原 Actions 工作流已停用为 [`.github/workflows/release-macos.yml.disabled`](../.github/workflows/release-macos.yml.disabled)，推送 `v*+macos` 标签不会触发 GitHub Actions。
 
 ```bash
-# 首次发布（直接基于 desktop/Cargo.toml 当前版本打 v<version>+macos 并推送触发 CI）
+# 给当前 desktop/Cargo.toml 版本补打 macOS 标签并本地打包发布
 npm run release:macos
 
-# 后续迭代：先给还没发布的平台补发当前版本，再 bump 共享版本号
+# 共享版本号往后推一档，本地打包签名并发布 macOS GitHub Release
 npm run release:macos -- --bump patch   # 或 minor / major
 
-# 演练检查，不修改文件或推送
+# 附带自定义更新说明（可选 --notes 或 --notes-file）
+npm run release:macos -- --bump patch --notes "- 优化设置页交互"
+
+# 演练检查，不修改文件、不打包、不推送
 npm run release:macos -- --dry-run
 ```
 
-也可直接在 GitHub Actions 页面手动触发 `Release macOS`（`workflow_dispatch`），默认仅构建并上传 Actions Artifact，勾选 `publish_release` 才会创建/更新 GitHub Release。可选填写 `release_notes`（Markdown），或预先设置仓库变量 `MACOS_RELEASE_NOTES`；自定义说明会插在安装包介绍之后、SHA-256 之前。
+脚本 [`scripts/release-macos.mjs`](../scripts/release-macos.mjs) 会依次：
 
-可选 GitHub Repository Secrets（当前 self-hosted 发版**不再使用 P12**，直接用本机登录钥匙串里的 `Tuka Local Code Signing`，无需解锁独立钥匙串）：
-- `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD`：仅在使用 `Developer ID Application` 证书时自动执行 Apple Notarization 与 `stapler`。
-- 旧的 `MACOS_SIGN_P12_BASE64` / `MACOS_SIGN_P12_PASSWORD` 已不再读取，可从仓库 Secrets 里删掉。
+1. 读取 `desktop/Cargo.toml` 的 `[package].version`；只有 `--bump` 或 `--version` 才在构建前同步更新 `desktop/Cargo.toml` 与 `desktop/Cargo.lock`（失败自动回滚）；
+2. 调用 [`scripts/bundle-macos.sh`](../scripts/bundle-macos.sh) 构建并签名 `dist/Tuka.app`，打包输出 `dist/release/Tuka-vX.Y.Z-macos-<arch>.dmg`、`dist/release/Tuka-vX.Y.Z-macos-<arch>.zip`，并写入 `dist/release/SHA256SUMS.txt`；
+3. 版本有变化时提交 `chore(macos): release vX.Y.Z+macos`，创建 annotated tag 并推送到 `origin`；
+4. 调用 `gh release create` 上传 `.dmg`、`.zip` 与 `SHA256SUMS.txt`。Release 使用 `--latest=false`，避免顶掉 Android 的最新版本标记；带 `-` 的版本号标记为 prerelease。
 
 ---
 
