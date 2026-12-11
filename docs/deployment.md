@@ -72,7 +72,7 @@ flowchart LR
 ./web/deploy.sh
 ```
 
-本机没有 Docker 时，脚本把已编译产物拷到 `root@ttl.arloor.com` 后只 `docker build` runtime Dockerfile、`docker push`，再更新 Compose。
+本机没有 Docker 时，脚本把已编译产物拷到 `root@ttl.arloor.com` 后只 `docker build` runtime Dockerfile（基于已有 `tuka-web` 镜像 `COPY` 产物，不拉 compiler 层），再 `compose up --force-recreate`。不在生产机 `docker pull` 覆盖刚构建的本地镜像。
 
 - 镜像：`docker.io/arloor/app:tuka-web`
 - 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull web && docker compose -f /opt/stock-stack/compose.yaml up -d web"`

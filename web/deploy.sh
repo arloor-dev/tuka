@@ -22,6 +22,7 @@ mkdir -p "$STAGE_DIR"
 cp package.json package-lock.json Dockerfile "$STAGE_DIR/"
 cp -a build "$STAGE_DIR/build"
 npm ci --omit=dev --os=linux --cpu=x64 --libc=musl --prefix "$STAGE_DIR"
+find "$STAGE_DIR" -name '._*' -delete
 
 if command -v docker >/dev/null 2>&1; then
   if ! docker buildx inspect "$BUILDER" >/dev/null 2>&1; then
@@ -38,19 +39,21 @@ if command -v docker >/dev/null 2>&1; then
   docker buildx build "$STAGE_DIR" \
     --builder "$BUILDER" \
     --file "$STAGE_DIR/Dockerfile" \
-    --pull \
     --platform linux/amd64 \
     --tag "$IMAGE" \
     --network host \
     --build-arg "HTTP_PROXY=${HTTP_PROXY:-}" \
     --build-arg "HTTPS_PROXY=${HTTPS_PROXY:-${HTTP_PROXY:-}}" \
     --build-arg "NO_PROXY=${NO_PROXY:-localhost}" \
-    --push
+    --load
+
+  docker save "$IMAGE" | ssh "$REMOTE" "docker load"
 else
   echo "[deploy] no local docker; copying prebuilt artifacts to $REMOTE"
   ssh "$REMOTE" "rm -rf '$REMOTE_STAGE' && mkdir -p '$REMOTE_STAGE'"
-  tar -C "$STAGE_DIR" -cf - . | ssh "$REMOTE" "tar -C '$REMOTE_STAGE' -xf -"
-  ssh "$REMOTE" "docker build --pull --network host --tag '$IMAGE' '$REMOTE_STAGE' && docker push '$IMAGE' && rm -rf '$REMOTE_STAGE'"
+  COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" --exclude='._*' -cf - . \
+    | ssh "$REMOTE" "tar -C '$REMOTE_STAGE' --warning=no-unknown-keyword -xf - && find '$REMOTE_STAGE' -name '._*' -delete"
+  ssh "$REMOTE" "docker build --network host --tag '$IMAGE' '$REMOTE_STAGE' && rm -rf '$REMOTE_STAGE'"
 fi
 
-ssh "$REMOTE" "docker compose -f '$COMPOSE_FILE' pull '$COMPOSE_SERVICE' && docker compose -f '$COMPOSE_FILE' up -d '$COMPOSE_SERVICE'"
+ssh "$REMOTE" "docker compose -f '$COMPOSE_FILE' up -d --force-recreate --no-deps '$COMPOSE_SERVICE'"
