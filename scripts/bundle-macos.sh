@@ -407,16 +407,10 @@ if [ -n "$OUTPUT_DMG" ]; then
   mkdir -p "$(dirname "$OUTPUT_DMG")"
   rm -f "$OUTPUT_DMG"
   echo "Creating DMG image: $OUTPUT_DMG"
-  DMG_STAGE="$(mktemp -d)"
-  ditto "$APP_DIR" "$DMG_STAGE/$APP_NAME"
-  ln -s /Applications "$DMG_STAGE/Applications"
-  hdiutil create \
-    -volname "Tuka $APP_VERSION" \
-    -srcfolder "$DMG_STAGE" \
-    -ov \
-    -format UDZO \
-    "$OUTPUT_DMG"
-  rm -rf "$DMG_STAGE"
+  python3 "$ROOT_DIR/scripts/create-macos-dmg.py" \
+    --app "$APP_DIR" \
+    --volname "Tuka $APP_VERSION" \
+    --output "$OUTPUT_DMG"
   if [ "$HARDENED_RUNTIME" -eq 1 ]; then
     codesign "${CODESIGN_ARGS[@]}" "$OUTPUT_DMG"
   fi
