@@ -85,6 +85,115 @@ func TestNavigationFilteringAndPinnedPagination(t *testing.T) {
 	}
 }
 
+func TestPinnedFilteringPaginationAndExplicitUnread(t *testing.T) {
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(`PRAGMA foreign_keys=ON;CREATE TABLE sessions(app_name TEXT,user_id TEXT,id TEXT,state TEXT,update_time TIMESTAMP,PRIMARY KEY(app_name,user_id,id));CREATE TABLE events(app_name TEXT,user_id TEXT,session_id TEXT);`); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)
+	for index, id := range []string{"plain-new", "pinned-new", "plain-old", "pinned-old"} {
+		at := base.Add(time.Duration(4-index) * time.Minute)
+		if _, err := db.Exec(`INSERT INTO sessions VALUES('app','me',?,'{}',?)`, id, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	yes, no := true, false
+	for _, id := range []string{"pinned-new", "pinned-old"} {
+		if err := store.UpdateNavigation(ctx, "app", "me", id, NavigationPatch{Pinned: &yes}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for pinned, want := range map[bool][]string{
+		true:  {"pinned-new", "pinned-old"},
+		false: {"plain-new", "plain-old"},
+	} {
+		filter := pinned
+		query := Query{
+			AppName: "app", UserID: "me", Limit: 1,
+			Navigation: &NavigationFilter{Pinned: &filter},
+		}
+		var got []string
+		for {
+			page, err := store.List(ctx, query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range page.Items {
+				got = append(got, item.ID)
+			}
+			if !page.HasMore {
+				break
+			}
+			last := page.Items[len(page.Items)-1]
+			query.After = &Cursor{Pinned: last.Pinned, UpdatedAt: last.UpdatedAt, ID: last.ID}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("pinned=%v: got %v, want %v", pinned, got, want)
+		}
+	}
+
+	readAt := base.Add(4 * time.Minute)
+	if err := store.UpdateNavigation(ctx, "app", "me", "plain-new", NavigationPatch{ReadThrough: &readAt}); err != nil {
+		t.Fatal(err)
+	}
+	assertUnread := func(want bool) {
+		t.Helper()
+		page, err := store.List(ctx, Query{
+			AppName: "app", UserID: "me", Limit: 10,
+			Navigation: &NavigationFilter{UnreadOnly: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := slices.ContainsFunc(page.Items, func(item Item) bool { return item.ID == "plain-new" })
+		if got != want {
+			t.Fatalf("plain-new unread presence = %v, want %v; page=%+v", got, want, page)
+		}
+	}
+	assertUnread(false)
+	if err := store.UpdateNavigation(ctx, "app", "me", "plain-new", NavigationPatch{Unread: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	assertUnread(true)
+	if err := store.UpdateNavigation(ctx, "app", "me", "plain-new", NavigationPatch{Unread: &no}); err != nil {
+		t.Fatal(err)
+	}
+	assertUnread(false)
+
+	var before int64
+	if err := db.QueryRow(`SELECT read_ms FROM session_navigation WHERE id='plain-new'`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateNavigation(ctx, "app", "me", "plain-new", NavigationPatch{Pinned: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateNavigation(ctx, "app", "me", "plain-new", NavigationPatch{Archived: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	var after int64
+	if err := db.QueryRow(`SELECT read_ms FROM session_navigation WHERE id='plain-new'`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if before != after {
+		t.Fatalf("read_ms changed on navigation-only update: %d -> %d", before, after)
+	}
+	if err := store.UpdateNavigation(ctx, "app", "me", "plain-new", NavigationPatch{Unread: &yes, ReadThrough: &readAt}); err == nil {
+		t.Fatal("expected unread/readThrough conflict")
+	}
+}
+
 func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 	db, err := sql.Open(sqlite.DriverName, "file:source-catalog?mode=memory&cache=shared")
 	if err != nil {

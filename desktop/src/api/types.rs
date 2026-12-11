@@ -22,6 +22,8 @@ pub struct ModelInfo {
 
 pub const TASK_PREVIEW_LIMIT: usize = 8;
 pub const PROJECT_TASK_PREVIEW_LIMIT: usize = 6;
+pub const FLAT_TASK_PREVIEW_LIMIT: usize = 20;
+pub const GROUPED_GLOBAL_PREVIEW_LIMIT: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

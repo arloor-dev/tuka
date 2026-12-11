@@ -1,4 +1,4 @@
-use crate::api::client::{ApiClient, MAX_MEDIA_BYTES, SessionHttpTiming};
+use crate::api::client::{ApiClient, MAX_MEDIA_BYTES, SessionHttpTiming, SessionListQuery};
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
 use crate::macos_permissions::{self, MacOsPermissionStatus};
@@ -14,8 +14,8 @@ use crate::ui::a11y::{
 use crate::ui::chat_view::{
     ChatEmptyStateContext, ChatTimelineCallbacks, ReplyUsage, SubagentCompactionStatus,
     SubagentLiveStats, TimelinePlanCache, abbreviate_home, format_short_url,
-    normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench, render_usage_inline,
-    split_filename_dir, toggle_activity_override,
+    normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench,
+    render_usage_inline, split_filename_dir, toggle_activity_override,
 };
 use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
@@ -33,12 +33,17 @@ use crate::ui::image_viewer::{
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
 use crate::ui::model_icons::{model_display_name, model_logo_icon};
 use crate::ui::preferences::{
-    DesktopPreferences, UI_SCALE_PRESETS, UiTextSmoothing, normalize_ui_scale_pct,
+    DesktopPreferences, ProjectSortOrder, SidebarGroupBy, UI_SCALE_PRESETS, UiTextSmoothing,
+    normalize_ui_scale_pct,
 };
 use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
 use crate::ui::selectable_text::{begin_render_frame, selectable_text};
 use crate::ui::settings_view::*;
+use crate::ui::sidebar_model::{
+    self, TaskFilter, TaskListScope, main_list_pinned_filter, parse_rfc3339_unix_secs,
+};
+use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
 use crate::updater::{
     UpdateManager, UpdatePhase, UpdateReleaseInfo, UpdateSettings, UpdateSnapshot,
@@ -59,7 +64,6 @@ use gpui_component::input::{
 };
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
-use crate::ui::spinner::Spinner;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme, Disableable as _, Icon, Side, Sizable as _, StyledExt, ThemeMode, WindowExt as _,
@@ -67,7 +71,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -117,13 +121,6 @@ enum InspectorTab {
     Touched,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TaskFilter {
-    Active,
-    Unread,
-    Archived,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct PendingAttachment {
     media: MediaObject,
@@ -154,6 +151,7 @@ pub struct WindowReopenState {
 enum BannerAction {
     ApproveFeishu(String),
     Reply(String),
+    Unarchive(String),
 }
 
 #[derive(Clone)]
@@ -222,9 +220,12 @@ pub struct TukaApp {
     default_model: String,
     default_model_draft: Option<String>,
     selected_model: String,
-    task_lists: HashMap<Option<String>, TaskList>,
+    task_lists: HashMap<TaskListScope, TaskList>,
     deleting_sessions: HashSet<String>,
     running_sessions: HashSet<String>,
+    active_session_cache: HashMap<String, SessionListItem>,
+    active_meta_inflight: HashSet<String>,
+    archived_active_sessions: HashSet<String>,
     cancelling_sessions: HashSet<String>,
     browser_bridge_connected: Option<bool>,
     browser_bridge_status_unavailable: bool,
@@ -236,7 +237,13 @@ pub struct TukaApp {
     question_focus: FocusHandle,
     active_question_focus: Option<String>,
     task_filter: TaskFilter,
-    merge_projects: bool,
+    sidebar_group_by: SidebarGroupBy,
+    sidebar_project_sort: ProjectSortOrder,
+    sidebar_show_pinned_section: bool,
+    sidebar_float_active_tasks: bool,
+    sidebar_hide_empty_projects: bool,
+    collapsed_sections: BTreeSet<String>,
+    pinned_projects: BTreeSet<String>,
     pending_read: Option<String>,
     view_epoch: u64,
     run_stream_gen: u64,
@@ -276,7 +283,7 @@ pub struct TukaApp {
     // Projects, Workspace & Git inspector state
     projects: Vec<Project>,
     selected_project: String,
-    collapsed_projects: HashSet<String>,
+    collapsed_projects: BTreeSet<String>,
     agent_steps: HashMap<(String, String, String), BTreeMap<u64, AgentStepEntry>>,
     agent_usage: HashMap<(String, String, String), ReplyUsage>,
     agent_compaction: HashMap<(String, String, String), SubagentCompactionStatus>,
@@ -415,7 +422,7 @@ impl TukaApp {
             window,
             |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    this.task_lists.remove(&None);
+                    this.task_lists.remove(&TaskListScope::Search);
                     this.refresh_sessions(cx);
                 }
             },
@@ -468,11 +475,14 @@ impl TukaApp {
         let image_raw_bytes = RawBytesCache::new(RAW_URI_BYTES_BUDGET);
         let session_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
         let subagent_image_cache = TukaImageCache::new_thumbnail(image_raw_bytes.clone(), cx);
-        let viewer_image_cache = TukaImageCache::new_windowed_full_res(3, image_raw_bytes.clone(), cx);
+        let viewer_image_cache =
+            TukaImageCache::new_windowed_full_res(3, image_raw_bytes.clone(), cx);
         subs.push(cx.observe_window_bounds(window, |_, _, cx| cx.notify()));
-        subs.push(cx.observe_window_visibility(window, |this, visibility, _, cx| {
+        subs.push(
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
             this.handle_window_visibility_change(visibility.is_visible(), cx);
-        }));
+            }),
+        );
         let window_visible = window.is_visible();
         let window_visible_flag = Arc::new(AtomicBool::new(window_visible));
         let window_visible_notify = Arc::new(tokio::sync::Notify::new());
@@ -532,6 +542,9 @@ impl TukaApp {
             task_lists: HashMap::new(),
             deleting_sessions: HashSet::new(),
             running_sessions: HashSet::new(),
+            active_session_cache: HashMap::new(),
+            active_meta_inflight: HashSet::new(),
+            archived_active_sessions: HashSet::new(),
             cancelling_sessions: HashSet::new(),
             browser_bridge_connected: None,
             browser_bridge_status_unavailable: false,
@@ -543,7 +556,13 @@ impl TukaApp {
             question_focus: cx.focus_handle(),
             active_question_focus: None,
             task_filter: TaskFilter::Active,
-            merge_projects: false,
+            sidebar_group_by: preferences.sidebar_group_by,
+            sidebar_project_sort: preferences.sidebar_project_sort,
+            sidebar_show_pinned_section: preferences.sidebar_show_pinned_section,
+            sidebar_float_active_tasks: preferences.sidebar_float_active_tasks,
+            sidebar_hide_empty_projects: preferences.sidebar_hide_empty_projects,
+            collapsed_sections: preferences.sidebar_collapsed_sections.clone(),
+            pinned_projects: preferences.sidebar_pinned_projects.clone(),
             pending_read: None,
             view_epoch: 0,
             run_stream_gen: 0,
@@ -581,7 +600,7 @@ impl TukaApp {
             hidden_refresh_mgmt: false,
             projects: Vec::new(),
             selected_project: String::new(),
-            collapsed_projects: HashSet::new(),
+            collapsed_projects: preferences.sidebar_collapsed_projects.clone(),
             agent_steps: HashMap::new(),
             agent_usage: HashMap::new(),
             agent_compaction: HashMap::new(),
@@ -770,6 +789,14 @@ impl TukaApp {
         next.auto_check_updates = self.auto_check_updates;
         next.auto_download_updates = self.auto_download_updates;
         next.skipped_update_version = self.skipped_update_version.clone();
+        next.sidebar_group_by = self.sidebar_group_by;
+        next.sidebar_project_sort = self.sidebar_project_sort;
+        next.sidebar_show_pinned_section = self.sidebar_show_pinned_section;
+        next.sidebar_float_active_tasks = self.sidebar_float_active_tasks;
+        next.sidebar_hide_empty_projects = self.sidebar_hide_empty_projects;
+        next.sidebar_collapsed_projects = self.collapsed_projects.clone();
+        next.sidebar_collapsed_sections = self.collapsed_sections.clone();
+        next.sidebar_pinned_projects = self.pinned_projects.clone();
         next.capture_bounds(window.window_bounds());
         next
     }
@@ -896,6 +923,9 @@ impl TukaApp {
                     .update(cx, |s, cx| s.set_value(code, window, cx));
             }
             BannerAction::Reply(session) => self.load_session(session, cx),
+            BannerAction::Unarchive(session) => {
+                self.update_navigation(session, json!({"archived": false}), cx)
+            }
         }
         cx.notify();
     }
@@ -940,7 +970,12 @@ impl TukaApp {
         let gpui::ImageSource::Resource(resource) = source else {
             return;
         };
-        if self.thumbnail_cache(gallery_source).read(cx).peek_full_res(&resource).is_some() {
+        if self
+            .thumbnail_cache(gallery_source)
+            .read(cx)
+            .peek_full_res(&resource)
+            .is_some()
+        {
             return;
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(1200);
@@ -1006,16 +1041,21 @@ impl TukaApp {
             return;
         };
 
-        if self.thumbnail_cache(gallery_source).read(cx).peek_full_res(resource).is_some() {
+        if self
+            .thumbnail_cache(gallery_source)
+            .read(cx)
+            .peek_full_res(resource)
+            .is_some()
+        {
             self.present_image_viewer(state, cx);
             return;
         }
 
         // Ensure full-res decode is in flight (reusing any MouseDown prewarm) and subscribe to
         // its completion. If already decoded, present immediately with zero delay.
-        let wait_rx = self
-            .viewer_image_cache
-            .update(cx, |cache, cx| cache.prewarm_single_and_subscribe(resource, cx));
+        let wait_rx = self.viewer_image_cache.update(cx, |cache, cx| {
+            cache.prewarm_single_and_subscribe(resource, cx)
+        });
         let Some(rx) = wait_rx else {
             self.present_image_viewer(state, cx);
             return;
@@ -1112,10 +1152,18 @@ impl TukaApp {
     }
 
     fn sync_image_caches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let viewer_resource = self.image_viewer.as_ref().and_then(ImageViewerState::current_resource);
-        let viewer_gallery = self.image_viewer.as_ref().map(|viewer| viewer.gallery_source);
+        let viewer_resource = self
+            .image_viewer
+            .as_ref()
+            .and_then(ImageViewerState::current_resource);
+        let viewer_gallery = self
+            .image_viewer
+            .as_ref()
+            .map(|viewer| viewer.gallery_source);
         for gallery in [ImageGallerySource::Session, ImageGallerySource::Subagent] {
-            let resource = viewer_resource.as_ref().filter(|_| viewer_gallery == Some(gallery));
+            let resource = viewer_resource
+                .as_ref()
+                .filter(|_| viewer_gallery == Some(gallery));
             self.thumbnail_cache(gallery).update(cx, |cache, cx| {
                 cache.pin_full_res(resource);
                 cache.begin_frame(window, cx);
@@ -1170,9 +1218,7 @@ impl TukaApp {
                             Some(Ok(_))
                         )
                 });
-                if current_ready
-                    && let Some(cur) = viewer.current()
-                {
+                if current_ready && let Some(cur) = viewer.current() {
                     viewer.last_displayed_source = Some(cur.source.clone());
                 }
                 let neighbors: Vec<_> = viewer
@@ -1376,11 +1422,25 @@ impl TukaApp {
                     let mut live_req_ids = HashSet::new();
                     for q in questions {
                         live_req_ids.insert(q.request_id.clone());
-                        this.pending_questions.insert(q.session_id.clone(), q);
+                        let session_id = q.session_id.clone();
+                        this.pending_questions.insert(session_id.clone(), q);
+                        this.ensure_active_session_metadata(session_id, cx);
                     }
+                    let active_ids: HashSet<_> = this
+                        .running_sessions
+                        .iter()
+                        .chain(this.pending_questions.keys())
+                        .cloned()
+                        .collect();
+                    this.active_session_cache
+                        .retain(|id, _| active_ids.contains(id));
+                    this.active_meta_inflight
+                        .retain(|id| active_ids.contains(id));
+                    this.archived_active_sessions
+                        .retain(|id| active_ids.contains(id));
                     this.question_drafts
                         .retain(|req_id, _| live_req_ids.contains(req_id));
-                    cx.notify();
+                    this.refresh_sessions_if_visible(cx);
                 });
             }
         })
@@ -1493,25 +1553,102 @@ impl TukaApp {
                 }
             }
         }
+        if let Some(item) = self.active_session_cache.get_mut(session_id) {
+            item.title = title.to_string();
+        }
     }
 
     fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        let active_ids: HashSet<_> = self
+            .running_sessions
+            .iter()
+            .chain(self.pending_questions.keys())
+            .cloned()
+            .collect();
+        self.active_session_cache
+            .retain(|id, _| active_ids.contains(id));
+        self.active_meta_inflight
+            .retain(|id| active_ids.contains(id));
+        self.archived_active_sessions
+            .retain(|id| active_ids.contains(id));
+        for id in active_ids {
+            self.ensure_active_session_metadata(id, cx);
+        }
         let query = self.search_input.read(cx).value().trim().to_owned();
-        if self.merge_projects || !query.is_empty() {
-            self.refresh_task_list(None, query, cx);
-        } else {
+        if !query.is_empty() {
+            self.refresh_task_list(TaskListScope::Search, query, cx);
+            return;
+        }
+        if self.sidebar_show_pinned_section
+            && matches!(self.task_filter, TaskFilter::Active | TaskFilter::Unread)
+        {
+            self.refresh_task_list(TaskListScope::Pinned, String::new(), cx);
+        }
+        if self.sidebar_group_by == SidebarGroupBy::Project {
             let projects: Vec<_> = std::iter::once(String::new())
                 .chain(self.projects.iter().map(|project| project.id.clone()))
                 .collect();
             for id in projects {
-                self.refresh_task_list(Some(id), String::new(), cx);
+                self.refresh_task_list(TaskListScope::Project(id), String::new(), cx);
+            }
+        } else {
+            self.refresh_task_list(TaskListScope::Global, String::new(), cx);
             }
         }
+
+    fn ensure_active_session_metadata(&mut self, session_id: String, cx: &mut Context<Self>) {
+        if self.active_session_cache.contains_key(&session_id)
+            || self.active_meta_inflight.contains(&session_id)
+            || self.archived_active_sessions.contains(&session_id)
+            || self
+                .task_lists
+                .values()
+                .any(|list| list.page.sessions.iter().any(|item| item.id == session_id))
+        {
+            return;
+        }
+        self.active_meta_inflight.insert(session_id.clone());
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let request_id = session_id.clone();
+            let result = rt
+                .spawn(async move { api.get_session(&request_id, None).await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.active_meta_inflight.remove(&session_id);
+                if let Ok(Ok(detail)) = result
+                    && (this.running_sessions.contains(&session_id)
+                        || this.pending_questions.contains_key(&session_id))
+                {
+                    let session = detail.session;
+                    this.active_session_cache.insert(
+                        session_id.clone(),
+                        SessionListItem {
+                            project_id: session.project_id,
+                            id: session.id,
+                            title: session.title,
+                            source: session.source,
+                            model: session.model,
+                            updated_at: session.updated_at,
+                            unread: false,
+                            pinned: false,
+                            archived: false,
+                        },
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn remove_session_locally(&mut self, session_id: &str, cx: &mut Context<Self>) {
         prune_session_from_task_lists(&mut self.task_lists, session_id);
         self.running_sessions.remove(session_id);
+        self.active_session_cache.remove(session_id);
+        self.active_meta_inflight.remove(session_id);
+        self.archived_active_sessions.remove(session_id);
         self.cancelling_sessions.remove(session_id);
         self.pending_steers.remove(session_id);
         self.message_queue.clear_session(session_id);
@@ -1520,9 +1657,11 @@ impl TukaApp {
         }
         self.run_notices.remove(session_id);
         self.drafts.remove(session_id);
-        self.action_banners.retain(|(_, action)| {
-            !matches!(action, BannerAction::Reply(session) if session == session_id)
-        });
+        self.action_banners.retain(
+            |(_, action)| {
+                !matches!(action, BannerAction::Reply(session) | BannerAction::Unarchive(session) if session == session_id)
+            },
+        );
         self.agent_steps.retain(|(sid, _, _), _| sid != session_id);
         self.agent_usage.retain(|(sid, _, _), _| sid != session_id);
         self.agent_compaction
@@ -1558,23 +1697,38 @@ impl TukaApp {
         cx.notify();
     }
 
-    fn refresh_task_list(
-        &mut self,
-        project: Option<String>,
-        query: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn refresh_task_list(&mut self, scope: TaskListScope, query: String, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let rt = self.rt.clone();
         let filter = self.task_filter;
-        let list = self.task_lists.entry(project.clone()).or_default();
+        let project = match &scope {
+            TaskListScope::Project(id) => Some(id.clone()),
+            _ => None,
+        };
+        let pinned = match &scope {
+            TaskListScope::Pinned => Some(true),
+            TaskListScope::Search => None,
+            TaskListScope::Global | TaskListScope::Project(_) => {
+                main_list_pinned_filter(filter, self.sidebar_show_pinned_section)
+            }
+        };
+        let limit_override = match &scope {
+            TaskListScope::Global => match self.sidebar_group_by {
+                SidebarGroupBy::Time | SidebarGroupBy::Status => Some(GROUPED_GLOBAL_PREVIEW_LIMIT),
+                SidebarGroupBy::Flat => Some(FLAT_TASK_PREVIEW_LIMIT),
+                SidebarGroupBy::Project => None,
+            },
+            _ => None,
+        };
+        let list = self.task_lists.entry(scope.clone()).or_default();
         let log_initial_load = query.is_empty()
-            && project.as_deref().is_none_or(str::is_empty)
+            && (scope == TaskListScope::Global
+                || matches!(&scope, TaskListScope::Project(id) if id.is_empty()))
             && !list.initial_load_logged;
         let window_id = self.window_handle.window_id();
         let opened_at = self.opened_at;
         let queued_at = Instant::now();
-        let expanded = list.show_all;
+        let expanded = list.show_all || scope == TaskListScope::Pinned;
         list.generation = list.generation.wrapping_add(1);
         let generation = list.generation;
         let immediate_fetch = query.is_empty().then(|| {
@@ -1583,13 +1737,15 @@ impl TukaApp {
             rt.spawn(async move {
                 let request_at = Instant::now();
                 let result = api
-                    .list_sessions(
-                        "",
-                        request_project.as_deref(),
-                        filter == TaskFilter::Unread,
-                        filter == TaskFilter::Archived,
+                    .list_sessions(SessionListQuery {
+                        project: request_project.as_deref(),
+                        unread: filter == TaskFilter::Unread,
+                        archived: filter == TaskFilter::Archived,
+                        pinned,
                         expanded,
-                    )
+                        limit_override,
+                        ..Default::default()
+                    })
                     .await;
                 (result, request_at, Instant::now())
             })
@@ -1605,13 +1761,15 @@ impl TukaApp {
                 rt.spawn(async move {
                     let request_at = Instant::now();
                     let result = api
-                        .list_sessions(
-                            &query,
-                            request_project.as_deref(),
-                            filter == TaskFilter::Unread,
-                            filter == TaskFilter::Archived,
+                        .list_sessions(SessionListQuery {
+                            query: &query,
+                            project: request_project.as_deref(),
+                            unread: filter == TaskFilter::Unread,
+                            archived: filter == TaskFilter::Archived,
+                            pinned,
                             expanded,
-                        )
+                            limit_override,
+                        })
                         .await;
                     (result, request_at, Instant::now())
                 })
@@ -1625,7 +1783,7 @@ impl TukaApp {
             let apply_at = Instant::now();
             let applied = this.update(cx, |this, cx| {
                 let deleting = this.deleting_sessions.clone();
-                let Some(list) = this.task_lists.get_mut(&project) else {
+                let Some(list) = this.task_lists.get_mut(&scope) else {
                     return false;
                 };
                 if list.generation != generation {
@@ -1677,18 +1835,18 @@ impl TukaApp {
         self.refresh_sessions(cx);
     }
 
-    fn toggle_task_list(&mut self, project: Option<String>, cx: &mut Context<Self>) {
-        let Some(list) = self.task_lists.get_mut(&project) else {
+    fn toggle_task_list(&mut self, scope: TaskListScope, cx: &mut Context<Self>) {
+        let Some(list) = self.task_lists.get_mut(&scope) else {
             return;
         };
         list.show_all = !list.show_all;
         if list.show_all && (list.loading.is_some() || !list.page.next_cursor.is_empty()) {
-            let query = if project.is_none() {
+            let query = if scope == TaskListScope::Search {
                 self.search_input.read(cx).value().trim().to_owned()
             } else {
                 String::new()
             };
-            self.refresh_task_list(project, query, cx);
+            self.refresh_task_list(scope, query, cx);
         }
         cx.notify();
     }
@@ -1701,20 +1859,144 @@ impl TukaApp {
     }
 
     fn update_navigation(&mut self, id: String, patch: serde_json::Value, cx: &mut Context<Self>) {
+        let archived_change = patch.get("archived").and_then(|value| value.as_bool());
+        let was_suppressed = self.archived_active_sessions.contains(&id);
+        match archived_change {
+            Some(true)
+                if self.running_sessions.contains(&id)
+                    || self.pending_questions.contains_key(&id) =>
+            {
+                self.archived_active_sessions.insert(id.clone());
+            }
+            Some(false) => {
+                self.archived_active_sessions.remove(&id);
+            }
+            _ => {}
+        }
         cx.notify();
         let api = self.api.clone();
         let rt = self.rt.clone();
+        let request_id = id.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { api.update_navigation(&id, patch).await })
+                .spawn(async move { api.update_navigation(&request_id, patch).await })
                 .await;
-            let _ = this.update(cx, |this, cx| match res {
-                Ok(Ok(())) => this.refresh_sessions(cx),
-                Ok(Err(err)) => this.set_banner(format!("更新任务状态失败：{err}"), true, cx),
-                Err(err) => this.set_banner(format!("更新任务状态失败：{err}"), true, cx),
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(())) => this.refresh_sessions(cx),
+                    Ok(Err(err)) => {
+                        if was_suppressed {
+                            this.archived_active_sessions.insert(id.clone());
+                        } else {
+                            this.archived_active_sessions.remove(&id);
+                        }
+                        if archived_change == Some(true) {
+                            this.action_banners.retain(
+                                |(_, action)| {
+                                    !matches!(action, BannerAction::Unarchive(session) if session == &id)
+                                },
+                            );
+                        }
+                        this.set_banner(format!("更新任务状态失败：{err}"), true, cx);
+                    }
+                    Err(err) => {
+                        if was_suppressed {
+                            this.archived_active_sessions.insert(id.clone());
+                        } else {
+                            this.archived_active_sessions.remove(&id);
+                        }
+                        if archived_change == Some(true) {
+                            this.action_banners.retain(
+                                |(_, action)| {
+                                    !matches!(action, BannerAction::Unarchive(session) if session == &id)
+                                },
+                            );
+                        }
+                        this.set_banner(format!("更新任务状态失败：{err}"), true, cx);
+                    }
+                }
             });
         })
         .detach();
+    }
+
+    fn set_session_unread(&mut self, id: String, unread: bool, cx: &mut Context<Self>) {
+        if unread && self.current_vm.session_id == id {
+            self.pending_read = None;
+        }
+        self.update_navigation(id, json!({"unread": unread}), cx);
+    }
+
+    fn request_toggle_archive(
+        &mut self,
+        id: String,
+        title: String,
+        archived: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if archived {
+            self.action_banners.retain(
+                |(_, action)| !matches!(action, BannerAction::Unarchive(session) if session == &id),
+            );
+            self.update_navigation(id, json!({"archived": false}), cx);
+            return;
+        }
+        if !self.running_sessions.contains(&id) && !self.pending_questions.contains_key(&id) {
+            self.update_navigation(id.clone(), json!({"archived": true}), cx);
+            self.queue_action_banner(
+                format!(
+                    "已归档「{}」",
+                    if title.is_empty() {
+                        "新对话"
+                    } else {
+                        &title
+                    }
+                ),
+                BannerAction::Unarchive(id),
+            );
+            cx.notify();
+            return;
+        }
+
+        cx.notify();
+        let entity = cx.entity().downgrade();
+        let archived_title = if title.is_empty() {
+            "新对话".to_string()
+        } else {
+            title
+        };
+        window.defer(cx, move |window, cx| {
+            if window.has_active_dialog(cx) {
+                return;
+            }
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let entity = entity.clone();
+                let id = id.clone();
+                let archived_title = archived_title.clone();
+                alert
+                    .title("归档进行中的任务？")
+                    .description(
+                        "该任务仍在运行或等待回复，归档后将从活跃列表隐藏，可随时在「已归档」筛选中恢复。",
+                    )
+                    .confirm()
+                    .ok_text("归档")
+                    .cancel_text("取消")
+                    .on_ok(move |_, _, cx| {
+                        let id = id.clone();
+                        let archived_title = archived_title.clone();
+                        let _ = entity.update(cx, |this, cx| {
+                            this.update_navigation(id.clone(), json!({"archived": true}), cx);
+                            this.queue_action_banner(
+                                format!("已归档「{archived_title}」"),
+                                BannerAction::Unarchive(id),
+                            );
+                            cx.notify();
+                        });
+                        true
+                    })
+            });
+        });
     }
 
     fn refresh_settings_and_feishu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2124,6 +2406,7 @@ impl TukaApp {
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                             {
                                 this.running_sessions.insert(sid.to_string());
+                                this.ensure_active_session_metadata(sid.to_string(), cx);
                                 if this.current_vm.session_id == sid
                                     && !this.current_vm.running
                                     && !this.session_loading
@@ -2183,6 +2466,13 @@ impl TukaApp {
                                 {
                                     this.reload_session(sid.to_string(), None, cx);
                                 }
+                                if !this.running_sessions.contains(sid)
+                                    && !this.pending_questions.contains_key(sid)
+                                {
+                                    this.active_session_cache.remove(sid);
+                                    this.active_meta_inflight.remove(sid);
+                                    this.archived_active_sessions.remove(sid);
+                                }
                             }
                             this.refresh_sessions_if_visible(cx);
                             this.refresh_git_status_if_visible(cx);
@@ -2238,6 +2528,7 @@ impl TukaApp {
                                 {
                                     let sid = pq.session_id.clone();
                                     this.pending_questions.insert(sid.clone(), pq);
+                                    this.ensure_active_session_metadata(sid.clone(), cx);
                                     changed = true;
                                     if this.current_vm.session_id != sid
                                         || this.active_page != ActivePage::Chat
@@ -2281,6 +2572,11 @@ impl TukaApp {
                                     });
                                     if let Some(old) = this.pending_questions.remove(sid) {
                                         this.question_drafts.remove(&old.request_id);
+                                    }
+                                    if !this.running_sessions.contains(sid) {
+                                        this.active_session_cache.remove(sid);
+                                        this.active_meta_inflight.remove(sid);
+                                        this.archived_active_sessions.remove(sid);
                                     }
                                     changed = true;
                                 }
@@ -2737,7 +3033,9 @@ impl TukaApp {
                             return;
                         }
                         executor
-                            .timer(Duration::from_millis(macos_permissions::FLOATING_BAR_FADE_MS))
+                            .timer(Duration::from_millis(
+                                macos_permissions::FLOATING_BAR_FADE_MS,
+                            ))
                             .await;
                         break;
                     }
@@ -3166,7 +3464,8 @@ impl TukaApp {
                 downloaded_path,
             } if can_auto_install => {
                 if self.skipped_update_version.as_deref() == Some(release.version.as_str())
-                    || self.update_banner_dismissed_tag.as_deref() == Some(release.tag_name.as_str())
+                    || self.update_banner_dismissed_tag.as_deref()
+                        == Some(release.tag_name.as_str())
                 {
                     return None;
                 }
@@ -3292,7 +3591,8 @@ impl TukaApp {
             }
             UpdatePhase::Available { release } => {
                 if self.skipped_update_version.as_deref() == Some(release.version.as_str())
-                    || self.update_banner_dismissed_tag.as_deref() == Some(release.tag_name.as_str())
+                    || self.update_banner_dismissed_tag.as_deref()
+                        == Some(release.tag_name.as_str())
                 {
                     return None;
                 }
@@ -3652,7 +3952,9 @@ impl TukaApp {
                     .started_at
                     .zip(http.finished_at)
                     .map(|(start, end)| (end - start).as_millis());
-                let gpui_queue_ms = timing.finished_at.map(|at| (apply_started_at - at).as_millis());
+                let gpui_queue_ms = timing
+                    .finished_at
+                    .map(|at| (apply_started_at - at).as_millis());
                 macro_rules! log_session_load {
                     ($level:expr) => {
                         tracing::event!(
@@ -4700,7 +5002,7 @@ impl TukaApp {
                 self.search_visible = false;
                 self.search_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.task_lists.remove(&None);
+                self.task_lists.remove(&TaskListScope::Search);
                 self.refresh_sessions(cx);
                 self.focus_handle.focus(window, cx);
             }
@@ -5337,12 +5639,15 @@ impl TukaApp {
         let api = self.api.clone();
         let rt = self.rt.clone();
         let handle = self.window_handle;
-        self.set_banner("ChatGPT 订阅授权成功，正在重启本地引擎启用 OpenAI…", false, cx);
+        self.set_banner(
+            "ChatGPT 订阅授权成功，正在重启本地引擎启用 OpenAI…",
+            false,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let new_ep =
-                        tokio::task::spawn_blocking(move || sidecar.restart()).await??;
+                    let new_ep = tokio::task::spawn_blocking(move || sidecar.restart()).await??;
                     api.update_endpoint(new_ep);
                     let updated = api.get_settings().await.ok();
                     Ok::<_, anyhow::Error>(updated)
@@ -5469,9 +5774,8 @@ impl TukaApp {
                         } else {
                             "ChatGPT 账号".to_string()
                         };
-                        let ready = status.connected
-                            && status.plan_usage_granted
-                            && !status.needs_reauth;
+                        let ready =
+                            status.connected && status.plan_usage_granted && !status.needs_reauth;
                         this.settings.open_ai_oauth = Some(status);
                         if ready {
                             this.settings.openai.auth_mode = "chatgpt_oauth".to_string();
@@ -5486,11 +5790,7 @@ impl TukaApp {
                                 cx,
                             );
                         } else {
-                            this.set_banner(
-                                format!("已切换 ChatGPT 账号至 {label}"),
-                                false,
-                                cx,
-                            );
+                            this.set_banner(format!("已切换 ChatGPT 账号至 {label}"), false, cx);
                         }
                     }
                     Ok(Err(err)) => {
@@ -5515,7 +5815,9 @@ impl TukaApp {
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let res = rt.spawn(async move { api.cancel_openai_oauth().await }).await;
+            let res = rt
+                .spawn(async move { api.cancel_openai_oauth().await })
+                .await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 this.openai_oauth_busy = false;
                 this.openai_oauth_authorize_url = None;
@@ -5554,8 +5856,9 @@ impl TukaApp {
         cx.spawn_in(window, async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let (status, restart_required) =
-                        api.logout_openai_oauth(account_id.as_deref(), false).await?;
+                    let (status, restart_required) = api
+                        .logout_openai_oauth(account_id.as_deref(), false)
+                        .await?;
                     if restart_required {
                         let new_ep =
                             tokio::task::spawn_blocking(move || sidecar.restart()).await??;
@@ -5584,11 +5887,7 @@ impl TukaApp {
                         if restarted {
                             this.refresh_models(cx);
                             this.refresh_settings_and_feishu(window, cx);
-                            this.set_banner(
-                                "已退出 ChatGPT 订阅登录，本地引擎已重启",
-                                false,
-                                cx,
-                            );
+                            this.set_banner("已退出 ChatGPT 订阅登录，本地引擎已重启", false, cx);
                         } else if let Some(next_label) = remaining_active {
                             this.set_banner(
                                 format!("已退出该 ChatGPT 账号，当前使用：{next_label}"),
@@ -5850,12 +6149,7 @@ impl TukaApp {
         self.apply_settings_update(payload, window, cx);
     }
 
-    fn fetch_remote_pairing(
-        &mut self,
-        rotate: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn fetch_remote_pairing(&mut self, rotate: bool, window: &mut Window, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let rt = self.rt.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -6239,7 +6533,10 @@ impl TukaApp {
                                                         this.selected_project.clear();
                                                     }
                                                     this.collapsed_projects.remove(&id);
-                                                    this.task_lists.remove(&Some(id.clone()));
+                                                    this.pinned_projects.remove(&id);
+                                                    this.task_lists.remove(
+                                                        &TaskListScope::Project(id.clone()),
+                                                    );
                                                     if this.active_page == ActivePage::Projects
                                                         && this.project_edit_id == id
                                                     {
@@ -6316,10 +6613,13 @@ impl TukaApp {
                     });
                     for project in removed {
                         this.collapsed_projects.remove(&project.id);
-                        this.task_lists.remove(&Some(project.id.clone()));
+                        this.pinned_projects.remove(&project.id);
+                        this.task_lists
+                            .remove(&TaskListScope::Project(project.id.clone()));
                     }
                     this.projects = projects;
-                    if !this.merge_projects && this.search_input.read(cx).value().trim().is_empty()
+                    if this.sidebar_group_by == SidebarGroupBy::Project
+                        && this.search_input.read(cx).value().trim().is_empty()
                     {
                         this.refresh_sessions(cx);
                     } else {
@@ -6770,13 +7070,176 @@ impl TukaApp {
             .unwrap_or_else(|| "默认工作区".into())
     }
 
+    fn toggle_sidebar_section(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_sections.remove(key) {
+            self.collapsed_sections.insert(key.to_string());
+        }
+        cx.notify();
+    }
+
+    fn render_collapsible_section_header(
+        &self,
+        key: &str,
+        label: &str,
+        count: usize,
+        icon: IconName,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let collapsed = self.collapsed_sections.contains(key);
+        let click_key = key.to_string();
+        let keyboard_key = key.to_string();
+        h_flex()
+            .id(named_id(format!("sidebar-section:{key}")))
+            .role(Role::Button)
+            .aria_label(format!("{label}，{count} 项"))
+            .aria_expanded(!collapsed)
+            .focusable()
+            .tab_stop(true)
+            .w_full()
+            .items_center()
+            .gap_1p5()
+            .mt_1()
+            .px_2()
+            .py_1p5()
+            .rounded(px(8.))
+            .text_size(typography::SIDEBAR_SECTION)
+            .text_color(theme.muted_foreground)
+            .hover(|style| style.bg(theme.popover.opacity(0.65)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_sidebar_section(&click_key, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if is_activation_key(event) {
+                    cx.stop_propagation();
+                    this.toggle_sidebar_section(&keyboard_key, cx);
+                }
+            }))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .xsmall(),
+            )
+            .child(Icon::new(icon).xsmall())
+            .child(div().flex_1().min_w_0().truncate().child(label.to_string()))
+            .child(count.to_string())
+    }
+
+    fn render_global_list_toggle(
+        &self,
+        filtered_total: usize,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let tasks = self.task_lists.get(&TaskListScope::Global)?;
+        if !sidebar_model::should_show_global_list_toggle(
+            filtered_total,
+            !tasks.page.next_cursor.is_empty(),
+            tasks.show_all,
+            self.sidebar_group_by,
+        ) {
+            return None;
+        }
+        let theme = cx.theme();
+        let show_all = tasks.show_all;
+        let label = if show_all { "收起" } else { "查看更多" };
+        let click_scope = TaskListScope::Global;
+        let keyboard_scope = TaskListScope::Global;
+        Some(
+            h_flex()
+                .id("global-task-list-size")
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_expanded(show_all)
+                .focusable()
+                .tab_stop(true)
+                .items_center()
+                .gap_1p5()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(8.))
+                .text_size(typography::SIDEBAR_SECTION)
+                .text_color(theme.muted_foreground)
+                .hover(|style| {
+                    style
+                        .text_color(theme.foreground)
+                        .bg(theme.popover.opacity(0.65))
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_task_list(click_scope.clone(), cx);
+                }))
+                .on_key_down(cx.listener(move |this, event, _, cx| {
+                    if is_activation_key(event) {
+                        cx.stop_propagation();
+                        this.toggle_task_list(keyboard_scope.clone(), cx);
+                    }
+                }))
+                .child(
+                    Icon::new(if show_all {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall(),
+                )
+                .child(label)
+                .into_any_element(),
+        )
+    }
+
     fn render_project_navigation(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let ring = theme.ring;
         let app_filter = cx.weak_entity();
         let current_filter = self.task_filter;
-        let merge_active = self.merge_projects;
-        let filter_modified = current_filter != TaskFilter::Active || merge_active;
+        let merge_active = self.sidebar_group_by != SidebarGroupBy::Project;
+        let filter_modified = current_filter != TaskFilter::Active;
+        let pending_ids: HashSet<_> = self.pending_questions.keys().cloned().collect();
+        let active_candidates = sidebar_model::build_active_float_items(
+            &self.running_sessions,
+            &pending_ids,
+            &self.deleting_sessions,
+            &self.archived_active_sessions,
+            |id| {
+                self.task_lists
+                    .values()
+                    .flat_map(|list| &list.page.sessions)
+                    .find(|item| item.id == id)
+                    .cloned()
+                    .or_else(|| self.active_session_cache.get(id).cloned())
+                    .or_else(|| {
+                        (self.current_vm.session_id == id).then(|| SessionListItem {
+                            project_id: self.selected_project.clone(),
+                            id: id.to_string(),
+                            title: self.current_vm.title.clone(),
+                            source: self.current_vm.source.clone(),
+                            model: self.current_vm.model.clone(),
+                            updated_at: String::new(),
+                            unread: false,
+                            pinned: false,
+                            archived: false,
+                        })
+                    })
+            },
+        );
+        let pinned_candidates = self
+            .task_lists
+            .get(&TaskListScope::Pinned)
+            .map(|list| list.page.sessions.clone())
+            .unwrap_or_default();
+        let top_sections = sidebar_model::plan_sidebar_top_sections(
+            self.sidebar_group_by,
+            self.task_filter,
+            self.sidebar_show_pinned_section,
+            self.sidebar_float_active_tasks,
+            active_candidates.clone(),
+            pinned_candidates,
+            &self.deleting_sessions,
+        );
 
         let mut tree = v_flex()
             .id("project-list")
@@ -6789,18 +7252,256 @@ impl TukaApp {
             .px_2()
             .pb_2()
             .gap_0p5();
+        if !top_sections.active_items.is_empty() {
+            tree = tree.child(self.render_collapsible_section_header(
+                sidebar_model::SECTION_ACTIVE,
+                "进行中 / 待处理",
+                top_sections.active_items.len(),
+                IconName::Sparkles,
+                cx,
+            ));
+            if !self
+                .collapsed_sections
+                .contains(sidebar_model::SECTION_ACTIVE)
+            {
+                tree = tree.child(self.render_task_list(
+                    TaskListScope::Global,
+                    "active",
+                    true,
+                    &HashSet::new(),
+                    Some(top_sections.active_items.clone()),
+                    cx,
+                ));
+            }
+        }
+        if !top_sections.pinned_items.is_empty() {
+            tree = tree.child(self.render_collapsible_section_header(
+                sidebar_model::SECTION_PINNED,
+                "已置顶",
+                top_sections.pinned_items.len(),
+                IconName::Pin,
+                cx,
+            ));
+            if !self
+                .collapsed_sections
+                .contains(sidebar_model::SECTION_PINNED)
+            {
+                tree = tree.child(self.render_task_list(
+                    TaskListScope::Pinned,
+                    "pinned",
+                    true,
+                    &HashSet::new(),
+                    Some(top_sections.pinned_items.clone()),
+                    cx,
+                ));
+            }
+        }
 
-        let tree = if self.merge_projects {
-            tree.child(self.render_task_list(None, false, cx))
+        let tree = if merge_active {
+            let raw_global = self
+                .task_lists
+                .get(&TaskListScope::Global)
+                .map(|list| list.page.sessions.as_slice())
+                .unwrap_or_default();
+            let global_show_all = self
+                .task_lists
+                .get(&TaskListScope::Global)
+                .is_some_and(|list| list.show_all);
+            let (global_items, filtered_total) = sidebar_model::select_global_items(
+                self.sidebar_group_by,
+                self.task_filter,
+                raw_global,
+                &active_candidates,
+                &self.deleting_sessions,
+                &top_sections.excluded_from_main,
+                &self.archived_active_sessions,
+                global_show_all,
+            );
+            let global_item_refs: Vec<_> = global_items.iter().collect();
+            match self.sidebar_group_by {
+                SidebarGroupBy::Flat | SidebarGroupBy::Project => {
+                    tree = tree.child(self.render_task_list(
+                        TaskListScope::Global,
+                        "flat",
+                        true,
+                        &top_sections.excluded_from_main,
+                        Some(global_items.clone()),
+                        cx,
+                    ));
+                }
+                SidebarGroupBy::Status if self.task_filter == TaskFilter::Archived => {
+                    tree = tree.child(self.render_task_list(
+                        TaskListScope::Global,
+                        "flat",
+                        true,
+                        &top_sections.excluded_from_main,
+                        Some(global_items.clone()),
+                        cx,
+                    ));
+                }
+                SidebarGroupBy::Time => {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|duration| duration.as_secs() as i64)
+                        .unwrap_or_default();
+                    for (bucket, items) in sidebar_model::group_sessions_by_time(
+                        &global_item_refs,
+                        sidebar_model::local_civil_day(now),
+                    ) {
+                        tree = tree.child(self.render_collapsible_section_header(
+                            bucket.section_key(),
+                            bucket.label(),
+                            items.len(),
+                            IconName::Clock,
+                            cx,
+                        ));
+                        if !self.collapsed_sections.contains(bucket.section_key()) {
+                            tree = tree.child(self.render_task_list(
+                                TaskListScope::Global,
+                                bucket.section_key(),
+                                true,
+                                &HashSet::new(),
+                                Some(items.into_iter().cloned().collect()),
+                                cx,
+                            ));
+                        }
+                    }
+                }
+                SidebarGroupBy::Status => {
+                    for (bucket, items) in sidebar_model::group_sessions_by_status(
+                        &global_item_refs,
+                        &self.running_sessions,
+                        &pending_ids,
+                    ) {
+                        tree = tree.child(self.render_collapsible_section_header(
+                            bucket.section_key(),
+                            bucket.label(),
+                            items.len(),
+                            match bucket {
+                                sidebar_model::StatusBucket::WaitingAnswer => IconName::CircleAlert,
+                                sidebar_model::StatusBucket::Running => IconName::Sparkles,
+                                sidebar_model::StatusBucket::Unread => IconName::MessageSquare,
+                                sidebar_model::StatusBucket::Recent => IconName::Clock,
+                            },
+                            cx,
+                        ));
+                        if !self.collapsed_sections.contains(bucket.section_key()) {
+                            tree = tree.child(self.render_task_list(
+                                TaskListScope::Global,
+                                bucket.section_key(),
+                                true,
+                                &HashSet::new(),
+                                Some(items.into_iter().cloned().collect()),
+                                cx,
+                            ));
+                        }
+                    }
+                }
+            }
+            if global_items.is_empty()
+                && top_sections.active_items.is_empty()
+                && top_sections.pinned_items.is_empty()
+                && self
+                    .task_lists
+                    .get(&TaskListScope::Global)
+                    .is_none_or(|list| list.loading.is_none())
+            {
+                let empty = match self.task_filter {
+                    TaskFilter::Active => "暂无对话",
+                    TaskFilter::Unread => "没有未读任务",
+                    TaskFilter::Pinned => "没有已置顶任务",
+                    TaskFilter::Archived => "没有归档任务",
+                };
+                tree = tree.child(
+                    div()
+                        .id("global-task-list-empty")
+                        .role(Role::Status)
+                        .px_2()
+                        .py_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(empty),
+                );
+            }
+            if let Some(toggle) = self.render_global_list_toggle(filtered_total, cx) {
+                tree = tree.child(toggle);
+            }
+            tree
         } else {
-            let projects = std::iter::once(("", "默认工作区", None)).chain(
+            let mut projects: Vec<(String, String, Option<Project>)> =
+                vec![(String::new(), "默认工作区".to_string(), None)];
+            projects.extend(
                 self.projects
                     .iter()
-                    .map(|p| (p.id.as_str(), p.name.as_str(), Some(p))),
+                    .cloned()
+                    .map(|project| (project.id.clone(), project.name.clone(), Some(project))),
             );
+            let latest_session = |project_id: &str| {
+                self.task_lists
+                    .iter()
+                    .filter(|(scope, _)| **scope != TaskListScope::Search)
+                    .flat_map(|(_, list)| &list.page.sessions)
+                    .chain(self.active_session_cache.values())
+                    .filter(|item| item.project_id == project_id)
+                    .filter_map(|item| {
+                        parse_rfc3339_unix_secs(&item.updated_at).map(|value| value.0)
+                    })
+                    .max()
+            };
+            let mut order_inputs: Vec<_> = projects
+                .iter()
+                .map(|(id, name, project)| sidebar_model::ProjectOrderInput {
+                    id,
+                    name,
+                    updated_at: project
+                        .as_ref()
+                        .map(|project| project.updated_at.as_str())
+                        .unwrap_or_default(),
+                    latest_session_ts: latest_session(id),
+                    pinned: self.pinned_projects.contains(id),
+                })
+                .collect();
+            sidebar_model::sort_projects(&mut order_inputs, self.sidebar_project_sort);
+            let order: HashMap<_, _> = order_inputs
+                .iter()
+                .enumerate()
+                .map(|(index, project)| (project.id.to_string(), index))
+                .collect();
+            projects.sort_by_key(|(id, _, _)| order.get(id).copied().unwrap_or(usize::MAX));
+
+            let mut shown_any_project = false;
+            let mut any_loading = false;
             for (id, name, project) in projects {
+                let scope = TaskListScope::Project(id.clone());
+                let tasks = self.task_lists.get(&scope);
+                let is_loading = tasks.is_some_and(|list| list.loading.is_some());
+                any_loading |= is_loading;
+                let visible_count = tasks
+                    .map(|list| {
+                        list.page
+                            .sessions
+                            .iter()
+                            .filter(|item| {
+                                !self.deleting_sessions.contains(&item.id)
+                                    && !top_sections.excluded_from_main.contains(&item.id)
+                            })
+                            .count()
+                    })
+                    .unwrap_or_default();
+                if !sidebar_model::should_show_project_group(
+                    self.task_filter,
+                    self.sidebar_hide_empty_projects,
+                    is_loading,
+                    visible_count,
+                ) {
+                    continue;
+                }
+                shown_any_project = true;
+                let id = id.as_str();
+                let name = name.as_str();
                 let expanded = !self.collapsed_projects.contains(id);
                 let selected = self.selected_project == id;
+                let project_pinned = self.pinned_projects.contains(id);
                 let folder_click = id.to_owned();
                 let folder_key = id.to_owned();
                 let target = id.to_owned();
@@ -6878,7 +7579,12 @@ impl TukaApp {
                                         theme.muted_foreground
                                     })
                                     .child(name.to_owned()),
-                            ),
+                            )
+                            .children(project_pinned.then(|| {
+                                Icon::new(IconName::Pin)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground)
+                            })),
                     )
                     .child(
                         div()
@@ -6902,7 +7608,7 @@ impl TukaApp {
                                     })),
                             ),
                     );
-                if let Some(project) = project.cloned() {
+                if let Some(project) = project {
                     let app_menu = cx.weak_entity();
                     let project_for_btn = project.clone();
                     let project_for_ctx = project;
@@ -6927,12 +7633,18 @@ impl TukaApp {
                                             menu,
                                             app_menu.clone(),
                                             project_for_btn.clone(),
+                                            project_pinned,
                                         )
                                     }),
                             ),
                     );
                     tree = tree.child(row.context_menu(move |menu, _, _| {
-                        populate_project_popup_menu(menu, app_ctx.clone(), project_for_ctx.clone())
+                        populate_project_popup_menu(
+                            menu,
+                            app_ctx.clone(),
+                            project_for_ctx.clone(),
+                            project_pinned,
+                        )
                     }));
                 } else {
                     let app_default_ctx = cx.weak_entity();
@@ -6950,6 +7662,23 @@ impl TukaApp {
                                         this.composer_input.focus_handle(cx).focus(window, cx);
                                     });
                                 }),
+                        );
+                        let app_pin = app_default_ctx.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(if project_pinned {
+                                "取消置顶项目"
+                            } else {
+                                "置顶项目"
+                            })
+                            .icon(IconName::Pin)
+                            .on_click(move |_, _, cx| {
+                                let _ = app_pin.update(cx, |this, cx| {
+                                    if !this.pinned_projects.remove("") {
+                                        this.pinned_projects.insert(String::new());
+                                    }
+                                    cx.notify();
+                                });
+                            }),
                         );
                         if !default_dir.trim().is_empty() {
                             let app_open = app_default_ctx.clone();
@@ -6978,23 +7707,57 @@ impl TukaApp {
                 }
                 if expanded {
                     tree = tree.child(div().pl_2().child(self.render_task_list(
-                        Some(id),
+                        TaskListScope::Project(id.to_string()),
+                        &format!("proj:{id}"),
                         false,
+                        &top_sections.excluded_from_main,
+                        None,
                         cx,
                     )));
                 }
             }
+            if !shown_any_project
+                && !any_loading
+                && top_sections.active_items.is_empty()
+                && top_sections.pinned_items.is_empty()
+            {
+                let empty = match self.task_filter {
+                    TaskFilter::Active => "暂无对话",
+                    TaskFilter::Unread => "没有未读任务",
+                    TaskFilter::Pinned => "没有已置顶任务",
+                    TaskFilter::Archived => "没有归档任务",
+                };
+                tree = tree.child(
+                    div()
+                        .id("project-task-list-empty")
+                        .role(Role::Status)
+                        .px_2()
+                        .py_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(empty),
+                );
+            }
             tree
         };
 
-        let header_title = match (merge_active, current_filter) {
-            (true, TaskFilter::Active) => "全部项目",
-            (true, TaskFilter::Unread) => "未读任务",
-            (true, TaskFilter::Archived) => "归档任务",
-            (false, TaskFilter::Active) => "项目",
-            (false, TaskFilter::Unread) => "项目 · 未读",
-            (false, TaskFilter::Archived) => "项目 · 归档",
+        let header_base = match self.sidebar_group_by {
+            SidebarGroupBy::Project => "项目",
+            SidebarGroupBy::Time => "按时间",
+            SidebarGroupBy::Status => "收件箱",
+            SidebarGroupBy::Flat => "全部对话",
         };
+        let header_title = match current_filter {
+            TaskFilter::Active => header_base.to_string(),
+            TaskFilter::Unread => format!("{header_base} · 未读"),
+            TaskFilter::Pinned => format!("{header_base} · 已置顶"),
+            TaskFilter::Archived => format!("{header_base} · 已归档"),
+        };
+        let group_by = self.sidebar_group_by;
+        let project_sort = self.sidebar_project_sort;
+        let show_pinned = self.sidebar_show_pinned_section;
+        let float_active = self.sidebar_float_active_tasks;
+        let hide_empty = self.sidebar_hide_empty_projects;
 
         v_flex()
             .flex_1()
@@ -7033,76 +7796,15 @@ impl TukaApp {
                                         },
                                     ))
                                     .dropdown_menu(move |menu, _, _| {
-                                        let advanced_project = app_filter.clone();
-                                        let (a1, a2, a3, a4) = (
+                                        populate_sidebar_view_menu(
+                                            menu,
                                             app_filter.clone(),
-                                            app_filter.clone(),
-                                            app_filter.clone(),
-                                            app_filter.clone(),
-                                        );
-                                        menu.label("任务状态")
-                                            .item(
-                                                PopupMenuItem::new("全部任务")
-                                                    .checked(current_filter == TaskFilter::Active)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = a1.update(cx, |this, cx| {
-                                                            this.set_task_filter(
-                                                                TaskFilter::Active,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("只看未读")
-                                                    .checked(current_filter == TaskFilter::Unread)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = a2.update(cx, |this, cx| {
-                                                            this.set_task_filter(
-                                                                TaskFilter::Unread,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("已归档")
-                                                    .checked(current_filter == TaskFilter::Archived)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = a3.update(cx, |this, cx| {
-                                                            this.set_task_filter(
-                                                                TaskFilter::Archived,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            )
-                                            .separator()
-                                            .label("视图方式")
-                                            .item(
-                                                PopupMenuItem::new("合并所有项目的任务")
-                                                    .checked(merge_active)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = a4.update(cx, |this, cx| {
-                                                            this.merge_projects =
-                                                                !this.merge_projects;
-                                                            this.task_lists.remove(&None);
-                                                            this.refresh_sessions(cx);
-                                                        });
-                                                    }),
-                                            )
-                                            .separator()
-                                            .item(
-                                                PopupMenuItem::new("新建多目录项目…")
-                                                    .icon(IconName::FolderPlus)
-                                                    .on_click(move |_, window, cx| {
-                                                        let _ = advanced_project.update(
-                                                            cx,
-                                                            |this, cx| {
-                                                                this.edit_project(None, window, cx)
-                                                            },
-                                                        );
-                                                    }),
+                                            group_by,
+                                            project_sort,
+                                            current_filter,
+                                            show_pinned,
+                                            float_active,
+                                            hide_empty,
                                             )
                                     }),
                             )
@@ -8906,8 +9608,11 @@ impl TukaApp {
 
     fn render_task_list(
         &self,
-        project: Option<&str>,
-        search_query_active: bool,
+        scope: TaskListScope,
+        row_id_prefix: &str,
+        show_project_subtitle: bool,
+        excluded_ids: &HashSet<String>,
+        override_items: Option<Vec<SessionListItem>>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -8915,32 +9620,62 @@ impl TukaApp {
         let is_dark = self.is_dark;
         let quiet = crate::ui::theme::quiet_text(is_dark);
         let card_border = crate::ui::theme::subtle_card_border(is_dark);
-        let scope = project.map(str::to_owned);
         let tasks = self.task_lists.get(&scope);
-        let sessions: Vec<_> = tasks
-            .map_or(&[][..], |tasks| tasks.page.sessions.as_slice())
+        let search_query_active = matches!(scope, TaskListScope::Search);
+        let project = match &scope {
+            TaskListScope::Project(id) => Some(id.clone()),
+            _ => None,
+        };
+        let has_excluded_project_items = project.as_deref().is_some_and(|project_id| {
+            self.task_lists
+                .values()
+                .flat_map(|list| &list.page.sessions)
+                .chain(self.active_session_cache.values())
+                .any(|item| {
+                    item.project_id == project_id && excluded_ids.contains(&item.id)
+                })
+        });
+        let source_items = override_items.as_deref().unwrap_or_else(|| {
+            tasks
+                .map(|tasks| tasks.page.sessions.as_slice())
+                .unwrap_or_default()
+        });
+        let sessions: Vec<_> = source_items
             .iter()
-            .filter(|item| !self.deleting_sessions.contains(&item.id))
+            .filter(|item| {
+                !self.deleting_sessions.contains(&item.id) && !excluded_ids.contains(&item.id)
+            })
             .collect();
         let show_all = tasks.is_some_and(|tasks| tasks.show_all);
-        let preview_limit = if project.is_some() {
-            PROJECT_TASK_PREVIEW_LIMIT
+        let preview_limit = if override_items.is_some() {
+            usize::MAX
         } else {
-            TASK_PREVIEW_LIMIT
+            match &scope {
+                TaskListScope::Project(_) => PROJECT_TASK_PREVIEW_LIMIT,
+                TaskListScope::Global => match self.sidebar_group_by {
+                    SidebarGroupBy::Flat => FLAT_TASK_PREVIEW_LIMIT,
+                    SidebarGroupBy::Time | SidebarGroupBy::Status => {
+                        GROUPED_GLOBAL_PREVIEW_LIMIT
+                    }
+                    SidebarGroupBy::Project => TASK_PREVIEW_LIMIT,
+                },
+                TaskListScope::Search | TaskListScope::Pinned => TASK_PREVIEW_LIMIT,
+            }
         };
         let total_sessions = if show_all {
             sessions.len()
         } else {
             sessions.len().min(preview_limit)
         };
-        let suffix = project.map_or_else(String::new, |id| format!(".project.{id}"));
+        let suffix = format!(".{row_id_prefix}");
 
         let mut list = v_flex()
             .id(named_id(format!("sidebar-sessions{suffix}")))
             .accessibility_id(format!("tuka.sidebar.sessions{suffix}"))
             .role(Role::List)
             .aria_label("开发任务列表")
-            .flex_1()
+            .w_full()
+            .flex_shrink_0()
             .gap_0p5();
 
         let active_session_id = self
@@ -8953,10 +9688,7 @@ impl TukaApp {
             let waiting_answer = self.pending_questions.contains_key(&item.id);
             let sid_open_click = item.id.clone();
             let sid_open_key = item.id.clone();
-            let sid = item.id.clone();
             let pinned = item.pinned;
-            let archived = item.archived;
-            let app = cx.weak_entity();
             let title = if item.title.is_empty() {
                 "新对话".to_string()
             } else {
@@ -8981,7 +9713,7 @@ impl TukaApp {
             if !item.model.is_empty() {
                 meta_parts.push(format!("模型：{}", model_display_name(&item.model)));
             }
-            let project_name = project.is_none().then(|| {
+            let project_name = show_project_subtitle.then(|| {
                 self.projects
                     .iter()
                     .find(|p| p.id == item.project_id)
@@ -9023,7 +9755,7 @@ impl TukaApp {
 
             let mut open =
                 v_flex()
-                    .id(named_id(format!("sess:{}", item.id)))
+                    .id(named_id(format!("sess:{row_id_prefix}:{}", item.id)))
                     .accessibility_id(format!("tuka.sidebar.session.{}", item.id))
                     .role(Role::ListItem)
                     .aria_label(title.clone())
@@ -9076,7 +9808,10 @@ impl TukaApp {
             }
             title_row = title_row.child(
                 div()
-                    .id(named_id(format!("session-title:{}", item.id)))
+                    .id(named_id(format!(
+                        "session-title:{row_id_prefix}:{}",
+                        item.id
+                    )))
                     .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
                     .flex_1()
                     .min_w_0()
@@ -9104,7 +9839,7 @@ impl TukaApp {
                 };
                 title_row = title_row.child(
                     h_flex()
-                        .id(named_id(format!("sess-src:{}", item.id)))
+                        .id(named_id(format!("sess-src:{row_id_prefix}:{}", item.id)))
                         .tooltip(move |window, cx| Tooltip::new(badge_tip).build(window, cx))
                         .size(px(18.))
                         .flex_shrink_0()
@@ -9155,9 +9890,12 @@ impl TukaApp {
                 div().into_any_element()
             };
 
-            let row_group: SharedString = format!("sess-row:{}", item.id).into();
+            let row_group: SharedString = format!("sess-row:{row_id_prefix}:{}", item.id).into();
             let mut row_el = h_flex()
-                .id(named_id(format!("session-context:{}", item.id)))
+                .id(named_id(format!(
+                    "session-context:{row_id_prefix}:{}",
+                    item.id
+                )))
                 .group(row_group.clone())
                 .relative()
                 .w_full()
@@ -9186,76 +9924,28 @@ impl TukaApp {
                 .child(trailing)
                 .child(
                     div()
-                        .id(named_id(format!("session-menu-actions:{}", item.id)))
+                        .id(named_id(format!(
+                            "session-menu-actions:{row_id_prefix}:{}",
+                            item.id
+                        )))
                         .focusable()
                         .opacity(if active { 0.72 } else { 0.0 })
                         .group_hover(row_group, |s| s.opacity(0.95))
                         .in_focus(|s| s.opacity(1.0))
                         .child(
-                            Button::new(named_id(format!("task-menu:{}", item.id)))
+                            Button::new(named_id(format!("task-menu:{row_id_prefix}:{}", item.id)))
                                 .accessibility_id(format!("tuka.sidebar.session.{}.menu", item.id))
                                 .accessibility_label(format!("任务操作：{title}"))
                                 .tooltip("任务操作")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Ellipsis).xsmall())
-                                .dropdown_menu(move |menu, _, _| {
-                                    let (pin_id, archive_id, delete_id) =
-                                        (sid.clone(), sid.clone(), sid.clone());
-                                    let (pin_app, archive_app, delete_app) =
-                                        (app.clone(), app.clone(), app.clone());
-                                    menu.item(
-                                        PopupMenuItem::new(if pinned {
-                                            "取消置顶"
-                                        } else {
-                                            "置顶"
-                                        })
-                                        .icon(IconName::Pin)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _ = pin_app.update(cx, |this, cx| {
-                                                    this.update_navigation(
-                                                        pin_id.clone(),
-                                                        json!({"pinned":!pinned}),
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(if archived {
-                                            "移出归档"
-                                        } else {
-                                            "归档"
-                                        })
-                                        .icon(IconName::Archive)
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                let _ = archive_app.update(cx, |this, cx| {
-                                                    this.update_navigation(
-                                                        archive_id.clone(),
-                                                        json!({"archived":!archived}),
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .separator()
-                                    .item(
-                                        PopupMenuItem::new("删除任务…")
-                                            .icon(IconName::Trash)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = delete_app.update(cx, |this, cx| {
-                                                    this.confirm_delete(
-                                                        DeleteTarget::Session(delete_id.clone()),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            }),
-                                    )
+                                .dropdown_menu({
+                                    let app = cx.weak_entity();
+                                    let item = (*item).clone();
+                                    move |menu, _, _| {
+                                        populate_session_popup_menu(menu, app.clone(), item.clone())
+                                    }
                                 }),
                         ),
                 );
@@ -9271,78 +9961,19 @@ impl TukaApp {
                         .bg(theme.primary.opacity(0.85)),
                 );
             }
-            let edit_sid = item.id.clone();
-            let copy_sid = item.id.clone();
-            let export_sid = item.id.clone();
-            let delete_sid = item.id.clone();
             let app = cx.weak_entity();
-            let edit_app = app.clone();
-            let copy_app = app.clone();
-            let export_app = app.clone();
-            let session_title = item.title.clone();
-            let context_menu = move |menu: PopupMenu,
-                                     _: &mut Window,
-                                     _: &mut Context<PopupMenu>| {
-                let rename = edit_app.clone();
-                let copy = copy_app.clone();
-                let export = export_app.clone();
-                let delete = app.clone();
-                let rename_sid = edit_sid.clone();
-                let rename_title = session_title.clone();
-                let copy_sid = copy_sid.clone();
-                let export_sid = export_sid.clone();
-                let delete_sid = delete_sid.clone();
-                menu.item(
-                    PopupMenuItem::new("重命名…")
-                        .icon(IconName::Pencil)
-                        .on_click(move |_, window, cx| {
-                            let _ = rename.update(cx, |this, cx| {
-                                this.rename_session(
-                                    rename_sid.clone(),
-                                    rename_title.clone(),
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("复制会话 ID")
-                        .icon(IconName::Copy)
-                        .on_click(move |_, _, cx| {
-                            let _ = copy.update(cx, |this, cx| {
-                                this.copy_session_id(copy_sid.clone(), cx)
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("导出为 Markdown")
-                        .icon(IconName::Download)
-                        .on_click(move |_, _, cx| {
-                            let _ = export
-                                .update(cx, |this, cx| this.export_session(export_sid.clone(), cx));
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("删除任务…")
-                        .icon(IconName::Trash)
-                        .on_click(move |_, window, cx| {
-                            let _ = delete.update(cx, |this, cx| {
-                                this.confirm_delete(
-                                    DeleteTarget::Session(delete_sid.clone()),
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }),
-                )
+            let context_item = (*item).clone();
+            let context_menu =
+                move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                    populate_session_popup_menu(menu, app.clone(), context_item.clone())
             };
             list = list.child(row_el.context_menu(context_menu));
         }
 
-        if sessions.len() > preview_limit
-            || tasks.is_some_and(|tasks| !tasks.page.next_cursor.is_empty())
+        if scope != TaskListScope::Global
+            && override_items.is_none()
+            && (sessions.len() > preview_limit
+                || tasks.is_some_and(|tasks| !tasks.page.next_cursor.is_empty()))
         {
             let label = if show_all {
                 "收起".to_string()
@@ -9352,6 +9983,7 @@ impl TukaApp {
                 format!("查看全部 ({total_sessions}+)")
             };
             let click_scope = scope.clone();
+            let keyboard_scope = scope.clone();
             list = list.child(
                 h_flex()
                     .id(named_id(format!("task-list-size{suffix}")))
@@ -9380,7 +10012,7 @@ impl TukaApp {
                     .on_key_down(cx.listener(move |this, event, _, cx| {
                         if is_activation_key(event) {
                             cx.stop_propagation();
-                            this.toggle_task_list(scope.clone(), cx);
+                            this.toggle_task_list(keyboard_scope.clone(), cx);
                         }
                     }))
                     .child(
@@ -9395,7 +10027,17 @@ impl TukaApp {
             );
         }
 
-        if sessions.is_empty() && project.is_none_or(|id| id == self.selected_project) {
+        if override_items.is_none()
+            && sessions.is_empty()
+            && matches!(&scope, TaskListScope::Search | TaskListScope::Project(_))
+            && !source_items
+                .iter()
+                .any(|item| excluded_ids.contains(&item.id))
+            && !has_excluded_project_items
+            && project
+                .as_deref()
+                .is_none_or(|id| id == self.selected_project)
+        {
             let empty_title = if tasks.is_some_and(|tasks| tasks.loading.is_some()) {
                 "正在加载对话…"
             } else if search_query_active {
@@ -9404,6 +10046,8 @@ impl TukaApp {
                 "没有归档任务"
             } else if self.task_filter == TaskFilter::Unread {
                 "没有未读任务"
+            } else if self.task_filter == TaskFilter::Pinned {
+                "没有已置顶任务"
             } else {
                 "暂无对话"
             };
@@ -9530,7 +10174,7 @@ impl TukaApp {
         // 2. Collapsible Search box (opened via top bar Search icon or Ctrl+K / ⌘K)
         if self.search_visible || search_query_active {
             let result_hint = if search_query_active {
-                match self.task_lists.get(&None) {
+                match self.task_lists.get(&TaskListScope::Search) {
                     Some(tasks) if tasks.loading.is_none() => {
                         format!(
                             "所有项目中找到 {} 条匹配 · Esc 关闭",
@@ -9784,22 +10428,36 @@ impl TukaApp {
                     .child(nav_memory),
             )
             // 4. Projects & Conversations
-            .when(
-                self.task_filter != TaskFilter::Active || self.merge_projects,
-                |sidebar| {
+            .when(self.task_filter != TaskFilter::Active, |sidebar| {
+                let filter_label = match self.task_filter {
+                    TaskFilter::Active => "",
+                    TaskFilter::Unread => "未读",
+                    TaskFilter::Pinned => "已置顶",
+                    TaskFilter::Archived => "已归档",
+                };
                     sidebar.child(
+                    h_flex()
+                        .px_3()
+                        .py_1()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("当前筛选：{filter_label}")),
+                        )
+                        .child(
                         Button::new("clear-session-filters")
                             .ghost()
                             .xsmall()
-                            .label("清除筛选")
+                                .label("重置")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.merge_projects = false;
-                                this.task_lists.remove(&None);
                                 this.set_task_filter(TaskFilter::Active, cx);
                             })),
+                        ),
                     )
-                },
-            )
+            })
             .child(if search_query_active {
                 div()
                     .id("global-search-results")
@@ -9807,7 +10465,14 @@ impl TukaApp {
                     .min_h_0()
                     .px_2()
                     .overflow_y_scrollbar()
-                    .child(self.render_task_list(None, true, cx))
+                    .child(self.render_task_list(
+                        TaskListScope::Search,
+                        "search",
+                        true,
+                        &HashSet::new(),
+                        None,
+                        cx,
+                    ))
                     .into_any_element()
             } else {
                 self.render_project_navigation(cx).into_any_element()
@@ -10450,8 +11115,8 @@ impl TukaApp {
         } else {
             self.selected_model.as_str()
         };
-        let openai_account_switcher: Option<gpui::AnyElement> =
-            if effective_model.eq_ignore_ascii_case("openai")
+        let openai_account_switcher: Option<gpui::AnyElement> = if effective_model
+            .eq_ignore_ascii_case("openai")
                 && self.default_use_openai_oauth()
             {
                 self.settings
@@ -10472,9 +11137,7 @@ impl TukaApp {
                         let short_label = compact_account_pill_label(&full_label);
                         let active_plan = active_acct
                             .as_ref()
-                            .map(|a| {
-                                crate::ui::settings_view::format_openai_plan_label(&a.plan_type)
-                            })
+                        .map(|a| crate::ui::settings_view::format_openai_plan_label(&a.plan_type))
                             .unwrap_or_default();
                         let tip = if active_plan.is_empty() {
                             format!("切换 ChatGPT 订阅账号（当前：{full_label}）")
@@ -10515,9 +11178,8 @@ impl TukaApp {
                                     }
                                     let app = app_acct.clone();
                                     menu = menu.item(
-                                        PopupMenuItem::new(item_label)
-                                            .checked(is_active)
-                                            .on_click(move |_, window, cx| {
+                                    PopupMenuItem::new(item_label).checked(is_active).on_click(
+                                        move |_, window, cx| {
                                                 if !is_active {
                                                     let _ = app.update(cx, |this, cx| {
                                                         this.switch_openai_oauth_account(
@@ -10527,7 +11189,8 @@ impl TukaApp {
                                                         );
                                                     });
                                                 }
-                                            }),
+                                        },
+                                    ),
                                     );
                                 }
                                 let app_add = app_acct.clone();
@@ -10824,16 +11487,17 @@ impl TukaApp {
                                 .size_full()
                                 .cursor_pointer()
                                 .focus_visible(move |s| s.border_1().border_color(ring))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    {
+                                .on_mouse_down(MouseButton::Left, {
                                         let prewarm_source = fallback.source.clone();
                                         cx.listener(move |this, _, _, cx| {
                                             GlobalState::suppress_text_selection(cx);
-                                            this.prewarm_preview_image(prewarm_source.clone(), ImageGallerySource::Session, cx);
+                                        this.prewarm_preview_image(
+                                            prewarm_source.clone(),
+                                            ImageGallerySource::Session,
+                                            cx,
+                                        );
+                                    })
                                         })
-                                    },
-                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_gallery_image(
                                         gallery.clone(),
@@ -12043,9 +12707,7 @@ impl TukaApp {
             .and_then(|r| r.get("steps"))
             .and_then(|v| v.as_u64())
             .filter(|n| *n > 0)
-            .or_else(|| {
-                (!resolved_steps.is_empty()).then_some(resolved_steps.len() as u64)
-            });
+            .or_else(|| (!resolved_steps.is_empty()).then_some(resolved_steps.len() as u64));
         let screenshot_paths: Vec<PathBuf> = tc
             .result
             .as_ref()
@@ -12213,12 +12875,22 @@ impl TukaApp {
                     .px_1p5()
                     .py_px()
                     .rounded_sm()
-                    .bg(theme.primary.opacity(if self.is_dark { 0.16 } else { 0.10 }))
+                    .bg(theme
+                        .primary
+                        .opacity(if self.is_dark { 0.16 } else { 0.10 }))
                     .border_1()
-                    .border_color(theme.primary.opacity(if self.is_dark { 0.30 } else { 0.22 }))
+                    .border_color(
+                        theme
+                            .primary
+                            .opacity(if self.is_dark { 0.30 } else { 0.22 }),
+                    )
                     .text_xs()
                     .text_color(theme.primary)
-                    .child(Icon::new(IconName::Image).xsmall().text_color(theme.primary))
+                    .child(
+                        Icon::new(IconName::Image)
+                            .xsmall()
+                            .text_color(theme.primary),
+                    )
                     .child(format!("{total_screenshot_count} 张截图")),
             );
         }
@@ -12731,7 +13403,6 @@ impl TukaApp {
 
         // 4. Rendered Markdown Summary or Error + unified subagent image gallery
         if let Some(result) = &tc.result {
-
             if let Some(err_val) = result.get("error") {
                 let err_text = err_val
                     .as_str()
@@ -14704,6 +15375,7 @@ impl Render for TukaApp {
             let label = match action {
                 BannerAction::ApproveFeishu(_) => "去批准",
                 BannerAction::Reply(_) => "去回复",
+                BannerAction::Unarchive(_) => "撤销",
             };
             content = content.child(
                 h_flex()
@@ -14726,7 +15398,8 @@ impl Render for TukaApp {
                                     matches!(action, BannerAction::ApproveFeishu(_))
                                         && this.active_page == ActivePage::Settings
                                         && this.settings_tab == SettingsTab::Feishu;
-                                if stays_on_feishu
+                                if matches!(action, BannerAction::Unarchive(_))
+                                    || stays_on_feishu
                                     || !this.confirm_discard(
                                         move |this, window, cx| {
                                             this.open_banner_action(next.clone(), window, cx)
@@ -15168,48 +15841,6 @@ fn seed_session_image_dimensions(
     }
 }
 
-fn parse_rfc3339_unix_secs(ts: &str) -> Option<(i64, u32, u32)> {
-    let s = ts.trim();
-    if s.len() < 19 {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let minute: i64 = s.get(14..16)?.parse().ok()?;
-    let second: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Parse timezone suffix (`Z`, `+HH:MM`, or `-HH:MM`) after optional fractional seconds.
-    let mut rest = &s[19..];
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
-        rest = &after_dot[digits..];
-    }
-    let tz_offset_secs: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
-        0
-    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 {
-        let sign = if rest.starts_with('+') { 1 } else { -1 };
-        let tzh: i64 = rest.get(1..3)?.parse().ok()?;
-        let tzm: i64 = rest.get(4..6)?.parse().ok()?;
-        sign * (tzh * 3600 + tzm * 60)
-    } else {
-        0
-    };
-    // Howard Hinnant's civil-from-days inverse algorithm -> days since 1970-01-01.
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    let unix_secs = days * 86400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
-    Some((unix_secs, month, day))
-}
-
 fn format_relative_time(ts: &str) -> String {
     let Some((secs, month, day)) = parse_rfc3339_unix_secs(ts) else {
         return String::new();
@@ -15247,10 +15878,233 @@ fn open_in_file_manager_label() -> &'static str {
     }
 }
 
+fn populate_session_popup_menu(
+    menu: PopupMenu,
+    app: gpui::WeakEntity<TukaApp>,
+    item: SessionListItem,
+) -> PopupMenu {
+    let pinned = item.pinned;
+    let unread = item.unread;
+    let archived = item.archived;
+    let pin_app = app.clone();
+    let pin_id = item.id.clone();
+    let unread_app = app.clone();
+    let unread_id = item.id.clone();
+    let rename_app = app.clone();
+    let rename_id = item.id.clone();
+    let rename_title = item.title.clone();
+    let archive_app = app.clone();
+    let archive_id = item.id.clone();
+    let archive_title = item.title.clone();
+    let copy_app = app.clone();
+    let copy_id = item.id.clone();
+    let export_app = app.clone();
+    let export_id = item.id.clone();
+    let delete_app = app;
+    let delete_id = item.id.clone();
+    menu.item(
+        PopupMenuItem::new(if pinned { "取消置顶" } else { "置顶" })
+            .icon(IconName::Pin)
+            .on_click(move |_, _, cx| {
+                let _ = pin_app.update(cx, |this, cx| {
+                    this.update_navigation(pin_id.clone(), json!({"pinned": !pinned}), cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(if unread {
+            "标为已读"
+        } else {
+            "标为未读"
+        })
+        .icon(if unread {
+            IconName::CircleCheck
+        } else {
+            IconName::CircleAlert
+        })
+        .on_click(move |_, _, cx| {
+            let _ = unread_app.update(cx, |this, cx| {
+                this.set_session_unread(unread_id.clone(), !unread, cx);
+            });
+        }),
+    )
+    .item(
+        PopupMenuItem::new("重命名…")
+            .icon(IconName::Pencil)
+            .on_click(move |_, window, cx| {
+                let _ = rename_app.update(cx, |this, cx| {
+                    this.rename_session(rename_id.clone(), rename_title.clone(), window, cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(if archived { "移出归档" } else { "归档" })
+            .icon(IconName::Archive)
+            .on_click(move |_, window, cx| {
+                let _ = archive_app.update(cx, |this, cx| {
+                    this.request_toggle_archive(
+                        archive_id.clone(),
+                        archive_title.clone(),
+                        archived,
+                        window,
+                        cx,
+                    );
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("复制会话 ID")
+            .icon(IconName::Copy)
+            .on_click(move |_, _, cx| {
+                let _ = copy_app.update(cx, |this, cx| {
+                    this.copy_session_id(copy_id.clone(), cx);
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("导出为 Markdown")
+            .icon(IconName::Download)
+            .on_click(move |_, _, cx| {
+                let _ = export_app.update(cx, |this, cx| {
+                    this.export_session(export_id.clone(), cx);
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("删除任务…")
+            .icon(IconName::Trash)
+            .on_click(move |_, window, cx| {
+                let _ = delete_app.update(cx, |this, cx| {
+                    this.confirm_delete(DeleteTarget::Session(delete_id.clone()), window, cx);
+                });
+            }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_sidebar_view_menu(
+    mut menu: PopupMenu,
+    app: gpui::WeakEntity<TukaApp>,
+    group_by: SidebarGroupBy,
+    project_sort: ProjectSortOrder,
+    filter: TaskFilter,
+    show_pinned: bool,
+    float_active: bool,
+    hide_empty: bool,
+) -> PopupMenu {
+    menu = menu.label("分组方式");
+    for (label, group) in [
+        ("按项目", SidebarGroupBy::Project),
+        ("按时间", SidebarGroupBy::Time),
+        ("按状态（收件箱）", SidebarGroupBy::Status),
+        ("不分组（平铺）", SidebarGroupBy::Flat),
+    ] {
+        let target = app.clone();
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .checked(group_by == group)
+                .on_click(move |_, _, cx| {
+                    let _ = target.update(cx, |this, cx| {
+                        if this.sidebar_group_by != group {
+                            this.sidebar_group_by = group;
+                            this.task_lists.clear();
+                            this.refresh_sessions(cx);
+                        }
+                    });
+                }),
+        );
+    }
+    if group_by == SidebarGroupBy::Project {
+        menu = menu.separator().label("项目排序");
+        for (label, order) in [
+            ("最近活跃优先", ProjectSortOrder::RecentActivity),
+            ("按名称 A–Z", ProjectSortOrder::NameAsc),
+        ] {
+            let target = app.clone();
+            menu = menu.item(
+                PopupMenuItem::new(label)
+                    .checked(project_sort == order)
+                    .on_click(move |_, _, cx| {
+                        let _ = target.update(cx, |this, cx| {
+                            this.sidebar_project_sort = order;
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+    }
+    menu = menu.separator().label("筛选");
+    for (label, task_filter) in [
+        ("全部活跃", TaskFilter::Active),
+        ("只看未读", TaskFilter::Unread),
+        ("只看已置顶", TaskFilter::Pinned),
+        ("已归档", TaskFilter::Archived),
+    ] {
+        let target = app.clone();
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .checked(filter == task_filter)
+                .on_click(move |_, _, cx| {
+                    let _ = target.update(cx, |this, cx| {
+                        this.set_task_filter(task_filter, cx);
+                    });
+                }),
+        );
+    }
+    let pinned_app = app.clone();
+    let float_app = app.clone();
+    let empty_app = app.clone();
+    let project_app = app;
+    menu.separator()
+        .label("显示选项")
+        .item(
+            PopupMenuItem::new("置顶会话独立显示")
+                .checked(show_pinned)
+                .on_click(move |_, _, cx| {
+                    let _ = pinned_app.update(cx, |this, cx| {
+                        this.sidebar_show_pinned_section = !this.sidebar_show_pinned_section;
+                        this.task_lists.clear();
+                        this.refresh_sessions(cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new("活跃任务自动浮顶")
+                .checked(float_active)
+                .on_click(move |_, _, cx| {
+                    let _ = float_app.update(cx, |this, cx| {
+                        this.sidebar_float_active_tasks = !this.sidebar_float_active_tasks;
+                        cx.notify();
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new("筛选时隐藏空项目")
+                .checked(hide_empty)
+                .on_click(move |_, _, cx| {
+                    let _ = empty_app.update(cx, |this, cx| {
+                        this.sidebar_hide_empty_projects = !this.sidebar_hide_empty_projects;
+                        cx.notify();
+                    });
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("新建多目录项目…")
+                .icon(IconName::FolderPlus)
+                .on_click(move |_, window, cx| {
+                    let _ = project_app.update(cx, |this, cx| this.edit_project(None, window, cx));
+                }),
+        )
+}
+
 fn populate_project_popup_menu(
     mut menu: PopupMenu,
     app: gpui::WeakEntity<TukaApp>,
     project: Project,
+    pinned: bool,
 ) -> PopupMenu {
     let new_chat_app = app.clone();
     let new_chat_id = project.id.clone();
@@ -15265,6 +16119,25 @@ fn populate_project_popup_menu(
                     this.composer_input.focus_handle(cx).focus(window, cx);
                 });
             }),
+    );
+
+    let pin_app = app.clone();
+    let pin_project_id = project.id.clone();
+    menu = menu.item(
+        PopupMenuItem::new(if pinned {
+            "取消置顶项目"
+        } else {
+            "置顶项目"
+        })
+        .icon(IconName::Pin)
+        .on_click(move |_, _, cx| {
+            let _ = pin_app.update(cx, |this, cx| {
+                if !this.pinned_projects.remove(&pin_project_id) {
+                    this.pinned_projects.insert(pin_project_id.clone());
+                }
+                cx.notify();
+            });
+        }),
     );
 
     let add_folder_app = app.clone();
@@ -15434,7 +16307,7 @@ fn push_nav_entry(history: &mut Vec<NavEntry>, index: &mut usize, entry: NavEntr
 }
 
 fn prune_session_from_task_lists(
-    task_lists: &mut HashMap<Option<String>, TaskList>,
+    task_lists: &mut HashMap<TaskListScope, TaskList>,
     session_id: &str,
 ) -> bool {
     let mut removed = false;
@@ -15576,7 +16449,7 @@ mod tests {
         };
         let mut lists = HashMap::new();
         lists.insert(
-            None,
+            TaskListScope::Global,
             TaskList {
                 page: SessionListResponse {
                     sessions: vec![make_item("s1"), make_item("s2")],
@@ -15586,7 +16459,7 @@ mod tests {
             },
         );
         lists.insert(
-            Some(String::new()),
+            TaskListScope::Project(String::new()),
             TaskList {
                 page: SessionListResponse {
                     sessions: vec![make_item("s1")],
@@ -15599,7 +16472,7 @@ mod tests {
         assert!(prune_session_from_task_lists(&mut lists, "s1"));
         assert!(!prune_session_from_task_lists(&mut lists, "s1"));
         assert_eq!(
-            lists[&None]
+            lists[&TaskListScope::Global]
                 .page
                 .sessions
                 .iter()
@@ -15607,7 +16480,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["s2"]
         );
-        assert!(lists[&Some(String::new())].page.sessions.is_empty());
+        assert!(
+            lists[&TaskListScope::Project(String::new())]
+                .page
+                .sessions
+                .is_empty()
+        );
     }
 
     #[test]
@@ -16074,7 +16952,8 @@ fn resolve_subagent_steps(
                 if kind.eq_ignore_ascii_case("crop") {
                     continue;
                 }
-                let Some(step) = item.get("step").and_then(|v| v.as_u64()).filter(|n| *n > 0) else {
+                let Some(step) = item.get("step").and_then(|v| v.as_u64()).filter(|n| *n > 0)
+                else {
                     continue;
                 };
                 let Some(path) = item

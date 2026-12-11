@@ -1,5 +1,6 @@
 use gpui::{App, Bounds, Pixels, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 pub const DEFAULT_UI_SCALE_PCT: u16 = 100;
@@ -55,6 +56,28 @@ pub fn normalize_ui_scale_pct(pct: u16) -> u16 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarGroupBy {
+    #[default]
+    Project,
+    Time,
+    Status,
+    Flat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSortOrder {
+    #[default]
+    RecentActivity,
+    NameAsc,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopPreferences {
@@ -68,6 +91,17 @@ pub struct DesktopPreferences {
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
     pub skipped_update_version: Option<String>,
+    pub sidebar_group_by: SidebarGroupBy,
+    pub sidebar_project_sort: ProjectSortOrder,
+    #[serde(default = "default_true")]
+    pub sidebar_show_pinned_section: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_float_active_tasks: bool,
+    #[serde(default = "default_true")]
+    pub sidebar_hide_empty_projects: bool,
+    pub sidebar_collapsed_projects: BTreeSet<String>,
+    pub sidebar_collapsed_sections: BTreeSet<String>,
+    pub sidebar_pinned_projects: BTreeSet<String>,
     window: Option<WindowGeometry>,
 }
 
@@ -93,6 +127,14 @@ impl Default for DesktopPreferences {
             auto_check_updates: true,
             auto_download_updates: true,
             skipped_update_version: None,
+            sidebar_group_by: SidebarGroupBy::default(),
+            sidebar_project_sort: ProjectSortOrder::default(),
+            sidebar_show_pinned_section: true,
+            sidebar_float_active_tasks: true,
+            sidebar_hide_empty_projects: true,
+            sidebar_collapsed_projects: BTreeSet::new(),
+            sidebar_collapsed_sections: BTreeSet::new(),
+            sidebar_pinned_projects: BTreeSet::new(),
             window: None,
         }
     }
@@ -183,6 +225,14 @@ mod tests {
             auto_check_updates: false,
             auto_download_updates: false,
             skipped_update_version: Some("0.1.9".to_string()),
+            sidebar_group_by: SidebarGroupBy::Status,
+            sidebar_project_sort: ProjectSortOrder::NameAsc,
+            sidebar_show_pinned_section: false,
+            sidebar_float_active_tasks: false,
+            sidebar_hide_empty_projects: false,
+            sidebar_collapsed_projects: ["project-a".to_string()].into(),
+            sidebar_collapsed_sections: ["time:today".to_string()].into(),
+            sidebar_pinned_projects: ["project-b".to_string()].into(),
             ..Default::default()
         };
         prefs.capture_bounds(WindowBounds::Maximized(Bounds::new(
@@ -203,6 +253,21 @@ mod tests {
         assert_eq!(normalize_ui_scale_pct(50), MIN_UI_SCALE_PCT);
         assert_eq!(normalize_ui_scale_pct(200), MAX_UI_SCALE_PCT);
         assert_eq!(normalize_ui_scale_pct(105), 105);
+
+        std::fs::write(
+            &path,
+            br#"{"dark":true,"sidebar_visible":false,"ui_scale_pct":100}"#,
+        )
+        .unwrap();
+        let upgraded = DesktopPreferences::load(&path);
+        assert!(upgraded.sidebar_show_pinned_section);
+        assert!(upgraded.sidebar_float_active_tasks);
+        assert!(upgraded.sidebar_hide_empty_projects);
+        assert_eq!(upgraded.sidebar_group_by, SidebarGroupBy::Project);
+        assert_eq!(
+            upgraded.sidebar_project_sort,
+            ProjectSortOrder::RecentActivity
+        );
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

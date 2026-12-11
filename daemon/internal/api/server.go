@@ -667,6 +667,14 @@ func (s *Server) listSessions(w http.ResponseWriter, request *http.Request) {
 			*target = value
 		}
 	}
+	if request.URL.Query().Has("pinned") {
+		value, err := strconv.ParseBool(request.URL.Query().Get("pinned"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "pinned 必须是 true 或 false")
+			return
+		}
+		nav.Pinned = &value
+	}
 	// Preserve the unpaginated response for parameter-free legacy clients.
 	if len(request.URL.Query()) == 0 {
 		s.listAllSessions(w, request, userID)
@@ -797,8 +805,13 @@ func (s *Server) patchSessionNavigation(w http.ResponseWriter, request *http.Req
 		return
 	}
 	var patch sessioncatalog.NavigationPatch
-	if err := decodeJSON(request.Body, 4<<10, &patch); err != nil || (patch.Pinned == nil && patch.Archived == nil && patch.ReadThrough == nil) {
-		writeError(w, http.StatusBadRequest, "invalid_argument", "请提供 pinned、archived 或 readThrough")
+	if err := decodeJSON(request.Body, 4<<10, &patch); err != nil ||
+		(patch.Pinned == nil && patch.Archived == nil && patch.ReadThrough == nil && patch.Unread == nil) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "请提供 pinned、archived、unread 或 readThrough")
+		return
+	}
+	if patch.Unread != nil && patch.ReadThrough != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "unread 与 readThrough 不能同时提供")
 		return
 	}
 	if s.cfg.SessionCatalog == nil {

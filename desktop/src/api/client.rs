@@ -21,6 +21,17 @@ pub(crate) struct SessionHttpTiming {
     pub response_bytes: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionListQuery<'a> {
+    pub query: &'a str,
+    pub project: Option<&'a str>,
+    pub unread: bool,
+    pub archived: bool,
+    pub pinned: Option<bool>,
+    pub expanded: bool,
+    pub limit_override: Option<usize>,
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     http: Client,
@@ -285,28 +296,28 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
-    pub async fn list_sessions(
-        &self,
-        query: &str,
-        project: Option<&str>,
-        unread: bool,
-        archived: bool,
-        expanded: bool,
-    ) -> Result<SessionListResponse> {
-        let limit = if expanded {
+    pub async fn list_sessions(&self, query: SessionListQuery<'_>) -> Result<SessionListResponse> {
+        let limit = if query.expanded {
             100
-        } else if project.is_some() {
+        } else if let Some(limit) = query.limit_override {
+            limit.clamp(1, 100)
+        } else if query.project.is_some() {
             PROJECT_TASK_PREVIEW_LIMIT
         } else {
             TASK_PREVIEW_LIMIT
         };
-        let mut path =
-            format!("/api/chat/sessions?limit={limit}&unread={unread}&archived={archived}");
-        if let Some(id) = project {
+        let mut path = format!(
+            "/api/chat/sessions?limit={limit}&unread={}&archived={}",
+            query.unread, query.archived
+        );
+        if let Some(id) = query.project {
             path.push_str(&format!("&projectId={}", url_encode(id)));
         }
-        if !query.trim().is_empty() {
-            path.push_str(&format!("&q={}", url_encode(query.trim())));
+        if let Some(pinned) = query.pinned {
+            path.push_str(&format!("&pinned={pinned}"));
+        }
+        if !query.query.trim().is_empty() {
+            path.push_str(&format!("&q={}", url_encode(query.query.trim())));
         }
         let resp = self
             .request(Method::GET, &path)
@@ -316,7 +327,7 @@ impl ApiClient {
         let mut result: SessionListResponse = Self::check_json(resp, None).await?;
         let mut seen: std::collections::HashSet<_> =
             result.sessions.iter().map(|i| i.id.clone()).collect();
-        while expanded && !result.next_cursor.is_empty() {
+        while query.expanded && !result.next_cursor.is_empty() {
             let resp = self
                 .request(
                     Method::GET,

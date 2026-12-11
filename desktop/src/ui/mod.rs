@@ -11,5 +11,6 @@ pub mod qr;
 pub mod question_panel;
 pub mod selectable_text;
 pub mod settings_view;
+pub mod sidebar_model;
 pub mod spinner;
 pub mod theme;

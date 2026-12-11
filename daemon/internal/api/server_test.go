@@ -315,7 +315,23 @@ func TestSessionNavigationRoundTrip(t *testing.T) {
 	if items := list("?limit=8"); len(items) != 1 || !items[0].Pinned || items[0].Archived || items[0].Unread {
 		t.Fatal(items)
 	}
+	if items := list("?pinned=true"); len(items) != 1 || items[0].ID != "task" {
+		t.Fatal(items)
+	}
+	if items := list("?pinned=false"); len(items) != 0 {
+		t.Fatal(items)
+	}
+	request("PATCH", "/task/navigation", `{"unread":true}`, "owner", 204)
+	if items := list("?unread=true"); len(items) != 1 || items[0].ID != "task" {
+		t.Fatal(items)
+	}
+	request("PATCH", "/task/navigation", `{"unread":false}`, "owner", 204)
+	if items := list("?unread=true"); len(items) != 0 {
+		t.Fatal(items)
+	}
+	request("PATCH", "/task/navigation", `{"unread":true,"readThrough":"`+updated+`"}`, "owner", 400)
 	request("GET", "?unread=invalid", "", "owner", 400)
+	request("GET", "?pinned=invalid", "", "owner", 400)
 }
 
 func TestLegacySessionListDoesNotLoadSessionDetails(t *testing.T) {

@@ -50,12 +50,17 @@ type Query struct {
 }
 
 // Channel pickers omit Navigation and retain activity-only ordering.
-type NavigationFilter struct{ UnreadOnly, Archived bool }
+type NavigationFilter struct {
+	UnreadOnly bool
+	Archived   bool
+	Pinned     *bool
+}
 
 type NavigationPatch struct {
 	Pinned      *bool      `json:"pinned"`
 	Archived    *bool      `json:"archived"`
 	ReadThrough *time.Time `json:"readThrough"`
+	Unread      *bool      `json:"unread"`
 }
 
 type Item struct {
@@ -128,17 +133,40 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 // UpdateNavigation neither appends a chat event nor locks a running turn. A late
 // read receipt must not acknowledge newer activity or regress a newer receipt.
 func (s *Store) UpdateNavigation(ctx context.Context, app, user, id string, patch NavigationPatch) error {
+	if patch.Unread != nil && patch.ReadThrough != nil {
+		return fmt.Errorf("unread and readThrough are mutually exclusive")
+	}
 	var seen *int64
 	if patch.ReadThrough != nil {
 		ms := patch.ReadThrough.UnixMilli()
 		seen = &ms
 	}
+	readMode := 0
+	if patch.Unread != nil {
+		if *patch.Unread {
+			readMode = 1
+		} else {
+			readMode = 2
+		}
+	}
 	result, err := s.db.ExecContext(ctx, `INSERT INTO session_navigation(app_name,user_id,id,pinned,archived,read_ms)
-        SELECT app_name,user_id,id,COALESCE(?,0),COALESCE(?,0),MIN(COALESCE(?,0),`+activityTimeExpression+`)
+        SELECT app_name,user_id,id,COALESCE(?,0),COALESCE(?,0),
+            CASE
+                WHEN ? = 1 THEN 0
+                WHEN ? = 2 THEN `+activityTimeExpression+`
+                ELSE MIN(COALESCE(?,0),`+activityTimeExpression+`)
+            END
         FROM sessions WHERE app_name=? AND user_id=? AND id=?
         ON CONFLICT(app_name,user_id,id) DO UPDATE SET
-            pinned=COALESCE(?,pinned), archived=COALESCE(?,archived), read_ms=MAX(read_ms,excluded.read_ms)`,
-		patch.Pinned, patch.Archived, seen, app, user, id, patch.Pinned, patch.Archived)
+            pinned=COALESCE(?,pinned),
+            archived=COALESCE(?,archived),
+            read_ms=CASE
+                WHEN ? = 1 THEN 0
+                ELSE MAX(read_ms,excluded.read_ms)
+            END`,
+		patch.Pinned, patch.Archived, readMode, readMode, seen,
+		app, user, id,
+		patch.Pinned, patch.Archived, readMode)
 	if err != nil {
 		return err
 	}
@@ -200,6 +228,10 @@ func (s *Store) List(ctx context.Context, query Query) (Page, error) {
 		args = append(args, nav.Archived)
 		if nav.UnreadOnly {
 			statement += ` AND activity_time > read_ms`
+		}
+		if nav.Pinned != nil {
+			statement += ` AND pinned = ?`
+			args = append(args, *nav.Pinned)
 		}
 	}
 	cursor, cmp, order := query.After, "<", " DESC"
