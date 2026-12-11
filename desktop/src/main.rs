@@ -17,7 +17,7 @@ use crate::sidecar::SidecarManager;
 use crate::tray::{TrayCommand, TrayHandle, setup_tray};
 use crate::ui::app_shell::{
     CancelRun, CloseInspector, FocusTaskSearch, NavigateBack, NavigateForward, NewTask,
-    OpenSettings, ToggleInspector, ToggleSidebar, TukaApp, WindowReopenState,
+    OpenSettings, SaveDocument, ToggleInspector, ToggleSidebar, TukaApp, WindowReopenState,
 };
 use crate::updater::{UpdateManager, UpdatePhase, UpdateSettings};
 use gpui::{
@@ -1008,6 +1008,7 @@ fn macos_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-[", NavigateBack, None),
         KeyBinding::new("cmd-]", NavigateForward, None),
+        KeyBinding::new("cmd-s", SaveDocument, None),
         KeyBinding::new("escape", CancelRun, None),
     ]
 }
@@ -1023,6 +1024,7 @@ fn non_macos_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("alt-left", NavigateBack, None),
         KeyBinding::new("alt-right", NavigateForward, None),
+        KeyBinding::new("ctrl-s", SaveDocument, None),
         KeyBinding::new("escape", CancelRun, None),
     ]
 }
@@ -1035,8 +1037,8 @@ mod keybinding_tests {
     fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
         let mac = macos_key_bindings();
         let win = non_macos_key_bindings();
-        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 11 } else { 9 });
-        assert_eq!(win.len(), 9);
+        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 12 } else { 10 });
+        assert_eq!(win.len(), 10);
         #[cfg(target_os = "macos")]
         {
             use gpui::Action as _;

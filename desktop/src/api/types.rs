@@ -708,7 +708,16 @@ pub struct ScheduleDraft {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySourceView {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub event_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryEntryView {
     pub path: String,
@@ -724,6 +733,8 @@ pub struct MemoryEntryView {
     pub revision: String,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub sources: Vec<MemorySourceView>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -31,6 +31,13 @@ use crate::ui::image_viewer::{
     subagent_step_shot_key,
 };
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
+use crate::ui::memory_view::{
+    MemoryDocState, MemoryEditTarget, MemoryForm, MemoryPanelCallbacks, MemoryPanelProps,
+    MemoryWorkspaceState, build_memory_content, clear_memory_inputs, hydrate_memory_inputs,
+    memory_form_from_file, memory_form_from_inputs, memory_path_for_name,
+    pick_next_memory_after_delete, render_memory_panel, sort_and_filter_memories,
+    validate_memory_form,
+};
 use crate::ui::model_icons::{model_display_name, model_logo_icon};
 use crate::ui::preferences::{
     DesktopPreferences, ProjectSortOrder, SidebarGroupBy, UI_SCALE_PRESETS, UiTextSmoothing,
@@ -95,6 +102,7 @@ actions!(
         OpenSettings,
         NavigateBack,
         NavigateForward,
+        SaveDocument,
         CancelRun
     ]
 );
@@ -315,10 +323,7 @@ pub struct TukaApp {
     schedule_validation: Option<String>,
     keys_to_clear: HashSet<String>,
     memories: Vec<MemoryEntryView>,
-    selected_memory_path: String,
-    selected_memory_revision: String,
-    memory_saved: Option<String>,
-    memory_saving: bool,
+    memory_workspace: MemoryWorkspaceState,
     memory_request: u64,
     memory_list_request: u64,
     allow_unbound_dm_draft: bool,
@@ -460,9 +465,26 @@ impl TukaApp {
             &settings_inputs.feishu_allowed_groups,
             &settings_inputs.sched_name,
             &settings_inputs.sched_time,
+            &settings_inputs.memory_name,
+            &settings_inputs.memory_summary,
+            &settings_inputs.memory_scope,
+            &settings_inputs.memory_search,
+            &settings_inputs.memory_idle_seconds,
         ] {
             subs.push(cx.observe(input, |_, _, cx| cx.notify()));
         }
+        subs.push(cx.subscribe_in(
+            &settings_inputs.memory_idle_seconds,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && this.active_page == ActivePage::Settings
+                    && this.settings_tab == SettingsTab::Memory
+                {
+                    this.save_memory_idle_seconds(window, cx);
+                }
+            },
+        ));
         for textarea in [
             &settings_inputs.memory_editor,
             &settings_inputs.sched_prompt,
@@ -630,10 +652,7 @@ impl TukaApp {
             schedule_validation: None,
             keys_to_clear: HashSet::new(),
             memories: Vec::new(),
-            selected_memory_path: String::new(),
-            selected_memory_revision: String::new(),
-            memory_saved: None,
-            memory_saving: false,
+            memory_workspace: MemoryWorkspaceState::new(),
             memory_request: 0,
             memory_list_request: 0,
             allow_unbound_dm_draft: false,
@@ -2075,6 +2094,38 @@ impl TukaApp {
                     this.schedules = schedules;
                     if this.memory_list_request == memory_request {
                         this.memories = memories;
+                        let mut refresh_viewing_path: Option<String> = None;
+                        let mut reset_deleted = false;
+                        if let Some(active_path) =
+                            this.memory_workspace.active_path().map(str::to_string)
+                        {
+                            if let Some(updated) =
+                                this.memories.iter().find(|e| e.path == active_path).cloned()
+                            {
+                                if let MemoryDocState::Viewing { revision, .. } =
+                                    &this.memory_workspace.doc
+                                    && !updated.revision.is_empty()
+                                    && updated.revision != *revision
+                                {
+                                    refresh_viewing_path = Some(updated.path.clone());
+                                }
+                                this.memory_workspace.sync_entry_metadata(&updated);
+                            } else if !this.memory_workspace.is_editing() {
+                                reset_deleted = true;
+                            }
+                        }
+                        if reset_deleted {
+                            this.memory_workspace.doc = MemoryDocState::Empty;
+                        }
+                        if let Some(path) = refresh_viewing_path {
+                            this.fetch_memory_file(path, false, cx);
+                        } else if this.active_page == ActivePage::Settings
+                            && this.settings_tab == SettingsTab::Memory
+                            && this.settings.memory.enabled
+                            && matches!(this.memory_workspace.doc, MemoryDocState::Empty)
+                        {
+                            this.auto_select_first_memory(cx);
+                        }
                     }
                     this.feishu_bind = f_bind;
                     this.feishu_status = f_stat;
@@ -2657,9 +2708,7 @@ impl TukaApp {
                 self.settings_inputs.feishu_dirty(&self.settings, cx)
                     || self.allow_unbound_dm_draft != self.settings.feishu.allow_unbound_dm
             }
-            SettingsTab::Memory => self.memory_saved.as_ref().is_some_and(|saved| {
-                self.settings_inputs.memory_editor.read(cx).value().as_str() != saved
-            }),
+            SettingsTab::Memory => self.memory_workspace.is_dirty(&self.settings_inputs, cx),
             SettingsTab::Schedules => {
                 !self.settings_inputs.sched_name.read(cx).value().is_empty()
                     || !self
@@ -2682,7 +2731,7 @@ impl TukaApp {
         next: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.is_dirty(cx) || self.settings_saving || self.memory_saving {
+        if !self.is_dirty(cx) || self.settings_saving || self.memory_workspace.saving {
             return false;
         }
         let handle = self.window_handle;
@@ -2739,10 +2788,7 @@ impl TukaApp {
                     .hydrate_feishu(&self.settings, window, cx);
             }
             SettingsTab::Memory => {
-                let saved = self.memory_saved.clone().unwrap_or_default();
-                self.settings_inputs
-                    .memory_editor
-                    .update(cx, |s, cx| s.set_value(saved, window, cx));
+                self.discard_memory_edit(window, cx);
             }
             SettingsTab::Schedules => self.reset_schedule_form(window, cx),
             SettingsTab::Browser | SettingsTab::Workspace => {}
@@ -3227,6 +3273,12 @@ impl TukaApp {
         self.record_nav(NavEntry::Settings(tab));
         if tab == SettingsTab::Models {
             self.refresh_models(cx);
+        }
+        if tab == SettingsTab::Memory
+            && self.settings.memory.enabled
+            && matches!(self.memory_workspace.doc, MemoryDocState::Empty)
+        {
+            self.auto_select_first_memory(cx);
         }
         self.refresh_management_tabs(cx);
         cx.notify();
@@ -4983,6 +5035,23 @@ impl TukaApp {
             cx.notify();
             return;
         }
+        if self.active_page == ActivePage::Settings
+            && self.settings_tab == SettingsTab::Memory
+            && !window.has_active_dialog(cx)
+            && self.image_viewer.is_none()
+        {
+            if self.memory_workspace.is_editing() {
+                self.cancel_memory_edit(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.memory_workspace.settings_open {
+                self.memory_workspace.settings_open = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         let action = escape_action(
             self.image_viewer.is_some() || window.has_active_dialog(cx),
             self.diff_fullscreen || self.search_visible || self.active_page != ActivePage::Chat,
@@ -6267,12 +6336,9 @@ impl TukaApp {
                         this.settings = updated;
                         if !this.settings.memory.enabled {
                             this.memories.clear();
-                            this.selected_memory_path.clear();
-                            this.selected_memory_revision.clear();
-                            this.memory_saved = None;
-                            this.settings_inputs
-                                .memory_editor
-                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.memory_workspace.settings_open = false;
+                            this.memory_workspace
+                                .reset(&this.settings_inputs, window, cx);
                         }
                         this.refresh_models(cx);
                         this.refresh_settings_and_feishu(window, cx);
@@ -6456,10 +6522,10 @@ impl TukaApp {
                         let project_name_done = project_name_done.clone();
                         let _ = entity.update(cx, |this, cx| {
                             if matches!(target, DeleteTarget::Memory { .. }) {
-                                if this.memory_saving {
+                                if this.memory_workspace.saving {
                                     return;
                                 }
-                                this.memory_saving = true;
+                                this.memory_workspace.saving = true;
                                 cx.notify();
                             }
                             if let DeleteTarget::Session(ref id) = target {
@@ -6509,7 +6575,7 @@ impl TukaApp {
                                         this.deleting_sessions.remove(id);
                                     }
                                     if matches!(target, DeleteTarget::Memory { .. }) {
-                                        this.memory_saving = false;
+                                        this.memory_workspace.saving = false;
                                     }
                                     match result {
                                         Ok(Ok(())) => {
@@ -6559,17 +6625,30 @@ impl TukaApp {
                                                     }
                                                 }
                                                 DeleteTarget::Memory { path, .. } => {
+                                                    let query = this
+                                                        .settings_inputs
+                                                        .memory_search
+                                                        .read(cx)
+                                                        .value();
+                                                    let next_path = pick_next_memory_after_delete(
+                                                        &this.memories,
+                                                        &path,
+                                                        &this.memory_workspace.category_filter,
+                                                        query.as_ref(),
+                                                    );
                                                     this.memories
                                                         .retain(|entry| entry.path != path);
-                                                    if this.selected_memory_path == path {
-                                                        this.selected_memory_path.clear();
-                                                        this.selected_memory_revision.clear();
-                                                        this.memory_saved = None;
-                                                        this.settings_inputs
-                                                            .memory_editor
-                                                            .update(cx, |s, cx| {
-                                                                s.set_value("", window, cx)
-                                                            });
+                                                    if this.memory_workspace.active_path()
+                                                        == Some(path.as_str())
+                                                    {
+                                                        this.memory_workspace.reset(
+                                                            &this.settings_inputs,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        if let Some(next) = next_path {
+                                                            this.fetch_memory_file(next, true, cx);
+                                                        }
                                                     }
                                                 }
                                                 _ => {}
@@ -14188,8 +14267,150 @@ impl TukaApp {
             .child(right_cluster)
     }
 
+    fn memory_storage_dir(&self) -> Option<String> {
+        let data_dir = self.api.endpoint().data_dir;
+        if data_dir.trim().is_empty() {
+            return None;
+        }
+        Some(
+            Path::new(&data_dir)
+                .join("sessions")
+                .join("memory")
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn save_memory_idle_seconds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_saving {
+            return;
+        }
+        let value = self.settings_inputs.memory_idle_seconds.read(cx).value();
+        let Ok(seconds @ 15..=3600) = value.trim().parse::<i32>() else {
+            self.set_banner("静默提炼等待请输入 15–3600 秒的整数", true, cx);
+            return;
+        };
+        self.apply_settings_update(
+            json!({ "memory": { "idleSeconds": seconds } }),
+            window,
+            cx,
+        );
+    }
+
+    fn auto_select_first_memory(&mut self, cx: &mut Context<Self>) {
+        if self.memory_workspace.saving || self.memories.is_empty() {
+            return;
+        }
+        let query = self.settings_inputs.memory_search.read(cx).value();
+        let visible = sort_and_filter_memories(
+            &self.memories,
+            &self.memory_workspace.category_filter,
+            query.as_ref(),
+        );
+        if let Some(first) = visible.first() {
+            self.fetch_memory_file(first.path.clone(), true, cx);
+        }
+    }
+
+    fn fetch_memory_file(&mut self, path: String, show_loading: bool, cx: &mut Context<Self>) {
+        self.memory_request = self.memory_request.wrapping_add(1);
+        let request_id = self.memory_request;
+        let entry = self
+            .memories
+            .iter()
+            .find(|e| e.path == path)
+            .cloned()
+            .unwrap_or_else(|| MemoryEntryView {
+                path: path.clone(),
+                name: String::new(),
+                summary: String::new(),
+                category: String::new(),
+                scope: String::new(),
+                revision: String::new(),
+                updated_at: String::new(),
+                sources: Vec::new(),
+            });
+        self.memory_workspace.conflict_notice = None;
+        if show_loading {
+            self.memory_workspace.doc = MemoryDocState::Loading {
+                entry: entry.clone(),
+            };
+            self.memory_workspace
+                .preview_scroll
+                .set_offset(gpui::point(px(0.), px(0.)));
+            cx.notify();
+        }
+        // Dispatch HTTP request on tokio immediately before hopping to ForegroundExecutor.
+        let api = self.api.clone();
+        let requested = path.clone();
+        let task = self
+            .rt
+            .spawn(async move { api.read_memory_file(&requested).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.memory_request != request_id {
+                    return;
+                }
+                match result {
+                    Ok(Ok(file)) if file.path == path => {
+                        let latest_entry = this
+                            .memories
+                            .iter()
+                            .find(|e| e.path == path)
+                            .cloned()
+                            .unwrap_or(entry);
+                        let stale_list = !latest_entry.revision.is_empty()
+                            && !file.revision.is_empty()
+                            && latest_entry.revision != file.revision;
+                        let form = memory_form_from_file(Some(&latest_entry), &file.content);
+                        let doc = IncrementalMarkdownDoc::from_complete(&form.body);
+                        this.memory_workspace.category_draft = form.category.clone();
+                        this.memory_workspace.doc = MemoryDocState::Viewing {
+                            entry: latest_entry,
+                            revision: file.revision,
+                            form,
+                            doc,
+                        };
+                        if stale_list {
+                            this.refresh_management_tabs(cx);
+                        }
+                        cx.notify();
+                    }
+                    Ok(Ok(_)) => {
+                        this.memory_workspace.doc = MemoryDocState::LoadError {
+                            entry,
+                            message: "返回的文件路径与请求不匹配".into(),
+                        };
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        this.memory_workspace.doc = MemoryDocState::LoadError {
+                            entry,
+                            message: err.to_string(),
+                        };
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.memory_workspace.doc = MemoryDocState::LoadError {
+                            entry,
+                            message: err.to_string(),
+                        };
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn select_memory(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.memory_saving {
+        if self.memory_workspace.saving {
+            return;
+        }
+        if self.memory_workspace.active_path() == Some(path.as_str())
+            && !matches!(self.memory_workspace.doc, MemoryDocState::LoadError { .. })
+        {
             return;
         }
         let target = path.clone();
@@ -14199,42 +14420,286 @@ impl TukaApp {
         ) {
             return;
         }
+        if self.memory_workspace.is_editing() {
+            clear_memory_inputs(&self.settings_inputs, window, cx);
+        }
+        self.fetch_memory_file(path, true, cx);
+    }
+
+    fn start_create_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.memory_workspace.saving || !self.settings.memory.enabled {
+            return;
+        }
+        if self.memory_workspace.is_creating() {
+            return;
+        }
+        if self.confirm_discard(|this, window, cx| this.start_create_memory(window, cx), cx) {
+            return;
+        }
         self.memory_request = self.memory_request.wrapping_add(1);
-        let request_id = self.memory_request;
-        self.selected_memory_path = path.clone();
-        self.selected_memory_revision.clear();
-        self.memory_saved = None;
-        self.settings_inputs
-            .memory_editor
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        let api = self.api.clone();
-        let rt = self.rt.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let requested = path.clone();
-            let result = rt
-                .spawn(async move { api.read_memory_file(&requested).await })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.memory_request != request_id || this.selected_memory_path != path {
-                    return;
+        let previous_path = self.memory_workspace.active_path().map(str::to_string);
+        let form = MemoryForm::default();
+        self.memory_workspace.category_draft = form.category.clone();
+        self.memory_workspace.conflict_notice = None;
+        self.memory_workspace
+            .list_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
+        self.memory_workspace.doc = MemoryDocState::Editing {
+            target: MemoryEditTarget::New { previous_path },
+            previewing: false,
+            preview_doc: IncrementalMarkdownDoc::new(),
+        };
+        hydrate_memory_inputs(&self.settings_inputs, &form, window, cx);
+        let focus = self.settings_inputs.memory_name.focus_handle(cx);
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    fn start_edit_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.memory_workspace.saving {
+            return;
+        }
+        let (entry, revision, form) = match &self.memory_workspace.doc {
+            MemoryDocState::Viewing {
+                entry,
+                revision,
+                form,
+                ..
+            } => (entry.clone(), revision.clone(), form.clone()),
+            _ => return,
+        };
+        self.memory_workspace.category_draft = form.category.clone();
+        self.memory_workspace.conflict_notice = None;
+        self.memory_workspace.doc = MemoryDocState::Editing {
+            target: MemoryEditTarget::Existing {
+                entry,
+                revision,
+                saved: form.clone(),
+            },
+            previewing: false,
+            preview_doc: IncrementalMarkdownDoc::from_complete(&form.body),
+        };
+        hydrate_memory_inputs(&self.settings_inputs, &form, window, cx);
+        let focus = self.settings_inputs.memory_editor.focus_handle(cx);
+        window.on_next_frame(move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    fn discard_memory_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut restore_path: Option<String> = None;
+        let next_doc = match std::mem::replace(&mut self.memory_workspace.doc, MemoryDocState::Empty)
+        {
+            MemoryDocState::Editing {
+                target:
+                    MemoryEditTarget::Existing {
+                        entry,
+                        revision,
+                        saved,
+                    },
+                ..
+            } => {
+                let doc = IncrementalMarkdownDoc::from_complete(&saved.body);
+                self.memory_workspace.category_draft = saved.category.clone();
+                MemoryDocState::Viewing {
+                    entry,
+                    revision,
+                    form: saved,
+                    doc,
                 }
-                match result {
-                    Ok(Ok(file)) if file.path == path => {
-                        this.selected_memory_revision = file.revision;
-                        this.memory_saved = Some(file.content.clone());
-                        this.settings_inputs
-                            .memory_editor
-                            .update(cx, |s, cx| s.set_value(file.content, window, cx));
-                        cx.notify();
+            }
+            MemoryDocState::Editing {
+                target: MemoryEditTarget::New { previous_path },
+                ..
+            } => {
+                restore_path = previous_path;
+                MemoryDocState::Empty
+            }
+            other => other,
+        };
+        self.memory_workspace.conflict_notice = None;
+        self.memory_workspace.doc = next_doc;
+        clear_memory_inputs(&self.settings_inputs, window, cx);
+        if matches!(self.memory_workspace.doc, MemoryDocState::Empty)
+            && self.settings.memory.enabled
+        {
+            if let Some(prev) = restore_path.filter(|p| self.memories.iter().any(|e| &e.path == p))
+            {
+                self.fetch_memory_file(prev, true, cx);
+            } else {
+                self.auto_select_first_memory(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn cancel_memory_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.memory_workspace.saving || !self.memory_workspace.is_editing() {
+            return;
+        }
+        if self.confirm_discard(|this, window, cx| this.discard_memory_edit(window, cx), cx) {
+            return;
+        }
+        self.discard_memory_edit(window, cx);
+    }
+
+    fn toggle_memory_edit_preview(&mut self, previewing: bool, cx: &mut Context<Self>) {
+        if !self.memory_workspace.is_editing() {
+            return;
+        }
+        let body = if previewing {
+            Some(self.settings_inputs.memory_editor.read(cx).value().to_string())
+        } else {
+            None
+        };
+        if let MemoryDocState::Editing {
+            previewing: current,
+            preview_doc,
+            ..
+        } = &mut self.memory_workspace.doc
+        {
+            if let Some(body) = body {
+                *preview_doc = IncrementalMarkdownDoc::from_complete(&body);
+            }
+            *current = previewing;
+            cx.notify();
+        }
+    }
+
+    fn save_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.memory_workspace.saving || !self.memory_workspace.is_editing() {
+            return;
+        }
+        let form = memory_form_from_inputs(
+            &self.settings_inputs,
+            &self.memory_workspace.category_draft,
+            cx,
+        );
+        if let Err(err) = validate_memory_form(&form) {
+            self.set_banner(err, true, cx);
+            return;
+        }
+        let (creating, path, revision) = match &self.memory_workspace.doc {
+            MemoryDocState::Editing {
+                target: MemoryEditTarget::New { .. },
+                ..
+            } => (
+                true,
+                memory_path_for_name(
+                    &form.name,
+                    self.memories.iter().map(|entry| entry.path.as_str()),
+                ),
+                String::new(),
+            ),
+            MemoryDocState::Editing {
+                target:
+                    MemoryEditTarget::Existing {
+                        entry, revision, ..
+                    },
+                ..
+            } => (false, entry.path.clone(), revision.clone()),
+            _ => return,
+        };
+        let content = build_memory_content(&form);
+        self.memory_workspace.saving = true;
+        self.memory_workspace.conflict_notice = None;
+        cx.notify();
+
+        let api = self.api.clone();
+        let saved_form = form.clone();
+        let task = self.rt.spawn(async move {
+            api.write_memory_file(&path, &content, &revision).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.memory_workspace.saving = false;
+                match res {
+                    Ok(Ok(updated)) => {
+                        let new_revision = updated.revision.clone();
+                        let entry_for_view = updated.clone();
+                        if let Some(existing) = this
+                            .memories
+                            .iter_mut()
+                            .find(|entry| entry.path == updated.path)
+                        {
+                            *existing = updated;
+                        } else {
+                            this.memories.insert(0, updated);
+                        }
+                        let doc = IncrementalMarkdownDoc::from_complete(&saved_form.body);
+                        this.memory_workspace.category_draft = saved_form.category.clone();
+                        this.memory_workspace.conflict_notice = None;
+                        this.memory_workspace.doc = MemoryDocState::Viewing {
+                            entry: entry_for_view,
+                            revision: new_revision,
+                            form: saved_form,
+                            doc,
+                        };
+                        this.memory_workspace
+                            .preview_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
+                        clear_memory_inputs(&this.settings_inputs, window, cx);
+                        this.refresh_management_tabs(cx);
+                        this.set_banner(
+                            if creating {
+                                "记忆已添加"
+                            } else {
+                                "记忆已保存"
+                            },
+                            false,
+                            cx,
+                        );
                     }
-                    Ok(Ok(_)) => this.set_banner("读取记忆失败：返回的文件路径不匹配", true, cx),
-                    Ok(Err(err)) => this.set_banner(format!("读取记忆失败：{err}"), true, cx),
-                    Err(err) => this.set_banner(format!("读取记忆失败：{err}"), true, cx),
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        this.refresh_management_tabs(cx);
+                        if msg.contains("revision") || msg.contains("409") || msg.contains("conflict")
+                        {
+                            this.memory_workspace.conflict_notice = Some(
+                                "这条记忆已被其他端或后台提炼更新，点击右侧可加载最新版本。"
+                                    .into(),
+                            );
+                        }
+                        this.set_banner(format!("保存记忆失败：{msg}"), true, cx);
+                    }
+                    Err(err) => this.set_banner(format!("保存记忆失败：{err}"), true, cx),
                 }
             });
         })
         .detach();
-        cx.notify();
+    }
+
+    fn reload_memory_after_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.memory_workspace.saving {
+            return;
+        }
+        let Some(path) = self.memory_workspace.active_path().map(str::to_string) else {
+            return;
+        };
+        clear_memory_inputs(&self.settings_inputs, window, cx);
+        self.fetch_memory_file(path, true, cx);
+    }
+
+    fn delete_current_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.memory_workspace.saving {
+            return;
+        }
+        let target = match &self.memory_workspace.doc {
+            MemoryDocState::Viewing {
+                entry, revision, ..
+            } => Some((entry.path.clone(), revision.clone())),
+            MemoryDocState::Editing {
+                target:
+                    MemoryEditTarget::Existing {
+                        entry, revision, ..
+                    },
+                ..
+            } => Some((entry.path.clone(), revision.clone())),
+            _ => None,
+        };
+        if let Some((path, revision)) = target {
+            self.confirm_delete(DeleteTarget::Memory { path, revision }, window, cx);
+        }
     }
 
     fn render_settings_workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -14632,97 +15097,126 @@ impl TukaApp {
                 |this, sid, _, cx| this.load_session(sid, cx),
                 |this, id, window, cx| this.confirm_delete(DeleteTarget::Schedule(id), window, cx),
             ),
-            SettingsTab::Memory => render_memory_panel(
-                self.settings.memory.enabled,
-                self.settings_saving,
-                &self.memories,
-                &self.selected_memory_path,
-                self.memory_saved.is_none() || self.memory_saving,
-                &self.settings_inputs,
-                cx,
-                |this, enabled, window, cx| {
-                    let payload = json!({
-                        "memory": { "enabled": enabled }
-                    });
-                    this.apply_settings_update(payload, window, cx);
-                },
-                |this, window, cx| {
-                    let value = this.settings_inputs.memory_idle_seconds.read(cx).value();
-                    let Ok(seconds @ 15..=3600) = value.trim().parse::<i32>() else {
-                        this.set_banner("静默提炼等待请输入 15–3600 秒的整数", true, cx);
-                        return;
-                    };
-                    this.apply_settings_update(
-                        json!({"memory": {"idleSeconds": seconds}}),
-                        window,
-                        cx,
-                    );
-                },
-                |this, path, window, cx| this.select_memory(path, window, cx),
-                |this, _, cx| {
-                    let path = this.selected_memory_path.clone();
-                    if path.is_empty() || this.memory_saved.is_none() || this.memory_saving {
-                        return;
-                    }
-                    let content = this
-                        .settings_inputs
-                        .memory_editor
-                        .read(cx)
-                        .value()
-                        .to_string();
-                    let saved_content = content.clone();
-                    let revision = this.selected_memory_revision.clone();
-                    this.memory_saving = true;
-                    cx.notify();
-                    let api = this.api.clone();
-                    let rt = this.rt.clone();
-                    cx.spawn(async move |this, cx| {
-                        let res = rt
-                            .spawn(async move {
-                                api.write_memory_file(&path, &content, &revision).await
-                            })
-                            .await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.memory_saving = false;
-                            match res {
-                                Ok(Ok(updated)) => {
-                                    this.selected_memory_revision = updated.revision.clone();
-                                    this.memory_saved = Some(saved_content);
-                                    if let Some(entry) = this
-                                        .memories
-                                        .iter_mut()
-                                        .find(|entry| entry.path == updated.path)
-                                    {
-                                        *entry = updated;
-                                    }
-                                    this.refresh_management_tabs(cx);
-                                    this.set_banner("记忆已保存", false, cx);
-                                }
-                                Ok(Err(err)) => {
-                                    this.refresh_management_tabs(cx);
-                                    this.set_banner(format!("保存记忆失败：{err}"), true, cx)
-                                }
-                                Err(err) => {
-                                    this.set_banner(format!("保存记忆失败：{err}"), true, cx)
+            SettingsTab::Memory => {
+                let memory_dir = self.memory_storage_dir();
+                render_memory_panel(
+                    MemoryPanelProps {
+                        enabled: self.settings.memory.enabled,
+                        saved_idle_seconds: self.settings.memory.idle_seconds,
+                        settings_saving: self.settings_saving,
+                        entries: &self.memories,
+                        workspace: &self.memory_workspace,
+                        inputs: &self.settings_inputs,
+                        api: &self.api,
+                        workspace_root: &self.settings.workspace_dir,
+                        memory_dir: memory_dir.as_deref(),
+                        open_dir_label: open_in_file_manager_label(),
+                        image_cache: self.session_image_cache.clone(),
+                        format_relative_time,
+                    },
+                    MemoryPanelCallbacks {
+                        on_toggle_enabled: Rc::new(|this: &mut Self, enabled, window, cx| {
+                            this.apply_settings_update(
+                                json!({ "memory": { "enabled": enabled } }),
+                                window,
+                                cx,
+                            );
+                        }),
+                        on_toggle_settings: Rc::new(|this: &mut Self, _, cx| {
+                            this.memory_workspace.settings_open =
+                                !this.memory_workspace.settings_open;
+                            cx.notify();
+                        }),
+                        on_save_idle: Rc::new(|this: &mut Self, window, cx| {
+                            this.save_memory_idle_seconds(window, cx);
+                        }),
+                        on_open_memory_dir: Rc::new(|this: &mut Self, dir, _, _| {
+                            this.open_in_finder(dir);
+                        }),
+                        on_select_entry: Rc::new(|this: &mut Self, path, window, cx| {
+                            this.select_memory(path, window, cx);
+                        }),
+                        on_retry_load: Rc::new(|this: &mut Self, path, _, cx| {
+                            this.fetch_memory_file(path, true, cx);
+                        }),
+                        on_filter_category: Rc::new(|this: &mut Self, category, _, cx| {
+                            this.memory_workspace.category_filter = category;
+                            this.memory_workspace
+                                .list_scroll
+                                .set_offset(gpui::point(px(0.), px(0.)));
+                            if !this.memory_workspace.is_editing() && !this.memory_workspace.saving
+                            {
+                                let query = this.settings_inputs.memory_search.read(cx).value();
+                                let visible = sort_and_filter_memories(
+                                    &this.memories,
+                                    &this.memory_workspace.category_filter,
+                                    query.as_ref(),
+                                );
+                                let active_visible = this.memory_workspace.active_path().is_some_and(
+                                    |p| visible.iter().any(|entry| entry.path == p),
+                                );
+                                if !active_visible
+                                    && let Some(first) = visible.first()
+                                {
+                                    let next = first.path.clone();
+                                    this.fetch_memory_file(next, true, cx);
+                                    return;
                                 }
                             }
-                        });
-                    })
-                    .detach();
-                },
-                |this, window, cx| {
-                    if this.memory_saved.is_some() && !this.memory_saving {
-                        this.confirm_delete(
-                            DeleteTarget::Memory {
-                                path: this.selected_memory_path.clone(),
-                                revision: this.selected_memory_revision.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                },
-            ),
+                            cx.notify();
+                        }),
+                        on_create: Rc::new(|this: &mut Self, window, cx| {
+                            this.start_create_memory(window, cx);
+                        }),
+                        on_start_edit: Rc::new(|this: &mut Self, window, cx| {
+                            this.start_edit_memory(window, cx);
+                        }),
+                        on_cancel_edit: Rc::new(|this: &mut Self, window, cx| {
+                            this.cancel_memory_edit(window, cx);
+                        }),
+                        on_toggle_edit_preview: Rc::new(|this: &mut Self, previewing, _, cx| {
+                            this.toggle_memory_edit_preview(previewing, cx);
+                        }),
+                        on_set_category: Rc::new(|this: &mut Self, category, window, cx| {
+                            let scope_val = this
+                                .settings_inputs
+                                .memory_scope
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            if category == "project" && scope_val == "global" {
+                                this.settings_inputs.memory_scope.update(cx, |input, cx| {
+                                    input.set_value(String::new(), window, cx);
+                                });
+                            } else if category != "project" && scope_val.is_empty() {
+                                this.settings_inputs.memory_scope.update(cx, |input, cx| {
+                                    input.set_value("global".to_string(), window, cx);
+                                });
+                            }
+                            this.memory_workspace.category_draft = category;
+                            cx.notify();
+                        }),
+                        on_save: Rc::new(|this: &mut Self, window, cx| {
+                            this.save_memory(window, cx);
+                        }),
+                        on_reload_conflict: Rc::new(|this: &mut Self, window, cx| {
+                            this.reload_memory_after_conflict(window, cx);
+                        }),
+                        on_delete: Rc::new(|this: &mut Self, window, cx| {
+                            this.delete_current_memory(window, cx);
+                        }),
+                        on_copy_text: Rc::new(|this: &mut Self, text, notice, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.set_banner(notice, false, cx);
+                        }),
+                        on_open_source_session: Rc::new(|this: &mut Self, sid, _, cx| {
+                            this.load_session(sid, cx);
+                        }),
+                    },
+                    cx,
+                )
+            }
             SettingsTab::Workspace => render_workspace_panel(
                 &self.settings,
                 &self.autostart_status,
@@ -14937,8 +15431,48 @@ impl TukaApp {
         let border = cx.theme().border;
         let tab_label = self.settings_tab.label();
         let tab_key = self.settings_tab.key();
+        let is_memory_tab = self.settings_tab == SettingsTab::Memory;
         let show_models_sticky_bar = self.settings_tab == SettingsTab::Models;
         let saving_models = self.settings_saving;
+        let panel_host = if is_memory_tab {
+            v_flex()
+                .id("settings-scroll")
+                .accessibility_id(format!("tuka.settings.panel.{tab_key}"))
+                .role(Role::TabPanel)
+                .aria_label(tab_label)
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .child(body)
+                .into_any_element()
+        } else {
+            div()
+                .id("settings-scroll")
+                .accessibility_id(format!("tuka.settings.panel.{tab_key}"))
+                .role(Role::TabPanel)
+                .aria_label(tab_label)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(820.))
+                        .mx_auto()
+                        .px_6()
+                        .py_6()
+                        .gap_4()
+                        .child(
+                            a11y_heading("settings-page-title", 1, tab_label)
+                                .accessibility_id("tuka.settings.title")
+                                .text_size(typography::PAGE_TITLE)
+                                .font_semibold(),
+                        )
+                        .child(body),
+                )
+                .into_any_element()
+        };
         let mut settings_root = v_flex()
             .id("settings-workspace")
             .accessibility_id("tuka.settings.main")
@@ -14983,32 +15517,7 @@ impl TukaApp {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .id("settings-scroll")
-                    .accessibility_id(format!("tuka.settings.panel.{tab_key}"))
-                    .role(Role::TabPanel)
-                    .aria_label(tab_label)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(820.))
-                            .mx_auto()
-                            .px_6()
-                            .py_6()
-                            .gap_4()
-                            .child(
-                                a11y_heading("settings-page-title", 1, tab_label)
-                                    .accessibility_id("tuka.settings.title")
-                                    .text_size(typography::PAGE_TITLE)
-                                    .font_semibold(),
-                            )
-                            .child(body),
-                    ),
-            );
+            .child(panel_host);
 
         if show_models_sticky_bar {
             settings_root = settings_root.child(
@@ -15549,6 +16058,16 @@ impl Render for TukaApp {
             }))
             .on_action(cx.listener(|this, _: &NavigateForward, _, cx| {
                 this.navigate_forward(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveDocument, window, cx| {
+                if this.active_page == ActivePage::Settings
+                    && this.settings_tab == SettingsTab::Memory
+                    && this.memory_workspace.is_editing()
+                    && !window.has_active_dialog(cx)
+                {
+                    this.save_memory(window, cx);
+                    cx.stop_propagation();
+                }
             }))
             .on_action(cx.listener(|this, _: &CancelRun, window, cx| {
                 this.handle_escape(window, cx);

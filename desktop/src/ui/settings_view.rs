@@ -117,6 +117,10 @@ pub struct SettingsInputs {
     pub sched_prompt: Entity<TextareaState>,
 
     pub memory_editor: Entity<TextareaState>,
+    pub memory_name: Entity<InputState>,
+    pub memory_summary: Entity<InputState>,
+    pub memory_scope: Entity<InputState>,
+    pub memory_search: Entity<InputState>,
     pub memory_idle_seconds: Entity<InputState>,
 
     pub remote_addr: Entity<InputState>,
@@ -207,9 +211,14 @@ impl SettingsInputs {
 
             memory_editor: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .auto_grow(10, 20)
-                    .placeholder("选择左侧记忆文件进行编辑...")
+                    .placeholder("支持 Markdown，写下需要 AI 记住的具体内容。")
             }),
+            memory_name: cx.new(|cx| InputState::new(window, cx).placeholder("例如：回答语言偏好")),
+            memory_summary: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("一句话说明，AI 检索时会优先看到摘要")
+            }),
+            memory_scope: cx.new(|cx| InputState::new(window, cx).placeholder("global")),
+            memory_search: cx.new(|cx| InputState::new(window, cx).placeholder("搜索名称、摘要或范围…")),
             memory_idle_seconds: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(default_memory_idle_seconds().to_string())
@@ -371,8 +380,11 @@ impl SettingsInputs {
     }
 
     pub fn hydrate_memory(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
+        let desired = settings.memory.idle_seconds.to_string();
         self.memory_idle_seconds.update(cx, |input, cx| {
-            input.set_value(settings.memory.idle_seconds.to_string(), window, cx)
+            if input.value().as_ref() != desired {
+                input.set_value(desired, window, cx);
+            }
         });
     }
 
@@ -2316,217 +2328,6 @@ pub fn render_schedules_panel<T: 'static>(
         .gap_4()
         .child(create_card)
         .child(list_card)
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_memory_panel<T: 'static>(
-    memory_enabled: bool,
-    settings_saving: bool,
-    entries: &[MemoryEntryView],
-    selected_path: &str,
-    editor_disabled: bool,
-    inputs: &SettingsInputs,
-    cx: &mut Context<T>,
-    on_toggle_enabled: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
-    on_save_idle: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_select_entry: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
-    on_save_entry: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_delete_entry: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-) -> AnyElement {
-    let theme = cx.theme();
-    let toggle_card = render_section_card(
-        "memory.toggle",
-        "本地长期记忆（Markdown notes/）",
-        "记忆以纯本地 Markdown 文件存储于受保护的 memory/ 目录，桌面端与已绑定飞书私聊跨通道共享。",
-        cx,
-    )
-    .child(
-        h_flex()
-            .justify_between()
-            .items_center()
-            .child(a11y_label("memory-enabled-label", "启用长期记忆与后台提炼").text_sm())
-            .child(
-                Switch::new("memory-enabled-switch")
-                    .accessibility_label("启用长期记忆与后台提炼")
-                    .checked(memory_enabled)
-                    .disabled(settings_saving)
-                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                        on_toggle_enabled(this, *checked, window, cx);
-                    })),
-            ),
-    )
-    .child(
-        h_flex()
-            .gap_3()
-            .items_end()
-            .child(render_labeled_input(
-                "memory.idle-seconds",
-                "静默提炼等待（秒）",
-                "静默提炼等待秒数，范围 15 到 3600 秒",
-                &inputs.memory_idle_seconds,
-                None,
-                cx,
-            ))
-            .child(
-                Button::new("memory-idle-save")
-                    .accessibility_id("tuka.settings.memory.idle-seconds.save")
-                    .accessibility_label("保存静默提炼等待秒数")
-                    .secondary()
-                    .small()
-                    .label("保存")
-                    .disabled(settings_saving)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_save_idle(this, window, cx);
-                    })),
-            ),
-    )
-    .child(
-        div()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child("范围 15–3600 秒，默认 60 秒。保存后实时生效。"),
-    );
-
-    let mut files_col = v_flex()
-        .id("memory-files-list")
-        .accessibility_id("tuka.settings.memory.list")
-        .role(Role::List)
-        .aria_label("记忆文件列表")
-        .w(px(220.))
-        .gap_1();
-    if entries.is_empty() {
-        files_col = files_col.child(
-            a11y_status("memory-files-empty", "暂无记忆文件", "暂无记忆文件")
-                .text_xs()
-                .text_color(theme.muted_foreground),
-        );
-    } else {
-        let entry_count = entries.len();
-        for (idx, entry) in entries.iter().enumerate() {
-            let p = entry.path.clone();
-            let active = selected_path == entry.path;
-            let label = if entry.name.is_empty() {
-                entry.path.clone()
-            } else {
-                entry.name.clone()
-            };
-            let category = match entry.category.as_str() {
-                "preference" => "偏好",
-                "feedback" => "反馈",
-                "fact" => "事实",
-                "project" => "项目",
-                other => other,
-            };
-            let scope = if entry.scope == "global" {
-                "全局"
-            } else {
-                &entry.scope
-            };
-            let details = [category, scope]
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let mut btn = Button::new(named_id(SharedString::from(format!("mem:{idx}"))))
-                .accessibility_id(format!("tuka.settings.memory.entry.{idx}"))
-                .accessibility_label(format!("记忆文件 {label}"))
-                .toggled(active)
-                .xsmall()
-                .label(label);
-            btn = if active { btn.secondary() } else { btn.ghost() };
-            files_col = files_col.child(
-                div()
-                    .id(named_id(format!("mem-item:{idx}")))
-                    .role(Role::ListItem)
-                    .aria_position_in_set(idx + 1)
-                    .aria_size_of_set(entry_count)
-                    .child(
-                        v_flex()
-                            .items_start()
-                            .child(btn.on_click(cx.listener(move |this, _, window, cx| {
-                                on_select_entry(this, p.clone(), window, cx);
-                            })))
-                            .when(!details.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .px_2()
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(theme.muted_foreground)
-                                        .child(details),
-                                )
-                            }),
-                    ),
-            );
-        }
-    }
-
-    let editor_aria_label = if selected_path.is_empty() {
-        "记忆文件内容编辑器".to_string()
-    } else {
-        format!("记忆文件 {selected_path} 内容编辑器")
-    };
-
-    let editor_card = render_section_card(
-        "memory.editor",
-        "记忆文件编辑器",
-        if selected_path.is_empty() {
-            "选择左侧文件查看或编辑"
-        } else {
-            selected_path
-        },
-        cx,
-    )
-    .child(
-        h_flex().gap_3().items_start().child(files_col).child(
-            v_flex()
-                .flex_1()
-                .gap_2()
-                .child(
-                    Textarea::new(&inputs.memory_editor)
-                        .accessibility_id("tuka.settings.memory.editor")
-                        .aria_label(editor_aria_label)
-                        .disabled(editor_disabled)
-                        .h(px(260.)),
-                )
-                .child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("mem-del-btn")
-                                .accessibility_id("tuka.settings.memory.delete")
-                                .accessibility_label("删除当前选中的记忆文件")
-                                .danger()
-                                .small()
-                                .label("删除该记忆")
-                                .disabled(editor_disabled)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_delete_entry(this, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("mem-save-btn")
-                                .accessibility_id("tuka.settings.memory.save")
-                                .accessibility_label("保存当前记忆文件修改")
-                                .primary()
-                                .small()
-                                .label("保存修改")
-                                .disabled(editor_disabled)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_save_entry(this, window, cx)
-                                })),
-                        ),
-                ),
-        ),
-    );
-
-    v_flex()
-        .w_full()
-        .gap_4()
-        .child(toggle_card)
-        .child(editor_card)
         .into_any_element()
 }
 
