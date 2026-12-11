@@ -21,7 +21,11 @@ import { SiteHeader } from "~/components/SiteHeader";
 import { MemoriesManager } from "~/components/MemoriesManager";
 import { SchedulesManager, type ScheduleItem } from "~/components/SchedulesManager";
 import { TukaTargetManagerModal } from "~/components/agent/TukaTargetManagerModal";
-import type { MemoryNote } from "~/lib/memory-notes";
+import {
+  removeMemoryNote,
+  upsertMemoryNote,
+  type MemoryNote,
+} from "~/lib/memory-notes";
 import {
   DEFAULT_TUKA_PROBE_TIMEOUT_MS,
   DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
@@ -118,6 +122,8 @@ export default function SettingsPage() {
   activeTargetRef.current = activeTarget;
   const targetLoadStartedAtRef = useRef(0);
   const quietProbeAbortRef = useRef<AbortController | null>(null);
+  const memoriesAbortRef = useRef<AbortController | null>(null);
+  const lastReloadNonceRef = useRef(0);
 
   const [targetModalOpen, setTargetModalOpen] = useState(false);
   const [targetStatus, setTargetStatus] = useState<
@@ -134,6 +140,7 @@ export default function SettingsPage() {
   const [schedulesError, setSchedulesError] = useState<string | null>(null);
   const [memories, setMemories] = useState<MemoryNote[]>([]);
   const [memoriesEnabled, setMemoriesEnabled] = useState(true);
+  const [memoriesLoading, setMemoriesLoading] = useState(true);
   const [memoriesError, setMemoriesError] = useState<string | null>(null);
   const [feishuBound, setFeishuBound] = useState(false);
   const [feishuOpenId, setFeishuOpenId] = useState<string | null>(null);
@@ -146,6 +153,71 @@ export default function SettingsPage() {
 
   const reloadAll = useCallback(() => {
     setReloadNonce((n) => n + 1);
+  }, []);
+
+  const applyMemoriesResponse = useCallback(
+    async (memoriesRes: Response | null, preserveExistingOnError = false) => {
+      if (!memoriesRes) {
+        if (!preserveExistingOnError) setMemories([]);
+        setMemoriesEnabled(true);
+        setMemoriesError("AI 服务暂时不可用，请稍后重试。");
+        return;
+      }
+      if (memoriesRes.status === 503 || memoriesRes.status === 404) {
+        setMemories([]);
+        setMemoriesEnabled(false);
+        setMemoriesError(null);
+        return;
+      }
+      if (!memoriesRes.ok) {
+        const payload = (await memoriesRes.json().catch(() => null)) as {
+          message?: string;
+        } | null;
+        if (!preserveExistingOnError) setMemories([]);
+        setMemoriesEnabled(true);
+        setMemoriesError(payload?.message || "长期记忆加载失败，请稍后重试。");
+        return;
+      }
+      const payload = (await memoriesRes.json().catch(() => null)) as {
+        notes?: MemoryNote[];
+      } | null;
+      setMemories(payload?.notes ?? []);
+      setMemoriesEnabled(true);
+      setMemoriesError(null);
+    },
+    [],
+  );
+
+  const reloadMemories = useCallback(() => {
+    memoriesAbortRef.current?.abort();
+    const controller = new AbortController();
+    memoriesAbortRef.current = controller;
+    const target = activeTargetRef.current;
+    void tukaFetch(target, "memories", {
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+      timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+    })
+      .catch(() => null)
+      .then(async (res) => {
+        if (controller.signal.aborted) return;
+        await applyMemoriesResponse(res, true);
+      })
+      .finally(() => {
+        if (memoriesAbortRef.current === controller) {
+          memoriesAbortRef.current = null;
+        }
+      });
+  }, [applyMemoriesResponse]);
+
+  const handleUpsertMemory = useCallback((note: MemoryNote) => {
+    setMemories((prev) => upsertMemoryNote(prev, note));
+    setMemoriesEnabled(true);
+    setMemoriesError(null);
+  }, []);
+
+  const handleRemoveMemory = useCallback((path: string) => {
+    setMemories((prev) => removeMemoryNote(prev, path));
   }, []);
 
   const handleSelectTarget = useCallback(
@@ -168,11 +240,26 @@ export default function SettingsPage() {
     targetLoadStartedAtRef.current = Date.now();
     quietProbeAbortRef.current?.abort();
     quietProbeAbortRef.current = null;
+    memoriesAbortRef.current?.abort();
+    memoriesAbortRef.current = null;
+    const forceProbe = reloadNonce !== lastReloadNonceRef.current;
+    lastReloadNonceRef.current = reloadNonce;
+    const cachedHealth = !forceProbe ? getCachedTargetHealth(activeTarget) : undefined;
+    const canReuseFreshOnline =
+      cachedHealth?.status === "online" &&
+      !shouldRefreshOnlineHealth(
+        cachedHealth.checkedAt,
+        Date.now(),
+        ONLINE_HEALTH_CHECK_INTERVAL_MS,
+      );
     const controller = new AbortController();
-    setTargetStatus("checking");
-    setTargetStatusDetail("");
+    if (!canReuseFreshOnline) {
+      setTargetStatus("checking");
+      setTargetStatusDetail("");
+    }
     setModelError(null);
     setMemoriesError(null);
+    setMemoriesLoading(true);
     setSchedulesError(null);
     setFeishuError(null);
     setModels(["deepseek"]);
@@ -184,11 +271,13 @@ export default function SettingsPage() {
 
     const loadAll = async () => {
       try {
-        const entry = await probeAndCacheTargetHealth(activeTarget, {
-          signal: controller.signal,
-          timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
-          markChecking: true,
-        });
+        const entry = canReuseFreshOnline
+          ? cachedHealth
+          : await probeAndCacheTargetHealth(activeTarget, {
+              signal: controller.signal,
+              timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+              markChecking: true,
+            });
         if (!entry || controller.signal.aborted) return;
 
         if (entry.status === "auth_error") {
@@ -201,6 +290,7 @@ export default function SettingsPage() {
           setTargetStatusDetail(entry.error || "鉴权失败，请检查 Token");
           setModelError(entry.error || "目标鉴权失败，无法加载模型列表。");
           setMemoriesError(entry.error || "目标鉴权失败，无法加载长期记忆。");
+          setMemoriesLoading(false);
           setSchedulesError(entry.error || "目标鉴权失败，无法加载定时任务。");
           setFeishuError(entry.error || "目标鉴权失败，无法加载飞书绑定状态。");
           return;
@@ -211,6 +301,7 @@ export default function SettingsPage() {
           setTargetStatusDetail(entry.error || "无法连接到目标 Tuka 服务");
           setModelError("当前目标离线，请重新检测或切换其他在线目标。");
           setMemoriesError("当前目标离线，暂无法加载长期记忆。");
+          setMemoriesLoading(false);
           setSchedulesError("当前目标离线，暂无法加载定时任务。");
           setFeishuError("当前目标离线，暂无法加载飞书绑定状态。");
           return;
@@ -225,6 +316,11 @@ export default function SettingsPage() {
           `在线 · ${entry.mode || "tuka"} ${entry.version || ""}${latencySuffix}`.trim(),
         );
 
+        const features = entry.capabilities?.features;
+        const memoriesDisabledByCapability = features?.memories === false;
+        const schedulesDisabledByCapability = features?.schedules === false;
+        const feishuDisabledByCapability = features?.feishu === false;
+
         const [modelsRes, memoriesRes, schedulesRes, feishuRes] =
           await Promise.all([
             tukaFetch(activeTarget, "models", {
@@ -232,23 +328,70 @@ export default function SettingsPage() {
               signal: controller.signal,
               timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
             }).catch(() => null),
-            tukaFetch(activeTarget, "memories", {
-              headers: { Accept: "application/json" },
-              signal: controller.signal,
-              timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
-            }).catch(() => null),
-            tukaFetch(activeTarget, "schedules", {
-              headers: { Accept: "application/json" },
-              signal: controller.signal,
-              timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
-            }).catch(() => null),
-            tukaFetch(activeTarget, "feishu/bind", {
-              headers: { Accept: "application/json" },
-              signal: controller.signal,
-              timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
-            }).catch(() => null),
+            memoriesDisabledByCapability
+              ? Promise.resolve(null)
+              : tukaFetch(activeTarget, "memories", {
+                  headers: { Accept: "application/json" },
+                  signal: controller.signal,
+                  timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+                }).catch(() => null),
+            schedulesDisabledByCapability
+              ? Promise.resolve(null)
+              : tukaFetch(activeTarget, "schedules", {
+                  headers: { Accept: "application/json" },
+                  signal: controller.signal,
+                  timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+                }).catch(() => null),
+            feishuDisabledByCapability
+              ? Promise.resolve(null)
+              : tukaFetch(activeTarget, "feishu/bind", {
+                  headers: { Accept: "application/json" },
+                  signal: controller.signal,
+                  timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+                }).catch(() => null),
           ]);
         if (controller.signal.aborted) return;
+
+        if (canReuseFreshOnline) {
+          const settled = [modelsRes, memoriesRes, schedulesRes, feishuRes].filter(
+            (res): res is Response => res !== null,
+          );
+          const sawAuthError = settled.some((res) => res.status === 401 || res.status === 403);
+          const allFailed = settled.length === 0;
+          if (sawAuthError || allFailed) {
+            const fresh = await probeAndCacheTargetHealth(activeTarget, {
+              signal: controller.signal,
+              timeoutMs: DEFAULT_TUKA_PROBE_TIMEOUT_MS,
+              markChecking: true,
+            });
+            if (!fresh || controller.signal.aborted) return;
+            if (fresh.status === "auth_error") {
+              if (fresh.requiresLogin) {
+                const callback = `${window.location.pathname}${window.location.search}`;
+                window.location.assign(`/login?callback=${encodeURIComponent(callback)}`);
+                return;
+              }
+              setTargetStatus("auth_error");
+              setTargetStatusDetail(fresh.error || "鉴权失败，请检查 Token");
+              setModelError(fresh.error || "目标鉴权失败，无法加载模型列表。");
+              setMemoriesError(fresh.error || "目标鉴权失败，无法加载长期记忆。");
+              setMemoriesLoading(false);
+              setSchedulesError(fresh.error || "目标鉴权失败，无法加载定时任务。");
+              setFeishuError(fresh.error || "目标鉴权失败，无法加载飞书绑定状态。");
+              return;
+            }
+            if (fresh.status === "offline") {
+              setTargetStatus("offline");
+              setTargetStatusDetail(fresh.error || "无法连接到目标 Tuka 服务");
+              setModelError("当前目标离线，请重新检测或切换其他在线目标。");
+              setMemoriesError("当前目标离线，暂无法加载长期记忆。");
+              setMemoriesLoading(false);
+              setSchedulesError("当前目标离线，暂无法加载定时任务。");
+              setFeishuError("当前目标离线，暂无法加载飞书绑定状态。");
+              return;
+            }
+          }
+        }
 
         if (modelsRes?.ok) {
           const payload = (await modelsRes.json().catch(() => null)) as {
@@ -271,31 +414,19 @@ export default function SettingsPage() {
           setModelError("无法从当前 Tuka 目标加载模型列表。");
         }
 
-        if (!memoriesRes) {
-          setMemories([]);
-          setMemoriesEnabled(true);
-          setMemoriesError("AI 服务暂时不可用，请稍后重试。");
-        } else if (memoriesRes.status === 503 || memoriesRes.status === 404) {
+        if (memoriesDisabledByCapability) {
           setMemories([]);
           setMemoriesEnabled(false);
           setMemoriesError(null);
-        } else if (!memoriesRes.ok) {
-          const payload = (await memoriesRes.json().catch(() => null)) as {
-            message?: string;
-          } | null;
-          setMemories([]);
-          setMemoriesEnabled(true);
-          setMemoriesError(payload?.message || "长期记忆加载失败，请稍后重试。");
         } else {
-          const payload = (await memoriesRes.json().catch(() => null)) as {
-            notes?: MemoryNote[];
-          } | null;
-          setMemories(payload?.notes ?? []);
-          setMemoriesEnabled(true);
-          setMemoriesError(null);
+          await applyMemoriesResponse(memoriesRes, false);
         }
+        setMemoriesLoading(false);
 
-        if (!schedulesRes) {
+        if (schedulesDisabledByCapability) {
+          setSchedules([]);
+          setSchedulesError(null);
+        } else if (!schedulesRes) {
           setSchedules([]);
           setSchedulesError("AI 服务暂时不可用，请稍后重试。");
         } else if (schedulesRes.status === 503 || schedulesRes.status === 404) {
@@ -315,7 +446,11 @@ export default function SettingsPage() {
           setSchedulesError(null);
         }
 
-        if (!feishuRes) {
+        if (feishuDisabledByCapability) {
+          setFeishuBound(false);
+          setFeishuOpenId(null);
+          setFeishuError(null);
+        } else if (!feishuRes) {
           setFeishuBound(false);
           setFeishuOpenId(null);
           setFeishuError("飞书绑定状态加载失败。");
@@ -346,6 +481,7 @@ export default function SettingsPage() {
       } catch {
         if (!controller.signal.aborted) {
           setTargetStatus("offline");
+          setMemoriesLoading(false);
         }
       }
     };
@@ -355,9 +491,12 @@ export default function SettingsPage() {
       controller.abort();
       quietProbeAbortRef.current?.abort();
       quietProbeAbortRef.current = null;
+      memoriesAbortRef.current?.abort();
+      memoriesAbortRef.current = null;
     };
   }, [
     activeTargetKey,
+    applyMemoriesResponse,
     targetsHydrated,
     reloadNonce,
   ]);
@@ -962,9 +1101,12 @@ export default function SettingsPage() {
               <MemoriesManager
                 notes={memories}
                 enabled={memoriesEnabled}
+                loading={memoriesLoading}
                 loadError={memoriesError}
                 activeTarget={activeTarget}
-                onReload={reloadAll}
+                onReload={reloadMemories}
+                onUpsertNote={handleUpsertMemory}
+                onRemoveNote={handleRemoveMemory}
               />
             </div>
 
