@@ -1,6 +1,7 @@
 package usermemory
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -159,6 +160,54 @@ func TestStartupDoesNotRewriteLegacyStateWithoutQueuedJobs(t *testing.T) {
 	after, err := u.root.Stat(statePath)
 	if err != nil || !os.SameFile(before, after) || u.state.SessionLastActivity == nil {
 		t.Fatalf("legacy state did not initialize without a rewrite: %v", err)
+	}
+}
+
+func TestStartupAndNotesIgnoreOSMetadataFiles(t *testing.T) {
+	s, _ := newFixture(t, &extractionModel{})
+	ctx := context.Background()
+	if _, err := s.Write(ctx, "alice", "notes/coffee.md", coffeeNote, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	appDir := hash(s.cfg.AppName)
+	for _, rel := range []string{
+		appDir + "/.DS_Store",
+		appDir + "/._metadata",
+		appDir + "/Thumbs.db",
+	} {
+		if err := s.root.WriteFile(rel, []byte("meta"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u, err := s.user("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{
+		"notes/.DS_Store",
+		"notes/._coffee.md",
+		"notes/desktop.ini",
+	} {
+		if err := u.root.WriteFile(rel, []byte("meta"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := New(s.cfg)
+	if err != nil {
+		t.Fatalf("startup failed with OS metadata files present: %v", err)
+	}
+	defer reopened.Close()
+
+	notes, err := reopened.List(ctx, "alice")
+	if err != nil {
+		t.Fatalf("List failed with OS metadata files present: %v", err)
+	}
+	if len(notes) != 1 || notes[0].Path != "notes/coffee.md" {
+		t.Fatalf("expected 1 note (notes/coffee.md), got %+v", notes)
 	}
 }
 

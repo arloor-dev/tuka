@@ -267,6 +267,9 @@ func New(cfg Config) (*Service, error) {
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() {
+			if isOSMetadataFile(entry.Name()) {
+				continue
+			}
 			return nil, fmt.Errorf("unexpected memory user entry")
 		}
 		name := appDir + "/" + entry.Name()
@@ -618,7 +621,7 @@ func (u *userStore) notes() ([]Note, error) {
 	}
 	result := make([]Note, 0, len(entries))
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".tmp-") {
+		if strings.HasPrefix(entry.Name(), ".tmp-") || (!entry.IsDir() && isOSMetadataFile(entry.Name())) {
 			continue
 		}
 		name := "notes/" + entry.Name()
@@ -646,6 +649,14 @@ func (u *userStore) notes() ([]Note, error) {
 		result = append(result, n)
 	}
 	return result, nil
+}
+
+func isOSMetadataFile(name string) bool {
+	switch strings.ToLower(name) {
+	case ".ds_store", "thumbs.db", "desktop.ini":
+		return true
+	}
+	return strings.HasPrefix(name, "._")
 }
 
 func (u *userStore) reindex() error {
