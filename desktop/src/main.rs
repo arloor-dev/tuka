@@ -68,11 +68,97 @@ impl AssetSource for TukaAssets {
 
 #[cfg(target_os = "macos")]
 mod mac_icon {
-    use objc2::AnyThread;
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::{MainThreadMarker, NSData};
+    use crate::tray::TrayCommand;
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject};
+    use objc2::{AnyThread, DeclaredClass, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationDidBecomeActiveNotification,
+        NSApplicationDidUnhideNotification, NSImage,
+    };
+    use objc2_foundation::{MainThreadMarker, NSData, NSNotification, NSNotificationCenter};
 
     const APP_ICON_ICNS: &[u8] = include_bytes!("../assets/tuka.icns");
+
+    struct ActivationObserverIvars {
+        tx: async_channel::Sender<TrayCommand>,
+    }
+
+    define_class!(
+        // SAFETY: `NSObject` has no subclassing requirements and
+        // `TukaMacActivationObserver` does not implement `Drop`.
+        #[unsafe(super(NSObject))]
+        #[name = "TukaMacActivationObserver"]
+        #[ivars = ActivationObserverIvars]
+        struct TukaMacActivationObserver;
+
+        impl TukaMacActivationObserver {
+            #[unsafe(method(handleAppActivated:))]
+            fn handle_app_activated(&self, _notification: Option<&NSNotification>) {
+                let _ = self.ivars().tx.send_blocking(TrayCommand::ReopenIfParked);
+            }
+        }
+    );
+
+    impl TukaMacActivationObserver {
+        fn new(tx: async_channel::Sender<TrayCommand>) -> Retained<Self> {
+            let this = Self::alloc().set_ivars(ActivationObserverIvars { tx });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    /// Observes macOS application activation / unhide notifications so clicking the Dock icon,
+    /// `Cmd+Tab` switching, or secondary-instance activation reopens the main window even when
+    /// `NSApplication::hide` parked the app with zero windows and AppKit skipped
+    /// `applicationShouldHandleReopen:hasVisibleWindows:`.
+    pub struct MacActivationObserver {
+        observer: Retained<TukaMacActivationObserver>,
+    }
+
+    impl gpui::Global for MacActivationObserver {}
+
+    impl MacActivationObserver {
+        pub fn install(tx: async_channel::Sender<TrayCommand>) -> Option<Self> {
+            let Some(mtm) = MainThreadMarker::new() else {
+                tracing::warn!("MacActivationObserver::install called off the macOS main thread");
+                return None;
+            };
+            let app = NSApplication::sharedApplication(mtm);
+            Some(Self::install_for_object(tx, Some(app.as_ref())))
+        }
+
+        fn install_for_object(
+            tx: async_channel::Sender<TrayCommand>,
+            object: Option<&AnyObject>,
+        ) -> Self {
+            let observer = TukaMacActivationObserver::new(tx);
+            let center = NSNotificationCenter::defaultCenter();
+            unsafe {
+                center.addObserver_selector_name_object(
+                    observer.as_ref(),
+                    sel!(handleAppActivated:),
+                    Some(NSApplicationDidBecomeActiveNotification),
+                    object,
+                );
+                center.addObserver_selector_name_object(
+                    observer.as_ref(),
+                    sel!(handleAppActivated:),
+                    Some(NSApplicationDidUnhideNotification),
+                    object,
+                );
+            }
+            Self { observer }
+        }
+    }
+
+    impl Drop for MacActivationObserver {
+        fn drop(&mut self) {
+            let center = NSNotificationCenter::defaultCenter();
+            unsafe {
+                center.removeObserver(self.observer.as_ref());
+            }
+        }
+    }
 
     pub fn load_app_icon() -> Option<objc2::rc::Retained<NSImage>> {
         let data = NSData::with_bytes(APP_ICON_ICNS);
@@ -108,12 +194,48 @@ mod mac_icon {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use objc2_foundation::NSString;
 
         #[test]
         fn embedded_icns_decodes_as_nsimage() {
             let image = load_app_icon().expect("embedded tuka.icns should decode via NSImage");
             let size = image.size();
             assert!(size.width > 0.0 && size.height > 0.0);
+        }
+
+        #[test]
+        fn activation_observer_forwards_active_and_unhide_notifications_until_dropped() {
+            let (tx, rx) = async_channel::unbounded();
+            let sender = NSString::from_str("tuka-test-activation-sender");
+            let observer = MacActivationObserver::install_for_object(tx, Some(sender.as_ref()));
+            let center = NSNotificationCenter::defaultCenter();
+
+            unsafe {
+                center.postNotificationName_object(
+                    NSApplicationDidUnhideNotification,
+                    Some(sender.as_ref()),
+                );
+                center.postNotificationName_object(
+                    NSApplicationDidBecomeActiveNotification,
+                    Some(sender.as_ref()),
+                );
+            }
+            assert_eq!(rx.try_recv().ok(), Some(TrayCommand::ReopenIfParked));
+            assert_eq!(rx.try_recv().ok(), Some(TrayCommand::ReopenIfParked));
+            assert!(rx.try_recv().is_err());
+
+            drop(observer);
+
+            unsafe {
+                center.postNotificationName_object(
+                    NSApplicationDidBecomeActiveNotification,
+                    Some(sender.as_ref()),
+                );
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "dropped observer should unregister from NSNotificationCenter"
+            );
         }
     }
 }
@@ -176,6 +298,9 @@ struct MainWindowHost {
     preferences_path: PathBuf,
     has_tray: bool,
     opening_window: bool,
+    hiding_to_tray: bool,
+    showing_tray_hint: bool,
+    quitting: bool,
     pending_open_updates: bool,
     main_window: Option<gpui::WindowHandle<Root>>,
     app_entity: Option<Entity<TukaApp>>,
@@ -183,6 +308,55 @@ struct MainWindowHost {
 }
 
 impl gpui::Global for MainWindowHost {}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn should_reopen_on_os_activation(
+    has_main_window: bool,
+    opening_window: bool,
+    hiding_to_tray: bool,
+    showing_tray_hint: bool,
+    quitting: bool,
+) -> bool {
+    !has_main_window && !opening_window && !hiding_to_tray && !showing_tray_hint && !quitting
+}
+
+fn mark_host_quitting(cx: &mut gpui::App) {
+    if cx.has_global::<MainWindowHost>() {
+        cx.update_global::<MainWindowHost, _>(|host, _| {
+            host.quitting = true;
+            host.hiding_to_tray = false;
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn schedule_macos_hide_after_window_close(cx: &mut gpui::App) {
+    // Defer past `win.update()` so `MacWindow::drop()` enqueues `[window close]` on the
+    // foreground executor first, then spawn our hide pass strictly after `[window close]`
+    // (and after AppKit's synchronous close on the red close button).
+    cx.defer(|cx| {
+        cx.spawn(async move |cx| {
+            let _ = cx.update(|cx| {
+                let should_hide = cx.try_global::<MainWindowHost>().is_some_and(|host| {
+                    host.hiding_to_tray
+                        && host.main_window.is_none()
+                        && !host.opening_window
+                        && !host.showing_tray_hint
+                        && !host.quitting
+                });
+                if should_hide && cx.windows().is_empty() {
+                    cx.hide();
+                }
+                if cx.has_global::<MainWindowHost>() {
+                    cx.update_global::<MainWindowHost, _>(|host, _| {
+                        host.hiding_to_tray = false;
+                    });
+                }
+            });
+        })
+        .detach();
+    });
+}
 
 enum WindowCloseDisposition {
     Cancel,
@@ -208,7 +382,7 @@ fn prepare_close_or_hide_window(
 }
 
 fn spawn_tray_hint_dialog(cx: &mut gpui::App) {
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         let description = if cfg!(target_os = "macos") {
             "点击顶部菜单栏或程序坞中的 Tuka 图标可重新打开窗口，或在托盘菜单中按 ⌘Q 完全退出。"
         } else {
@@ -219,6 +393,21 @@ fn spawn_tray_hint_dialog(cx: &mut gpui::App) {
             .set_description(description)
             .show()
             .await;
+        let _ = cx.update(|cx| {
+            if cx.has_global::<MainWindowHost>() {
+                cx.update_global::<MainWindowHost, _>(|host, _| {
+                    host.showing_tray_hint = false;
+                });
+            }
+            #[cfg(target_os = "macos")]
+            schedule_macos_hide_after_window_close(cx);
+            #[cfg(not(target_os = "macos"))]
+            if cx.has_global::<MainWindowHost>() {
+                cx.update_global::<MainWindowHost, _>(|host, _| {
+                    host.hiding_to_tray = false;
+                });
+            }
+        });
     })
     .detach();
 }
@@ -247,6 +436,8 @@ fn finish_hide_to_tray(
             cx.update_global::<MainWindowHost, _>(|host, _| {
                 host.reopen_state = reopen_state;
                 host.opening_window = false;
+                host.hiding_to_tray = cfg!(target_os = "macos") || show_hint;
+                host.showing_tray_hint = show_hint;
                 host.main_window = None;
                 host.app_entity = None;
             });
@@ -258,11 +449,7 @@ fn finish_hide_to_tray(
             spawn_tray_hint_dialog(cx);
         } else {
             #[cfg(target_os = "macos")]
-            cx.defer(|cx| {
-                if cx.windows().is_empty() {
-                    cx.hide();
-                }
-            });
+            schedule_macos_hide_after_window_close(cx);
         }
 
         #[cfg(target_os = "windows")]
@@ -315,6 +502,7 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
 
     cx.update_global::<MainWindowHost, _>(|host, _| {
         host.opening_window = true;
+        host.hiding_to_tray = false;
         host.reopen_state = None;
     });
 
@@ -382,6 +570,7 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
             match disposition {
                 WindowCloseDisposition::Cancel => false,
                 WindowCloseDisposition::Quit => {
+                    mark_host_quitting(cx);
                     cx.quit();
                     true
                 }
@@ -412,8 +601,11 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
                     view.update(cx, |app, cx| app.open_updates_from_external(cx));
                 }
                 if activate_after_open {
+                    #[cfg(target_os = "macos")]
+                    mac_icon::unhide_app();
                     #[cfg(target_os = "windows")]
                     win_window::show_main_window();
+                    let _ = main_window.update(cx, |_, window, _| window.activate_window());
                     cx.activate(true);
                 }
             }
@@ -433,6 +625,12 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
 fn open_updates_window(cx: &mut gpui::App) {
     #[cfg(target_os = "macos")]
     mac_icon::unhide_app();
+
+    if cx.has_global::<MainWindowHost>() {
+        cx.update_global::<MainWindowHost, _>(|host, _| {
+            host.hiding_to_tray = false;
+        });
+    }
 
     let existing = cx
         .try_global::<MainWindowHost>()
@@ -463,6 +661,12 @@ fn open_or_activate_main_window(cx: &mut gpui::App) {
     #[cfg(target_os = "macos")]
     mac_icon::unhide_app();
 
+    if cx.has_global::<MainWindowHost>() {
+        cx.update_global::<MainWindowHost, _>(|host, _| {
+            host.hiding_to_tray = false;
+        });
+    }
+
     let existing = cx
         .try_global::<MainWindowHost>()
         .and_then(|host| host.main_window);
@@ -481,6 +685,22 @@ fn open_or_activate_main_window(cx: &mut gpui::App) {
 }
 
 #[cfg(target_os = "macos")]
+fn reopen_main_window_if_parked(cx: &mut gpui::App) {
+    let should_open = cx.try_global::<MainWindowHost>().is_some_and(|host| {
+        should_reopen_on_os_activation(
+            host.main_window.is_some(),
+            host.opening_window,
+            host.hiding_to_tray,
+            host.showing_tray_hint,
+            host.quitting,
+        )
+    });
+    if should_open {
+        open_or_activate_main_window(cx);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn hide_or_quit_main_window(cx: &mut gpui::App) {
     let Some((main_window, app_view, has_tray)) = cx
         .try_global::<MainWindowHost>()
@@ -495,7 +715,10 @@ fn hide_or_quit_main_window(cx: &mut gpui::App) {
             let disposition = prepare_close_or_hide_window(window, &view, has_tray, cx);
             match disposition {
                 WindowCloseDisposition::Cancel => {}
-                WindowCloseDisposition::Quit => cx.quit(),
+                WindowCloseDisposition::Quit => {
+                    mark_host_quitting(cx);
+                    cx.quit();
+                }
                 WindowCloseDisposition::Hide { show_hint } => {
                     if finish_hide_to_tray(window, Some(&view), show_hint, cx) {
                         window.remove_window();
@@ -774,6 +997,9 @@ fn main() {
             ]);
         }
 
+        #[cfg(target_os = "macos")]
+        let tray_tx_for_activation = tray_tx.clone();
+
         if let Some(tray_handle) = setup_tray(
             tray_tx,
             autostart_status.supported,
@@ -786,7 +1012,8 @@ fn main() {
         #[cfg(target_os = "macos")]
         {
             let sidecar = sidecar_for_run.clone();
-            cx.on_app_quit(move |_| {
+            cx.on_app_quit(move |cx| {
+                mark_host_quitting(cx);
                 let runtime = tokio_for_native_quit.take();
                 let sidecar = sidecar.clone();
                 let (done_tx, done_rx) = async_channel::bounded(1);
@@ -817,6 +1044,9 @@ fn main() {
             preferences_path: preferences_path.clone(),
             has_tray,
             opening_window: false,
+            hiding_to_tray: false,
+            showing_tray_hint: false,
+            quitting: false,
             pending_open_updates: false,
             main_window: None,
             app_entity: None,
@@ -893,10 +1123,12 @@ fn main() {
                         }) {
                             tracing::warn!(error = %err, "main window unavailable during quit");
                             if !view.update(cx, |app, cx| app.confirm_close(cx)) {
+                                mark_host_quitting(cx);
                                 cx.quit();
                             }
                         }
                     } else {
+                        mark_host_quitting(cx);
                         cx.quit();
                     }
                 });
@@ -908,6 +1140,12 @@ fn main() {
                     TrayCommand::ShowWindow => {
                         let _ = cx.update(|cx| {
                             open_or_activate_main_window(cx);
+                        });
+                    }
+                    #[cfg(target_os = "macos")]
+                    TrayCommand::ReopenIfParked => {
+                        let _ = cx.update(|cx| {
+                            reopen_main_window_if_parked(cx);
                         });
                     }
                     TrayCommand::ToggleAutostart => {
@@ -954,9 +1192,11 @@ fn main() {
                                     })
                                     .is_err()
                                 {
+                                    mark_host_quitting(cx);
                                     cx.quit();
                                 }
                             } else {
+                                mark_host_quitting(cx);
                                 cx.quit();
                             }
                         });
@@ -968,6 +1208,11 @@ fn main() {
 
         if !start_hidden {
             cx.activate(true);
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(observer) = mac_icon::MacActivationObserver::install(tray_tx_for_activation) {
+            cx.set_global(observer);
         }
     });
 
@@ -1056,6 +1301,33 @@ mod keybinding_tests {
             }));
             assert!(!mac.iter().any(|b| b.action().name() == QuitTuka.name()));
         }
+    }
+
+    #[test]
+    fn os_activation_reopens_only_when_parked_without_active_lifecycle_guards() {
+        assert!(should_reopen_on_os_activation(
+            false, false, false, false, false
+        ));
+        // Already has an open window -> do not duplicate.
+        assert!(!should_reopen_on_os_activation(
+            true, false, false, false, false
+        ));
+        // Already opening a window -> deduplicate multiple notifications.
+        assert!(!should_reopen_on_os_activation(
+            false, true, false, false, false
+        ));
+        // Currently hiding to tray -> wait until hide completes.
+        assert!(!should_reopen_on_os_activation(
+            false, false, true, false, false
+        ));
+        // First-time tray hint dialog is showing -> do not pop open behind the alert.
+        assert!(!should_reopen_on_os_activation(
+            false, false, false, true, false
+        ));
+        // Quitting -> never reopen.
+        assert!(!should_reopen_on_os_activation(
+            false, false, false, false, true
+        ));
     }
 
     #[test]

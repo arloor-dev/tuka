@@ -641,7 +641,7 @@ pub struct PublicSettings {
     pub remote_access: RemoteAccessSettingsView,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FeishuBindStatus {
     #[serde(default)]
@@ -654,7 +654,7 @@ pub struct FeishuBindStatus {
     pub pending: Vec<PendingPairingCode>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingPairingCode {
     pub code: String,
@@ -671,7 +671,7 @@ pub struct FeishuRuntimeStatus {
     pub error: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleView {
     pub id: i64,
@@ -743,6 +743,14 @@ pub struct MemoryFileView {
     pub content: String,
     #[serde(default)]
     pub revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySearchMatch {
+    pub path: String,
+    #[serde(default)]
+    pub snippet: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

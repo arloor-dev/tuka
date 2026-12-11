@@ -153,7 +153,7 @@ export function resolveSubagentSteps(
   live: Map<number, SubagentStep> | undefined,
   result: unknown
 ): SubagentStep[] {
-  let merged = new Map<number, SubagentStep>();
+  const merged = new Map<number, SubagentStep>();
   const resObj = asObj(result);
 
   const stepRecords = resObj?.step_records;
@@ -166,7 +166,27 @@ export function resolveSubagentSteps(
       if (stepNum && stepNum > 0 && action) {
         const shot =
           readStr(rec, "screenshot_path") || readStr(rec, "screenshotPath");
-        merged = recordSubagentProgressStep(merged, stepNum, action, shot || undefined);
+        const cleanedShot = shot || undefined;
+        const prev = merged.get(stepNum);
+        if (prev) {
+          if (
+            action.toLowerCase() === "crop_screenshot" &&
+            prev.action.toLowerCase() !== "crop_screenshot"
+          ) {
+            continue;
+          }
+          merged.set(stepNum, {
+            step: stepNum,
+            action,
+            screenshotPath: cleanedShot ?? prev.screenshotPath,
+          });
+        } else {
+          merged.set(stepNum, {
+            step: stepNum,
+            action,
+            screenshotPath: cleanedShot,
+          });
+        }
       }
     }
   }

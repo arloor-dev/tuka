@@ -4220,30 +4220,6 @@
   height: 12px;
 }
 
-/* 加载更早消息 */
-.agent-load-earlier-wrap {
-  display: flex;
-  justify-content: center;
-  margin-bottom: 22px;
-}
-
-.agent-load-earlier {
-  border: 1px solid #e4e6ec;
-  border-radius: 999px;
-  background: #fff;
-  color: #6a7185;
-  font-size: 12px;
-  padding: 6px 16px;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.agent-load-earlier:hover {
-  background: #f4f2ff;
-  color: #5b49cf;
-  border-color: #cfc8f4;
-}
-
 /* 回到底部 */
 .agent-scroll-bottom-wrap {
   position: sticky;

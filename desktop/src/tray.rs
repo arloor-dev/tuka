@@ -9,6 +9,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
+    #[cfg(target_os = "macos")]
+    ReopenIfParked,
     ToggleAutostart,
     CheckUpdates,
     QuitApp,

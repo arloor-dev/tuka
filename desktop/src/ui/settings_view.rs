@@ -218,7 +218,9 @@ impl SettingsInputs {
                 InputState::new(window, cx).placeholder("一句话说明，AI 检索时会优先看到摘要")
             }),
             memory_scope: cx.new(|cx| InputState::new(window, cx).placeholder("global")),
-            memory_search: cx.new(|cx| InputState::new(window, cx).placeholder("搜索名称、摘要或范围…")),
+            memory_search: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("搜索名称、摘要、范围或正文…")
+            }),
             memory_idle_seconds: cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(default_memory_idle_seconds().to_string())

@@ -247,6 +247,7 @@ private class SessionStream(
     val optimisticEventId: String?,
 ) {
     var job: Job? = null
+    var coalescer: StreamEventCoalescer? = null
     var stopRequested: Boolean = false
     var suppressRecovery: Boolean = false
 }
@@ -512,6 +513,7 @@ class AgentViewModel(
     private fun resetForTargetSwitch() {
         sessionStreams.values.toSet().forEach {
             it.suppressRecovery = true
+            it.coalescer?.discard()
             it.job?.cancel()
         }
         sessionStreams.clear()
@@ -1829,6 +1831,15 @@ class AgentViewModel(
             sessionId = sessionId,
             optimisticEventId = optimisticEvent.id,
         )
+        val coalescer = StreamEventCoalescer(
+            scope = viewModelScope,
+            onFlush = { batch ->
+                if (!stream.stopRequested && sessionStreams[stream.key] === stream) {
+                    mergeEvents(stream.key, batch)
+                }
+            },
+        )
+        stream.coalescer = coalescer
         sessionStreams[key] = stream
         stopSessionSync(key)
         var completed = false
@@ -1853,6 +1864,7 @@ class AgentViewModel(
                     streamAccepted = true
                     when (packet) {
                         is AgentStreamPacket.Session -> {
+                            coalescer.flush()
                             adoptStreamSession(stream, packet)
                             if (stream.stopRequested) {
                                 cancelBoundStream(stream)
@@ -1860,7 +1872,7 @@ class AgentViewModel(
                             }
                         }
                         is AgentStreamPacket.Event -> {
-                            mergeEvent(stream.key, packet.event)
+                            coalescer.enqueue(packet.event)
                             // 当模型发出 ask_user 工具调用时，主动补拉一次挂起问题，与全局 SSE 形成双保险。
                             if (packet.event.parts.any { it.isToolCall && it.name == "ask_user" }) {
                                 stream.sessionId?.let { sid ->
@@ -1872,6 +1884,7 @@ class AgentViewModel(
                             }
                         }
                         is AgentStreamPacket.Failure -> {
+                            coalescer.discard()
                             streamReportedFailure = true
                             failureMessage = packet.message
                             updateConversation(stream.key) {
@@ -1883,6 +1896,7 @@ class AgentViewModel(
                             }
                         }
                         is AgentStreamPacket.Done -> {
+                            coalescer.flush()
                             completed = true
                             (packet.sessionId ?: stream.sessionId)?.let { interruptedSessionIds -= it }
                         }
@@ -1901,6 +1915,11 @@ class AgentViewModel(
                     )
                 }
             } finally {
+                if (completed && !stream.stopRequested && !stream.suppressRecovery) {
+                    coalescer.flush()
+                } else {
+                    coalescer.discard()
+                }
                 if (sessionStreams[stream.key] === stream) {
                     sessionStreams.remove(stream.key)
                 }
@@ -1990,6 +2009,7 @@ class AgentViewModel(
         if (!hadRun) return
 
         stopSessionSync(key)
+        stream?.coalescer?.discard()
         sessionId?.let { interruptedSessionIds -= it }
         updateConversation(key) {
             it.copy(
@@ -2065,6 +2085,7 @@ class AgentViewModel(
         }
         val oldStream = sessionStreams.remove(key)
         oldStream?.suppressRecovery = true
+        oldStream?.coalescer?.discard()
         oldStream?.job?.cancel()
         updateConversation(key) {
             it.copy(queuedMessages = emptyList(), running = false, backgroundSyncing = false, pendingQuestion = null)
@@ -2228,9 +2249,11 @@ class AgentViewModel(
         updateConversation(nextKey) { it.copy(running = !stream.stopRequested) }
     }
 
-    private fun mergeEvent(key: String, incoming: AgentEvent) {
-        updateConversation(key) {
-            it.copy(events = mergeIncomingEvent(it.events, incoming))
+    private fun mergeEvents(key: String, incoming: List<AgentEvent>) {
+        if (incoming.isEmpty()) return
+        updateConversation(key) { view ->
+            val merged = incoming.fold(view.events, ::mergeIncomingEvent)
+            view.copy(events = merged)
         }
     }
 
@@ -2425,6 +2448,7 @@ class AgentViewModel(
     private fun cancelBoundStream(stream: SessionStream) {
         val sessionId = stream.sessionId ?: return
         sessionStreams.remove(stream.key, stream)
+        stream.coalescer?.discard()
         stream.job?.cancel()
         cancelServerRun(sessionId, stream.key)
     }
@@ -2471,6 +2495,7 @@ class AgentViewModel(
     override fun onCleared() {
         sessionStreams.values.toSet().forEach {
             it.suppressRecovery = true
+            it.coalescer?.discard()
             it.job?.cancel()
         }
         sessionStreams.clear()

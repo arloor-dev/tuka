@@ -961,6 +961,18 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
+    pub async fn search_memories(&self, query: &str) -> Result<Vec<MemorySearchMatch>> {
+        let resp = self
+            .request(Method::GET, "/api/chat/memories/search")
+            .query(&[("q", query)])
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Ok(Vec::new());
+        }
+        Self::check_json(resp, None).await
+    }
+
     pub async fn write_memory_file(
         &self,
         path: &str,

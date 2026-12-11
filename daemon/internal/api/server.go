@@ -568,8 +568,8 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "app": cfg.AppName})
 	})
-	server.handler = server.withHeaders(server.withInternalAuthentication(mux))
-	server.remoteHandler = server.withHeaders(server.withRemoteAuthentication(mux))
+	server.handler = server.withHeaders(server.withGzipCompression(server.withInternalAuthentication(mux)))
+	server.remoteHandler = server.withHeaders(server.withGzipCompression(server.withRemoteAuthentication(mux)))
 	return server, nil
 }
 
@@ -620,7 +620,7 @@ func (s *Server) withHeaders(next http.Handler) http.Handler {
 			if s.isOriginAllowed(origin) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, "+s.cfg.UserHeader)
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-None-Match, "+s.cfg.UserHeader)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Expose-Headers", "Content-Disposition, ETag")
 				if strings.EqualFold(r.Header.Get("Access-Control-Request-Private-Network"), "true") {
@@ -949,17 +949,30 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	projectionTime = time.Since(projectionStarted)
-	projectedEvents = len(events)
+	window, windowErr := sliceSessionEvents(events, request.URL.Query())
+	if windowErr != nil {
+		outcome = "invalid_argument"
+		writeStarted = time.Now()
+		writeError(w, http.StatusBadRequest, "invalid_argument", windowErr.Error())
+		responseTime = time.Since(writeStarted)
+		return
+	}
+	projectedEvents = len(window.Events)
 	payloadStarted := time.Now()
 	summary := sessionSummary(stored)
 	summary.Model = s.sessionModel(stored)
 	payload := map[string]any{
 		"session": summary,
-		"events":  events,
+		"events":  window.Events,
 		"running": s.sessionRunning(userID, stored.ID()),
 	}
+	if window.Windowed {
+		payload["totalEvents"] = window.Total
+		payload["eventsOffset"] = window.Offset
+		payload["hasMoreEvents"] = window.Offset > 0
+	}
 	if lookup, ok := s.cfg.Images.(ImageDimensionLookup); ok {
-		if urls := extractMarkdownRemoteImageURLs(events); len(urls) > 0 {
+		if urls := extractMarkdownRemoteImageURLs(window.Events); len(urls) > 0 {
 			if dims := lookup.LookupDimensions(ctx, urls); len(dims) > 0 {
 				payload["imageDimensions"] = dims
 			}
@@ -978,9 +991,28 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			payload["pendingSteers"] = pendingSteers
 		}
 	}
+	bodyBytes, marshalErr := json.Marshal(payload)
+	if marshalErr != nil {
+		outcome = "marshal_error"
+		writeStarted = time.Now()
+		writeError(w, http.StatusInternalServerError, "internal", "序列化会话失败")
+		responseTime = time.Since(writeStarted)
+		return
+	}
+	etag := formatWeakETag(bodyBytes)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "no-store")
 	writeStarted = time.Now()
 	payloadTime = writeStarted.Sub(payloadStarted)
-	writeJSON(w, http.StatusOK, payload)
+	if etagMatches(request.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		responseTime = time.Since(writeStarted)
+		outcome = "not_modified"
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(bodyBytes)
 	responseTime = time.Since(writeStarted)
 	outcome = "ok"
 }

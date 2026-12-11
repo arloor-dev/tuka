@@ -66,13 +66,13 @@ flowchart LR
 
 ### 3.2 Web 端（`web/`）
 
-在开发机执行 [`web/deploy.sh`](../web/deploy.sh)。脚本会先本机 `npm ci` / `npm run build`，再安装 linux/amd64 musl 的 production `node_modules`，最后把产物 `COPY` 进 runtime 镜像（生产机不再编译）：
+在开发机执行 [`web/deploy.sh`](../web/deploy.sh)。脚本会先本机 `npm ci` / `npm run build`，按 `package-lock.json` + `web/Dockerfile.deps` 哈希维护独立的依赖基础镜像 `tuka-web-deps:<hash>`（基于 `node:26.15.0-alpine`），再以 `web/Dockerfile` 在该干净底包上仅 `COPY build ./build` 打出 `docker.io/arloor/app:tuka-web`（生产机不再编译，也不再在旧 `tuka-web` 镜像上叠层导致体积膨胀）：
 
 ```bash
 ./web/deploy.sh
 ```
 
-本机没有 Docker 时，脚本把已编译产物拷到 `root@ttl.arloor.com` 后只 `docker build` runtime Dockerfile（基于已有 `tuka-web` 镜像 `COPY` 产物，不拉 compiler 层），再 `compose up --force-recreate`。不在生产机 `docker pull` 覆盖刚构建的本地镜像。
+本机没有 Docker 时，脚本先检查 `root@ttl.arloor.com` 是否已有对应哈希的 `tuka-web-deps:<hash>`：命中时直接跳过 `node_modules` 安装与上传，仅 `gzip` 压缩传输 `build/`（约 1.6 MB）构建并 `compose up --force-recreate`；仅在 `package-lock.json` 或 `Dockerfile.deps` 变更时才会压缩上传生产 `node_modules` 重建依赖底包，并自动清理旧的 `tuka-web-deps:*` 标签。不在生产机 `docker pull` 覆盖刚构建的本地镜像。
 
 - 镜像：`docker.io/arloor/app:tuka-web`
 - 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull web && docker compose -f /opt/stock-stack/compose.yaml up -d web"`

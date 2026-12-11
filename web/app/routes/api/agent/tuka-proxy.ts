@@ -3,11 +3,22 @@ import { isIP } from "node:net";
 import type { ActionFunctionArgs, LoaderFunctionArgs } from "react-router";
 
 import {
+  etagMatches,
+  formatWeakETag,
+  isSingleSessionDetailPath,
+  maybeSliceSessionPayload,
+} from "~/lib/session-window.server";
+import {
   agentUnauthorizedResponse,
   getAuthenticatedAgentUserId,
   makeAbortSafeStream,
   tukeUnavailableResponse,
 } from "~/lib/tuke-agent.server";
+
+const DNS_VALIDATION_CACHE_TTL_MS = 60_000;
+const DNS_VALIDATION_CACHE_MAX = 256;
+const MAX_BUFFERED_JSON_BYTES = 32 * 1024 * 1024;
+const dnsValidationCache = new Map<string, { error: string | null; expiresAt: number }>();
 
 function getDefaultTukaTarget(): { baseUrl: string; token: string } | null {
   const baseUrl = (process.env.TUKA_DEFAULT_URL?.trim() || "").replace(/\/+$/, "");
@@ -155,6 +166,12 @@ async function validateCustomProxyTarget(parsed: URL): Promise<string | null> {
   if (!hostname.includes(".")) {
     return "出于安全限制，服务端代理不允许访问内网短主机名。";
   }
+  const cacheKey = hostname.toLowerCase();
+  const now = Date.now();
+  const cached = dnsValidationCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.error;
+  }
   let resolved: Array<{ address: string }>;
   try {
     resolved = await lookup(hostname, { all: true, verbatim: true });
@@ -166,9 +183,20 @@ async function validateCustomProxyTarget(parsed: URL): Promise<string | null> {
   }
   for (const entry of resolved) {
     if (isBlockedIp(entry.address)) {
-      return "出于安全限制，服务端代理不允许访问解析到内网或保留地址的目标。";
+      const blockedErr = "出于安全限制，服务端代理不允许访问解析到内网或保留地址的目标。";
+      if (dnsValidationCache.size >= DNS_VALIDATION_CACHE_MAX) {
+        const oldest = dnsValidationCache.keys().next().value;
+        if (oldest) dnsValidationCache.delete(oldest);
+      }
+      dnsValidationCache.set(cacheKey, { error: blockedErr, expiresAt: now + DNS_VALIDATION_CACHE_TTL_MS });
+      return blockedErr;
     }
   }
+  if (dnsValidationCache.size >= DNS_VALIDATION_CACHE_MAX) {
+    const oldest = dnsValidationCache.keys().next().value;
+    if (oldest) dnsValidationCache.delete(oldest);
+  }
+  dnsValidationCache.set(cacheKey, { error: null, expiresAt: now + DNS_VALIDATION_CACHE_TTL_MS });
   return null;
 }
 
@@ -409,7 +437,48 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
     if (contentDisposition) {
       responseHeaders.set("Content-Disposition", contentDisposition);
     }
+    const upstreamETag = upstream.headers.get("ETag");
+    if (upstreamETag && (upstream.ok || upstream.status === 304)) {
+      responseHeaders.set("ETag", upstreamETag);
+    }
     responseHeaders.set("Cache-Control", "no-store");
+
+    if (upstream.status === 304) {
+      return new Response(null, {
+        status: 304,
+        statusText: upstream.statusText,
+        headers: responseHeaders,
+      });
+    }
+
+    const isJsonResponse = upstreamContentType.toLowerCase().includes("json");
+    const rawContentLength = Number(upstream.headers.get("Content-Length") || "");
+    const withinBufferLimit =
+      !Number.isFinite(rawContentLength) || rawContentLength <= MAX_BUFFERED_JSON_BYTES;
+    if (method === "GET" && upstream.status === 200 && isJsonResponse && withinBufferLimit) {
+      const rawBytes = new Uint8Array(await upstream.arrayBuffer());
+      const isSessionDetail = isSingleSessionDetailPath(splat);
+      const finalBytes = isSessionDetail
+        ? maybeSliceSessionPayload(rawBytes, incomingUrl.searchParams)
+        : rawBytes;
+      if (isSessionDetail) {
+        const slicedByProxy = finalBytes !== rawBytes;
+        const effectiveETag =
+          !slicedByProxy && upstreamETag ? upstreamETag : formatWeakETag(finalBytes);
+        responseHeaders.set("ETag", effectiveETag);
+        if (etagMatches(ifNoneMatch, effectiveETag)) {
+          return new Response(null, {
+            status: 304,
+            headers: responseHeaders,
+          });
+        }
+      }
+      return new Response(finalBytes, {
+        status: upstream.status,
+        statusText: upstream.statusText,
+        headers: responseHeaders,
+      });
+    }
 
     return new Response(upstream.body, {
       status: upstream.status,

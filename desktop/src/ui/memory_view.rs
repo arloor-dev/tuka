@@ -3,15 +3,17 @@ use crate::api::types::MemoryEntryView;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::ui::a11y::{a11y_heading, a11y_label, a11y_status, is_activation_key, named_id};
 use crate::ui::image_cache::TukaImageCache;
+use crate::ui::image_viewer::OnPreviewImage;
 use crate::ui::markdown_view::render_markdown_doc;
 use crate::ui::settings_view::SettingsInputs;
+use crate::ui::sidebar_model::parse_rfc3339_unix_secs;
 use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
-    Window, div, px,
+    ParentElement as _, Pixels, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Window, div, px,
 };
 use gpui_base::Selectable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -23,7 +25,7 @@ use gpui_component::{
     ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex,
 };
 use gpui_kit_assets::IconName;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub const MEMORY_MAX_FILES: usize = 200;
@@ -113,15 +115,54 @@ pub enum MemoryDocState {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryFormField {
+    Name,
+    Summary,
+    Category,
+    Scope,
+    Body,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryValidationError {
+    pub field: MemoryFormField,
+    pub message: String,
+}
+
+impl std::fmt::Display for MemoryValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub struct MemoryWorkspaceState {
     pub doc: MemoryDocState,
     pub category_filter: String,
     pub category_draft: String,
-    pub settings_open: bool,
     pub saving: bool,
+    pub refreshing: bool,
     pub conflict_notice: Option<String>,
     pub list_scroll: ScrollHandle,
     pub preview_scroll: ScrollHandle,
+    pub editor_scroll: ScrollHandle,
+    /// Cached edit metrics refreshed on InputEvent::Change / state transitions so render()
+    /// never clones up to 32 KiB of body text or rebuilds YAML frontmatter every frame.
+    pub edit_dirty: bool,
+    pub edit_byte_len: usize,
+    pub edit_scope_invalid: bool,
+    /// Paths matched by backend full-text `/memories/search` for the current non-empty query.
+    pub remote_search_query: String,
+    pub remote_search_paths: HashSet<String>,
+    pub remote_search_version: u64,
+    /// Cached filtered/sorted indices into `TukaApp::memories` and per-category totals.
+    pub visible_indices: Vec<usize>,
+    pub category_counts: [usize; 4],
+    cached_memories_version: u64,
+    cached_filter: String,
+    cached_query: String,
+    cached_remote_search_version: u64,
+    cache_initialized: bool,
 }
 
 impl Default for MemoryWorkspaceState {
@@ -136,11 +177,25 @@ impl MemoryWorkspaceState {
             doc: MemoryDocState::Empty,
             category_filter: "all".into(),
             category_draft: "preference".into(),
-            settings_open: false,
             saving: false,
+            refreshing: false,
             conflict_notice: None,
             list_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
+            editor_scroll: ScrollHandle::new(),
+            edit_dirty: false,
+            edit_byte_len: 0,
+            edit_scope_invalid: false,
+            remote_search_query: String::new(),
+            remote_search_paths: HashSet::new(),
+            remote_search_version: 0,
+            visible_indices: Vec::new(),
+            category_counts: [0; 4],
+            cached_memories_version: 0,
+            cached_filter: String::new(),
+            cached_query: String::new(),
+            cached_remote_search_version: 0,
+            cache_initialized: false,
         }
     }
 
@@ -175,27 +230,109 @@ impl MemoryWorkspaceState {
         }
     }
 
-    pub fn is_dirty(&self, inputs: &SettingsInputs, cx: &App) -> bool {
+    pub fn is_dirty(&self) -> bool {
+        self.edit_dirty
+    }
+
+    pub fn recompute_edit_metrics(&mut self, inputs: &SettingsInputs, cx: &App) {
         match &self.doc {
             MemoryDocState::Editing {
                 target: MemoryEditTarget::New { .. },
                 ..
-            } => !memory_form_from_inputs(inputs, &self.category_draft, cx).is_blank(),
+            } => {
+                let current = memory_form_from_inputs(inputs, &self.category_draft, cx);
+                self.edit_dirty = !current.is_blank();
+                self.edit_byte_len = estimate_memory_content_len(&current);
+                self.edit_scope_invalid = self.category_draft == "project"
+                    && (current.scope.is_empty() || current.scope == "global");
+            }
             MemoryDocState::Editing {
                 target: MemoryEditTarget::Existing { saved, .. },
                 ..
             } => {
                 let current = memory_form_from_inputs(inputs, &self.category_draft, cx);
-                !current.normalized_eq(saved)
+                self.edit_dirty = !current.normalized_eq(saved);
+                self.edit_byte_len = estimate_memory_content_len(&current);
+                self.edit_scope_invalid = self.category_draft == "project"
+                    && (current.scope.is_empty() || current.scope == "global");
             }
-            _ => false,
+            _ => {
+                self.edit_dirty = false;
+                self.edit_byte_len = 0;
+                self.edit_scope_invalid = false;
+            }
         }
+    }
+
+    pub fn clear_remote_search(&mut self) {
+        if !self.remote_search_query.is_empty() || !self.remote_search_paths.is_empty() {
+            self.remote_search_query.clear();
+            self.remote_search_paths.clear();
+            self.remote_search_version = self.remote_search_version.wrapping_add(1);
+        }
+    }
+
+    pub fn set_remote_search_results(&mut self, query: String, paths: HashSet<String>) {
+        if self.remote_search_query != query || self.remote_search_paths != paths {
+            self.remote_search_query = query;
+            self.remote_search_paths = paths;
+            self.remote_search_version = self.remote_search_version.wrapping_add(1);
+        }
+    }
+
+    pub fn ensure_list_cache(
+        &mut self,
+        entries: &[MemoryEntryView],
+        memories_version: u64,
+        query: &str,
+    ) {
+        let trimmed_query = query.trim();
+        let needs_counts = !self.cache_initialized || self.cached_memories_version != memories_version;
+        let needs_visible = needs_counts
+            || self.cached_filter != self.category_filter
+            || self.cached_query != trimmed_query
+            || self.cached_remote_search_version != self.remote_search_version;
+        if !needs_visible {
+            return;
+        }
+        if needs_counts {
+            let mut counts = [0usize; 4];
+            for entry in entries {
+                if let Some(pos) = MEMORY_CATEGORIES
+                    .iter()
+                    .position(|(value, _, _)| *value == entry.category.as_str())
+                {
+                    counts[pos] += 1;
+                }
+            }
+            self.category_counts = counts;
+            self.cached_memories_version = memories_version;
+        }
+        let extra = if !trimmed_query.is_empty()
+            && self.remote_search_query == trimmed_query
+            && !self.remote_search_paths.is_empty()
+        {
+            Some(&self.remote_search_paths)
+        } else {
+            None
+        };
+        self.visible_indices =
+            sort_and_filter_memory_indices(entries, &self.category_filter, trimmed_query, extra);
+        self.cached_filter.clear();
+        self.cached_filter.push_str(&self.category_filter);
+        self.cached_query.clear();
+        self.cached_query.push_str(trimmed_query);
+        self.cached_remote_search_version = self.remote_search_version;
+        self.cache_initialized = true;
     }
 
     pub fn reset(&mut self, inputs: &SettingsInputs, window: &mut Window, cx: &mut App) {
         self.doc = MemoryDocState::Empty;
         self.category_draft = "preference".into();
         self.conflict_notice = None;
+        self.edit_dirty = false;
+        self.edit_byte_len = 0;
+        self.edit_scope_invalid = false;
         clear_memory_inputs(inputs, window, cx);
     }
 
@@ -271,34 +408,46 @@ fn unquote_yaml_scalar(value: &str) -> String {
     }
 }
 
-pub fn parse_memory_content(content: &str) -> MemoryForm {
+fn parse_memory_content_with_flags(content: &str) -> (MemoryForm, bool, bool) {
     let normalized = content.replace("\r\n", "\n");
     let mut form = MemoryForm {
         body: memory_body(&normalized),
         ..MemoryForm::default()
     };
     let Some(rest) = normalized.strip_prefix("---\n") else {
-        return form;
+        return (form, false, false);
     };
     let front = if let Some(end) = rest.find("\n---\n") {
         &rest[..end]
     } else if let Some(stripped) = rest.strip_suffix("\n---") {
         stripped
     } else {
-        return form;
+        return (form, false, false);
     };
 
     // Parse simple top-level scalar lines (including folded continuation lines from yaml.v3).
     let mut current_key: Option<&str> = None;
     let mut current_buf = String::new();
-    let flush = |key: &mut Option<&str>, buf: &mut String, form: &mut MemoryForm| {
+    let mut has_category = false;
+    let mut has_scope = false;
+    let flush = |key: &mut Option<&str>,
+                 buf: &mut String,
+                 form: &mut MemoryForm,
+                 has_category: &mut bool,
+                 has_scope: &mut bool| {
         if let Some(k) = key.take() {
             let value = unquote_yaml_scalar(buf);
             match k {
                 "name" => form.name = value,
                 "summary" => form.summary = value,
-                "category" if !value.is_empty() => form.category = value,
-                "scope" => form.scope = value,
+                "category" if !value.is_empty() => {
+                    form.category = value;
+                    *has_category = true;
+                }
+                "scope" => {
+                    form.scope = value;
+                    *has_scope = true;
+                }
                 _ => {}
             }
             buf.clear();
@@ -315,7 +464,13 @@ pub fn parse_memory_content(content: &str) -> MemoryForm {
             }
             continue;
         }
-        flush(&mut current_key, &mut current_buf, &mut form);
+        flush(
+            &mut current_key,
+            &mut current_buf,
+            &mut form,
+            &mut has_category,
+            &mut has_scope,
+        );
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
@@ -331,23 +486,35 @@ pub fn parse_memory_content(content: &str) -> MemoryForm {
             }
         }
     }
-    flush(&mut current_key, &mut current_buf, &mut form);
-    form
+    flush(
+        &mut current_key,
+        &mut current_buf,
+        &mut form,
+        &mut has_category,
+        &mut has_scope,
+    );
+    (form, has_category, has_scope)
 }
 
+pub fn parse_memory_content(content: &str) -> MemoryForm {
+    parse_memory_content_with_flags(content).0
+}
+
+/// Builds a `MemoryForm` prioritizing freshly read file frontmatter over list metadata,
+/// falling back to `entry` only for fields omitted in the file itself.
 pub fn memory_form_from_file(entry: Option<&MemoryEntryView>, content: &str) -> MemoryForm {
-    let mut form = parse_memory_content(content);
+    let (mut form, has_category, has_scope) = parse_memory_content_with_flags(content);
     if let Some(entry) = entry {
-        if !entry.name.is_empty() {
+        if form.name.trim().is_empty() && !entry.name.is_empty() {
             form.name = entry.name.clone();
         }
-        if !entry.summary.is_empty() {
+        if form.summary.trim().is_empty() && !entry.summary.is_empty() {
             form.summary = entry.summary.clone();
         }
-        if !entry.category.is_empty() {
+        if !has_category && !entry.category.is_empty() {
             form.category = entry.category.clone();
         }
-        if !entry.scope.is_empty() {
+        if (!has_scope || form.scope.trim().is_empty()) && !entry.scope.is_empty() {
             form.scope = entry.scope.clone();
         }
     }
@@ -417,54 +584,95 @@ pub fn memory_path_for_name(
     candidate
 }
 
-pub fn validate_memory_form(form: &MemoryForm) -> Result<(), String> {
+fn estimate_memory_content_len(form: &MemoryForm) -> usize {
+    // Exact byte count of `build_memory_content` without allocating the full body buffer.
+    // "---\nname: " (10) + "\nsummary: " (10) + "\ncategory: " (11) + "\nscope: " (8) + "\n---\n\n" (6) + "\n" (1) = 46
+    46 + yaml_string(form.name.trim()).len()
+        + yaml_string(form.summary.trim()).len()
+        + form.category.trim().len()
+        + yaml_string(form.scope.trim()).len()
+        + form.body.trim().len()
+}
+
+pub fn validate_memory_form(form: &MemoryForm) -> Result<(), MemoryValidationError> {
+    let err = |field, message: &str| MemoryValidationError {
+        field,
+        message: message.into(),
+    };
     if form.name.trim().is_empty() {
-        return Err("请填写记忆名称".into());
+        return Err(err(MemoryFormField::Name, "请填写记忆名称"));
     }
     if form.summary.trim().is_empty() {
-        return Err("请填写一句话摘要（供 AI 优先检索）".into());
+        return Err(err(
+            MemoryFormField::Summary,
+            "请填写一句话摘要（供 AI 优先检索）",
+        ));
     }
     if form.scope.trim().is_empty() {
-        return Err("请填写生效范围（通用记忆填 global，项目类填项目名）".into());
+        return Err(err(
+            MemoryFormField::Scope,
+            "请填写生效范围（通用记忆填 global，项目类填项目名）",
+        ));
     }
     if form.body.trim().is_empty() {
-        return Err("请填写记忆正文内容".into());
+        return Err(err(MemoryFormField::Body, "请填写记忆正文内容"));
     }
     if form.name.trim().len() > NAME_MAX_BYTES {
-        return Err("名称过长（最多 200 字节）".into());
+        return Err(err(MemoryFormField::Name, "名称过长（最多 200 字节）"));
     }
     if form.summary.trim().len() > SUMMARY_MAX_BYTES {
-        return Err("摘要过长（最多 1024 字节）".into());
+        return Err(err(
+            MemoryFormField::Summary,
+            "摘要过长（最多 1024 字节）",
+        ));
     }
     if form.scope.trim().len() > SCOPE_MAX_BYTES {
-        return Err("范围过长（最多 256 字节）".into());
+        return Err(err(MemoryFormField::Scope, "范围过长（最多 256 字节）"));
     }
     if !matches!(
         form.category.as_str(),
         "preference" | "feedback" | "fact" | "project"
     ) {
-        return Err("请选择有效的记忆类别".into());
+        return Err(err(MemoryFormField::Category, "请选择有效的记忆类别"));
     }
     if form.category == "project" && form.scope.trim() == "global" {
-        return Err("项目类记忆需要填写具体范围，不能使用 global".into());
+        return Err(err(
+            MemoryFormField::Scope,
+            "项目类记忆需要填写具体范围，不能使用 global",
+        ));
     }
-    if build_memory_content(form).len() > FILE_MAX_BYTES - 512 {
-        return Err("内容过长，单条记忆最多约 32 KiB".into());
+    if estimate_memory_content_len(form) > FILE_MAX_BYTES - 512 {
+        return Err(err(
+            MemoryFormField::Body,
+            "内容过长，单条记忆最多约 32 KiB",
+        ));
     }
     Ok(())
 }
 
-pub fn sort_and_filter_memories<'a>(
-    entries: &'a [MemoryEntryView],
+fn compare_memory_entries(a: &MemoryEntryView, b: &MemoryEntryView) -> std::cmp::Ordering {
+    let a_secs = parse_rfc3339_unix_secs(&a.updated_at).map(|(s, _, _)| s);
+    let b_secs = parse_rfc3339_unix_secs(&b.updated_at).map(|(s, _, _)| s);
+    b_secs
+        .cmp(&a_secs)
+        .then_with(|| b.updated_at.cmp(&a.updated_at))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
+pub fn sort_and_filter_memory_indices(
+    entries: &[MemoryEntryView],
     category_filter: &str,
     query: &str,
-) -> Vec<&'a MemoryEntryView> {
+    extra_matched_paths: Option<&HashSet<String>>,
+) -> Vec<usize> {
     let keyword = query.trim().to_lowercase();
-    let mut visible: Vec<&MemoryEntryView> = entries
+    let mut visible: Vec<usize> = entries
         .iter()
-        .filter(|entry| category_filter == "all" || entry.category == category_filter)
-        .filter(|entry| {
+        .enumerate()
+        .filter(|(_, entry)| category_filter == "all" || entry.category == category_filter)
+        .filter(|(_, entry)| {
             keyword.is_empty()
+                || extra_matched_paths.is_some_and(|paths| paths.contains(&entry.path))
                 || [
                     entry.name.as_str(),
                     entry.summary.as_str(),
@@ -474,13 +682,21 @@ pub fn sort_and_filter_memories<'a>(
                 .iter()
                 .any(|field| field.to_lowercase().contains(&keyword))
         })
+        .map(|(idx, _)| idx)
         .collect();
-    visible.sort_by(|a, b| {
-        b.updated_at
-            .cmp(&a.updated_at)
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    visible.sort_by(|&ai, &bi| compare_memory_entries(&entries[ai], &entries[bi]));
     visible
+}
+
+pub fn sort_and_filter_memories<'a>(
+    entries: &'a [MemoryEntryView],
+    category_filter: &str,
+    query: &str,
+) -> Vec<&'a MemoryEntryView> {
+    sort_and_filter_memory_indices(entries, category_filter, query, None)
+        .into_iter()
+        .map(|idx| &entries[idx])
+        .collect()
 }
 
 pub fn pick_next_memory_after_delete(
@@ -488,8 +704,13 @@ pub fn pick_next_memory_after_delete(
     deleted_path: &str,
     category_filter: &str,
     query: &str,
+    extra_matched_paths: Option<&HashSet<String>>,
 ) -> Option<String> {
-    let visible = sort_and_filter_memories(entries, category_filter, query);
+    let visible: Vec<&MemoryEntryView> =
+        sort_and_filter_memory_indices(entries, category_filter, query, extra_matched_paths)
+            .into_iter()
+            .map(|idx| &entries[idx])
+            .collect();
     let pos = visible.iter().position(|entry| entry.path == deleted_path);
     match pos {
         Some(idx) => {
@@ -566,9 +787,12 @@ pub fn clear_memory_inputs(inputs: &SettingsInputs, window: &mut Window, cx: &mu
 
 pub struct MemoryPanelProps<'a> {
     pub enabled: bool,
-    pub saved_idle_seconds: i32,
+    pub idle_dirty: bool,
     pub settings_saving: bool,
     pub entries: &'a [MemoryEntryView],
+    pub visible_entries: &'a [&'a MemoryEntryView],
+    pub search_query: &'a str,
+    pub source_session_titles: &'a HashMap<String, String>,
     pub workspace: &'a MemoryWorkspaceState,
     pub inputs: &'a SettingsInputs,
     pub api: &'a ApiClient,
@@ -576,17 +800,20 @@ pub struct MemoryPanelProps<'a> {
     pub memory_dir: Option<&'a str>,
     pub open_dir_label: &'a str,
     pub image_cache: Entity<TukaImageCache>,
+    pub on_preview_image: Option<OnPreviewImage>,
     pub format_relative_time: fn(&str) -> String,
 }
 
 pub struct MemoryPanelCallbacks<T: 'static> {
     pub on_toggle_enabled: Rc<dyn Fn(&mut T, bool, &mut Window, &mut Context<T>)>,
-    pub on_toggle_settings: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
     pub on_save_idle: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
+    pub on_refresh: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
     pub on_open_memory_dir: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
     pub on_select_entry: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
+    pub on_step_selection: Rc<dyn Fn(&mut T, isize, &mut Window, &mut Context<T>)>,
     pub on_retry_load: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
     pub on_filter_category: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
+    pub on_reset_filters: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
     pub on_create: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
     pub on_start_edit: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
     pub on_cancel_edit: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
@@ -595,7 +822,8 @@ pub struct MemoryPanelCallbacks<T: 'static> {
     pub on_save: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
     pub on_reload_conflict: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
     pub on_delete: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_copy_text: Rc<dyn Fn(&mut T, String, &'static str, &mut Window, &mut Context<T>)>,
+    pub on_copy_current_body: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
+    pub on_copy_current_path: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
     pub on_open_source_session: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
 }
 
@@ -606,39 +834,180 @@ pub fn render_memory_panel<T: 'static>(
 ) -> AnyElement {
     let is_dark = cx.theme().mode.is_dark();
     let canvas_bg = crate::ui::theme::warm_canvas_bg(is_dark);
+    let config_bar = render_memory_config_bar(&props, &callbacks, cx);
 
-    if !props.enabled {
-        return render_memory_disabled_state(&props, &callbacks, cx);
-    }
+    let body: AnyElement = if !props.enabled {
+        render_memory_disabled_state(&props, &callbacks, cx)
+    } else {
+        let list_pane = render_memory_sidebar(&props, &callbacks, cx);
+        let detail_pane = render_memory_detail(&props, &callbacks, cx);
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .child(list_pane)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .bg(canvas_bg)
+                    .child(detail_pane),
+            )
+            .into_any_element()
+    };
 
-    let query = props.inputs.memory_search.read(cx).value();
-    let visible = sort_and_filter_memories(
-        props.entries,
-        &props.workspace.category_filter,
-        query.as_ref(),
-    );
-
-    let list_pane = render_memory_sidebar(&props, &callbacks, &visible, query.trim(), cx);
-    let detail_pane = render_memory_detail(&props, &callbacks, cx);
-
-    h_flex()
+    v_flex()
         .id("memory-workspace")
         .accessibility_id("tuka.settings.memory")
         .flex_1()
         .h_full()
         .min_h_0()
+        .min_w_0()
         .w_full()
         .bg(canvas_bg)
-        .child(list_pane)
+        .child(config_bar)
+        .child(body)
+        .into_any_element()
+}
+
+fn render_memory_config_bar<T: 'static>(
+    props: &MemoryPanelProps<'_>,
+    callbacks: &MemoryPanelCallbacks<T>,
+    cx: &mut Context<T>,
+) -> AnyElement {
+    let is_dark = cx.theme().mode.is_dark();
+    let theme = cx.theme();
+    let bg = theme.background;
+    let border = theme.border.opacity(0.7);
+    let muted = theme.muted_foreground;
+    let quiet = crate::ui::theme::quiet_text(is_dark);
+
+    let on_toggle = callbacks.on_toggle_enabled.clone();
+    let on_save_idle = callbacks.on_save_idle.clone();
+    let on_refresh = callbacks.on_refresh.clone();
+
+    let mut right_actions = h_flex().flex_shrink_0().items_center().gap_2().child(
+        div()
+            .text_size(typography::META)
+            .text_color(quiet)
+            .child("本机存储 · 飞书私聊共享"),
+    );
+
+    if props.enabled {
+        let mut refresh_btn = Button::new("memory-refresh")
+            .accessibility_id("tuka.settings.memory.refresh")
+            .accessibility_label("刷新长期记忆列表")
+            .tooltip("刷新列表")
+            .ghost()
+            .xsmall()
+            .disabled(props.workspace.refreshing || props.workspace.saving)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_refresh(this, window, cx);
+            }));
+        if props.workspace.refreshing {
+            refresh_btn = refresh_btn.child(Spinner::new().xsmall()).label("刷新中");
+        } else {
+            refresh_btn = refresh_btn
+                .icon(Icon::new(IconName::RefreshCw).xsmall())
+                .label("刷新");
+        }
+        right_actions = right_actions.child(refresh_btn);
+    }
+
+    if let Some(dir) = props.memory_dir
+        && !dir.trim().is_empty()
+    {
+        let on_open_dir = callbacks.on_open_memory_dir.clone();
+        let dir_owned = dir.to_string();
+        right_actions = right_actions.child(
+            Button::new("memory-open-dir")
+                .accessibility_id("tuka.settings.memory.open-dir")
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::FolderOpen).xsmall())
+                .label(props.open_dir_label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_open_dir(this, dir_owned.clone(), window, cx);
+                })),
+        );
+    }
+
+    h_flex()
+        .id("memory-config-bar")
+        .accessibility_id("tuka.settings.memory.config")
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .flex_wrap()
+        .px_5()
+        .py_2()
+        .bg(bg)
+        .border_b_1()
+        .border_color(border)
         .child(
-            v_flex()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .min_h_0()
-                .bg(canvas_bg)
-                .child(detail_pane),
+            h_flex()
+                .items_center()
+                .gap_3()
+                .flex_wrap()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Switch::new("memory-enabled-switch")
+                                .accessibility_label("启用长期记忆与后台提炼")
+                                .checked(props.enabled)
+                                .disabled(props.settings_saving)
+                                .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                                    on_toggle(this, *checked, window, cx);
+                                })),
+                        )
+                        .child(
+                            a11y_label("memory-enabled-label", "启用长期记忆与后台提炼")
+                                .text_xs()
+                                .font_medium(),
+                        ),
+                )
+                .child(div().w(px(1.)).h(px(14.)).bg(border))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            a11y_label("memory-idle-label", "静默提炼等待")
+                                .text_xs()
+                                .text_color(muted),
+                        )
+                        .child(
+                            div().w(px(64.)).child(
+                                Input::new(&props.inputs.memory_idle_seconds)
+                                    .accessibility_id("tuka.settings.memory.idle-seconds")
+                                    .aria_label("静默提炼等待秒数，范围 15 到 3600 秒")
+                                    .xsmall(),
+                            ),
+                        )
+                        .child(div().text_xs().text_color(muted).child("秒"))
+                        .child(
+                            Button::new("memory-idle-save")
+                                .accessibility_id("tuka.settings.memory.idle-seconds.save")
+                                .accessibility_label("保存静默提炼等待秒数")
+                                .xsmall()
+                                .when(props.idle_dirty, |b| b.primary())
+                                .when(!props.idle_dirty, |b| b.secondary())
+                                .label("应用")
+                                .disabled(props.settings_saving || !props.idle_dirty)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    on_save_idle(this, window, cx);
+                                })),
+                        ),
+                ),
         )
+        .child(right_actions)
         .into_any_element()
 }
 
@@ -657,10 +1026,7 @@ fn render_memory_disabled_state<T: 'static>(
     let on_toggle = callbacks.on_toggle_enabled.clone();
 
     v_flex()
-        .id("memory-workspace")
-        .accessibility_id("tuka.settings.memory")
         .flex_1()
-        .h_full()
         .min_h_0()
         .w_full()
         .items_center()
@@ -734,8 +1100,6 @@ fn render_memory_disabled_state<T: 'static>(
 fn render_memory_sidebar<T: 'static>(
     props: &MemoryPanelProps<'_>,
     callbacks: &MemoryPanelCallbacks<T>,
-    visible: &[&MemoryEntryView],
-    query: &str,
     cx: &mut Context<T>,
 ) -> gpui::Stateful<gpui::Div> {
     let is_dark = cx.theme().mode.is_dark();
@@ -746,11 +1110,19 @@ fn render_memory_sidebar<T: 'static>(
     let quiet = crate::ui::theme::quiet_text(is_dark);
     let warning = theme.warning;
     let on_create = callbacks.on_create.clone();
-    let on_toggle_settings = callbacks.on_toggle_settings.clone();
+    let visible = props.visible_entries;
+    let query = props.search_query;
 
     let count = props.entries.len();
+    let at_limit = count >= MEMORY_MAX_FILES;
     let near_limit = count >= 180;
     let count_color = if near_limit { warning } else { quiet };
+    let filtered = props.workspace.category_filter != "all" || !query.is_empty();
+    let count_text = if filtered {
+        format!("匹配 {}/{count}", visible.len())
+    } else {
+        format!("{count}/{MEMORY_MAX_FILES}")
+    };
 
     let mut header = v_flex()
         .flex_shrink_0()
@@ -772,7 +1144,7 @@ fn render_memory_sidebar<T: 'static>(
                         .gap_1p5()
                         .min_w_0()
                         .child(
-                            a11y_heading("memory-list-title", 2, "长期记忆")
+                            a11y_heading("memory-list-title", 2, "记忆笔记")
                                 .text_size(typography::CARD_TITLE)
                                 .font_semibold(),
                         )
@@ -784,48 +1156,28 @@ fn render_memory_sidebar<T: 'static>(
                                 .bg(crate::ui::theme::subtle_pill_bg(is_dark))
                                 .text_size(typography::META)
                                 .text_color(count_color)
-                                .child(format!("{count}/{MEMORY_MAX_FILES}")),
+                                .child(count_text),
                         ),
                 )
                 .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            Button::new("memory-settings-toggle")
-                                .accessibility_id("tuka.settings.memory.settings-toggle")
-                                .accessibility_label("展开或收起记忆配置")
-                                .tooltip("记忆配置")
-                                .xsmall()
-                                .when(props.workspace.settings_open, |b| {
-                                    b.secondary().selected(true)
-                                })
-                                .when(!props.workspace.settings_open, |b| b.ghost())
-                                .icon(Icon::new(IconName::Settings).xsmall())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_toggle_settings(this, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("memory-create")
-                                .accessibility_id("tuka.settings.memory.create")
-                                .accessibility_label("新建记忆")
-                                .primary()
-                                .xsmall()
-                                .icon(Icon::new(IconName::Plus).xsmall())
-                                .label("新建")
-                                .disabled(props.workspace.saving)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_create(this, window, cx);
-                                })),
-                        ),
+                    Button::new("memory-create")
+                        .accessibility_id("tuka.settings.memory.create")
+                        .accessibility_label("新建记忆")
+                        .tooltip(if at_limit {
+                            "已达 200 条记忆上限，请先删除或合并旧记忆"
+                        } else {
+                            "新建一条记忆"
+                        })
+                        .primary()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Plus).xsmall())
+                        .label("新建")
+                        .disabled(props.workspace.saving || at_limit)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_create(this, window, cx);
+                        })),
                 ),
         );
-
-    if props.workspace.settings_open {
-        header = header.child(render_memory_settings_drawer(props, callbacks, cx));
-    }
 
     if !props.entries.is_empty() {
         let mut chips = h_flex().w_full().gap_1().flex_wrap();
@@ -836,12 +1188,8 @@ fn render_memory_sidebar<T: 'static>(
             callbacks,
             cx,
         ));
-        for (value, label, _) in MEMORY_CATEGORIES {
-            let cat_count = props
-                .entries
-                .iter()
-                .filter(|entry| entry.category == *value)
-                .count();
+        for (idx, (value, label, _)) in MEMORY_CATEGORIES.iter().enumerate() {
+            let cat_count = props.workspace.category_counts[idx];
             let active = props.workspace.category_filter == *value;
             let text = if cat_count > 0 {
                 format!("{label} {cat_count}")
@@ -856,7 +1204,7 @@ fn render_memory_sidebar<T: 'static>(
                 Input::new(&props.inputs.memory_search)
                     .role(Role::SearchInput)
                     .accessibility_id("tuka.settings.memory.search")
-                    .aria_label("搜索记忆名称、摘要或范围")
+                    .aria_label("搜索记忆名称、摘要、范围或正文")
                     .small()
                     .prefix(Icon::new(IconName::Search).xsmall().text_color(muted))
                     .cleanable(true),
@@ -919,17 +1267,18 @@ fn render_memory_sidebar<T: 'static>(
                         .small()
                         .icon(Icon::new(IconName::Plus).xsmall())
                         .label("添加第一条记忆")
-                        .disabled(props.workspace.saving)
+                        .disabled(props.workspace.saving || at_limit)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             on_create_empty(this, window, cx);
                         })),
                 ),
         );
     } else if visible.is_empty() && !props.workspace.is_creating() {
+        let on_reset = callbacks.on_reset_filters.clone();
         list = list.child(
             v_flex()
                 .id("memory-files-filtered-empty")
-                .gap_1()
+                .gap_2()
                 .p_4()
                 .items_center()
                 .child(
@@ -946,9 +1295,20 @@ fn render_memory_sidebar<T: 'static>(
                         div()
                             .text_xs()
                             .text_color(quiet)
-                            .child("试试缩短关键词或切换「全部」分类"),
+                            .text_center()
+                            .child("试试缩短关键词或重置当前筛选条件"),
                     )
-                }),
+                })
+                .child(
+                    Button::new("memory-reset-filters-sidebar")
+                        .accessibility_id("tuka.settings.memory.reset-filters")
+                        .secondary()
+                        .xsmall()
+                        .label("重置筛选")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_reset(this, window, cx);
+                        })),
+                ),
         );
     } else {
         let active_path = props.workspace.active_path();
@@ -995,125 +1355,6 @@ fn render_memory_sidebar<T: 'static>(
                 )
                 .vertical_scrollbar(&props.workspace.list_scroll),
         )
-}
-
-fn render_memory_settings_drawer<T: 'static>(
-    props: &MemoryPanelProps<'_>,
-    callbacks: &MemoryPanelCallbacks<T>,
-    cx: &mut Context<T>,
-) -> AnyElement {
-    let is_dark = cx.theme().mode.is_dark();
-    let theme = cx.theme();
-    let drawer_bg = crate::ui::theme::composer_shell_bg(is_dark);
-    let drawer_border = crate::ui::theme::subtle_card_border(is_dark);
-    let muted = theme.muted_foreground;
-    let quiet = crate::ui::theme::quiet_text(is_dark);
-
-    let on_toggle = callbacks.on_toggle_enabled.clone();
-    let on_save_idle = callbacks.on_save_idle.clone();
-    let idle_text = props.inputs.memory_idle_seconds.read(cx).value();
-    let idle_dirty = idle_text.trim() != props.saved_idle_seconds.to_string();
-
-    let mut drawer = v_flex()
-        .id("memory-settings-drawer")
-        .w_full()
-        .gap_2p5()
-        .p_2p5()
-        .rounded_lg()
-        .bg(drawer_bg)
-        .border_1()
-        .border_color(drawer_border)
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(a11y_label("memory-enabled-label", "启用长期记忆与后台提炼").text_xs())
-                .child(
-                    Switch::new("memory-enabled-switch")
-                        .accessibility_label("启用长期记忆与后台提炼")
-                        .checked(props.enabled)
-                        .disabled(props.settings_saving)
-                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                            on_toggle(this, *checked, window, cx);
-                        })),
-                ),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    a11y_label("memory-idle-label", "静默提炼（秒）")
-                        .text_xs()
-                        .text_color(muted),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div().w(px(68.)).child(
-                                Input::new(&props.inputs.memory_idle_seconds)
-                                    .accessibility_id("tuka.settings.memory.idle-seconds")
-                                    .aria_label("静默提炼等待秒数，范围 15 到 3600 秒")
-                                    .xsmall(),
-                            ),
-                        )
-                        .child(
-                            Button::new("memory-idle-save")
-                                .accessibility_id("tuka.settings.memory.idle-seconds.save")
-                                .accessibility_label("保存静默提炼等待秒数")
-                                .xsmall()
-                                .when(idle_dirty, |b| b.primary())
-                                .when(!idle_dirty, |b| b.secondary())
-                                .label("应用")
-                                .disabled(props.settings_saving || !idle_dirty)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    on_save_idle(this, window, cx);
-                                })),
-                        ),
-                ),
-        );
-
-    if let Some(dir) = props.memory_dir
-        && !dir.trim().is_empty()
-    {
-        let on_open_dir = callbacks.on_open_memory_dir.clone();
-        let dir_owned = dir.to_string();
-        drawer = drawer.child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .pt_1()
-                .border_t_1()
-                .border_color(drawer_border.opacity(0.75))
-                .child(
-                    div()
-                        .text_size(typography::META)
-                        .text_color(quiet)
-                        .child("本机存储 · 飞书私聊共享"),
-                )
-                .child(
-                    Button::new("memory-open-dir")
-                        .accessibility_id("tuka.settings.memory.open-dir")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::FolderOpen).xsmall())
-                        .label(props.open_dir_label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_open_dir(this, dir_owned.clone(), window, cx);
-                        })),
-                ),
-        );
-    }
-
-    drawer.into_any_element()
 }
 
 fn render_filter_chip<T: 'static>(
@@ -1211,6 +1452,7 @@ fn render_memory_row<T: 'static>(
 
     let on_select_click = callbacks.on_select_entry.clone();
     let on_select_key = callbacks.on_select_entry.clone();
+    let on_step_key = callbacks.on_step_selection.clone();
     let path = entry.path.clone();
     let path_key = path.clone();
 
@@ -1258,6 +1500,16 @@ fn render_memory_row<T: 'static>(
             if is_activation_key(event) {
                 cx.stop_propagation();
                 on_select_key(this, path_key.clone(), window, cx);
+            } else if !event.keystroke.modifiers.modified()
+                && matches!(event.keystroke.key.as_str(), "up" | "down")
+            {
+                cx.stop_propagation();
+                let delta = if event.keystroke.key.as_str() == "down" {
+                    1
+                } else {
+                    -1
+                };
+                on_step_key(this, delta, window, cx);
             }
         }))
         .child(
@@ -1304,11 +1556,18 @@ fn render_memory_row<T: 'static>(
     row = row.child(
         h_flex()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .items_center()
             .gap_1()
             .child(render_meta_chip(category_label, cat_accent, is_dark))
             .when(show_scope, |row| {
-                row.child(render_meta_chip(&entry.scope, muted, is_dark))
+                row.child(render_meta_chip_capped(
+                    &entry.scope,
+                    muted,
+                    is_dark,
+                    Some(px(160.)),
+                ))
             }),
     );
 
@@ -1316,17 +1575,29 @@ fn render_memory_row<T: 'static>(
 }
 
 fn render_meta_chip(text: impl Into<SharedString>, accent: Hsla, is_dark: bool) -> AnyElement {
-    div()
-        .flex_shrink_0()
+    render_meta_chip_capped(text, accent, is_dark, None)
+}
+
+fn render_meta_chip_capped(
+    text: impl Into<SharedString>,
+    accent: Hsla,
+    is_dark: bool,
+    max_width: Option<Pixels>,
+) -> AnyElement {
+    let mut chip = div()
         .px_1p5()
         .py_px()
         .rounded_full()
         .bg(accent.opacity(if is_dark { 0.18 } else { 0.10 }))
         .text_size(typography::META)
         .font_medium()
-        .text_color(accent)
-        .child(text.into())
-        .into_any_element()
+        .text_color(accent);
+    if let Some(max_w) = max_width {
+        chip = chip.min_w_0().max_w(max_w).truncate();
+    } else {
+        chip = chip.flex_shrink_0();
+    }
+    chip.child(text.into()).into_any_element()
 }
 
 fn render_memory_detail<T: 'static>(
@@ -1334,6 +1605,12 @@ fn render_memory_detail<T: 'static>(
     callbacks: &MemoryPanelCallbacks<T>,
     cx: &mut Context<T>,
 ) -> AnyElement {
+    if !props.entries.is_empty()
+        && props.visible_entries.is_empty()
+        && !props.workspace.is_editing()
+    {
+        return render_filtered_empty_detail(callbacks, cx);
+    }
     match &props.workspace.doc {
         MemoryDocState::Empty => render_empty_detail(props, callbacks, cx),
         MemoryDocState::Loading { entry } => render_loading_detail(entry, props, cx),
@@ -1341,14 +1618,61 @@ fn render_memory_detail<T: 'static>(
             render_error_detail(entry, message, props, callbacks, cx)
         }
         MemoryDocState::Viewing {
-            entry, form, doc, ..
-        } => render_viewing_detail(entry, form, doc, props, callbacks, cx),
+            entry,
+            revision,
+            form,
+            doc,
+        } => render_viewing_detail(entry, revision, form, doc, props, callbacks, cx),
         MemoryDocState::Editing {
             target,
             previewing,
             preview_doc,
         } => render_editing_detail(target, *previewing, preview_doc, props, callbacks, cx),
     }
+}
+
+fn render_filtered_empty_detail<T: 'static>(
+    callbacks: &MemoryPanelCallbacks<T>,
+    cx: &mut Context<T>,
+) -> AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let on_reset = callbacks.on_reset_filters.clone();
+    v_flex()
+        .id("memory-detail-filtered-empty")
+        .flex_1()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .gap_2p5()
+        .p_8()
+        .child(Icon::new(IconName::Search).text_color(muted.opacity(0.75)))
+        .child(
+            a11y_status(
+                "memory-detail-filtered-empty-title",
+                "当前筛选没有匹配的记忆",
+                "当前筛选没有匹配的记忆",
+            )
+            .text_sm()
+            .font_medium(),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("可清空搜索关键词或切回「全部」分类继续查看。"),
+        )
+        .child(
+            div().pt_1().child(
+                Button::new("memory-detail-reset-filters")
+                    .secondary()
+                    .small()
+                    .label("重置筛选")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_reset(this, window, cx);
+                    })),
+            ),
+        )
+        .into_any_element()
 }
 
 fn render_empty_detail<T: 'static>(
@@ -1443,13 +1767,21 @@ fn render_loading_detail<T: 'static>(
                 .border_color(border)
                 .child(
                     h_flex()
+                        .min_w_0()
+                        .overflow_hidden()
                         .items_center()
                         .gap_1p5()
                         .child(render_meta_chip(cat_label, cat_accent, is_dark))
-                        .child(render_meta_chip(scope_label, muted, is_dark))
+                        .child(render_meta_chip_capped(
+                            scope_label,
+                            muted,
+                            is_dark,
+                            Some(px(180.)),
+                        ))
                         .when(!rel_time.is_empty(), |row| {
                             row.child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(typography::META)
                                     .text_color(quiet)
                                     .child(format!("更新于 {rel_time}")),
@@ -1553,6 +1885,7 @@ fn render_error_detail<T: 'static>(
 
 fn render_viewing_detail<T: 'static>(
     entry: &MemoryEntryView,
+    revision: &str,
     form: &MemoryForm,
     doc: &IncrementalMarkdownDoc,
     props: &MemoryPanelProps<'_>,
@@ -1579,11 +1912,9 @@ fn render_viewing_detail<T: 'static>(
 
     let on_start_edit = callbacks.on_start_edit.clone();
     let app_weak = cx.entity().downgrade();
-    let copy_body_cb = callbacks.on_copy_text.clone();
-    let copy_path_cb = callbacks.on_copy_text.clone();
+    let copy_body_cb = callbacks.on_copy_current_body.clone();
+    let copy_path_cb = callbacks.on_copy_current_path.clone();
     let delete_cb = callbacks.on_delete.clone();
-    let body_for_copy = form.body.clone();
-    let path_for_copy = entry.path.clone();
 
     let top_bar = h_flex()
         .h(px(46.))
@@ -1598,10 +1929,16 @@ fn render_viewing_detail<T: 'static>(
             h_flex()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .gap_1p5()
                 .child(render_meta_chip(cat_label, cat_accent, is_dark))
-                .child(render_meta_chip(scope_label, muted, is_dark))
+                .child(render_meta_chip_capped(
+                    scope_label,
+                    muted,
+                    is_dark,
+                    Some(px(180.)),
+                ))
                 .when(!rel_time.is_empty(), |row| {
                     row.child(
                         div()
@@ -1654,19 +1991,17 @@ fn render_viewing_detail<T: 'static>(
                             let cb_body = copy_body_cb.clone();
                             let cb_path = copy_path_cb.clone();
                             let cb_del = delete_cb.clone();
-                            let body_text = body_for_copy.clone();
-                            let path_text = path_for_copy.clone();
                             menu.item(PopupMenuItem::new("复制正文").icon(IconName::Copy).on_click(
                                 move |_, window, cx| {
                                     let _ = app_body.update(cx, |this, cx| {
-                                        cb_body(this, body_text.clone(), "已复制记忆正文", window, cx);
+                                        cb_body(this, window, cx);
                                     });
                                 },
                             ))
                             .item(PopupMenuItem::new("复制文件路径").icon(IconName::File).on_click(
                                 move |_, window, cx| {
                                     let _ = app_path.update(cx, |this, cx| {
-                                        cb_path(this, path_text.clone(), "已复制文件路径", window, cx);
+                                        cb_path(this, window, cx);
                                     });
                                 },
                             ))
@@ -1688,7 +2023,12 @@ fn render_viewing_detail<T: 'static>(
         form.name.clone()
     };
 
-    let markdown_key = format!("memory-preview:{}:{}", entry.path, entry.revision);
+    let rev_key = if revision.is_empty() {
+        entry.revision.as_str()
+    } else {
+        revision
+    };
+    let markdown_key = format!("memory-preview:{}:{rev_key}", entry.path);
     let mut article = v_flex()
         .w_full()
         .max_w(px(760.))
@@ -1747,7 +2087,7 @@ fn render_viewing_detail<T: 'static>(
                     doc,
                     props.workspace_root,
                     props.api,
-                    None,
+                    props.on_preview_image.as_ref(),
                     cx,
                 ))
                 .into_any_element()
@@ -1767,19 +2107,31 @@ fn render_viewing_detail<T: 'static>(
         for (idx, session_id) in unique_sources.iter().enumerate() {
             let on_open_src = callbacks.on_open_source_session.clone();
             let sid = (*session_id).to_string();
-            let short_id = if sid.len() > 12 {
-                format!("对话 #{}", &sid[..8])
-            } else {
-                format!("对话 #{sid}")
-            };
+            let (chip_label, tooltip_text) =
+                if let Some(session_title) = props.source_session_titles.get(sid.as_str()) {
+                    let display = if session_title.chars().count() > 22 {
+                        let truncated: String = session_title.chars().take(21).collect();
+                        format!("{truncated}…")
+                    } else {
+                        session_title.clone()
+                    };
+                    (display, format!("打开来源对话：{session_title} ({sid})"))
+                } else {
+                    let short_id = if sid.len() > 12 {
+                        format!("对话 #{}", &sid[..8])
+                    } else {
+                        format!("对话 #{sid}")
+                    };
+                    (short_id, format!("打开来源对话 ({sid})"))
+                };
             source_chips = source_chips.child(
                 Button::new(named_id(format!("mem-src:{idx}:{sid}")))
                     .accessibility_id(format!("tuka.settings.memory.source.{idx}"))
-                    .tooltip(format!("打开来源对话 ({sid})"))
+                    .tooltip(tooltip_text)
                     .secondary()
                     .xsmall()
                     .icon(Icon::new(IconName::MessageSquare).xsmall().text_color(primary))
-                    .label(short_id)
+                    .label(chip_label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         on_open_src(this, sid.clone(), window, cx);
                     })),
@@ -1851,9 +2203,9 @@ fn render_editing_detail<T: 'static>(
         target,
         MemoryEditTarget::Existing { entry, .. } if !entry.sources.is_empty()
     );
-    let current_form = memory_form_from_inputs(props.inputs, &props.workspace.category_draft, cx);
-    let dirty = props.workspace.is_dirty(props.inputs, cx);
-    let byte_len = build_memory_content(&current_form).len();
+    // Read cached edit metrics (refreshed on InputEvent::Change) — zero body cloning on render.
+    let dirty = props.workspace.edit_dirty;
+    let byte_len = props.workspace.edit_byte_len;
     let over_limit = byte_len > FILE_MAX_BYTES - 512;
     let near_limit = byte_len >= FILE_WARN_BYTES;
 
@@ -1861,6 +2213,7 @@ fn render_editing_detail<T: 'static>(
     let on_write = callbacks.on_toggle_edit_preview.clone();
     let on_preview = callbacks.on_toggle_edit_preview.clone();
     let on_save = callbacks.on_save.clone();
+    let on_delete = callbacks.on_delete.clone();
 
     let save_shortcut = if cfg!(target_os = "macos") {
         "⌘S"
@@ -1886,6 +2239,8 @@ fn render_editing_detail<T: 'static>(
         .border_color(border)
         .child(
             h_flex()
+                .min_w_0()
+                .overflow_hidden()
                 .items_center()
                 .gap_2()
                 .child(
@@ -1904,6 +2259,7 @@ fn render_editing_detail<T: 'static>(
                     let kb = (byte_len as f32) / 1024.0;
                     row.child(
                         div()
+                            .flex_shrink_0()
                             .text_size(typography::META)
                             .text_color(if over_limit { danger } else { warning })
                             .child(format!("{kb:.1} / 32 KiB")),
@@ -1947,6 +2303,21 @@ fn render_editing_detail<T: 'static>(
                                 })),
                         ),
                 )
+                .when(!creating, |row| {
+                    row.child(
+                        Button::new("memory-edit-delete")
+                            .accessibility_id("tuka.settings.memory.edit-delete")
+                            .accessibility_label("删除记忆")
+                            .tooltip("删除记忆")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::Trash).xsmall().text_color(muted))
+                            .disabled(props.workspace.saving)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_delete(this, window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("memory-edit-cancel")
                         .accessibility_id("tuka.settings.memory.cancel")
@@ -2030,12 +2401,22 @@ fn render_editing_detail<T: 'static>(
     if previewing {
         let callout_bg = crate::ui::theme::composer_shell_bg(is_dark);
         let callout_border = crate::ui::theme::subtle_card_border(is_dark);
-        let cat_label = memory_category_label(&current_form.category);
-        let cat_accent = memory_category_accent(&current_form.category, cx);
-        let scope_label = if current_form.scope.is_empty() || current_form.scope == "global" {
+        let preview_name = props.inputs.memory_name.read(cx).value().trim().to_string();
+        let preview_summary = props
+            .inputs
+            .memory_summary
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let preview_scope = props.inputs.memory_scope.read(cx).value().trim().to_string();
+        let body_empty = props.inputs.memory_editor.read(cx).value().trim().is_empty();
+        let cat_label = memory_category_label(&props.workspace.category_draft);
+        let cat_accent = memory_category_accent(&props.workspace.category_draft, cx);
+        let scope_label = if preview_scope.is_empty() || preview_scope == "global" {
             "全局"
         } else {
-            current_form.scope.as_str()
+            preview_scope.as_str()
         };
 
         return root
@@ -2065,19 +2446,24 @@ fn render_editing_detail<T: 'static>(
                                             .items_center()
                                             .gap_1p5()
                                             .child(render_meta_chip(cat_label, cat_accent, is_dark))
-                                            .child(render_meta_chip(scope_label, muted, is_dark)),
+                                            .child(render_meta_chip_capped(
+                                                scope_label,
+                                                muted,
+                                                is_dark,
+                                                Some(px(200.)),
+                                            )),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(22.))
                                             .font_semibold()
-                                            .child(if current_form.name.is_empty() {
+                                            .child(if preview_name.is_empty() {
                                                 "未命名记忆".to_string()
                                             } else {
-                                                current_form.name.clone()
+                                                preview_name
                                             }),
                                     )
-                                    .when(!current_form.summary.is_empty(), |col| {
+                                    .when(!preview_summary.is_empty(), |col| {
                                         col.child(
                                             v_flex()
                                                 .w_full()
@@ -2098,12 +2484,12 @@ fn render_editing_detail<T: 'static>(
                                                 .child(
                                                     div()
                                                         .text_size(typography::CARD_BODY)
-                                                        .child(current_form.summary.clone()),
+                                                        .child(preview_summary),
                                                 ),
                                         )
                                     })
                                     .child(div().w_full().h(px(1.)).bg(border.opacity(0.6)))
-                                    .child(if current_form.body.trim().is_empty() {
+                                    .child(if body_empty {
                                         div()
                                             .py_4()
                                             .text_sm()
@@ -2119,7 +2505,7 @@ fn render_editing_detail<T: 'static>(
                                                 preview_doc,
                                                 props.workspace_root,
                                                 props.api,
-                                                None,
+                                                props.on_preview_image.as_ref(),
                                                 cx,
                                             ))
                                             .into_any_element()
@@ -2149,163 +2535,203 @@ fn render_editing_detail<T: 'static>(
         }
 
         let is_project = props.workspace.category_draft == "project";
-        let scope_invalid = is_project
-            && (current_form.scope.is_empty() || current_form.scope == "global");
+        let scope_invalid = props.workspace.edit_scope_invalid;
         let cat_hint = memory_category_hint(&props.workspace.category_draft);
 
         return root
             .child(
-                v_flex()
-                    .id("memory-editor-form")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .max_w(px(760.))
-                    .mx_auto()
-                    .px_8()
-                    .pt_4()
-                    .pb_5()
-                    .gap_3()
-                    // 1. Document-style title input
+                    .overflow_hidden()
                     .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .gap_1()
+                        div()
+                            .id("memory-editor-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&props.workspace.editor_scroll)
                             .child(
-                                a11y_label("memory-form-name-label", "名称")
-                                    .text_size(typography::META)
-                                    .font_medium()
-                                    .text_color(quiet),
-                            )
-                            .child(
-                                Input::new(&props.inputs.memory_name)
-                                    .accessibility_id("tuka.settings.memory.form.name")
-                                    .aria_label("记忆名称")
-                                    .large(),
-                            ),
-                    )
-                    // 2. Single-row compact metadata strip: Category + Scope
-                    .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .child(
-                                h_flex()
+                                v_flex()
+                                    .id("memory-editor-form")
+                                    .min_h_full()
                                     .w_full()
-                                    .items_center()
-                                    .justify_between()
+                                    .max_w(px(760.))
+                                    .mx_auto()
+                                    .px_8()
+                                    .pt_4()
+                                    .pb_5()
                                     .gap_3()
-                                    .flex_wrap()
+                                    // 1. Document-style title input
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
+                                        v_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
                                             .child(
-                                                a11y_label("memory-form-category-label", "类别")
+                                                a11y_label("memory-form-name-label", "名称")
                                                     .text_size(typography::META)
                                                     .font_medium()
                                                     .text_color(quiet),
                                             )
-                                            .child(category_row),
+                                            .child(
+                                                Input::new(&props.inputs.memory_name)
+                                                    .accessibility_id(
+                                                        "tuka.settings.memory.form.name",
+                                                    )
+                                                    .aria_label("记忆名称")
+                                                    .large(),
+                                            ),
                                     )
+                                    // 2. Single-row compact metadata strip: Category + Scope
                                     .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
+                                        v_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_3()
+                                                    .flex_wrap()
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                a11y_label(
+                                                                    "memory-form-category-label",
+                                                                    "类别",
+                                                                )
+                                                                .text_size(typography::META)
+                                                                .font_medium()
+                                                                .text_color(quiet),
+                                                            )
+                                                            .child(category_row),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                a11y_label(
+                                                                    "memory-form-scope-label",
+                                                                    if is_project {
+                                                                        "范围 *"
+                                                                    } else {
+                                                                        "范围"
+                                                                    },
+                                                                )
+                                                                .text_size(typography::META)
+                                                                .font_medium()
+                                                                .text_color(if scope_invalid {
+                                                                    warning
+                                                                } else {
+                                                                    quiet
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                div().w(px(190.)).child(
+                                                                    Input::new(
+                                                                        &props.inputs.memory_scope,
+                                                                    )
+                                                                    .accessibility_id(
+                                                                        "tuka.settings.memory.form.scope",
+                                                                    )
+                                                                    .aria_label(if is_project {
+                                                                        "填写具体项目名称，例如 tuka"
+                                                                    } else {
+                                                                        "global 表示对所有对话生效"
+                                                                    })
+                                                                    .small(),
+                                                                ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(typography::META)
+                                                    .text_color(if scope_invalid {
+                                                        warning
+                                                    } else {
+                                                        quiet
+                                                    })
+                                                    .child(if scope_invalid {
+                                                        "项目类记忆需要填写具体项目或场景名（不能使用 global）"
+                                                    } else {
+                                                        cat_hint
+                                                    }),
+                                            ),
+                                    )
+                                    // 3. Summary input
+                                    .child(
+                                        v_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
                                             .child(
                                                 a11y_label(
-                                                    "memory-form-scope-label",
-                                                    if is_project { "范围 *" } else { "范围" },
+                                                    "memory-form-summary-label",
+                                                    "摘要 · AI 优先读取",
                                                 )
                                                 .text_size(typography::META)
                                                 .font_medium()
-                                                .text_color(if scope_invalid {
-                                                    warning
-                                                } else {
-                                                    quiet
-                                                }),
+                                                .text_color(quiet),
                                             )
                                             .child(
-                                                div().w(px(190.)).child(
-                                                    Input::new(&props.inputs.memory_scope)
-                                                        .accessibility_id(
-                                                            "tuka.settings.memory.form.scope",
+                                                Input::new(&props.inputs.memory_summary)
+                                                    .accessibility_id(
+                                                        "tuka.settings.memory.form.summary",
+                                                    )
+                                                    .aria_label("一句话说明，AI 会先看到摘要"),
+                                            ),
+                                    )
+                                    // 4. Markdown body editor filling remaining height cleanly;
+                                    // scrolls smoothly on short viewports without clipping.
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_h(px(220.))
+                                            .w_full()
+                                            .gap_1p5()
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        a11y_label(
+                                                            "memory-form-body-label",
+                                                            "正文（支持 Markdown）",
                                                         )
-                                                        .aria_label(if is_project {
-                                                            "填写具体项目名称，例如 tuka"
-                                                        } else {
-                                                            "global 表示对所有对话生效"
-                                                        })
-                                                        .small(),
+                                                        .text_size(typography::META)
+                                                        .font_medium()
+                                                        .text_color(quiet),
+                                                    )
+                                                    .when(existing_has_sources, |row| {
+                                                        row.child(
+                                                            div()
+                                                                .text_size(typography::META)
+                                                                .text_color(quiet)
+                                                                .child("手动保存后将清空来源对话记录"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div().flex_1().min_h(px(190.)).w_full().child(
+                                                    Textarea::new(&props.inputs.memory_editor)
+                                                        .accessibility_id(
+                                                            "tuka.settings.memory.editor",
+                                                        )
+                                                        .aria_label("记忆正文，支持 Markdown")
+                                                        .h_full(),
                                                 ),
                                             ),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(typography::META)
-                                    .text_color(if scope_invalid { warning } else { quiet })
-                                    .child(if scope_invalid {
-                                        "项目类记忆需要填写具体项目或场景名（不能使用 global）"
-                                    } else {
-                                        cat_hint
-                                    }),
                             ),
                     )
-                    // 3. Summary input
-                    .child(
-                        v_flex()
-                            .flex_shrink_0()
-                            .gap_1()
-                            .child(
-                                a11y_label("memory-form-summary-label", "摘要 · AI 优先读取")
-                                    .text_size(typography::META)
-                                    .font_medium()
-                                    .text_color(quiet),
-                            )
-                            .child(
-                                Input::new(&props.inputs.memory_summary)
-                                    .accessibility_id("tuka.settings.memory.form.summary")
-                                    .aria_label("一句话说明，AI 会先看到摘要"),
-                            ),
-                    )
-                    // 4. Markdown body editor filling remaining viewport height cleanly
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_h(px(180.))
-                            .w_full()
-                            .gap_1p5()
-                            .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        a11y_label("memory-form-body-label", "正文（支持 Markdown）")
-                                            .text_size(typography::META)
-                                            .font_medium()
-                                            .text_color(quiet),
-                                    )
-                                    .when(existing_has_sources, |row| {
-                                        row.child(
-                                            div()
-                                                .text_size(typography::META)
-                                                .text_color(quiet)
-                                                .child("手动保存后将清空来源对话记录"),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div().flex_1().min_h_0().w_full().child(
-                                    Textarea::new(&props.inputs.memory_editor)
-                                        .accessibility_id("tuka.settings.memory.editor")
-                                        .aria_label("记忆正文，支持 Markdown")
-                                        .h_full(),
-                                ),
-                            ),
-                    ),
+                    .vertical_scrollbar(&props.workspace.editor_scroll),
             )
             .into_any_element();
     }
@@ -2359,15 +2785,103 @@ mod tests {
             scope: "global".into(),
             body: "记住节奏".into(),
         };
-        assert!(
-            validate_memory_form(&form)
-                .unwrap_err()
-                .contains("具体范围")
-        );
+        let err = validate_memory_form(&form).unwrap_err();
+        assert_eq!(err.field, MemoryFormField::Scope);
+        assert!(err.message.contains("具体范围"));
         form.scope = "tuka".into();
         assert!(validate_memory_form(&form).is_ok());
         form.body.clear();
-        assert!(validate_memory_form(&form).unwrap_err().contains("正文"));
+        let err = validate_memory_form(&form).unwrap_err();
+        assert_eq!(err.field, MemoryFormField::Body);
+        assert!(err.message.contains("正文"));
+    }
+
+    #[test]
+    fn estimate_content_len_matches_build_memory_content_exactly() {
+        let form = MemoryForm {
+            name: "  回答风格 \"偏好\"  ".into(),
+            summary: "一句话：含换行与\\反斜杠\n测试".into(),
+            category: "feedback".into(),
+            scope: "tuka/desktop".into(),
+            body: "\n# 标题\n\n请用简体中文。\n".into(),
+        };
+        assert_eq!(
+            estimate_memory_content_len(&form),
+            build_memory_content(&form).len()
+        );
+    }
+
+    #[test]
+    fn memory_form_from_file_prefers_fresh_frontmatter_over_stale_entry() {
+        let stale_entry = MemoryEntryView {
+            path: "notes/a.md".into(),
+            name: "旧标题".into(),
+            summary: "旧摘要".into(),
+            category: "preference".into(),
+            scope: "global".into(),
+            revision: "rev-1".into(),
+            updated_at: "2026-12-10T10:00:00Z".into(),
+            sources: vec![],
+        };
+        let fresh_content = "---\nname: \"新标题\"\nsummary: \"新摘要\"\ncategory: project\nscope: \"tuka\"\n---\n\n最新正文。\n";
+        let form = memory_form_from_file(Some(&stale_entry), fresh_content);
+        assert_eq!(form.name, "新标题");
+        assert_eq!(form.summary, "新摘要");
+        assert_eq!(form.category, "project");
+        assert_eq!(form.scope, "tuka");
+        assert_eq!(form.body, "最新正文。");
+
+        // When frontmatter omits fields, fall back to the entry metadata.
+        let bare_content = "只有正文没有 frontmatter";
+        let fallback = memory_form_from_file(Some(&stale_entry), bare_content);
+        assert_eq!(fallback.name, "旧标题");
+        assert_eq!(fallback.summary, "旧摘要");
+        assert_eq!(fallback.category, "preference");
+        assert_eq!(fallback.scope, "global");
+        assert_eq!(fallback.body, bare_content);
+    }
+
+    #[test]
+    fn sort_and_filter_orders_by_timestamp_and_merges_remote_body_hits() {
+        let entries = vec![
+            MemoryEntryView {
+                path: "notes/earlier-tz.md".into(),
+                name: "早一条".into(),
+                summary: "无关键词".into(),
+                category: "fact".into(),
+                scope: "global".into(),
+                revision: "1".into(),
+                // 2026-12-11T09:00:00Z
+                updated_at: "2026-12-11T17:00:00+08:00".into(),
+                sources: vec![],
+            },
+            MemoryEntryView {
+                path: "notes/later-utc.md".into(),
+                name: "晚一条".into(),
+                summary: "无关键词".into(),
+                category: "project".into(),
+                scope: "tuka".into(),
+                revision: "2".into(),
+                // 2026-12-11T10:00:00Z (lexicographically smaller than 17:00+08:00, but newer!)
+                updated_at: "2026-12-11T10:00:00Z".into(),
+                sources: vec![],
+            },
+        ];
+        let all = sort_and_filter_memories(&entries, "all", "");
+        assert_eq!(all[0].path, "notes/later-utc.md");
+        assert_eq!(all[1].path, "notes/earlier-tz.md");
+
+        let mut remote = HashSet::new();
+        remote.insert("notes/earlier-tz.md".to_string());
+        remote.insert("notes/later-utc.md".to_string());
+
+        let mut ws = MemoryWorkspaceState::new();
+        ws.category_filter = "fact".into();
+        ws.set_remote_search_results("正文词".into(), remote);
+        ws.ensure_list_cache(&entries, 1, "正文词");
+        // Category filter still applies to remote body matches.
+        assert_eq!(ws.visible_indices, vec![0]);
+        assert_eq!(ws.category_counts, [0, 0, 1, 1]);
     }
 
     #[test]
@@ -2406,11 +2920,11 @@ mod tests {
         ];
         // Sorted order: b (Dec 11), a (Dec 10), c (Dec 09)
         assert_eq!(
-            pick_next_memory_after_delete(&entries, "notes/b.md", "all", "").as_deref(),
+            pick_next_memory_after_delete(&entries, "notes/b.md", "all", "", None).as_deref(),
             Some("notes/a.md")
         );
         assert_eq!(
-            pick_next_memory_after_delete(&entries, "notes/c.md", "all", "").as_deref(),
+            pick_next_memory_after_delete(&entries, "notes/c.md", "all", "", None).as_deref(),
             Some("notes/a.md")
         );
     }

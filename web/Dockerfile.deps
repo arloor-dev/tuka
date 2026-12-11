@@ -1,0 +1,22 @@
+# Runtime dependency base image (`tuka-web-deps:<hash>`).
+# Rebuilt only when package-lock.json or this file changes; never compiles source on the server.
+
+FROM node:26.15.0-alpine
+
+WORKDIR /app
+ENV TZ=Asia/Shanghai \
+    DB_HOST=localhost \
+    DB_USER=root \
+    DB_PASSWORD=password \
+    DB_NAME=test \
+    DB_PORT=3306 \
+    DB_SSL_MODE=false \
+    SESSION_SECRET=replace-me
+
+RUN apk add --no-cache --upgrade ca-certificates tzdata \
+    && cp "/usr/share/zoneinfo/${TZ}" /etc/localtime \
+    && echo "${TZ}" > /etc/timezone \
+    && apk del tzdata
+
+COPY package.json package-lock.json ./
+COPY node_modules ./node_modules

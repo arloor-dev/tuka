@@ -148,6 +148,9 @@ export const meta: MetaFunction = () => [
 ];
 
 const MAX_SESSION_ID_LENGTH = 200;
+// Align with desktop/Android STREAM_UI_FLUSH_INTERVAL (~20 fps); first token
+// and non-partial/control events flush immediately with 0 ms delay.
+const STREAM_UI_FLUSH_INTERVAL_MS = 50;
 const MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024;
 const IMAGE_MIME_TYPES = new Set([
   "image/jpeg",
@@ -191,7 +194,6 @@ import {
   AgentModelLogo,
   EMPTY_SESSION_TITLE,
   ImageViewer,
-  MESSAGE_WINDOW_SIZE,
   SESSION_PAGE_SIZE,
   SESSION_SEARCH_DEBOUNCE_MS,
   TukaAssetContext,
@@ -437,7 +439,6 @@ export default function AgentPage() {
   const [isMobile, setIsMobile] = useState(false);
   const [sessionQuery, setSessionQuery] = useState("");
   const [starredOnly, setStarredOnly] = useState(false);
-  const [visibleCount, setVisibleCount] = useState(MESSAGE_WINDOW_SIZE);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(
     () => new Set()
@@ -509,14 +510,13 @@ export default function AgentPage() {
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const followOutputRef = useRef(true);
   const scrollFrameRef = useRef<number | null>(null);
-  const visibleCountRef = useRef(MESSAGE_WINDOW_SIZE);
   const scrollReadyKeyRef = useRef<string | null>(initialDraftKeyRef.current);
   const pendingConversationScrollRef = useRef<PendingConversationScroll | null>(
     null
   );
   const pendingEventsRef = useRef(new Map<string, AgentEvent[]>());
-  const flushFrameRef = useRef<number | null>(null);
-  const windowExpandRef = useRef<number | null>(null);
+  const flushTimerRef = useRef<number | null>(null);
+  const lastEventFlushAtRef = useRef<number>(0);
   const mobileMenuRef = useRef<HTMLButtonElement | null>(null);
   const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
   const sidebarRef = useRef<HTMLElement | null>(null);
@@ -538,7 +538,6 @@ export default function AgentPage() {
   unstarringRef.current = unstarring;
   sessionQueryRef.current = sessionQuery;
   starredOnlyRef.current = starredOnly;
-  visibleCountRef.current = visibleCount;
 
   const activeSession = sessions.find(
     (session) => session.id === activeSessionId
@@ -866,7 +865,6 @@ export default function AgentPage() {
         ...view,
         scrollState: {
           scrollTop: element.scrollTop,
-          visibleCount: visibleCountRef.current,
           followOutput: followOutputRef.current,
         },
       });
@@ -885,8 +883,6 @@ export default function AgentPage() {
       setShowScrollBottom(false);
       const saved = view.scrollState;
       if (saved) {
-        visibleCountRef.current = saved.visibleCount;
-        setVisibleCount(saved.visibleCount);
         followOutputRef.current = saved.followOutput;
         pendingConversationScrollRef.current = {
           key,
@@ -896,8 +892,6 @@ export default function AgentPage() {
         return;
       }
 
-      visibleCountRef.current = MESSAGE_WINDOW_SIZE;
-      setVisibleCount(MESSAGE_WINDOW_SIZE);
       if (nextEvents.length === 0) {
         followOutputRef.current = true;
         pendingConversationScrollRef.current = null;
@@ -912,10 +906,6 @@ export default function AgentPage() {
 
       const userIndex = lastUserEventIndex(nextEvents);
       if (userIndex >= 0) {
-        const trailingCount = nextEvents.length - userIndex;
-        const nextVisibleCount = Math.max(MESSAGE_WINDOW_SIZE, trailingCount);
-        visibleCountRef.current = nextVisibleCount;
-        setVisibleCount(nextVisibleCount);
         followOutputRef.current = false;
         pendingConversationScrollRef.current = { key, mode: "last-user" };
       } else {
@@ -1397,15 +1387,24 @@ export default function AgentPage() {
       // Target is online!
       clearHealthRetryTimer();
       const wasOffline = targetStatusRef.current !== "online";
+      const wasDisconnected =
+        targetStatusRef.current === "offline" ||
+        targetStatusRef.current === "auth_error";
       setCapabilities(entry.capabilities ?? null);
       setTargetStatus("online");
       setTargetError(null);
 
-      // Refresh model catalog without blocking session recovery.
-      if (modelsLoadedEpochRef.current !== epoch || wasOffline) {
+      // Refresh model catalog without blocking session recovery or duplicating in-flight startup fetches.
+      if (
+        (modelsLoadedEpochRef.current !== epoch || wasDisconnected) &&
+        !modelsAbortRef.current
+      ) {
         void refreshModels(target, epoch);
       }
-      if (projectsLoadedEpochRef.current !== epoch || wasOffline) {
+      if (
+        (projectsLoadedEpochRef.current !== epoch || wasDisconnected) &&
+        !projectsAbortRef.current
+      ) {
         void refreshProjects(target, epoch);
       }
 
@@ -1419,7 +1418,11 @@ export default function AgentPage() {
           targetOverride: target,
         });
       }
-      if (wasOffline && activeSessionIdRef.current) {
+      if (
+        wasDisconnected &&
+        activeSessionIdRef.current &&
+        !detailAbortRef.current
+      ) {
         void refreshPendingQuestions(activeSessionIdRef.current);
       }
     },
@@ -1955,16 +1958,26 @@ export default function AgentPage() {
                   ) {
                     const currentTarget = activeTargetRef.current;
                     const currentEpoch = targetEpochRef.current;
+                    const currentView =
+                      conversationViewsRef.current.get(key) ||
+                      emptyConversationView();
+                    const headers: Record<string, string> = {
+                      Accept: "application/json",
+                    };
+                    if (currentView.etag) {
+                      headers["If-None-Match"] = currentView.etag;
+                    }
                     void tukaFetch(
                       currentTarget,
                       `sessions/${encodeURIComponent(sid)}`,
                       {
-                        headers: { Accept: "application/json" },
+                        headers,
                         signal: controller.signal,
                       }
                     )
                       .then(async (resp) => {
-                        if (!resp.ok) return;
+                        if (resp.status === 304 || !resp.ok) return;
+                        const nextETag = resp.headers.get("ETag");
                         const detailPayload: unknown = await resp.json();
                         if (
                           controller.signal.aborted ||
@@ -1981,6 +1994,7 @@ export default function AgentPage() {
                         updateConversationView(key, (current) => ({
                           ...current,
                           events: detail.events,
+                          etag: nextETag,
                           imageDimensions: detail.imageDimensions,
                         }));
                       })
@@ -2101,20 +2115,21 @@ export default function AgentPage() {
       if (scrollFrameRef.current !== null) {
         cancelAnimationFrame(scrollFrameRef.current);
       }
-      if (flushFrameRef.current !== null) {
-        cancelAnimationFrame(flushFrameRef.current);
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
       }
     };
   }, [clearHealthRetryTimer, clearSessionRetryTimer]);
 
   const flushPendingEvents = useCallback(() => {
-    if (flushFrameRef.current !== null) {
-      cancelAnimationFrame(flushFrameRef.current);
-      flushFrameRef.current = null;
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
     }
     const pendingByKey = pendingEventsRef.current;
     if (pendingByKey.size === 0) return;
     pendingEventsRef.current = new Map();
+    lastEventFlushAtRef.current = performance.now();
     for (const [key, pending] of pendingByKey) {
       updateConversationView(key, (current) => ({
         ...current,
@@ -2123,31 +2138,52 @@ export default function AgentPage() {
     }
   }, [updateConversationView]);
 
-  const scheduleEventFlush = useCallback(() => {
-    if (flushFrameRef.current !== null) return;
-    flushFrameRef.current = requestAnimationFrame(() => {
-      flushFrameRef.current = null;
-      flushPendingEvents();
-    });
-  }, [flushPendingEvents]);
+  const scheduleEventFlush = useCallback(
+    (urgent = false) => {
+      if (urgent) {
+        flushPendingEvents();
+        return;
+      }
+      const now = performance.now();
+      const elapsed = now - lastEventFlushAtRef.current;
+      if (
+        lastEventFlushAtRef.current === 0 ||
+        elapsed >= STREAM_UI_FLUSH_INTERVAL_MS
+      ) {
+        flushPendingEvents();
+        return;
+      }
+      if (flushTimerRef.current !== null) return;
+      const remaining = Math.max(
+        1,
+        Math.ceil(STREAM_UI_FLUSH_INTERVAL_MS - elapsed)
+      );
+      flushTimerRef.current = window.setTimeout(() => {
+        flushTimerRef.current = null;
+        flushPendingEvents();
+      }, remaining);
+    },
+    [flushPendingEvents]
+  );
 
   const discardPendingEvents = useCallback((key: string) => {
     pendingEventsRef.current.delete(key);
-    if (pendingEventsRef.current.size === 0 && flushFrameRef.current !== null) {
-      cancelAnimationFrame(flushFrameRef.current);
-      flushFrameRef.current = null;
+    if (pendingEventsRef.current.size === 0) {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      lastEventFlushAtRef.current = 0;
     }
   }, []);
 
   const filteredSessions = sessions;
 
-  const visibleEvents =
-    events.length > visibleCount ? events.slice(-visibleCount) : events;
-  const lastVisibleUserIndex = lastUserEventIndex(visibleEvents);
+  const lastUserIndex = useMemo(() => lastUserEventIndex(events), [events]);
   const currentEarlyResults = activeSessionId ? earlyToolResultsBySession.get(activeSessionId) : undefined;
   const toolExecutions = useMemo(
-    () => buildToolExecutionIndex(visibleEvents, currentEarlyResults),
-    [visibleEvents, currentEarlyResults]
+    () => buildToolExecutionIndex(events, currentEarlyResults),
+    [events, currentEarlyResults]
   );
   const activeSubagentExecution = useMemo(() => {
     if (!selectedSubagent) return null;
@@ -2222,6 +2258,27 @@ export default function AgentPage() {
     }
     return { images, offsets };
   }, [events]);
+  const conversationImageGalleryRef = useRef(conversationImageGallery);
+  conversationImageGalleryRef.current = conversationImageGallery;
+  const handleTimelineImageOpen = useCallback(
+    (
+      event: AgentEvent | null,
+      images: ViewedImageSelection["images"],
+      initialIndex: number
+    ) => {
+      const gallery = conversationImageGalleryRef.current;
+      const offset = event ? gallery.offsets.get(event.id) : undefined;
+      setViewedImages(
+        offset === undefined
+          ? { images, initialIndex }
+          : {
+              images: gallery.images,
+              initialIndex: offset + initialIndex,
+            }
+      );
+    },
+    []
+  );
 
   useLayoutEffect(() => {
     const pending = pendingConversationScrollRef.current;
@@ -2255,7 +2312,6 @@ export default function AgentPage() {
     conversationLoading,
     events,
     persistActiveConversationScroll,
-    visibleCount,
   ]);
 
   useEffect(() => {
@@ -2275,23 +2331,6 @@ export default function AgentPage() {
       scrollFrameRef.current = null;
     });
   }, [events, conversationLoading, running]);
-
-  useEffect(() => {
-    const element = messageListRef.current;
-    if (!element || windowExpandRef.current === null) return;
-    const distanceFromBottom = windowExpandRef.current;
-    windowExpandRef.current = null;
-    element.scrollTop = element.scrollHeight - distanceFromBottom;
-  }, [visibleCount]);
-
-  const showEarlierEvents = () => {
-    const element = messageListRef.current;
-    if (element) {
-      windowExpandRef.current = element.scrollHeight - element.scrollTop;
-    }
-    followOutputRef.current = false;
-    setVisibleCount((count) => count + MESSAGE_WINDOW_SIZE);
-  };
 
   const scrollToLatest = () => {
     const element = messageListRef.current;
@@ -2463,6 +2502,7 @@ export default function AgentPage() {
               if (!finalResponse.ok) {
                 throw new Error(await responseError(finalResponse));
               }
+              const finalETag = finalResponse.headers.get("ETag");
               const finalDetail = extractSessionDetail(
                 await finalResponse.json()
               );
@@ -2474,6 +2514,7 @@ export default function AgentPage() {
               updateConversationView(key, (current) => ({
                 ...current,
                 events: finalDetail.events,
+                etag: finalETag,
                 imageDimensions: finalDetail.imageDimensions,
                 running: finalDetail.running,
                 shareUrl: finalDetail.share
@@ -2617,8 +2658,6 @@ export default function AgentPage() {
     setPendingImages([]);
     setPendingFiles([]);
     setImageError(null);
-    visibleCountRef.current = MESSAGE_WINDOW_SIZE;
-    setVisibleCount(MESSAGE_WINDOW_SIZE);
     setShowScrollBottom(false);
     followOutputRef.current = true;
     pendingConversationScrollRef.current = null;
@@ -2648,7 +2687,7 @@ export default function AgentPage() {
   const [rollingBack, setRollingBack] = useState(false);
   const rollbackBusyRef = useRef(false);
   const rollbackKeyRef = useRef<string | null>(null);
-  const rollbackTurn = async (event: AgentEvent) => {
+  const rollbackTurn = useCallback(async (event: AgentEvent) => {
     const id = activeSessionIdRef.current;
     if (!id || rollbackBusyRef.current) return;
     if (!window.confirm("停止当前生成，删除这轮提问、回答及后续全部对话，清空待发送消息，并将问题和附件恢复到输入框？当前草稿将被替换。已执行的工具操作和已保存的长期记忆不会撤销。")) return;
@@ -2705,7 +2744,13 @@ export default function AgentPage() {
       setRollingBack(false);
       if (failed) void recoverConversation(id, key);
     }
-  };
+  }, [
+    discardPendingEvents,
+    loadSessions,
+    recoverConversation,
+    setSessionRunning,
+    updateConversationView,
+  ]);
 
   const selectSession = useCallback(
     async (sessionId: string) => {
@@ -2735,11 +2780,13 @@ export default function AgentPage() {
       applyActiveView(cached);
       setDrawerOpen(false);
       setRenamingId(null);
-      setVisibleCount(MESSAGE_WINDOW_SIZE);
-      setShowScrollBottom(false);
-      followOutputRef.current = false;
-      pendingConversationScrollRef.current = null;
-      scrollReadyKeyRef.current = null;
+      const hasCachedEvents = cached.events.length > 0;
+      if (!hasCachedEvents) {
+        setShowScrollBottom(false);
+        followOutputRef.current = false;
+        pendingConversationScrollRef.current = null;
+        scrollReadyKeyRef.current = null;
+      }
 
       if (runsRef.current.has(key) || recoveryAbortRefs.current.has(key)) {
         void refreshPendingQuestions(sessionId);
@@ -2747,20 +2794,52 @@ export default function AgentPage() {
         setConversationLoading(false);
         return;
       }
-      setConversationLoading(true);
+      if (hasCachedEvents) {
+        // Stale-while-revalidate: render cached conversation immediately while revalidating with ETag.
+        queueConversationScroll(key, cached, cached.events, cached.running);
+        setConversationLoading(false);
+      } else {
+        setConversationLoading(true);
+      }
 
       const target = activeTargetRef.current;
       const epoch = targetEpochRef.current;
+      const requestHeaders: Record<string, string> = {
+        Accept: "application/json",
+      };
+      if (hasCachedEvents && cached.etag) {
+        requestHeaders["If-None-Match"] = cached.etag;
+      }
       try {
         const response = await tukaFetch(
           target,
           `sessions/${encodeURIComponent(sessionId)}`,
           {
-            headers: { Accept: "application/json" },
+            headers: requestHeaders,
             signal: controller.signal,
           }
         );
+        if (response.status === 304) {
+          if (
+            detailAbortRef.current !== controller ||
+            targetEpochRef.current !== epoch
+          ) {
+            return;
+          }
+          const deferredRun =
+            pendingExternalRunSessionIdRef.current === sessionId;
+          if (deferredRun) {
+            pendingExternalRunSessionIdRef.current = null;
+          }
+          if (cached.running || deferredRun) {
+            void recoverConversation(sessionId, key);
+          } else {
+            drainQueuedMessagesRef.current(key);
+          }
+          return;
+        }
         if (!response.ok) throw new Error(await responseError(response));
+        const nextETag = response.headers.get("ETag");
         const payload: unknown = await response.json();
         if (
           detailAbortRef.current !== controller ||
@@ -2779,15 +2858,24 @@ export default function AgentPage() {
         }
         const currentView =
           conversationViewsRef.current.get(key) || emptyConversationView();
-        queueConversationScroll(
-          key,
-          currentView,
-          detail.events,
-          detail.running
-        );
+        const unchangedCached =
+          hasCachedEvents &&
+          currentView.events.length === detail.events.length &&
+          currentView.events[currentView.events.length - 1]?.id ===
+            detail.events[detail.events.length - 1]?.id &&
+          currentView.running === detail.running;
+        if (!unchangedCached) {
+          queueConversationScroll(
+            key,
+            currentView,
+            detail.events,
+            detail.running
+          );
+        }
         updateConversationView(key, (current) => ({
           ...current,
           events: detail.events,
+          etag: nextETag,
           imageDimensions: detail.imageDimensions,
           running: detail.running,
           shareUrl: detail.share
@@ -2935,7 +3023,11 @@ export default function AgentPage() {
           const pending = pendingEventsRef.current.get(run.key) || [];
           pending.push(incoming);
           pendingEventsRef.current.set(run.key, pending);
-          scheduleEventFlush();
+          const urgent =
+            !incoming.partial ||
+            incoming.reset === true ||
+            incoming.error != null;
+          scheduleEventFlush(urgent);
           if (
             run.sessionId &&
             incoming.parts.some(
@@ -4638,21 +4730,10 @@ export default function AgentPage() {
               </section>
             ) : (
               <div className="agent-message-column">
-                {events.length > visibleCount && (
-                  <div className="agent-load-earlier-wrap">
-                    <button
-                      type="button"
-                      className="agent-load-earlier"
-                      onClick={showEarlierEvents}
-                    >
-                      加载更早的消息（还有 {events.length - visibleCount} 条）
-                    </button>
-                  </div>
-                )}
                 <AgentConversationTimeline
-                  events={visibleEvents}
+                  events={events}
                   toolExecutions={toolExecutions}
-                  lastUserIndex={lastVisibleUserIndex}
+                  lastUserIndex={lastUserIndex}
                   onRollback={
                     !rollingBack && !conversationLoading
                       ? rollbackTurn
@@ -4663,19 +4744,7 @@ export default function AgentPage() {
                   selectedSubagent={selectedSubagent}
                   onOpenSubagent={handleToggleSubagent}
                   showTyping={running && !events.some((event) => event.partial)}
-                  onImageOpen={(event, images, initialIndex) => {
-                    const offset = event
-                      ? conversationImageGallery.offsets.get(event.id)
-                      : undefined;
-                    setViewedImages(
-                      offset === undefined
-                        ? { images, initialIndex }
-                        : {
-                            images: conversationImageGallery.images,
-                            initialIndex: offset + initialIndex,
-                          }
-                    );
-                  }}
+                  onImageOpen={handleTimelineImageOpen}
                 />
               </div>
             )}

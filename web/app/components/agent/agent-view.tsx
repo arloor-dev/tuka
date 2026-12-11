@@ -410,6 +410,9 @@ export interface EarlyToolResult {
 export interface SessionDetail {
   session: ChatSession | null;
   events: AgentEvent[];
+  totalEvents?: number;
+  eventsOffset?: number;
+  hasMoreEvents?: boolean;
   imageDimensions?: ImageDimensionsMap;
   running: boolean;
   share: SessionShare | null;
@@ -438,7 +441,6 @@ export interface StreamPacket {
 
 export const EMPTY_SESSION_TITLE = "新对话";
 export const MAX_RECENT_OCCURRENCE_IDS = 64;
-export const MESSAGE_WINDOW_SIZE = 40;
 export const SESSION_PAGE_SIZE = 20;
 export const SESSION_SEARCH_DEBOUNCE_MS = 300;
 export const SESSION_KEY_PREFIX = "session:";
@@ -446,6 +448,7 @@ export const DRAFT_KEY_PREFIX = "draft:";
 
 export interface ConversationView {
   events: AgentEvent[];
+  etag?: string | null;
   imageDimensions?: ImageDimensionsMap;
   running: boolean;
   shareUrl: string | null;
@@ -465,7 +468,6 @@ export interface QueuedMessage {
 
 export interface ConversationScrollState {
   scrollTop: number;
-  visibleCount: number;
   followOutput: boolean;
 }
 
@@ -503,6 +505,7 @@ export function makeDraftKey(): string {
 export function emptyConversationView(): ConversationView {
   return {
     events: [],
+    etag: null,
     running: false,
     shareUrl: null,
     error: null,
@@ -853,6 +856,28 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
       }))
     : undefined;
 
+  const normalizedEvents = rawEvents
+    .map((event, index) => normalizeEvent(event, `history-${index}`))
+    .filter((event): event is AgentEvent => event !== null);
+  const rawEventsOffset = root?.eventsOffset ?? data?.eventsOffset;
+  const eventsOffset =
+    typeof rawEventsOffset === "number" &&
+    Number.isSafeInteger(rawEventsOffset) &&
+    rawEventsOffset >= 0
+      ? rawEventsOffset
+      : undefined;
+  const rawTotalEvents = root?.totalEvents ?? data?.totalEvents;
+  const totalEvents =
+    typeof rawTotalEvents === "number" &&
+    Number.isSafeInteger(rawTotalEvents) &&
+    rawTotalEvents >= 0
+      ? rawTotalEvents
+      : undefined;
+  const hasMoreEvents =
+    root?.hasMoreEvents === true ||
+    data?.hasMoreEvents === true ||
+    (eventsOffset !== undefined && eventsOffset > 0);
+
   return {
     session,
     imageDimensions,
@@ -870,9 +895,10 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
     pendingQuestion: normalizePendingQuestion(
       root?.pendingQuestion ?? data?.pendingQuestion
     ),
-    events: rawEvents
-      .map((event, index) => normalizeEvent(event, `history-${index}`))
-      .filter((event): event is AgentEvent => event !== null),
+    events: normalizedEvents,
+    ...(totalEvents !== undefined ? { totalEvents } : {}),
+    ...(eventsOffset !== undefined ? { eventsOffset } : {}),
+    ...(eventsOffset !== undefined ? { hasMoreEvents } : {}),
   };
 }
 
@@ -2178,6 +2204,73 @@ function safeMarkdownUrlTransform(url: string, key: string): string {
   return "";
 }
 
+const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
+
+const MARKDOWN_SHARED_COMPONENTS = {
+  a: ({
+    node: _node,
+    href,
+    children,
+    ...props
+  }: ComponentPropsWithoutRef<"a"> & { node?: unknown }) => {
+    const external = typeof href === "string" && /^https?:\/\//i.test(href);
+    const fragment =
+      typeof href === "string" && /^#[A-Za-z0-9_.:-]+$/.test(href);
+    const safeHref = external || fragment ? href : null;
+    if (!safeHref) return <span>{children}</span>;
+    return (
+      <a
+        {...props}
+        href={safeHref}
+        target={external ? "_blank" : undefined}
+        rel={external ? "noreferrer noopener" : undefined}
+      >
+        {children}
+      </a>
+    );
+  },
+  img: ({ src, alt }: { src?: string; alt?: string }) => (
+    <MarkdownImage
+      key={typeof src === "string" ? src : undefined}
+      src={typeof src === "string" ? src : undefined}
+      alt={alt}
+    />
+  ),
+  table: ({
+    node: _node,
+    ...props
+  }: ComponentPropsWithoutRef<"table"> & { node?: unknown }) => (
+    <CopyableTable {...props} />
+  ),
+};
+
+const MARKDOWN_COMPONENTS_IDLE = {
+  ...MARKDOWN_SHARED_COMPONENTS,
+  pre: ({
+    node: _node,
+    children,
+    ...props
+  }: ComponentPropsWithoutRef<"pre"> & { node?: unknown }) => {
+    const language = codeBlockLanguage(children)?.toLowerCase();
+    const source = codeBlockText(children).replace(/\n$/, "");
+    if (language === "mermaid") {
+      return <MermaidDiagram source={source} />;
+    }
+    return <CopyableCodeBlock {...props}>{children}</CopyableCodeBlock>;
+  },
+};
+
+const MARKDOWN_COMPONENTS_STREAMING = {
+  ...MARKDOWN_SHARED_COMPONENTS,
+  pre: ({
+    node: _node,
+    children,
+    ...props
+  }: ComponentPropsWithoutRef<"pre"> & { node?: unknown }) => (
+    <CopyableCodeBlock {...props}>{children}</CopyableCodeBlock>
+  ),
+};
+
 export const MarkdownBlock = memo(function MarkdownBlock({
   content,
   streaming,
@@ -2191,45 +2284,12 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   );
   return (
     <Markdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={MARKDOWN_REMARK_PLUGINS}
       skipHtml
       urlTransform={safeMarkdownUrlTransform}
-      components={{
-        a: ({ node: _node, href, children, ...props }) => {
-          const external =
-            typeof href === "string" && /^https?:\/\//i.test(href);
-          const fragment =
-            typeof href === "string" && /^#[A-Za-z0-9_.:-]+$/.test(href);
-          const safeHref = external || fragment ? href : null;
-          if (!safeHref) return <span>{children}</span>;
-          return (
-            <a
-              {...props}
-              href={safeHref}
-              target={external ? "_blank" : undefined}
-              rel={external ? "noreferrer noopener" : undefined}
-            >
-              {children}
-            </a>
-          );
-        },
-        img: ({ src, alt }) => (
-          <MarkdownImage
-            key={typeof src === "string" ? src : undefined}
-            src={typeof src === "string" ? src : undefined}
-            alt={alt}
-          />
-        ),
-        pre: ({ node: _node, children, ...props }) => {
-          const language = codeBlockLanguage(children)?.toLowerCase();
-          const source = codeBlockText(children).replace(/\n$/, "");
-          if (language === "mermaid" && !streaming) {
-            return <MermaidDiagram source={source} />;
-          }
-          return <CopyableCodeBlock {...props}>{children}</CopyableCodeBlock>;
-        },
-        table: ({ node: _node, ...props }) => <CopyableTable {...props} />,
-      }}
+      components={
+        streaming ? MARKDOWN_COMPONENTS_STREAMING : MARKDOWN_COMPONENTS_IDLE
+      }
     >
       {normalizedContent}
     </Markdown>
