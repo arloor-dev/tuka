@@ -1637,6 +1637,28 @@ fn is_translocated_macos_app_bundle(app_bundle: &Path) -> bool {
         .any(|component| component.as_os_str() == "AppTranslocation")
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_translocated_macos_exe_path(exe_path: &Path) -> bool {
+    find_enclosing_macos_app_bundle(exe_path)
+        .is_some_and(|app_bundle| is_translocated_macos_app_bundle(&app_bundle))
+}
+
+/// Returns `true` when the running macOS app was launched from a read-only
+/// Gatekeeper App Translocation path (for example directly from `~/Downloads` or
+/// a mounted `.dmg` instead of `/Applications`).
+pub fn is_running_from_translocated_macos_app() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::current_exe()
+            .map(|exe| is_translocated_macos_exe_path(&exe))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Best-effort: if this process is running from `Tuka.app` and Gatekeeper stamped
 /// `com.apple.quarantine` on it, strip the xattr so later double-clicks work.
 ///
@@ -2669,6 +2691,7 @@ mod tests {
 
         let platform = PlatformKind::MacOsArm64;
         let target = detect_install_target_from_exe(&exe, platform, false);
+        assert!(is_translocated_macos_exe_path(&exe));
         assert_eq!(
             target,
             InstallTarget::Unsupported {
@@ -2679,6 +2702,16 @@ mod tests {
             macos_quarantine_fix_command_for_target(platform, &target).as_deref(),
             Some("xattr -dr com.apple.quarantine /Applications/Tuka.app")
         );
+
+        let installed_app = temp.join("Applications/Tuka.app");
+        let installed_exe = installed_app.join("Contents/MacOS/tuka");
+        std::fs::create_dir_all(installed_exe.parent().unwrap()).unwrap();
+        std::fs::write(installed_app.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        std::fs::write(&installed_exe, b"bin").unwrap();
+        assert!(!is_translocated_macos_exe_path(&installed_exe));
+
+        let dev_exe = temp.join("target/debug/tuka");
+        assert!(!is_translocated_macos_exe_path(&dev_exe));
 
         let _ = std::fs::remove_dir_all(&temp);
     }

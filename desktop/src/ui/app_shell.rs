@@ -180,6 +180,7 @@ pub struct TukaApp {
     updater: UpdateManager,
     update_snapshot: UpdateSnapshot,
     update_banner_dismissed_tag: Option<String>,
+    macos_translocation_banner_visible: bool,
     auto_check_updates: bool,
     auto_download_updates: bool,
     skipped_update_version: Option<String>,
@@ -486,6 +487,8 @@ impl TukaApp {
             updater,
             update_snapshot,
             update_banner_dismissed_tag: None,
+            macos_translocation_banner_visible:
+                crate::updater::is_running_from_translocated_macos_app(),
             auto_check_updates,
             auto_download_updates,
             skipped_update_version,
@@ -3093,6 +3096,63 @@ impl TukaApp {
             });
         })
         .detach();
+    }
+
+    fn render_macos_translocation_banner(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.macos_translocation_banner_visible {
+            return None;
+        }
+        let theme = cx.theme();
+        let is_dark = self.is_dark;
+        Some(
+            h_flex()
+                .id("macos-translocation-banner")
+                .accessibility_id("tuka.macos.translocation.banner")
+                .role(Role::Status)
+                .items_center()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .bg(theme.warning.opacity(if is_dark { 0.16 } else { 0.12 }))
+                .border_b_1()
+                .border_color(theme.warning.opacity(if is_dark { 0.34 } else { 0.28 }))
+                .child(
+                    Icon::new(IconName::CircleAlert)
+                        .xsmall()
+                        .text_color(theme.warning),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .child("当前正从 macOS 临时隔离路径运行，无法自动解除隔离或应用内更新。请将 Tuka.app 拖入「应用程序」后重新打开，并在「系统设置 → 隐私与安全性」点击一次「仍要打开」。"),
+                )
+                .child(
+                    Button::new("macos-translocation-open-applications")
+                        .accessibility_id("tuka.macos.translocation.open-applications")
+                        .secondary()
+                        .xsmall()
+                        .icon(Icon::new(IconName::FolderOpen).xsmall())
+                        .label("打开应用程序目录")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.open_in_finder("/Applications".to_string());
+                        })),
+                )
+                .child(
+                    Button::new("macos-translocation-dismiss")
+                        .accessibility_id("tuka.macos.translocation.dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::X).xsmall())
+                        .tooltip("暂时隐藏")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.macos_translocation_banner_visible = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_update_banner(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
@@ -14631,6 +14691,10 @@ impl Render for TukaApp {
             .border_color(crate::ui::theme::subtle_card_border(self.is_dark))
             .bg(cx.theme().background)
             .shadow_xs();
+
+        if let Some(translocation_banner) = self.render_macos_translocation_banner(cx) {
+            content = content.child(translocation_banner);
+        }
 
         if let Some(update_banner) = self.render_update_banner(cx) {
             content = content.child(update_banner);
