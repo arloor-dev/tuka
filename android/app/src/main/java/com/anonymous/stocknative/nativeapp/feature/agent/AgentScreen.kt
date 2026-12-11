@@ -1540,21 +1540,6 @@ private fun AgentChatContent(
                         projectEditable = uiState.projectEditable,
                         targetOffline = uiState.targetOfflineOrAuthError,
                         onSelectProject = onSelectProject,
-                        onQuickPrompt = { prompt ->
-                            if (uiState.targetOfflineOrAuthError) {
-                                Toast.makeText(
-                                    context,
-                                    "当前目标暂不可达，请先重连或切换目标",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                                return@AgentEmptyState
-                            }
-                            followOutput = true
-                            if (onSend(prompt)) {
-                                keyboardController?.hide()
-                                focusManager.clearFocus()
-                            }
-                        },
                     )
                 }
                 else -> {
@@ -2747,10 +2732,6 @@ internal fun buildToolExecutionIndex(events: List<AgentEvent>): ToolExecutionInd
     )
 }
 
-private val QUICK_START_PROMPTS = listOf(
-    "总结今日 A 股热门板块和市场情绪",
-)
-
 @Composable
 private fun AgentEmptyState(
     projects: List<AgentProject>,
@@ -2759,7 +2740,6 @@ private fun AgentEmptyState(
     projectEditable: Boolean,
     targetOffline: Boolean = false,
     onSelectProject: (String) -> Unit,
-    onQuickPrompt: (String) -> Unit = {},
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -2801,41 +2781,6 @@ private fun AgentEmptyState(
                 compact = false,
                 onSelectProject = onSelectProject,
             )
-            Spacer(modifier = Modifier.height(SpacingLg))
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(SpacingSm),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                QUICK_START_PROMPTS.forEachIndexed { index, prompt ->
-                    Row(
-                        modifier = Modifier
-                            .wrapContentWidth()
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Card)
-                            .border(1.dp, Border, RoundedCornerShape(999.dp))
-                            .clickable { onQuickPrompt(prompt) }
-                            .testTag("agent.quickPrompt.$index")
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(SpacingSm),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AutoAwesome,
-                            contentDescription = null,
-                            tint = Primary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = prompt,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
         }
     }
 }
