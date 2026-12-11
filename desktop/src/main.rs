@@ -40,7 +40,16 @@ const SIDECAR_WATCHDOG_BASE_INTERVAL: Duration = Duration::from_secs(5);
 const SIDECAR_WATCHDOG_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
-gpui::actions!(tuka, [HideToTray, CloseToTray, QuitTuka, CheckForUpdates]);
+gpui::actions!(
+    tuka,
+    [
+        HideToTray,
+        CloseToTray,
+        QuitTuka,
+        CheckForUpdates,
+        ToggleFullscreen
+    ]
+);
 
 struct TukaAssets;
 
@@ -1022,6 +1031,8 @@ fn main() {
                 Menu::new("视图").items([
                     MenuItem::action("切换侧栏", ToggleSidebar),
                     MenuItem::action("切换检视器", ToggleInspector),
+                    MenuItem::separator(),
+                    MenuItem::action("切换全屏", ToggleFullscreen),
                 ]),
             ]);
         }
@@ -1133,6 +1144,21 @@ fn main() {
 
             cx.on_action(|_: &CloseToTray, cx| {
                 defer_hide_or_quit_main_window(cx);
+            });
+
+            cx.on_action(|_: &ToggleFullscreen, cx| {
+                cx.defer(|cx| {
+                    let target = cx.active_window().or_else(|| {
+                        cx.try_global::<MainWindowHost>()
+                            .and_then(|host| host.main_window)
+                            .map(Into::into)
+                    });
+                    if let Some(win) = target {
+                        let _ = win.update(cx, |_, window, _| {
+                            window.toggle_fullscreen();
+                        });
+                    }
+                });
             });
 
             cx.on_action(|_: &CheckForUpdates, cx| {
@@ -1274,6 +1300,8 @@ fn macos_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-q", HideToTray, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-w", CloseToTray, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("cmd-n", NewTask, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-k", FocusTaskSearch, None),
@@ -1311,7 +1339,7 @@ mod keybinding_tests {
     fn macos_and_non_macos_key_bindings_parse_cleanly_including_right_sidebar_shortcuts() {
         let mac = macos_key_bindings();
         let win = non_macos_key_bindings();
-        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 12 } else { 10 });
+        assert_eq!(mac.len(), if cfg!(target_os = "macos") { 13 } else { 10 });
         assert_eq!(win.len(), 10);
         #[cfg(target_os = "macos")]
         {
@@ -1327,6 +1355,15 @@ mod keybinding_tests {
                     && b.keystrokes().len() == 1
                     && b.keystrokes()[0].key() == "w"
                     && b.keystrokes()[0].modifiers().platform
+            }));
+            assert!(mac.iter().any(|b| {
+                b.action().name() == ToggleFullscreen.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "f"
+                    && b.keystrokes()[0].modifiers().control
+                    && b.keystrokes()[0].modifiers().platform
+                    && !b.keystrokes()[0].modifiers().alt
+                    && !b.keystrokes()[0].modifiers().shift
             }));
             assert!(!mac.iter().any(|b| b.action().name() == QuitTuka.name()));
         }
