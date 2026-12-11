@@ -144,10 +144,15 @@ export function projectRootHint(project: TukaProject): string {
 export function projectDisplayName(
   projects: readonly TukaProject[],
   projectId?: string | null,
+  fallbackName?: string | null,
 ): string {
   const id = (projectId || "").trim();
   if (!id) return DEFAULT_PROJECT_LABEL;
-  return projects.find((project) => project.id === id)?.name || "未知项目";
+  return (
+    projects.find((project) => project.id === id)?.name ||
+    (fallbackName || "").trim() ||
+    "未知项目"
+  );
 }
 
 export function extractProjects(payload: unknown): TukaProject[] {

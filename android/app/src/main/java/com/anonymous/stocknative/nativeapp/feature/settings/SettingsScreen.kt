@@ -676,6 +676,7 @@ fun SettingsScreen(
             activeTargetId = uiState.activeTarget.id,
             healthByTargetId = uiState.targetHealthById,
             onRefreshHealth = viewModel::probeAllTargets,
+            onCancelRefreshHealth = viewModel::cancelProbeAllTargets,
             onSelectTarget = viewModel::selectTarget,
             onSaveTarget = viewModel::upsertTarget,
             onDeleteTarget = viewModel::deleteTarget,

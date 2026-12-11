@@ -88,6 +88,8 @@ class AgentModelsTest {
         assertEquals("tuka", projectDisplayName(projects, "proj-tuka"))
         assertEquals(DEFAULT_PROJECT_NAME, projectDisplayName(projects, null))
         assertEquals("未知项目", projectDisplayName(projects, "missing"))
+        assertEquals("缓存项目", projectDisplayName(emptyList(), "missing", fallbackName = "缓存项目"))
+        assertEquals("tuka", projectDisplayName(projects, "proj-tuka", fallbackName = "旧缓存"))
         assertEquals("tuka · 2 个文件夹", projects[0].rootHint())
     }
 

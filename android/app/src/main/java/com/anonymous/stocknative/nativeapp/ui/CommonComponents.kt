@@ -41,8 +41,11 @@ import androidx.compose.runtime.LongState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -454,16 +457,21 @@ fun RequireAuth(
 
 /**
  * 修复 Material 3 ModalBottomSheet 在打开动画期间内容异步撑高（如详情正文加载完成、
- * MarkdownTextView 重测或表单展开）导致停留在旧高度、进而拖动操作手柄直接误关的问题。
- * 在高度变化后的下一帧（确保新锚点已写入）重新对齐到 Expanded 锚点。
+ * MarkdownTextView 重测或表单展开）导致停留在旧高度、进而拖动操作手柄直接误关，
+ * 以及在关闭系统动画或高度突变时滑入 Hidden 但未触发 onDismissRequest 留下全屏透明
+ * 僵尸窗口吞掉触摸事件的问题。
+ * 在高度变化后的下一帧（确保新锚点已写入）重新对齐到 Expanded 锚点，并在已展示后
+ * 意外落回 Hidden 时兜底触发 [onUnexpectedHidden]。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SyncExpandedBottomSheetOnHeightChange(
     sheetState: SheetState,
     contentHeightPx: Int,
+    onUnexpectedHidden: (() -> Unit)? = null,
 ) {
     var previousHeightPx by remember(sheetState) { mutableIntStateOf(0) }
+    val latestOnUnexpectedHidden by rememberUpdatedState(onUnexpectedHidden)
     LaunchedEffect(sheetState, contentHeightPx) {
         val prev = previousHeightPx
         previousHeightPx = contentHeightPx
@@ -471,6 +479,20 @@ fun SyncExpandedBottomSheetOnHeightChange(
             withFrameNanos { }
             if (sheetState.targetValue != SheetValue.Hidden) {
                 runCatching { sheetState.expand() }
+            }
+        }
+    }
+    LaunchedEffect(sheetState) {
+        if (latestOnUnexpectedHidden == null) return@LaunchedEffect
+        var hasBeenVisible = false
+        snapshotFlow { sheetState.currentValue to sheetState.targetValue }.collect { (current, target) ->
+            if (current != SheetValue.Hidden || target != SheetValue.Hidden) {
+                hasBeenVisible = true
+            } else if (hasBeenVisible) {
+                withFrameNanos { }
+                if (sheetState.currentValue == SheetValue.Hidden && sheetState.targetValue == SheetValue.Hidden) {
+                    latestOnUnexpectedHidden?.invoke()
+                }
             }
         }
     }

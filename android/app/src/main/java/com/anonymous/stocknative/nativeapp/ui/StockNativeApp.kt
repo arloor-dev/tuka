@@ -42,6 +42,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -84,6 +85,7 @@ import com.anonymous.stocknative.nativeapp.di.AppContainer
 import com.anonymous.stocknative.nativeapp.feature.agent.AgentDrawerSheetContent
 import com.anonymous.stocknative.nativeapp.feature.agent.AgentScreen
 import com.anonymous.stocknative.nativeapp.feature.agent.AgentViewModel
+import com.anonymous.stocknative.nativeapp.feature.agent.TukaTargetManagerSheet
 import com.anonymous.stocknative.nativeapp.feature.memories.MemoryListScreen
 import com.anonymous.stocknative.nativeapp.feature.memories.MemoryListViewModel
 import com.anonymous.stocknative.nativeapp.feature.realtime.RealtimeScreen
@@ -155,12 +157,14 @@ fun StockNativeApp(container: AppContainer) {
             keepAlive = container.agentStreamKeepAlive,
             json = container.json,
             appPreferences = container.appPreferences,
+            networkChanges = container.networkMonitor.changes,
         )
     }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val canOpenAgentDrawer = currentRoute == HomeTab.Agent.route
+    var subpageTargetManagerOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(canOpenAgentDrawer) {
         if (!canOpenAgentDrawer && drawerState.isOpen) {
@@ -370,6 +374,7 @@ fun StockNativeApp(container: AppContainer) {
                     MemoryListScreen(
                         viewModel = viewModel,
                         onBack = { navController.popBackStack() },
+                        onOpenTargetManager = { subpageTargetManagerOpen = true },
                     )
                 }
 
@@ -384,6 +389,7 @@ fun StockNativeApp(container: AppContainer) {
                     ScheduleListScreen(
                         viewModel = viewModel,
                         onBack = { navController.popBackStack() },
+                        onOpenTargetManager = { subpageTargetManagerOpen = true },
                     )
                 }
 
@@ -418,6 +424,22 @@ fun StockNativeApp(container: AppContainer) {
                 }
             }
         }
+    }
+
+    if (subpageTargetManagerOpen) {
+        val agentUiState by agentViewModel.uiState.collectAsStateWithLifecycle()
+        TukaTargetManagerSheet(
+            targets = agentUiState.targets,
+            activeTargetId = agentUiState.activeTarget.id,
+            healthByTargetId = agentUiState.targetHealthById,
+            onRefreshHealth = agentViewModel::probeAllTargets,
+            onCancelRefreshHealth = agentViewModel::cancelProbeAllTargets,
+            onSelectTarget = agentViewModel::selectTarget,
+            onSaveTarget = agentViewModel::upsertTarget,
+            onDeleteTarget = agentViewModel::deleteTarget,
+            onTestTarget = agentViewModel::testTarget,
+            onDismiss = { subpageTargetManagerOpen = false },
+        )
     }
 }
 

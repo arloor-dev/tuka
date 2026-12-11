@@ -132,6 +132,7 @@ import {
 } from "~/lib/tuka-targets";
 import {
   readStoredProjectId,
+  readStoredProjectName,
   writeStoredProjectId,
 } from "~/lib/tuka-projects";
 import { getAuthenticatedAgentUserId } from "~/lib/tuke-agent.server";
@@ -372,8 +373,13 @@ export default function AgentPage() {
   const selectedModelRef = useRef(selectedModel);
   selectedModelRef.current = selectedModel;
   const [projects, setProjects] = useState<TukaProject[]>([]);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
   const [selectedProjectId, setSelectedProjectId] = useState(() =>
     readStoredProjectId(targetState.activeTarget.id),
+  );
+  const [selectedProjectName, setSelectedProjectName] = useState(() =>
+    readStoredProjectName(targetState.activeTarget.id),
   );
   const selectedProjectIdRef = useRef(selectedProjectId);
   selectedProjectIdRef.current = selectedProjectId;
@@ -594,11 +600,26 @@ export default function AgentPage() {
   );
 
   const applySelectedProject = useCallback(
-    (projectId: string, options?: { persist?: boolean }) => {
+    (
+      projectId: string,
+      options?: { persist?: boolean; projectName?: string },
+    ) => {
       const next = projectId.trim();
+      const resolvedName =
+        options?.projectName !== undefined
+          ? options.projectName.trim()
+          : next
+            ? projectsRef.current.find((project) => project.id === next)?.name ||
+              ""
+            : "";
       setSelectedProjectId(next);
+      setSelectedProjectName(resolvedName);
       if (options?.persist !== false) {
-        writeStoredProjectId(activeTargetRef.current.id, next);
+        writeStoredProjectId(
+          activeTargetRef.current.id,
+          next,
+          next ? resolvedName || undefined : "",
+        );
       }
     },
     [],
@@ -729,12 +750,23 @@ export default function AgentPage() {
         }
         const nextProjects = extractProjects(await response.json());
         projectsLoadedEpochRef.current = epoch;
+        projectsRef.current = nextProjects;
         setProjects(nextProjects);
         const stored = readStoredProjectId(target.id);
-        const validStored =
-          !stored || nextProjects.some((project) => project.id === stored);
+        const matched = stored
+          ? nextProjects.find((project) => project.id === stored)
+          : undefined;
+        const validStored = !stored || Boolean(matched);
+        if (!validStored) {
+          writeStoredProjectId(target.id, "", "");
+        } else if (stored && matched?.name) {
+          writeStoredProjectId(target.id, stored, matched.name);
+        }
         if (modelEditableRef.current) {
-          applySelectedProject(validStored ? stored : "", { persist: validStored });
+          applySelectedProject(validStored ? stored : "", {
+            persist: false,
+            projectName: matched?.name || "",
+          });
         }
       } catch (error) {
         if (
@@ -1545,8 +1577,15 @@ export default function AgentPage() {
       setRunningSessionIds(new Set());
       setEarlyToolResultsBySession(new Map());
       setCapabilities(null);
+      projectsRef.current = [];
       setProjects([]);
-      applySelectedProject(readStoredProjectId(activeTarget.id), { persist: false });
+      const cachedProjectId = readStoredProjectId(activeTarget.id);
+      applySelectedProject(cachedProjectId, {
+        persist: false,
+        projectName: cachedProjectId
+          ? readStoredProjectName(activeTarget.id)
+          : "",
+      });
       updatePendingQuestion(null);
       setQuestionError(null);
       setPendingImages([]);
@@ -4384,6 +4423,7 @@ export default function AgentPage() {
                     {projectDisplayName(
                       projects,
                       activeSession ? activeSession.projectId : selectedProjectId,
+                      activeSession ? "" : selectedProjectName,
                     )}
                   </span>
                 </span>
@@ -4583,7 +4623,15 @@ export default function AgentPage() {
                 <AgentProjectPicker
                   projects={projects}
                   selectedProjectId={composerProjectId}
+                  fallbackName={
+                    composerProjectId === selectedProjectId
+                      ? selectedProjectName
+                      : ""
+                  }
                   locked={!projectEditable}
+                  offline={
+                    targetStatus === "offline" || targetStatus === "auth_error"
+                  }
                   variant="hero"
                   onSelect={applySelectedProject}
                 />
@@ -4875,7 +4923,15 @@ export default function AgentPage() {
                 <AgentProjectPicker
                   projects={projects}
                   selectedProjectId={composerProjectId}
+                  fallbackName={
+                    composerProjectId === selectedProjectId
+                      ? selectedProjectName
+                      : ""
+                  }
                   locked={!projectEditable}
+                  offline={
+                    targetStatus === "offline" || targetStatus === "auth_error"
+                  }
                   variant="compact"
                   onSelect={applySelectedProject}
                 />

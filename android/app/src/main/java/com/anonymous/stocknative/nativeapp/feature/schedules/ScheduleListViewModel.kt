@@ -10,6 +10,8 @@ import com.anonymous.stocknative.nativeapp.core.data.AuthManager
 import com.anonymous.stocknative.nativeapp.core.util.nextMinuteTimeOfDay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -91,19 +93,26 @@ class ScheduleListViewModel(
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
             _uiState.update { it.copy(loading = true, feishuLoading = true, error = null) }
-            val bind = try {
-                Result.success(agentRepository.getFeishuBind())
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (err: Throwable) {
-                Result.failure(err)
-            }
-            val list = try {
-                Result.success(agentRepository.listSchedules())
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (err: Throwable) {
-                Result.failure(err)
+            val (bind, list) = coroutineScope {
+                val bindDeferred = async {
+                    try {
+                        Result.success(agentRepository.getFeishuBind())
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (err: Throwable) {
+                        Result.failure(err)
+                    }
+                }
+                val listDeferred = async {
+                    try {
+                        Result.success(agentRepository.listSchedules())
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (err: Throwable) {
+                        Result.failure(err)
+                    }
+                }
+                bindDeferred.await() to listDeferred.await()
             }
             if (loadedTargetKey != expectedKey) return@launch
             _uiState.update { current ->

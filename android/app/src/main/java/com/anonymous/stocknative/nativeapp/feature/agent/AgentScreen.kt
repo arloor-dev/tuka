@@ -120,6 +120,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -148,6 +149,7 @@ import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -229,6 +231,7 @@ import com.anonymous.stocknative.nativeapp.ui.SpacingLg
 import com.anonymous.stocknative.nativeapp.ui.SpacingSm
 import com.anonymous.stocknative.nativeapp.ui.SpacingXs
 import com.anonymous.stocknative.nativeapp.ui.Success
+import com.anonymous.stocknative.nativeapp.ui.SyncExpandedBottomSheetOnHeightChange
 import com.anonymous.stocknative.nativeapp.ui.TextMuted
 import com.anonymous.stocknative.nativeapp.ui.TextPrimary
 import com.anonymous.stocknative.nativeapp.ui.TextSubtle
@@ -256,6 +259,13 @@ fun AgentDrawerSheetContent(
     var deleteTarget by remember { mutableStateOf<ChatSession?>(null) }
     var unstarTarget by remember { mutableStateOf<ChatSession?>(null) }
     var targetManagerOpen by remember { mutableStateOf(false) }
+
+    // 抽屉打开期间若当前目标变为需登录（如切到未登录的云端默认目标），自动收起抽屉露出主界面的登录卡片。
+    LaunchedEffect(drawerVisible, uiState.activeTarget.id, uiState.requiresLogin) {
+        if (drawerVisible && uiState.activeTarget.usesMobileSessionAuth && uiState.requiresLogin) {
+            onCloseDrawer()
+        }
+    }
 
     AgentSessionDrawer(
         uiState = uiState,
@@ -299,6 +309,7 @@ fun AgentDrawerSheetContent(
             activeTargetId = uiState.activeTarget.id,
             healthByTargetId = uiState.targetHealthById,
             onRefreshHealth = viewModel::probeAllTargets,
+            onCancelRefreshHealth = viewModel::cancelProbeAllTargets,
             onSelectTarget = viewModel::selectTarget,
             onSaveTarget = viewModel::upsertTarget,
             onDeleteTarget = viewModel::deleteTarget,
@@ -584,6 +595,7 @@ fun AgentScreen(
             activeTargetId = uiState.activeTarget.id,
             healthByTargetId = uiState.targetHealthById,
             onRefreshHealth = viewModel::probeAllTargets,
+            onCancelRefreshHealth = viewModel::cancelProbeAllTargets,
             onSelectTarget = viewModel::selectTarget,
             onSaveTarget = viewModel::upsertTarget,
             onDeleteTarget = viewModel::deleteTarget,
@@ -1138,7 +1150,7 @@ private fun AgentChatContent(
     onRetryConnection: () -> Unit,
     onNewChat: () -> Unit,
     onConsumePendingPrompt: () -> Unit,
-    onSend: (String) -> Unit,
+    onSend: (String) -> Boolean,
     onStop: () -> Unit,
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
@@ -1378,7 +1390,11 @@ private fun AgentChatContent(
                         modifier = Modifier.size(12.dp),
                     )
                     Text(
-                        text = projectDisplayName(uiState.projects, uiState.composerProjectId),
+                        text = projectDisplayName(
+                            uiState.projects,
+                            uiState.composerProjectId,
+                            uiState.composerProjectFallbackName,
+                        ),
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSubtle,
                         maxLines = 1,
@@ -1520,13 +1536,24 @@ private fun AgentChatContent(
                     AgentEmptyState(
                         projects = uiState.projects,
                         selectedProjectId = uiState.composerProjectId,
+                        selectedProjectFallbackName = uiState.composerProjectFallbackName,
                         projectEditable = uiState.projectEditable,
+                        targetOffline = uiState.targetOfflineOrAuthError,
                         onSelectProject = onSelectProject,
                         onQuickPrompt = { prompt ->
+                            if (uiState.targetOfflineOrAuthError) {
+                                Toast.makeText(
+                                    context,
+                                    "当前目标暂不可达，请先重连或切换目标",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                return@AgentEmptyState
+                            }
                             followOutput = true
-                            onSend(prompt)
-                            keyboardController?.hide()
-                            focusManager.clearFocus()
+                            if (onSend(prompt)) {
+                                keyboardController?.hide()
+                                focusManager.clearFocus()
+                            }
                         },
                     )
                 }
@@ -1801,11 +1828,15 @@ private fun AgentChatContent(
         }
         if (!blockingForLogin) {
         val canSend = (input.isNotBlank() || uiState.pendingImages.isNotEmpty() || uiState.pendingFiles.isNotEmpty()) &&
-            !uiState.conversationLoading && uiState.imageUploadsInProgress == 0
+            !uiState.conversationLoading &&
+            uiState.imageUploadsInProgress == 0 &&
+            !uiState.targetOfflineOrAuthError
         val composerShape = RoundedCornerShape(24.dp)
         val usedAttachmentSlots = uiState.pendingImages.size + uiState.pendingFiles.size +
             uiState.imageUploadsInProgress
-        val attachEnabled = usedAttachmentSlots < MAX_AGENT_ATTACHMENTS && !uiState.conversationLoading
+        val attachEnabled = usedAttachmentSlots < MAX_AGENT_ATTACHMENTS &&
+            !uiState.conversationLoading &&
+            !uiState.targetOfflineOrAuthError
         val composerBorderColor = if (composerFocused) Primary.copy(alpha = 0.72f) else Border
         val composerShadowColor = if (composerFocused) Primary.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.14f)
         val sendBrush = if (canSend) {
@@ -1820,7 +1851,6 @@ private fun AgentChatContent(
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = SpacingSm),
         ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1953,11 +1983,12 @@ private fun AgentChatContent(
                     .testTag("agent.send")
                     .clickable(enabled = canSend) {
                         followOutput = true
-                        onSend(inputState.text.toString())
-                        inputState.clearText()
-                        // 发送后收起键盘,避免遮挡刚到达的回复。
-                        keyboardController?.hide()
-                        focusManager.clearFocus()
+                        if (onSend(inputState.text.toString())) {
+                            inputState.clearText()
+                            // 发送后收起键盘,避免遮挡刚到达的回复。
+                            keyboardController?.hide()
+                            focusManager.clearFocus()
+                        }
                     },
             ) {
                 Icon(
@@ -2089,7 +2120,6 @@ private fun AgentChatContent(
             onDismiss = { viewedImages = null },
         )
     }
-}
 }
 
 @Composable
@@ -2333,15 +2363,23 @@ private fun AgentModelSelector(
         }
     }
     if (expanded) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var contentHeightPx by remember { mutableIntStateOf(0) }
+        SyncExpandedBottomSheetOnHeightChange(
+            sheetState = sheetState,
+            contentHeightPx = contentHeightPx,
+            onUnexpectedHidden = { expanded = false },
+        )
         ModalBottomSheet(
             onDismissRequest = { expanded = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            sheetState = sheetState,
             containerColor = Card,
             contentWindowInsets = { WindowInsets.statusBars },
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onSizeChanged { contentHeightPx = it.height }
                     .navigationBarsPadding()
                     .verticalScroll(rememberScrollState()),
             ) {
@@ -2407,15 +2445,19 @@ private fun AgentModelSelector(
 private fun AgentProjectSelector(
     projects: List<AgentProject>,
     selectedProjectId: String,
+    selectedProjectFallbackName: String = "",
     locked: Boolean,
+    offline: Boolean = false,
     compact: Boolean,
     onSelectProject: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    val label = projectDisplayName(projects, selectedProjectId)
+    val label = projectDisplayName(projects, selectedProjectId, selectedProjectFallbackName)
     val selected = projects.firstOrNull { it.id == selectedProjectId }
+    val offlineUnavailable = offline && projects.isEmpty()
     val hint = when {
+        offlineUnavailable -> "当前节点离线，重连或切换节点后可拉取项目列表"
         selectedProjectId.isBlank() -> "使用当前 Tuka 实例的默认目录"
         selected != null -> selected.rootHint().takeIf { it.isNotBlank() && it != selected.name }
         else -> null
@@ -2457,6 +2499,7 @@ private fun AgentProjectSelector(
                 .clickable {
                     when {
                         locked -> Toast.makeText(context, "已有对话不能切换项目", Toast.LENGTH_SHORT).show()
+                        offlineUnavailable -> Toast.makeText(context, "当前节点离线，暂无法获取项目列表", Toast.LENGTH_SHORT).show()
                         else -> expanded = true
                     }
                 }
@@ -2502,15 +2545,23 @@ private fun AgentProjectSelector(
         }
     }
     if (expanded) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var contentHeightPx by remember { mutableIntStateOf(0) }
+        SyncExpandedBottomSheetOnHeightChange(
+            sheetState = sheetState,
+            contentHeightPx = contentHeightPx,
+            onUnexpectedHidden = { expanded = false },
+        )
         ModalBottomSheet(
             onDismissRequest = { expanded = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            sheetState = sheetState,
             containerColor = Card,
             contentWindowInsets = { WindowInsets.statusBars },
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .onSizeChanged { contentHeightPx = it.height }
                     .navigationBarsPadding()
                     .verticalScroll(rememberScrollState()),
             ) {
@@ -2704,77 +2755,85 @@ private val QUICK_START_PROMPTS = listOf(
 private fun AgentEmptyState(
     projects: List<AgentProject>,
     selectedProjectId: String,
+    selectedProjectFallbackName: String = "",
     projectEditable: Boolean,
+    targetOffline: Boolean = false,
     onSelectProject: (String) -> Unit,
     onQuickPrompt: (String) -> Unit = {},
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(
-            imageVector = Icons.Default.AutoAwesome,
-            contentDescription = null,
-            tint = Primary,
-            modifier = Modifier.size(40.dp),
-        )
-        Spacer(modifier = Modifier.height(SpacingSm))
-        Text(
-            text = "今天想一起探索什么？",
-            style = MaterialTheme.typography.titleLarge,
-            color = TextPrimary,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(modifier = Modifier.height(SpacingXs))
-        Text(
-            text = "我可以思考复杂问题、搜索实时信息、阅读网页，并将结果整理成清晰的答案。",
-            style = MaterialTheme.typography.bodySmall,
-            color = TextMuted,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(modifier = Modifier.height(SpacingMd))
-        AgentProjectSelector(
-            projects = projects,
-            selectedProjectId = selectedProjectId,
-            locked = !projectEditable,
-            compact = false,
-            onSelectProject = onSelectProject,
-        )
-        Spacer(modifier = Modifier.height(SpacingLg))
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(SpacingSm),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = maxHeight)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = SpacingMd),
             horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
         ) {
-            QUICK_START_PROMPTS.forEachIndexed { index, prompt ->
-                Row(
-                    modifier = Modifier
-                        .wrapContentWidth()
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Card)
-                        .border(1.dp, Border, RoundedCornerShape(999.dp))
-                        .clickable { onQuickPrompt(prompt) }
-                        .testTag("agent.quickPrompt.$index")
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(SpacingSm),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = Primary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = prompt,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = null,
+                tint = Primary,
+                modifier = Modifier.size(40.dp),
+            )
+            Spacer(modifier = Modifier.height(SpacingSm))
+            Text(
+                text = "今天想一起探索什么？",
+                style = MaterialTheme.typography.titleLarge,
+                color = TextPrimary,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(SpacingXs))
+            Text(
+                text = "我可以思考复杂问题、搜索实时信息、阅读网页，并将结果整理成清晰的答案。",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(SpacingMd))
+            AgentProjectSelector(
+                projects = projects,
+                selectedProjectId = selectedProjectId,
+                selectedProjectFallbackName = selectedProjectFallbackName,
+                locked = !projectEditable,
+                offline = targetOffline,
+                compact = false,
+                onSelectProject = onSelectProject,
+            )
+            Spacer(modifier = Modifier.height(SpacingLg))
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(SpacingSm),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                QUICK_START_PROMPTS.forEachIndexed { index, prompt ->
+                    Row(
+                        modifier = Modifier
+                            .wrapContentWidth()
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Card)
+                            .border(1.dp, Border, RoundedCornerShape(999.dp))
+                            .clickable { onQuickPrompt(prompt) }
+                            .testTag("agent.quickPrompt.$index")
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = Primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = prompt,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

@@ -50,11 +50,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -127,6 +129,7 @@ data class AgentUiState(
     val subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>> = emptyMap(),
     val projects: List<AgentProject> = emptyList(),
     val selectedProjectId: String = "",
+    val selectedProjectName: String = "",
 ) {
     val activeSession: ChatSession? get() = sessions.firstOrNull { it.id == activeSessionId }
 
@@ -144,6 +147,13 @@ data class AgentUiState(
 
     val composerProjectId: String
         get() = activeSession?.projectId ?: selectedProjectId
+
+    val composerProjectFallbackName: String
+        get() = if (composerProjectId == selectedProjectId) selectedProjectName else ""
+
+    val targetOfflineOrAuthError: Boolean
+        get() = connectionState == TukaConnectionState.OFFLINE ||
+            connectionState == TukaConnectionState.AUTH_ERROR
 
     val filteredSessions: List<ChatSession> get() = sessions
 
@@ -260,6 +270,7 @@ class AgentViewModel(
     private val keepAlive: AgentStreamKeepAlive,
     private val json: Json,
     private val appPreferences: AppPreferences,
+    private val networkChanges: Flow<Unit> = emptyFlow(),
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(
         AgentUiState(
@@ -280,6 +291,7 @@ class AgentViewModel(
     private var healthRecoveryJob: Job? = null
     private var onlineHeartbeatJob: Job? = null
     private var probeAllTargetsJob: Job? = null
+    private var networkRecheckJob: Job? = null
     private var isForeground: Boolean = false
     private var targetConnectStartedAtMs: Long = 0L
     private var lastAppliedHealthKey: String? = null
@@ -288,6 +300,7 @@ class AgentViewModel(
     private var sessionListGeneration = 0L
     private var sessionListCursor: String? = null
     private var sessionsLoadedSignature: String? = null
+    private var projectsLoadedSignature: String? = null
     private var localEventSeq = 0L
     private var localDraftSeq = 0L
     private var keepAliveHolders = 0
@@ -340,6 +353,17 @@ class AgentViewModel(
             }
         }
         viewModelScope.launch {
+            networkChanges.collect {
+                if (!isForeground) return@collect
+                networkRecheckJob?.cancel()
+                networkRecheckJob = viewModelScope.launch {
+                    delay(NETWORK_CHANGE_DEBOUNCE_MS)
+                    if (!isForeground) return@launch
+                    onNetworkChanged()
+                }
+            }
+        }
+        viewModelScope.launch {
             combine(targetStore.state, authManager.state) { targetState, authState ->
                 targetState to authState
             }.collect { (targetState, authState) ->
@@ -388,6 +412,30 @@ class AgentViewModel(
         probeAllTargetsJob?.cancel()
         probeAllTargetsJob = viewModelScope.launch {
             agentRepository.probeAllTargets(list)
+        }
+    }
+
+    fun cancelProbeAllTargets() {
+        probeAllTargetsJob?.cancel()
+        probeAllTargetsJob = null
+    }
+
+    private fun onNetworkChanged() {
+        val state = _uiState.value
+        val target = targetStore.currentTarget()
+        val expectedSig = lastTargetSignature
+        if (expectedSig.isEmpty() || !target.isConfigured) return
+        if (target.usesMobileSessionAuth && (authManager.state.value.loading || !isLoggedIn())) return
+        when (state.connectionState) {
+            TukaConnectionState.OFFLINE, TukaConnectionState.ONLINE -> {
+                verifyTargetHealth(
+                    target = target,
+                    expectedSig = expectedSig,
+                    quiet = true,
+                    reloadSessionsOnOnline = state.connectionState == TukaConnectionState.OFFLINE,
+                )
+            }
+            TukaConnectionState.AUTH_ERROR, TukaConnectionState.CHECKING -> Unit
         }
     }
 
@@ -479,6 +527,10 @@ class AgentViewModel(
         sessionRetryJob = null
         modelSettingsJob?.cancel()
         modelSettingsJob = null
+        projectsJob?.cancel()
+        projectsJob = null
+        probeAllTargetsJob?.cancel()
+        probeAllTargetsJob = null
         globalEventsJob?.cancel()
         globalEventsJob = null
         targetConnectJob?.cancel()
@@ -487,6 +539,8 @@ class AgentViewModel(
         healthRecoveryJob = null
         onlineHeartbeatJob?.cancel()
         onlineHeartbeatJob = null
+        networkRecheckJob?.cancel()
+        networkRecheckJob = null
         targetConnectStartedAtMs = System.currentTimeMillis()
         lastAppliedHealthKey = null
         lastAppliedHealthState = null
@@ -499,6 +553,7 @@ class AgentViewModel(
         sessionListGeneration++
         sessionListCursor = null
         sessionsLoadedSignature = null
+        projectsLoadedSignature = null
         if (keepAliveHolders > 0) {
             keepAliveHolders = 0
             keepAlive.release()
@@ -529,6 +584,12 @@ class AgentViewModel(
             !target.isConfigured -> "尚未配置有效的 Tuka 地址或 Token"
             else -> null
         }
+        val cachedProjectId = appPreferences.selectedProjectId(target.id)
+        val cachedProjectName = if (cachedProjectId.isNotBlank()) {
+            appPreferences.selectedProjectName(target.id)
+        } else {
+            ""
+        }
         _uiState.update {
             it.copy(
                 activeTarget = target,
@@ -539,7 +600,8 @@ class AgentViewModel(
                 requiresLogin = needsLogin,
                 capabilities = null,
                 projects = emptyList(),
-                selectedProjectId = appPreferences.selectedProjectId(target.id),
+                selectedProjectId = cachedProjectId,
+                selectedProjectName = cachedProjectName,
                 sessions = emptyList(),
                 sessionsLoading = canConnect || awaitingAuthRestore,
                 sessionsLoadingMore = false,
@@ -572,6 +634,24 @@ class AgentViewModel(
             )
         }
         if (!canConnect) return
+
+        // 若刚刚在目标切换面板内确认过该节点在线，直接复用新鲜探活结果，避免切入后白等一轮 capabilities 往返。
+        val recentOnline = agentRepository.getTargetHealth(target)?.takeIf { health ->
+            health.state == TukaConnectionState.ONLINE &&
+                !shouldRefreshOnlineHealth(
+                    lastCheckedAtMs = health.checkedAtMs,
+                    minAgeMs = FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+                )
+        }
+        if (recentOnline != null) {
+            applyTargetHealth(
+                target = target,
+                expectedSig = expectedSig,
+                health = recentOnline,
+                reloadSessionsOnOnline = true,
+            )
+            return
+        }
 
         verifyTargetHealth(target, expectedSig, quiet = false, reloadSessionsOnOnline = true)
     }
@@ -688,7 +768,9 @@ class AgentViewModel(
                 if (!_uiState.value.modelSettingsInitialized || wasOffline) {
                     loadModelSettings(target)
                 }
-                loadProjects(target)
+                if (projectsLoadedSignature != expectedSig || wasOffline) {
+                    loadProjects(target)
+                }
                 if (
                     sessionsLoadedSignature != expectedSig ||
                     (reloadSessionsOnOnline && wasOffline)
@@ -1207,8 +1289,9 @@ class AgentViewModel(
         val current = _uiState.value
         if (!current.projectEditable) return
         val next = projectId.trim()
-        appPreferences.setSelectedProjectId(current.activeTarget.id, next)
-        _uiState.update { it.copy(selectedProjectId = next) }
+        val nextName = current.projects.firstOrNull { it.id == next }?.name.orEmpty()
+        appPreferences.setSelectedProjectId(current.activeTarget.id, next, nextName)
+        _uiState.update { it.copy(selectedProjectId = next, selectedProjectName = nextName) }
     }
 
     private fun loadProjects(target: TukaTarget = targetStore.currentTarget()) {
@@ -1226,16 +1309,22 @@ class AgentViewModel(
             if (lastTargetSignature != expectedSig) return@launch
             result
                 .onSuccess { projects ->
+                    projectsLoadedSignature = expectedSig
                     val stored = appPreferences.selectedProjectId(target.id)
-                    val validStored = stored.isBlank() || projects.any { it.id == stored }
+                    val matched = projects.firstOrNull { it.id == stored }
+                    val validStored = stored.isBlank() || matched != null
                     val nextSelected = if (validStored) stored else ""
+                    val nextName = matched?.name.orEmpty()
                     if (!validStored) {
-                        appPreferences.setSelectedProjectId(target.id, "")
+                        appPreferences.setSelectedProjectId(target.id, "", "")
+                    } else if (nextSelected.isNotBlank() && nextName.isNotBlank()) {
+                        appPreferences.setSelectedProjectId(target.id, nextSelected, nextName)
                     }
                     _uiState.update { state ->
                         state.copy(
                             projects = projects,
                             selectedProjectId = if (state.projectEditable) nextSelected else state.selectedProjectId,
+                            selectedProjectName = if (state.projectEditable) nextName else state.selectedProjectName,
                         )
                     }
                 }
@@ -1438,11 +1527,13 @@ class AgentViewModel(
         activateConversation(key, sessionId, loading = !hasLiveState)
         current.sessions.firstOrNull { it.id == sessionId }?.let { session ->
             val projectId = session.projectId.orEmpty()
-            appPreferences.setSelectedProjectId(current.activeTarget.id, projectId)
+            val projectName = current.projects.firstOrNull { it.id == projectId }?.name.orEmpty()
+            appPreferences.setSelectedProjectId(current.activeTarget.id, projectId, projectName.takeIf { it.isNotBlank() })
             _uiState.update {
                 it.copy(
                     selectedModel = session.model?.takeIf { model -> model.isNotBlank() } ?: it.selectedModel,
                     selectedProjectId = projectId,
+                    selectedProjectName = projectName,
                 )
             }
         }
@@ -1482,6 +1573,10 @@ class AgentViewModel(
 
     fun addImage(name: String, mimeType: String, bytes: ByteArray) {
         val state = _uiState.value
+        if (state.targetOfflineOrAuthError) {
+            _uiState.update { it.copy(imageUploadError = "当前节点暂不可达，请重连或切换目标后再添加图片。") }
+            return
+        }
         val supportedMimeType = mimeType in setOf("image/jpeg", "image/png", "image/webp", "image/gif")
         val totalBytes = (state.pendingImages.sumOf { it.size } + state.pendingFiles.sumOf { it.size } +
             reservedImageUploadBytes + bytes.size)
@@ -1527,6 +1622,10 @@ class AgentViewModel(
 
     fun addFile(name: String, bytes: ByteArray) {
         val state = _uiState.value
+        if (state.targetOfflineOrAuthError) {
+            _uiState.update { it.copy(imageUploadError = "当前节点暂不可达，请重连或切换目标后再添加附件。") }
+            return
+        }
         val mimeType = agentDocumentMimeType(name)
         val totalBytes = (state.pendingImages.sumOf { it.size } + state.pendingFiles.sumOf { it.size } +
             reservedImageUploadBytes + bytes.size)
@@ -1586,8 +1685,8 @@ class AgentViewModel(
         _uiState.update { it.copy(pendingFiles = emptyList(), imageUploadError = null) }
     }
 
-    fun send(rawText: String) {
-        if (rollbackInProgress) return
+    fun send(rawText: String): Boolean {
+        if (rollbackInProgress) return false
         val message = rawText.trim()
         val state = _uiState.value
         val images = state.pendingImages
@@ -1596,10 +1695,18 @@ class AgentViewModel(
         val selectedModel = state.selectedModel
         val view = conversationStore.get(key)
         if ((message.isEmpty() && images.isEmpty() && files.isEmpty()) ||
-            state.conversationLoading || state.imageUploadsInProgress > 0 || !hasTargetConfigured()) return
+            state.conversationLoading || state.imageUploadsInProgress > 0 || !hasTargetConfigured()) return false
+        if (state.targetOfflineOrAuthError) {
+            updateConversation(key) {
+                it.copy(
+                    streamError = state.connectionMessage ?: "当前目标 Tuka 已离线，请重连或切换目标后再发送。",
+                )
+            }
+            return false
+        }
         if (files.isNotEmpty() && !state.supportsFiles(selectedModel)) {
             _uiState.update { it.copy(imageUploadError = "当前模型仅支持上传图片。") }
-            return
+            return false
         }
         val queuedMessage = QueuedAgentMessage(
             localId = "queue-${++localEventSeq}",
@@ -1614,9 +1721,10 @@ class AgentViewModel(
                 it.copy(queuedMessages = it.queuedMessages + queuedMessage, streamError = null)
             }
             drainQueuedMessage(key)
-            return
+            return true
         }
         startMessage(key, queuedMessage)
+        return true
     }
 
     fun beginQueuedMessageEdit(localId: String) {
@@ -1833,6 +1941,17 @@ class AgentViewModel(
                                         ?: "连接意外中断，未完成的回答已丢弃，请重试。",
                                 )
                             }
+                            // 请求在服务端尚未受理即断线/超时：恢复用户输入与附件，避免草稿丢失。
+                            if (!streamAccepted && activeConversationKey == stream.key) {
+                                _uiState.update { current ->
+                                    current.copy(
+                                        pendingComposerPrompt = current.pendingComposerPrompt
+                                            ?: message.takeIf { it.isNotEmpty() },
+                                        pendingImages = if (current.pendingImages.isEmpty()) images else current.pendingImages,
+                                        pendingFiles = if (current.pendingFiles.isEmpty()) files else current.pendingFiles,
+                                    )
+                                }
+                            }
                             drainQueuedMessage(stream.key)
                         }
                         completed && !stream.suppressRecovery -> {
@@ -1918,6 +2037,8 @@ class AgentViewModel(
         isForeground = false
         onlineHeartbeatJob?.cancel()
         onlineHeartbeatJob = null
+        networkRecheckJob?.cancel()
+        networkRecheckJob = null
     }
 
     fun dismissStreamError() {
@@ -2143,9 +2264,13 @@ class AgentViewModel(
                 } ?: state.sessions,
                 selectedModel = detail.session?.model?.takeIf { it.isNotBlank() } ?: state.selectedModel,
                 selectedProjectId = detail.session?.projectId?.let { id ->
-                    appPreferences.setSelectedProjectId(state.activeTarget.id, id)
+                    val name = state.projects.firstOrNull { it.id == id }?.name
+                    appPreferences.setSelectedProjectId(state.activeTarget.id, id, name)
                     id
                 } ?: state.selectedProjectId,
+                selectedProjectName = detail.session?.projectId?.let { id ->
+                    state.projects.firstOrNull { it.id == id }?.name ?: state.selectedProjectName
+                } ?: state.selectedProjectName,
             )
         }
         if (!detail.running) drainQueuedMessage(key)
@@ -2353,8 +2478,16 @@ class AgentViewModel(
         syncJobs.clear()
         detailJob?.cancel()
         sessionSearchJob?.cancel()
+        sessionListJob?.cancel()
+        sessionRetryJob?.cancel()
+        modelSettingsJob?.cancel()
+        projectsJob?.cancel()
+        probeAllTargetsJob?.cancel()
         globalEventsJob?.cancel()
         targetConnectJob?.cancel()
+        healthRecoveryJob?.cancel()
+        onlineHeartbeatJob?.cancel()
+        networkRecheckJob?.cancel()
         if (keepAliveHolders > 0) {
             keepAliveHolders = 0
             keepAlive.release()
@@ -2364,6 +2497,7 @@ class AgentViewModel(
     companion object {
         private const val SESSION_SEARCH_DEBOUNCE_MS = 300L
         private const val SESSION_SYNC_INTERVAL_MS = 1_500L
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 600L
     }
 }
 

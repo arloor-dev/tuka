@@ -150,6 +150,8 @@ describe("project helpers", () => {
     assert.equal(projectDisplayName(projects, ""), DEFAULT_PROJECT_LABEL);
     assert.equal(projectDisplayName(projects, "p1"), "tuka");
     assert.equal(projectDisplayName(projects, "missing"), "未知项目");
+    assert.equal(projectDisplayName([], "missing", "缓存项目"), "缓存项目");
+    assert.equal(projectDisplayName(projects, "p1", "旧缓存"), "tuka");
   });
 
   it("preserves projectId on session summaries", () => {

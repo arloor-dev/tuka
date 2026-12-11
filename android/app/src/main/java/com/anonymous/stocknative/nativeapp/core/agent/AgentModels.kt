@@ -51,10 +51,16 @@ data class AgentProjectListResponse(
     val projects: List<AgentProject> = emptyList(),
 )
 
-fun projectDisplayName(projects: List<AgentProject>, projectId: String?): String {
+fun projectDisplayName(
+    projects: List<AgentProject>,
+    projectId: String?,
+    fallbackName: String? = null,
+): String {
     val id = projectId?.trim().orEmpty()
     if (id.isEmpty()) return DEFAULT_PROJECT_NAME
-    return projects.firstOrNull { it.id == id }?.name ?: "未知项目"
+    return projects.firstOrNull { it.id == id }?.name
+        ?: fallbackName?.trim()?.takeIf { it.isNotEmpty() }
+        ?: "未知项目"
 }
 
 fun AgentProject.rootHint(): String {

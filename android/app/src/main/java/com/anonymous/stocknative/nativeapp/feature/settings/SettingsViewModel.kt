@@ -154,6 +154,8 @@ class SettingsViewModel(
         targetHealthJob?.cancel()
         modelLoadJob?.cancel()
         feishuLoadJob?.cancel()
+        probeAllTargetsJob?.cancel()
+        probeAllTargetsJob = null
         targetRefreshStartedAtMs = System.currentTimeMillis()
         val awaitingAuth = target.usesMobileSessionAuth && authState.loading
         val needsLogin = target.usesMobileSessionAuth && !authState.loading && !isLoggedIn(authState)
@@ -183,6 +185,18 @@ class SettingsViewModel(
             )
         }
         if (!accessible) return
+
+        val recentOnline = agentRepository.getTargetHealth(target)?.takeIf { health ->
+            health.state == TukaConnectionState.ONLINE &&
+                !shouldRefreshOnlineHealth(
+                    lastCheckedAtMs = health.checkedAtMs,
+                    minAgeMs = FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
+                )
+        }
+        if (recentOnline != null) {
+            applyTargetHealth(recentOnline, expectedSig)
+            return
+        }
 
         targetHealthJob = viewModelScope.launch {
             val health = try {
@@ -228,6 +242,11 @@ class SettingsViewModel(
         probeAllTargetsJob = viewModelScope.launch {
             agentRepository.probeAllTargets(targets)
         }
+    }
+
+    fun cancelProbeAllTargets() {
+        probeAllTargetsJob?.cancel()
+        probeAllTargetsJob = null
     }
 
     private fun isLoggedIn(authState: AuthState = authManager.state.value): Boolean =

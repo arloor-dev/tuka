@@ -26,12 +26,24 @@ class AppPreferences(context: Context) {
     fun selectedProjectId(targetId: String): String =
         prefs.getString("selected_project:$targetId", "") ?: ""
 
-    fun setSelectedProjectId(targetId: String, projectId: String) {
-        val key = "selected_project:$targetId"
+    fun selectedProjectName(targetId: String): String =
+        prefs.getString("selected_project_name:$targetId", "") ?: ""
+
+    fun setSelectedProjectId(targetId: String, projectId: String, projectName: String? = null) {
+        val idKey = "selected_project:$targetId"
+        val nameKey = "selected_project_name:$targetId"
+        val editor = prefs.edit()
         if (projectId.isBlank()) {
-            prefs.edit().remove(key).apply()
+            editor.remove(idKey).remove(nameKey)
         } else {
-            prefs.edit().putString(key, projectId).apply()
+            editor.putString(idKey, projectId)
+            val cleanedName = projectName?.trim().orEmpty()
+            if (cleanedName.isNotEmpty()) {
+                editor.putString(nameKey, cleanedName)
+            } else if (projectName != null) {
+                editor.remove(nameKey)
+            }
         }
+        editor.apply()
     }
 }

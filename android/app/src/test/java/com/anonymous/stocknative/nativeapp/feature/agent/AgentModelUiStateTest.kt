@@ -40,9 +40,14 @@ class AgentModelUiStateTest {
 
     @Test
     fun `new conversation can edit project while existing conversation is locked`() {
-        val draft = AgentUiState(modelSettingsInitialized = true, selectedProjectId = "p1")
+        val draft = AgentUiState(
+            modelSettingsInitialized = true,
+            selectedProjectId = "p1",
+            selectedProjectName = "tuka",
+        )
         assertTrue(draft.projectEditable)
         assertEquals("p1", draft.composerProjectId)
+        assertEquals("tuka", draft.composerProjectFallbackName)
 
         val existing = AgentUiState(
             events = listOf(AgentEvent()),
@@ -55,9 +60,19 @@ class AgentModelUiStateTest {
             ),
             activeSessionId = "s1",
             selectedProjectId = "p1",
+            selectedProjectName = "tuka",
         )
         assertFalse(existing.projectEditable)
         assertEquals("p2", existing.composerProjectId)
+        assertEquals("", existing.composerProjectFallbackName)
         assertEquals(DEFAULT_PROJECT_NAME, AgentUiState().composerProjectId.ifBlank { DEFAULT_PROJECT_NAME })
+    }
+
+    @Test
+    fun `targetOfflineOrAuthError reflects offline and auth error connection states`() {
+        assertTrue(AgentUiState(connectionState = TukaConnectionState.OFFLINE).targetOfflineOrAuthError)
+        assertTrue(AgentUiState(connectionState = TukaConnectionState.AUTH_ERROR).targetOfflineOrAuthError)
+        assertFalse(AgentUiState(connectionState = TukaConnectionState.CHECKING).targetOfflineOrAuthError)
+        assertFalse(AgentUiState(connectionState = TukaConnectionState.ONLINE).targetOfflineOrAuthError)
     }
 }

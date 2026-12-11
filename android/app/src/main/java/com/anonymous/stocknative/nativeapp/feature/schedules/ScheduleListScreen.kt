@@ -119,6 +119,7 @@ private val weekdayOptions = listOf(
 fun ScheduleListScreen(
     viewModel: ScheduleListViewModel,
     onBack: () -> Unit,
+    onOpenTargetManager: (() -> Unit)? = null,
 ) {
     val uiState by viewModel.uiState.collectState()
     val pullRefreshState = rememberPullRefreshState(
@@ -187,8 +188,18 @@ fun ScheduleListScreen(
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(SpacingSm)) {
                     NoticeBanner(text = uiState.error.orEmpty(), tone = BannerTone.Error)
-                    OutlinedButton(onClick = { viewModel.load(force = true) }) {
-                        Text("重试")
+                    Row(horizontalArrangement = Arrangement.spacedBy(SpacingSm)) {
+                        OutlinedButton(onClick = { viewModel.load(force = true) }) {
+                            Text("重试")
+                        }
+                        if (onOpenTargetManager != null) {
+                            OutlinedButton(
+                                onClick = onOpenTargetManager,
+                                modifier = Modifier.testTag("schedules.switchTarget"),
+                            ) {
+                                Text("切换目标")
+                            }
+                        }
                     }
                 }
             }

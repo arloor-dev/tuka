@@ -40,21 +40,27 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -81,9 +87,11 @@ import com.anonymous.stocknative.nativeapp.ui.SpacingMd
 import com.anonymous.stocknative.nativeapp.ui.SpacingSm
 import com.anonymous.stocknative.nativeapp.ui.SpacingXs
 import com.anonymous.stocknative.nativeapp.ui.Success
+import com.anonymous.stocknative.nativeapp.ui.SyncExpandedBottomSheetOnHeightChange
 import com.anonymous.stocknative.nativeapp.ui.TextMuted
 import com.anonymous.stocknative.nativeapp.ui.TextPrimary
 import com.anonymous.stocknative.nativeapp.ui.TextSubtle
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
@@ -93,6 +101,7 @@ fun TukaTargetManagerSheet(
     activeTargetId: String,
     healthByTargetId: Map<String, TukaTargetHealth> = emptyMap(),
     onRefreshHealth: () -> Unit = {},
+    onCancelRefreshHealth: () -> Unit = {},
     onSelectTarget: (String) -> Unit,
     onSaveTarget: (id: String?, name: String, baseUrl: String, token: String) -> Result<TukaTarget>,
     onDeleteTarget: (String) -> Unit,
@@ -102,9 +111,26 @@ fun TukaTargetManagerSheet(
     var editingTarget by remember { mutableStateOf<TukaTarget?>(null) }
     var editorOpen by remember { mutableStateOf(false) }
     var deleteConfirmTarget by remember { mutableStateOf<TukaTarget?>(null) }
+    val latestOnCancelRefreshHealth by rememberUpdatedState(onCancelRefreshHealth)
+
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnCancelRefreshHealth()
+        }
+    }
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var contentHeightPx by remember { mutableIntStateOf(0) }
+    SyncExpandedBottomSheetOnHeightChange(
+        sheetState = sheetState,
+        contentHeightPx = contentHeightPx,
+        onUnexpectedHidden = onDismiss,
+    )
 
     val targetIdsSignature = remember(targets) { targets.joinToString(",") { tukaTargetHealthKey(it) } }
-    LaunchedEffect(targetIdsSignature) {
+    // 等底部弹窗完成首帧展开后再触发并发探活，避免打开动画期间状态切换引起高度抖动或锚点异常。
+    LaunchedEffect(targetIdsSignature, sheetState) {
+        snapshotFlow { sheetState.currentValue }.first { it != SheetValue.Hidden }
         onRefreshHealth()
     }
 
@@ -115,13 +141,14 @@ fun TukaTargetManagerSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = sheetState,
         containerColor = Card,
         contentWindowInsets = { WindowInsets.statusBars },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .onSizeChanged { contentHeightPx = it.height }
                 .navigationBarsPadding()
                 .imePadding()
                 .verticalScroll(rememberScrollState())
@@ -311,11 +338,13 @@ fun TukaTargetManagerSheet(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (isUnhealthy && !health?.message.isNullOrBlank()) {
+                            val showMessageLine = (isUnhealthy || health?.state == TukaConnectionState.CHECKING) &&
+                                !health?.message.isNullOrBlank()
+                            if (showMessageLine) {
                                 Text(
                                     text = health?.message.orEmpty(),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Danger,
+                                    color = if (isUnhealthy) Danger else TextSubtle,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )

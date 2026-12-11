@@ -12,6 +12,7 @@ import com.anonymous.stocknative.nativeapp.core.data.MobileApiRepository
 import com.anonymous.stocknative.nativeapp.core.data.SessionStore
 import com.anonymous.stocknative.nativeapp.core.network.AuthInterceptor
 import com.anonymous.stocknative.nativeapp.core.network.MobileApiService
+import com.anonymous.stocknative.nativeapp.core.network.NetworkConnectivityMonitor
 import com.anonymous.stocknative.nativeapp.core.realtime.RealtimeQuoteClient
 import com.anonymous.stocknative.nativeapp.core.realtime.RealtimeRepository
 import com.anonymous.stocknative.nativeapp.core.update.AppUpdateChecker
@@ -36,6 +37,7 @@ class AppContainer(context: Context) {
 
     val sessionStore = SessionStore()
     val appPreferences = AppPreferences(appContext)
+    val networkMonitor = NetworkConnectivityMonitor(appContext)
     val tukaTargetStore = TukaTargetStore(
         context = appContext,
         json = json,
