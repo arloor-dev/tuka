@@ -214,7 +214,7 @@ flowchart LR
 | 切换左侧项目栏 | `Ctrl+B` | `⌘B` |
 | 展开 / 收起右侧检视器 | `Ctrl+Alt+B` / `Ctrl+I` | `⌘⌥B` / `⌘I` |
 | 关闭右侧检视器 | `Ctrl+Shift+B` / 空闲 `Esc` | `⌘⇧B` / 空闲 `Esc` |
-| 后退 / 前进 | `Alt+Left` / `Alt+Right` | `⌘[` / `⌘]` |
+| 后退 / 前进 | `Alt+Left` / `Alt+Right` | `⌘←` / `⌘→` |
 | 打开偏好设置 | `Ctrl+,` | `⌘,` |
 | 运行中排队 / 实时引导 / 换行 | `Enter` / `Ctrl+Enter` / `Shift+Enter` | `Enter` / `⌘Enter` / `Shift+Enter` |
 | 停止当前运行 | `Esc` | `Esc` |

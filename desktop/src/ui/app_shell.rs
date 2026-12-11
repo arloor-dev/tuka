@@ -14124,7 +14124,7 @@ impl TukaApp {
                     .accessibility_id("tuka.top.back")
                     .accessibility_label("后退")
                     .tooltip(if cfg!(target_os = "macos") {
-                        "后退 (⌘[)"
+                        "后退 (⌘←)"
                     } else {
                         "后退 (Alt+←)"
                     })
@@ -14145,7 +14145,7 @@ impl TukaApp {
                     .accessibility_id("tuka.top.forward")
                     .accessibility_label("前进")
                     .tooltip(if cfg!(target_os = "macos") {
-                        "前进 (⌘])"
+                        "前进 (⌘→)"
                     } else {
                         "前进 (Alt+→)"
                     })

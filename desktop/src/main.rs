@@ -1308,8 +1308,8 @@ fn macos_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-alt-b", ToggleInspector, None),
         KeyBinding::new("cmd-shift-b", CloseInspector, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("cmd-[", NavigateBack, None),
-        KeyBinding::new("cmd-]", NavigateForward, None),
+        KeyBinding::new("cmd-left", NavigateBack, None),
+        KeyBinding::new("cmd-right", NavigateForward, None),
         KeyBinding::new("cmd-s", SaveDocument, None),
         KeyBinding::new("escape", CancelRun, None),
     ]
@@ -1341,6 +1341,45 @@ mod keybinding_tests {
         let win = non_macos_key_bindings();
         assert_eq!(mac.len(), if cfg!(target_os = "macos") { 13 } else { 10 });
         assert_eq!(win.len(), 10);
+        {
+            use gpui::Action as _;
+            assert!(mac.iter().any(|b| {
+                b.action().name() == NavigateBack.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "left"
+                    && b.keystrokes()[0].modifiers().platform
+                    && !b.keystrokes()[0].modifiers().control
+                    && !b.keystrokes()[0].modifiers().alt
+                    && !b.keystrokes()[0].modifiers().shift
+            }));
+            assert!(mac.iter().any(|b| {
+                b.action().name() == NavigateForward.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "right"
+                    && b.keystrokes()[0].modifiers().platform
+                    && !b.keystrokes()[0].modifiers().control
+                    && !b.keystrokes()[0].modifiers().alt
+                    && !b.keystrokes()[0].modifiers().shift
+            }));
+            assert!(win.iter().any(|b| {
+                b.action().name() == NavigateBack.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "left"
+                    && b.keystrokes()[0].modifiers().alt
+                    && !b.keystrokes()[0].modifiers().platform
+                    && !b.keystrokes()[0].modifiers().control
+                    && !b.keystrokes()[0].modifiers().shift
+            }));
+            assert!(win.iter().any(|b| {
+                b.action().name() == NavigateForward.name()
+                    && b.keystrokes().len() == 1
+                    && b.keystrokes()[0].key() == "right"
+                    && b.keystrokes()[0].modifiers().alt
+                    && !b.keystrokes()[0].modifiers().platform
+                    && !b.keystrokes()[0].modifiers().control
+                    && !b.keystrokes()[0].modifiers().shift
+            }));
+        }
         #[cfg(target_os = "macos")]
         {
             use gpui::Action as _;
