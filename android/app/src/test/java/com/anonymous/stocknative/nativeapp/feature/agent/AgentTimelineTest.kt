@@ -34,7 +34,6 @@ class AgentTimelineTest {
             assertFalse(toolExecutionHasError(execution))
             val summary = summarizeActivity(listOf(ActivityStep.ToolCall(reason, execution)), running = true)
             assertEquals(1, summary.stopped)
-            assertEquals(0, summary.failures)
             assertEquals(
                 SubagentStatus.INTERRUPTED,
                 buildSubagentExecutionView(execution, liveSteps = null, sessionRunning = true).status,
@@ -168,7 +167,6 @@ class AgentTimelineTest {
         assertEquals(false, secondActivity.isFirstInAssistantTurn)
         val summary2 = summarizeActivity(secondActivity.steps, running = false)
         assertEquals("执行命令 1 次 · 读取文件 1 次 · 思考 3 段", summary2.description)
-        assertEquals(0, summary2.failures)
         assertEquals(0, summary2.stopped)
 
         val finalProse = timeline[4] as AgentTimelineItem.AssistantMessage

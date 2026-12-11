@@ -1752,11 +1752,6 @@
   line-height: 1.4;
 }
 
-.agent-activity-badge.is-error {
-  background: #fdecee;
-  color: #c93b4b;
-}
-
 .agent-activity-badge.is-stopped {
   background: #fef3e2;
   color: #b45309;

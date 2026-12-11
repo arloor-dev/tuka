@@ -4148,11 +4148,6 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
             </span>
           )}
           {isActive && <span className="agent-live-dot" aria-hidden="true" />}
-          {summary.failures > 0 && (
-            <span className="agent-activity-badge is-error">
-              {summary.failures} 失败
-            </span>
-          )}
           {summary.stopped > 0 && (
             <span className="agent-activity-badge is-stopped">
               {summary.stopped} 停止

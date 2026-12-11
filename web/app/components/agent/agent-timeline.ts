@@ -102,7 +102,6 @@ export interface ActivitySummary {
   counts: Array<{ label: string; count: number }>;
   thinkingCount: number;
   toolCallCount: number;
-  failures: number;
   stopped: number;
   activeTitle: string | null;
   description: string;
@@ -316,7 +315,6 @@ export function summarizeActivity(
   const countsMap = new Map<string, number>();
   let thinkingCount = 0;
   let toolCallCount = 0;
-  let failures = 0;
   let stopped = 0;
   let activeTitle: string | null = null;
 
@@ -335,7 +333,6 @@ export function summarizeActivity(
       const label = activityToolLabel(toolName);
       countsMap.set(label, (countsMap.get(label) || 0) + 1);
       const completed = step.execution.result !== null;
-      if (toolExecutionHasError(step.execution)) failures += 1;
       if (
         toolExecutionIsInterrupted(step.execution) ||
         (!completed && !running)
@@ -367,8 +364,6 @@ export function summarizeActivity(
     if (failed) {
       if (normalizedStatus === "cancelled" || normalizedStatus === "canceled") {
         stopped += 1;
-      } else {
-        failures += 1;
       }
     } else if (!terminal && !running) {
       stopped += 1;
@@ -388,7 +383,6 @@ export function summarizeActivity(
     counts,
     thinkingCount,
     toolCallCount,
-    failures,
     stopped,
     activeTitle,
     description: parts.join(" · "),

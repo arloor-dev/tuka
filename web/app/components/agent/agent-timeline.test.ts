@@ -94,7 +94,6 @@ describe("agent-timeline activity running state", () => {
         assert.equal(toolExecutionHasError(execution), false);
         const summary = summarizeActivity([{ kind: "tool_call", key: reason, execution }], true);
         assert.equal(summary.stopped, 1);
-        assert.equal(summary.failures, 0);
         assert.equal(buildSubagentExecutionView(execution, undefined, true).status, "interrupted");
       }
     });

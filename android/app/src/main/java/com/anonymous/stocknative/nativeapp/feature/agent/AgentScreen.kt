@@ -3254,14 +3254,6 @@ private fun ActivityGroupItem(
                     maxLines = 1,
                 )
             }
-            if (summary.failures > 0) {
-                Text(
-                    text = "${summary.failures} 失败",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Danger,
-                    maxLines = 1,
-                )
-            }
             if (summary.stopped > 0) {
                 Text(
                     text = "${summary.stopped} 停止",

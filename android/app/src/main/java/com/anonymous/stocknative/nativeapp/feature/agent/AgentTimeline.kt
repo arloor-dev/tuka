@@ -87,7 +87,6 @@ internal data class ActivitySummary(
     val counts: List<Pair<String, Int>>,
     val thinkingCount: Int,
     val toolCallCount: Int,
-    val failures: Int,
     val stopped: Int,
     val activeTitle: String?,
 ) {
@@ -224,7 +223,6 @@ internal fun summarizeActivity(steps: List<ActivityStep>, running: Boolean): Act
     val counts = LinkedHashMap<String, Int>()
     var thinkingCount = 0
     var toolCallCount = 0
-    var failures = 0
     var stopped = 0
     var activeTitle: String? = null
 
@@ -242,7 +240,6 @@ internal fun summarizeActivity(steps: List<ActivityStep>, running: Boolean): Act
                 val label = activityToolLabel(toolName)
                 counts[label] = (counts[label] ?: 0) + 1
                 val completed = step.execution.result != null
-                if (toolExecutionHasError(step.execution)) failures += 1
                 if (toolExecutionIsInterrupted(step.execution) || (!completed && !running)) {
                     stopped += 1
                 }
@@ -271,8 +268,6 @@ internal fun summarizeActivity(steps: List<ActivityStep>, running: Boolean): Act
                 if (agentHostedToolStatusFailed(step.part.status)) {
                     if (status == "cancelled" || status == "canceled") {
                         stopped += 1
-                    } else {
-                        failures += 1
                     }
                 } else if (!terminal && !running) {
                     stopped += 1
@@ -285,7 +280,6 @@ internal fun summarizeActivity(steps: List<ActivityStep>, running: Boolean): Act
         counts = counts.entries.map { it.key to it.value },
         thinkingCount = thinkingCount,
         toolCallCount = toolCallCount,
-        failures = failures,
         stopped = stopped,
         activeTitle = activeTitle,
     )

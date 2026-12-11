@@ -548,7 +548,6 @@ fn activity_tool_visible_when_collapsed(tc: &ToolCallItem) -> bool {
 #[derive(Debug, Default)]
 struct ActivitySummary {
     counts: Vec<(String, usize)>,
-    failures: usize,
     stopped: usize,
     active: Option<String>,
 }
@@ -586,7 +585,6 @@ impl ActivitySummary {
                         } else {
                             summary.counts.push((label.into(), 1));
                         }
-                        summary.failures += usize::from(tool_result_has_error(tc));
                         summary.stopped +=
                             usize::from(tc.is_interrupted_result() || (!tc.completed && !running));
                         if !tc.completed && running {
@@ -629,8 +627,6 @@ impl ActivitySummary {
                         {
                             summary.active = Some(format!("正在{label}"));
                         }
-                        summary.failures +=
-                            usize::from(matches!(ht.status.as_str(), "failed" | "error"));
                         summary.stopped += usize::from(
                             matches!(ht.status.as_str(), "cancelled" | "interrupted")
                                 || (pending && !running),
@@ -2381,10 +2377,11 @@ fn render_activity_group(
         .id(named_id(format!("{key}:toggle")))
         .accessibility_id(a11y_toggle_id)
         .role(Role::Button)
-        .aria_label(format!(
-            "{title}，{description}，{} 项失败，{} 项已停止",
-            summary.failures, summary.stopped
-        ))
+        .aria_label(if summary.stopped > 0 {
+            format!("{title}，{description}，{} 项已停止", summary.stopped)
+        } else {
+            format!("{title}，{description}")
+        })
         .aria_expanded(expanded)
         .focusable()
         .tab_stop(true)
@@ -2458,20 +2455,6 @@ fn render_activity_group(
             );
     } else {
         header = header.child(div().flex_1().min_w_0());
-    }
-    if summary.failures > 0 {
-        header = header.child(
-            div()
-                .flex_shrink_0()
-                .px_2()
-                .py_px()
-                .rounded_full()
-                .bg(theme.danger.opacity(0.1))
-                .text_size(rems(12. / typography::REM_BASE_PX))
-                .font_medium()
-                .text_color(theme.danger)
-                .child(format!("{} 项失败", summary.failures)),
-        );
     }
     if summary.stopped > 0 {
         header = header.child(
@@ -5611,7 +5594,7 @@ mod tests {
             summary.description(activity_request_slices(&expected_segments).count()),
             "10 次模型调用 · 查看图片 6 次 · 4 条命令"
         );
-        assert_eq!((summary.failures, summary.stopped), (0, 0));
+        assert_eq!(summary.stopped, 0);
         assert!(summary.active.is_none());
     }
 
@@ -5851,7 +5834,7 @@ mod tests {
             summary.description(activity_request_slices(&segments).count()),
             "5 次模型调用 · 5 条命令"
         );
-        assert_eq!(summary.failures, 1);
+        assert_eq!(summary.stopped, 0);
         assert!(activity_slice_usage(&vm.turns, &[seg(1, 0)]).is_none());
         let card_totals = |turns: &[DisplayTurn]| {
             activity_request_slices(&segments)
@@ -5975,11 +5958,18 @@ mod tests {
         assert!(activity_tool_visible_when_collapsed(&calls[4]));
         assert!(!activity_tool_visible_when_collapsed(&calls[5]));
         assert!(!activity_tool_visible_when_collapsed(&calls[6]));
+        assert!(tool_result_has_error(&calls[0]));
+        assert!(!tool_result_has_error(&calls[1]));
+        assert!(!tool_result_has_error(&calls[2]));
+        assert!(!tool_result_has_error(&calls[3]));
+        assert!(!tool_result_has_error(&calls[4]));
+        assert!(tool_result_has_error(&calls[5]));
+        assert!(tool_result_has_error(&calls[6]));
         let active = ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], true);
-        assert_eq!((active.failures, active.stopped), (3, 1));
+        assert_eq!(active.stopped, 1);
         assert_eq!(active.active.as_deref(), Some("等待你的回复"));
         let stopped = ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], false);
-        assert_eq!((stopped.failures, stopped.stopped), (3, 4));
+        assert_eq!(stopped.stopped, 4);
         assert!(stopped.active.is_none());
     }
 
