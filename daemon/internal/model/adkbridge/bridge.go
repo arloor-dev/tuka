@@ -1128,6 +1128,22 @@ func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukemodel.T
 	return context.WithValue(ctx, turnModelKey{b}, turnModel{id, level})
 }
 
+// EffectiveModel returns the model ID that will be sent for ctx and requestModel.
+func (b *Bridge) EffectiveModel(ctx context.Context, requestModel string) string {
+	if b == nil {
+		return strings.TrimSpace(requestModel)
+	}
+	if ctx != nil {
+		if choice, ok := ctx.Value(turnModelKey{b}).(turnModel); ok && strings.TrimSpace(choice.id) != "" {
+			return strings.TrimSpace(choice.id)
+		}
+	}
+	if m := strings.TrimSpace(requestModel); m != "" && m != b.Name() {
+		return m
+	}
+	return strings.TrimSpace(b.DefaultModel)
+}
+
 type hostedToolsContextKey struct{}
 type hostedToolsOverride struct {
 	tools []tukemodel.HostedToolDefinition

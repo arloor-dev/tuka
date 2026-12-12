@@ -47,11 +47,24 @@ func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) 
 	case "Read", "Write", "Edit", "Grep", "Glob":
 		key = "path"
 	case "inspect_image":
-		path, _ := args["path"].(string)
-		if path == "" {
-			return nil, nil
+		resolve := func(item map[string]any) {
+			if value, _ := item["path"].(string); strings.TrimSpace(value) != "" {
+				l.resolvePath(item, "path", roots[0])
+			}
 		}
-		key = "path"
+		resolve(args)
+		switch images := args["images"].(type) {
+		case []any:
+			for _, item := range images {
+				m, _ := item.(map[string]any)
+				resolve(m)
+			}
+		case []map[string]any:
+			for _, m := range images {
+				resolve(m)
+			}
+		}
+		return nil, nil
 	default:
 		return nil, nil
 	}
@@ -59,6 +72,12 @@ func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) 
 	if value == "" && (t.Name() == "Read" || t.Name() == "Write" || t.Name() == "Edit") {
 		return nil, nil
 	}
+	l.resolvePath(args, key, roots[0])
+	return nil, nil
+}
+
+func (l Loader) resolvePath(args map[string]any, key, root string) {
+	value, _ := args[key].(string)
 	if l.Home != "" {
 		switch {
 		case value == "~":
@@ -73,7 +92,6 @@ func (l Loader) BeforeTool(ctx agent.Context, t tool.Tool, args map[string]any) 
 		}
 	}
 	if !filepath.IsAbs(value) {
-		args[key] = filepath.Join(roots[0], value)
+		args[key] = filepath.Join(root, value)
 	}
-	return nil, nil
 }

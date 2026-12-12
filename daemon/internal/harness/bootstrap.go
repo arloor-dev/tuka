@@ -36,6 +36,7 @@ import (
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	"github.com/arloor/tuka/daemon/internal/subagentrun"
+	"github.com/arloor/tuka/daemon/internal/subagentvision"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
@@ -449,6 +450,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
+	remoteImageFetcher, err := webtools.NewImageFetchService(webtools.FetchServiceConfig{})
+	if err != nil {
+		return app, fmt.Errorf("configure image proxy: %w", err)
+	}
 	browserTasks := make(map[string]*browseragent.TaskRunner)
 	computerTasks := make(map[string]*computeragent.TaskRunner)
 	idleTargets := make(map[string]func(context.Context, session.Session) contextcompact.IdleModelTarget, len(modelStacks))
@@ -476,11 +481,32 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			}
 		}
 		var inspectTool tool.Tool
+		var images *subagentvision.ImageBroker
 		if cfg.Tools.InspectImage {
+			images = subagentvision.NewImageBroker()
+			bridgeFor := func(ctx agent.Context) *adkbridge.Bridge {
+				if ctx.AgentName() == browseragent.SubagentName || ctx.AgentName() == computeragent.SubagentName {
+					return stack.SubagentLLM
+				}
+				return stack.LLM
+			}
+			images.ModelName = func(ctx agent.Context, name string) string { return bridgeFor(ctx).EffectiveModel(ctx, name) }
+			images.Fits = func(ctx agent.Context, req *adkmodel.LLMRequest) bool {
+				bridge := bridgeFor(ctx)
+				var output int64
+				if req.Config != nil {
+					output = int64(req.Config.MaxOutputTokens)
+				}
+				limit := bridge.SummaryLimit(ctx, output)
+				if limit <= 0 {
+					return true
+				}
+				used, err := bridge.EstimateBudget(ctx, req)
+				return err != nil || int64(used) <= limit
+			}
 			var inspectErr error
 			inspectTool, inspectErr = webtools.NewInspectImageTool(webtools.InspectImageConfig{
-				Model:     stack.AuxiliaryLLM,
-				ModelName: stack.ModelName,
+				Enqueue: images.Enqueue, Remote: remoteImageFetcher,
 				Files: webtools.FileServiceConfig{
 					WorkingDirectory:  workspaceDir,
 					DeniedDirectories: toolDeniedDirectories,
@@ -530,6 +556,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				Model:            stack.SubagentLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
+				Images:           images,
 				Steer:            steerBroker,
 				RunLogDir:        filepath.Join(dataDir, "browser-runs"),
 				Logger:           logger,
@@ -583,6 +610,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				Model:            stack.SubagentLLM,
 				ModelName:        stack.ModelName,
 				InspectImageTool: inspectTool,
+				Images:           images,
 				Steer:            steerBroker,
 				Logger:           logger,
 			}
@@ -649,14 +677,26 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			}
 			return nil, nil
 		}
+		var mainModel adkmodel.LLM = stack.LLM
+		beforeModelCallbacks := []llmagent.BeforeModelCallback{workspaceLoader.BeforeModel, work.BeforeModel}
+		if images != nil {
+			beforeModelCallbacks = append(beforeModelCallbacks, images.BeforeModel)
+			mainModel = &subagentvision.FallbackModel{
+				Inner:  stack.LLM,
+				Images: images,
+			}
+		}
 		agentCfg := agentapp.Config{
 			Name: cfg.AgentName, Description: cfg.Description, Instruction: cfg.Instruction,
-			Model: stack.LLM, Tools: providerTools, Toolsets: skillToolsets,
+			Model: mainModel, Tools: providerTools, Toolsets: skillToolsets,
 			MaxOutputTokens:      stack.MaxOutputTokens,
-			BeforeModelCallbacks: []llmagent.BeforeModelCallback{workspaceLoader.BeforeModel, work.BeforeModel},
+			BeforeModelCallbacks: beforeModelCallbacks,
 			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{work.BeforeTool, workspaceLoader.BeforeTool},
 			AfterToolCallbacks:   []llmagent.AfterToolCallback{afterMainToolPublish},
 			OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{webtools.RecoverToolError},
+		}
+		if images != nil {
+			agentCfg.AfterAgentCallbacks = []agent.AfterAgentCallback{images.AfterAgent}
 		}
 		if cfg.Telemetry != nil {
 			toolTracker := telemetry.NewToolTracker(cfg.Telemetry.Metrics)
@@ -712,10 +752,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 	}
 
-	remoteImageFetcher, err := webtools.NewImageFetchService(webtools.FetchServiceConfig{})
-	if err != nil {
-		return app, fmt.Errorf("configure image proxy: %w", err)
-	}
 	imageFetcher := &compositeImageFetcher{local: mediaStore, remote: remoteImageFetcher}
 	if mediaStore != nil {
 		imageFetcher.remote = localmedia.NewRemoteImageCache(mediaStore, remoteImageFetcher.FetchImage)

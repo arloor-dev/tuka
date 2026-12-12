@@ -88,6 +88,7 @@ type Config struct {
 	MaxOutputTokens int32
 	// BeforeModelCallbacks run after ADK has assembled the complete request.
 	BeforeModelCallbacks []llmagent.BeforeModelCallback
+	AfterAgentCallbacks  []agent.AfterAgentCallback
 	// Now, if set, supplies the clock for the session-frozen calendar suffix.
 	// Nil uses time.Now. The suffix never includes the time of day.
 	Now func() time.Time
@@ -134,6 +135,7 @@ func New(cfg Config) (agent.Agent, error) {
 			MaxOutputTokens: cfg.MaxOutputTokens,
 		},
 		BeforeModelCallbacks:     beforeModel,
+		AfterAgentCallbacks:      cfg.AfterAgentCallbacks,
 		AfterModelCallbacks:      cfg.AfterModelCallbacks,
 		BeforeToolCallbacks:      cfg.BeforeToolCallbacks,
 		AfterToolCallbacks:       cfg.AfterToolCallbacks,

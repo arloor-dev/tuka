@@ -4,56 +4,50 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"image"
 	"image/color"
 	"image/png"
-	"iter"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/arloor/tuka/daemon/internal/contracts"
-	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/genai"
 )
 
-type inspectFixtureModel struct {
-	mu       sync.Mutex
-	requests []*adkmodel.LLMRequest
-	text     string
-	err      error
+type inspectContext struct {
+	agent.Context
+	err error
 }
 
-func (m *inspectFixtureModel) Name() string { return "inspect-fixture" }
+func (c inspectContext) Err() error { return c.err }
 
-func (m *inspectFixtureModel) GenerateContent(_ context.Context, request *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
-	m.mu.Lock()
-	m.requests = append(m.requests, request)
-	text, err := m.text, m.err
-	m.mu.Unlock()
-	return func(yield func(*adkmodel.LLMResponse, error) bool) {
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		yield(&adkmodel.LLMResponse{
-			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: text}}},
-			ModelVersion: "inspect-fixture-vision",
-		}, nil)
-	}
+func (c inspectContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c inspectContext) Done() <-chan struct{} { return nil }
+
+func (c inspectContext) Value(any) any { return nil }
+
+func (c inspectContext) FunctionCallID() string { return "fixture" }
+
+type imageCapture struct {
+	batch    []ImageSourceData
+	question string
 }
 
-func (m *inspectFixtureModel) lastRequest() *adkmodel.LLMRequest {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.requests) == 0 {
-		return nil
+func (c *imageCapture) enqueue(_ agent.Context, batch []ImageSourceData, question string) ([]ImageReceipt, error) {
+	c.batch = batch
+	c.question = question
+	var out []ImageReceipt
+	for _, img := range batch {
+		out = append(out, ImageReceipt{Source: img.Source, MIMEType: img.MIMEType})
 	}
-	return m.requests[len(m.requests)-1]
+	return out, nil
 }
 
 func testPNGBytes(t *testing.T) []byte {
@@ -67,14 +61,16 @@ func testPNGBytes(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
-func newInspectService(t *testing.T, model *inspectFixtureModel) (*inspectImageService, string) {
+func newInspectService(t *testing.T, capture *imageCapture) (*inspectImageService, string) {
 	t.Helper()
 	workspace := t.TempDir()
+	remote, err := NewImageFetchService(FetchServiceConfig{ProxyFunc: noProxyFunc})
+	if err != nil {
+		t.Fatal(err)
+	}
 	service, err := newInspectImageService(InspectImageConfig{
-		Model:     model,
-		ModelName: model.Name(),
-		Files:     FileServiceConfig{WorkingDirectory: workspace},
-		Timeout:   5 * time.Second,
+		Enqueue: capture.enqueue, Remote: remote,
+		Files: FileServiceConfig{WorkingDirectory: workspace},
 	})
 	if err != nil {
 		t.Fatalf("newInspectImageService: %v", err)
@@ -82,47 +78,35 @@ func newInspectService(t *testing.T, model *inspectFixtureModel) (*inspectImageS
 	return service, workspace
 }
 
-func TestInspectImageDescribesWorkspacePNG(t *testing.T) {
-	fake := &inspectFixtureModel{text: "  红色的 1x1 像素图  "}
-	service, workspace := newInspectService(t, fake)
-	pngBytes := testPNGBytes(t)
-	if err := os.WriteFile(filepath.Join(workspace, "shot.png"), pngBytes, 0o600); err != nil {
-		t.Fatal(err)
+func TestInspectImageQueuesOrderedComparison(t *testing.T) {
+	fake := &imageCapture{}
+	service, dir := newInspectService(t, fake)
+	data := testPNGBytes(t)
+	for _, name := range []string{"one.png", "two.png"} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-
-	output, err := service.Inspect(context.Background(), InspectImageInput{
-		Path:     "shot.png",
-		Question: "图里有什么颜色？",
-	})
-	if err != nil {
-		t.Fatalf("Inspect: %v", err)
+	in := InspectImageInput{Images: []InspectImageSource{{Path: "two.png", Label: "before"}, {Path: "missing.png"}}, Question: "compare"}
+	if _, err := service.Inspect(inspectContext{}, in); err == nil || fake.batch != nil {
+		t.Fatal("partial enqueue")
 	}
-	if output.Description != "红色的 1x1 像素图" || output.MIMEType != "image/png" || output.Source != "shot.png" ||
-		output.Model != "inspect-fixture-vision" || output.Truncated {
-		t.Fatalf("output = %#v", output)
+	in.Images[1].Path = "one.png"
+	out, err := service.Inspect(inspectContext{}, in)
+	if err != nil || out.Status != "queued" || len(fake.batch) != 2 || fake.batch[0].Label != "before" || fake.batch[1].Source != "one.png" || !bytes.Equal(fake.batch[0].Data, data) || fake.question != "compare" {
+		t.Fatalf("out=%+v err=%v", out, err)
 	}
-
-	request := fake.lastRequest()
-	if request == nil || request.Model != fake.Name() || request.Config == nil || request.Config.Tools != nil {
-		t.Fatalf("request = %#v", request)
+	raw, _ := json.Marshal(out)
+	if strings.Contains(string(raw), "description") || strings.Contains(string(raw), "iVBOR") {
+		t.Fatal(string(raw))
 	}
-	if request.Config.SystemInstruction == nil || request.Config.SystemInstruction.Parts[0].Text != inspectImageInstruction {
-		t.Fatalf("system instruction = %#v", request.Config.SystemInstruction)
-	}
-	if len(request.Contents) != 1 || len(request.Contents[0].Parts) != 2 {
-		t.Fatalf("contents = %#v", request.Contents)
-	}
-	imagePart := request.Contents[0].Parts[0]
-	if imagePart.InlineData == nil || imagePart.InlineData.MIMEType != "image/png" || !bytes.Equal(imagePart.InlineData.Data, pngBytes) {
-		t.Fatalf("image part = %#v", imagePart)
-	}
-	if !strings.Contains(request.Contents[0].Parts[1].Text, "图里有什么颜色？") {
-		t.Fatalf("question part = %q", request.Contents[0].Parts[1].Text)
+	if _, err := service.Inspect(inspectContext{err: context.Canceled}, in); err == nil {
+		t.Fatal("missing cancellation")
 	}
 }
 
 func TestInspectImageRejectsInvalidSources(t *testing.T) {
-	fake := &inspectFixtureModel{text: "ok"}
+	fake := &imageCapture{}
 	service, workspace := newInspectService(t, fake)
 	if err := os.WriteFile(filepath.Join(workspace, "notes.txt"), []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
@@ -136,6 +120,10 @@ func TestInspectImageRejectsInvalidSources(t *testing.T) {
 		input InspectImageInput
 		code  ErrorCode
 	}{
+		{name: "mixed", input: InspectImageInput{Path: "a", Images: []InspectImageSource{{URL: "a"}}}, code: ErrorInvalidArgument},
+		{name: "too many", input: InspectImageInput{Images: make([]InspectImageSource, 3)}, code: ErrorInvalidArgument},
+		{name: "invalid item", input: InspectImageInput{Images: []InspectImageSource{{Path: "a", URL: "b"}}}, code: ErrorInvalidArgument},
+		{name: "too long", input: InspectImageInput{Path: "a", Question: strings.Repeat("x", 4097)}, code: ErrorInvalidArgument},
 		{name: "empty", input: InspectImageInput{}, code: ErrorInvalidArgument},
 		{name: "both", input: InspectImageInput{Path: "shot.png", URL: "https://example.com/a.png"}, code: ErrorInvalidArgument},
 		{name: "text", input: InspectImageInput{Path: "notes.txt"}, code: ErrorUnsupportedMedia},
@@ -143,24 +131,24 @@ func TestInspectImageRejectsInvalidSources(t *testing.T) {
 		{name: "sensitive", input: InspectImageInput{Path: ".env"}, code: ErrorPermissionDenied},
 		{name: "localhost", input: InspectImageInput{URL: "http://127.0.0.1/a.png"}, code: ErrorPermissionDenied},
 	} {
-		_, err := service.Inspect(context.Background(), test.input)
+		_, err := service.Inspect(inspectContext{}, test.input)
 		if code, ok := ErrorCodeOf(err); !ok || code != test.code {
 			t.Fatalf("%s: error = %v, code = %q", test.name, err, code)
 		}
 	}
-	if fake.lastRequest() != nil {
-		t.Fatal("model was called for invalid inputs")
+	if fake.batch != nil {
+		t.Fatal("images queued for invalid inputs")
 	}
 }
 
 func TestInspectImageRejectsOversizedFile(t *testing.T) {
-	fake := &inspectFixtureModel{text: "ok"}
+	fake := &imageCapture{}
 	service, workspace := newInspectService(t, fake)
-	service.maxBytes = 16
+	service.cfg.MaxBytes = 16
 	if err := os.WriteFile(filepath.Join(workspace, "big.png"), append(testPNGBytes(t), make([]byte, 32)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := service.Inspect(context.Background(), InspectImageInput{Path: "big.png"})
+	_, err := service.Inspect(inspectContext{}, InspectImageInput{Path: "big.png"})
 	if code, ok := ErrorCodeOf(err); !ok || code != ErrorOutputLimit {
 		t.Fatalf("error = %v, code = %q", err, code)
 	}
@@ -184,18 +172,18 @@ func TestInspectImageReadsDurableSubagentScreenshotsWithoutOpeningAppData(t *tes
 				}
 			}
 			service, err := newInspectImageService(InspectImageConfig{
-				Model:   &inspectFixtureModel{text: "red pixel"},
+				Enqueue: (&imageCapture{}).enqueue,
 				Files:   FileServiceConfig{WorkingDirectory: t.TempDir(), DeniedDirectories: []string{dataDir}},
 				RunDirs: []string{filepath.Join(dataDir, "unused-runs"), runDir},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := service.Inspect(context.Background(), InspectImageInput{Path: shot}); err != nil {
+			if _, err := service.Inspect(inspectContext{}, InspectImageInput{Path: shot}); err != nil {
 				t.Fatalf("durable screenshot cannot be inspected: %v", err)
 			}
 			for _, path := range []string{privateImage, filepath.Join(runDir, "session", "run", "events.jsonl"), filepath.Join(shots, "..", "private.png")} {
-				if _, err := service.Inspect(context.Background(), InspectImageInput{Path: path}); err == nil {
+				if _, err := service.Inspect(inspectContext{}, InspectImageInput{Path: path}); err == nil {
 					t.Fatalf("app data read was allowed: %s", path)
 				}
 			}
@@ -203,7 +191,7 @@ func TestInspectImageReadsDurableSubagentScreenshotsWithoutOpeningAppData(t *tes
 			if err := os.Symlink(privateImage, link); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
-			if _, err := service.Inspect(context.Background(), InspectImageInput{Path: link}); err == nil {
+			if _, err := service.Inspect(inspectContext{}, InspectImageInput{Path: link}); err == nil {
 				t.Fatal("screenshot symlink escaped into private app data")
 			}
 			// The original file tools must still deny even legitimate screenshots.
@@ -214,35 +202,22 @@ func TestInspectImageReadsDurableSubagentScreenshotsWithoutOpeningAppData(t *tes
 	}
 }
 
-func TestInspectImagePassesURLToModel(t *testing.T) {
-	fake := &inspectFixtureModel{text: "a red pixel"}
-	service, _ := newInspectService(t, fake)
-
-	output, err := service.Inspect(context.Background(), InspectImageInput{URL: "https://CDN.example/photos/shot.png#ignored"})
+func TestInspectImageFetchesPixels(t *testing.T) {
+	data := testPNGBytes(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(data) }))
+	defer server.Close()
+	fake := &imageCapture{}
+	s, _ := newInspectService(t, fake)
+	resolver := &fakeDNSResolver{answers: map[string][]netip.Addr{"img.example": {testPublicIP}}}
+	dial := &dialRecorder{target: server.Listener.Addr().String()}
+	remote, err := NewImageFetchService(FetchServiceConfig{Resolver: resolver, DialContext: dial.DialContext, ProxyFunc: noProxyFunc})
 	if err != nil {
-		t.Fatalf("Inspect URL: %v", err)
+		t.Fatal(err)
 	}
-	if output.Source != "https://cdn.example/photos/shot.png" || output.MIMEType != "image/png" || output.Description != "a red pixel" {
-		t.Fatalf("output = %#v", output)
-	}
-
-	request := fake.lastRequest()
-	if request == nil || len(request.Contents) != 1 || len(request.Contents[0].Parts) != 2 {
-		t.Fatalf("contents = %#v", request)
-	}
-	imagePart := request.Contents[0].Parts[0]
-	if imagePart.InlineData != nil || imagePart.FileData == nil ||
-		imagePart.FileData.FileURI != "https://cdn.example/photos/shot.png" ||
-		imagePart.FileData.MIMEType != "image/png" {
-		t.Fatalf("image part = %#v", imagePart)
-	}
-
-	output, err = service.Inspect(context.Background(), InspectImageInput{URL: "https://cdn.example/media/token"})
-	if err != nil {
-		t.Fatalf("Inspect token URL: %v", err)
-	}
-	if output.MIMEType != "image/jpeg" {
-		t.Fatalf("default mime = %q", output.MIMEType)
+	s.cfg.Remote = remote
+	out, err := s.Inspect(inspectContext{}, InspectImageInput{URL: "http://img.example/a.png"})
+	if err != nil || out.MIMEType != "image/png" || !bytes.Equal(fake.batch[0].Data, data) || fake.question != "" {
+		t.Fatalf("%v %v", out, err)
 	}
 }
 
@@ -250,11 +225,11 @@ func TestInspectImageReadsLocalMediaURI(t *testing.T) {
 	const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	const uri = "tuka-media://" + hash
 	pngBytes := testPNGBytes(t)
-	fake := &inspectFixtureModel{text: "chart"}
+	fake := &imageCapture{}
 	service, err := newInspectImageService(InspectImageConfig{
-		Model: fake, ModelName: fake.Name(),
+		Enqueue: fake.enqueue,
 		Files:   FileServiceConfig{WorkingDirectory: t.TempDir()},
-		Timeout: 5 * time.Second,
+
 		MediaReader: func(_ context.Context, got string) ([]byte, string, error) {
 			if got != uri {
 				t.Fatalf("MediaReader uri = %q", got)
@@ -265,74 +240,24 @@ func TestInspectImageReadsLocalMediaURI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	output, err := service.Inspect(context.Background(), InspectImageInput{URL: uri})
+	output, err := service.Inspect(inspectContext{}, InspectImageInput{URL: uri})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if output.Source != "/api/chat/media/"+hash {
 		t.Fatalf("source = %q", output.Source)
 	}
-	imagePart := fake.lastRequest().Contents[0].Parts[0]
-	if imagePart.InlineData == nil || imagePart.InlineData.MIMEType != "image/png" {
-		t.Fatalf("model InlineData = %#v", imagePart.InlineData)
-	}
-}
-
-func TestInspectImageUsesDefaultQuestionAndHonorsCancellation(t *testing.T) {
-	fake := &inspectFixtureModel{text: "ok"}
-	service, workspace := newInspectService(t, fake)
-	if err := os.WriteFile(filepath.Join(workspace, "shot.png"), testPNGBytes(t), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.Inspect(context.Background(), InspectImageInput{Path: "shot.png"}); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(fake.lastRequest().Contents[0].Parts[1].Text, defaultInspectQuestion) {
-		t.Fatalf("default question missing: %q", fake.lastRequest().Contents[0].Parts[1].Text)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err := service.Inspect(ctx, InspectImageInput{Path: "shot.png"})
-	if code, ok := ErrorCodeOf(err); !ok || code != ErrorCancelled {
-		t.Fatalf("cancel error = %v, code = %q", err, code)
-	}
-}
-
-func TestInspectImageMapsEmptyAndModelErrors(t *testing.T) {
-	workspace := t.TempDir()
-	pngPath := filepath.Join(workspace, "shot.png")
-	if err := os.WriteFile(pngPath, testPNGBytes(t), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	empty := &inspectFixtureModel{text: "   "}
-	service, err := newInspectImageService(InspectImageConfig{
-		Model: empty, ModelName: empty.Name(),
-		Files: FileServiceConfig{WorkingDirectory: workspace},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = service.Inspect(context.Background(), InspectImageInput{Path: "shot.png"})
-	if code, ok := ErrorCodeOf(err); !ok || code != ErrorUnavailable {
-		t.Fatalf("empty error = %v, code = %q", err, code)
-	}
-
-	failing := &inspectFixtureModel{err: contracts.E(contracts.ErrRateLimited, "slow down", errors.New("429"))}
-	service.model = failing
-	_, err = service.Inspect(context.Background(), InspectImageInput{Path: "shot.png"})
-	if code, ok := ErrorCodeOf(err); !ok || code != ErrorRateLimited {
-		t.Fatalf("model error = %v, code = %q", err, code)
+	if !bytes.Equal(fake.batch[0].Data, pngBytes) {
+		t.Fatal("missing media bytes")
 	}
 }
 
 func TestInspectImageToolHasStableSchema(t *testing.T) {
 	workspace := t.TempDir()
 	inspectTool, err := NewInspectImageTool(InspectImageConfig{
-		Model:     &inspectFixtureModel{text: "ok"},
-		ModelName: "inspect-fixture",
-		Files:     FileServiceConfig{WorkingDirectory: workspace},
+		Enqueue: (&imageCapture{}).enqueue,
+
+		Files: FileServiceConfig{WorkingDirectory: workspace},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +278,7 @@ func TestInspectImageToolHasStableSchema(t *testing.T) {
 	}
 	raw := string(schema)
 	if declaration.Description == "" || !strings.Contains(raw, `"path"`) || !strings.Contains(raw, `"url"`) ||
-		!strings.Contains(raw, `"question"`) || strings.Contains(raw, "Authorization") || strings.Contains(raw, "api_key") {
+		!strings.Contains(raw, `"images"`) || !strings.Contains(raw, `"question"`) || strings.Contains(raw, "Authorization") || strings.Contains(raw, "api_key") {
 		t.Fatalf("unstable or incomplete declaration: description=%q schema=%s", declaration.Description, raw)
 	}
 }

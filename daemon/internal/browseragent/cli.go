@@ -298,6 +298,16 @@ func inspectScreenshotArgs(args []string) (isScreenshot, isFullPage, hasSelector
 	return isScreenshot, isFullPage, hasSelector
 }
 
+func hasAnnotateFlag(args []string) bool {
+	for _, a := range args {
+		lower := strings.ToLower(strings.TrimSpace(a))
+		if lower == "--annotate" || lower == "--annotate=true" {
+			return true
+		}
+	}
+	return false
+}
+
 func defaultRunCLICommand(ctx context.Context, abBin string, args []string, stdin string, env []string) (cliExecResult, error) {
 	cmd := exec.CommandContext(ctx, abBin, args...)
 	configureCLICommand(cmd)
