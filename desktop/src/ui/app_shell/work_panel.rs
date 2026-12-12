@@ -353,56 +353,87 @@ impl TukaApp {
                 .or_else(|| artifacts.pending())
                 .or_else(|| artifacts.documents.first())
         };
+        let theme = cx.theme();
         let scope = "inspector";
         let selected_key = doc.map_or(TODOS_KEY, |doc| doc.key.as_str());
         let mut versions = h_flex()
             .id("artifact-versions")
+            .role(Role::TabList)
+            .aria_label("会话产物列表")
             .w_full()
-            .flex_shrink_0()
-            .gap_1()
-            .p_2();
+            .flex_wrap()
+            .gap_1p5();
         for item in &artifacts.documents {
-            let button = work_button(
+            let active = item.key == selected_key;
+            let (status_label, status_color) = artifact_status_badge(item.status, theme);
+            let dot_color = match item.status {
+                ArtifactStatus::Pending | ArtifactStatus::Approved => Some(status_color),
+                _ => None,
+            };
+            let label = format!("{} v{}", item.kind_label(), item.revision);
+            let tooltip = format!(
+                "{} · {} (v{} · {status_label})",
+                item.kind_label(),
+                item.title,
+                item.revision
+            );
+            versions = versions.child(self.artifact_selector_pill(
                 scope,
                 &item.key,
-                "select",
-                &format!("{} v{}", item.kind_label(), item.revision),
-                WorkAction::Select,
+                &label,
+                tooltip,
+                active,
+                item.status == ArtifactStatus::Pending,
+                dot_color,
                 on_action,
-            );
-            versions = versions.child(if item.key == selected_key {
-                button.secondary()
-            } else {
-                button.ghost()
-            });
+                cx,
+            ));
         }
-        if artifacts.todos.is_some() {
-            let button = work_button(
+        if let Some(items) = artifacts.todos {
+            let (done, total) = todo_progress(items);
+            let label = format!("任务清单 {done}/{total}");
+            let tooltip = format!("任务清单（已完成 {done}/{total}）");
+            versions = versions.child(self.artifact_selector_pill(
                 scope,
                 TODOS_KEY,
-                "select",
-                "任务清单",
-                WorkAction::Select,
+                &label,
+                tooltip,
+                doc.is_none(),
+                false,
+                None,
                 on_action,
-            );
-            versions = versions.child(if doc.is_none() {
-                button.secondary()
-            } else {
-                button.ghost()
-            });
+                cx,
+            ));
         }
         let mut panel = v_flex()
             .w_full()
+            .min_w_0()
             .flex_1()
             .min_h_0()
-            .child(versions.overflow_x_scrollbar());
+            .child(
+                div()
+                    .id("artifact-versions-scroll")
+                    .w_full()
+                    .flex_shrink_0()
+                    .max_h(px(120.))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.75))
+                    .child(versions),
+            );
         if let Some(doc) = doc {
             panel = panel.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
                     .flex_shrink_0()
-                    .gap_1()
+                    .gap_1p5()
                     .px_3()
-                    .pb_2()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.75))
                     .child(document_heading(scope, doc, cx))
                     .child(
                         h_flex().child(
@@ -418,17 +449,46 @@ impl TukaApp {
                         ),
                     ),
             );
+        } else if let Some(items) = artifacts.todos {
+            let (done, total) = todo_progress(items);
+            panel = panel.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(theme.border.opacity(0.75))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.foreground)
+                            .child("任务清单"),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .rounded_sm()
+                            .text_xs()
+                            .bg(theme.muted)
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{done}/{total} 已完成")),
+                    ),
+            );
         }
         panel = panel.child(
-            div()
-                .id(named_id(format!("inspector:artifact-body:{selected_key}")))
+            v_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .min_w_0()
                 .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
+                .py_3()
                 .children(doc.map(|doc| self.render_work_markdown(scope, doc, cx)))
                 .children(
                     artifacts
@@ -436,19 +496,92 @@ impl TukaApp {
                         .filter(|_| doc.is_none())
                         .map(|items| render_todos(items, cx)),
                 )
-                .overflow_y_scrollbar(),
+                .overflow_y_scrollbar()
+                .id(named_id(format!("inspector:artifact-body:{selected_key}"))),
         );
         if let Some(doc) = doc.filter(|doc| doc.status == ArtifactStatus::Pending) {
             panel = panel.child(
                 div()
+                    .w_full()
                     .flex_shrink_0()
                     .p_2()
                     .border_t_1()
-                    .border_color(cx.theme().border)
+                    .border_color(theme.border)
                     .child(self.work_review_actions(scope, &doc.key, on_action, cx)),
             );
         }
         panel.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn artifact_selector_pill(
+        &self,
+        scope: &str,
+        key: &str,
+        label: &str,
+        tooltip: String,
+        active: bool,
+        pending: bool,
+        dot_color: Option<gpui::Hsla>,
+        on_action: &OnWorkAction,
+        cx: &App,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
+        let active_bg = theme.popover;
+        let inactive_bg = theme.accent.opacity(if self.is_dark { 0.35 } else { 0.55 });
+        let hover_bg = if active {
+            active_bg
+        } else {
+            theme.popover.opacity(if self.is_dark { 0.5 } else { 0.8 })
+        };
+        let border_color = if active {
+            if pending {
+                theme.primary.opacity(0.45)
+            } else {
+                card_border
+            }
+        } else {
+            theme.transparent
+        };
+        let fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let on_action = on_action.clone();
+        let key_owned = key.to_owned();
+
+        let mut pill = h_flex()
+            .id(named_id(format!("{scope}:{key}:select")))
+            .role(Role::Tab)
+            .aria_label(tooltip.clone())
+            .aria_selected(active)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(border_color)
+            .bg(if active { active_bg } else { inactive_bg })
+            .text_xs()
+            .font_weight(if active {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .text_color(if active { fg } else { muted_fg })
+            .hover(move |s| s.bg(hover_bg).text_color(fg))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_click(move |_, window, cx| on_action(WorkAction::Select, &key_owned, window, cx))
+            .when_some(dot_color, |row, color| {
+                row.child(div().size(px(6.)).rounded_full().bg(color).flex_shrink_0())
+            })
+            .child(label.to_owned());
+        if active {
+            pill = pill.shadow_xs();
+        }
+        pill
     }
 
     fn render_work_markdown(
@@ -490,15 +623,22 @@ impl WorkDocument<'_> {
     }
 }
 
-fn document_heading(scope: &str, doc: &WorkDocument<'_>, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let (status, color) = match doc.status {
+fn artifact_status_badge(
+    status: ArtifactStatus,
+    theme: &gpui_component::Theme,
+) -> (&'static str, gpui::Hsla) {
+    match status {
         ArtifactStatus::Pending => ("待审阅", theme.primary),
         ArtifactStatus::Approved => ("已批准", theme.success),
         ArtifactStatus::Kept => ("已保留", theme.muted_foreground),
         ArtifactStatus::Historical => ("历史版本", theme.muted_foreground),
         ArtifactStatus::Current => ("当前版本", theme.muted_foreground),
-    };
+    }
+}
+
+fn document_heading(scope: &str, doc: &WorkDocument<'_>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let (status, color) = artifact_status_badge(doc.status, theme);
     h_flex()
         .w_full()
         .min_w_0()
