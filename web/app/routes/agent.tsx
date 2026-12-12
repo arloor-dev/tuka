@@ -1,3 +1,4 @@
+import { WorkPanel } from "~/components/agent/work-panel";
 import {
   isValidElement,
   memo,
@@ -2180,6 +2181,15 @@ export default function AgentPage() {
   const filteredSessions = sessions;
 
   const lastUserIndex = useMemo(() => lastUserEventIndex(events), [events]);
+  const reviewingPlan = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.author !== "user") continue;
+      const text = event.parts.find(p => p.type === "text")?.text?.trim() ?? "";
+      if (/^\/(plan|approve|keep)(?:\s|$)/.test(text)) return text.startsWith("/plan");
+    }
+    return false;
+  }, [events]);
   const currentEarlyResults = activeSessionId ? earlyToolResultsBySession.get(activeSessionId) : undefined;
   const toolExecutions = useMemo(
     () => buildToolExecutionIndex(events, currentEarlyResults),
@@ -4783,6 +4793,9 @@ export default function AgentPage() {
               textareaRef.current?.focus();
             }}
           >
+            <WorkPanel key={activeSessionId} index={toolExecutions} events={events} send={sendMessage}
+              comment={text => { setInput(text); textareaRef.current?.focus(); }}
+              disabled={running || !!input || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length || conversationLoading} />
             {pendingQuestion &&
               pendingQuestion.sessionId === activeSessionId && (
                 <AskUserCard
@@ -5011,6 +5024,13 @@ export default function AgentPage() {
               aria-busy={conversationLoading}
               onSubmit={handleSubmit}
             >
+              <button type="button" className="agent-plan-toggle" title="切换自动执行 / 先制定方案"
+                disabled={reviewingPlan}
+                aria-pressed={reviewingPlan || input.startsWith("/plan ")}
+                onClick={() => {
+                  setInput(input.startsWith("/plan ") ? input.slice(6) : `/plan ${input}`);
+                  textareaRef.current?.focus();
+                }}>{reviewingPlan || input.startsWith("/plan ") ? "Plan" : "Auto"}</button>
               <textarea
                 ref={textareaRef}
                 value={input}

@@ -84,6 +84,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod chat_models;
+mod work_panel;
 
 /// Coalescing interval for high-frequency partial SSE streaming deltas (~20 fps).
 /// First token and non-partial/control events still flush immediately with 0 ms delay.
@@ -267,6 +268,7 @@ pub struct TukaApp {
     current_vm: SessionViewModel,
     run_notices: HashMap<String, (String, bool)>,
     expanded_thinking: HashSet<String>,
+    work: work_panel::WorkPanel,
     expanded_tools: HashSet<String>,
     activity_overrides: HashMap<String, bool>,
     expanded_skills: HashSet<String>,
@@ -692,6 +694,7 @@ impl TukaApp {
             current_vm: SessionViewModel::default(),
             run_notices: HashMap::new(),
             expanded_thinking: HashSet::new(),
+            work: Default::default(),
             expanded_tools: HashSet::new(),
             activity_overrides: HashMap::new(),
             expanded_skills: HashSet::new(),
@@ -3991,6 +3994,7 @@ impl TukaApp {
         self.loading_session_id = None;
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
+        self.work = Default::default();
         self.activity_overrides.clear();
         self.active_page = ActivePage::Chat;
         self.current_vm = SessionViewModel::default();
@@ -11170,6 +11174,9 @@ impl TukaApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let work_panel = self.work_panel(cx);
+        let reviewing_plan = self.current_vm.reviewing_plan();
+        let plan_prefix = self.composer_input.read(cx).value().starts_with("/plan ");
         let theme = cx.theme();
         let entity = cx.entity().clone();
         let e1 = entity.clone();
@@ -12182,6 +12189,7 @@ impl TukaApp {
         let focused_border = crate::ui::theme::focused_card_border(self.is_dark);
 
         let mut inner_card = v_flex()
+            .children(work_panel)
             .w_full()
             .px_3p5()
             .pt_2p5()
@@ -12377,6 +12385,17 @@ impl TukaApp {
                                         cx.listener(|this, _, _, cx| this.pick_attachment(cx)),
                                     ),
                             )
+                            .child(Button::new("work-mode").small().secondary()
+                                .disabled(reviewing_plan)
+                                .label(if plan_prefix || reviewing_plan { "Plan" } else { "Auto" })
+                                .tooltip("切换自动执行 / 先制定方案")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let value = this.composer_input.read(cx).value();
+                                    let next = value.strip_prefix("/plan ").map(str::to_owned)
+                                        .unwrap_or_else(|| format!("/plan {value}"));
+                                    this.composer_input.update(cx, |s, cx| s.set_value(next, window, cx));
+                                    this.composer_input.focus_handle(cx).focus(window, cx);
+                                })))
                             .when_some(provider_selector, |row, el| row.child(el))
                             .children(chat_selectors)
                             .when_some(openai_account_switcher, |row, el| row.child(el)),

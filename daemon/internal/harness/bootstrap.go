@@ -39,6 +39,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
+	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -444,6 +445,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	for _, provider := range providers {
 		stack := modelStacks[provider]
 		stack.SubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
+		workTools, workErr := work.NewToolset()
+		if workErr != nil {
+			return app, workErr
+		}
 		providerTools := make([]tool.Tool, 0, len(agentTools))
 		for _, candidate := range agentTools {
 			if candidate.Name() != webtools.ApplyPatchToolName || stack.EnableApplyPatch {
@@ -587,7 +592,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		if skillErr != nil {
 			return app, skillErr
 		}
-		skillToolsets := []tool.Toolset{agentSkillToolset}
+		skillToolsets := []tool.Toolset{agentSkillToolset, workTools}
 		stack.LLM.Steering = steerBroker
 		stack.LLM.ContextEstimator.PDFPages = mediaStore.PDFPages
 		afterMainToolPublish := func(ctx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
@@ -636,8 +641,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			Name: cfg.AgentName, Description: cfg.Description, Instruction: cfg.Instruction,
 			Model: stack.LLM, Tools: providerTools, Toolsets: skillToolsets,
 			MaxOutputTokens:      stack.MaxOutputTokens,
-			BeforeModelCallbacks: []llmagent.BeforeModelCallback{workspaceLoader.BeforeModel},
-			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{workspaceLoader.BeforeTool},
+			BeforeModelCallbacks: []llmagent.BeforeModelCallback{workspaceLoader.BeforeModel, work.BeforeModel},
+			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{work.BeforeTool, workspaceLoader.BeforeTool},
 			AfterToolCallbacks:   []llmagent.AfterToolCallback{afterMainToolPublish},
 			OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{webtools.RecoverToolError},
 		}
@@ -668,7 +673,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 		modelRuntimes[provider] = modelRuntime
 		if stack.Compaction != nil && stack.Compaction.Summarizer != nil && stack.LLM != nil {
-			toolDecls := buildIdleToolDeclarations(providerTools)
+			toolDecls := buildIdleToolDeclarations(append(providerTools, workTools...))
 			retention := stack.Compaction.EventRetentionSize
 			if retention <= 0 {
 				retention = defaultEventRetentionSize

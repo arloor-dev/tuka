@@ -37,6 +37,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
+	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -1324,6 +1325,11 @@ func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "引导内容不能为空且不能超过 64 KiB")
 		return
 	}
+	switch strings.Fields(message)[0] {
+	case "/plan", "/approve", "/keep":
+		writeError(w, 400, "invalid_work_command", "方案命令不能作为实时引导，请单独发送")
+		return
+	}
 	if !s.sessionRunning(userID, sessionID) {
 		writeError(w, http.StatusConflict, "not_running", "当前会话未在运行")
 		return
@@ -1696,6 +1702,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if existingSession != nil {
 		title = sessionSummary(existingSession).Title
 	}
+	runContext, workDelta, workErr := work.Begin(runContext, existingSession, message)
+	if workErr != nil {
+		writeError(w, 400, "invalid_work_command", workErr.Error())
+		return
+	}
 	initialState := map[string]any{
 		sessionTitleKey: title, sessionModelKey: selectedModel,
 		workspace.ProjectKey: projectID, workspace.RootsKey: roots,
@@ -1762,7 +1773,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	llm := modelRuntime.MainLLM
 	projection := s.projector()
 	var rejection adkbridge.SwitchRejection
+	if len(workDelta) > 0 {
+		options = append(options, runner.WithStateDelta(workDelta))
+	}
 	if isNew && !precreated {
+		maps.Copy(initialState, workDelta)
 		options = append(options, runner.WithStateDelta(initialState))
 	}
 	if llm != nil && llm.ContextEstimator != nil {
@@ -1777,6 +1792,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		budget := adkbridge.TurnBudget{Limits: catalog.limitsFor(modelRuntime, target), PreviousModel: old, PreviousLimits: catalog.limitsFor(modelRuntime, old), Rejection: &rejection}
 		if !isNew && (choice != previous || last != target) {
 			delta := choice.stateDelta()
+			maps.Copy(delta, workDelta)
 			delta[sessionModelKey] = selectedModel
 			delta["lastChatModel"] = target
 			if budget.Limits.HasInputBudget() && old != target {
@@ -1801,7 +1817,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 		runContext = llm.WithTurnBudget(runContext, budget)
 	} else if !isNew && choice != previous {
-		options = append(options, runner.WithStateDelta(choice.stateDelta()))
+		delta := choice.stateDelta()
+		maps.Copy(delta, workDelta)
+		options = append(options, runner.WithStateDelta(delta))
 	}
 	content := genai.NewContentFromText(message, genai.RoleUser)
 	content.Parts = append(content.Parts, imageParts...)

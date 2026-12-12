@@ -1139,7 +1139,7 @@ private fun SessionSourceBadge(label: String) {
     )
 }
 
-@OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun AgentChatContent(
     uiState: AgentUiState,
@@ -1822,6 +1822,44 @@ private fun AgentChatContent(
         val attachEnabled = usedAttachmentSlots < MAX_AGENT_ATTACHMENTS &&
             !uiState.conversationLoading &&
             !uiState.targetOfflineOrAuthError
+        val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
+        var showWork by remember(conversationKey) { mutableStateOf(false) }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            val reviewing = remember(uiState.events) {
+                uiState.events.asReversed().firstNotNullOfOrNull { event ->
+                    if (event.author != "user") null else when (event.parts.firstOrNull()?.text?.trim()?.substringBefore(' ')) {
+                        "/plan" -> true
+                        "/approve", "/keep" -> false
+                        else -> null
+                    }
+                } ?: false
+            }
+            val plan = reviewing || input.startsWith("/plan ")
+            TextButton(enabled = !reviewing, onClick = {
+                inputState.setTextAndPlaceCursorAtEnd(if (plan) input.drop(6).toString() else "/plan $input")
+            }) { Text(if (plan) "Plan" else "Auto") }
+            if (cards.isNotEmpty()) {
+                TextButton(onClick = { showWork = true }) { Text("工作产物 · ${cards.first().title}", maxLines = 1) }
+            }
+        }
+        if (showWork && cards.isNotEmpty()) {
+            ModalBottomSheet(onDismissRequest = { showWork = false }) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
+                    cards.forEach { card ->
+                        Text(card.title, color = Primary, modifier = Modifier.padding(vertical = 8.dp))
+                        MarkdownText(card.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
+                        card.approval?.let { command ->
+                            val ready = !uiState.running && input.isEmpty() && usedAttachmentSlots == 0 && uiState.pendingQuestion == null
+                            Row {
+                                Button(enabled = ready, onClick = { if (onSend(command)) showWork = false }) { Text("批准并执行") }
+                                TextButton(enabled = ready, onClick = { if (onSend(command.replaceFirst("/approve ", "/keep "))) showWork = false }) { Text("仅保留") }
+                            }
+                            Text("或在输入框提出修改意见")
+                        }
+                    }
+                }
+            }
+        }
         val composerBorderColor = if (composerFocused) Primary.copy(alpha = 0.72f) else Border
         val composerShadowColor = if (composerFocused) Primary.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.14f)
         val sendBrush = if (canSend) {

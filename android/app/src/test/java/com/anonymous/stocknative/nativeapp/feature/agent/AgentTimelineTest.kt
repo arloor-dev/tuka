@@ -13,6 +13,29 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentTimelineTest {
+    @Test
+    fun planReviewOnlyShowsActionOnLatestUnansweredRevision() {
+        val ticket = "/approve 12345678-1234-1234-1234-123456789012"
+        val events = (1..2).map { revision ->
+            AgentEvent(invocationId = "turn", parts = listOf(
+                AgentPart(type = "tool_call", name = "write_artifact", callId = "$revision", args = buildJsonObject {
+                    put("type", JsonPrimitive("implementation_plan"))
+                    put("content", JsonPrimitive("plan $revision"))
+                }),
+                AgentPart(type = "tool_result", name = "write_artifact", callId = "$revision", result = buildJsonObject {
+                    put("work_id", JsonPrimitive("work"))
+                    put("revision", JsonPrimitive(revision))
+                    put("approval", JsonPrimitive(ticket))
+                }),
+            ))
+        }
+        val cards = workCards(events, buildToolExecutionIndex(events))
+        assertEquals(listOf("plan 2", "plan 1"), cards.map { it.markdown })
+        assertEquals(listOf(ticket, null), cards.map { it.approval })
+        val confirmed = events + AgentEvent(author = "user", parts = listOf(AgentPart(type = "text", text = ticket)))
+        assertTrue(workCards(confirmed, buildToolExecutionIndex(confirmed)).all { it.approval == null })
+    }
+
 
     @Test
     fun countsInterruptedToolResultsAsStopped() {

@@ -443,6 +443,20 @@ impl SessionViewModel {
         total
     }
 
+    /// Replay the mode indicator. Authorization always belongs to the daemon.
+    pub fn reviewing_plan(&self) -> bool {
+        self.turns
+            .iter()
+            .rev()
+            .filter(|turn| turn.is_user())
+            .find_map(|turn| match turn.user_text.split_whitespace().next() {
+                Some("/plan") => Some(true),
+                Some("/approve" | "/keep") => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
     /// Counts total tool invocations across the session.
     pub fn tool_call_count(&self) -> usize {
         self.turns.iter().map(|t| t.tool_calls.len()).sum()
@@ -1323,6 +1337,25 @@ mod tests {
         assert_eq!(replay.turns.len(), live.turns.len());
         assert_eq!(replay.turns[1].raw_text(), live.turns[1].raw_text());
         assert_eq!(replay.turns[1].raw_thinking(), live.turns[1].raw_thinking());
+    }
+
+    #[test]
+    fn plan_review_follows_user_commands_only() {
+        let mut vm = SessionViewModel::new("review");
+        for (id, author, text, expected) in [
+            ("a", "user", "/plan task", true),
+            ("b", "assistant", "/approve ticket", true),
+            ("c", "user", "change the plan", true),
+            ("d", "user", "/keep ticket", false),
+            ("e", "user", "/planet", false),
+            ("f", "user", "/plan", true),
+            ("g", "user", "/approve current", false),
+        ] {
+            vm.apply_event(&make_event(
+                id, id, id, author, false, false, vec![text_part(text)],
+            ));
+            assert_eq!(vm.reviewing_plan(), expected, "{text}");
+        }
     }
 
     #[test]

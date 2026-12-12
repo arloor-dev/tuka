@@ -4912,3 +4912,20 @@
     box-shadow: none;
   }
 }
+
+.agent-work {
+  width: min(850px, 100%); margin-inline: auto; min-width: 0; padding: .45rem .8rem; font-size: .875rem;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: .85rem; margin-bottom: .4rem;
+}
+.agent-work summary { cursor: pointer; font-weight: 550; padding: .25rem; }
+.agent-work > summary { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.agent-work-list { max-height: 42dvh; overflow: auto; overflow-wrap: anywhere; line-height: 1.65; }
+.agent-work button, .agent-work a, .agent-plan-toggle {
+  cursor: pointer; padding: .3rem .55rem; margin-right: .35rem; font-size: .8rem;
+  background: color-mix(in srgb, currentColor 7%, transparent); border-radius: .6rem;
+}
+.agent-work button:disabled { opacity: .45; cursor: default; }
+.agent-plan-toggle[aria-pressed=true] { background: #16664e; color: white; }
+.agent-work-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); gap: .75rem; }
+.agent-work-compare pre { white-space: pre-wrap; overflow-wrap: anywhere; }
