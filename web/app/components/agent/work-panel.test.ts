@@ -79,7 +79,15 @@ test("work history keeps plan revisions and only the last successful list per ta
   assert.match(html, /agent-work-document/);
   assert.match(html, /待审阅/);
   assert.match(html, /历史版本/);
-  assert.equal(html.match(/<h1[^>]*>正文<\/h1>/g)?.length, 1);
+  assert.doesNotMatch(html, /<h1|批准并执行|服务端路径|与上一版对照/);
+  assert.match(html, /任务清单 1\/1/);
+  assert.equal(cards[0].active, false);
+  const exited: AgentEvent[] = [...events, {
+    id: "mode", author: "system", partial: false, parts: [{ type: "work_mode", status: "auto" }],
+  }];
+  const afterExit = workCards(buildToolExecutionIndex(exited), exited);
+  assert.equal(afterExit[1].status, "kept");
+  assert.equal(afterExit[1].approval, "");
   assert.doesNotMatch(html, /write_artifact|12345678-1234-1234-1234-123456789012/);
   function replayCommand(text: string) {
     const withCommand: AgentEvent[] = [...events, {

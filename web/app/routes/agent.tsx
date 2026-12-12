@@ -3738,7 +3738,8 @@ export default function AgentPage() {
   );
   const cards = useMemo(() => workCards(toolExecutions, events), [toolExecutions, events]);
   const reviewingPlan = planModeRequested;
-  const pendingPlan = reviewingPlan ? cards.find((card) => card.status === "pending") : undefined;
+  const latestPlan = cards.find(card => card.kind === "implementation_plan");
+  const pendingPlan = reviewingPlan && latestPlan?.status === "pending" ? latestPlan : undefined;
   const [switchingMode, setSwitchingMode] = useState(false);
   const exitPlan = async () => {
     const id = activeSessionId;
@@ -3758,15 +3759,16 @@ export default function AgentPage() {
     } finally { setSwitchingMode(false); }
   };
   const review = {
-    disabled: running || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length ||
+    disabled: switchingMode || input.startsWith("/plan ") || running || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length ||
       readingImages || readingFiles || conversationLoading || rollingBack,
-    hasDraft: !!input.trim(),
+    draft: input.trim(),
+    pending: pendingPlan,
     approve: (card: WorkCard) => {
-      if (card.ticket && !review.disabled) sendMessage(approvalCommand(card.ticket, input));
+      if (card === pendingPlan && card.ticket && !review.disabled) sendMessage(approvalCommand(card.ticket, input));
     },
     comment: (card: WorkCard, quote?: string) => {
       setInput(draft => {
-        const prefix = card.artifactId ? `/plan @artifact:${card.artifactId}:${card.revision} ` : "";
+        const prefix = card !== pendingPlan && card.artifactId ? `/plan @artifact:${card.artifactId}:${card.revision} ` : "";
         return prefix + (quote ? `关于「${quote}」，请修改：` : "") + draft.replace(/^\/plan (?:@artifact:\S+ )?/, "");
       });
       textareaRef.current?.focus();
@@ -4845,7 +4847,7 @@ export default function AgentPage() {
             }}
           >
             {cards.length > 0 && (
-              <WorkPanel key={activeSessionId} cards={cards} pending={pendingPlan} review={review} />
+              <WorkPanel key={activeSessionId} cards={cards} review={review} />
             )}
             {pendingQuestion &&
               pendingQuestion.sessionId === activeSessionId && (
@@ -5079,9 +5081,16 @@ export default function AgentPage() {
                 disabled={running || switchingMode || conversationLoading || rollingBack}
                 aria-pressed={reviewingPlan || input.startsWith("/plan ")}
                 onClick={() => {
-                  if (reviewingPlan) { void exitPlan(); return; }
-                  setInput(input.startsWith("/plan ") ? input.slice(6) : `/plan ${input}`);
+                  if (reviewingPlan && !input.startsWith("/plan ")) { void exitPlan(); return; }
+                  const next = input.startsWith("/plan ") ? input.replace(/^\/plan (?:@artifact:\S+ )?/, "") : `/plan ${input}`;
+                  setInput(next);
                   textareaRef.current?.focus();
+                  requestAnimationFrame(() => {
+                    const field = textareaRef.current;
+                    if (field?.value !== next) return;
+                    field.focus({ preventScroll: true });
+                    field.setSelectionRange(next.length, next.length);
+                  });
                 }}>{reviewingPlan || input.startsWith("/plan ") ? "Plan" : "Auto"}</button>
               <textarea
                 ref={textareaRef}
@@ -5097,7 +5106,7 @@ export default function AgentPage() {
                 autoFocus
                 aria-label="消息"
                 placeholder={
-                  pendingPlan ? "输入对当前方案的修改意见（发送后仅修订方案，不会修改代码），或点击上方「批准并执行」…" :
+                  pendingPlan ? "输入修改意见，或打开方案审阅并批准…" :
                   checkModelSupportsImages(composerModel)
                     ? !checkModelSupportsFiles(composerModel)
                       ? "输入消息，或添加图片"

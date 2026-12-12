@@ -4518,7 +4518,7 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
   documents,
   review,
 }: {
-  documents: Map<string, { card: WorkCard; previous?: WorkCard }>;
+  documents: Map<string, WorkCard>;
   review?: ReviewActions;
   block: Extract<TimelineBlock, { kind: "assistant" }>;
   onImageOpen: (images: ViewedImage[], initialIndex: number) => void;
@@ -4564,7 +4564,7 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
                   selectedSubagent={selectedSubagent}
                   onOpenSubagent={onOpenSubagent}
                 />}
-                {inline.map(({ document }) => <WorkDocument key={document.card.key} {...document} review={review} />)}
+                {inline.map(({ document }) => <WorkDocument key={document.key} card={document} review={review} />)}
               </Fragment>
             );
           }
@@ -4659,14 +4659,7 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
   );
   const documents = useMemo(() => {
     const all = cards ?? workCards(toolExecutions, events);
-    const next = new Map<string, WorkCard>();
-    const byLocation = new Map<string, { card: WorkCard; previous?: WorkCard }>();
-    for (const card of [...all].reverse()) {
-      if (card.kind === "todos") continue;
-      byLocation.set(card.location, { card, previous: next.get(card.group) });
-      next.set(card.group, card);
-    }
-    return byLocation;
+    return new Map(all.map(card => [card.location, card]));
   }, [cards, events, toolExecutions]);
   const lastBlock = blocks[blocks.length - 1];
   const attachTypingToLastAssistant =

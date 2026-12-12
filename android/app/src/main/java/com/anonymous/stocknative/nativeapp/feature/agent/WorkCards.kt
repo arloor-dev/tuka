@@ -1,25 +1,17 @@
 package com.anonymous.stocknative.nativeapp.feature.agent
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -72,10 +64,11 @@ internal data class WorkCard(
     val path: String = "",
     val unavailable: Boolean = false,
     val source: String = "",
+    val summary: String = "",
+    val active: Boolean = false,
+    val workId: String,
 ) {
     val approval: String? get() = ticket?.takeIf { status == WorkStatus.Pending }?.let { approvalCommand(it, "") }
-    val defaultExpanded: Boolean get() = status == WorkStatus.Pending ||
-        (kind == "walkthrough" && status == WorkStatus.Current)
 }
 
 private fun JsonObject.field(name: String) = (get(name) as? JsonPrimitive)?.content.orEmpty()
@@ -102,7 +95,12 @@ internal fun workCards(events: List<AgentEvent>, index: ToolExecutionIndex): Lis
             reviewing = true
             pendingTicket = it
         }
-        val command = (if (event.isUser) parseWorkCommand(event.text) else null) ?: return@mapIndexedNotNull null
+        val command = (when {
+            event.isUser -> parseWorkCommand(event.text)
+            event.author == "system" && event.parts.any { it.type == "work_mode" && it.status == "auto" } ->
+                WorkCommand(WorkCommandKind.Keep, "", "")
+            else -> null
+        }) ?: return@mapIndexedNotNull null
         when (command.kind) {
             WorkCommandKind.Plan -> reviewing = true
             WorkCommandKind.Approve -> {
@@ -112,7 +110,7 @@ internal fun workCards(events: List<AgentEvent>, index: ToolExecutionIndex): Lis
             WorkCommandKind.Keep -> {
                 if (!reviewing || (command.ticket != null && command.ticket != pendingTicket)) return@mapIndexedNotNull null
                 reviewing = false
-                lastKeep = eventIndex
+                if (event.isUser) lastKeep = eventIndex
             }
         }
         pendingTicket = null
@@ -130,7 +128,12 @@ internal fun workCards(events: List<AgentEvent>, index: ToolExecutionIndex): Lis
             val todos = (args["todos"] as? JsonArray)?.filterIsInstance<JsonObject>() ?: return@mapNotNull null
             if (!seen.add("$id:todos")) return@mapNotNull null
             val done = todos.count { it.field("status") == "completed" }
-            val active = todos.firstOrNull { it.field("status") == "in_progress" }?.field("content").orEmpty()
+            val current = todos.firstOrNull { it.field("status") == "in_progress" }
+                ?: todos.firstOrNull { it.field("status") == "blocked" }
+            val active = when (current?.field("status")) {
+                "blocked" -> "阻塞 · ${current.field("content")}"
+                else -> current?.field("content").orEmpty()
+            }
             val heading = "任务清单 $done/${todos.size}" + if (active.isBlank()) "" else " · $active"
             val body = todos.joinToString("\n\n") {
                 val mark = when (it.field("status")) {
@@ -140,9 +143,13 @@ internal fun workCards(events: List<AgentEvent>, index: ToolExecutionIndex): Lis
                     "cancelled" -> "取消"
                     else -> "○"
                 }
-                "$mark  ${it.field("content")} ${it.field("reason")}"
+                val reason = it.field("reason")
+                "$mark  ${it.field("content")}" + if (reason.isBlank()) "" else " · $reason"
             }
-            return@mapNotNull WorkCard("$id:todos:$revision", location, "todos", heading, heading, revision, body, WorkStatus.Current)
+            return@mapNotNull WorkCard("$id:todos:$revision", location, "todos", heading, heading, revision, body, WorkStatus.Current,
+                active = todos.any { it.field("status") != "completed" && it.field("status") != "cancelled" },
+                workId = id,
+            )
         }
         if (call.name != "write_artifact") return@mapNotNull null
         val kind = args.field("type")
@@ -167,13 +174,13 @@ internal fun workCards(events: List<AgentEvent>, index: ToolExecutionIndex): Lis
             artifactId.isNotBlank() && ticket != null && events.drop((execution.resultLocation ?: location).eventIndex + 1).any {
                 it.isUser && parseWorkCommand(it.text)?.let { cmd -> cmd.kind == WorkCommandKind.Approve && cmd.ticket == ticket } == true
             } -> WorkStatus.Approved
-            artifactId.isBlank() && close?.kind == WorkCommandKind.Plan -> WorkStatus.Historical
+            close?.kind == WorkCommandKind.Plan -> WorkStatus.Historical
             close?.kind == WorkCommandKind.Approve -> WorkStatus.Approved
             close?.kind == WorkCommandKind.Keep -> WorkStatus.Kept
             ticket != null -> WorkStatus.Pending
             else -> WorkStatus.Current
         }
-        WorkCard("$id:$kind:$revision", location, kind, title, "$label · $title", revision, args.field("content"), status, ticket, artifactId, saved.field("file_path"), saved.field("file_unavailable") == "true", saved.field("source"))
+        WorkCard("$id:$kind:$revision", location, kind, title, "$label · $title", revision, args.field("content"), status, ticket, artifactId, saved.field("file_path"), saved.field("file_unavailable") == "true", saved.field("source"), args.field("summary"), workId = id)
     }
 }
 
@@ -190,60 +197,83 @@ internal fun WorkBadge(label: String, emphasized: Boolean = false) {
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun WorkReviewButtons(
-    enabled: Boolean,
-    hasDraft: Boolean,
-    approve: () -> Unit,
-    secondaryLabel: String,
-    secondaryAction: () -> Unit,
-) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Button(enabled = enabled, onClick = approve) { Text(if (hasDraft) "附注并批准" else "批准并执行") }
-        TextButton(onClick = secondaryAction) { Text(secondaryLabel) }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun WorkDocument(
-    card: WorkCard,
-    onOpen: (() -> Unit)?,
-    initiallyExpanded: Boolean = card.defaultExpanded,
-    body: @Composable () -> Unit,
-    actions: @Composable () -> Unit,
-) {
-    var expanded by rememberSaveable(card.key, initiallyExpanded) { mutableStateOf(initiallyExpanded) }
+internal fun WorkDocument(card: WorkCard, onOpen: () -> Unit) {
     Surface(
+        onClick = onOpen,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(card.heading, style = MaterialTheme.typography.titleSmall)
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text(card.heading, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text("  ›", style = MaterialTheme.typography.titleLarge)
+            }
             if (card.kind != "todos") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    WorkBadge("v${card.revision}")
-                    if (card.source.isNotBlank()) WorkBadge("导入自 ${card.source}")
-                    WorkBadge(card.status.label, card.status == WorkStatus.Pending || card.status == WorkStatus.Approved)
+                if (card.summary.isNotBlank()) Text(card.summary, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium)
+                WorkBadge("v${card.revision} · ${card.status.label}", card.status == WorkStatus.Pending)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun WorkReader(
+    card: WorkCard,
+    canReview: Boolean,
+    enabled: Boolean,
+    draft: String,
+    close: () -> Unit,
+    approve: () -> Unit,
+    revise: () -> Unit,
+    body: @Composable () -> Unit,
+) {
+    // Bound the reader by the host's usable area, not the floating window's display height.
+    val host = androidx.compose.ui.platform.LocalView.current
+    val height = with(androidx.compose.ui.platform.LocalDensity.current) {
+        val frame = android.graphics.Rect()
+        host.getWindowVisibleDisplayFrame(frame)
+        frame.height().toDp()
+    }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxWidth().height(height)) {
+            Column(Modifier.safeDrawingPadding()) {
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text(if (card.kind == "todos") "任务清单" else "v${card.revision} · ${card.status.label}",
+                        Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = close) { Text("关闭") }
+                }
+                HorizontalDivider()
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(card.heading, style = MaterialTheme.typography.titleLarge)
+                    if (card.source.isNotBlank()) WorkBadge("已导入")
+                    if (card.unavailable) Text("文件不可用")
+                    if (card.kind == "todos") Text(card.markdown) else body()
+                    if (card.path.isNotBlank()) {
+                        val context = androidx.compose.ui.platform.LocalContext.current
+                        TextButton(onClick = {
+                            context.getSystemService(android.content.ClipboardManager::class.java)
+                                ?.setPrimaryClip(android.content.ClipData.newPlainText("Tuka", card.path))
+                            android.widget.Toast.makeText(context, "已复制服务端路径，请在同一目标使用", android.widget.Toast.LENGTH_SHORT).show()
+                        }) { Text("复制服务端路径") }
+                    }
+                }
+                if (canReview) {
+                    HorizontalDivider()
+                    if (draft.isNotBlank()) Text("执行附注：$draft", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        TextButton(onClick = revise) { Text("提出修改") }
+                        Button(enabled = enabled, onClick = approve) { Text(if (draft.isBlank()) "批准并执行" else "附注并批准") }
+                    }
+                } else if (card.kind == "implementation_plan" && card.artifactId.isNotBlank() && !card.unavailable) {
+                    TextButton(onClick = revise, modifier = Modifier.fillMaxWidth()) { Text("基于此版修订") }
                 }
             }
-            FlowRow {
-                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "折叠" else "展开") }
-                if (card.unavailable) Text("文件不可用")
-                if (card.path.isNotBlank()) {
-                    val context = androidx.compose.ui.platform.LocalContext.current
-                    TextButton(onClick = {
-                        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Tuka", card.path))
-                        android.widget.Toast.makeText(context, "已复制服务端路径，请在同一目标使用", android.widget.Toast.LENGTH_SHORT).show()
-                    }) { Text("复制服务端路径") }
-                }
-                if (onOpen != null) TextButton(onClick = onOpen) { Text("弹窗细看") }
-            }
-            if (expanded) body()
-            actions()
         }
     }
 }

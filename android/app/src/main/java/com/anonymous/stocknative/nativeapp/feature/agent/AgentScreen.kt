@@ -1236,38 +1236,36 @@ private fun AgentChatContent(
         buildToolExecutionIndex(uiState.events)
     }
     val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
-    val documents = remember(cards) { cards.filter { it.kind != "todos" }.associateBy { it.location } }
-    val pendingPlan = cards.firstOrNull { it.status == WorkStatus.Pending }
+    val documents = remember(cards) { cards.associateBy { it.location } }
+    val pendingPlan = cards.firstOrNull { it.kind == "implementation_plan" }?.takeIf { it.status == WorkStatus.Pending }
     val latestTodos = cards.firstOrNull { it.kind == "todos" }
-    var workSheetKey by remember(conversationKey) { mutableStateOf<String?>(null) }
-    var focusAfterWorkSheet by remember(conversationKey) { mutableStateOf(false) }
+        ?.takeIf { it.active && it.workId == cards.firstOrNull()?.workId }
+    var readerKey by remember(conversationKey) { mutableStateOf<String?>(null) }
+    var focusAfterReader by remember(conversationKey) { mutableStateOf(false) }
     val usedAttachmentSlots = uiState.pendingImages.size + uiState.pendingFiles.size + uiState.imageUploadsInProgress
     val reviewEnabled = !uiState.running && usedAttachmentSlots == 0 && uiState.pendingQuestion == null &&
         !uiState.conversationLoading && !uiState.targetOfflineOrAuthError
     val approvePlan: (WorkCard) -> Unit = { card ->
         val ticket = card.ticket
-        if (reviewEnabled && ticket != null && onSend(approvalCommand(ticket, inputState.text.toString()))) {
+        if (reviewEnabled && card == pendingPlan && ticket != null && onSend(approvalCommand(ticket, inputState.text.toString()))) {
             inputState.clearText()
-            workSheetKey = null
+            readerKey = null
         }
     }
     val revisePlan: (WorkCard) -> Unit = { card ->
-        if (card.artifactId.isNotEmpty()) {
+        if (card != pendingPlan && card.artifactId.isNotEmpty()) {
             val draft = inputState.text.toString().replaceFirst(Regex("^/plan (?:@artifact:[^ ]+ )?"), "")
             inputState.setTextAndPlaceCursorAtEnd("/plan @artifact:${card.artifactId}:${card.revision} $draft")
         }
-        if (workSheetKey != null) {
-            workSheetKey = null
-            focusAfterWorkSheet = true
-        } else {
-            composerFocus.requestFocus()
-        }
+        readerKey = null
+        focusAfterReader = true
     }
-    LaunchedEffect(workSheetKey, focusAfterWorkSheet) {
-        if (workSheetKey == null && focusAfterWorkSheet) {
+    LaunchedEffect(readerKey, focusAfterReader) {
+        if (readerKey == null && focusAfterReader) {
             withFrameNanos { }
             composerFocus.requestFocus()
-            focusAfterWorkSheet = false
+            keyboardController?.show()
+            focusAfterReader = false
         }
     }
     val timelineItems = remember(uiState.events, toolExecutions, uiState.running) {
@@ -1677,20 +1675,7 @@ private fun AgentChatContent(
                                             )
                                             inline.forEach { card ->
                                                 key(card.key) {
-                                                    WorkDocument(
-                                                        card = card,
-                                                        onOpen = { workSheetKey = card.key },
-                                                        body = {
-                                                            MarkdownText(card.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
-                                                        },
-                                                        actions = {
-                                                            if (card.status == WorkStatus.Pending) {
-                                                                WorkReviewButtons(reviewEnabled, input.isNotBlank(), { approvePlan(card) }, "提出修改", { revisePlan(card) })
-                                    } else if (card.kind == "implementation_plan" && card.artifactId.isNotBlank() && !card.unavailable) {
-                                        TextButton(onClick = { revisePlan(card) }) { Text("基于此版修订") }
-                                                            }
-                                                        },
-                                                    )
+                                                    WorkDocument(card) { readerKey = card.key }
                                                 }
                                             }
                                             if (regular.isEmpty()) {
@@ -1891,76 +1876,46 @@ private fun AgentChatContent(
         val attachEnabled = usedAttachmentSlots < MAX_AGENT_ATTACHMENTS &&
             !uiState.conversationLoading &&
             !uiState.targetOfflineOrAuthError
-        val planModeRequested = remember(uiState.events) {
+        val reviewing = remember(uiState.events) {
             uiState.events.asReversed().firstNotNullOfOrNull { event ->
                 if (event.author == "system") event.parts.firstOrNull { it.type == "work_mode" }?.let { it.status == "plan" }
                 else if (event.isUser) parseWorkCommand(event.text)?.let { it.kind == WorkCommandKind.Plan } else null
             } == true
         }
-        val reviewing = planModeRequested
-        if (reviewing && pendingPlan != null) {
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = 10.dp)
-                    .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    "待审方案 · ${pendingPlan.title} v${pendingPlan.revision}",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                WorkReviewButtons(
-                    reviewEnabled, input.isNotBlank(), { approvePlan(pendingPlan) }, "查看方案",
-                    { workSheetKey = pendingPlan.key },
-                )
-            }
-        }
         Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             val plan = reviewing || input.startsWith("/plan ")
             TextButton(enabled = !uiState.running && !uiState.conversationLoading, onClick = {
-                if (reviewing) onExitPlan(pendingPlan?.ticket.orEmpty()) {
-                    Toast.makeText(context, "切换模式失败，请刷新会话或升级服务端", Toast.LENGTH_SHORT).show()
-                } else inputState.setTextAndPlaceCursorAtEnd(if (plan) input.drop(6).toString() else "/plan $input")
+                if (reviewing && !input.startsWith("/plan ")) {
+                    onExitPlan(pendingPlan?.ticket.orEmpty()) {
+                        Toast.makeText(context, "切换模式失败，请刷新会话或升级服务端", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    val next = if (plan) input.toString().replaceFirst(Regex("^/plan (?:@artifact:[^ ]+ )?"), "") else "/plan $input"
+                    inputState.setTextAndPlaceCursorAtEnd(next)
+                    composerFocus.requestFocus()
+                    keyboardController?.show()
+                }
             }) { Text(if (plan) "Plan" else "Auto") }
-            val summaryCard = latestTodos ?: cards.firstOrNull()
-            if (summaryCard != null) {
-                TextButton(modifier = Modifier.weight(1f, fill = false), onClick = { workSheetKey = summaryCard.key }) {
-                    Text(latestTodos?.heading ?: "工作产物", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val shortcut = pendingPlan?.takeIf { reviewing } ?: latestTodos
+            if (shortcut != null) {
+                TextButton(modifier = Modifier.weight(1f, fill = false), onClick = { readerKey = shortcut.key }) {
+                    val label = if (shortcut.kind == "todos") shortcut.heading else "审阅 v${shortcut.revision} · ${shortcut.title}"
+                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
-        val selectedWork = cards.firstOrNull { it.key == workSheetKey }
-        if (selectedWork != null) {
-            ModalBottomSheet(onDismissRequest = { workSheetKey = null }) {
-                Column(
-                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val versions = listOf(selectedWork) + cards.filter {
-                        it.key != selectedWork.key && (it.kind != "todos" || it == latestTodos)
-                    }
-                    versions.forEach { card ->
-                        key(card.key) {
-                            WorkDocument(
-                                card = card,
-                                onOpen = null,
-                                initiallyExpanded = card == selectedWork,
-                                body = {
-                                    MarkdownText(card.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
-                                },
-                                actions = {
-                                    if (card.status == WorkStatus.Pending) {
-                                        WorkReviewButtons(reviewEnabled, input.isNotBlank(), { approvePlan(card) }, "提出修改", { revisePlan(card) })
-                                    } else if (card.kind == "implementation_plan" && card.artifactId.isNotBlank() && !card.unavailable) {
-                                        TextButton(onClick = { revisePlan(card) }) { Text("基于此版修订") }
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
+        val selectedWork = cards.firstOrNull { it.key == readerKey }
+        if (selectedWork != null) key(selectedWork.key) {
+            WorkReader(
+                card = selectedWork,
+                canReview = reviewing && selectedWork == pendingPlan,
+                enabled = reviewEnabled && !rollbackBusy && !input.startsWith("/plan "),
+                draft = input.toString().trim(),
+                close = { readerKey = null },
+                approve = { approvePlan(selectedWork) },
+                revise = { revisePlan(selectedWork) },
+            ) {
+                MarkdownText(selectedWork.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
             }
         }
         val composerBorderColor = if (composerFocused) Primary.copy(alpha = 0.72f) else Border
@@ -2051,7 +2006,7 @@ private fun AgentChatContent(
                         if (input.isEmpty()) {
                             Text(
                                 text = when {
-                                    reviewing && pendingPlan != null -> "输入修改意见（仅修订方案，不修改代码），或点击上方批准执行…"
+                                    reviewing && pendingPlan != null -> "输入修改意见，或打开方案审阅并批准…"
                                     supportsFiles -> "输入消息，或添加附件"
                                     supportsImages -> "输入消息，或添加图片"
                                     else -> "输入消息"

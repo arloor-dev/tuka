@@ -38,12 +38,12 @@ class AgentTimelineTest {
         assertEquals(listOf(ticket, null), cards.map { it.approval })
         assertEquals(listOf(WorkStatus.Pending, WorkStatus.Historical), cards.map { it.status })
 
-        val todos = AgentEvent(invocationId = "turn", parts = listOf(
+        fun checklist(status: String) = AgentEvent(invocationId = "turn", parts = listOf(
             AgentPart(type = "tool_call", name = "update_todos", callId = "todos", args = buildJsonObject {
                 put("todos", buildJsonArray {
                     add(buildJsonObject {
                         put("content", JsonPrimitive("验证"))
-                        put("status", JsonPrimitive("pending"))
+                        put("status", JsonPrimitive(status))
                     })
                 })
             }),
@@ -52,6 +52,18 @@ class AgentTimelineTest {
                 put("revision", JsonPrimitive(1))
             }),
         ))
+        for (status in listOf("completed", "cancelled", "blocked")) {
+            val history = listOf(checklist(status))
+            val card = workCards(history, buildToolExecutionIndex(history)).single()
+            assertEquals(status == "blocked", card.active)
+            assertEquals(status == "completed", card.heading.contains("1/1"))
+        }
+        val todos = checklist("pending")
+        val exited = events + todos + AgentEvent(author = "system", parts = listOf(AgentPart(type = "work_mode", status = "auto")))
+        val afterExit = workCards(exited, buildToolExecutionIndex(exited))
+        assertTrue(afterExit.first().active)
+        assertEquals(WorkStatus.Kept, afterExit[1].status)
+        assertNull(afterExit[1].approval)
         fun replayCommand(text: String): List<WorkCard> {
             val updated = events + todos + AgentEvent(author = "user", parts = listOf(AgentPart(type = "text", text = text)))
             return workCards(updated, buildToolExecutionIndex(updated))
