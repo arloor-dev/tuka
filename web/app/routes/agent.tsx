@@ -1,4 +1,4 @@
-import { WorkPanel } from "~/components/agent/work-panel";
+import { approvalCommand, parseWorkCommand, WorkPanel, workCards } from "~/components/agent/work-panel";
 import {
   isValidElement,
   memo,
@@ -2181,12 +2181,13 @@ export default function AgentPage() {
   const filteredSessions = sessions;
 
   const lastUserIndex = useMemo(() => lastUserEventIndex(events), [events]);
-  const reviewingPlan = useMemo(() => {
+  const planModeRequested = useMemo(() => {
     for (let i = events.length - 1; i >= 0; i--) {
       const event = events[i];
       if (event.author !== "user") continue;
       const text = event.parts.find(p => p.type === "text")?.text?.trim() ?? "";
-      if (/^\/(plan|approve|keep)(?:\s|$)/.test(text)) return text.startsWith("/plan");
+      const command = parseWorkCommand(text);
+      if (command) return command.kind === "plan";
     }
     return false;
   }, [events]);
@@ -3594,7 +3595,7 @@ export default function AgentPage() {
   }, [cancelQueuedMessageEdit, editingQueuedMessageId, queuedMessages]);
 
   const sendMessage = useCallback(
-    (rawMessage: string) => {
+    (rawMessage: string, preserveDraft = false) => {
       const message = rawMessage.trim();
       if (rollbackBusyRef.current) return;
       const images = pendingImages;
@@ -3664,8 +3665,10 @@ export default function AgentPage() {
         return;
       }
 
-      composerHistoryRef.current = null;
-      setInput("");
+      if (!preserveDraft) {
+        composerHistoryRef.current = null;
+        setInput("");
+      }
       setPendingImages([]);
       setPendingFiles([]);
       setImageError(null);
@@ -3723,6 +3726,24 @@ export default function AgentPage() {
       updateConversationView,
     ]
   );
+  const cards = useMemo(() => workCards(toolExecutions, events), [toolExecutions, events]);
+  const pendingPlan = cards.find((card) => card.status === "pending");
+  const reviewingPlan = !!pendingPlan || planModeRequested;
+  const review = {
+    disabled: running || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length ||
+      readingImages || readingFiles || conversationLoading || rollingBack,
+    hasDraft: !!input.trim(),
+    approve: () => {
+      if (pendingPlan && !review.disabled) sendMessage(approvalCommand(pendingPlan.ticket, input));
+    },
+    keep: () => {
+      if (pendingPlan && !review.disabled) sendMessage(`/keep ${pendingPlan.ticket}`, true);
+    },
+    comment: (quote?: string) => {
+      if (quote) setInput((draft) => `关于「${quote}」，请修改：${draft ? ` ${draft}` : ""}`);
+      textareaRef.current?.focus();
+    },
+  };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -4743,6 +4764,8 @@ export default function AgentPage() {
                 <AgentConversationTimeline
                   events={events}
                   toolExecutions={toolExecutions}
+                  cards={cards}
+                  review={review}
                   lastUserIndex={lastUserIndex}
                   onRollback={
                     !rollingBack && !conversationLoading
@@ -4793,9 +4816,9 @@ export default function AgentPage() {
               textareaRef.current?.focus();
             }}
           >
-            <WorkPanel key={activeSessionId} index={toolExecutions} events={events} send={sendMessage}
-              comment={text => { setInput(text); textareaRef.current?.focus(); }}
-              disabled={running || !!input || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length || conversationLoading} />
+            {cards.length > 0 && (
+              <WorkPanel key={activeSessionId} cards={cards} pending={pendingPlan} review={review} />
+            )}
             {pendingQuestion &&
               pendingQuestion.sessionId === activeSessionId && (
                 <AskUserCard
@@ -5045,6 +5068,7 @@ export default function AgentPage() {
                 autoFocus
                 aria-label="消息"
                 placeholder={
+                  pendingPlan ? "输入对当前方案的修改意见（发送后仅修订方案，不会修改代码），或点击上方「批准并执行」…" :
                   checkModelSupportsImages(composerModel)
                     ? !checkModelSupportsFiles(composerModel)
                       ? "输入消息，或添加图片"

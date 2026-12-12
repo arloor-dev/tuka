@@ -1,206 +1,582 @@
 use super::*;
 use crate::markdown::incremental::IncrementalMarkdownDoc;
+use crate::state::session_vm::{ArtifactStatus, WorkArtifacts, WorkDocument, todo_progress};
 use crate::ui::markdown_view::render_markdown_doc;
+use std::cell::RefCell;
 
 #[derive(Default)]
 pub(super) struct WorkPanel {
-    open: bool,
-    selected: Option<(String, IncrementalMarkdownDoc)>,
+    todos_open: bool,
+    selected: Option<String>,
+    expanded: HashMap<String, bool>,
+    markdown: RefCell<HashMap<String, IncrementalMarkdownDoc>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum WorkAction {
+    Approve,
+    Keep,
+    Revise,
+    Copy,
+    Inspect,
+    Select,
+    Toggle(bool),
+}
+
+pub(crate) type OnWorkAction = Rc<dyn Fn(WorkAction, &str, &mut Window, &mut App)>;
+
+const TODOS_KEY: &str = "todos";
+
 impl TukaApp {
-    pub(super) fn work_panel(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        // Reverse chronological order. Keep document revisions, but never
-        // render intermediate snapshots of the same checklist.
-        if !self.work.open
-            && !self.current_vm.turns.iter().any(|t| {
-                t.tool_calls
-                    .iter()
-                    .any(|c| matches!(c.name.as_str(), "write_artifact" | "update_todos"))
-            })
-        {
-            return None;
-        }
-        let mut seen = HashSet::new();
-        let mut cards = v_flex()
-            .id("work-cards")
-            .max_h(px(300.))
-            .overflow_y_scroll()
-            .gap_2();
-        let mut title = None;
-        let mut reviewed = false;
-        for turn in self.current_vm.turns.iter().rev() {
-            if turn.is_user()
-                && matches!(
-                    turn.user_text.split_whitespace().next(),
-                    Some("/plan" | "/keep" | "/approve")
-                )
-            {
-                reviewed = true;
-            }
-            for tc in turn.tool_calls.iter().rev() {
-                if !matches!(tc.name.as_str(), "write_artifact" | "update_todos") {
-                    continue;
+    fn can_review_work(&self) -> bool {
+        let sid = &self.current_vm.session_id;
+        !sid.is_empty()
+            && !self.session_loading
+            && !self.current_vm.running
+            && !self.running_sessions.contains(sid)
+            && !self.pending_questions.contains_key(sid)
+            && self.uploading_attachments == 0
+            && !self.models_loading
+            && self.models_error.is_none()
+            && !self.models.is_empty()
+    }
+
+    pub(super) fn handle_work_action(
+        &mut self,
+        action: WorkAction,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let artifacts = self.current_vm.work_artifacts();
+        let doc = artifacts.documents.iter().find(|doc| doc.key == key);
+        match action {
+            WorkAction::Inspect | WorkAction::Select => {
+                if doc.is_none() && (key != TODOS_KEY || artifacts.todos.is_none()) {
+                    return;
                 }
-                let (Some(args), Some(result)) = (&tc.args, &tc.result) else {
-                    continue;
+                self.work.selected = Some(key.to_owned());
+                if matches!(action, WorkAction::Inspect) {
+                    self.selected_agent = None;
+                    self.inspector_tab = InspectorTab::Artifacts;
+                    self.open_inspector_responsive();
+                }
+            }
+            WorkAction::Copy => {
+                let Some(doc) = doc else { return };
+                cx.write_to_clipboard(ClipboardItem::new_string(doc.markdown.to_owned()));
+                self.set_banner("已复制 Markdown", false, cx);
+            }
+            WorkAction::Toggle(expanded) => {
+                self.follow_output = false;
+                self.work.expanded.insert(key.to_owned(), expanded);
+            }
+            WorkAction::Revise | WorkAction::Approve | WorkAction::Keep => {
+                let Some(doc) = doc.filter(|doc| doc.status == ArtifactStatus::Pending) else {
+                    return;
                 };
-                let Some(id) = result["work_id"].as_str() else {
-                    continue;
-                };
-                let rev = result["revision"].as_u64().unwrap_or_default();
-                let kind = args["type"].as_str().unwrap_or("todos");
-                let latest = seen.insert((id, kind));
-                let key = format!("{id}:{kind}:{rev}");
-                let mut card = v_flex().gap_1().w_full().min_w_0();
-                if tc.name == "update_todos" {
-                    if !latest {
-                        continue;
-                    }
-                    let Some(items) = args["todos"].as_array() else {
-                        continue;
-                    };
-                    let done = items.iter().filter(|i| i["status"] == "completed").count();
-                    let active = items
-                        .iter()
-                        .find(|i| i["status"] == "in_progress")
-                        .and_then(|i| i["content"].as_str())
-                        .unwrap_or("");
-                    let label = format!("任务清单 {done}/{}  {}", items.len(), active);
-                    title.get_or_insert_with(|| label.clone());
-                    if !self.work.open {
-                        break;
-                    }
-                    card = card.child(label);
-                    for item in items {
-                        let mark = match item["status"].as_str() {
-                            Some("completed") => "✓",
-                            Some("in_progress") => "◉",
-                            Some("blocked") => "阻塞",
-                            Some("cancelled") => "取消",
-                            _ => "○",
-                        };
-                        let reason = item["reason"].as_str().unwrap_or("");
-                        card = card.child(format!(
-                            "{mark}  {}  {reason}",
-                            item["content"].as_str().unwrap_or("")
-                        ));
-                    }
+                if matches!(action, WorkAction::Revise) {
+                    self.follow_output = true;
+                    self.timeline_scroll.scroll_to_bottom();
+                    self.composer_input.focus_handle(cx).focus(window, cx);
                 } else {
-                    let name = if kind == "walkthrough" {
-                        "完工说明"
-                    } else {
-                        "实施方案"
-                    };
-                    let label = format!("{name} · {} v{rev}", args["title"].as_str().unwrap_or(""));
-                    title.get_or_insert_with(|| label.clone());
-                    if !self.work.open {
-                        break;
+                    if !self.can_review_work() {
+                        return;
                     }
-                    let inv = tc.invocation_id.clone();
-                    let call = tc.call_id.clone();
-                    let select = key.clone();
-                    card = card.child(
-                        Button::new(named_id(key.clone()))
-                            .small()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.work.selected = if this
-                                    .work
-                                    .selected
-                                    .as_ref()
-                                    .is_some_and(|(k, _)| k == &select)
-                                {
-                                    None
-                                } else {
-                                    this.current_vm
-                                        .turns
-                                        .iter()
-                                        .flat_map(|t| &t.tool_calls)
-                                        .find(|t| t.invocation_id == inv && t.call_id == call)
-                                        .and_then(|t| t.args.as_ref()?["content"].as_str())
-                                        .map(|text| {
-                                            (
-                                                select.clone(),
-                                                IncrementalMarkdownDoc::from_complete(text),
-                                            )
-                                        })
-                                };
-                                cx.notify();
-                            })),
-                    );
-                    if let Some((_, doc)) = self.work.selected.as_ref().filter(|(k, _)| k == &key) {
-                        card = card.child(render_markdown_doc(
-                            &key,
-                            doc,
-                            &self.settings.workspace_dir,
-                            &self.api,
-                            None,
-                            cx,
-                        ));
-                        if let Some(cmd) = result["approval"]
-                            .as_str()
-                            .filter(|s| s.starts_with("/approve ") && latest && !reviewed)
-                        {
-                            let mut row = h_flex().gap_2();
-                            let keep = cmd.replacen("/approve ", "/keep ", 1);
-                            for (text, command) in [("批准并执行", cmd), ("仅保留", keep.as_str())]
-                            {
-                                let command = command.to_string();
-                                row = row.child(
-                                    Button::new(named_id(format!("{key}:{text}")))
-                                        .small()
-                                        .label(text)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if this.current_vm.running
-                                                || !this.composer_input.read(cx).value().is_empty()
-                                                || !this.pending_attachments.is_empty()
-                                                || this.uploading_attachments > 0
-                                            {
-                                                this.set_banner(
-                                                    "请等待当前任务完成并清空草稿后再审阅",
-                                                    false,
-                                                    cx,
-                                                );
-                                                return;
-                                            }
-                                            this.composer_input.update(cx, |s, cx| {
-                                                s.set_value(command.clone(), window, cx)
-                                            });
-                                            this.send_current_message(window, cx);
-                                        })),
-                                );
-                            }
-                            card = card.child(row).child("或直接回复修改意见");
+                    let Some(ticket) = doc.ticket else { return };
+                    let approve = matches!(action, WorkAction::Approve);
+                    let (message, has_note) = if approve {
+                        let draft = self.composer_input.read(cx).value();
+                        let note = draft.trim();
+                        if note.is_empty() {
+                            (format!("/approve {ticket}"), false)
+                        } else {
+                            (format!("/approve {ticket} {note}"), true)
                         }
+                    } else {
+                        (format!("/keep {ticket}"), false)
+                    };
+                    if has_note {
+                        self.composer_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
                     }
+                    self.dispatch_message_with_attachments(message, Vec::new(), Vec::new(), cx);
                 }
-                cards = cards.child(card);
-            }
-            if !self.work.open && title.is_some() {
-                break;
             }
         }
-        let title = title?;
-        let mut panel = v_flex().w_full().gap_1().text_sm();
+        cx.notify();
+    }
+
+    fn work_review_actions(
+        &self,
+        scope: &str,
+        key: &str,
+        on_action: &OnWorkAction,
+        cx: &App,
+    ) -> impl IntoElement {
+        let has_note = !self.composer_input.read(cx).value().trim().is_empty();
+        let disabled = !self.can_review_work();
+        h_flex()
+            .flex_wrap()
+            .gap_1p5()
+            .child(
+                work_button(
+                    scope,
+                    key,
+                    "approve",
+                    if has_note {
+                        "附注并批准"
+                    } else {
+                        "批准并执行"
+                    },
+                    WorkAction::Approve,
+                    on_action,
+                )
+                .primary()
+                .disabled(disabled),
+            )
+            .child(
+                work_button(
+                    scope,
+                    key,
+                    "revise",
+                    "提出修改",
+                    WorkAction::Revise,
+                    on_action,
+                )
+                .secondary(),
+            )
+            .child(
+                work_button(scope, key, "keep", "仅保留", WorkAction::Keep, on_action)
+                    .ghost()
+                    .disabled(disabled),
+            )
+    }
+
+    pub(super) fn plan_review_bar(
+        &self,
+        doc: &WorkDocument<'_>,
+        on_action: &OnWorkAction,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        v_flex()
+            .id("plan-review-bar")
+            .accessibility_id("tuka.chat.plan_review")
+            .role(Role::Region)
+            .aria_label("待审方案")
+            .w_full()
+            .gap_1p5()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().primary.opacity(0.3))
+            .bg(cx.theme().primary.opacity(0.07))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_medium()
+                            .child(format!("待审方案 · {} v{}", doc.title, doc.revision)),
+                    )
+                    .child(
+                        work_button(
+                            "review",
+                            &doc.key,
+                            "inspect",
+                            "侧栏对照",
+                            WorkAction::Inspect,
+                            on_action,
+                        )
+                        .ghost(),
+                    ),
+            )
+            .child(self.work_review_actions("review", &doc.key, on_action, cx))
+            .into_any_element()
+    }
+
+    pub(super) fn composer_todos(
+        &self,
+        items: &[serde_json::Value],
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let (done, total) = todo_progress(items);
+        let current = items
+            .iter()
+            .find(|item| item["status"] == "in_progress")
+            .and_then(|item| item["content"].as_str());
+        let label = format!("任务清单 {done}/{total}");
+        let arrow = if self.work.todos_open { "▴" } else { "▾" };
+        let summary = current.map_or_else(
+            || format!("{label} {arrow}"),
+            |task| format!("{label} · {task} {arrow}"),
+        );
+        v_flex()
+            .gap_1()
+            .w_full()
+            .child(
+                Button::new("work-todos-toggle")
+                    .accessibility_id("tuka.chat.todos.toggle")
+                    .accessibility_label(summary.clone())
+                    .aria_expanded(self.work.todos_open)
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .child(div().min_w_0().truncate().child(summary))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.work.todos_open = !this.work.todos_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.work.todos_open, |panel| {
+                panel.child(
+                    div()
+                        .id("composer-todos-list")
+                        .max_h(px(170.))
+                        .overflow_y_scroll()
+                        .child(render_todos(items, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn render_inline_work_document(
+        &self,
+        doc: &WorkDocument<'_>,
+        on_action: &OnWorkAction,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let expanded = self.work.expanded.get(&doc.key).copied().unwrap_or(
+            doc.status == ArtifactStatus::Pending
+                || (!doc.is_plan() && doc.status == ArtifactStatus::Current),
+        );
+        let scope = "timeline";
+        v_flex()
+            .id(named_id(format!("artifact:{}", doc.key)))
+            .role(Role::Article)
+            .aria_label(format!("{} · {}", doc.kind_label(), doc.title))
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary.opacity(0.25))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .child(document_heading(scope, doc, cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .ml_auto()
+                            .child(
+                                work_button(
+                                    scope,
+                                    &doc.key,
+                                    "toggle",
+                                    if expanded { "折叠" } else { "展开" },
+                                    WorkAction::Toggle(!expanded),
+                                    on_action,
+                                )
+                                .ghost()
+                                .aria_expanded(expanded),
+                            )
+                            .child(
+                                work_button(
+                                    scope,
+                                    &doc.key,
+                                    "copy",
+                                    "复制 Markdown",
+                                    WorkAction::Copy,
+                                    on_action,
+                                )
+                                .ghost(),
+                            )
+                            .child(
+                                work_button(
+                                    scope,
+                                    &doc.key,
+                                    "inspect",
+                                    "侧栏对照",
+                                    WorkAction::Inspect,
+                                    on_action,
+                                )
+                                .ghost(),
+                            ),
+                    ),
+            )
+            .when(expanded, |card| {
+                card.child(self.render_work_markdown(scope, doc, cx))
+            })
+            .when(doc.status == ArtifactStatus::Pending, |card| {
+                card.child(self.work_review_actions(scope, &doc.key, on_action, cx))
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn render_artifacts_tab(
+        &self,
+        artifacts: &WorkArtifacts<'_>,
+        on_action: &OnWorkAction,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        if artifacts.documents.is_empty() && artifacts.todos.is_none() {
+            return div().p_4().text_sm().text_color(cx.theme().muted_foreground)
+                .child("当前会话还没有产物。Plan 模式或复杂任务生成的实施方案、任务清单和完工说明会显示在这里。")
+                .into_any_element();
+        }
+        let selected = self.work.selected.as_deref();
+        let doc = if selected == Some(TODOS_KEY) && artifacts.todos.is_some() {
+            None
+        } else {
+            artifacts
+                .documents
+                .iter()
+                .find(|doc| Some(doc.key.as_str()) == selected)
+                .or_else(|| artifacts.pending())
+                .or_else(|| artifacts.documents.first())
+        };
+        let scope = "inspector";
+        let selected_key = doc.map_or(TODOS_KEY, |doc| doc.key.as_str());
+        let mut versions = h_flex()
+            .id("artifact-versions")
+            .w_full()
+            .flex_shrink_0()
+            .gap_1()
+            .p_2();
+        for item in &artifacts.documents {
+            let button = work_button(
+                scope,
+                &item.key,
+                "select",
+                &format!("{} v{}", item.kind_label(), item.revision),
+                WorkAction::Select,
+                on_action,
+            );
+            versions = versions.child(if item.key == selected_key {
+                button.secondary()
+            } else {
+                button.ghost()
+            });
+        }
+        if artifacts.todos.is_some() {
+            let button = work_button(
+                scope,
+                TODOS_KEY,
+                "select",
+                "任务清单",
+                WorkAction::Select,
+                on_action,
+            );
+            versions = versions.child(if doc.is_none() {
+                button.secondary()
+            } else {
+                button.ghost()
+            });
+        }
+        let mut panel = v_flex()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(versions.overflow_x_scrollbar());
+        if let Some(doc) = doc {
+            panel = panel.child(
+                v_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .px_3()
+                    .pb_2()
+                    .child(document_heading(scope, doc, cx))
+                    .child(
+                        h_flex().child(
+                            work_button(
+                                scope,
+                                &doc.key,
+                                "copy",
+                                "复制 Markdown",
+                                WorkAction::Copy,
+                                on_action,
+                            )
+                            .ghost(),
+                        ),
+                    ),
+            );
+        }
         panel = panel.child(
             div()
-                .id("work-toggle")
-                .cursor_pointer()
-                .truncate()
-                .text_color(cx.theme().primary)
-                .child(format!("工作产物  ·  {title}  ▾"))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.work.open = !this.work.open;
-                    if !this.work.open {
-                        this.work.selected = None;
-                    }
-                    cx.notify();
-                })),
+                .id(named_id(format!("inspector:artifact-body:{selected_key}")))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .children(doc.map(|doc| self.render_work_markdown(scope, doc, cx)))
+                .children(
+                    artifacts
+                        .todos
+                        .filter(|_| doc.is_none())
+                        .map(|items| render_todos(items, cx)),
+                )
+                .overflow_y_scrollbar(),
         );
-        if self.work.open {
-            panel = panel.child(cards);
+        if let Some(doc) = doc.filter(|doc| doc.status == ArtifactStatus::Pending) {
+            panel = panel.child(
+                div()
+                    .flex_shrink_0()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(self.work_review_actions(scope, &doc.key, on_action, cx)),
+            );
         }
-        Some(panel.into_any_element())
+        panel.into_any_element()
     }
+
+    fn render_work_markdown(
+        &self,
+        scope: &str,
+        doc: &WorkDocument<'_>,
+        cx: &App,
+    ) -> gpui::AnyElement {
+        let mut docs = self.work.markdown.borrow_mut();
+        let parsed = docs
+            .entry(doc.key.clone())
+            .or_insert_with(|| IncrementalMarkdownDoc::from_complete(doc.markdown));
+        if parsed.raw_text() != doc.markdown {
+            *parsed = IncrementalMarkdownDoc::from_complete(doc.markdown);
+        }
+        let root = self
+            .current_vm
+            .workspace_roots
+            .first()
+            .unwrap_or(&self.settings.workspace_dir);
+        render_markdown_doc(
+            &format!("{scope}:{}", doc.key),
+            parsed,
+            root,
+            &self.api,
+            None,
+            cx,
+        )
+    }
+}
+
+impl WorkDocument<'_> {
+    fn kind_label(&self) -> &'static str {
+        if self.is_plan() {
+            "实施方案"
+        } else {
+            "完工说明"
+        }
+    }
+}
+
+fn document_heading(scope: &str, doc: &WorkDocument<'_>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let (status, color) = match doc.status {
+        ArtifactStatus::Pending => ("待审阅", theme.primary),
+        ArtifactStatus::Approved => ("已批准", theme.success),
+        ArtifactStatus::Kept => ("已保留", theme.muted_foreground),
+        ArtifactStatus::Historical => ("历史版本", theme.muted_foreground),
+        ArtifactStatus::Current => ("当前版本", theme.muted_foreground),
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .gap_1p5()
+        .child(
+            Icon::new(if doc.is_plan() {
+                IconName::FileText
+            } else {
+                IconName::FilePen
+            })
+            .small(),
+        )
+        .child(
+            div()
+                .id(named_id(format!("{scope}:{}:title", doc.key)))
+                .role(Role::Heading)
+                .min_w_0()
+                .text_sm()
+                .font_semibold()
+                .child(format!("{} · {}", doc.kind_label(), doc.title)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("v{}", doc.revision)),
+        )
+        .child(
+            div()
+                .px_1p5()
+                .rounded_sm()
+                .text_xs()
+                .bg(color.opacity(0.12))
+                .text_color(color)
+                .child(status),
+        )
+}
+
+fn work_button(
+    scope: &str,
+    key: &str,
+    id: &str,
+    label: &str,
+    action: WorkAction,
+    on_action: &OnWorkAction,
+) -> Button {
+    let on_action = on_action.clone();
+    let key = key.to_owned();
+    Button::new(named_id(format!("{scope}:{key}:{id}")))
+        .small()
+        .flex_shrink_0()
+        .label(label.to_owned())
+        .accessibility_label(label.to_owned())
+        .on_click(move |_, window, cx| on_action(action, &key, window, cx))
+}
+
+fn render_todos(items: &[serde_json::Value], cx: &App) -> impl IntoElement {
+    let mut list = v_flex()
+        .gap_1()
+        .w_full()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground);
+    for item in items {
+        let mark = match item["status"].as_str() {
+            Some("completed") => "✓",
+            Some("in_progress") => "◉",
+            Some("blocked") => "阻塞",
+            Some("cancelled") => "取消",
+            _ => "○",
+        };
+        let content = item["content"].as_str().unwrap_or("");
+        let reason = item["reason"].as_str().unwrap_or("");
+        list = list.child(div().child(if reason.is_empty() {
+            format!("{mark}  {content}")
+        } else {
+            format!("{mark}  {content} · {reason}")
+        }));
+    }
+    list
 }

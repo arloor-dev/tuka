@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  activityToolLabel,
   buildAgentTimeline,
+  toolCallPreview,
   parseUsage,
   resolveActivitySegmentRunningState,
   summarizeActivity,
@@ -17,6 +19,18 @@ import {
   type AgentEvent,
 } from "~/components/agent/agent-view";
 import { buildSubagentExecutionView } from "~/components/agent/subagent-utils";
+
+it("labels artifact reads and previews the requested document type", () => {
+  assert.equal(activityToolLabel("read_artifact"), "读取工作产物");
+  for (const [args, label] of [[{}, "实施方案"], [{ type: "walkthrough" }, "完工说明"]] as const) {
+    assert.equal(toolCallPreview({
+      call: { type: "tool_call", name: "read_artifact", args },
+      result: null,
+      callLocation: null,
+      resultLocation: null,
+    }), label);
+  }
+});
 
 describe("cache hit rate", () => {
   const hostedCall: AgentEvent = {

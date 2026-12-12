@@ -119,6 +119,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -134,6 +135,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size as ComposeSize
@@ -1180,6 +1183,7 @@ private fun AgentChatContent(
     val conversationKey = uiState.activeSessionId ?: DRAFT_SCROLL_KEY
     val inputState = rememberTextFieldState()
     val input = inputState.text
+    val composerFocus = remember { FocusRequester() }
     val chatScope = rememberCoroutineScope()
     LaunchedEffect(uiState.pendingComposerPrompt) {
         val prompt = uiState.pendingComposerPrompt
@@ -1227,6 +1231,41 @@ private fun AgentChatContent(
     }
     val toolExecutions = remember(uiState.events) {
         buildToolExecutionIndex(uiState.events)
+    }
+    val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
+    val documents = remember(cards) { cards.filter { it.kind != "todos" }.associateBy { it.location } }
+    val pendingPlan = cards.firstOrNull { it.status == WorkStatus.Pending }
+    val latestTodos = cards.firstOrNull { it.kind == "todos" }
+    var workSheetKey by remember(conversationKey) { mutableStateOf<String?>(null) }
+    var focusAfterWorkSheet by remember(conversationKey) { mutableStateOf(false) }
+    val usedAttachmentSlots = uiState.pendingImages.size + uiState.pendingFiles.size + uiState.imageUploadsInProgress
+    val reviewEnabled = !uiState.running && usedAttachmentSlots == 0 && uiState.pendingQuestion == null &&
+        !uiState.conversationLoading && !uiState.targetOfflineOrAuthError
+    val approvePlan: () -> Unit = {
+        val ticket = pendingPlan?.ticket
+        if (reviewEnabled && ticket != null && onSend(approvalCommand(ticket, inputState.text.toString()))) {
+            inputState.clearText()
+            workSheetKey = null
+        }
+    }
+    val keepPlan: () -> Unit = {
+        val ticket = pendingPlan?.ticket
+        if (reviewEnabled && ticket != null && onSend("/keep $ticket")) workSheetKey = null
+    }
+    val revisePlan: () -> Unit = {
+        if (workSheetKey != null) {
+            workSheetKey = null
+            focusAfterWorkSheet = true
+        } else {
+            composerFocus.requestFocus()
+        }
+    }
+    LaunchedEffect(workSheetKey, focusAfterWorkSheet) {
+        if (workSheetKey == null && focusAfterWorkSheet) {
+            withFrameNanos { }
+            composerFocus.requestFocus()
+            focusAfterWorkSheet = false
+        }
     }
     val timelineItems = remember(uiState.events, toolExecutions, uiState.running) {
         buildAgentTimeline(uiState.events, toolExecutions, uiState.running)
@@ -1609,23 +1648,50 @@ private fun AgentChatContent(
                                         )
                                     }
                                     is AgentTimelineItem.ActivityGroup -> {
-                                        ActivityGroupItem(
-                                            item = item,
-                                            sessionId = uiState.activeSessionId,
-                                            subagentSteps = uiState.subagentSteps,
-                                            sessionRunning = uiState.running,
-                                            selectedSubagent = selectedSubagent,
-                                            expandedSections = expandedSections,
-                                            onOpenSubagent = { execution ->
-                                                selectedSubagent = SelectedSubagentRef(
-                                                    invocationId = execution.invocationId,
-                                                    callId = execution.call?.callId ?: execution.result?.callId,
-                                                    callLocation = execution.callLocation,
-                                                    resultLocation = execution.resultLocation,
-                                                    fallbackExecution = execution,
-                                                )
-                                            },
-                                        )
+                                        val inline = item.steps.mapNotNull { step ->
+                                            (step as? ActivityStep.ToolCall)?.execution?.callLocation?.let(documents::get)
+                                        }
+                                        val regular = item.steps.filter { step ->
+                                            (step as? ActivityStep.ToolCall)?.execution?.callLocation?.let(documents::get) == null
+                                        }
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (regular.isNotEmpty()) ActivityGroupItem(
+                                                item = if (inline.isEmpty()) item else item.copy(steps = regular),
+                                                sessionId = uiState.activeSessionId,
+                                                subagentSteps = uiState.subagentSteps,
+                                                sessionRunning = uiState.running,
+                                                selectedSubagent = selectedSubagent,
+                                                expandedSections = expandedSections,
+                                                onOpenSubagent = { execution ->
+                                                    selectedSubagent = SelectedSubagentRef(
+                                                        invocationId = execution.invocationId,
+                                                        callId = execution.call?.callId ?: execution.result?.callId,
+                                                        callLocation = execution.callLocation,
+                                                        resultLocation = execution.resultLocation,
+                                                        fallbackExecution = execution,
+                                                    )
+                                                },
+                                            )
+                                            inline.forEach { card ->
+                                                key(card.key) {
+                                                    WorkDocument(
+                                                        card = card,
+                                                        onOpen = { workSheetKey = card.key },
+                                                        body = {
+                                                            MarkdownText(card.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
+                                                        },
+                                                        actions = {
+                                                            if (card.status == WorkStatus.Pending) {
+                                                                WorkReviewButtons(reviewEnabled, input.isNotBlank(), approvePlan, keepPlan, "提出修改", revisePlan)
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                            if (regular.isEmpty()) {
+                                                item.trailingUsage?.let { AssistantMessageTools(copyableText = "", usage = it) }
+                                            }
+                                        }
                                     }
                                     is AgentTimelineItem.ThinkingGroup -> {
                                         ThinkingGroupItem(
@@ -1817,44 +1883,71 @@ private fun AgentChatContent(
             uiState.imageUploadsInProgress == 0 &&
             !uiState.targetOfflineOrAuthError
         val composerShape = RoundedCornerShape(24.dp)
-        val usedAttachmentSlots = uiState.pendingImages.size + uiState.pendingFiles.size +
-            uiState.imageUploadsInProgress
         val attachEnabled = usedAttachmentSlots < MAX_AGENT_ATTACHMENTS &&
             !uiState.conversationLoading &&
             !uiState.targetOfflineOrAuthError
-        val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
-        var showWork by remember(conversationKey) { mutableStateOf(false) }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            val reviewing = remember(uiState.events) {
-                uiState.events.asReversed().firstNotNullOfOrNull { event ->
-                    if (event.author != "user") null else when (event.parts.firstOrNull()?.text?.trim()?.substringBefore(' ')) {
-                        "/plan" -> true
-                        "/approve", "/keep" -> false
-                        else -> null
-                    }
-                } ?: false
+        val planModeRequested = remember(uiState.events) {
+            uiState.events.asReversed().firstNotNullOfOrNull { event ->
+                if (event.isUser) parseWorkCommand(event.text)?.kind else null
+            } == WorkCommandKind.Plan
+        }
+        val reviewing = pendingPlan != null || planModeRequested
+        if (pendingPlan != null) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+                    .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    "待审方案 · ${pendingPlan.title} v${pendingPlan.revision}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                WorkReviewButtons(
+                    reviewEnabled, input.isNotBlank(), approvePlan, keepPlan, "查看方案",
+                    { workSheetKey = pendingPlan.key },
+                )
             }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             val plan = reviewing || input.startsWith("/plan ")
             TextButton(enabled = !reviewing, onClick = {
                 inputState.setTextAndPlaceCursorAtEnd(if (plan) input.drop(6).toString() else "/plan $input")
             }) { Text(if (plan) "Plan" else "Auto") }
-            if (cards.isNotEmpty()) {
-                TextButton(onClick = { showWork = true }) { Text("工作产物 · ${cards.first().title}", maxLines = 1) }
+            val summaryCard = latestTodos ?: cards.firstOrNull()
+            if (summaryCard != null) {
+                TextButton(modifier = Modifier.weight(1f, fill = false), onClick = { workSheetKey = summaryCard.key }) {
+                    Text(latestTodos?.heading ?: "工作产物", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
-        if (showWork && cards.isNotEmpty()) {
-            ModalBottomSheet(onDismissRequest = { showWork = false }) {
-                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)) {
-                    cards.forEach { card ->
-                        Text(card.title, color = Primary, modifier = Modifier.padding(vertical = 8.dp))
-                        MarkdownText(card.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
-                        card.approval?.let { command ->
-                            val ready = !uiState.running && input.isEmpty() && usedAttachmentSlots == 0 && uiState.pendingQuestion == null
-                            Row {
-                                Button(enabled = ready, onClick = { if (onSend(command)) showWork = false }) { Text("批准并执行") }
-                                TextButton(enabled = ready, onClick = { if (onSend(command.replaceFirst("/approve ", "/keep "))) showWork = false }) { Text("仅保留") }
-                            }
-                            Text("或在输入框提出修改意见")
+        val selectedWork = cards.firstOrNull { it.key == workSheetKey }
+        if (selectedWork != null) {
+            ModalBottomSheet(onDismissRequest = { workSheetKey = null }) {
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val versions = listOf(selectedWork) + cards.filter {
+                        it.key != selectedWork.key && (it.kind != "todos" || it == latestTodos)
+                    }
+                    versions.forEach { card ->
+                        key(card.key) {
+                            WorkDocument(
+                                card = card,
+                                onOpen = null,
+                                initiallyExpanded = card == selectedWork,
+                                body = {
+                                    MarkdownText(card.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
+                                },
+                                actions = {
+                                    if (card.status == WorkStatus.Pending) {
+                                        WorkReviewButtons(reviewEnabled, input.isNotBlank(), approvePlan, keepPlan, "提出修改", revisePlan)
+                                    }
+                                },
+                            )
                         }
                     }
                 }
@@ -1922,6 +2015,7 @@ private fun AgentChatContent(
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 34.dp, max = 184.dp)
+                    .focusRequester(composerFocus)
                     .onFocusChanged { composerFocused = it.isFocused }
                     .contentReceiver { content ->
                         receivePastedImages(
@@ -1947,6 +2041,7 @@ private fun AgentChatContent(
                         if (input.isEmpty()) {
                             Text(
                                 text = when {
+                                    pendingPlan != null -> "输入修改意见（仅修订方案，不修改代码），或点击上方批准执行…"
                                     supportsFiles -> "输入消息，或添加附件"
                                     supportsImages -> "输入消息，或添加图片"
                                     else -> "输入消息"
@@ -2982,6 +3077,8 @@ private fun UserEventMessage(
     onImageOpen: (List<ViewerImage>, Int) -> Unit,
     onFileOpen: (url: String, name: String, mimeType: String) -> Unit,
 ) {
+    val workCommand = remember(event.text) { parseWorkCommand(event.text) }
+    val body = workCommand?.body ?: event.text
     val userImages = event.parts.filter { it.isImage }.mapNotNull { part ->
         val source = part.url ?: part.data?.let { "data:${part.mimeType ?: "image/png"};base64,$it" }
         source?.let { ViewerImage(it, part.name ?: "上传的图片") }
@@ -3021,12 +3118,16 @@ private fun UserEventMessage(
                     .padding(horizontal = SpacingLg, vertical = 10.dp)
                     .testTag("agent.user-text-bubble.$eventIndex"),
             ) {
-                SelectionContainer {
-                    Text(text = event.text, style = ChatUserTextStyle, color = TextPrimary)
+                if (workCommand != null) WorkBadge(workCommand.label, emphasized = true)
+                if (body.isNotEmpty()) {
+                    SelectionContainer {
+                        Text(text = body, style = ChatUserTextStyle, color = TextPrimary)
+                    }
                 }
             }
         }
-        val copyableText = event.text.trim()
+        val copyableText = workCommand?.let { listOf(it.label, it.body).filter(String::isNotEmpty).joinToString("\n") }
+            ?: event.text.trim()
         if (copyableText.isNotEmpty() || onRollback != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -4140,7 +4241,7 @@ private fun CompactToolCallStepRow(
                 modifier = Modifier.padding(start = 17.dp, top = 3.dp, bottom = 5.dp),
                 verticalArrangement = Arrangement.spacedBy(SpacingXs),
             ) {
-                if (rawName != label) {
+                if (rawName != label && rawName != "read_artifact") {
                     Text(
                         text = rawName,
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),

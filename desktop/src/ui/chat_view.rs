@@ -1,11 +1,12 @@
 use crate::api::client::ApiClient;
 use crate::api::types::UsageView;
 use crate::state::patch::{FileOp, PatchFile};
-use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem, TurnSegment};
-use crate::ui::a11y::{
-    a11y_heading, a11y_label, a11y_label_with, is_activation_key, named_id,
+use crate::state::session_vm::{
+    DisplayTurn, SessionViewModel, ToolCallItem, TurnSegment, WorkCommand, WorkDocument,
+    todo_progress,
 };
-use crate::ui::app_shell::copy_button;
+use crate::ui::a11y::{a11y_heading, a11y_label, a11y_label_with, is_activation_key, named_id};
+use crate::ui::app_shell::{copy_button, work_panel::OnWorkAction};
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage};
 use crate::ui::markdown_view::{
@@ -88,7 +89,8 @@ impl SubagentCompactionStatus {
             "compacting" => "上下文压缩已中断".into(),
             "failed" => "压缩失败".into(),
             _ if self.budget_before > 0 && self.budget_after > 0 => {
-                let tokens = |count| format_compact_tokens(i32::try_from(count).unwrap_or(i32::MAX));
+                let tokens =
+                    |count| format_compact_tokens(i32::try_from(count).unwrap_or(i32::MAX));
                 format!(
                     "已压缩 {} 次 · {}→{}",
                     self.count,
@@ -102,6 +104,7 @@ impl SubagentCompactionStatus {
 }
 
 pub struct ChatTimelineCallbacks {
+    pub(crate) on_work_action: OnWorkAction,
     pub latest_steps: std::collections::HashMap<(String, String), String>,
     pub subagent_live_stats: std::collections::HashMap<(String, String), SubagentLiveStats>,
     pub subagent_usage: std::collections::HashMap<(String, String), ReplyUsage>,
@@ -242,6 +245,11 @@ enum TimelineItem {
     Thinking(Vec<ActivitySegmentRef>),
     Compaction(usize),
     UserTurn(usize),
+    Artifact {
+        turn_idx: usize,
+        key: String,
+        attach_usage: bool,
+    },
     AssistantBody {
         turn_idx: usize,
         seg_idx: usize,
@@ -420,6 +428,20 @@ fn timeline_items(turns: &[DisplayTurn], running: bool) -> Vec<TimelineItem> {
                         attach_usage,
                     });
                 }
+                TurnSegment::ToolCalls(range)
+                    if range.len() == 1
+                        && let Some(doc) =
+                            WorkDocument::from_call(&turn.tool_calls[range.start]) =>
+                {
+                    flush_activity_segments(&mut items, &mut pending, turns);
+                    items.push(TimelineItem::Artifact {
+                        turn_idx: idx,
+                        key: doc.key,
+                        attach_usage: Some(seg_idx) == last_seg_idx
+                            && has_request_usage
+                            && turn.error.is_none(),
+                    });
+                }
                 _ => pending.push(ActivitySegmentRef {
                     turn_idx: idx,
                     seg_idx,
@@ -488,7 +510,10 @@ fn is_activity_group_expanded(
     key: &str,
     is_tail_range: bool,
 ) -> bool {
-    activity_overrides.get(key).copied().unwrap_or(is_tail_range)
+    activity_overrides
+        .get(key)
+        .copied()
+        .unwrap_or(is_tail_range)
 }
 
 pub fn toggle_activity_override(
@@ -534,6 +559,9 @@ fn activity_tool_label(name: &str) -> &str {
         "browser_agent" => "浏览器任务",
         "computer_agent" => "桌面任务",
         "ask_user" => "询问用户",
+        "update_todos" => "更新任务清单",
+        "write_artifact" => "保存工作产物",
+        "read_artifact" => "读取产物",
         "web_search" | "x_search" => "搜索网页",
         "code_interpreter" => "执行代码",
         other => other,
@@ -606,6 +634,11 @@ impl ActivitySummary {
                                     .chars()
                                     .take(72)
                                     .collect();
+                                let preview = if tc.name == "update_todos" {
+                                    todo_tool_progress(tc)
+                                } else {
+                                    preview
+                                };
                                 summary.active = Some(if preview.is_empty() {
                                     format!("正在{label}")
                                 } else {
@@ -699,11 +732,7 @@ impl ReplyUsage {
 
     pub fn from_subagent_usage_json(val: &serde_json::Value) -> Option<Self> {
         let obj = val.as_object()?;
-        let read_i64 = |key: &str| {
-            obj.get(key)
-                .and_then(|v| v.as_i64())
-                .filter(|&n| n >= 0)
-        };
+        let read_i64 = |key: &str| obj.get(key).and_then(|v| v.as_i64()).filter(|&n| n >= 0);
         let input = read_i64("inputTokens").unwrap_or(0);
         let output = read_i64("outputTokens").unwrap_or(0);
         let thinking = read_i64("thinkingTokens").unwrap_or(0);
@@ -835,7 +864,10 @@ fn resolve_subagent_usage(
         .as_ref()
         .and_then(|r| r.get("usage"))
         .and_then(ReplyUsage::from_subagent_usage_json)
-        .or_else(|| live.get(&(tc.invocation_id.clone(), tc.call_id.clone())).cloned())
+        .or_else(|| {
+            live.get(&(tc.invocation_id.clone(), tc.call_id.clone()))
+                .cloned()
+        })
 }
 
 struct ReplyFooterData {
@@ -900,6 +932,7 @@ pub fn render_chat_timeline(
     expanded_tools: &HashSet<String>,
     activity_overrides: &HashMap<String, bool>,
     callbacks: &ChatTimelineCallbacks,
+    inline_artifacts: &mut HashMap<String, AnyElement>,
     cx: &App,
 ) -> AnyElement {
     let total_turns = vm.turns.len();
@@ -1010,19 +1043,41 @@ pub fn render_chat_timeline(
                         let last = slice.last().unwrap();
                         let id = turn.segment_element_id(last.turn_idx, last.seg_idx);
                         let number = request_numbers[last.turn_idx];
-                        group = group.child(
-                            h_flex().w_full().justify_end().px_2().child(
-                                render_request_usage(
-                                    &id,
-                                    &usage,
-                                    (number > 0).then_some(number),
-                                    cx,
-                                ),
-                            ),
-                        );
+                        group = group.child(h_flex().w_full().justify_end().px_2().child(
+                            render_request_usage(&id, &usage, (number > 0).then_some(number), cx),
+                        ));
                     }
                 }
                 list = list.child(group);
+            }
+            TimelineItem::Artifact {
+                turn_idx,
+                key,
+                attach_usage,
+            } => {
+                if let Some(card) = inline_artifacts.remove(key) {
+                    let turn = &vm.turns[*turn_idx];
+                    let mut group = v_flex().w_full().min_w_0().gap_2();
+                    if show_header {
+                        group = group.child(render_assistant_header(
+                            format!("turn:{turn_idx}:{}:heading", turn.key),
+                            cx,
+                        ));
+                    }
+                    group = group.child(card);
+                    if let Some(usage) = attach_usage
+                        .then(|| ReplyUsage::for_request(turn))
+                        .flatten()
+                    {
+                        group = group.child(render_request_usage(
+                            &format!("artifact:{key}:usage"),
+                            &usage,
+                            Some(request_numbers[*turn_idx]),
+                            cx,
+                        ));
+                    }
+                    list = list.child(group);
+                }
             }
             TimelineItem::Compaction(idx) => {
                 let idx = *idx;
@@ -1129,14 +1184,12 @@ pub fn render_chat_timeline(
                 if let Some(usage) = ReplyUsage::for_request(turn) {
                     let turn_id = format!("turn:{idx}:{}", turn.key);
                     let number = request_numbers[idx];
-                    list = list.child(h_flex().w_full().justify_end().child(
-                        render_request_usage(
-                            &turn_id,
-                            &usage,
-                            (number > 0).then_some(number),
-                            cx,
-                        ),
-                    ));
+                    list = list.child(h_flex().w_full().justify_end().child(render_request_usage(
+                        &turn_id,
+                        &usage,
+                        (number > 0).then_some(number),
+                        cx,
+                    )));
                 }
             }
             TimelineItem::ReplyUsageFooter(range) => {
@@ -1150,7 +1203,9 @@ pub fn render_chat_timeline(
     list.into_any_element()
 }
 
-fn compaction_detail_label(comp: &crate::state::session_vm::CompactionStatusItem) -> Option<String> {
+fn compaction_detail_label(
+    comp: &crate::state::session_vm::CompactionStatusItem,
+) -> Option<String> {
     if let (Some(before), Some(after)) = (comp.budget_before, comp.budget_after) {
         return Some(format!(
             "{} → {}",
@@ -1907,19 +1962,15 @@ fn render_turn(
                         // Reserve a gentle default skeleton box for unseen user photo attachments
                         // so they never pop in from 0x0 height; exact dimensions take over as soon
                         // as the first decode populates ImageDimensionCache.
-                        att_frame = att_frame
-                            .w(px(160.))
-                            .h(px(120.))
-                            .bg(skeleton_bg)
-                            .child(
-                                img(full_url)
-                                    .id(img_el_id)
-                                    .size_full()
-                                    .object_fit(gpui::ObjectFit::Contain)
-                                    .with_fallback(move || {
-                                        div().child(fallback.clone()).into_any_element()
-                                    }),
-                            );
+                        att_frame = att_frame.w(px(160.)).h(px(120.)).bg(skeleton_bg).child(
+                            img(full_url)
+                                .id(img_el_id)
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::Contain)
+                                .with_fallback(move || {
+                                    div().child(fallback.clone()).into_any_element()
+                                }),
+                        );
                     }
 
                     img_row = img_row.child(att_frame);
@@ -1977,28 +2028,39 @@ fn render_turn(
             bubble = bubble.child(file_row);
         }
 
-        if !turn.user_text.is_empty() {
-            let user_text = turn.user_text.clone();
-            bubble = bubble.child(
-                div()
-                    .id(named_id(format!("{turn_id}:body")))
-                    .role(Role::Paragraph)
-                    .text_size(typography::USER_BUBBLE)
-                    .line_height(typography::USER_BUBBLE_LINE_HEIGHT)
-                    .text_color(theme.foreground)
-                    .child(
-                        div()
-                            .id(named_id(format!("{turn_id}:body:text")))
-                            .role(Role::Label)
-                            .aria_label(user_text.clone())
-                            .w_full()
-                            .min_w_0()
-                            .child(selectable_text(
-                                named_id(format!("{turn_id}:body:sel")),
-                                user_text,
-                            )),
-                    ),
-            );
+        let (work_badge, user_body) = friendly_work_message(&turn.user_text);
+        if work_badge.is_some() || !user_body.is_empty() {
+            let mut body = v_flex()
+                .id(named_id(format!("{turn_id}:body")))
+                .role(Role::Paragraph)
+                .gap_1();
+            if let Some(badge) = work_badge {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(theme.primary)
+                        .child(badge),
+                );
+            }
+            if !user_body.is_empty() {
+                body = body.child(
+                    div()
+                        .id(named_id(format!("{turn_id}:body:text")))
+                        .role(Role::Label)
+                        .aria_label(user_body.to_owned())
+                        .w_full()
+                        .min_w_0()
+                        .text_size(typography::USER_BUBBLE)
+                        .line_height(typography::USER_BUBBLE_LINE_HEIGHT)
+                        .text_color(theme.foreground)
+                        .child(selectable_text(
+                            named_id(format!("{turn_id}:body:sel")),
+                            user_body.to_owned(),
+                        )),
+                );
+            }
+            bubble = bubble.child(body);
         }
 
         let user_group: SharedString = format!("user-turn-group:{turn_idx}").into();
@@ -2018,7 +2080,11 @@ fn render_turn(
         if !turn.user_text.is_empty() {
             wrap = wrap.child(h_flex().justify_end().child(copy_button(
                 format!("{turn_id}:copy-user"),
-                turn.user_text.clone(),
+                match work_badge {
+                    Some(label) if user_body.is_empty() => label.to_owned(),
+                    Some(label) => format!("{label}\n{user_body}"),
+                    None => user_body.to_owned(),
+                },
                 "复制消息",
                 None,
                 cx,
@@ -2187,7 +2253,11 @@ fn render_turn(
                     on_copy(copy_key.clone(), copy_text.clone(), cx);
                 });
             if is_final_reply || is_copied {
-                copy_btn = copy_btn.label(if is_copied { "已复制" } else { "复制回答" });
+                copy_btn = copy_btn.label(if is_copied {
+                    "已复制"
+                } else {
+                    "复制回答"
+                });
             }
             let actions = h_flex().items_center().gap_1().child(
                 div()
@@ -2426,12 +2496,7 @@ fn render_activity_group(
                 let last = slice.last().unwrap();
                 let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
                 step_header = step_header.child(div().min_w_0().ml_auto().child(
-                    render_request_usage(
-                        &usage_id,
-                        &usage,
-                        (number > 0).then_some(number),
-                        cx,
-                    ),
+                    render_request_usage(&usage_id, &usage, (number > 0).then_some(number), cx),
                 ));
             }
             request = request.child(step_header);
@@ -2778,7 +2843,8 @@ fn resolve_subagent_card_counts(
                 if kind.eq_ignore_ascii_case("crop") {
                     continue;
                 }
-                let Some(step) = item.get("step").and_then(|v| v.as_u64()).filter(|n| *n > 0) else {
+                let Some(step) = item.get("step").and_then(|v| v.as_u64()).filter(|n| *n > 0)
+                else {
                     continue;
                 };
                 let Some(path) = item
@@ -3027,9 +3093,13 @@ fn render_subagent_card(
         .gap_y_1()
         .flex_shrink_0();
     if let Some(usage) = subagent_usage.as_ref() {
-        header_right = header_right.child(div().mr_1().flex_shrink_0().child(
-            render_usage_inline(format!("{a11y_key}:usage"), usage, false, false, cx),
-        ));
+        header_right = header_right.child(div().mr_1().flex_shrink_0().child(render_usage_inline(
+            format!("{a11y_key}:usage"),
+            usage,
+            false,
+            false,
+            cx,
+        )));
     }
     let live_compaction = callbacks
         .subagent_compaction
@@ -3062,23 +3132,21 @@ fn render_subagent_card(
                 .text_color(color),
         );
     }
-    header_right = header_right
-        .child(status_pill)
-        .child(
-            h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_0p5()
-                .text_xs()
-                .font_medium()
-                .text_color(if is_selected {
-                    theme.primary
-                } else {
-                    theme.muted_foreground
-                })
-                .child(if is_selected { "已打开" } else { "详情" })
-                .child(Icon::new(IconName::ChevronRight).xsmall()),
-        );
+    header_right = header_right.child(status_pill).child(
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_0p5()
+            .text_xs()
+            .font_medium()
+            .text_color(if is_selected {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            })
+            .child(if is_selected { "已打开" } else { "详情" })
+            .child(Icon::new(IconName::ChevronRight).xsmall()),
+    );
 
     let hover_bg = if is_selected {
         theme.popover
@@ -3171,7 +3239,11 @@ fn render_subagent_card(
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(theme.primary)
-                    .child(Icon::new(IconName::Image).xsmall().text_color(theme.primary))
+                    .child(
+                        Icon::new(IconName::Image)
+                            .xsmall()
+                            .text_color(theme.primary),
+                    )
                     .child(format!("{screenshot_count} 张截图")),
             );
         }
@@ -3362,6 +3434,12 @@ fn render_semantic_tool_card(
             "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, theme.primary, true),
             "inspect_image" => ("查看图片", IconName::Image, theme.info, true),
             "load_skill" => ("加载技能", IconName::Sparkles, theme.primary, true),
+            "update_todos" | "write_artifact" | "read_artifact" => (
+                activity_tool_label(&tc.name),
+                IconName::FileText,
+                theme.info,
+                false,
+            ),
             other => (other, IconName::Wrench, theme.muted_foreground, true),
         };
         let raw_target = ["command", "path", "pattern", "name", "query", "url", "task"]
@@ -3369,7 +3447,15 @@ fn render_semantic_tool_card(
             .map(|k| arg_str(tc, k))
             .find(|v| !v.is_empty())
             .unwrap_or("");
-        let target = if matches!(tc.name.as_str(), "shell" | "bash" | "bash_session") {
+        let target = if tc.name == "update_todos" {
+            todo_tool_progress(tc)
+        } else if tc.name == "read_artifact" {
+            if arg_str(tc, "type").trim() == "walkthrough" {
+                "完工说明".into()
+            } else {
+                "实施方案".into()
+            }
+        } else if matches!(tc.name.as_str(), "shell" | "bash" | "bash_session") {
             clean_shell_preview(raw_target)
         } else if !arg_str(tc, "path").is_empty() && raw_target == arg_str(tc, "path") {
             let (filename, parent) = split_filename_dir(raw_target);
@@ -5013,6 +5099,27 @@ fn render_ask_user_tool_card(
     card.into_any_element()
 }
 
+fn friendly_work_message(text: &str) -> (Option<&'static str>, &str) {
+    match WorkCommand::parse(text) {
+        Some(WorkCommand::Approve { note, .. }) => (Some("✓ 已批准实施方案，开始执行"), note),
+        Some(WorkCommand::Keep(_)) => (Some("已仅保留实施方案，退出计划模式"), ""),
+        Some(WorkCommand::Plan("")) => (Some("进入 Plan 模式"), ""),
+        Some(WorkCommand::Plan(body)) => (Some("Plan"), body),
+        None => (None, text),
+    }
+}
+
+fn todo_tool_progress(tc: &ToolCallItem) -> String {
+    tc.args
+        .as_ref()
+        .and_then(|args| args["todos"].as_array())
+        .map(|items| {
+            let (done, total) = todo_progress(items);
+            format!("{done}/{total}")
+        })
+        .unwrap_or_default()
+}
+
 fn render_generic_tool_card(
     tool_key: &str,
     a11y_key: &str,
@@ -5031,6 +5138,12 @@ fn render_generic_tool_card(
     let cb_click = callbacks.on_toggle_tool.clone();
     let cb_key = callbacks.on_toggle_tool.clone();
 
+    let tool_name = match tc.name.as_str() {
+        "update_todos" | "write_artifact" | "read_artifact" => activity_tool_label(&tc.name),
+        other => other,
+    }
+    .to_owned();
+    let todo_summary = todo_tool_progress(tc);
     let summary = tc
         .args
         .as_ref()
@@ -5043,12 +5156,17 @@ fn render_generic_tool_card(
                 .and_then(|v| v.as_str())
         })
         .unwrap_or("");
+    let summary = if tc.name == "update_todos" {
+        &todo_summary
+    } else {
+        summary
+    };
     let card_summary = if summary.is_empty() {
-        format!("工具 {}，{status_word}", tc.name)
+        format!("工具 {}，{status_word}", tool_name)
     } else {
         format!(
             "工具 {}，{}，{status_word}",
-            tc.name,
+            tool_name,
             summary.chars().take(80).collect::<String>()
         )
     };
@@ -5110,7 +5228,7 @@ fn render_generic_tool_card(
                                 .xsmall()
                                 .text_color(theme.muted_foreground),
                         )
-                        .child(div().text_xs().font_medium().child(tc.name.clone()))
+                        .child(div().text_xs().font_medium().child(tool_name))
                         .child(if summary.is_empty() {
                             div()
                         } else {
@@ -5242,6 +5360,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn work_messages_hide_tickets_and_preserve_notes_and_requests() {
+        let ticket = "11111111-2222-4333-8444-555555555555";
+        let approved = Some("✓ 已批准实施方案，开始执行");
+        let kept = Some("已仅保留实施方案，退出计划模式");
+        assert_eq!(
+            friendly_work_message(&format!("/approve {ticket}")),
+            (approved, "")
+        );
+        assert_eq!(
+            friendly_work_message(&format!("/approve {ticket} 附注\n第二行")),
+            (approved, "附注\n第二行")
+        );
+        assert_eq!(
+            friendly_work_message(&format!("/keep {ticket}")),
+            (kept, "")
+        );
+        assert_eq!(friendly_work_message("/keep"), (kept, ""));
+        assert_eq!(
+            friendly_work_message("/plan 检查接口"),
+            (Some("Plan"), "检查接口")
+        );
+        assert_eq!(friendly_work_message("/plan"), (Some("进入 Plan 模式"), ""));
+        assert_eq!(
+            friendly_work_message("/approve invalid"),
+            (None, "/approve invalid")
+        );
+    }
+
+    #[test]
+    fn artifact_between_other_tools_breaks_out_of_activity_groups() {
+        let vm = replay(serde_json::json!([
+            {"id":"a","author":"assistant","invocationId":"i","parts":[
+                {"type":"tool_call","callId":"before","name":"Read"},
+                {"type":"tool_call","callId":"doc","name":"write_artifact",
+                 "args":{"type":"implementation_plan","title":"Plan","content":"# Full plan"}},
+                {"type":"tool_call","callId":"after","name":"update_todos"}
+            ]},
+            {"id":"b","author":"assistant","invocationId":"i","parts":[
+                {"type":"tool_result","callId":"doc","name":"write_artifact",
+                 "result":{"work_id":"w","revision":1}}
+            ]}
+        ]));
+        let items = timeline_items(&vm.turns, false);
+        assert!(
+            matches!(items.as_slice(), [
+            TimelineItem::Activity(before),
+            TimelineItem::Artifact { key, .. },
+            TimelineItem::Activity(after)
+        ] if before.len() == 1 && key == "w:implementation_plan:1" && after.len() == 1),
+            "{items:?}"
+        );
+    }
+
+    #[test]
     fn hosted_tool_cache_rate_uses_estimate_per_call() {
         let hosted = UsageView {
             input_tokens: 50_000,
@@ -5337,7 +5509,11 @@ mod tests {
             intermediate_call.cache_hit_badge,
             Some(("100% 预估".to_string(), true))
         );
-        assert!(intermediate_call.aria_label.starts_with("第 2 次模型调用 · ↑ 50,000"));
+        assert!(
+            intermediate_call
+                .aria_label
+                .starts_with("第 2 次模型调用 · ↑ 50,000")
+        );
         assert!(!intermediate_call.aria_label.contains("总计"));
 
         let plain_reply = ReplyUsage::from_usage(
@@ -6325,7 +6501,10 @@ mod tests {
                 r"C:\runs\browser-runs\s1\r1\screenshots\shot-2.png".into(),
             ],
         };
-        assert_eq!(resolve_subagent_card_counts(&running_tc, Some(&live)), (Some(5), 2));
+        assert_eq!(
+            resolve_subagent_card_counts(&running_tc, Some(&live)),
+            (Some(5), 2)
+        );
 
         let completed_tc = ToolCallItem {
             invocation_id: "inv1".into(),
@@ -6352,8 +6531,14 @@ mod tests {
             })),
             completed: true,
         };
-        assert_eq!(resolve_subagent_card_counts(&completed_tc, Some(&live)), (Some(32), 3));
-        assert_eq!(resolve_subagent_card_counts(&completed_tc, None), (Some(32), 3));
+        assert_eq!(
+            resolve_subagent_card_counts(&completed_tc, Some(&live)),
+            (Some(32), 3)
+        );
+        assert_eq!(
+            resolve_subagent_card_counts(&completed_tc, None),
+            (Some(32), 3)
+        );
 
         let legacy_tc = ToolCallItem {
             invocation_id: "inv2".into(),

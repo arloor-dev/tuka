@@ -5,7 +5,7 @@ use crate::macos_permissions::{self, MacOsPermissionStatus};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::sidecar::SidecarManager;
 use crate::state::message_queue::MessageQueue;
-use crate::state::session_vm::{SessionViewModel, ToolCallItem};
+use crate::state::session_vm::{SessionViewModel, ToolCallItem, WorkArtifacts, WorkCommand};
 use crate::tray::TrayHandle;
 use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_heading_with, a11y_label, a11y_label_with, a11y_status,
@@ -84,7 +84,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod chat_models;
-mod work_panel;
+pub(crate) mod work_panel;
+use work_panel::OnWorkAction;
 
 /// Coalescing interval for high-frequency partial SSE streaming deltas (~20 fps).
 /// First token and non-partial/control events still flush immediately with 0 ms delay.
@@ -128,6 +129,20 @@ enum InspectorTab {
     Changes,
     Context,
     Touched,
+    Artifacts,
+}
+
+impl InspectorTab {
+    const ALL: [Self; 4] = [Self::Changes, Self::Context, Self::Touched, Self::Artifacts];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap()
+    }
+
+    fn adjacent(self, forward: bool) -> Self {
+        let step = if forward { 1 } else { Self::ALL.len() - 1 };
+        Self::ALL[(self.index() + step) % Self::ALL.len()]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +230,7 @@ pub struct TukaApp {
     search_visible: bool,
     inspector_visible: bool,
     inspector_tab: InspectorTab,
+    inspector_tab_focus: [FocusHandle; InspectorTab::ALL.len()],
     last_viewport_width: f32,
     diff_fullscreen: bool,
     nav_history: Vec<NavEntry>,
@@ -622,6 +638,7 @@ impl TukaApp {
             search_visible: false,
             inspector_visible: preferences.inspector_visible,
             inspector_tab: InspectorTab::Changes,
+            inspector_tab_focus: InspectorTab::ALL.map(|_| cx.focus_handle()),
             last_viewport_width: 1360.0,
             diff_fullscreen: false,
             nav_history: vec![NavEntry::Home {
@@ -1807,6 +1824,7 @@ impl TukaApp {
             self.view_epoch += 1;
             self.session_loading = false;
             self.loading_session_id = None;
+            self.work = Default::default();
             self.current_vm = SessionViewModel::default();
             self.chat_models.restore(None);
             self.pending_read = None;
@@ -4141,6 +4159,7 @@ impl TukaApp {
                         let is_running = detail.running;
                         this.banner_message = None;
                         if this.current_vm.session_id != sid {
+                            this.work = Default::default();
                             this.follow_output = true;
                         }
                         if this.current_vm.session_id != sid || !this.chat_models.dirty {
@@ -4533,14 +4552,16 @@ impl TukaApp {
         if let Some(choice) = request.chat_model {
             self.chat_models.select(choice);
         }
-        let draft = self.composer_input.read(cx).value().to_string();
-        let text = if draft.is_empty() {
-            request.message
-        } else {
-            format!("{draft}\n{}", request.message)
-        };
-        self.composer_input
-            .update(cx, |s, cx| s.set_value(text, window, cx));
+        if !request.message.is_empty() {
+            let draft = self.composer_input.read(cx).value().to_string();
+            let text = if draft.is_empty() {
+                request.message
+            } else {
+                format!("{draft}\n{}", request.message)
+            };
+            self.composer_input
+                .update(cx, |s, cx| s.set_value(text, window, cx));
+        }
         let target = self.current_composer_key();
         for file in request.images.into_iter().chain(request.files) {
             self.push_attachment_for_key(
@@ -4764,6 +4785,16 @@ impl TukaApp {
             }
         }
 
+        self.dispatch_message_with_attachments(message, images, files, cx);
+    }
+
+    fn dispatch_message_with_attachments(
+        &mut self,
+        message: String,
+        images: Vec<AttachmentRef>,
+        files: Vec<AttachmentRef>,
+        cx: &mut Context<Self>,
+    ) {
         let session_id_opt = if self.current_vm.session_id.is_empty() {
             None
         } else {
@@ -5007,6 +5038,13 @@ impl TukaApp {
                             && let Some(sid) = req.session_id.clone()
                         {
                             req.chat_model = None;
+                            match WorkCommand::parse(&req.message) {
+                                Some(WorkCommand::Approve { note, .. }) => {
+                                    req.message = note.to_owned()
+                                }
+                                Some(WorkCommand::Keep(_)) => req.message.clear(),
+                                _ => {}
+                            }
                             this.message_queue.pause(&sid);
                             this.running_sessions.remove(&sid);
                             this.chat_models.rejected.insert(sid.clone(), req);
@@ -5085,13 +5123,25 @@ impl TukaApp {
                                 this.current_vm.running = false;
                                 let sid = this.current_vm.session_id.clone();
                                 let was_cancelled = err.code == "cancelled";
+                                let stale_plan = err.code == "invalid_work_command";
+                                if (stale_plan || err.code == "sidecar_unavailable")
+                                    && let Some(req) = restore.as_ref()
+                                    && let Some(WorkCommand::Approve { note, .. }) =
+                                        WorkCommand::parse(&req.message)
+                                    && !note.is_empty()
+                                {
+                                    this.pending_composer_insert = Some(note.to_owned());
+                                }
                                 this.running_sessions.remove(&sid);
                                 this.cancelling_sessions.remove(&sid);
                                 this.pending_steers.remove(&sid);
                                 if let Some(old) = this.pending_questions.remove(&sid) {
                                     this.question_drafts.remove(&old.request_id);
                                 }
-                                if was_cancelled && !sid.is_empty() && !this.session_loading {
+                                if (was_cancelled || stale_plan)
+                                    && !sid.is_empty()
+                                    && !this.session_loading
+                                {
                                     this.reload_session(sid, None, cx);
                                 }
                                 this.run_notices.insert(
@@ -8727,7 +8777,12 @@ impl TukaApp {
             )
     }
 
-    fn render_workspace_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_workspace_inspector(
+        &self,
+        artifacts: &WorkArtifacts<'_>,
+        on_work_action: &OnWorkAction,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let border_color = cx.theme().border;
         let sidebar_bg = cx.theme().sidebar;
         let is_dark = self.is_dark;
@@ -8766,8 +8821,6 @@ impl TukaApp {
                     .child(self.render_inspector_tab_btn(
                         "itab-changes",
                         "changes",
-                        1,
-                        3,
                         InspectorTab::Changes,
                         IconName::FileDiff,
                         if dirty_count > 0 {
@@ -8785,8 +8838,6 @@ impl TukaApp {
                     .child(self.render_inspector_tab_btn(
                         "itab-context",
                         "context",
-                        2,
-                        3,
                         InspectorTab::Context,
                         IconName::Layers,
                         "上下文".into(),
@@ -8796,8 +8847,6 @@ impl TukaApp {
                     .child(self.render_inspector_tab_btn(
                         "itab-touched",
                         "touched",
-                        3,
-                        3,
                         InspectorTab::Touched,
                         IconName::FilePen,
                         if touched.is_empty() {
@@ -8809,6 +8858,23 @@ impl TukaApp {
                             "本轮改动文件".into()
                         } else {
                             format!("本轮改动文件，共 {} 个", touched.len())
+                        },
+                        cx,
+                    ))
+                    .child(self.render_inspector_tab_btn(
+                        "itab-artifacts",
+                        "artifacts",
+                        InspectorTab::Artifacts,
+                        IconName::FileText,
+                        if artifacts.pending().is_some() {
+                            "产物 · 待审".into()
+                        } else {
+                            "产物".into()
+                        },
+                        if artifacts.pending().is_some() {
+                            "会话产物，有待审方案".into()
+                        } else {
+                            "会话产物".into()
                         },
                         cx,
                     )),
@@ -8846,6 +8912,11 @@ impl TukaApp {
                     self.render_touched_files_tab(&touched, cx)
                         .into_any_element(),
                 ),
+                InspectorTab::Artifacts => (
+                    "artifacts",
+                    "会话产物",
+                    self.render_artifacts_tab(artifacts, on_work_action, cx),
+                ),
             };
 
         v_flex()
@@ -8873,13 +8944,10 @@ impl TukaApp {
             )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_inspector_tab_btn(
         &self,
         id: &'static str,
         key: &'static str,
-        pos: usize,
-        size: usize,
         tab: InspectorTab,
         icon: IconName,
         label: String,
@@ -8895,22 +8963,15 @@ impl TukaApp {
         let fg = cx.theme().foreground;
         let muted_fg = cx.theme().muted_foreground;
         let ring = cx.theme().ring;
-        let tabs = [
-            InspectorTab::Changes,
-            InspectorTab::Context,
-            InspectorTab::Touched,
-        ];
-        let idx = pos.saturating_sub(1);
-
         let mut btn = h_flex()
             .id(id)
             .accessibility_id(format!("tuka.inspector.tab.{key}"))
             .role(Role::Tab)
             .aria_label(aria_label)
             .aria_selected(active)
-            .aria_position_in_set(pos)
-            .aria_size_of_set(size)
-            .focusable()
+            .aria_position_in_set(tab.index() + 1)
+            .aria_size_of_set(InspectorTab::ALL.len())
+            .track_focus(&self.inspector_tab_focus[tab.index()])
             .tab_stop(true)
             .cursor_pointer()
             .flex_1()
@@ -8948,7 +9009,7 @@ impl TukaApp {
                 }
                 cx.notify();
             }))
-            .on_key_down(cx.listener(move |this, event, _, cx| {
+            .on_key_down(cx.listener(move |this, event, window, cx| {
                 if is_activation_key(event) {
                     cx.stop_propagation();
                     this.inspector_tab = tab;
@@ -8960,13 +9021,9 @@ impl TukaApp {
                     && matches!(event.keystroke.key.as_str(), "left" | "right")
                 {
                     cx.stop_propagation();
-                    let next_idx = if event.keystroke.key.as_str() == "right" {
-                        (idx + 1) % tabs.len()
-                    } else {
-                        (idx + tabs.len() - 1) % tabs.len()
-                    };
-                    let next_tab = tabs[next_idx];
+                    let next_tab = tab.adjacent(event.keystroke.key == "right");
                     this.inspector_tab = next_tab;
+                    this.inspector_tab_focus[next_tab.index()].focus(window, cx);
                     if next_tab == InspectorTab::Changes {
                         this.refresh_git_status(cx);
                     }
@@ -11303,11 +11360,29 @@ impl TukaApp {
 
     fn render_chat_workspace(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let work_panel = self.work_panel(cx);
-        let reviewing_plan = self.current_vm.reviewing_plan();
+        let artifacts = self.current_vm.work_artifacts();
+        let pending_plan = artifacts.pending();
+        let reviewing_plan = pending_plan.is_some() || self.current_vm.reviewing_plan();
+        let placeholder = if pending_plan.is_some() {
+            "输入修改意见（发送后仅修订方案），或点击上方「批准并执行」…"
+        } else {
+            "输入任务指令，粘贴图片、代码或报错信息…"
+        };
+        if self
+            .composer_input
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .as_ref()
+            != placeholder
+        {
+            self.composer_input.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+        }
         let plan_prefix = self.composer_input.read(cx).value().starts_with("/plan ");
         let theme = cx.theme();
         let entity = cx.entity().clone();
@@ -11327,7 +11402,17 @@ impl TukaApp {
             .filter(|(sid, _, _)| self.inspector_visible && sid == &self.current_vm.session_id)
             .map(|(_, inv, call)| (inv.clone(), call.clone()));
         let copy_entity = entity.clone();
+        let work_entity = entity.clone();
+        let work_session = self.current_vm.session_id.clone();
+        let on_work_action: OnWorkAction = Rc::new(move |action, key, window, cx| {
+            work_entity.update(cx, |this, cx| {
+                if this.current_vm.session_id == work_session && !this.session_loading {
+                    this.handle_work_action(action, key, window, cx);
+                }
+            });
+        });
         let callbacks = ChatTimelineCallbacks {
+            on_work_action,
             latest_steps: latest_agent_steps(
                 &self.agent_steps,
                 &self.agent_status,
@@ -12313,7 +12398,7 @@ impl TukaApp {
         let focused_border = crate::ui::theme::focused_card_border(self.is_dark);
 
         let mut inner_card = v_flex()
-            .children(work_panel)
+            .children(artifacts.todos.map(|items| self.composer_todos(items, cx)))
             .w_full()
             .px_3p5()
             .pt_2p5()
@@ -12472,7 +12557,11 @@ impl TukaApp {
                         .accessibility_id("tuka.chat.composer.input")
                         .appearance(false)
                         .text_size(typography::COMPOSER)
-                        .aria_label("任务指令")
+                        .aria_label(if pending_plan.is_some() {
+                            "方案修改意见"
+                        } else {
+                            "任务指令"
+                        })
                         .on_paste(move |clipboard, _window, cx| {
                             paste_entity.update(cx, |this, cx| {
                                 this.handle_clipboard_paste(Some(clipboard), cx)
@@ -12582,6 +12671,16 @@ impl TukaApp {
             .child(inner_card);
 
         let mut composer = Some(composer_box);
+        let mut inline_artifacts: HashMap<_, _> = artifacts
+            .documents
+            .iter()
+            .map(|doc| {
+                (
+                    doc.key.clone(),
+                    self.render_inline_work_document(doc, &callbacks.on_work_action, cx),
+                )
+            })
+            .collect();
         let run_notice = self.run_notices.get(&self.current_vm.session_id);
 
         if self.diff_fullscreen && !self.selected_diff_path.is_empty() {
@@ -12775,6 +12874,7 @@ impl TukaApp {
                                                 &self.expanded_tools,
                                                 &self.activity_overrides,
                                                 &callbacks,
+                                                &mut inline_artifacts,
                                                 cx,
                                             )),
                                     )
@@ -13349,7 +13449,15 @@ impl TukaApp {
                     .px_6()
                     .pb_4()
                     .pt_1p5()
-                    .child(composer),
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .children(pending_plan.map(|doc| {
+                                self.plan_review_bar(doc, &callbacks.on_work_action, cx)
+                            }))
+                            .child(composer),
+                    ),
             );
         }
 
@@ -13400,7 +13508,11 @@ impl TukaApp {
             {
                 workspace_row = workspace_row.child(self.render_subagent_detail_panel(tc, sid, cx));
             } else {
-                workspace_row = workspace_row.child(self.render_workspace_inspector(cx));
+                workspace_row = workspace_row.child(self.render_workspace_inspector(
+                    &artifacts,
+                    &callbacks.on_work_action,
+                    cx,
+                ));
             }
         }
         workspace_row
@@ -18547,6 +18659,20 @@ fn prune_nav_history_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_arrow_navigation_includes_artifacts_and_wraps() {
+        use InspectorTab::*;
+        for (tab, left, right) in [
+            (Changes, Artifacts, Context),
+            (Context, Changes, Touched),
+            (Touched, Context, Artifacts),
+            (Artifacts, Touched, Changes),
+        ] {
+            assert_eq!(tab.adjacent(false), left);
+            assert_eq!(tab.adjacent(true), right);
+        }
+    }
 
     #[test]
     fn parses_idle_compaction_parameters_at_both_limits() {

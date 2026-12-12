@@ -3,11 +3,12 @@
 // EventMessage renderer. Extracted from routes/agent.tsx so the public
 // /share/:token landing page can reuse the exact same rendering. Route files
 // import the pieces they need; agent.css stays imported at the route level.
-import { createContext, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentPropsWithoutRef, ReactNode, WheelEvent as ReactWheelEvent, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { parseWorkCommand, WorkDocument, workCards, type ReviewActions, type WorkCard } from "./work-panel";
 import {
   ArrowDownIcon,
   ArrowPathIcon,
@@ -3603,7 +3604,9 @@ export const EventMessage = memo(function EventMessage({
     []
   );
 
-  const copyableText = eventText(event).trim();
+  const rawText = eventText(event).trim();
+  const workCommand = isUserEvent(event) ? parseWorkCommand(rawText) : null;
+  const copyableText = workCommand ? [workCommand.label, workCommand.body].filter(Boolean).join("\n") : rawText;
 
   const handleCopy = async () => {
     if (!copyableText) return;
@@ -3700,7 +3703,10 @@ export const EventMessage = memo(function EventMessage({
           )}
           {textParts.length > 0 && (
             <div className="agent-user-bubble">
-              {textParts.map((part, index) => (
+              {workCommand ? <>
+                <span className="agent-work-badge agent-work-command">{workCommand.label}</span>
+                {workCommand.body && <div>{workCommand.body}</div>}
+              </> : textParts.map((part, index) => (
                 <span key={`${event.id}-text-${index}`}>{part.text}</span>
               ))}
             </div>
@@ -4058,7 +4064,7 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
         />
       </summary>
       <div className="agent-execution-tool-body agent-activity-tool-body">
-        {rawName !== label && (
+        {rawName !== label && rawName !== "read_artifact" && (
           <div className="agent-activity-raw-name">{rawName}</div>
         )}
         {execution.call && (
@@ -4460,7 +4466,11 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
   selectedSubagent,
   onOpenSubagent,
   showTrailingTyping,
+  documents,
+  review,
 }: {
+  documents: Map<string, { card: WorkCard; previous?: WorkCard }>;
+  review?: ReviewActions;
   block: Extract<TimelineBlock, { kind: "assistant" }>;
   onImageOpen: (images: ViewedImage[], initialIndex: number) => void;
   subagentSteps?: Map<string, Map<number, SubagentStep>>;
@@ -4487,16 +4497,25 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
       <div className="agent-response">
         {block.segments.map((segment, index) => {
           if (segment.kind === "activity") {
+            const inline = segment.steps.flatMap((step) => {
+              const location = step.kind === "tool_call" && step.execution.callLocation;
+              const document = location && documents.get(toolPartLocationKey(location));
+              return document ? [{ step, document }] : [];
+            });
+            const regular = segment.steps.filter((step) => !inline.some((entry) => entry.step === step));
             return (
-              <ActivitySegmentView
-                key={segment.key}
-                segment={segment}
-                sessionRunning={sessionRunning}
-                inTailAssistantBlock={block.isTailBlock}
-                subagentSteps={subagentSteps}
-                selectedSubagent={selectedSubagent}
-                onOpenSubagent={onOpenSubagent}
-              />
+              <Fragment key={segment.key}>
+                {regular.length > 0 && <ActivitySegmentView
+                  key={segment.key}
+                  segment={regular.length === segment.steps.length ? segment : { ...segment, steps: regular }}
+                  sessionRunning={sessionRunning}
+                  inTailAssistantBlock={block.isTailBlock}
+                  subagentSteps={subagentSteps}
+                  selectedSubagent={selectedSubagent}
+                  onOpenSubagent={onOpenSubagent}
+                />}
+                {inline.map(({ document }) => <WorkDocument key={document.card.key} {...document} review={review} />)}
+              </Fragment>
             );
           }
           if (segment.kind === "thinking") {
@@ -4558,7 +4577,11 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
   selectedSubagent = null,
   onOpenSubagent,
   showTyping = false,
+  cards,
+  review,
 }: {
+  cards?: WorkCard[];
+  review?: ReviewActions;
   events: AgentEvent[];
   toolExecutions: ToolExecutionIndex;
   lastUserIndex: number;
@@ -4578,6 +4601,17 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
     () => buildAgentTimeline(events, toolExecutions, sessionRunning),
     [events, toolExecutions, sessionRunning]
   );
+  const documents = useMemo(() => {
+    const all = cards ?? workCards(toolExecutions, events);
+    const next = new Map<string, WorkCard>();
+    const byLocation = new Map<string, { card: WorkCard; previous?: WorkCard }>();
+    for (const card of [...all].reverse()) {
+      if (card.kind === "todos") continue;
+      byLocation.set(card.location, { card, previous: next.get(card.group) });
+      next.set(card.group, card);
+    }
+    return byLocation;
+  }, [cards, events, toolExecutions]);
   const lastBlock = blocks[blocks.length - 1];
   const attachTypingToLastAssistant =
     showTyping && lastBlock?.kind === "assistant";
@@ -4613,6 +4647,8 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
           <AssistantTimelineBlockView
             key={block.key}
             block={block}
+            documents={documents}
+            review={review}
             onImageOpen={(images, initialIndex) =>
               onImageOpen(null, images, initialIndex)
             }

@@ -132,6 +132,10 @@ export function resolveActivitySegmentRunningState(
 
 export function activityToolLabel(name?: string): string {
   switch (name?.trim()) {
+    case "read_artifact":
+      return "读取工作产物";
+    case "update_todos":
+      return "更新任务清单";
     case "Read":
       return "读取文件";
     case "Write":
@@ -282,7 +286,13 @@ export function toolCallPreview(
   maxChars = 72
 ): string {
   const argsObj = asRecord(execution.call?.args);
+  if ((execution.call?.name || execution.result?.name) === "read_artifact") {
+    return typeof argsObj?.type === "string" && argsObj.type.trim() === "walkthrough" ? "完工说明" : "实施方案";
+  }
   if (!argsObj) return "";
+  if (execution.call?.name === "update_todos" && Array.isArray(argsObj.todos)) {
+    return `${argsObj.todos.filter((todo) => asRecord(todo)?.status === "completed").length}/${argsObj.todos.length}`;
+  }
   const keys = [
     "command",
     "cmd",

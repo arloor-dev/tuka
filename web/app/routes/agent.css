@@ -4919,13 +4919,91 @@
   border-radius: .85rem; margin-bottom: .4rem;
 }
 .agent-work summary { cursor: pointer; font-weight: 550; padding: .25rem; }
-.agent-work > summary { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .agent-work-list { max-height: 42dvh; overflow: auto; overflow-wrap: anywhere; line-height: 1.65; }
-.agent-work button, .agent-work a, .agent-plan-toggle {
+.agent-plan-toggle {
   cursor: pointer; padding: .3rem .55rem; margin-right: .35rem; font-size: .8rem;
   background: color-mix(in srgb, currentColor 7%, transparent); border-radius: .6rem;
 }
-.agent-work button:disabled { opacity: .45; cursor: default; }
 .agent-plan-toggle[aria-pressed=true] { background: #16664e; color: white; }
 .agent-work-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); gap: .75rem; }
 .agent-work-compare pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.agent-work-document,
+.agent-plan-review {
+  display: grid;
+  gap: .55rem;
+  min-width: 0;
+  padding: .75rem;
+  border: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  border-radius: .85rem;
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  overflow-wrap: anywhere;
+}
+.agent-work-document[data-status="pending"],
+.agent-plan-review {
+  border-color: color-mix(in srgb, #318471 55%, transparent);
+  background: color-mix(in srgb, #318471 12%, transparent);
+}
+.agent-plan-review {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  padding: .45rem .65rem;
+}
+.agent-plan-review > strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: .85rem;
+}
+.agent-work-document > header,
+.agent-work-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .35rem .5rem;
+}
+.agent-work-document > header > svg {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+}
+.agent-work-badge {
+  display: inline-block;
+  width: fit-content;
+  padding: .14rem .45rem;
+  border-radius: .45rem;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  font-size: .75rem;
+  font-weight: 600;
+}
+.agent-work-badge[data-status="pending"],
+.agent-work-badge[data-status="approved"],
+.agent-work-command {
+  background: color-mix(in srgb, #318471 23%, transparent);
+}
+.agent-user-bubble .agent-work-command { margin-bottom: .15rem; }
+.agent-work-actions button,
+.agent-work-actions a {
+  margin: 0;
+  padding: .28rem .55rem;
+  border-radius: .5rem;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font-size: .8rem;
+  cursor: pointer;
+}
+.agent-work-actions .agent-work-primary {
+  background: #16664e;
+  color: white;
+  font-weight: 600;
+}
+.agent-work-actions button:disabled { opacity: .5; cursor: default; }
+.agent-work-actions :is(button, a):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.agent-work-document summary { cursor: pointer; font-size: .82rem; }
+.agent-work > details > summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-work-list > .agent-work-document { margin-top: .45rem; }
+@media (max-width: 620px) {
+  .agent-plan-review { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
+}

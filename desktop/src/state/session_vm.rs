@@ -4,6 +4,118 @@ use crate::state::patch::{FileOp, PatchFile, applied_change};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkCommand<'a> {
+    Plan(&'a str),
+    Approve { ticket: &'a str, note: &'a str },
+    Keep(Option<&'a str>),
+}
+
+impl<'a> WorkCommand<'a> {
+    pub fn parse(text: &'a str) -> Option<Self> {
+        fn split_word(text: &str) -> (&str, &str) {
+            let text = text.trim();
+            let end = text.find(char::is_whitespace).unwrap_or(text.len());
+            (&text[..end], text[end..].trim_start())
+        }
+
+        let (command, rest) = split_word(text);
+        let (ticket, note) = split_word(rest);
+        let valid_ticket = || {
+            ticket.len() == 36
+                && ticket.bytes().enumerate().all(|(i, byte)| match i {
+                    8 | 13 | 18 | 23 => byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                })
+        };
+        match command {
+            "/plan" => Some(Self::Plan(rest)),
+            "/approve" if valid_ticket() => Some(Self::Approve { ticket, note }),
+            "/keep" if rest.is_empty() => Some(Self::Keep(None)),
+            "/keep" if note.is_empty() && valid_ticket() => Some(Self::Keep(Some(ticket))),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactStatus {
+    Pending,
+    Approved,
+    Kept,
+    Historical,
+    Current,
+}
+
+pub struct WorkDocument<'a> {
+    pub key: String,
+    pub kind: &'a str,
+    pub title: &'a str,
+    pub markdown: &'a str,
+    pub revision: u64,
+    pub ticket: Option<&'a str>,
+    pub status: ArtifactStatus,
+}
+
+impl<'a> WorkDocument<'a> {
+    pub fn from_call(call: &'a ToolCallItem) -> Option<Self> {
+        if call.name != "write_artifact" {
+            return None;
+        }
+        let args = call.args.as_ref()?;
+        let result = call.result.as_ref()?;
+        let kind = args["type"].as_str()?;
+        if !matches!(kind, "implementation_plan" | "walkthrough") {
+            return None;
+        }
+        let id = result["work_id"].as_str()?;
+        let revision = result["revision"].as_u64()?;
+        let ticket = match WorkCommand::parse(result["approval"].as_str().unwrap_or("")) {
+            Some(WorkCommand::Approve { ticket, note: "" }) if kind == "implementation_plan" => {
+                Some(ticket)
+            }
+            _ => None,
+        };
+        Some(Self {
+            key: format!("{id}:{kind}:{revision}"),
+            kind,
+            revision,
+            ticket,
+            title: args["title"].as_str()?,
+            markdown: args["content"].as_str()?,
+            status: ArtifactStatus::Current,
+        })
+    }
+
+    pub fn is_plan(&self) -> bool {
+        self.kind == "implementation_plan"
+    }
+}
+
+#[derive(Default)]
+pub struct WorkArtifacts<'a> {
+    pub documents: Vec<WorkDocument<'a>>,
+    pub todos: Option<&'a [Value]>,
+}
+
+impl<'a> WorkArtifacts<'a> {
+    pub fn pending(&self) -> Option<&WorkDocument<'a>> {
+        self.documents
+            .iter()
+            .find(|doc| doc.status == ArtifactStatus::Pending)
+    }
+}
+
+pub fn todo_progress(items: &[Value]) -> (usize, usize) {
+    (
+        items
+            .iter()
+            .filter(|item| item["status"] == "completed")
+            .count(),
+        items.len(),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageAttachmentView {
     pub name: String,
@@ -224,16 +336,16 @@ impl DisplayTurn {
         if self.is_user() {
             !self.user_text.is_empty()
         } else {
-            self.segments
-                .iter()
-                .any(|seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().trim().is_empty()))
+            self.segments.iter().any(
+                |seg| matches!(seg, TurnSegment::Text(doc) if !doc.raw_text().trim().is_empty()),
+            )
         }
     }
 
     pub fn has_thinking(&self) -> bool {
-        self.segments
-            .iter()
-            .any(|seg| matches!(seg, TurnSegment::Thinking(doc) if !doc.raw_text().trim().is_empty()))
+        self.segments.iter().any(
+            |seg| matches!(seg, TurnSegment::Thinking(doc) if !doc.raw_text().trim().is_empty()),
+        )
     }
 
     pub fn is_compaction(&self) -> bool {
@@ -457,6 +569,74 @@ impl SessionViewModel {
             .unwrap_or(false)
     }
 
+    pub fn work_artifacts(&self) -> WorkArtifacts<'_> {
+        use ArtifactStatus::*;
+        let mut artifacts = WorkArtifacts::default();
+        let mut latest_plan: Option<usize> = None;
+        let mut latest_walkthrough: Option<usize> = None;
+        let mut pending: Option<usize> = None;
+        let mut reviewing = false;
+        for turn in &self.turns {
+            if turn.is_user() {
+                let pending_ticket = pending.and_then(|index| artifacts.documents[index].ticket);
+                let status = match WorkCommand::parse(&turn.user_text) {
+                    Some(WorkCommand::Plan(_)) => {
+                        reviewing = true;
+                        Some(Historical)
+                    }
+                    Some(WorkCommand::Approve { ticket, .. }) if pending_ticket == Some(ticket) => {
+                        reviewing = false;
+                        Some(Approved)
+                    }
+                    Some(WorkCommand::Keep(ticket))
+                        if reviewing && (ticket.is_none() || pending_ticket == ticket) =>
+                    {
+                        reviewing = false;
+                        artifacts.todos = None;
+                        Some(Kept)
+                    }
+                    _ => None,
+                };
+                if let Some(status) = status
+                    && let Some(index) = pending.take()
+                {
+                    artifacts.documents[index].status = status;
+                }
+            }
+            for call in &turn.tool_calls {
+                if call.name == "update_todos"
+                    && call.result.as_ref().is_some_and(|result| {
+                        result["work_id"].is_string() && result["revision"].is_u64()
+                    })
+                    && let Some(items) =
+                        call.args.as_ref().and_then(|args| args["todos"].as_array())
+                {
+                    artifacts.todos = Some(items);
+                }
+                let Some(mut doc) = WorkDocument::from_call(call) else {
+                    continue;
+                };
+                let index = artifacts.documents.len();
+                let latest = if doc.is_plan() {
+                    pending = doc.ticket.map(|_| index);
+                    if pending.is_some() {
+                        reviewing = true;
+                        doc.status = Pending;
+                    }
+                    &mut latest_plan
+                } else {
+                    &mut latest_walkthrough
+                };
+                if let Some(previous) = latest.replace(index) {
+                    artifacts.documents[previous].status = Historical;
+                }
+                artifacts.documents.push(doc);
+            }
+        }
+        artifacts.documents.reverse();
+        artifacts
+    }
+
     /// Counts total tool invocations across the session.
     pub fn tool_call_count(&self) -> usize {
         self.turns.iter().map(|t| t.tool_calls.len()).sum()
@@ -479,6 +659,17 @@ impl SessionViewModel {
             if let Some(tc) = turn.tool_calls.iter().rev().find(|c| !c.completed) {
                 if tc.name == "ask_user" {
                     return "正在等待你的回复…".into();
+                }
+                if tc.name == "update_todos" {
+                    return tc
+                        .args
+                        .as_ref()
+                        .and_then(|args| args["todos"].as_array())
+                        .map(|items| {
+                            let (done, total) = todo_progress(items);
+                            format!("正在更新任务清单 · {done}/{total}")
+                        })
+                        .unwrap_or_else(|| "正在更新任务清单…".into());
                 }
                 let target = tc
                     .args
@@ -504,6 +695,8 @@ impl SessionViewModel {
                     "Read" => "正在读取文件",
                     "Grep" => "正在检索代码",
                     "Glob" => "正在查找文件",
+                    "write_artifact" => "正在保存工作产物",
+                    "read_artifact" => "正在读取工作产物",
                     other => other,
                 };
                 return if short.is_empty() {
@@ -708,12 +901,12 @@ impl SessionViewModel {
                     canonical
                         .tool_calls
                         .push(ToolCallItem::from_part(&event.invocation_id, part));
-                    if let Some(PendingSegment::ToolCalls(range)) = raw_segments.last_mut() {
-                        if range.end == tool_idx {
-                            range.end += 1;
-                        } else {
-                            raw_segments.push(PendingSegment::ToolCalls(tool_idx..tool_idx + 1));
-                        }
+                    if let Some(PendingSegment::ToolCalls(range)) = raw_segments.last_mut()
+                        && range.end == tool_idx
+                        && part.name != "write_artifact"
+                        && canonical.tool_calls[range.start].name != "write_artifact"
+                    {
+                        range.end += 1;
                     } else {
                         raw_segments.push(PendingSegment::ToolCalls(tool_idx..tool_idx + 1));
                     }
@@ -970,13 +1163,12 @@ fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
                 let tool_idx = turn.tool_calls.len();
                 turn.tool_calls
                     .push(ToolCallItem::from_part(&turn.invocation_id, part));
-                if let Some(TurnSegment::ToolCalls(range)) = turn.segments.last_mut() {
-                    if range.end == tool_idx {
-                        range.end += 1;
-                    } else {
-                        turn.segments
-                            .push(TurnSegment::ToolCalls(tool_idx..tool_idx + 1));
-                    }
+                if let Some(TurnSegment::ToolCalls(range)) = turn.segments.last_mut()
+                    && range.end == tool_idx
+                    && part.name != "write_artifact"
+                    && turn.tool_calls[range.start].name != "write_artifact"
+                {
+                    range.end += 1;
                 } else {
                     turn.segments
                         .push(TurnSegment::ToolCalls(tool_idx..tool_idx + 1));
@@ -1340,6 +1532,125 @@ mod tests {
     }
 
     #[test]
+    fn work_artifacts_replay_versions_reviews_and_latest_todo_snapshot() {
+        let first = "11111111-2222-4333-8444-555555555555";
+        let second = "11111111-2222-4333-8444-666666666666";
+        let mut vm = SessionViewModel::new("artifacts");
+        let doc = |rev, kind, ticket: Option<&str>| {
+            let id = format!("{kind}-{rev}");
+            let args = json!({"type":kind,"title":"Title","content":"# Full Markdown"});
+            let mut result = json!({"work_id":"w","revision":rev});
+            if let Some(ticket) = ticket {
+                result["approval"] = json!(format!("/approve {ticket}"));
+            }
+            make_event(
+                &id,
+                &id,
+                &id,
+                "assistant",
+                false,
+                false,
+                vec![
+                    EventPart {
+                        part_type: "tool_call".into(),
+                        name: "write_artifact".into(),
+                        call_id: id.clone(),
+                        args: Some(args),
+                        ..text_part("")
+                    },
+                    EventPart {
+                        part_type: "tool_result".into(),
+                        name: "write_artifact".into(),
+                        call_id: id.clone(),
+                        result: Some(result),
+                        ..text_part("")
+                    },
+                ],
+            )
+        };
+        let user = |id: &str, text: &str| {
+            make_event(id, id, id, "user", false, false, vec![text_part(text)])
+        };
+        vm.apply_event(&user("start", "/plan task"));
+        vm.apply_event(&doc(1, "implementation_plan", Some(first)));
+        assert_eq!(vm.work_artifacts().pending().unwrap().ticket, Some(first));
+
+        vm.apply_event(&user("feedback", "Revise the verification steps"));
+        assert!(vm.work_artifacts().pending().is_some());
+        vm.apply_event(&doc(2, "implementation_plan", Some(second)));
+        vm.apply_event(&user("stale", &format!("/approve {first} stale")));
+        let artifacts = vm.work_artifacts();
+        assert_eq!(artifacts.pending().unwrap().revision, 2);
+        assert_eq!(artifacts.documents[1].status, ArtifactStatus::Historical);
+
+        let mut restarted = vm.clone();
+        restarted.apply_event(&user("restart", "/plan another request"));
+        assert!(restarted.work_artifacts().pending().is_none());
+        assert_eq!(
+            restarted.work_artifacts().documents[0].status,
+            ArtifactStatus::Historical
+        );
+
+        for (id, revision, status) in [("t1", 1, "pending"), ("t2", 2, "completed")] {
+            vm.apply_event(&make_event(
+                id,
+                id,
+                id,
+                "assistant",
+                false,
+                false,
+                vec![
+                    EventPart {
+                        part_type: "tool_call".into(),
+                        name: "update_todos".into(),
+                        call_id: id.into(),
+                        args: Some(json!({"todos":[{"content":"Test","status":status}]})),
+                        ..text_part("")
+                    },
+                    EventPart {
+                        part_type: "tool_result".into(),
+                        name: "update_todos".into(),
+                        call_id: id.into(),
+                        result: Some(json!({"work_id":"w","revision":revision})),
+                        ..text_part("")
+                    },
+                ],
+            ));
+        }
+        let mut stale_keep = vm.clone();
+        stale_keep.apply_event(&user("keep", &format!("/keep {first}")));
+        assert!(stale_keep.work_artifacts().todos.is_some());
+        assert!(stale_keep.work_artifacts().pending().is_some());
+
+        for command in ["/keep".to_string(), format!("/keep {second}")] {
+            let mut kept = vm.clone();
+            kept.apply_event(&user("keep", &command));
+            let artifacts = kept.work_artifacts();
+            assert!(artifacts.pending().is_none());
+            assert!(artifacts.todos.is_none());
+            assert_eq!(artifacts.documents[0].status, ArtifactStatus::Kept);
+        }
+
+        vm.apply_event(&user("approve", &format!("/approve {second} add tests")));
+        vm.apply_event(&doc(1, "walkthrough", None));
+        let artifacts = vm.work_artifacts();
+        assert!(artifacts.pending().is_none());
+        assert_eq!(
+            artifacts
+                .documents
+                .iter()
+                .map(|doc| doc.status)
+                .collect::<Vec<_>>(),
+            [
+                ArtifactStatus::Current,
+                ArtifactStatus::Approved,
+                ArtifactStatus::Historical
+            ]
+        );
+        assert_eq!(todo_progress(artifacts.todos.unwrap()), (1, 1));
+    }
+
+    #[test]
     fn plan_review_follows_user_commands_only() {
         let mut vm = SessionViewModel::new("review");
         for (id, author, text, expected) in [
@@ -1352,7 +1663,13 @@ mod tests {
             ("g", "user", "/approve current", false),
         ] {
             vm.apply_event(&make_event(
-                id, id, id, author, false, false, vec![text_part(text)],
+                id,
+                id,
+                id,
+                author,
+                false,
+                false,
+                vec![text_part(text)],
             ));
             assert_eq!(vm.reviewing_plan(), expected, "{text}");
         }
@@ -1542,25 +1859,33 @@ mod tests {
             "error": "interrupted: the turn was stopped before this tool returned; its outcome is unknown and it may have partially run"
         }))
         .is_interrupted_result());
-        assert!(make_tc(json!({
-            "error": "aborted: tool call has no recorded result"
-        }))
-        .is_interrupted_result());
-        assert!(make_tc(json!({
-            "error": "browser_agent: cancelled: browser subagent cancelled",
-            "error_code": "cancelled"
-        }))
-        .is_interrupted_result());
-        assert!(make_tc(json!({
-            "partial": true,
-            "stop_reason": "cancelled",
-            "summary": "interrupted by user steering"
-        }))
-        .is_interrupted_result());
-        assert!(!make_tc(json!({
-            "error": "navigation failed: net::ERR_CONNECTION_REFUSED"
-        }))
-        .is_interrupted_result());
+        assert!(
+            make_tc(json!({
+                "error": "aborted: tool call has no recorded result"
+            }))
+            .is_interrupted_result()
+        );
+        assert!(
+            make_tc(json!({
+                "error": "browser_agent: cancelled: browser subagent cancelled",
+                "error_code": "cancelled"
+            }))
+            .is_interrupted_result()
+        );
+        assert!(
+            make_tc(json!({
+                "partial": true,
+                "stop_reason": "cancelled",
+                "summary": "interrupted by user steering"
+            }))
+            .is_interrupted_result()
+        );
+        assert!(
+            !make_tc(json!({
+                "error": "navigation failed: net::ERR_CONNECTION_REFUSED"
+            }))
+            .is_interrupted_result()
+        );
     }
 
     #[test]
@@ -1610,7 +1935,11 @@ mod tests {
         assert!(!vm.turns[0].tool_calls[1].completed);
 
         // Duplicate early notification is a no-op once completed.
-        assert!(!vm.apply_early_tool_result("inv1", "c-img", Some(json!({"description": "stale"}))));
+        assert!(!vm.apply_early_tool_result(
+            "inv1",
+            "c-img",
+            Some(json!({"description": "stale"}))
+        ));
 
         // Later ADK canonical merged tool_result updates both calls cleanly.
         let merged_resp = make_event(
@@ -1933,7 +2262,9 @@ mod tests {
             "assistant",
             true,
             false,
-            vec![text_part("](https://example.com)\n\n```rust\nfn main() {}\n```")],
+            vec![text_part(
+                "](https://example.com)\n\n```rust\nfn main() {}\n```",
+            )],
         ));
 
         assert_eq!(vm.turns.len(), 1);

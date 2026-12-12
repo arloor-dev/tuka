@@ -8,6 +8,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolStatusFaile
 import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolStatusLabel
 import com.anonymous.stocknative.nativeapp.core.agent.agentHostedToolStatusTerminal
 import com.anonymous.stocknative.nativeapp.core.agent.HostedToolKind
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -104,6 +105,8 @@ internal data class ActivitySummary(
 }
 
 internal fun activityToolLabel(name: String?): String = when (name?.trim()) {
+    "read_artifact" -> "读取工作产物"
+    "update_todos" -> "更新任务清单"
     "Read" -> "读取文件"
     "Write" -> "写入文件"
     "Edit" -> "编辑文件"
@@ -205,7 +208,15 @@ internal fun cleanShellPreview(raw: String): String {
 }
 
 internal fun toolCallPreview(execution: ToolExecution, maxChars: Int = 64): String {
-    val argsObj = execution.call?.args.asObject() ?: return ""
+    val argsObj = execution.call?.args.asObject()
+    if ((execution.call?.name ?: execution.result?.name) == "read_artifact") {
+        return if (argsObj?.stringField("type")?.trim() == "walkthrough") "完工说明" else "实施方案"
+    }
+    if (argsObj == null) return ""
+    if (execution.call?.name == "update_todos") {
+        val todos = argsObj["todos"] as? JsonArray ?: return ""
+        return "${todos.count { it.asObject()?.stringField("status") == "completed" }}/${todos.size}"
+    }
     val keys = listOf("command", "cmd", "path", "file_path", "pattern", "query", "url", "task", "name")
     val target = keys.firstNotNullOfOrNull { key ->
         argsObj.stringField(key)?.trim()?.takeIf { it.isNotEmpty() }
