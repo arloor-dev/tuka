@@ -278,7 +278,7 @@ func (b *Backend) ID() string                  { return b.profile.ID }
 func (b *Backend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
 
 func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
-	if b.profile.FixedModel == "" {
+	if b.profile.FixedModel == "" || b.profile.ID == "deepseek" {
 		return b.listModels(ctx)
 	}
 	models := append([]tukemodel.ModelDescriptor(nil), b.models...)

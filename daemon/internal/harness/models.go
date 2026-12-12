@@ -217,11 +217,22 @@ func buildModelStack(
 	mainLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: mainThinking, HostedTools: modelCfg.HostedTools,
+		InputLimitOverride: modelCfg.InputLimitOverride, OmitOutputLimit: modelCfg.OpenAIOAuth,
+		CompactionRatio: effectiveTriggerRatio(modelCfg.TriggerRatio),
 	}
 	compactionLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: mainThinking, RequestTimeout: defaultCompactionTimeout,
 	}
+	compactionLLM.ContextEstimator = &contextusage.Estimator{}
+	compactionLLM.OmitOutputLimit = mainLLM.OmitOutputLimit
+	compactionLLM.InputLimitOverride = mainLLM.InputLimitOverride
+	mainLLM.Summary = compactionLLM
+	mainLLM.Logger = logger
+	mainLLM.Role = "main"
+	mainLLM.FallbackInput = hardInputTokens
+	compactionLLM.Logger = logger
+	compactionLLM.Role = "summary"
 	auxiliaryLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingOff, AllowEnable: true},
@@ -241,6 +252,12 @@ func buildModelStack(
 		// Gemini validates thought signatures on function calls during tool replay.
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: providerID == ProviderGemini},
 	}
+	subagentLLM.Summary = compactionLLM
+	subagentLLM.Logger = logger
+	subagentLLM.Role = "worker"
+	subagentLLM.CompactionRatio = mainLLM.CompactionRatio
+	subagentLLM.InputLimitOverride = mainLLM.InputLimitOverride
+	subagentLLM.OmitOutputLimit = mainLLM.OmitOutputLimit
 	compactionCfg, err := nativeCompactionConfig(modelCfg, compactionLLM, logger)
 	if err != nil {
 		return configuredModelStack{}, err
@@ -275,14 +292,10 @@ func nativeCompactionConfig(modelCfg ModelConfig, compactionLLM adkmodel.LLM, lo
 	if !modelCfg.EnableLocalCompaction {
 		return nil, nil
 	}
-	triggerRatio := modelCfg.TriggerRatio
-	if triggerRatio == 0 {
-		triggerRatio = defaultTriggerRatio
-	}
 	if modelCfg.MaxInputTokens <= 0 {
 		return nil, fmt.Errorf("context compaction requires a positive input token budget")
 	}
-	threshold := int(float64(modelCfg.MaxInputTokens) * triggerRatio)
+	threshold := int(float64(modelCfg.MaxInputTokens) * effectiveTriggerRatio(modelCfg.TriggerRatio))
 	if threshold <= 0 {
 		return nil, fmt.Errorf("context compaction token threshold must be positive")
 	}
@@ -302,6 +315,13 @@ func nativeCompactionConfig(modelCfg ModelConfig, compactionLLM adkmodel.LLM, lo
 		EventRetentionSize: retention,
 		Summarizer:         summarizer,
 	}, nil
+}
+
+func effectiveTriggerRatio(ratio float64) float64 {
+	if ratio == 0 {
+		return defaultTriggerRatio
+	}
+	return ratio
 }
 
 func compactionSummarizerConfig(modelCfg ModelConfig, llm adkmodel.LLM, logger *slog.Logger, promptTemplate string) contextcompact.Config {

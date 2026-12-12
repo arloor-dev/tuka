@@ -5,6 +5,8 @@ pub(super) struct ChatModels {
     pub defaults: HashMap<String, ChatModel>,
     pub selection: Option<ChatModel>,
     pub dirty: bool,
+    pub rejected: HashMap<String, RunSSERequest>,
+    pub switch_back: HashMap<String, ChatModel>,
     // Never mix chat catalogs (saved credentials) with unsaved settings drafts.
     pub catalogs: HashMap<String, Arc<ProviderCatalog>>,
     pub workers: HashMap<String, gpui::Task<()>>,
@@ -63,15 +65,22 @@ impl TukaApp {
     // account change also prevents late responses from updating the new menu.
     pub(super) fn sync_chat_catalogs(&mut self, cx: &mut Context<Self>) {
         let models = &mut self.chat_models;
-        let sources: Vec<_> = ["openai", "openaiOAuth", "grok", "gemini", "googleAiStudio"]
-            .into_iter()
-            .filter(|source| {
-                models
-                    .defaults
-                    .values()
-                    .any(|m| m.catalog_provider == *source)
-            })
-            .collect();
+        let sources: Vec<_> = [
+            "openai",
+            "openaiOAuth",
+            "grok",
+            "gemini",
+            "googleAiStudio",
+            "deepseek",
+        ]
+        .into_iter()
+        .filter(|source| {
+            models
+                .defaults
+                .values()
+                .any(|m| m.catalog_provider == *source)
+        })
+        .collect();
         models.workers.retain(|s, _| sources.contains(&s.as_str()));
         models.catalogs.retain(|s, _| sources.contains(&s.as_str()));
         models.failed.retain(|s| sources.contains(&s.as_str()));
@@ -247,9 +256,19 @@ impl TukaApp {
                             catalog_provider: source.clone(),
                         };
                         menu = menu.item(
-                            PopupMenuItem::new(m.id.clone())
-                                .checked(!follows_default && m.id == id)
-                                .on_click(move |_, _, cx| choose(choice.clone(), cx)),
+                            PopupMenuItem::new({
+                                let n = m
+                                    .token_limits
+                                    .input_token_limit
+                                    .max(m.token_limits.context_window);
+                                if n > 0 {
+                                    format!("{} · {}K", m.id, n / 1000)
+                                } else {
+                                    m.id.clone()
+                                }
+                            })
+                            .checked(!follows_default && m.id == id)
+                            .on_click(move |_, _, cx| choose(choice.clone(), cx)),
                         );
                     }
                 }

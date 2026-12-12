@@ -8,21 +8,30 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/model/contextusage"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 )
 
 func TestChatModelSwitchEndToEnd(t *testing.T) {
 	// Capture the actual Responses wire request after ADK history replay.
 	requests := make(chan string, 10)
+	var catalogCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			catalogCalls.Add(1)
+			fmt.Fprint(w, `{"models":[{"slug":"gpt-5.4","context_window":8000},{"slug":"gpt-6.2","context_length":1000},{"slug":"gpt-tiny","context_window":200,"max_context_window":8000}]}`)
+			return
+		}
 		var wire struct {
 			Model     string
 			Reasoning struct{ Effort string }
@@ -59,7 +68,10 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "gpt-5.4", Thinking: model.ThinkingRequest{Level: model.ThinkingHigh}}
+	bridge := &adkbridge.Bridge{
+		Backend: backend, DefaultModel: "gpt-5.4", Thinking: model.ThinkingRequest{Level: model.ThinkingHigh},
+		ContextEstimator: &contextusage.Estimator{},
+	}
 	root, err := llmagent.New(llmagent.Config{Name: "test_agent", Model: bridge})
 	if err != nil {
 		t.Fatal(err)
@@ -93,25 +105,53 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 		newSession bool
 		extra      string
 		want       string
+		message    string
 	}{
-		{true, "", "gpt-5.4:high:false"},
-		{false, `,"chatModel":{"id":"gpt-6.2","thinkingLevel":"low"}`, "gpt-6.2:low:true"},
-		{true, "", "gpt-5.4:high:false"}, // another session shares the bridge
-		{false, "", "gpt-6.2:low:true"},
-		{false, `,"chatModel":{"id":"gpt-6.2","thinkingLevel":"xhigh"}`, "gpt-6.2:xhigh:true"},
-		{false, `,"chatModel":{}`, "gpt-5.4:high:true"},
-		{false, "", "gpt-5.4:high:true"},
-		{true, `,"chatModel":{"id":"gpt-6.2","thinkingLevel":"auto"}`, "gpt-6.2::false"},
+		{true, "", "gpt-5.4:high:false", "hello"},
+		{false, `,"chatModel":{"id":"gpt-6.2","thinkingLevel":"low"}`, "gpt-6.2:low:true", "hello"},
+		{true, "", "gpt-5.4:high:false", "hello"}, // another session shares the bridge
+		{false, "", "gpt-6.2:low:true", strings.Repeat(" historical detail", 200)},
+		{false, `,"chatModel":{"id":"gpt-tiny","thinkingLevel":"low"}`, "", "short follow-up"},
+		{false, "", "gpt-6.2:low:true", "still using the previous model"},
+		{false, `,"chatModel":{"id":"gpt-6.2","thinkingLevel":"xhigh"}`, "gpt-6.2:xhigh:true", "hello"},
+		{false, `,"chatModel":{}`, "gpt-5.4:high:true", "hello"},
+		{false, "", "gpt-5.4:high:true", "hello"},
+		{true, `,"chatModel":{"id":"gpt-6.2","thinkingLevel":"auto"}`, "gpt-6.2::false", "hello"},
 	} {
 		id := sid
 		if tc.newSession {
 			id = ""
 		}
-		body := fmt.Sprintf(`{"sessionId":%q,"message":"hello"%s}`, id, tc.extra)
+		body := fmt.Sprintf(`{"sessionId":%q,"message":%q%s}`, id, tc.message, tc.extra)
 		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(body))
 		setTestIdentity(req, "user")
 		rec := httptest.NewRecorder()
 		server.ServeHTTP(rec, req)
+		if tc.want == "" {
+			stored, getErr := sessions.Get(t.Context(), &session.GetRequest{AppName: "tuke", UserID: "user", SessionID: sid})
+			if getErr != nil {
+				t.Fatal(getErr)
+			}
+			for ev := range stored.Session.Events().All() {
+				if ev.Content != nil && len(ev.Content.Parts) > 0 && ev.Content.Parts[0].Text == tc.message {
+					t.Fatal("rejected input persisted")
+				}
+			}
+			text := rec.Body.String()
+			if !strings.Contains(text, `"targetModel":"gpt-tiny"`) || strings.Contains(text, tc.message) {
+				t.Fatal(text)
+			}
+			if rec.Code != 200 || !strings.Contains(text, `"code":"model_switch_context_exceeded"`) ||
+				!strings.Contains(text, "请切回刚才的模型 gpt-6.2") || !strings.Contains(text, "200 个") {
+				t.Fatalf("want switch rejection, got %d %s", rec.Code, text)
+			}
+			select {
+			case got := <-requests:
+				t.Fatalf("rejected switch sent provider request: %s", got)
+			default:
+			}
+			continue
+		}
 		if rec.Code != 200 || strings.Contains(rec.Body.String(), "event: error") {
 			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
 		}
@@ -134,7 +174,7 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 		setTestIdentity(get, "user")
 		detail := httptest.NewRecorder()
 		server.ServeHTTP(detail, get)
-		var restored struct{ ChatModel *chatModel }
+		var restored struct{ ChatModel *ChatModel }
 		if err := json.Unmarshal(detail.Body.Bytes(), &restored); err != nil || detail.Code != 200 {
 			t.Fatalf("get session: %s", detail.Body.String())
 		}
@@ -145,6 +185,9 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 		} else if restored.ChatModel != nil {
 			t.Fatalf("unexpected override: %s", detail.Body.String())
 		}
+	}
+	if got := catalogCalls.Load(); got != 1 {
+		t.Fatalf("expected one runtime catalog fetch, got %d", got)
 	}
 }
 

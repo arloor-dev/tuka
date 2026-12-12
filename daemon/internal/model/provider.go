@@ -69,11 +69,66 @@ type Capabilities struct {
 }
 
 type ModelDescriptor struct {
+	Aliases         []string      `json:"aliases,omitempty"`
 	DefaultThinking ThinkingLevel `json:"default_thinking,omitempty"`
 	InferredLevels  bool          `json:"inferred_levels,omitempty"`
 	ID              string        `json:"id"`
 	DisplayName     string        `json:"display_name,omitempty"`
 	Capabilities    Capabilities  `json:"capabilities"`
+	TokenLimits     TokenLimits   `json:"token_limits,omitzero"` // Advertised limits only, not local defaults.
+}
+
+type TokenLimits struct {
+	Source  string `json:"-"`                       // Runtime provenance; never part of the provider contract.
+	Context int64  `json:"contextWindow,omitempty"` // Shared input/output window.
+	Input   int64  `json:"inputTokenLimit,omitempty"`
+	Output  int64  `json:"outputTokenLimit,omitempty"`
+}
+
+func (l TokenLimits) HasInputBudget() bool { return l.Input > 0 || l.Context > 0 }
+
+// InputBudget returns zero when the catalog does not establish an input limit.
+// An independent input limit doesn't need an output reservation.
+func (l TokenLimits) InputBudget(output int64) int64 {
+	if l.Output > 0 {
+		output = min(output, l.Output)
+	}
+	if l.Context > 0 {
+		shared := max(0, l.Context-max(0, output))
+		if l.Input > 0 {
+			return min(shared, l.Input)
+		}
+		return shared
+	}
+	return max(0, l.Input)
+}
+
+// ModelBudget is the effective budget for one request, not a rolling total.
+type ModelBudget struct {
+	MaxInput  int64
+	MaxOutput int64
+	Threshold int
+}
+
+func (l TokenLimits) Budget(output, override int64, omitOutput bool, ratio float64, fallback int) ModelBudget {
+	if omitOutput {
+		output = 0
+	} else if l.Output > 0 {
+		output = min(output, l.Output)
+	}
+	input := l.InputBudget(output)
+	if override > 0 {
+		if !l.HasInputBudget() {
+			input = override
+		} else {
+			input = min(input, override)
+		}
+	}
+	threshold := fallback
+	if (l.HasInputBudget() || override > 0) && ratio > 0 && fallback > 0 {
+		threshold = max(1, int(float64(input)*ratio))
+	}
+	return ModelBudget{MaxInput: input, MaxOutput: output, Threshold: threshold}
 }
 
 type BackendDescriptor interface {

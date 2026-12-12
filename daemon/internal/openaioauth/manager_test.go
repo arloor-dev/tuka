@@ -644,12 +644,16 @@ func TestMultiAccountLoginSwitchReauthAndLogout(t *testing.T) {
 	}
 
 	// 4. Switch back to Alice personal and verify Token() + persisted legacy mirror.
+	beforeSwitch := mgr.Status()
 	switched, err := mgr.SwitchAccount(aliceID)
 	if err != nil {
 		t.Fatalf("SwitchAccount(alice): %v", err)
 	}
 	if switched.ActiveAccountID != aliceID || switched.Email != "alice@example.com" || switched.PlanType != "pro" {
 		t.Fatalf("unexpected switched status: %+v", switched)
+	}
+	if switched.AccountSelection != beforeSwitch.AccountSelection+1 {
+		t.Fatalf("account selection revision did not advance: before=%d after=%d", beforeSwitch.AccountSelection, switched.AccountSelection)
 	}
 	tok, err = mgr.Token(context.Background())
 	if err != nil || tok != "at_alice_1" {

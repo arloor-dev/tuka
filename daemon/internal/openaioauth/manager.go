@@ -69,9 +69,9 @@ type Config struct {
 	// its UpdatedAt exceeds this age (while still honoring earliest_refresh_at).
 	// Defaults to 3 days when BackgroundRefreshInterval > 0.
 	BackgroundRefreshMaxAge time.Duration
-	HTTPClient   *http.Client
-	Logger       *slog.Logger
-	Now          func() time.Time
+	HTTPClient              *http.Client
+	Logger                  *slog.Logger
+	Now                     func() time.Time
 	// OnChange is invoked asynchronously whenever the OAuth status transitions
 	// (callback completed/failed, account switch, refresh invalid_grant, logout, etc.).
 	OnChange func(Status)
@@ -113,6 +113,9 @@ type Status struct {
 	RestartRequired  bool             `json:"restartRequired,omitempty"`
 	Silent           bool             `json:"silent,omitempty"`
 	Accounts         []AccountSummary `json:"accounts,omitempty"`
+	// AccountSelection changes on login, logout and account switches, including
+	// A → B → A while a catalog request is using B's token.
+	AccountSelection uint64 `json:"-"`
 }
 
 // StartOptions customizes how an OAuth authorization flow is initiated.
@@ -154,13 +157,14 @@ type Manager struct {
 	logger     *slog.Logger
 	now        func() time.Time
 
-	mu              sync.Mutex
-	record          Record
-	flowError       string
-	pending         *pendingFlow
-	discovery       *cachedDiscovery
-	jwks            *cachedJWKS
-	accountVersions map[string]uint64
+	mu               sync.Mutex
+	record           Record
+	flowError        string
+	pending          *pendingFlow
+	discovery        *cachedDiscovery
+	jwks             *cachedJWKS
+	accountVersions  map[string]uint64
+	accountSelection uint64
 
 	// accountLocks serializes token refresh/logout per account ID so concurrent LLM calls
 	// and background sweeps never reuse a rotated token on the same account, while a slow
@@ -299,7 +303,8 @@ func (m *Manager) statusLocked() Status {
 	}
 
 	st := Status{
-		Accounts: accounts,
+		Accounts:         accounts,
+		AccountSelection: m.accountSelection,
 	}
 	if active, ok := rec.ActiveAccount(); ok {
 		connected := active.IsConnected()
@@ -524,6 +529,9 @@ func (m *Manager) SwitchAccount(accountID string) (Status, error) {
 			m.record.Normalize()
 			m.mu.Unlock()
 			return Status{}, err
+		}
+		if prevActive != targetID {
+			m.accountSelection++
 		}
 		m.flowError = ""
 	}
@@ -812,6 +820,7 @@ func (m *Manager) LogoutAccount(ctx context.Context, accountID string, resetClie
 			return err
 		}
 		m.record = next
+		m.accountSelection++
 		m.bumpAccountVersionLocked(targetID)
 		m.flowError = ""
 		status := m.statusLocked()
@@ -1352,6 +1361,7 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 		return
 	}
 	m.record = next
+	m.accountSelection++
 	m.bumpAccountVersionLocked(entry.ID)
 	m.flowError = ""
 	status := m.statusLocked()

@@ -12,32 +12,32 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
-// The provider is still bound by modelProvider. An absent selection inherits
+// ChatModel is a model choice within the bound provider. An absent selection inherits
 // session state; an explicit empty pair restores the runtime defaults.
-type chatModel struct {
+type ChatModel struct {
 	ID            string              `json:"id"`
 	ThinkingLevel model.ThinkingLevel `json:"thinkingLevel"`
 }
 
-func sessionChatModel(sess session.Session) chatModel {
+func SessionChatModel(sess session.Session) ChatModel {
 	if sess == nil {
-		return chatModel{}
+		return ChatModel{}
 	}
 	id, _ := sess.State().Get("chatModelId")
 	level, _ := sess.State().Get("chatThinkingLevel")
 	name, _ := id.(string)
 	effort, _ := level.(string)
-	return chatModel{name, model.ThinkingLevel(effort)}
+	return ChatModel{name, model.ThinkingLevel(effort)}
 }
 
-func (m chatModel) stateDelta() map[string]any {
+func (m ChatModel) stateDelta() map[string]any {
 	return map[string]any{"chatModelId": m.ID, "chatThinkingLevel": string(m.ThinkingLevel)}
 }
 
 var geminiChatModelID = regexp.MustCompile(`^gemini-[a-zA-Z0-9._-]+$`)
 
-func (m chatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
-	if m == (chatModel{}) {
+func (m ChatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
+	if m == (ChatModel{}) {
 		return true
 	}
 	if llm == nil || m.ID == "" || len(m.ID) > 256 || strings.ContainsAny(m.ID, " \t\r\n\x00") || m.ThinkingLevel == "" {
@@ -69,7 +69,7 @@ func (m chatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
 
 // Provide offline hints without contacting an upstream on every session load.
 // The desktop's explicitly fetched catalog takes precedence over these hints.
-func (s *Server) chatModelView(ctx context.Context, llm *adkbridge.Bridge, m chatModel) map[string]any {
+func (s *Server) chatModelView(ctx context.Context, llm *adkbridge.Bridge, m ChatModel) map[string]any {
 	provider := llm.Backend.ID()
 	var levels []model.ThinkingLevel
 	switch provider {

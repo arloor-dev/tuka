@@ -42,6 +42,10 @@ func TestFlashIsTheOnlyModel(t *testing.T) {
 	}
 	requests := make(chan wireRequest, 3)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			fmt.Fprint(w, `{"data":[{"id":"deepseek-pro"},{"id":"deepseek-flash","context_window":1048576,"max_output_tokens":393216,"effort":{"supported_levels":["high","max"],"default_level":"high"}}]}`)
+			return
+		}
 		var wire wireRequest
 		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
 			t.Errorf("decode request: %v", err)
@@ -67,7 +71,7 @@ func TestFlashIsTheOnlyModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	models, err := backend.DiscoverModels(t.Context())
-	if err != nil || len(models) != 1 || models[0].ID != "deepseek-flash" {
+	if err != nil || len(models) != 1 || models[0].ID != "deepseek-flash" || models[0].TokenLimits.Context != 1048576 || models[0].TokenLimits.Output != 393216 || len(models[0].Capabilities.ThinkingLevels) != 3 {
 		t.Fatalf("models = %+v, err = %v; want only deepseek-flash", models, err)
 	}
 	for _, tc := range []struct {

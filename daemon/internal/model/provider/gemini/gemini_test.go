@@ -764,7 +764,7 @@ func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
 					fmt.Fprint(w, `{"models":[{"name":"models/gemini-embedding-001"}],"nextPageToken":"more"}`)
 					return
 				}
-				fmt.Fprint(w, `{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"],"thinking":true}]}`)
+				fmt.Fprint(w, `{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"],"thinking":true,"inputTokenLimit":1048576,"outputTokenLimit":65536}]}`)
 			} else {
 				if !strings.HasSuffix(r.URL.Path, "/publishers/google/models") {
 					t.Errorf("vertex path %q", r.URL.Path)
@@ -780,6 +780,13 @@ func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
 		server.Close()
 		if err != nil || len(models) != 1 || models[0].ID != "gemini-4-hydrogen" || len(models[0].Capabilities.ThinkingLevels) != 4 {
 			t.Fatalf("studio=%v models=%+v err=%v", studio, models, err)
+		}
+		want := tukemodel.TokenLimits{}
+		if studio {
+			want = tukemodel.TokenLimits{Input: 1048576, Output: 65536}
+		}
+		if models[0].TokenLimits != want {
+			t.Fatalf("studio=%v catalog limits=%+v, want %+v", studio, models[0].TokenLimits, want)
 		}
 	}
 	for level, want := range map[tukemodel.ThinkingLevel]int32{"low": 1024, "medium": 4096, "high": 16384} {

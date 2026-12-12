@@ -110,7 +110,8 @@ func TestIdleWorkerCompactsEligibleSessionAndIsIdempotent(t *testing.T) {
 		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
 			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
 		},
-		ResolveModel: func(provider string) (IdleModelTarget, bool) {
+		ResolveModel: func(_ context.Context, sess session.Session) (IdleModelTarget, bool) {
+			provider, _ := sess.State().Get("modelProvider")
 			if provider != "openai" {
 				return IdleModelTarget{}, false
 			}
@@ -249,7 +250,7 @@ func TestIdleWorkerDiscardsSummaryOnConcurrentActivity(t *testing.T) {
 				UserID: "local", SessionID: "sess-race", Model: "openai", ActivityAt: idleAt,
 			}}, nil
 		},
-		ResolveModel: func(string) (IdleModelTarget, bool) {
+		ResolveModel: func(context.Context, session.Session) (IdleModelTarget, bool) {
 			return IdleModelTarget{
 				Provider: "openai", Summarizer: summarizer, HardThreshold: 200_000,
 				Estimate: func(_ context.Context, events []*session.Event) (int, error) {
@@ -330,7 +331,7 @@ func TestIdleWorkerSkipsSmallOrIneffectiveCompaction(t *testing.T) {
 		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
 			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
 		},
-		ResolveModel: func(string) (IdleModelTarget, bool) {
+		ResolveModel: func(context.Context, session.Session) (IdleModelTarget, bool) {
 			return IdleModelTarget{
 				Provider: "openai", Summarizer: summarizer, HardThreshold: 200_000,
 				Estimate: func(_ context.Context, events []*session.Event) (int, error) {
@@ -416,7 +417,7 @@ func TestIdleWorkerFindsEligibleCandidates(t *testing.T) {
 					}
 					return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
 				},
-				ResolveModel: func(string) (IdleModelTarget, bool) {
+				ResolveModel: func(context.Context, session.Session) (IdleModelTarget, bool) {
 					return IdleModelTarget{
 						Summarizer: summarizer,
 						Estimate: func(_ context.Context, events []*session.Event) (int, error) {
@@ -478,7 +479,7 @@ func TestIdleWorkerApplyCancelsOldScanAndDiscardsItsAttempt(t *testing.T) {
 		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
 			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
 		},
-		ResolveModel: func(string) (IdleModelTarget, bool) {
+		ResolveModel: func(context.Context, session.Session) (IdleModelTarget, bool) {
 			return IdleModelTarget{
 				Summarizer: summarizer,
 				Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
@@ -586,7 +587,8 @@ func TestIdleWorkerBlacklistsSessionAfterCompactionError(t *testing.T) {
 		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
 			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
 		},
-		ResolveModel: func(provider string) (IdleModelTarget, bool) {
+		ResolveModel: func(_ context.Context, sess session.Session) (IdleModelTarget, bool) {
+			provider, _ := sess.State().Get("modelProvider")
 			if provider == "bad-model" {
 				return IdleModelTarget{
 					Provider:      "bad-model",
@@ -680,7 +682,7 @@ func TestIdleWorkerBlacklistsSessionAfterEstimateError(t *testing.T) {
 		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
 			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
 		},
-		ResolveModel: func(string) (IdleModelTarget, bool) {
+		ResolveModel: func(context.Context, session.Session) (IdleModelTarget, bool) {
 			return IdleModelTarget{
 				Provider:   "openai",
 				Summarizer: summarizer,
@@ -749,7 +751,7 @@ func TestIdleWorkerDoesNotBlacklistOnContextCancellation(t *testing.T) {
 		ListCandidates: func(listCtx context.Context, minAt, maxAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error) {
 			return services.Catalog.ListIdleCandidates(listCtx, "tuka", minAt, maxAt, after, limit)
 		},
-		ResolveModel: func(string) (IdleModelTarget, bool) {
+		ResolveModel: func(context.Context, session.Session) (IdleModelTarget, bool) {
 			return IdleModelTarget{
 				Provider:      "openai",
 				Summarizer:    summarizer,

@@ -124,6 +124,7 @@ type SessionSelectionStore interface {
 // ModelRuntime contains the provider-specific dependencies selected for one
 // immutable conversation model binding.
 type ModelRuntime struct {
+	BindBudget     func(context.Context) context.Context
 	Runner         *runner.Runner
 	ModelSystem    string
 	TitleGenerator TitleGenerator
@@ -1193,6 +1194,9 @@ func (p *Plugin) streamAgent(ctx context.Context, runtime ModelRuntime, modelNam
 	input := genai.NewContentFromText(prompt, genai.RoleUser)
 	input.Parts = append(input.Parts, imageParts...)
 	runOptions := append([]runner.RunOption{runner.WithYieldUserMessage()}, options...)
+	if runtime.BindBudget != nil {
+		ctx = runtime.BindBudget(ctx)
+	}
 	events := runtime.Runner.Run(ctx, userID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE, MaxLLMCalls: defaultMainTurnMaxLLMCalls,
 	}, runOptions...)

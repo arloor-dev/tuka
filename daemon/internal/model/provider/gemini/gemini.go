@@ -173,7 +173,8 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 		if len(caps.ThinkingLevels) == 0 {
 			def = tukemodel.ThinkingAuto
 		}
-		out = append(out, tukemodel.ModelDescriptor{ID: id, DisplayName: m.DisplayName, Capabilities: caps, InferredLevels: true, DefaultThinking: def})
+		out = append(out, tukemodel.ModelDescriptor{ID: id, DisplayName: m.DisplayName, Capabilities: caps, InferredLevels: true, DefaultThinking: def,
+			TokenLimits: tukemodel.TokenLimits{Input: max(0, int64(m.InputTokenLimit)), Output: max(0, int64(m.OutputTokenLimit))}})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("no Gemini generation models")

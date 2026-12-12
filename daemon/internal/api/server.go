@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -110,7 +111,8 @@ type Config struct {
 	// Media stores locally uploaded images and documents content-addressed on disk.
 	Media *localmedia.Store
 	// Settings manages local config.json and dynamic preferences (default_model).
-	Settings *localsettings.Store
+	Settings      *localsettings.Store
+	ModelCatalogs *ModelCatalogs
 	// Events fans out real-time SSE notifications to connected desktop clients.
 	Events *EventHub
 	// DaemonContext cancels work that intentionally survives a client disconnect.
@@ -161,6 +163,7 @@ type ModelRuntime struct {
 	MainLLM        *adkbridge.Bridge
 	TitleGenerator *TitleGenerator
 	ModelSystem    string
+	CatalogProfile func() CatalogProfile
 }
 
 type Server struct {
@@ -428,9 +431,14 @@ func (r *runRegistry) eventsAfter(userID, sessionID string, cursor uint64) ([]Ev
 }
 
 type ErrorView struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable,omitempty"`
+	PreviousThinkingLevel string `json:"previousThinkingLevel,omitempty"`
+	PreviousModel         string `json:"previousModel,omitempty"`
+	TargetModel           string `json:"targetModel,omitempty"`
+	EstimatedInputTokens  int    `json:"estimatedInputTokens,omitempty"`
+	MaxInputTokens        int64  `json:"maxInputTokens,omitempty"`
+	Code                  string `json:"code"`
+	Message               string `json:"message"`
+	Retryable             bool   `json:"retryable,omitempty"`
 }
 
 func NewServer(cfg Config) (*Server, error) {
@@ -470,6 +478,13 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.DaemonContext == nil {
 		cfg.DaemonContext = context.Background()
+	}
+	if cfg.ModelCatalogs == nil {
+		var path string
+		if cfg.Settings != nil {
+			path = cfg.Settings.ConfigPath()
+		}
+		cfg.ModelCatalogs = NewModelCatalogs(path)
 	}
 	if cfg.UserHeader == "" {
 		cfg.UserHeader = defaultUserHeader
@@ -846,7 +861,7 @@ func (s *Server) storedSession(ctx context.Context, userID, sessionID string) (s
 	return response.Session, nil
 }
 
-// sessionModel returns the immutable provider selected when the conversation
+// SessionProvider returns the immutable provider selected when the conversation
 // started. Sessions created before modelProvider was introduced are upgraded
 // lazily by inspecting their provider-owned continuation envelope; histories
 // without such an envelope are provider-neutral and safely use the default.
@@ -855,7 +870,7 @@ func (s *Server) storedSession(ctx context.Context, userID, sessionID string) (s
 // read paths keep displaying the original binding, and runSSE rejects the
 // continuation explicitly instead of silently replaying provider-owned
 // history on a different backend.
-func (s *Server) sessionModel(value session.Session) string {
+func SessionProvider(value session.Session, defaultProvider string) string {
 	if stateModel, err := value.State().Get(sessionModelKey); err == nil {
 		if model, ok := stateModel.(string); ok {
 			if model = strings.TrimSpace(model); model != "" {
@@ -877,7 +892,11 @@ func (s *Server) sessionModel(value session.Session) string {
 			}
 		}
 	}
-	return s.defaultModel()
+	return defaultProvider
+}
+
+func (s *Server) sessionModel(value session.Session) string {
+	return SessionProvider(value, s.defaultModel())
 }
 
 func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
@@ -970,7 +989,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		"running": s.sessionRunning(userID, stored.ID()),
 	}
 	if llm := s.cfg.Runtimes[summary.Model].MainLLM; llm != nil && AuthScopeFromContext(ctx) == ScopeLocalAdmin {
-		if choice := sessionChatModel(stored); choice.ID != "" {
+		if choice := SessionChatModel(stored); choice.ID != "" {
 			payload["chatModel"] = s.chatModelView(ctx, llm, choice)
 		}
 	}
@@ -1397,7 +1416,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		ProjectID string     `json:"projectId"`
 		Message   string     `json:"message"`
 		Model     string     `json:"model,omitempty"`
-		ChatModel *chatModel `json:"chatModel,omitempty"`
+		ChatModel *ChatModel `json:"chatModel,omitempty"`
 		Images    []struct {
 			Name     string `json:"name"`
 			MIMEType string `json:"mimeType"`
@@ -1528,7 +1547,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	modelRuntime := s.cfg.Runtimes[selectedModel]
-	previous := sessionChatModel(existingSession)
+	previous := SessionChatModel(existingSession)
 	choice := previous
 	if input.ChatModel != nil {
 		if AuthScopeFromContext(request.Context()) != ScopeLocalAdmin {
@@ -1682,6 +1701,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		workspace.ProjectKey: projectID, workspace.RootsKey: roots,
 		"createdAt": time.Now().UTC().Format(time.RFC3339Nano),
 	}
+	if modelRuntime.MainLLM != nil {
+		initialState["lastChatModel"] = cmp.Or(choice.ID, modelRuntime.MainLLM.DefaultModel)
+	}
 	if isNew && choice.ID != "" {
 		maps.Copy(initialState, choice.stateDelta())
 	}
@@ -1737,15 +1759,50 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	var runErr error
 	defer func() { runSpans.End(runTokens, runOutput, runErr) }()
 	options := []runner.RunOption{runner.WithYieldUserMessage()}
+	llm := modelRuntime.MainLLM
+	projection := s.projector()
+	var rejection adkbridge.SwitchRejection
 	if isNew && !precreated {
 		options = append(options, runner.WithStateDelta(initialState))
-	} else if !isNew && choice != previous {
-		// Pin the inferred provider too, for legacy sessions without a binding.
-		delta := choice.stateDelta()
-		delta[sessionModelKey] = selectedModel
-		options = append(options, runner.WithStateDelta(delta))
 	}
-	projection := s.projector()
+	if llm != nil && llm.ContextEstimator != nil {
+		target := cmp.Or(choice.ID, llm.DefaultModel)
+		last := ""
+		if existingSession != nil {
+			v, _ := existingSession.State().Get("lastChatModel")
+			last, _ = v.(string)
+		}
+		old := cmp.Or(previous.ID, last, llm.DefaultModel)
+		catalog := s.cfg.ModelCatalogs.runtimeCatalog(runContext, modelRuntime)
+		budget := adkbridge.TurnBudget{Limits: catalog.limitsFor(modelRuntime, target), PreviousModel: old, PreviousLimits: catalog.limitsFor(modelRuntime, old), Rejection: &rejection}
+		if !isNew && (choice != previous || last != target) {
+			delta := choice.stateDelta()
+			delta[sessionModelKey] = selectedModel
+			delta["lastChatModel"] = target
+			if budget.Limits.HasInputBudget() && old != target {
+				var pending *tukeruntime.PendingInput
+				runContext, pending = tukeruntime.StageInput(runContext, sessionID)
+				options = nil // Publish the user event only after its atomic write with the selection.
+				budget.AcceptSwitch = func(ic agent.InvocationContext) error {
+					ev, err := pending.Commit(ic, s.cfg.Sessions, delta)
+					if err != nil {
+						return err
+					}
+					view := projection.project(ev)
+					s.runs.appendEvent(userID, sessionID, view)
+					if !stream.isGone() {
+						_ = stream.writeEvent("event", view)
+					}
+					return nil
+				}
+			} else {
+				options = append(options, runner.WithStateDelta(delta))
+			}
+		}
+		runContext = llm.WithTurnBudget(runContext, budget)
+	} else if !isNew && choice != previous {
+		options = append(options, runner.WithStateDelta(choice.stateDelta()))
+	}
 	content := genai.NewContentFromText(message, genai.RoleUser)
 	content.Parts = append(content.Parts, imageParts...)
 	content.Parts = append(content.Parts, fileParts...)
@@ -1791,6 +1848,13 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				turnCancel(nil)
 				runErr = err
 				view := classifyError(err)
+				if view.Code == string(contracts.ErrModelSwitchContext) {
+					view.PreviousThinkingLevel = string(cmp.Or(previous.ThinkingLevel, llm.Thinking.Level))
+					view.PreviousModel = rejection.Previous
+					view.TargetModel = rejection.Target
+					view.EstimatedInputTokens = rejection.Estimated
+					view.MaxInputTokens = rejection.Limit
+				}
 				s.cfg.Logger.ErrorContext(runContext, "Agent run failed",
 					"session_id", sessionID,
 					"error_code", view.Code,
@@ -1926,7 +1990,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			"supportsFiles":  modelSupportsFiles(name),
 		}
 		if llm := s.cfg.Runtimes[name].MainLLM; llm != nil && AuthScopeFromContext(r.Context()) == ScopeLocalAdmin {
-			entry["chatModel"] = s.chatModelView(r.Context(), llm, chatModel{llm.DefaultModel, llm.Thinking.Level})
+			entry["chatModel"] = s.chatModelView(r.Context(), llm, ChatModel{llm.DefaultModel, llm.Thinking.Level})
 		}
 		models = append(models, entry)
 	}
@@ -2172,6 +2236,10 @@ func classifyError(err error) ErrorView {
 			view.Message = "当前模型不支持这项请求能力。"
 		case contracts.ErrBudgetExceeded:
 			view.Message = "本次请求超出模型资源预算，请缩小问题范围后重试。"
+		case contracts.ErrModelSwitchContext:
+			if providerError != nil {
+				view.Message = providerError.Message
+			}
 		case contracts.ErrCancelled:
 			view.Message = "请求已取消。"
 		}

@@ -33,6 +33,7 @@ type IdleCursor = sessioncatalog.IdleCursor
 
 // IdleModelTarget provides the summarizer and prompt estimator bound to a session's model.
 type IdleModelTarget struct {
+	BindSummary        func(context.Context) context.Context
 	Provider           string
 	Summarizer         compaction.Summarizer
 	HardThreshold      int
@@ -63,7 +64,7 @@ type IdleWorkerConfig struct {
 	ListCandidates       func(ctx context.Context, minActivityAt, maxActivityAt time.Time, after *IdleCursor, limit int) ([]IdleSessionCandidate, error)
 	IsSessionBusy        func(userID, sessionID string) bool
 	AcquireSessionCommit func(userID, sessionID string) (release func(), ok bool)
-	ResolveModel         func(modelProvider string) (IdleModelTarget, bool)
+	ResolveModel         func(context.Context, session.Session) (IdleModelTarget, bool)
 	ShouldSkipEvent      func(*session.Event) bool
 	OnCompacted          func(IdleCompactedEvent)
 	Now                  func() time.Time
@@ -311,15 +312,6 @@ func (w *IdleWorker) processCandidate(
 		return false
 	}
 
-	target, ok := w.cfg.ResolveModel(cand.Model)
-	if !ok || target.Summarizer == nil || target.Estimate == nil {
-		w.recordAttempt(gen, key, candActivityMs)
-		return false
-	}
-	if target.EventRetentionSize <= 0 {
-		target.EventRetentionSize = DefaultIdleEventRetentionSize
-	}
-
 	resp, err := w.cfg.Sessions.Get(ctx, &session.GetRequest{
 		AppName:   w.cfg.AppName,
 		UserID:    cand.UserID,
@@ -336,6 +328,15 @@ func (w *IdleWorker) processCandidate(
 	}
 	if w.shouldSkipAttempt(key, actualActivityMs) {
 		return false
+	}
+
+	target, ok := w.cfg.ResolveModel(ctx, sess)
+	if !ok || target.Summarizer == nil || target.Estimate == nil {
+		w.recordAttempt(gen, key, actualActivityMs)
+		return false
+	}
+	if target.EventRetentionSize <= 0 {
+		target.EventRetentionSize = DefaultIdleEventRetentionSize
 	}
 
 	effectiveBefore := compactionbridge.EffectiveEvents(sess)
@@ -358,10 +359,7 @@ func (w *IdleWorker) processCandidate(
 
 	effectiveMinTokens := settings.minTokens
 	if target.HardThreshold > 0 {
-		capped := int(float64(target.HardThreshold) * 0.80)
-		if capped > 0 && effectiveMinTokens > capped {
-			effectiveMinTokens = capped
-		}
+		effectiveMinTokens = min(effectiveMinTokens, max(1, int(float64(target.HardThreshold)*0.80)))
 	}
 	if budgetBefore < effectiveMinTokens {
 		w.recordAttempt(gen, key, actualActivityMs)
@@ -383,6 +381,9 @@ func (w *IdleWorker) processCandidate(
 		estimateErr    error
 	)
 
+	if target.BindSummary != nil {
+		ctx = target.BindSummary(ctx)
+	}
 	res := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{
 		Sessions:           w.cfg.Sessions,
 		Session:            sess,

@@ -298,6 +298,10 @@ impl UsageView {
 #[serde(rename_all = "camelCase")]
 pub struct ErrorView {
     #[serde(default)]
+    pub previous_model: String,
+    #[serde(default)]
+    pub previous_thinking_level: String,
+    #[serde(default)]
     pub code: String,
     #[serde(default)]
     pub message: String,
@@ -416,6 +420,8 @@ pub struct ProviderCatalog {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
+    #[serde(default)]
+    pub token_limits: TokenLimits,
     pub id: String,
     #[serde(default)]
     pub name: String,
@@ -885,6 +891,20 @@ mod tests {
     use super::{ModelsResponse, OpenAiOAuthStatus, PublicSettings, RunEventsResponse};
 
     #[test]
+    fn catalog_limits_and_switch_error_decode() {
+        let catalog: super::ProviderCatalog = serde_json::from_str(
+            r#"{"defaultModel":"large","models":[{"id":"large","defaultThinking":"high","inferred":false,"tokenLimits":{"contextWindow":500000}},{"id":"small","defaultThinking":"low","inferred":true,"tokenLimits":{"inputTokenLimit":131072}}]}"#,
+        ).unwrap();
+        assert_eq!(catalog.models[0].token_limits.context_window, 500000);
+        assert_eq!(catalog.models[1].token_limits.input_token_limit, 131072);
+        let error: super::ErrorView = serde_json::from_str(
+            r#"{"code":"model_switch_context_exceeded","previousModel":"large","previousThinkingLevel":"low","targetModel":"small"}"#,
+        ).unwrap();
+        assert_eq!(error.previous_model, "large");
+        assert_eq!(error.previous_thinking_level, "low");
+    }
+
+    #[test]
     fn model_catalog_matches_daemon_object_response() {
         let response: ModelsResponse = serde_json::from_str(
             r#"{
@@ -1065,4 +1085,13 @@ mod tests {
         assert_eq!(response.next_cursor, 42);
         assert!(response.running);
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenLimits {
+    #[serde(default)]
+    pub input_token_limit: u64,
+    #[serde(default)]
+    pub context_window: u64,
 }

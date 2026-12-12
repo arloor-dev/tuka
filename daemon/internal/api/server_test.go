@@ -2717,6 +2717,19 @@ func TestSteerInterruptsStreamingModelAndResetsUnfinalizedPartial(t *testing.T) 
 		t.Fatal("timed out waiting for streaming partial")
 	}
 
+	// ADK can buffer a yielded response. Interrupt only after the SSE loop
+	// has actually observed a partial; otherwise there is no draft to reset.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		events, _, running := server.runs.eventsAfter("alice", "sess-steer-stream", 0)
+		if len(events) > 0 && events[len(events)-1].Partial {
+			break
+		}
+		if !running || time.Now().After(deadline) {
+			t.Fatal("streaming partial not published before steering")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	const steerText = "改一下方向"
 	steerReq := httptest.NewRequest(http.MethodPost, "/api/chat/sessions/sess-steer-stream/steer", strings.NewReader(`{"message":"`+steerText+`"}`))
 	setTestIdentity(steerReq, "alice")

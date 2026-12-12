@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
@@ -53,6 +54,14 @@ type Bridge struct {
 	HostedTools         []tukemodel.HostedToolDefinition
 	ContextEstimator    *contextusage.Estimator
 	CompactionThreshold int
+	CompactionRatio     float64
+	InputLimitOverride  int64
+	FallbackInput       int64
+	Logger              *slog.Logger
+	Role                string
+	OmitOutputLimit     bool
+	ResolveLimits       func(context.Context, string) tukemodel.TokenLimits
+	Summary             *Bridge
 	Steering            *hitl.SteerBroker
 	// Observer, when set, receives one notification per completed
 	// GenerateContent call for observability. Nil disables reporting.
@@ -141,6 +150,21 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		var budgetBefore int
 		var compactionAttemptID string
 		var compactionStreamStopped bool
+		threshold := b.CompactionThreshold
+		budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget)
+		if budget == nil && b.ResolveLimits != nil {
+			budget = &TurnBudget{Limits: b.ResolveLimits(ctx, canonical.Model)}
+		}
+		var effective tukemodel.ModelBudget
+		if budget != nil {
+			effective = b.resolve(budget.Limits, canonical.MaxOutputTokens, b.CompactionThreshold)
+			threshold = effective.Threshold
+			trace.SpanFromContext(ctx).SetAttributes(attribute.Int64("tuka.input_limit", effective.MaxInput), attribute.Int("tuka.compaction_threshold", threshold))
+			if b.Logger != nil && (budget.logged == nil || budget.logged.CompareAndSwap(false, true)) {
+				b.Logger.InfoContext(ctx, "model_budget_resolved", "agent", b.Role, "model", canonical.Model, "source", budget.Limits.Source, "context_window", budget.Limits.Context, "input_limit", effective.MaxInput, "output_limit", effective.MaxOutput, "compaction_threshold", threshold)
+			}
+		}
+		currentLimit := effective.MaxInput
 		if b.ContextEstimator != nil {
 			estimate, err = b.measure(ctx, canonical)
 			if err != nil {
@@ -148,7 +172,28 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				return
 			}
 			budgetBefore = estimate.BudgetUsed()
-			if b.CompactionThreshold > 0 {
+			if budget != nil && budget.AcceptSwitch != nil {
+				previousLimit := b.inputBudget(budget.PreviousLimits, canonical.MaxOutputTokens)
+				if budget.Limits.HasInputBudget() && (!budget.PreviousLimits.HasInputBudget() || currentLimit < previousLimit) &&
+					int64(estimate.PromptTokens()) > currentLimit {
+					if b.Logger != nil {
+						b.Logger.WarnContext(ctx, "model_switch_rejected", "previous_model", budget.PreviousModel, "target_model", canonical.Model, "input_limit", currentLimit, "estimated_input", estimate.PromptTokens())
+					}
+					if budget.Rejection != nil {
+						*budget.Rejection = SwitchRejection{budget.PreviousModel, canonical.Model, estimate.PromptTokens(), currentLimit}
+					}
+					yield(nil, contracts.E(contracts.ErrModelSwitchContext, fmt.Sprintf(
+						"切换到 %s 后，首个请求预计需要 %d 个输入 token，超过该模型可用的 %d 个。请切回刚才的模型 %s。",
+						canonical.Model, estimate.PromptTokens(), currentLimit, budget.PreviousModel), nil))
+					return
+				}
+				if err := budget.AcceptSwitch(ic); err != nil {
+					yield(nil, err)
+					return
+				}
+				budget.AcceptSwitch = nil // The switch is committed only once, before any compaction or generation.
+			}
+			if threshold > 0 {
 				var hooks compactionbridge.Hooks
 				if stream {
 					hooks.OnStart = func(eventCount int) {
@@ -160,7 +205,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 							"",
 							budgetBefore,
 							0,
-							b.CompactionThreshold,
+							threshold,
 							eventCount,
 						)
 						if !yield(&model.LLMResponse{
@@ -174,7 +219,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 				// Only the preview contributes to the decision. The stored history
 				// and untouched request don't include these unpersisted messages.
-				compactResult = compactionbridge.CompactWithHooks(ctx, request, budgetBefore, b.CompactionThreshold, hooks)
+				compactResult = compactionbridge.CompactWithHooks(ctx, request, budgetBefore, threshold, hooks)
 			}
 		}
 		if compactionStreamStopped {
@@ -206,7 +251,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		if compactResult.Compacted {
 			budgetAfter := estimate.BudgetUsed()
 			trace.SpanFromContext(ctx).SetAttributes(
-				attribute.Int("tuke.compaction.token_threshold", b.CompactionThreshold),
+				attribute.Int("tuke.compaction.token_threshold", threshold),
 				attribute.Int("tuke.compaction.budget_before_tokens", budgetBefore),
 				attribute.Int("tuke.compaction.budget_after_tokens", budgetAfter),
 			)
@@ -218,7 +263,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					compactResult.SummaryText,
 					budgetBefore,
 					budgetAfter,
-					b.CompactionThreshold,
+					threshold,
 					compactResult.EventCount,
 				)
 				if !yield(&model.LLMResponse{
@@ -230,8 +275,8 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 			}
 			// Re-arm the compaction gate if the final request is back under budget.
-			if budgetAfter < b.CompactionThreshold {
-				compactionbridge.Compact(ctx, request, budgetAfter, b.CompactionThreshold)
+			if budgetAfter < threshold {
+				compactionbridge.Compact(ctx, request, budgetAfter, threshold)
 			}
 		} else if compactResult.Started && stream && compactionAttemptID != "" {
 			metadata := compactionStatusMetadata(
@@ -241,7 +286,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				"",
 				budgetBefore,
 				0,
-				b.CompactionThreshold,
+				threshold,
 				compactResult.EventCount,
 			)
 			if !yield(&model.LLMResponse{
@@ -251,6 +296,13 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			}, nil) {
 				return
 			}
+		}
+		if budget != nil {
+			if budget.Limits.HasInputBudget() && b.ContextEstimator != nil && int64(estimate.PromptTokens()) > currentLimit {
+				yield(nil, contracts.E(contracts.ErrBudgetExceeded, "上下文压缩后仍超过模型输入上限", nil))
+				return
+			}
+			canonical.MaxOutputTokens = effective.MaxOutput
 		}
 		canonical.RequestTimeout = b.RequestTimeout
 		canonical.PromptCacheKey = promptCacheKey(ctx, canonical.Model)
@@ -903,9 +955,79 @@ type turnModel struct {
 	level tukemodel.ThinkingLevel
 }
 
+type turnBudgetKey struct{ bridge *Bridge }
+
+type SwitchRejection struct {
+	Previous, Target string
+	Estimated        int
+	Limit            int64
+}
+
+// TurnBudget snapshots catalog limits for one run. A switch is checked on its
+// first fully assembled prompt, before history can be compacted.
+type TurnBudget struct {
+	logged         *atomic.Bool
+	Rejection      *SwitchRejection
+	Limits         tukemodel.TokenLimits
+	PreviousLimits tukemodel.TokenLimits
+	PreviousModel  string
+	AcceptSwitch   func(agent.InvocationContext) error
+}
+
+func (b *Bridge) WithTurnBudget(ctx context.Context, budget TurnBudget) context.Context {
+	budget.logged = new(atomic.Bool)
+	if b.Summary != nil {
+		ctx = b.Summary.WithTurnBudget(ctx, TurnBudget{Limits: budget.Limits})
+	}
+	return context.WithValue(ctx, turnBudgetKey{b}, &budget)
+}
+
+// BindDefault snapshots non-interactive runs (scheduled tasks and Feishu).
+func (b *Bridge) BindDefault(ctx context.Context) context.Context {
+	if b == nil || b.ResolveLimits == nil {
+		return ctx
+	}
+	return b.WithTurnBudget(ctx, TurnBudget{Limits: b.ResolveLimits(ctx, b.DefaultModel)})
+}
+
+// BindWorker snapshots the actual worker model, never the parent's selection.
+func (b *Bridge) BindWorker(ctx context.Context, output int32, fallback int) (context.Context, int) {
+	if b.ResolveLimits == nil {
+		return ctx, fallback
+	}
+	limits := b.ResolveLimits(ctx, b.DefaultModel)
+	ctx = b.WithTurnModel(ctx, b.DefaultModel, b.Thinking.Level)
+	ctx = b.WithTurnBudget(ctx, TurnBudget{Limits: limits})
+	effective := b.resolve(limits, int64(output), fallback)
+	if b.Logger != nil {
+		b.Logger.InfoContext(ctx, "worker_budget_resolved", "model", b.DefaultModel, "source", limits.Source, "input_limit", effective.MaxInput, "compaction_threshold", effective.Threshold)
+	}
+	return ctx, effective.Threshold
+}
+
+func (b *Bridge) SummaryLimit(ctx context.Context, output int64) int64 {
+	if budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget); budget != nil && budget.Limits.HasInputBudget() {
+		return b.inputBudget(budget.Limits, output)
+	}
+	return -1
+}
+
+func (b *Bridge) resolve(l tukemodel.TokenLimits, output int64, fallback int) tukemodel.ModelBudget {
+	return l.Budget(output, b.InputLimitOverride, b.OmitOutputLimit, b.CompactionRatio, fallback)
+}
+func (b *Bridge) inputBudget(l tukemodel.TokenLimits, output int64) int64 {
+	return b.resolve(l, output, b.CompactionThreshold).MaxInput
+}
+func (b *Bridge) CompactionThresholdFor(l tukemodel.TokenLimits, output int64) int {
+	return b.resolve(l, output, b.CompactionThreshold).Threshold
+}
+
 // WithTurnModel scopes a choice to this bridge and run. Auxiliary models share
 // the context, and other sessions share the bridge, but neither inherits it.
 func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukemodel.ThinkingLevel) context.Context {
+	if b.Summary != nil {
+		ctx = b.Summary.WithTurnModel(ctx, id, level)
+	}
 	return context.WithValue(ctx, turnModelKey{b}, turnModel{id, level})
 }
 

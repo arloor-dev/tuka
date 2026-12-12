@@ -45,12 +45,12 @@ type Config struct {
 	Memory         MemoryConfig
 	IdleCompaction IdleCompactionConfig
 	HTTP           HTTPConfig
-	Feishu     FeishuConfig
-	Limits     LimitsConfig
-	ConfigPath string
-	DataDir    string
-	Version    string
-	Headless   bool
+	Feishu         FeishuConfig
+	Limits         LimitsConfig
+	ConfigPath     string
+	DataDir        string
+	Version        string
+	Headless       bool
 
 	Telemetry  *telemetry.Telemetry
 	HTTPClient *http.Client
@@ -83,6 +83,7 @@ type ModelConfig struct {
 	CredentialsFile        string
 	MaxOutputTokens        int32
 	MaxInputTokens         int64
+	InputLimitOverride     int64   // Explicit local input cap; MaxInputTokens also includes default budgets.
 	TriggerRatio           float64 // Local compaction ratio; zero uses the common default.
 	EventRetentionSize     *int
 	EnableLocalCompaction  bool

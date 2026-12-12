@@ -18,6 +18,7 @@ import (
 // The ChatGPT and Grok catalogs can include both shapes in one response.
 // Only project picker metadata; in particular never consume base_instructions.
 type catalogEntry struct {
+	Aliases       []string          `json:"aliases"`
 	ID            string            `json:"id"`
 	Slug          string            `json:"slug"`
 	DisplayName   string            `json:"display_name"`
@@ -26,9 +27,16 @@ type catalogEntry struct {
 	Levels        []json.RawMessage `json:"supported_reasoning_levels"`
 	Efforts       []json.RawMessage `json:"reasoning_efforts"`
 	ContextLength int64             `json:"context_length"`
-	ImagePrice    *int64            `json:"image_price"`
-	Pricing       []json.RawMessage `json:"pricing"`
-	Capabilities  *struct {
+	ContextWindow int64             `json:"context_window"`
+	MaxOutput     int64             `json:"max_output_tokens"`
+	InputLimit    int64             `json:"input_token_limit"`
+	Effort        struct {
+		Levels  []json.RawMessage `json:"supported_levels"`
+		Default string            `json:"default_level"`
+	} `json:"effort"`
+	ImagePrice   *int64            `json:"image_price"`
+	Pricing      []json.RawMessage `json:"pricing"`
+	Capabilities *struct {
 		Efforts []json.RawMessage `json:"reasoning_effort"`
 		Default string            `json:"default_reasoning_effort"`
 	} `json:"capabilities"`
@@ -83,6 +91,9 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 		if id == "" || seen[id] || len(id) > 256 || strings.ContainsAny(id, "\r\n\t ") || (entry.Visibility != "" && entry.Visibility != "list") {
 			continue
 		}
+		if b.profile.FixedModel != "" && id != b.profile.FixedModel {
+			continue
+		}
 		name := strings.ToLower(id)
 		if b.profile.ID == "grok" && name != "latest" && !strings.HasPrefix(name, "grok-") {
 			continue
@@ -94,8 +105,19 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 		caps := b.models[0].Capabilities
 		caps.ModelDiscovery = "remote"
 		caps.ThinkingLevels = nil
-		if entry.ContextLength > 0 {
-			caps.MaxContextTokens = entry.ContextLength
+		window := max(0, entry.ContextLength)
+		if window == 0 {
+			window = max(0, entry.ContextWindow)
+		}
+		if window > 0 {
+			caps.MaxContextTokens = window
+		}
+		if b.profile.ID == "deepseek" {
+			entry.Levels = entry.Effort.Levels
+			entry.Default = entry.Effort.Default
+		}
+		if entry.MaxOutput > 0 {
+			caps.MaxOutputTokens = entry.MaxOutput
 		}
 		def := catalogLevel(entry.Default)
 		inferred := entry.Levels == nil && entry.Efforts == nil
@@ -138,13 +160,21 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 		if inferred {
 			caps.ThinkingLevels = InferredLevels(b.profile.ID, name)
 		}
+		if b.profile.ID == "deepseek" {
+			if inferred {
+				caps.ThinkingLevels = b.models[0].Capabilities.ThinkingLevels
+			} else if !slices.Contains(caps.ThinkingLevels, model.ThinkingOff) {
+				caps.ThinkingLevels = append([]model.ThinkingLevel{model.ThinkingOff}, caps.ThinkingLevels...)
+			}
+		}
 		if !slices.Contains(caps.ThinkingLevels, def) {
 			def = model.ThinkingAuto
 			if !explicitDefault && slices.Contains(caps.ThinkingLevels, model.ThinkingHigh) {
 				def = model.ThinkingHigh
 			}
 		}
-		out = append(out, model.ModelDescriptor{ID: id, DisplayName: entry.DisplayName, Capabilities: caps, DefaultThinking: def, InferredLevels: inferred})
+		out = append(out, model.ModelDescriptor{ID: id, Aliases: entry.Aliases, DisplayName: entry.DisplayName, Capabilities: caps, DefaultThinking: def, InferredLevels: inferred,
+			TokenLimits: model.TokenLimits{Context: window, Input: max(0, entry.InputLimit), Output: max(0, entry.MaxOutput)}})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("model catalog has no usable models")

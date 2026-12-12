@@ -138,6 +138,43 @@ func (s *Summarizer) SummarizeEvents(ctx context.Context, events []*session.Even
 		Model:    s.model.Name(),
 		Contents: []*genai.Content{genai.NewContentFromText(prompt, genai.RoleUser)},
 	}
+	// Re-render from the original events, never slice through the seed or a
+	// serialized tool field. Include the template and opaque overhead in every probe.
+	if estimator, ok := s.model.(interface {
+		SummaryLimit(context.Context, int64) int64
+		EstimateBudget(context.Context, *model.LLMRequest) (int, error)
+	}); ok {
+		if available := estimator.SummaryLimit(ctx, 0); available >= 0 {
+			output := min(int64(8192), available/8)
+			if output <= 0 {
+				return result, fmt.Errorf("no budget for summary output")
+			}
+			request.Config = &genai.GenerateContentConfig{MaxOutputTokens: int32(output)}
+			limit := estimator.SummaryLimit(ctx, output)
+			bounded := *s
+			for attempt := 0; ; attempt++ {
+				used, measureErr := estimator.EstimateBudget(ctx, request)
+				if measureErr != nil {
+					return result, measureErr
+				}
+				if int64(used) <= limit {
+					break
+				}
+				if attempt >= 6 || limit <= 0 {
+					return result, fmt.Errorf("summary input exceeds %d tokens", limit)
+				}
+				bounded.maxTranscriptChars = int(float64(utf8.RuneCountInString(transcript)) * float64(limit) / float64(used) * 0.95)
+				if bounded.maxTranscriptChars <= 0 {
+					return result, fmt.Errorf("no budget for summary input")
+				}
+				transcript, _, err = bounded.renderTranscript(events)
+				if err != nil {
+					return result, err
+				}
+				request.Contents[0].Parts[0].Text = strings.Replace(s.promptTemplate, ConversationHistoryPlaceholder, transcript, 1)
+			}
+		}
+	}
 	for response, err := range s.model.GenerateContent(ctx, request, false) {
 		if err != nil {
 			return compaction.SummarizeResult{}, fmt.Errorf("compaction model call: %w", err)

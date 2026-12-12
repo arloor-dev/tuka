@@ -1783,6 +1783,8 @@ impl TukaApp {
             self.question_drafts.remove(&old.request_id);
         }
         self.run_notices.remove(session_id);
+        self.chat_models.rejected.remove(session_id);
+        self.chat_models.switch_back.remove(session_id);
         self.drafts.remove(session_id);
         self.action_banners.retain(
             |(_, action)| {
@@ -4510,6 +4512,14 @@ impl TukaApp {
         let Some(request) = self.message_queue.take_for_edit(&sid, id) else {
             return;
         };
+        self.restore_request(request, window, cx);
+    }
+    fn restore_request(
+        &mut self,
+        request: RunSSERequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(choice) = request.chat_model {
             self.chat_models.select(choice);
         }
@@ -4626,6 +4636,7 @@ impl TukaApp {
         let rt = self.rt.clone();
         let api = self.api.clone();
         let sid_req = sid.clone();
+        let mut restore = Some(request.clone());
         let (tx, rx) = async_channel::bounded::<RunStreamMessage>(256);
         self.rt.spawn(async move {
             let result = async {
@@ -4633,6 +4644,8 @@ impl TukaApp {
                 if api.get_run_events(&sid_req, 0).await?.running {
                     let _ = tx
                         .send(RunStreamMessage::Error(ErrorView {
+                            previous_model: String::new(),
+                            previous_thinking_level: String::new(),
                             code: "queue_wait".into(),
                             message: String::new(),
                             retryable: true,
@@ -4646,6 +4659,8 @@ impl TukaApp {
             if let Err(err) = result {
                 let _ = tx
                     .send(RunStreamMessage::Error(ErrorView {
+                        previous_model: String::new(),
+                        previous_thinking_level: String::new(),
                         code: "queue_send_failed".into(),
                         message: format!("发送排队消息失败：{err}"),
                         retryable: true,
@@ -4672,6 +4687,13 @@ impl TukaApp {
                         RunStreamMessage::Done => done = true,
                         RunStreamMessage::Error(err) => {
                             failed = true;
+                            if accepted && err.code == "model_switch_context_exceeded" {
+                                if let Some(mut req) = restore.take() {
+                                    req.chat_model = None;
+                                    this.message_queue.push(req);
+                                    this.running_sessions.remove(&sid);
+                                }
+                            }
                             waiting |= err.code == "queue_wait" || err.code == "session_busy";
                             if !waiting {
                                 this.message_queue.pause(&sid);
@@ -4814,6 +4836,10 @@ impl TukaApp {
     fn start_run_request(&mut self, req: RunSSERequest, cx: &mut Context<Self>) {
         self.chat_models.dirty = false;
         self.run_notices.remove(&self.current_vm.session_id);
+        self.chat_models
+            .switch_back
+            .remove(&self.current_vm.session_id);
+        let mut restore = Some(req.clone());
         self.current_vm.running = true;
         self.follow_output = true;
         let epoch = self.view_epoch;
@@ -4835,6 +4861,7 @@ impl TukaApp {
                 Ok(Err(err)) => {
                     let _ = tx
                         .send(RunStreamMessage::Error(ErrorView {
+ previous_model:String::new(),previous_thinking_level:String::new(),
                             code: "sidecar_unavailable".into(),
                             message: format!("本地引擎未运行且自动恢复失败：{err}"),
                             retryable: true,
@@ -4845,6 +4872,7 @@ impl TukaApp {
                 Err(err) => {
                     let _ = tx
                         .send(RunStreamMessage::Error(ErrorView {
+ previous_model:String::new(),previous_thinking_level:String::new(),
                             code: "sidecar_unavailable".into(),
                             message: format!("检查本地引擎状态失败：{err}"),
                             retryable: true,
@@ -4895,6 +4923,7 @@ impl TukaApp {
                 };
                 let _ = tx
                     .send(RunStreamMessage::Error(ErrorView {
+ previous_model:String::new(),previous_thinking_level:String::new(),
                         code: "transport_error".into(),
                         message,
                         retryable: true,
@@ -4961,6 +4990,27 @@ impl TukaApp {
                 let batch = std::mem::take(&mut pending);
                 last_flush = Some(Instant::now());
                 let _ = this.update(cx, |this, cx| {
+                    for msg in &batch {
+                        if let RunStreamMessage::Error(e) = msg
+                            && e.code == "model_switch_context_exceeded"
+                            && let Some(mut req) = restore.take()
+                            && let Some(sid) = req.session_id.clone()
+                        {
+                            req.chat_model = None;
+                            this.message_queue.pause(&sid);
+                            this.running_sessions.remove(&sid);
+                            this.chat_models.rejected.insert(sid.clone(), req);
+                            this.chat_models.switch_back.insert(
+                                sid.clone(),
+                                ChatModel {
+                                    id: e.previous_model.clone(),
+                                    thinking_level: e.previous_thinking_level.clone(),
+                                    ..Default::default()
+                                },
+                            );
+                            this.run_notices.insert(sid, (e.message.clone(), false));
+                        }
+                    }
                     if this.view_epoch != epoch || this.run_stream_gen != stream_gen {
                         return;
                     }
@@ -12593,29 +12643,80 @@ impl TukaApp {
                                                     .text_sm()
                                                     .child(message.clone()),
                                             )
-                                            .children(
-                                                self.current_vm
-                                                    .turns
-                                                    .iter()
-                                                    .any(|turn| turn.is_user())
-                                                    .then(|| {
-                                                        Button::new("retry-run-notice")
+                                            .when_some(
+                                                self.chat_models
+                                                    .switch_back
+                                                    .get(&self.current_vm.session_id)
+                                                    .cloned(),
+                                                |row, choice| {
+                                                    row.child(
+                                                        Button::new("restore-previous-model")
                                                             .secondary()
                                                             .xsmall()
-                                                            .label("重试")
-                                                            .disabled(
-                                                                self.current_vm.running
-                                                                    || self.session_loading,
-                                                            )
+                                                            .label(format!("切回 {}", choice.id))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.chat_models
+                                                                        .select(choice.clone());
+                                                                    this.run_notices.remove(
+                                                                        &this.current_vm.session_id,
+                                                                    );
+                                                                    this.chat_models
+                                                                        .switch_back
+                                                                        .remove(
+                                                                            &this
+                                                                                .current_vm
+                                                                                .session_id,
+                                                                        );
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("new-chat-after-switch")
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .label("新建对话")
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
-                                                                    this.retry_turn(
-                                                                        this.current_vm.turns.len(),
-                                                                        cx,
-                                                                    )
+                                                                    let provider = this.selected_model.clone();
+                                                                    let model = this.chat_models.selection.clone();
+                                                                    this.start_new_chat(cx);
+                                                                    if this.current_vm.session_id.is_empty() {
+                                                                        this.selected_model = provider;
+                                                                        this.chat_models.restore(model);
+                                                                    }
                                                                 },
-                                                            ))
-                                                    }),
+                                                            )),
+                                                    )
+                                                },
+                                            )
+                                            .children(
+                                                (!self
+                                                    .chat_models
+                                                    .switch_back
+                                                    .contains_key(&self.current_vm.session_id)
+                                                    && self
+                                                        .current_vm
+                                                        .turns
+                                                        .iter()
+                                                        .any(|turn| turn.is_user()))
+                                                .then(|| {
+                                                    Button::new("retry-run-notice")
+                                                        .secondary()
+                                                        .xsmall()
+                                                        .label("重试")
+                                                        .disabled(
+                                                            self.current_vm.running
+                                                                || self.session_loading,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.retry_turn(
+                                                                this.current_vm.turns.len(),
+                                                                cx,
+                                                            )
+                                                        }))
+                                                }),
                                             )
                                     })),
                             )
@@ -17192,6 +17293,13 @@ impl Render for TukaApp {
             self.composer_input
                 .update(cx, |s, cx| s.set_value(text, window, cx));
         }
+        if let Some(request) = self
+            .chat_models
+            .rejected
+            .remove(&self.current_vm.session_id)
+        {
+            self.restore_request(request, window, cx);
+        }
         if let Some(insert_text) = self.pending_composer_insert.take() {
             let current = self.composer_input.read(cx).value().to_string();
             let next = if current.trim().is_empty() {
@@ -18695,6 +18803,8 @@ mod tests {
         });
         let done = RunStreamMessage::Done;
         let err = RunStreamMessage::Error(ErrorView {
+            previous_model: String::new(),
+            previous_thinking_level: String::new(),
             code: "err".into(),
             message: "boom".into(),
             retryable: false,

@@ -23,6 +23,7 @@ const (
 	ErrProviderProtocol      ErrorCode = "provider_protocol_error"
 	ErrUnsupportedCapability ErrorCode = "unsupported_capability"
 	ErrBudgetExceeded        ErrorCode = "budget_exceeded"
+	ErrModelSwitchContext    ErrorCode = "model_switch_context_exceeded"
 	ErrUnavailable           ErrorCode = "unavailable"
 	ErrInternal              ErrorCode = "internal"
 )

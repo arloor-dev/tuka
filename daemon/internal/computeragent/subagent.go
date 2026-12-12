@@ -662,6 +662,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 			journal.RecordUsage(usage, nil)
 		},
 	}
+	runCtx = compactionOptions.BindWorker(runCtx, subConfig)
 	subRunner, err := agentworker.NewWithOptions(subConfig, s.workerExecutable, toolCtx, subSessions, onPID, compactionOptions)
 	if err != nil {
 		return output, err

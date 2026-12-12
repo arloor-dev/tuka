@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -157,6 +159,14 @@ func TestWorkerCompaction(t *testing.T) {
 				OnUsage: func(usage *genai.GenerateContentResponseUsageMetadata) {
 					order = append(order, fmt.Sprintf("usage:%d", usage.TotalTokenCount))
 				},
+			}
+			// Derive the trigger from a model snapshot before exercising both runner paths.
+			base := opts.Config
+			base.TokenThreshold = 90000
+			bridge := &adkbridge.Bridge{DefaultModel: "worker-test", CompactionRatio: 0.8, ResolveLimits: func(context.Context, string) tukemodel.TokenLimits { return tukemodel.TokenLimits{Context: 150} }}
+			ctx = opts.BindWorker(ctx, llmagent.Config{Model: bridge, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: 25}})
+			if base.TokenThreshold != 90000 || opts.Config.TokenThreshold != 100 {
+				t.Fatal("worker threshold not isolated")
 			}
 			r, err := NewWithOptions(llmagent.Config{
 				Name: get.AppName, Model: llm, Tools: []tool.Tool{probe},

@@ -121,6 +121,7 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	}
 	runPrompt := fmt.Sprintf("这是定时任务「%s」的自动执行。请按下面的指令完成，并把结果整理成清晰易读的 Markdown。\n\n%s", taskName, prompt)
 	input := genai.NewContentFromText(runPrompt, genai.RoleUser)
+	runCtx = rt.MainLLM.BindDefault(runCtx)
 	for event, runErr := range rt.Runner.Run(runCtx, ownerUserID, sessionID, input, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
 		MaxLLMCalls:   300,

@@ -96,6 +96,21 @@ func New(cfg llmagent.Config, executable string, parent agent.Context, sessions 
 	return NewWithOptions(cfg, executable, parent, sessions, onPID, nil)
 }
 
+// BindWorker runs before constructing either a local runner or a child process.
+func (o *CompactionOptions) BindWorker(ctx context.Context, cfg llmagent.Config) context.Context {
+	if o == nil || o.Config == nil || cfg.GenerateContentConfig == nil {
+		return ctx
+	}
+	if b, ok := cfg.Model.(interface {
+		BindWorker(context.Context, int32, int) (context.Context, int)
+	}); ok {
+		snapshot := *o.Config
+		ctx, snapshot.TokenThreshold = b.BindWorker(ctx, cfg.GenerateContentConfig.MaxOutputTokens, snapshot.TokenThreshold)
+		o.Config = &snapshot
+	}
+	return ctx
+}
+
 func NewWithOptions(cfg llmagent.Config, executable string, parent agent.Context, sessions session.Service, onPID func(int), opts *CompactionOptions) (*Runner, error) {
 	if opts != nil && (opts.Config == nil || opts.Config.Summarizer == nil || opts.Estimate == nil ||
 		opts.Config.TokenThreshold <= 0 || opts.Config.EventRetentionSize <= 0) {

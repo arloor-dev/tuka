@@ -92,10 +92,13 @@ func TestDiscoverModelsPublicXAICapabilities(t *testing.T) {
 		t.Fatalf("models=%v err=%v", models, err)
 	}
 	m := models[0]
-	if m.ID != "latest" || m.InferredLevels || m.DefaultThinking != model.ThinkingMedium || m.Capabilities.MaxContextTokens != 256000 || !slices.Equal(m.Capabilities.ThinkingLevels, []model.ThinkingLevel{model.ThinkingMedium, model.ThinkingHigh, model.ThinkingXHigh}) {
+	if m.ID != "latest" || m.InferredLevels || m.DefaultThinking != model.ThinkingMedium || m.Capabilities.MaxContextTokens != 256000 || m.TokenLimits.Context != 256000 || !slices.Equal(m.Capabilities.ThinkingLevels, []model.ThinkingLevel{model.ThinkingMedium, model.ThinkingHigh, model.ThinkingXHigh}) {
 		t.Fatalf("model=%+v", m)
 	}
 	if models[1].InferredLevels || len(models[1].Capabilities.ThinkingLevels) != 0 || models[1].DefaultThinking != model.ThinkingAuto || models[2].DefaultThinking != model.ThinkingAuto {
 		t.Fatalf("models=%+v", models)
+	}
+	if models[1].TokenLimits.HasInputBudget() {
+		t.Fatal("configured fallback must not be mistaken for an advertised limit")
 	}
 }

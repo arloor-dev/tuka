@@ -282,9 +282,11 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 		name       string
 		summaryErr error
 		wantEnd    string
+		reject     bool
 	}{
 		{name: "completed", wantEnd: contracts.CompactionStatusCompleted},
 		{name: "failed", summaryErr: errors.New("summarizer down"), wantEnd: contracts.CompactionStatusFailed},
+		{name: "switch rejected before compaction", reject: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -297,7 +299,8 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 				Backend:             backend,
 				DefaultModel:        "fixture-model",
 				ContextEstimator:    &contextusage.Estimator{},
-				CompactionThreshold: 1200,
+				CompactionThreshold: 10_000,
+				CompactionRatio:     0.8,
 			}
 			root, err := agentapp.New(agentapp.Config{Name: "testagent", Model: b, Instruction: "keep instructions"})
 			if err != nil {
@@ -330,10 +333,30 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 
 			var statuses []map[string]any
 			var sawAnswer bool
+			budget := TurnBudget{Limits: tukemodel.TokenLimits{Input: 1500}}
+			if tc.reject {
+				budget.PreviousModel = "larger-model"
+				budget.PreviousLimits = tukemodel.TokenLimits{Input: 8000}
+				budget.AcceptSwitch = func(agent.InvocationContext) error {
+					t.Fatal("must not commit an oversized switch")
+					return nil
+				}
+			}
+			ctx = b.WithTurnBudget(ctx, budget)
+			sawRejection := false
+			blocked := false
 			for ev, err := range run.Run(ctx, "user", "session-"+tc.name, genai.NewContentFromText("now", genai.RoleUser), agent.RunConfig{
 				StreamingMode: agent.StreamingModeSSE,
 			}) {
 				if err != nil {
+					if tc.summaryErr != nil && contracts.CodeOf(err) == contracts.ErrBudgetExceeded {
+						blocked = true
+						break
+					}
+					if tc.reject && contracts.CodeOf(err) == contracts.ErrModelSwitchContext {
+						sawRejection = true
+						break
+					}
 					t.Fatal(err)
 				}
 				if raw, ok := ev.CustomMetadata[contracts.CompactionStatusMetadataKey].(map[string]any); ok {
@@ -347,11 +370,24 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 					sawAnswer = true
 				}
 			}
-			if !sawAnswer {
+			if tc.reject {
+				if !sawRejection || len(backend.requests) != 0 || summarizer.calls != 0 || len(statuses) != 0 {
+					t.Fatal("oversized switch must stop before either summarization or the main request")
+				}
+				return
+			}
+			if tc.summaryErr != nil {
+				if !blocked || sawAnswer || len(backend.requests) != 0 {
+					t.Fatal("must block oversized input after failed compression")
+				}
+			} else if !sawAnswer {
 				t.Fatal("expected streamed model answer")
 			}
 			if len(statuses) != 2 {
 				t.Fatalf("expected 2 compaction status updates (compacting + %s), got %d: %#v", tc.wantEnd, len(statuses), statuses)
+			}
+			if statuses[0]["threshold"] != 1200 || statuses[1]["threshold"] != 1200 {
+				t.Fatalf("compaction should use the catalog-derived threshold, got %#v", statuses)
 			}
 			if statuses[0]["status"] != contracts.CompactionStatusCompacting {
 				t.Fatalf("first status = %v, want %q", statuses[0]["status"], contracts.CompactionStatusCompacting)
@@ -374,5 +410,53 @@ func TestRunnerCompactionStreamsLifecycleStatusEvents(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestWorkerSnapshotDoesNotInheritParentOrMutateSharedSummary(t *testing.T) {
+	summary := &Bridge{Backend: &recordingBackend{}, DefaultModel: "worker"}
+	parent := &Bridge{DefaultModel: "worker", Summary: summary}
+	limit := int64(256000)
+	child := &Bridge{DefaultModel: "worker", Summary: summary, CompactionRatio: 0.9, ResolveLimits: func(_ context.Context, id string) tukemodel.TokenLimits {
+		if id != "worker" {
+			t.Fatal(id)
+		}
+		return tukemodel.TokenLimits{Context: limit, Output: 4096}
+	}}
+	outer := parent.WithTurnModel(t.Context(), "parent", tukemodel.ThinkingHigh)
+	outer = parent.WithTurnBudget(outer, TurnBudget{Limits: tukemodel.TokenLimits{Context: 500000}})
+	ctx, threshold := child.BindWorker(outer, 8192, 450000)
+	limit = 128000
+	_, next := child.BindWorker(outer, 8192, 450000)
+	if threshold != 226713 || next != 111513 || summary.SummaryLimit(ctx, 8192) != 251904 || summary.SummaryLimit(outer, 8192) != 491808 {
+		t.Fatalf("invalid snapshots: %d %d", threshold, next)
+	}
+	for c, want := range map[context.Context]string{outer: "parent", ctx: "worker"} {
+		_, req, err := summary.prepare(c, &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("test", genai.RoleUser)}})
+		if err != nil || req.Model != want {
+			t.Fatalf("expected %s, got %s: %v", want, req.Model, err)
+		}
+	}
+}
+
+func TestCatalogBudgetRestrictsWireOutput(t *testing.T) {
+	backend := &recordingBackend{events: []tukemodel.StreamEvent{{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}}}
+	b := &Bridge{Backend: backend, DefaultModel: "test", CompactionRatio: .9, CompactionThreshold: 900000, InputLimitOverride: 150000}
+	limits := tukemodel.TokenLimits{Input: 160000, Context: 180000, Output: 32768}
+	if got := b.CompactionThresholdFor(limits, 65536); got != 132508 {
+		t.Fatal(got)
+	}
+	req := &adkmodel.LLMRequest{Config: &genai.GenerateContentConfig{MaxOutputTokens: 65536}, Contents: []*genai.Content{genai.NewContentFromText("test", genai.RoleUser)}}
+	for _, err := range b.GenerateContent(b.WithTurnBudget(t.Context(), TurnBudget{Limits: limits}), req, false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if backend.request.MaxOutputTokens != 32768 || req.Config.MaxOutputTokens != 65536 {
+		t.Fatal("output not clamped on wire or shared request mutated")
+	}
+	b.OmitOutputLimit = true
+	if got := b.CompactionThresholdFor(limits, 65536); got != 135000 {
+		t.Fatal(got)
 	}
 }

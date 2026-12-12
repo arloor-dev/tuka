@@ -322,3 +322,25 @@ func TestSummarizerValidatesResponseAndSetsDeadline(t *testing.T) {
 		})
 	}
 }
+
+type boundedSummaryModel struct{ recordingModel }
+
+func (*boundedSummaryModel) SummaryLimit(_ context.Context, output int64) int64 { return 1024 - output }
+func (*boundedSummaryModel) EstimateBudget(_ context.Context, r *model.LLMRequest) (int, error) {
+	return len(r.Contents[0].Parts[0].Text), nil
+}
+func TestSummaryReestimatesAndPreservesSeed(t *testing.T) {
+	llm := &boundedSummaryModel{}
+	llm.responses = []*model.LLMResponse{{Content: genai.NewContentFromText("ok", genai.RoleModel)}}
+	s := newTestSummarizer(t, Config{Model: llm, PromptTemplate: "instruction " + ConversationHistoryPlaceholder})
+	seed := eventWithParts("model", &genai.Part{Text: "keep seed"})
+	seed.Actions.Compaction = &session.EventCompaction{}
+	_, err := s.SummarizeEvents(t.Context(), []*session.Event{seed, eventWithParts("user", &genai.Part{Text: strings.Repeat("a", 8000)})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := llm.request.Contents[0].Parts[0].Text
+	if !strings.Contains(text, "keep seed") || len(text) > 896 || llm.request.Config.MaxOutputTokens != 128 {
+		t.Fatalf("unexpected bounded summary (%d bytes)", len(text))
+	}
+}

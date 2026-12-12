@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
@@ -21,14 +24,17 @@ import (
 )
 
 type catalogOption struct {
+	Aliases  []string              `json:"aliases,omitempty"`
 	ID       string                `json:"id"`
 	Name     string                `json:"name,omitempty"`
 	Levels   []model.ThinkingLevel `json:"thinkingLevels,omitempty"`
 	Default  model.ThinkingLevel   `json:"defaultThinking"`
 	Inferred bool                  `json:"inferred"`
+	Limits   model.TokenLimits     `json:"tokenLimits,omitzero"`
 }
 
 type modelCatalog struct {
+	cached       bool
 	Models       []catalogOption `json:"models"`
 	Source       string          `json:"source"`
 	Default      string          `json:"defaultModel"`
@@ -36,12 +42,340 @@ type modelCatalog struct {
 }
 
 type cachedCatalog struct {
+	Version  int
 	Identity string
 	Updated  time.Time
 	Catalog  modelCatalog
 }
 
-const catalogTTL = 6 * time.Hour
+const (
+	catalogTTL     = 6 * time.Hour
+	catalogVersion = 2 // Older picker entries don't include advertised token limits.
+)
+
+type CatalogProfile struct {
+	source   string
+	identity string
+	official bool
+	private  bool
+	revision uint64 // Transient OAuth probe guard, not part of the disk cache key.
+}
+
+// NewCatalogProfile identifies the effective connection. Only the hash is
+// retained; draft credentials never enter the shared cache.
+func NewCatalogProfile(source, credential, baseURL, project, location, credentialsFile string) CatalogProfile {
+	switch source {
+	case "openai", "openaiOAuth":
+		baseURL = cmp.Or(baseURL, openairesponses.DefaultBaseURL)
+	case "grok":
+		baseURL = cmp.Or(baseURL, grok.DefaultBaseURL)
+	case "googleAiStudio":
+		baseURL = cmp.Or(baseURL, gemini.DeveloperBaseURL)
+	case "gemini":
+		if credential == "" && project != "" && credentialsFile == "" {
+			// The implicit ADC identity may change across launches. Let each
+			// runtime discover privately rather than share a disk snapshot.
+			return CatalogProfile{official: baseURL == "", source: "gemini", private: true}
+		}
+		location = cmp.Or(location, gemini.DefaultLocation)
+	case "deepseek":
+		baseURL = cmp.Or(baseURL, deepseek.DefaultBaseURL)
+	default:
+		return CatalogProfile{} // Unknown sources must never become cache paths.
+	}
+	var credentialVersion string
+	if credentialsFile != "" {
+		credPath := credentialsFile
+		if rel, ok := strings.CutPrefix(credPath, "~/"); ok {
+			if home, err := os.UserHomeDir(); err == nil {
+				credPath = filepath.Join(home, rel)
+			}
+		}
+		if info, err := os.Stat(credPath); err == nil {
+			credentialVersion = info.ModTime().String()
+		} else {
+			return CatalogProfile{}
+		}
+	}
+	key, _ := json.Marshal([]string{source, strings.TrimSpace(credential), strings.TrimRight(strings.TrimSpace(baseURL), "/"), project, location, credentialsFile, credentialVersion})
+	official := map[string]string{"openai": openairesponses.DefaultBaseURL, "deepseek": deepseek.DefaultBaseURL, "googleAiStudio": gemini.DeveloperBaseURL, "gemini": ""}
+	endpoint, known := official[source]
+	return CatalogProfile{official: known && strings.TrimRight(baseURL, "/") == endpoint, source: source, identity: fmt.Sprintf("%x", sha256.Sum256(key))}
+}
+
+// OAuthCatalogProfile scopes discovery to the selected ChatGPT account.
+func OAuthCatalogProfile(status openaioauth.Status) CatalogProfile {
+	if !status.PlanUsageGranted || status.ActiveAccountID == "" {
+		return CatalogProfile{source: "openaiOAuth"}
+	}
+	credential := status.ActiveAccountID
+	for _, acct := range status.Accounts {
+		if acct.ID == status.ActiveAccountID {
+			credential += "\x00" + acct.Sub + "\x00" + acct.ChatGPTAccountID
+			break
+		}
+	}
+	profile := NewCatalogProfile("openaiOAuth", credential, "", "", "", "")
+	profile.revision = status.AccountSelection
+	return profile
+}
+
+// ModelCatalogs shares validated catalog snapshots between settings, chat and
+// background runs. At most one persisted entry per provider profile is kept.
+type ModelCatalogs struct {
+	dir      string
+	mu       sync.Mutex
+	entries  map[any]cachedCatalog
+	pending  map[probeKey]chan struct{}
+	failures map[*adkbridge.Bridge]catalogFailure
+}
+
+type probeKey struct {
+	key     any
+	profile CatalogProfile
+}
+type catalogFailure struct {
+	profile CatalogProfile
+	retryAt time.Time
+}
+
+func NewModelCatalogs(configPath string) *ModelCatalogs {
+	var dir string
+	if configPath != "" {
+		dir = filepath.Join(filepath.Dir(configPath), "model-catalogs")
+	}
+	return &ModelCatalogs{dir: dir, pending: make(map[probeKey]chan struct{}), entries: make(map[any]cachedCatalog), failures: make(map[*adkbridge.Bridge]catalogFailure)}
+}
+
+func (c *ModelCatalogs) loadLocked(key any, profile CatalogProfile) (cachedCatalog, bool) {
+	if entry, ok := c.entries[key]; ok && entry.Identity == profile.identity {
+		return entry, true
+	}
+	if c.dir == "" || profile.private || profile.source == "" {
+		return cachedCatalog{}, false
+	}
+	var entry cachedCatalog
+	if raw, err := os.ReadFile(filepath.Join(c.dir, profile.source+".json")); err == nil &&
+		json.Unmarshal(raw, &entry) == nil && entry.Identity == profile.identity && len(entry.Catalog.Models) > 0 {
+		c.entries[key] = entry
+		return entry, true
+	}
+	return cachedCatalog{}, false
+}
+
+func (c *ModelCatalogs) storeLocked(key any, profile CatalogProfile, entry cachedCatalog) {
+	c.entries[key] = entry
+	if c.dir != "" && !profile.private && profile.source != "" {
+		saveCatalog(filepath.Join(c.dir, profile.source+".json"), entry)
+	}
+}
+
+func (e cachedCatalog) refreshAfter() int64 {
+	if age := time.Since(e.Updated); e.Version == catalogVersion && age >= 0 && age < catalogTTL {
+		return int64((catalogTTL - age) / time.Second)
+	}
+	return 0
+}
+
+func projectCatalog(source, defaultID string, models []model.ModelDescriptor) modelCatalog {
+	options := make([]catalogOption, 0, len(models))
+	for _, m := range models {
+		options = append(options, catalogOption{ID: m.ID, Aliases: m.Aliases, Name: m.DisplayName, Levels: m.Capabilities.ThinkingLevels, Default: cmp.Or(m.DefaultThinking, model.ThinkingHigh), Inferred: m.InferredLevels, Limits: m.TokenLimits})
+	}
+	return modelCatalog{Models: options, Source: source, Default: defaultID, RefreshAfter: int64(catalogTTL / time.Second)}
+}
+
+// RuntimeLimits discovers against the inference backend if no matching fresh
+// settings or runtime snapshot is available. OAuth's active account is read
+// again after discovery so an account switch can't cache mismatched limits.
+func (c *ModelCatalogs) RuntimeLimits(ctx context.Context, runtime ModelRuntime, modelID string) model.TokenLimits {
+	return c.runtimeCatalog(ctx, runtime).limitsFor(runtime, modelID)
+}
+
+// Only use published specifications for exact IDs on their own endpoint.
+// In particular a compatible gateway can advertise a smaller account limit.
+func (catalog modelCatalog) limitsFor(runtime ModelRuntime, id string) model.TokenLimits {
+	limits := catalog.tokenLimits(id)
+	if limits.HasInputBudget() {
+		limits.Source = "remote"
+		if catalog.cached {
+			limits.Source = "cached"
+		}
+		return limits
+	}
+	if runtime.CatalogProfile != nil {
+		limits = runtime.CatalogProfile().fallback(id, limits)
+		if limits.HasInputBudget() {
+			limits.Source = "builtin"
+			return limits
+		}
+	}
+	if llm := runtime.MainLLM; llm != nil {
+		limits.Input = llm.InputLimitOverride
+		limits.Source = "configured"
+		if limits.Input <= 0 {
+			limits.Input = llm.FallbackInput
+			limits.Source = "fallback"
+		}
+	}
+	return limits
+}
+
+func (p CatalogProfile) fallback(id string, l model.TokenLimits) model.TokenLimits {
+	if !p.official || l.HasInputBudget() {
+		return l
+	}
+	switch p.source {
+	case "deepseek":
+		if id == deepseek.DefaultModel {
+			l.Context = 1048576
+			if l.Output <= 0 {
+				l.Output = 393216
+			}
+		}
+	case "openai":
+		switch id {
+		case "gpt-5.4":
+			l.Context = 1050000
+		case "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5.1", "gpt-5.2":
+			l.Context = 400000
+		case "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano":
+			l.Context = 1047576
+		case "gpt-4o", "gpt-4o-mini":
+			l.Context = 128000
+		}
+		if l.Output <= 0 {
+			switch l.Context {
+			case 1050000, 400000:
+				l.Output = 128000
+			case 1047576:
+				l.Output = 32768
+			case 128000:
+				l.Output = 16384
+			}
+		}
+	case "gemini", "googleAiStudio":
+		switch id {
+		case "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite":
+			l.Input = 1048576
+			if l.Output <= 0 {
+				l.Output = 65535
+			}
+		}
+	}
+	return l
+}
+
+func (catalog modelCatalog) tokenLimits(modelID string) model.TokenLimits {
+	for _, option := range catalog.Models {
+		if option.ID == modelID {
+			return option.Limits
+		}
+	}
+	// An explicit entry always beats an alias, regardless of list order.
+	for _, option := range catalog.Models {
+		if slices.Contains(option.Aliases, modelID) {
+			return option.Limits
+		}
+	}
+	return model.TokenLimits{}
+}
+
+func (c *ModelCatalogs) runtimeCatalog(ctx context.Context, runtime ModelRuntime) modelCatalog {
+	llm := runtime.MainLLM
+	if llm == nil || llm.Backend == nil {
+		return modelCatalog{}
+	}
+	var profile CatalogProfile
+	if runtime.CatalogProfile != nil {
+		profile = runtime.CatalogProfile()
+	}
+	if profile.source != "" && !profile.private && profile.identity == "" {
+		return modelCatalog{} // No active OAuth account.
+	}
+	var key any = llm // Embedders without a known connection only get a private memory cache.
+	if profile.source != "" && !profile.private {
+		key = profile.source
+	}
+	c.mu.Lock()
+	entry, ok := c.loadLocked(key, profile)
+	entry.Catalog.cached = true
+	if ok && entry.refreshAfter() > 0 {
+		c.mu.Unlock()
+		return entry.Catalog
+	}
+	if entry.Version != catalogVersion {
+		entry = cachedCatalog{}
+		ok = false
+	}
+	failure := c.failures[llm]
+	if failure.profile == profile && time.Now().Before(failure.retryAt) {
+		c.mu.Unlock()
+		return entry.Catalog
+	}
+	id := probeKey{key, profile}
+	done, busy := c.pending[id]
+	if !busy {
+		done = make(chan struct{})
+		c.pending[id] = done
+	}
+	c.mu.Unlock()
+	if !busy {
+		refresh := func(ctx context.Context) modelCatalog {
+			defer func() { c.mu.Lock(); delete(c.pending, id); close(done); c.mu.Unlock() }()
+			return c.refresh(ctx, runtime, key, profile, entry.Catalog)
+		}
+		if !ok {
+			return refresh(ctx)
+		}
+		go refresh(context.WithoutCancel(ctx))
+	} else if !ok {
+		select {
+		case <-ctx.Done():
+			return modelCatalog{}
+		case <-done:
+		}
+		if runtime.CatalogProfile != nil && runtime.CatalogProfile() != profile {
+			return modelCatalog{}
+		}
+		c.mu.Lock()
+		entry, _ = c.loadLocked(key, profile)
+		c.mu.Unlock()
+		if entry.Version != catalogVersion {
+			return modelCatalog{}
+		}
+		entry.Catalog.cached = true
+	}
+	return entry.Catalog
+}
+
+func (c *ModelCatalogs) refresh(ctx context.Context, runtime ModelRuntime, key any, profile CatalogProfile, stale modelCatalog) modelCatalog {
+	llm := runtime.MainLLM
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	models, err := llm.Backend.DiscoverModels(probe)
+	if ctx.Err() != nil || (runtime.CatalogProfile != nil && runtime.CatalogProfile() != profile) {
+		return modelCatalog{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// A concurrent settings refresh may have filled the cache while probing.
+	if entry, ok := c.loadLocked(key, profile); ok && entry.refreshAfter() > 0 {
+		return entry.Catalog
+	}
+	if err != nil || len(models) == 0 {
+		if llm.Logger != nil {
+			llm.Logger.WarnContext(ctx, "model_catalog_refresh_failed", "provider", profile.source, "using_stale_cache", len(stale.Models) > 0)
+		}
+		c.failures[llm] = catalogFailure{profile, time.Now().Add(30 * time.Second)}
+		return stale
+	}
+	delete(c.failures, llm)
+	source := cmp.Or(profile.source, llm.Backend.ID())
+	catalog := projectCatalog(source, llm.DefaultModel, models)
+	c.storeLocked(key, profile, cachedCatalog{catalogVersion, profile.identity, time.Now(), catalog})
+	return catalog
+}
 
 // A single replaceable file per source bounds disk usage. Never store credentials,
 // raw upstream responses or draft catalogs. Cache failures are non-fatal.
@@ -63,6 +397,15 @@ func saveCatalog(path string, entry cachedCatalog) {
 
 // Unlike /api/chat/models (configured runtimes), discovery contacts one
 // upstream on cache miss or refresh. Never accept a destination for a stored credential.
+// Never write inferred values back into the raw catalog used by runtime probes.
+func (catalog modelCatalog) forPicker(p CatalogProfile) modelCatalog {
+	catalog.Models = append([]catalogOption(nil), catalog.Models...)
+	for i, m := range catalog.Models {
+		catalog.Models[i].Limits = p.fallback(m.ID, m.Limits)
+	}
+	return catalog
+}
+
 func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.userID(w, r); !ok {
 		return
@@ -97,13 +440,20 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	resolve := func(context.Context) (string, error) { return key, nil }
 	var backend model.BackendDescriptor
 	var models []model.ModelDescriptor
-	var connection []string
+	var baseURL, project, location, credentialsFile string
+	var oauthProfile CatalogProfile
 	var grokBaseURL string
 	var defaultID string
 	switch req.Provider {
 	case "deepseek":
 		defaultID = deepseek.DefaultModel
-		backend, err = deepseek.New(deepseek.Config{APIKey: resolve})
+		key = cmp.Or(key, env("DEEPSEEK_API_KEY"), cfg.DeepSeek.APIKey)
+		baseURL = cmp.Or(env("DEEPSEEK_BASE_URL"), cfg.DeepSeek.BaseURL, deepseek.DefaultBaseURL)
+		if key == "" {
+			writeJSON(w, http.StatusOK, modelCatalog{Source: "deepseek", Default: defaultID, RefreshAfter: int64(catalogTTL.Seconds()), Models: []catalogOption{{ID: defaultID, Levels: []model.ThinkingLevel{model.ThinkingOff, model.ThinkingLow, model.ThinkingHigh, model.ThinkingMax}, Default: model.ThinkingHigh, Inferred: true}}})
+			return
+		}
+		backend, err = deepseek.New(deepseek.Config{BaseURL: baseURL, HTTPClient: client, APIKey: resolve})
 	case "grok":
 		key = cmp.Or(key, env("GROK_API_KEY"), cfg.Grok.APIKey)
 		defaultID = cmp.Or(env("GROK_MODEL"), grok.DefaultModel)
@@ -112,7 +462,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		grokBaseURL = cmp.Or(env("GROK_BASE_URL"), cfg.Grok.BaseURL, grok.DefaultBaseURL)
-		connection = []string{grokBaseURL}
+		baseURL = grokBaseURL
 	case "openai", "openaiOAuth":
 		oa := openairesponses.Config{HTTPClient: client, APIKey: resolve}
 		if req.Provider == "openaiOAuth" {
@@ -121,15 +471,15 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			oa.APIKey = s.cfg.OpenAIOAuth.Token
-			connection = []string{s.cfg.OpenAIOAuth.Status().ActiveAccountID}
+			oauthProfile = OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status())
 			oa.BaseURL = openairesponses.DefaultBaseURL
 			defaultID = openaioauth.DefaultModel
 		} else {
 			key = cmp.Or(key, env("OPENAI_API_KEY"), cfg.OpenAI.APIKey)
 			oa.BaseURL = cmp.Or(env("OPENAI_BASE_URL"), cfg.OpenAI.BaseURL)
-			connection = []string{oa.BaseURL}
 			defaultID = cmp.Or(env("OPENAI_MODEL"), openairesponses.DefaultModel)
 		}
+		baseURL = oa.BaseURL
 		backend, err = openairesponses.New(oa)
 	case "gemini", "googleAiStudio":
 		g := gemini.Config{HTTPClient: client, APIKey: resolve, UseDeveloperAPI: req.Provider == "googleAiStudio"}
@@ -144,29 +494,26 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 			g.CredentialsFile = cmp.Or(env("GOOGLE_APPLICATION_CREDENTIALS"), cfg.Gemini.CredentialsFile)
 			defaultID = cmp.Or(env("GEMINI_MODEL"), defaultID)
 		}
-		connection = []string{g.BaseURL, g.Project, g.Location, g.CredentialsFile}
-		if info, statErr := os.Stat(g.CredentialsFile); statErr == nil {
-			connection = append(connection, info.ModTime().String())
-		}
+		baseURL, project, location, credentialsFile = g.BaseURL, g.Project, g.Location, g.CredentialsFile
 		backend, err = gemini.New(g)
 	default:
 		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
 		return
 	}
-	cacheable := strings.TrimSpace(req.APIKey) == "" && req.Provider != "deepseek" && s.cfg.Settings.ConfigPath() != ""
-	path := filepath.Join(filepath.Dir(s.cfg.Settings.ConfigPath()), "model-catalogs", req.Provider+".json")
-	identityBytes, _ := json.Marshal(append(connection, req.Provider, key))
-	identity := fmt.Sprintf("%x", sha256.Sum256(identityBytes))
+	profile := oauthProfile
+	if req.Provider != "openaiOAuth" {
+		profile = NewCatalogProfile(req.Provider, key, baseURL, project, location, credentialsFile)
+	}
+	cacheable := strings.TrimSpace(req.APIKey) == "" && profile.identity != ""
 	if cacheable && req.PreferCache && err == nil {
-		var entry cachedCatalog
-		if raw, readErr := os.ReadFile(path); readErr == nil && json.Unmarshal(raw, &entry) == nil && entry.Identity == identity && len(entry.Catalog.Models) > 0 {
-			age := time.Since(entry.Updated)
-			entry.Catalog.RefreshAfter = 0
-			if age >= 0 && age < catalogTTL {
-				entry.Catalog.RefreshAfter = int64((catalogTTL - age) / time.Second)
-			}
+		catalogs := s.cfg.ModelCatalogs
+		catalogs.mu.Lock()
+		entry, ok := catalogs.loadLocked(profile.source, profile)
+		catalogs.mu.Unlock()
+		if ok {
+			entry.Catalog.RefreshAfter = entry.refreshAfter()
 			entry.Catalog.Default = defaultID
-			writeJSON(w, http.StatusOK, entry.Catalog)
+			writeJSON(w, http.StatusOK, entry.Catalog.forPicker(profile))
 			return
 		}
 	}
@@ -175,18 +522,21 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	} else if err == nil && backend != nil {
 		models, err = backend.DiscoverModels(ctx)
 	}
+	if req.Provider == "openaiOAuth" && OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status()) != oauthProfile {
+		writeError(w, http.StatusConflict, "conflict", "ChatGPT 账号已切换，请重新拉取模型")
+		return
+	}
 	if err != nil || len(models) == 0 {
 		// Upstream errors (including SDK URLs) may contain credentials.
 		writeError(w, http.StatusBadGateway, "unavailable", "未能获取可用模型，请检查凭据、地址和网络，或手动填写模型名")
 		return
 	}
-	options := make([]catalogOption, 0, len(models))
-	for _, m := range models {
-		options = append(options, catalogOption{m.ID, m.DisplayName, m.Capabilities.ThinkingLevels, cmp.Or(m.DefaultThinking, model.ThinkingHigh), m.InferredLevels})
-	}
-	catalog := modelCatalog{Models: options, Source: req.Provider, Default: defaultID, RefreshAfter: int64(catalogTTL / time.Second)}
+	catalog := projectCatalog(req.Provider, defaultID, models)
 	if cacheable {
-		saveCatalog(path, cachedCatalog{identity, time.Now(), catalog})
+		catalogs := s.cfg.ModelCatalogs
+		catalogs.mu.Lock()
+		catalogs.storeLocked(profile.source, profile, cachedCatalog{catalogVersion, profile.identity, time.Now(), catalog})
+		catalogs.mu.Unlock()
 	}
-	writeJSON(w, http.StatusOK, catalog)
+	writeJSON(w, http.StatusOK, catalog.forPicker(profile))
 }

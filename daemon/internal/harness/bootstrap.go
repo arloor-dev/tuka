@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,8 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 	"github.com/arloor/tuka/daemon/internal/processsandbox"
@@ -284,6 +287,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	}
 
 	modelStacks := make(map[string]configuredModelStack, len(cfg.Models))
+	catalogs := api.NewModelCatalogs(settingsStore.ConfigPath())
+	modelRuntimes := make(map[string]api.ModelRuntime, len(cfg.Models))
 	providers := make([]string, 0, len(cfg.Models))
 	for _, modelCfg := range cfg.Models {
 		modelCfg.MediaReader = mediaStore.ReadByURI
@@ -304,6 +309,25 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			id = modelCfg.Provider
 		}
 		modelStacks[id] = stack
+		source := modelCfg.Provider
+		if modelCfg.GeminiAIStudio && source == ProviderGemini {
+			source = "googleAiStudio"
+		}
+		profile := api.NewCatalogProfile(source, modelCfg.APIKey, modelCfg.BaseURL, modelCfg.Project, modelCfg.Location, modelCfg.CredentialsFile)
+		resolveProfile := func() api.CatalogProfile { return profile }
+		if modelCfg.OpenAIOAuth && source == ProviderOpenAI {
+			resolveProfile = func() api.CatalogProfile {
+				return api.OAuthCatalogProfile(openAIOAuthMgr.Status())
+			}
+		} else if source == ProviderOpenAI && modelCfg.APIKeyResolver != nil {
+			resolveProfile = nil // An embedding-supplied resolver has no comparable static credential.
+		}
+		modelRuntimes[id] = api.ModelRuntime{MainLLM: stack.LLM, ModelSystem: id, CatalogProfile: resolveProfile}
+		rt := modelRuntimes[id]
+		stack.LLM.ResolveLimits = func(ctx context.Context, name string) tukemodel.TokenLimits {
+			return catalogs.RuntimeLimits(ctx, rt, name)
+		}
+		stack.SubagentLLM.ResolveLimits = stack.LLM.ResolveLimits
 		providers = append(providers, id)
 	}
 	app.Providers = providers
@@ -416,8 +440,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 
 	browserTasks := make(map[string]*browseragent.TaskRunner)
 	computerTasks := make(map[string]*computeragent.TaskRunner)
-	modelRuntimes := make(map[string]api.ModelRuntime, len(modelStacks))
-	idleTargets := make(map[string]contextcompact.IdleModelTarget, len(modelStacks))
+	idleTargets := make(map[string]func(context.Context, session.Session) contextcompact.IdleModelTarget, len(modelStacks))
 	for _, provider := range providers {
 		stack := modelStacks[provider]
 		stack.SubagentLLM.ContextEstimator.PDFPages = mediaStore.PDFPages
@@ -637,32 +660,41 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		if runnerErr != nil {
 			return app, fmt.Errorf("create %s ADK runner: %w", provider, runnerErr)
 		}
-		modelRuntimes[provider] = api.ModelRuntime{
-			Runner:  adkRunner,
-			MainLLM: stack.LLM,
-			TitleGenerator: &api.TitleGenerator{
-				Model: stack.AuxiliaryLLM, ModelName: stack.ModelName,
-				MaxOutputTokens: defaultTitleMaxTokens, Timeout: defaultTitleTimeout,
-			},
-			ModelSystem: provider,
+		modelRuntime := modelRuntimes[provider]
+		modelRuntime.Runner = adkRunner
+		modelRuntime.TitleGenerator = &api.TitleGenerator{
+			Model: stack.AuxiliaryLLM, ModelName: stack.ModelName,
+			MaxOutputTokens: defaultTitleMaxTokens, Timeout: defaultTitleTimeout,
 		}
+		modelRuntimes[provider] = modelRuntime
 		if stack.Compaction != nil && stack.Compaction.Summarizer != nil && stack.LLM != nil {
-			llmBridge := stack.LLM
-			modelName := stack.ModelName
-			instruction := cfg.Instruction
 			toolDecls := buildIdleToolDeclarations(providerTools)
 			retention := stack.Compaction.EventRetentionSize
 			if retention <= 0 {
 				retention = defaultEventRetentionSize
 			}
-			idleTargets[provider] = contextcompact.IdleModelTarget{
-				Provider:           provider,
-				Summarizer:         stack.Compaction.Summarizer,
-				HardThreshold:      stack.Compaction.TokenThreshold,
-				EventRetentionSize: min(retention, contextcompact.DefaultIdleEventRetentionSize),
-				Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
-					return llmBridge.EstimateBudget(estCtx, buildIdleEstimateRequest(modelName, instruction, toolDecls, events))
-				},
+			idleTargets[provider] = func(ctx context.Context, sess session.Session) contextcompact.IdleModelTarget {
+				choice := api.SessionChatModel(sess)
+				modelName := cmp.Or(choice.ID, stack.ModelName)
+				limits := catalogs.RuntimeLimits(ctx, modelRuntime, modelName)
+				return contextcompact.IdleModelTarget{
+					Provider: provider,
+					BindSummary: func(ctx context.Context) context.Context {
+						if choice.ID != "" {
+							ctx = stack.LLM.WithTurnModel(ctx, modelName, choice.ThinkingLevel)
+						}
+						return stack.LLM.WithTurnBudget(ctx, adkbridge.TurnBudget{Limits: limits})
+					},
+					Summarizer:         stack.Compaction.Summarizer,
+					HardThreshold:      stack.LLM.CompactionThresholdFor(limits, int64(stack.MaxOutputTokens)),
+					EventRetentionSize: min(retention, contextcompact.DefaultIdleEventRetentionSize),
+					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
+						if choice.ID != "" {
+							estCtx = stack.LLM.WithTurnModel(estCtx, modelName, choice.ThinkingLevel)
+						}
+						return stack.LLM.EstimateBudget(estCtx, buildIdleEstimateRequest(modelName, cfg.Instruction, toolDecls, events))
+					},
+				}
 			}
 		}
 	}
@@ -693,7 +725,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		feishuRuntimes := make(map[string]feishu.ModelRuntime, len(modelRuntimes))
 		for name, rt := range modelRuntimes {
 			feishuRuntimes[name] = feishu.ModelRuntime{
-				Runner: rt.Runner, ModelSystem: rt.ModelSystem,
+				Runner: rt.Runner, ModelSystem: rt.ModelSystem, BindBudget: rt.MainLLM.BindDefault,
 				TitleGenerator: rt.TitleGenerator,
 			}
 		}
@@ -802,17 +834,20 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				}
 				return guard.TryAcquireBackgroundCommit(cfg.AppName, userID, sessionID)
 			},
-			ResolveModel: func(modelProvider string) (contextcompact.IdleModelTarget, bool) {
-				id := strings.ToLower(strings.TrimSpace(modelProvider))
+			ResolveModel: func(ctx context.Context, sess session.Session) (contextcompact.IdleModelTarget, bool) {
+				id := api.SessionProvider(sess, "")
 				if id == "" {
-					if dm, dmErr := settingsStore.DefaultModel(context.Background(), ""); dmErr == nil && dm != "" {
+					if dm, dmErr := settingsStore.DefaultModel(ctx, ""); dmErr == nil && dm != "" {
 						id = dm
 					} else {
 						id = app.DefaultModel
 					}
 				}
 				target, ok := idleTargets[id]
-				return target, ok
+				if !ok {
+					return contextcompact.IdleModelTarget{}, false
+				}
+				return target(ctx, sess), true
 			},
 			ShouldSkipEvent: usermemory.IsSnapshot,
 			OnCompacted: func(evt contextcompact.IdleCompactedEvent) {
@@ -859,6 +894,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		SubagentRunDirs:    runScreenshotDirs,
 		Media:              mediaStore,
 		Settings:           settingsStore,
+		ModelCatalogs:      catalogs,
 		Events:             eventHub,
 		DaemonContext:      apiContext,
 		Questions:          questionBroker,

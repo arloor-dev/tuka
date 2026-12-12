@@ -172,6 +172,10 @@ func (s *serializedSessionService) Get(ctx context.Context, request *session.Get
 		timing.PoolBefore = s.db.Stats()
 	}
 	response, err := s.next.Get(ctx, request)
+	if p, _ := ctx.Value(pendingInputKey{}).(*PendingInput); err == nil && p != nil && p.current == nil && request.SessionID == p.id {
+		p.current = &previewSession{response.Session, p}
+		response.Session = p.current
+	}
 	if timing != nil {
 		timing.PoolAfter = s.db.Stats()
 	}
@@ -202,6 +206,13 @@ func (s *serializedSessionService) AppendEvent(ctx context.Context, current sess
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if preview, ok := current.(*previewSession); ok {
+		if !preview.p.accepted && event.Author == "user" && !event.Partial && preview.p.event == nil {
+			preview.p.event = event
+			return nil
+		}
+		current = preview.Session
+	}
 	trackSessionActivity(current, event)
 	return s.next.AppendEvent(ctx, current, event)
 }
