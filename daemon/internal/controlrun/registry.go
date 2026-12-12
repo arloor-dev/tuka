@@ -4,6 +4,7 @@ package controlrun
 import (
 	"context"
 	"errors"
+	"regexp"
 	"sort"
 	"sync"
 	"time"
@@ -36,24 +37,43 @@ type Snapshot struct {
 	Runs       []View `json:"runs"`
 }
 type Registry struct {
-	mu     sync.Mutex
-	runs   map[string]*Lease
-	slot   chan struct{}
-	closed bool
+	mu           sync.Mutex
+	runs         map[string]*Lease
+	browserSlot  chan struct{}
+	computerSlot chan struct{}
+	closed       bool
 }
 type Lease struct {
-	registry           *Registry
-	view               View
-	ctx                context.Context
-	cancel             context.CancelCauseFunc
-	acquired, finished bool
+	registry                                    *Registry
+	view                                        View
+	ctx                                         context.Context
+	cancel                                      context.CancelCauseFunc
+	acquiredBrowser, acquiredComputer, finished bool
 }
 
-func New() *Registry { return &Registry{runs: map[string]*Lease{}, slot: make(chan struct{}, 1)} }
+func New() *Registry {
+	return &Registry{
+		runs:         map[string]*Lease{},
+		browserSlot:  make(chan struct{}, 1),
+		computerSlot: make(chan struct{}, 1),
+	}
+}
 
-// The shared lane intentionally serializes browser and native control: native
-// window input can touch browser tabs, so independent locks would be unsafe.
+var browserTarget = regexp.MustCompile(`(?i)(^|[^a-z0-9])(msedge|edge|chrome|chromium)($|[^a-z0-9])`)
+
 func (r *Registry) Begin(ctx context.Context, user, sessionID, kind, target string) (*Lease, error) {
+	return r.BeginWithObserver(ctx, user, sessionID, kind, target, nil)
+}
+
+func (r *Registry) BeginWithObserver(ctx context.Context, user, sessionID, kind, target string, onQueued func(blocker View)) (*Lease, error) {
+	// Only desktop runs can need both slots, always in computer → browser order.
+	slots := []chan struct{}{r.computerSlot}
+	if kind == "browser_agent" {
+		slots = []chan struct{}{r.browserSlot}
+	} else if browserTarget.MatchString(target) {
+		slots = append(slots, r.browserSlot)
+	}
+
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -76,14 +96,45 @@ func (r *Registry) Begin(ctx context.Context, user, sessionID, kind, target stri
 		}
 	}
 	r.mu.Unlock()
-	select {
-	case r.slot <- struct{}{}:
-	case <-ctx.Done():
-		l.Finish(ctx.Err())
-		return nil, ctx.Err()
+	for _, slot := range slots {
+		if err := ctx.Err(); err != nil {
+			l.Finish(err)
+			return nil, err
+		}
+		r.mu.Lock()
+		select {
+		case slot <- struct{}{}:
+		default:
+			var blocker View
+			if onQueued != nil {
+				for _, active := range r.runs {
+					if !active.finished && ((slot == r.browserSlot && active.acquiredBrowser) ||
+						(slot == r.computerSlot && active.acquiredComputer)) {
+						blocker = active.view
+						break
+					}
+				}
+			}
+			r.mu.Unlock()
+			if onQueued != nil {
+				onQueued(blocker)
+			}
+			select {
+			case slot <- struct{}{}:
+			case <-ctx.Done():
+				l.Finish(ctx.Err())
+				return nil, ctx.Err()
+			}
+			r.mu.Lock()
+		}
+		if slot == r.browserSlot {
+			l.acquiredBrowser = true
+		} else {
+			l.acquiredComputer = true
+		}
+		r.mu.Unlock()
 	}
 	r.mu.Lock()
-	l.acquired = true
 	if err := ctx.Err(); err != nil {
 		r.mu.Unlock()
 		l.Finish(err)
@@ -148,8 +199,11 @@ func (l *Lease) Finish(err error) {
 	}
 	l.view.UpdatedAt = time.Now().UTC()
 	l.cancel(nil)
-	if l.acquired {
-		<-r.slot
+	if l.acquiredBrowser {
+		<-r.browserSlot
+	}
+	if l.acquiredComputer {
+		<-r.computerSlot
 	}
 }
 
@@ -174,12 +228,12 @@ func (r *Registry) Close() {
 	}
 }
 
-// HandoverBrowser cancels only the browser run that owns the shared slot.
+// HandoverBrowser cancels only the browser run that owns the browser slot.
 func (r *Registry) HandoverBrowser() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, l := range r.runs {
-		if l.acquired && !l.finished && l.view.Kind == "browser_agent" && l.ctx.Err() == nil {
+		if l.acquiredBrowser && !l.finished && l.view.Kind == "browser_agent" && l.ctx.Err() == nil {
 			l.view.Status = "handed_over"
 			l.view.UpdatedAt = time.Now().UTC()
 			l.cancel(ErrBrowserHandedOver)

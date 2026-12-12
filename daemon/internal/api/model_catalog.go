@@ -5,15 +5,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
@@ -21,6 +25,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
+	"google.golang.org/genai"
 )
 
 type catalogOption struct {
@@ -395,6 +400,39 @@ func saveCatalog(path string, entry cachedCatalog) {
 	}
 }
 
+var catalogFamilyPattern = regexp.MustCompile(`^(gpt-|gemini-|grok-|o)([0-9]+)(?:\.([0-9]+))?`)
+var catalogSnapshotPattern = regexp.MustCompile(`-(?:202[0-9]|001(?:-|$)|exp(?:-|$)|preview(?:-|$))`)
+
+func catalogModelRank(id string) (family, major, minor int, snapshot bool) {
+	id = strings.ToLower(id)
+	snapshot = catalogSnapshotPattern.MatchString(id)
+	if strings.HasPrefix(id, "ft:") || strings.HasPrefix(id, "babbage") || strings.HasPrefix(id, "davinci") {
+		return -1, 0, 0, snapshot
+	}
+	parts := catalogFamilyPattern.FindStringSubmatch(id)
+	if parts == nil {
+		return 0, 0, 0, snapshot
+	}
+	major, _ = strconv.Atoi(parts[2])
+	minor, _ = strconv.Atoi(parts[3])
+	switch parts[1] {
+	case "gpt-":
+		switch {
+		case major >= 5:
+			family = 4
+		case major == 4:
+			family = 2
+		default:
+			family = -1
+		}
+	case "o":
+		family = 3
+	default:
+		family = 4
+	}
+	return
+}
+
 // Unlike /api/chat/models (configured runtimes), discovery contacts one
 // upstream on cache miss or refresh. Never accept a destination for a stored credential.
 // Never write inferred values back into the raw catalog used by runtime probes.
@@ -403,7 +441,65 @@ func (catalog modelCatalog) forPicker(p CatalogProfile) modelCatalog {
 	for i, m := range catalog.Models {
 		catalog.Models[i].Limits = p.fallback(m.ID, m.Limits)
 	}
+	slices.SortStableFunc(catalog.Models, func(a, b catalogOption) int {
+		recommended := func(m catalogOption) int {
+			if catalog.Default != "" && (m.ID == catalog.Default || slices.Contains(m.Aliases, catalog.Default)) {
+				return 1
+			}
+			return 0
+		}
+		if order := cmp.Compare(recommended(b), recommended(a)); order != 0 {
+			return order
+		}
+		af, am, an, as := catalogModelRank(a.ID)
+		bf, bm, bn, bs := catalogModelRank(b.ID)
+		if order := cmp.Or(cmp.Compare(bf, af), cmp.Compare(bm, am), cmp.Compare(bn, an)); order != 0 {
+			return order
+		}
+		switch {
+		case as && !bs:
+			return 1
+		case bs && !as:
+			return -1
+		default:
+			return 0
+		}
+	})
 	return catalog
+}
+
+func catalogErrorMessage(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "拉取模型列表超时，请检查网络连接或代理设置"
+	}
+	if err == nil || errors.Is(err, model.ErrNoCatalogModels) {
+		return "未发现可用对话模型，请手动填写模型名"
+	}
+	if contracts.CodeOf(err) == contracts.ErrInvalidArgument {
+		return "Base URL 或连接参数格式无效（Grok/DeepSeek 仅支持 HTTPS 地址），请检查后重试"
+	}
+	var status *openairesponses.CatalogHTTPError
+	var geminiError genai.APIError
+	var geminiErrorPtr *genai.APIError
+	var code int
+	switch {
+	case errors.As(err, &status) && status != nil:
+		code = status.StatusCode
+	case errors.As(err, &geminiError):
+		code = geminiError.Code
+	case errors.As(err, &geminiErrorPtr) && geminiErrorPtr != nil:
+		code = geminiErrorPtr.Code
+	}
+	switch code {
+	case http.StatusUnauthorized:
+		return "鉴权失败（401），请检查 API Key 或重新登录"
+	case http.StatusForbidden:
+		return "访问被拒绝（403），请检查密钥权限或区域设置"
+	case http.StatusNotFound:
+		return "当前端点不支持 /models 接口（404），请手动填写模型名"
+	default:
+		return "未能获取可用模型，请检查凭据、地址和网络，或手动填写模型名"
+	}
 }
 
 func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
@@ -421,10 +517,17 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Provider    string `json:"provider"`
 		APIKey      string `json:"apiKey"`
+		BaseURL     string `json:"baseUrl"`
 		PreferCache bool   `json:"preferCache"`
 	}
 	if decodeJSON(r.Body, 64<<10, &req) != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "模型列表请求格式无效")
+		return
+	}
+	draftBase := strings.TrimSpace(req.BaseURL)
+	draftKey := strings.TrimSpace(req.APIKey)
+	if draftBase != "" && draftKey == "" && req.Provider != "deepseek" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "修改 Base URL 后，需填写新 API Key 或先保存设置才能拉取模型")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
@@ -436,7 +539,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	}
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	env := func(k string) string { return strings.TrimSpace(os.Getenv(k)) }
-	key := strings.TrimSpace(req.APIKey)
+	key := draftKey
 	resolve := func(context.Context) (string, error) { return key, nil }
 	var backend model.BackendDescriptor
 	var models []model.ModelDescriptor
@@ -461,7 +564,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "请先填写 Grok API Key")
 			return
 		}
-		grokBaseURL = cmp.Or(env("GROK_BASE_URL"), cfg.Grok.BaseURL, grok.DefaultBaseURL)
+		grokBaseURL = cmp.Or(draftBase, env("GROK_BASE_URL"), cfg.Grok.BaseURL, grok.DefaultBaseURL)
 		baseURL = grokBaseURL
 	case "openai", "openaiOAuth":
 		oa := openairesponses.Config{HTTPClient: client, APIKey: resolve}
@@ -476,7 +579,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 			defaultID = openaioauth.DefaultModel
 		} else {
 			key = cmp.Or(key, env("OPENAI_API_KEY"), cfg.OpenAI.APIKey)
-			oa.BaseURL = cmp.Or(env("OPENAI_BASE_URL"), cfg.OpenAI.BaseURL)
+			oa.BaseURL = cmp.Or(draftBase, env("OPENAI_BASE_URL"), cfg.OpenAI.BaseURL)
 			defaultID = cmp.Or(env("OPENAI_MODEL"), openairesponses.DefaultModel)
 		}
 		baseURL = oa.BaseURL
@@ -488,7 +591,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 			key = cmp.Or(key, cfg.GoogleAIStudio.APIKey)
 		} else {
 			key = cmp.Or(key, env("VERTEX_API_KEY"), env("GEMINI_API_KEY"), env("GOOGLE_API_KEY"), cfg.Gemini.APIKey)
-			g.BaseURL = cmp.Or(env("GOOGLE_VERTEX_BASE_URL"), env("GEMINI_BASE_URL"), cfg.Gemini.BaseURL)
+			g.BaseURL = cmp.Or(draftBase, env("GOOGLE_VERTEX_BASE_URL"), env("GEMINI_BASE_URL"), cfg.Gemini.BaseURL)
 			g.Project = cmp.Or(env("GOOGLE_CLOUD_PROJECT"), env("GCP_PROJECT"), cfg.Gemini.Project)
 			g.Location = cmp.Or(env("GOOGLE_CLOUD_LOCATION"), env("GOOGLE_CLOUD_REGION"), cfg.Gemini.Location)
 			g.CredentialsFile = cmp.Or(env("GOOGLE_APPLICATION_CREDENTIALS"), cfg.Gemini.CredentialsFile)
@@ -504,7 +607,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	if req.Provider != "openaiOAuth" {
 		profile = NewCatalogProfile(req.Provider, key, baseURL, project, location, credentialsFile)
 	}
-	cacheable := strings.TrimSpace(req.APIKey) == "" && profile.identity != ""
+	cacheable := draftKey == "" && draftBase == "" && profile.identity != ""
 	if cacheable && req.PreferCache && err == nil {
 		catalogs := s.cfg.ModelCatalogs
 		catalogs.mu.Lock()
@@ -528,7 +631,7 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil || len(models) == 0 {
 		// Upstream errors (including SDK URLs) may contain credentials.
-		writeError(w, http.StatusBadGateway, "unavailable", "未能获取可用模型，请检查凭据、地址和网络，或手动填写模型名")
+		writeError(w, http.StatusBadGateway, "unavailable", catalogErrorMessage(err))
 		return
 	}
 	catalog := projectCatalog(req.Provider, defaultID, models)

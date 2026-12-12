@@ -403,6 +403,7 @@ pub struct GlobalEvent {
     #[serde(rename = "type")]
     pub event_type: String,
     #[serde(default)]
+    #[allow(dead_code)] // Preserve the daemon response field.
     pub timestamp: String,
     #[serde(default)]
     pub payload: Value,
@@ -421,6 +422,8 @@ pub struct ProviderCatalog {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
     #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
     pub token_limits: TokenLimits,
     pub id: String,
     #[serde(default)]
@@ -431,9 +434,43 @@ pub struct ProviderModel {
     pub inferred: bool,
 }
 
+impl ProviderCatalog {
+    pub fn model(&self, id: &str) -> Option<&ProviderModel> {
+        self.models
+            .iter()
+            .find(|model| model.id == id)
+            .or_else(|| self.models.iter().find(|model| model.matches_id(id)))
+    }
+}
+
+impl ProviderModel {
+    pub fn matches_id(&self, id: &str) -> bool {
+        self.id == id || self.aliases.iter().any(|alias| alias == id)
+    }
+
+    pub fn context_label(&self) -> Option<String> {
+        let tokens = self
+            .token_limits
+            .input_token_limit
+            .max(self.token_limits.context_window);
+        (tokens > 0).then(|| format!("{}K", tokens / 1000))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderView {
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default)]
+    pub oauth_model: String,
+    #[serde(default)]
+    pub oauth_default_model: String,
+    #[serde(default)]
+    pub oauth_thinking_level: String,
+    #[serde(default)]
+    pub oauth_thinking_levels: Vec<String>,
+
     #[serde(default)]
     pub thinking_level: String,
     #[serde(default)]
@@ -555,8 +592,10 @@ pub struct RemoteTokenReveal {
     #[serde(default)]
     pub token: String,
     #[serde(default)]
+    #[allow(dead_code)] // Preserve the daemon response field.
     pub addr: String,
     #[serde(default)]
+    #[allow(dead_code)] // Preserve the daemon response field.
     pub public_base_url: String,
     #[serde(default)]
     pub base_url: String,
@@ -860,6 +899,7 @@ pub struct WorkspaceGitStatus {
     #[serde(default)]
     pub branch: String,
     #[serde(default)]
+    #[allow(dead_code)] // Preserve the daemon response field.
     pub dirty: bool,
     #[serde(default)]
     pub ahead: i32,
@@ -888,7 +928,10 @@ pub struct WorkspaceGitDiff {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModelsResponse, OpenAiOAuthStatus, PublicSettings, RunEventsResponse};
+    use super::{
+        ModelsResponse, OpenAiOAuthStatus, ProviderCatalog, ProviderView, PublicSettings,
+        RunEventsResponse,
+    };
 
     #[test]
     fn catalog_limits_and_switch_error_decode() {
@@ -1035,6 +1078,40 @@ mod tests {
         assert!(status.accounts[1].active);
         assert_eq!(status.accounts[0].chatgpt_account_id, "ws-1");
         assert_eq!(status.accounts[1].display_label(), "bob@example.com");
+    }
+
+    #[test]
+    fn provider_models_decode_aliases_and_context() {
+        let catalog: ProviderCatalog = serde_json::from_value(serde_json::json!({
+            "defaultModel": "latest",
+            "models": [
+                {"id":"snapshot","aliases":["latest","exact"],"tokenLimits":{"contextWindow":1048576},"defaultThinking":"high","inferred":false},
+                {"id":"exact","tokenLimits":{"inputTokenLimit":400000},"defaultThinking":"auto","inferred":true}
+            ]
+        })).unwrap();
+        assert!(catalog.models[0].matches_id("latest"));
+        assert!(!catalog.models[0].matches_id("missing"));
+        assert_eq!(catalog.model("latest").unwrap().id, "snapshot");
+        assert_eq!(catalog.model("exact").unwrap().id, "exact");
+        assert_eq!(catalog.models[0].context_label().as_deref(), Some("1048K"));
+        assert_eq!(catalog.models[1].context_label().as_deref(), Some("400K"));
+        assert!(catalog.models[1].aliases.is_empty());
+    }
+
+    #[test]
+    fn provider_view_decodes_independent_oauth_tuning_and_offline_metadata() {
+        let view: ProviderView = serde_json::from_value(serde_json::json!({
+            "model":"api-model", "defaultModel":"api-default", "thinkingLevel":"low", "thinkingLevels":["low","high"],
+            "oauthModel":"oauth-model", "oauthDefaultModel":"oauth-default", "oauthThinkingLevel":"auto", "oauthThinkingLevels":["high","xhigh"]
+        })).unwrap();
+        assert_eq!(view.model, "api-model");
+        assert_eq!(view.default_model, "api-default");
+        assert_eq!(view.thinking_level, "low");
+        assert_eq!(view.thinking_levels, ["low", "high"]);
+        assert_eq!(view.oauth_model, "oauth-model");
+        assert_eq!(view.oauth_default_model, "oauth-default");
+        assert_eq!(view.oauth_thinking_level, "auto");
+        assert_eq!(view.oauth_thinking_levels, ["high", "xhigh"]);
     }
 
     #[test]

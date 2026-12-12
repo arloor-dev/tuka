@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::settings_view::thinking_level_label;
 
 #[derive(Default)]
 pub(super) struct ChatModels {
@@ -46,20 +47,6 @@ impl ChatModels {
     }
 }
 
-fn level_label(level: &str) -> &str {
-    match level {
-        "auto" => "模型默认",
-        "off" => "关闭",
-        "minimal" => "极低",
-        "low" => "低",
-        "medium" => "中",
-        "high" => "高",
-        "xhigh" => "超高",
-        "max" => "最高",
-        other => other,
-    }
-}
-
 impl TukaApp {
     // One worker per configured identity. Dropping the task on a settings or
     // account change also prevents late responses from updating the new menu.
@@ -82,12 +69,13 @@ impl TukaApp {
         })
         .collect();
         models.workers.retain(|s, _| sources.contains(&s.as_str()));
-        models.catalogs.retain(|s, _| sources.contains(&s.as_str()));
         models.failed.retain(|s| sources.contains(&s.as_str()));
         for source in sources {
             if let Some(catalog) = models.catalogs.get(source)
-                && self.keys_to_clear.is_empty()
-                && !self.settings_inputs.models_dirty(&self.settings, cx)
+                && !self.keys_to_clear.contains(source)
+                && !self
+                    .settings_inputs
+                    .provider_connection_dirty(source, &self.settings, cx)
             {
                 let picker = self.settings_inputs.pickers.entry(source).or_default();
                 picker.catalog.get_or_insert_with(|| catalog.clone());
@@ -99,7 +87,7 @@ impl TukaApp {
             let rt = self.rt.clone();
             let fetch = move |prefer_cache| {
                 let api = api.clone();
-                rt.spawn(async move { api.discover_models(source, "", prefer_cache).await })
+                rt.spawn(async move { api.discover_models(source, "", None, prefer_cache).await })
             };
             let mut request = fetch(true);
             let worker = cx.spawn(async move |this, cx| {
@@ -114,8 +102,12 @@ impl TukaApp {
                             if let Some(catalog) = catalog {
                                 models.failed.remove(source);
                                 let catalog = Arc::new(catalog);
-                                if this.keys_to_clear.is_empty()
-                                    && !this.settings_inputs.models_dirty(&this.settings, cx)
+                                if !this.keys_to_clear.contains(source)
+                                    && !this.settings_inputs.provider_connection_dirty(
+                                        source,
+                                        &this.settings,
+                                        cx,
+                                    )
                                 {
                                     let picker =
                                         this.settings_inputs.pickers.entry(source).or_default();
@@ -174,9 +166,7 @@ impl TukaApp {
         let fixed = source == "deepseek";
         let failed = models.failed.contains(&source);
         let catalog = models.catalogs.get(&source).cloned();
-        let option = catalog
-            .as_ref()
-            .and_then(|c| c.models.iter().find(|m| m.id == current.id));
+        let option = catalog.as_ref().and_then(|c| c.model(&current.id));
         let inferred = option.map_or(!fixed, |m| m.inferred);
         let levels = option
             .map_or(&current.thinking_levels, |m| &m.thinking_levels)
@@ -205,7 +195,7 @@ impl TukaApp {
         let default_label = format!(
             "跟随设置 · {} · {}",
             default.id,
-            level_label(&default.thinking_level)
+            thinking_level_label(&default.thinking_level)
         );
         let provider_name = model_display_name(provider);
         let short_id = if id.chars().count() > 24 {
@@ -257,15 +247,10 @@ impl TukaApp {
                         };
                         menu = menu.item(
                             PopupMenuItem::new({
-                                let n = m
-                                    .token_limits
-                                    .input_token_limit
-                                    .max(m.token_limits.context_window);
-                                if n > 0 {
-                                    format!("{} · {}K", m.id, n / 1000)
-                                } else {
-                                    m.id.clone()
-                                }
+                                m.context_label().map_or_else(
+                                    || m.id.clone(),
+                                    |label| format!("{} · {label}", m.id),
+                                )
                             })
                             .checked(!follows_default && m.id == id)
                             .on_click(move |_, _, cx| choose(choice.clone(), cx)),
@@ -279,13 +264,16 @@ impl TukaApp {
             .accessibility_id("tuka.chat.thinking-level")
             .accessibility_label(format!(
                 "思考强度：{}",
-                level_label(&current.thinking_level)
+                thinking_level_label(&current.thinking_level)
             ))
             .tooltip("调整下一条及后续消息的思考强度")
             .secondary()
             .small()
             .rounded_full()
-            .label(format!("思考 · {}", level_label(&current.thinking_level)))
+            .label(format!(
+                "思考 · {}",
+                thinking_level_label(&current.thinking_level)
+            ))
             .dropdown_caret(true)
             .disabled(disabled)
             .dropdown_menu(move |mut menu, _, _| {
@@ -303,9 +291,9 @@ impl TukaApp {
                     let mut choice = current.clone();
                     choice.thinking_level = level.to_string();
                     let label = if level == "auto" {
-                        level_label(level).to_string()
+                        thinking_level_label(level).to_string()
                     } else {
-                        format!("{} · {level}", level_label(level))
+                        format!("{} · {level}", thinking_level_label(level))
                     };
                     menu = menu.item(
                         PopupMenuItem::new(label)
@@ -362,5 +350,26 @@ mod tests {
         models.restore(None);
         assert!(models.selection.is_none());
         assert_eq!(models.effective(default), default);
+    }
+
+    #[test]
+    fn invalidating_one_provider_keeps_other_catalogs_and_aliases() {
+        let mut models = ChatModels::default();
+        let catalog = Arc::new(serde_json::from_value::<ProviderCatalog>(json!({
+            "defaultModel": "latest",
+            "models": [{"id":"gpt-fixture","aliases":["latest"],"defaultThinking":"high","inferred":false}]
+        })).unwrap());
+        models.catalogs.insert("deepseek".into(), catalog.clone());
+        models.catalogs.insert("openai".into(), catalog);
+        models.failed.insert("deepseek".into());
+        models.failed.insert("grok".into());
+        models.invalidate("deepseek");
+        assert!(!models.catalogs.contains_key("deepseek"));
+        assert!(!models.failed.contains("deepseek"));
+        assert!(models.failed.contains("grok"));
+        assert_eq!(
+            models.catalogs["openai"].model("latest").unwrap().id,
+            "gpt-fixture"
+        );
     }
 }

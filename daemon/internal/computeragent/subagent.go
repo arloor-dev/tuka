@@ -277,11 +277,33 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		return output, err
 	}
 
+	parentSessionID := strings.TrimSpace(toolCtx.SessionID())
+	if parentSessionID == "" {
+		parentSessionID = "default"
+	}
+
 	var lease *controlrun.Lease
 	if s.controlRuns != nil {
-		lease, err = s.controlRuns.Begin(toolCtx, toolCtx.UserID(), toolCtx.SessionID(), ToolName, strings.TrimSpace(input.App+" "+input.Title))
+		wasQueued := false
+		lease, err = s.controlRuns.BeginWithObserver(toolCtx, toolCtx.UserID(), toolCtx.SessionID(), ToolName, strings.TrimSpace(input.App+" "+input.Title), func(blocker controlrun.View) {
+			wasQueued = true
+			if s.onProgress == nil {
+				return
+			}
+			action := "排队中 · 等待其他操控任务完成"
+			switch blocker.Kind {
+			case "browser_agent":
+				action = "排队中 · 等待浏览器任务完成"
+			case "computer_agent":
+				action = "排队中 · 等待上一个桌面操控任务完成"
+			}
+			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), 0, action)
+		})
 		if err != nil {
 			return output, err
+		}
+		if wasQueued && s.onProgress != nil {
+			s.onProgress(parentSessionID, toolCtx.InvocationID(), toolCtx.FunctionCallID(), 0, "正在准备")
 		}
 		defer func() {
 			finishErr := err
@@ -320,10 +342,6 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 	userID := strings.TrimSpace(toolCtx.UserID())
 	if userID == "" {
 		userID = "local"
-	}
-	parentSessionID := strings.TrimSpace(toolCtx.SessionID())
-	if parentSessionID == "" {
-		parentSessionID = "default"
 	}
 
 	span.SetAttributes(

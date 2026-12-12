@@ -18,7 +18,7 @@ use gpui::{
     ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled,
     Window, div, px,
 };
-use gpui_base::Selectable as _;
+use gpui_base::{A11yDisabledExt as _, Selectable as _};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputContentType, InputState, Textarea, TextareaState};
 use gpui_component::switch::Switch;
@@ -111,6 +111,7 @@ pub struct SettingsInputs {
     pub deepseek_base: Entity<InputState>,
     pub openai_key: Entity<InputState>,
     pub openai_base: Entity<InputState>,
+    pub openai_oauth_model: Entity<InputState>,
     pub openai_model: Entity<InputState>,
     pub grok_key: Entity<InputState>,
     pub grok_base: Entity<InputState>,
@@ -167,6 +168,7 @@ impl SettingsInputs {
             }),
             openai_base: cx
                 .new(|cx| InputState::new(window, cx).placeholder("https://api.openai.com/v1")),
+            openai_oauth_model: cx.new(|cx| InputState::new(window, cx).placeholder("gpt-6.2-sol")),
             openai_model: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("留空按认证模式自动使用默认模型")
             }),
@@ -278,41 +280,33 @@ impl SettingsInputs {
     }
 
     pub fn hydrate_models(&self, settings: &PublicSettings, window: &mut Window, cx: &mut App) {
-        self.deepseek_base.update(cx, |s, cx| {
-            s.set_value(settings.deepseek.base_url.clone(), window, cx)
-        });
-        self.openai_base.update(cx, |s, cx| {
-            s.set_value(settings.openai.base_url.clone(), window, cx)
-        });
-        self.openai_model.update(cx, |s, cx| {
-            s.set_value(settings.openai.model.clone(), window, cx)
-        });
-        self.grok_base.update(cx, |s, cx| {
-            s.set_value(settings.grok.base_url.clone(), window, cx)
-        });
-        self.grok_model.update(cx, |s, cx| {
-            s.set_value(settings.grok.model.clone(), window, cx)
-        });
-        self.gemini_model.update(cx, |s, cx| {
-            s.set_value(settings.gemini.model.clone(), window, cx)
-        });
-        self.gemini_project.update(cx, |s, cx| {
-            s.set_value(settings.gemini.project.clone(), window, cx)
-        });
-        self.gemini_location.update(cx, |s, cx| {
-            s.set_value(settings.gemini.location.clone(), window, cx)
-        });
-        self.gemini_credentials_file.update(cx, |s, cx| {
-            s.set_value(settings.gemini.credentials_file.clone(), window, cx)
-        });
-        self.gemini_base.update(cx, |s, cx| {
-            s.set_value(settings.gemini.base_url.clone(), window, cx)
-        });
-        self.google_ai_studio_model.update(cx, |s, cx| {
-            s.set_value(settings.google_ai_studio.model.clone(), window, cx)
-        });
-        for (key, placeholder) in [
+        self.hydrate_model_sources(settings, &MODEL_SOURCES, window, cx);
+    }
+
+    pub fn hydrate_model_sources(
+        &self,
+        settings: &PublicSettings,
+        sources: &[&str],
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for source in sources {
+            let (saved, input) = self.model_fields(source, settings);
+            for (_, field, value) in self.connection_fields(source, saved) {
+                field.update(cx, |state, cx| {
+                    state.set_value(value.to_owned(), window, cx)
+                });
+            }
+            if let Some(input) = input {
+                input.update(cx, |state, cx| {
+                    state.set_value(saved.model(source).to_owned(), window, cx);
+                    state.set_placeholder(saved.default_model(source).to_owned(), window, cx);
+                });
+            }
+        }
+        for (_, key, placeholder) in [
             (
+                "deepseek",
                 &self.deepseek_key,
                 if settings.deepseek.has_api_key {
                     "留空保持现有密钥"
@@ -321,6 +315,7 @@ impl SettingsInputs {
                 },
             ),
             (
+                "openai",
                 &self.openai_key,
                 if settings.openai.has_api_key {
                     "留空保持现有密钥"
@@ -329,6 +324,7 @@ impl SettingsInputs {
                 },
             ),
             (
+                "grok",
                 &self.grok_key,
                 if settings.grok.has_api_key {
                     "留空保持现有密钥"
@@ -337,6 +333,7 @@ impl SettingsInputs {
                 },
             ),
             (
+                "gemini",
                 &self.gemini_key,
                 if settings.gemini.has_api_key {
                     "留空保持现有密钥或走 GCP 项目凭证"
@@ -345,6 +342,7 @@ impl SettingsInputs {
                 },
             ),
             (
+                "googleAiStudio",
                 &self.google_ai_studio_key,
                 if settings.google_ai_studio.has_api_key {
                     "留空保持现有密钥"
@@ -352,7 +350,10 @@ impl SettingsInputs {
                     "输入 Google AI Studio API Key"
                 },
             ),
-        ] {
+        ]
+        .into_iter()
+        .filter(|(source, _, _)| sources.contains(source))
+        {
             key.update(cx, |s, cx| {
                 s.set_value("", window, cx);
                 s.set_placeholder(placeholder, window, cx);
@@ -382,34 +383,20 @@ impl SettingsInputs {
         });
     }
 
-    pub fn models_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
-        [
-            (&self.deepseek_key, ""),
-            (&self.openai_key, ""),
-            (&self.grok_key, ""),
-            (&self.gemini_key, ""),
-            (&self.google_ai_studio_key, ""),
-            (&self.deepseek_base, settings.deepseek.base_url.as_str()),
-            (&self.openai_base, settings.openai.base_url.as_str()),
-            (&self.openai_model, settings.openai.model.as_str()),
-            (&self.grok_base, settings.grok.base_url.as_str()),
-            (&self.grok_model, settings.grok.model.as_str()),
-            (&self.gemini_base, settings.gemini.base_url.as_str()),
-            (&self.gemini_model, settings.gemini.model.as_str()),
-            (&self.gemini_project, settings.gemini.project.as_str()),
-            (&self.gemini_location, settings.gemini.location.as_str()),
-            (
-                &self.gemini_credentials_file,
-                settings.gemini.credentials_file.as_str(),
-            ),
-            (
-                &self.google_ai_studio_model,
-                settings.google_ai_studio.model.as_str(),
-            ),
-        ]
-        .into_iter()
-        .any(|(input, saved)| input.read(cx).value().as_str() != saved)
-            || self.levels_dirty(settings, cx)
+    pub fn models_dirty(
+        &self,
+        settings: &PublicSettings,
+        use_openai_oauth: bool,
+        use_google_ai_studio: bool,
+        keys_to_clear: &std::collections::HashSet<String>,
+        cx: &App,
+    ) -> bool {
+        MODEL_SOURCES
+            .into_iter()
+            .any(|source| self.provider_fields_dirty(source, settings, keys_to_clear, cx))
+            || active_model_sources(use_openai_oauth, use_google_ai_studio)
+                .into_iter()
+                .any(|source| self.provider_level_dirty(source, settings, cx))
     }
 
     pub fn feishu_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
@@ -513,6 +500,49 @@ impl SettingsInputs {
                     .allowed_origins
                     .iter()
                     .map(String::as_str))
+    }
+}
+
+pub(super) const MODEL_SOURCES: [&str; 6] = [
+    "deepseek",
+    "openai",
+    "openaiOAuth",
+    "grok",
+    "gemini",
+    "googleAiStudio",
+];
+
+pub(super) fn active_model_sources(
+    use_openai_oauth: bool,
+    use_google_ai_studio: bool,
+) -> [&'static str; 4] {
+    [
+        "deepseek",
+        if use_openai_oauth {
+            "openaiOAuth"
+        } else {
+            "openai"
+        },
+        "grok",
+        if use_google_ai_studio {
+            "googleAiStudio"
+        } else {
+            "gemini"
+        },
+    ]
+}
+
+pub(super) fn thinking_level_label(level: &str) -> &str {
+    match level {
+        "auto" => "模型默认",
+        "off" => "关闭",
+        "minimal" => "极低",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "超高",
+        "max" => "最高",
+        other => other,
     }
 }
 
@@ -795,6 +825,8 @@ pub fn render_models_panel<T: 'static>(
     settings: &PublicSettings,
     inputs: &SettingsInputs,
     selected_default_model: &str,
+    default_is_draft: bool,
+    running_models: &std::collections::HashMap<String, ChatModel>,
     use_google_ai_studio: bool,
     use_openai_oauth: bool,
     openai_oauth_busy: bool,
@@ -807,10 +839,14 @@ pub fn render_models_panel<T: 'static>(
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_select_gemini_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_select_openai_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
-    on_start_openai_oauth: impl Fn(&mut T, bool, Option<String>, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_start_openai_oauth: impl Fn(&mut T, bool, Option<String>, &mut Window, &mut Context<T>)
+    + Copy
+    + 'static,
     on_switch_openai_oauth: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_cancel_openai_oauth: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
-    on_logout_openai_oauth: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_logout_openai_oauth: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>)
+    + Copy
+    + 'static,
     on_toggle_idle_compaction: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_apply_idle_compaction: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_clear_key: impl Fn(&mut T, &str, &mut Window, &mut Context<T>) + Copy + 'static,
@@ -838,12 +874,58 @@ pub fn render_models_panel<T: 'static>(
             || !settings.gemini.base_url.trim().is_empty()
     };
 
+    let sources = active_model_sources(use_openai_oauth, use_google_ai_studio);
     let providers = [
-        ("deepseek", "DeepSeek", settings.deepseek.has_api_key),
-        ("openai", "OpenAI", openai_configured),
-        ("grok", "Grok", settings.grok.has_api_key),
-        ("gemini", "Gemini", gemini_configured),
+        ("deepseek", "DeepSeek"),
+        ("openai", "OpenAI"),
+        ("grok", "Grok"),
+        ("gemini", "Gemini"),
     ];
+    let configured_flags = std::array::from_fn::<_, 4, _>(|index| {
+        let (prov, _) = providers[index];
+        let source = sources[index];
+        let running = running_models
+            .get(prov)
+            .is_some_and(|model| model.catalog_provider == source);
+        inputs.will_be_configured(source, settings, keys_to_clear, running, cx)
+    });
+    let mut default_summary = String::new();
+    for (index, ((provider, name), source)) in providers.into_iter().zip(sources).enumerate() {
+        if provider == selected_default_model {
+            if !configured_flags[index] {
+                let fallback_name = providers
+                    .into_iter()
+                    .zip(configured_flags)
+                    .find_map(|((_, label), ok)| ok.then_some(label));
+                default_summary = match fallback_name {
+                    Some(next) => format!(
+                        "{name} 凭据已移除，保存后将自动切换默认模型为 {next}"
+                    ),
+                    None => format!("{name} 凭据尚未配置，请在下方完成配置后保存"),
+                };
+                break;
+            }
+            let auth = match source {
+                "openaiOAuth" => "ChatGPT OAuth",
+                "googleAiStudio" => "Google AI Studio API Key",
+                "gemini"
+                    if inputs.provider_key(source, cx).trim().is_empty()
+                        && (!settings.gemini.has_api_key || keys_to_clear.contains(source)) =>
+                {
+                    "Vertex AI 凭证"
+                }
+                "gemini" => "Vertex AI API Key",
+                _ => "API Key",
+            };
+            let pending =
+                default_is_draft || inputs.provider_dirty(source, settings, keys_to_clear, cx);
+            let runtime = running_models.get(provider).filter(|_| !pending);
+            let summary = inputs.model_summary(source, settings, runtime, cx);
+            let status = if pending { " · 待保存生效" } else { "" };
+            default_summary = format!("{name}（{auth}） · {summary}{status}");
+            break;
+        }
+    }
 
     let mut default_bar = h_flex()
         .id("default-model-group")
@@ -858,7 +940,8 @@ pub fn render_models_panel<T: 'static>(
         .border_1()
         .border_color(card_border)
         .items_center();
-    for (prov, display_name, configured) in providers {
+    for (index, (prov, display_name)) in providers.into_iter().enumerate() {
+        let configured = configured_flags[index];
         let active = selected_default_model == prov;
         let dot_color = if configured {
             theme.success
@@ -871,8 +954,6 @@ pub fn render_models_panel<T: 'static>(
             .role(Role::Button)
             .aria_label(format!("默认模型 {display_name}"))
             .aria_selected(active)
-            .focusable()
-            .tab_stop(true)
             .flex_1()
             .h(px(34.))
             .justify_center()
@@ -902,32 +983,34 @@ pub fn render_models_panel<T: 'static>(
             } else {
                 theme.muted_foreground
             })
-            .focus_visible(move |s| s.border_color(ring))
-            .hover(move |s| {
-                if active {
-                    s.bg(theme.popover)
-                } else {
-                    s.bg(theme.popover.opacity(0.55))
-                        .text_color(theme.foreground)
-                }
+            .when(configured, |el| {
+                el.focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |s| s.border_color(ring))
+                    .hover(move |s| s.bg(theme.popover.opacity(if active { 1.0 } else { 0.55 })))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_select_default(this, prov.to_owned(), window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event, window, cx| {
+                        if is_activation_key(event) {
+                            cx.stop_propagation();
+                            on_select_default(this, prov.to_owned(), window, cx);
+                        }
+                    }))
             })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on_select_default(this, prov.to_string(), window, cx);
-            }))
-            .on_key_down(cx.listener(move |this, event, window, cx| {
-                if is_activation_key(event) {
-                    cx.stop_propagation();
-                    on_select_default(this, prov.to_string(), window, cx);
-                }
-            }))
+            .when(!configured, |el| {
+                el.aria_description("请先在下方配置凭据")
+                    .opacity(0.55)
+                    .tooltip(|window, cx| Tooltip::new("请先在下方配置凭据").build(window, cx))
+            })
             .child(model_logo_icon(prov, cx).size(px(15.)))
             .child(display_name)
             .child(div().size(px(6.)).rounded_full().bg(dot_color));
         if active {
             seg = seg.shadow_xs();
         }
-        default_bar = default_bar.child(seg);
+        default_bar = default_bar.child(seg.a11y_disabled(!configured));
     }
 
     let clear_key = |provider: &'static str, configured: bool| {
@@ -1036,10 +1119,13 @@ pub fn render_models_panel<T: 'static>(
             render_section_card(
                 "models.default",
                 "默认对话模型",
-                "点击保存后生效。默认模型用于新建桌面对话、飞书对话与定时任务。",
+                "默认模型用于新建桌面对话、飞书对话与定时任务。",
                 cx,
             )
-            .child(default_bar),
+            .child(default_bar)
+            .when(!default_summary.is_empty(), |card| {
+                card.child(div().text_sm().text_color(quiet).child(default_summary))
+            }),
         )
         .child(
             render_section_card_with_header(
@@ -1586,10 +1672,10 @@ pub fn render_models_panel<T: 'static>(
                         ),
                 )
                 .child(render_labeled_input(
-                    "models.openai.model",
-                    "模型名（留空默认 gpt-6.2-sol）",
+                    "models.openai.oauth-model",
+                    &format!("模型名（留空默认 {}）", settings.openai.default_model("openaiOAuth")),
                     "OpenAI 模型名",
-                    &inputs.openai_model,
+                    &inputs.openai_oauth_model,
                     None,
                     cx,
                 ))
@@ -1610,7 +1696,7 @@ pub fn render_models_panel<T: 'static>(
                         .child(clear_key("openai", settings.openai.has_api_key))
                         .child(render_labeled_input(
                             "models.openai.model",
-                            "模型名（留空默认 gpt-5.6-terra）",
+                            &format!("模型名（留空默认 {}）", settings.openai.default_model("openai")),
                             "OpenAI 模型名",
                             &inputs.openai_model,
                             None,
@@ -1660,7 +1746,7 @@ pub fn render_models_panel<T: 'static>(
                     .child(clear_key("grok", settings.grok.has_api_key))
                     .child(render_labeled_input(
                         "models.grok.model",
-                        "模型名",
+                        &format!("模型名（留空默认 {}）", settings.grok.default_model("grok")),
                         "Grok 模型名",
                         &inputs.grok_model,
                         None,
@@ -1715,9 +1801,10 @@ pub fn render_models_panel<T: 'static>(
                             Some(InputContentType::Password),
                             cx,
                         ))
+                        .child(clear_key("googleAiStudio", settings.google_ai_studio.has_api_key))
                         .child(render_labeled_input(
                             "models.gemini.ai-studio.model",
-                            "模型名（默认 gemini-4-hydrogen）",
+                            &format!("模型名（留空默认 {}）", settings.google_ai_studio.default_model("googleAiStudio")),
                             "Google AI Studio 模型名",
                             &inputs.google_ai_studio_model,
                             None,
@@ -1741,7 +1828,7 @@ pub fn render_models_panel<T: 'static>(
                         .child(clear_key("gemini", settings.gemini.has_api_key))
                         .child(render_labeled_input(
                             "models.gemini.model",
-                            "模型名",
+                            &format!("模型名（留空默认 {}）", settings.gemini.default_model("gemini")),
                             "Gemini 模型名",
                             &inputs.gemini_model,
                             None,

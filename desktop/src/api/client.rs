@@ -759,12 +759,19 @@ impl ApiClient {
         &self,
         provider: &str,
         key: &str,
+        base_url: Option<&str>,
         prefer_cache: bool,
     ) -> Result<ProviderCatalog> {
+        let mut payload = json!({"provider":provider,"apiKey":key,"preferCache":prefer_cache});
+        if let Some(base_url) =
+            base_url.filter(|url| !url.trim().is_empty() && !key.trim().is_empty())
+        {
+            payload["baseUrl"] = json!(base_url);
+        }
         let resp = self
             .request(Method::POST, "/api/chat/settings/models")
             .timeout(SESSION_RPC_TIMEOUT)
-            .json(&json!({"provider":provider,"apiKey":key,"preferCache":prefer_cache}))
+            .json(&payload)
             .send()
             .await?;
         Self::check_json(resp, None).await

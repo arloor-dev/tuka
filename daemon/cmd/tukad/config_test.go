@@ -326,6 +326,28 @@ func TestLoadConfigOpenAIChatGPTOAuthIsolationAndDefaults(t *testing.T) {
 			t.Fatalf("expected no OpenAI model in headless OAuth mode, got %+v", cfg.Models)
 		}
 	})
+	for _, tc := range []struct {
+		name, file, model, level string
+	}{
+		{"legacy OAuth-only", `{"authMode":"chatgpt_oauth","model":"gpt-legacy","thinkingLevel":"low"}`, "gpt-legacy", "low"},
+		{"independent OAuth", `{"authMode":"chatgpt_oauth","apiKey":"fixture","model":"gpt-api","thinkingLevel":"off","oauthModel":"gpt-oauth","oauthThinkingLevel":"auto"}`, "gpt-oauth", "auto"},
+		{"independent API key", `{"authMode":"api_key","apiKey":"fixture","model":"gpt-api","thinkingLevel":"off","oauthModel":"gpt-oauth","oauthThinkingLevel":"auto"}`, "gpt-api", "off"},
+		{"API key settings do not leak into OAuth", `{"authMode":"chatgpt_oauth","apiKey":"fixture","model":"gpt-api","thinkingLevel":"off"}`, openaioauth.DefaultModel, "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(configPath, []byte(`{"openai":`+tc.file+`}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "fixture"}, nil, slog.Default())
+			if err != nil || len(cfg.Models) != 1 {
+				t.Fatalf("models = %d, err = %v", len(cfg.Models), err)
+			}
+			if got := cfg.Models[0]; got.Model != tc.model || string(got.Thinking.Level) != tc.level {
+				t.Fatalf("model = %q, level = %q, want %q and %q", got.Model, got.Thinking.Level, tc.model, tc.level)
+			}
+		})
+	}
+
 }
 
 func TestLoadConfigIdleCompactionFromFileAndEnv(t *testing.T) {

@@ -139,8 +139,9 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		}
 		oaModel := firstNonEmpty(getenv("OPENAI_MODEL"), fileCfg.OpenAI.Model, openairesponses.DefaultModel)
 		oaBaseURL := firstNonEmpty(getenv("OPENAI_BASE_URL"), fileCfg.OpenAI.BaseURL, openairesponses.DefaultBaseURL)
+		oaThinking := fileCfg.OpenAI.MainThinking()
 		if oaOAuthEnabled {
-			oaModel = firstNonEmpty(fileCfg.OpenAI.Model, openaioauth.DefaultModel)
+			oaModel, oaThinking = fileCfg.OpenAI.OAuthSettings()
 			// Never send ChatGPT OAuth tokens to a third-party proxy BaseURL.
 			oaBaseURL = openairesponses.DefaultBaseURL
 		}
@@ -162,7 +163,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			TriggerRatio:           triggerRatio,
 			EventRetentionSize:     &retention,
 			EnableLocalCompaction:  true,
-			Thinking:               tukemodel.ThinkingRequest{Level: fileCfg.OpenAI.MainThinking(), PreserveItems: true, Summary: true},
+			Thinking:               tukemodel.ThinkingRequest{Level: oaThinking, PreserveItems: true, Summary: true},
 			HostedTools:            []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
 		})
 	}

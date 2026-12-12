@@ -4,6 +4,7 @@
 package localsettings
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -20,11 +21,14 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
+	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
+	"github.com/arloor/tuka/daemon/internal/model/provider/grok"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
 var ErrInvalidThinking = errors.New("不支持的思考等级")
+var ErrInvalidDefaultModel = errors.New("不支持的默认模型")
 var ErrNotFound = errors.New("setting not found")
 
 const (
@@ -53,6 +57,9 @@ type ProviderConfig struct {
 	CredentialsFile string              `json:"credentialsFile,omitempty"`
 	MaxInputTokens  int64               `json:"maxInputTokens,omitempty"`
 	MaxOutputTokens int32               `json:"maxOutputTokens,omitempty"`
+
+	OAuthModel         string              `json:"oauthModel,omitempty"`
+	OAuthThinkingLevel model.ThinkingLevel `json:"oauthThinkingLevel,omitempty"`
 }
 
 // MainThinking keeps existing installations on high unless explicitly changed.
@@ -62,6 +69,20 @@ func (p ProviderConfig) MainThinking() model.ThinkingLevel {
 		return p.ThinkingLevel
 	}
 	return model.ThinkingHigh
+}
+
+func (p ProviderConfig) legacyOAuthModel() bool {
+	return p.OAuthModel == "" && p.APIKey == "" && p.BaseURL == ""
+}
+
+// OAuthSettings resolves legacy OAuth-only tuning without inheriting API Key tuning.
+func (p ProviderConfig) OAuthSettings() (string, model.ThinkingLevel) {
+	id, level := strings.TrimSpace(p.OAuthModel), p.OAuthThinkingLevel
+	if p.legacyOAuthModel() {
+		id = strings.TrimSpace(p.Model)
+		level = cmp.Or(level, p.MainThinking())
+	}
+	return cmp.Or(id, openaioauth.DefaultModel), cmp.Or(level, model.ThinkingHigh)
 }
 
 // FeishuConfig holds local Feishu WebSocket channel settings and access controls.
@@ -228,6 +249,12 @@ type ProviderView struct {
 	CredentialsFile string                `json:"credentialsFile,omitempty"`
 	MaxInputTokens  int64                 `json:"maxInputTokens,omitempty"`
 	MaxOutputTokens int32                 `json:"maxOutputTokens,omitempty"`
+
+	DefaultModel        string                `json:"defaultModel,omitempty"`
+	OAuthDefaultModel   string                `json:"oauthDefaultModel,omitempty"`
+	OAuthThinkingLevels []model.ThinkingLevel `json:"oauthThinkingLevels,omitempty"`
+	OAuthModel          string                `json:"oauthModel,omitempty"`
+	OAuthThinkingLevel  model.ThinkingLevel   `json:"oauthThinkingLevel,omitempty"`
 }
 
 // FeishuView is the redacted view of FeishuConfig returned to desktop UI.
@@ -306,6 +333,9 @@ type ProviderUpdateRequest struct {
 	CredentialsFile *string              `json:"credentialsFile,omitempty"`
 	MaxInputTokens  *int64               `json:"maxInputTokens,omitempty"`
 	MaxOutputTokens *int32               `json:"maxOutputTokens,omitempty"`
+
+	OAuthModel         *string              `json:"oauthModel,omitempty"`
+	OAuthThinkingLevel *model.ThinkingLevel `json:"oauthThinkingLevel,omitempty"`
 }
 
 type FeishuUpdateRequest struct {
@@ -465,6 +495,26 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	}
 	deepSeek := redactProvider(cfg.DeepSeek)
 	deepSeek.Model = deepseek.DefaultModel
+	deepSeek.DefaultModel = deepseek.DefaultModel
+	openAI := redactProvider(cfg.OpenAI)
+	openAI.DefaultModel = cmp.Or(strings.TrimSpace(os.Getenv("OPENAI_MODEL")), openairesponses.DefaultModel)
+	openAI.ThinkingLevels = openairesponses.InferredLevels("openai", cmp.Or(strings.TrimSpace(os.Getenv("OPENAI_MODEL")), openAI.Model, openAI.DefaultModel))
+	openAI.OAuthDefaultModel = openaioauth.DefaultModel
+	oauthID, oauthLevel := cfg.OpenAI.OAuthSettings()
+	if cfg.OpenAI.legacyOAuthModel() && NormalizeOpenAIAuthMode(cfg.OpenAI.AuthMode) == OpenAIAuthModeChatGPTOAuth {
+		openAI.OAuthModel = cfg.OpenAI.Model
+		openAI.OAuthThinkingLevel = oauthLevel
+	}
+	openAI.OAuthThinkingLevels = openairesponses.InferredLevels("openai", oauthID)
+	grokView := redactProvider(cfg.Grok)
+	grokView.DefaultModel = cmp.Or(strings.TrimSpace(os.Getenv("GROK_MODEL")), grok.DefaultModel)
+	grokView.ThinkingLevels = openairesponses.InferredLevels("grok", cmp.Or(strings.TrimSpace(os.Getenv("GROK_MODEL")), grokView.Model, grokView.DefaultModel))
+	geminiView := redactProvider(cfg.Gemini)
+	geminiView.DefaultModel = cmp.Or(strings.TrimSpace(os.Getenv("GEMINI_MODEL")), gemini.DefaultModel)
+	geminiView.ThinkingLevels = gemini.ThinkingLevels(cmp.Or(strings.TrimSpace(os.Getenv("GEMINI_MODEL")), geminiView.Model, geminiView.DefaultModel))
+	studio := redactProvider(cfg.GoogleAIStudio)
+	studio.DefaultModel = gemini.DefaultModel
+	studio.ThinkingLevels = gemini.ThinkingLevels(cmp.Or(studio.Model, studio.DefaultModel))
 	deepSeek.ThinkingLevels = openairesponses.DeepSeekProfile().ThinkingLevels
 	contextView := cfg.Context
 	contextView.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(contextView.IdleCompactionMinutes)
@@ -476,9 +526,9 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 		WorkspaceDir: workspace,
 		DataDir:      s.dataDir,
 		DeepSeek:     deepSeek,
-		OpenAI:       redactProvider(cfg.OpenAI),
-		Grok:         redactProvider(cfg.Grok),
-		Gemini:       redactProvider(cfg.Gemini),
+		OpenAI:       openAI,
+		Grok:         grokView,
+		Gemini:       geminiView,
 		Feishu: FeishuView{
 			AppID:               cfg.Feishu.AppID,
 			HasAppSecret:        strings.TrimSpace(cfg.Feishu.AppSecret) != "",
@@ -498,13 +548,25 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 			AllowedOrigins: remoteOrigins,
 		},
 
-		GoogleAIStudio:    redactProvider(cfg.GoogleAIStudio),
+		GoogleAIStudio:    studio,
 		UseGoogleAIStudio: cfg.UseGoogleAIStudio,
 	}, nil
 }
 
 // Update merges changes into config.json and SQLite and reports whether a daemon restart is required.
-func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired bool, err error) {
+func (s *Store) Update(ctx context.Context, req UpdateRequest) (bool, error) {
+	return s.UpdateWithDefaultCheck(ctx, req, nil)
+}
+
+// UpdateWithDefaultCheck validates a requested default before committing any changes.
+func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, available func(string) bool) (restartRequired bool, err error) {
+	if p := req.OpenAI; p != nil && p.OAuthThinkingLevel != nil {
+		if level := *p.OAuthThinkingLevel; level != "" && level != model.ThinkingAuto {
+			if _, err := model.MapThinking("openai", level, false); err != nil {
+				return false, ErrInvalidThinking
+			}
+		}
+	}
 	for _, item := range []struct {
 		provider string
 		patch    *ProviderUpdateRequest
@@ -533,13 +595,7 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 	if err != nil {
 		return false, err
 	}
-	if req.DefaultModel != nil {
-		dm := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
-		cfg.DefaultModel = dm
-		if err := s.setKV(ctx, KeyDefaultModel, dm); err != nil {
-			return false, err
-		}
-	}
+	original := cfg
 	if req.WorkspaceDir != nil {
 		next := strings.TrimSpace(*req.WorkspaceDir)
 		if next != cfg.WorkspaceDir {
@@ -555,7 +611,20 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 		}
 	}
 	if req.OpenAI != nil {
-		if applyProviderUpdate(&cfg.OpenAI, *req.OpenAI) {
+		patch := *req.OpenAI
+		// Preserve legacy OAuth-only tuning when the two profiles are edited independently.
+		separatesProfiles := patch.OAuthModel != nil || patch.OAuthThinkingLevel != nil ||
+			(patch.APIKey != nil && strings.TrimSpace(*patch.APIKey) != "") ||
+			(patch.BaseURL != nil && strings.TrimSpace(*patch.BaseURL) != "") ||
+			(patch.AuthMode != nil && NormalizeOpenAIAuthMode(*patch.AuthMode) != OpenAIAuthModeChatGPTOAuth)
+		if separatesProfiles && cfg.OpenAI.legacyOAuthModel() && NormalizeOpenAIAuthMode(cfg.OpenAI.AuthMode) == OpenAIAuthModeChatGPTOAuth &&
+			(cfg.OpenAI.Model != "" || cfg.OpenAI.ThinkingLevel != "") {
+			cfg.OpenAI.OAuthModel = cfg.OpenAI.Model
+			cfg.OpenAI.OAuthThinkingLevel = cmp.Or(cfg.OpenAI.OAuthThinkingLevel, cfg.OpenAI.ThinkingLevel)
+			cfg.OpenAI.Model, cfg.OpenAI.ThinkingLevel = "", ""
+			restartRequired = true
+		}
+		if applyProviderUpdate(&cfg.OpenAI, patch) {
 			restartRequired = true
 		}
 	}
@@ -605,10 +674,45 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired 
 			cfg.RemoteAccess.Token = generateRandomTokenHex(32)
 		}
 	}
+	if req.DefaultModel != nil {
+		dm := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
+		if available != nil && (dm == "" || (!available(dm) && !providerConnectionChanged(dm, original, cfg))) {
+			return false, ErrInvalidDefaultModel
+		}
+		cfg.DefaultModel = dm
+		if err := s.setKV(ctx, KeyDefaultModel, dm); err != nil {
+			return false, err
+		}
+	}
 	if err := SaveFile(s.configPath, cfg); err != nil {
 		return false, err
 	}
 	return restartRequired, nil
+}
+
+func providerConnectionChanged(provider string, before, after FileConfig) bool {
+	connection := func(p ProviderConfig) ProviderConfig {
+		return ProviderConfig{AuthMode: NormalizeOpenAIAuthMode(p.AuthMode), APIKey: p.APIKey, BaseURL: p.BaseURL,
+			Project: p.Project, Location: p.Location, CredentialsFile: p.CredentialsFile}
+	}
+	switch provider {
+	case "deepseek":
+		return connection(before.DeepSeek) != connection(after.DeepSeek)
+	case "openai":
+		return connection(before.OpenAI) != connection(after.OpenAI)
+	case "grok":
+		return connection(before.Grok) != connection(after.Grok)
+	case "gemini":
+		if before.UseGoogleAIStudio != after.UseGoogleAIStudio {
+			return true
+		}
+		if after.UseGoogleAIStudio {
+			return connection(before.GoogleAIStudio) != connection(after.GoogleAIStudio)
+		}
+		return connection(before.Gemini) != connection(after.Gemini)
+	default:
+		return false
+	}
 }
 
 // Memory returns the current MemoryConfig with the idle delay normalized.
@@ -877,6 +981,17 @@ func applyProviderUpdate(dst *ProviderConfig, patch ProviderUpdateRequest) bool 
 		dst.ThinkingLevel = *patch.ThinkingLevel
 		changed = true
 	}
+	if patch.OAuthModel != nil {
+		if val := strings.TrimSpace(*patch.OAuthModel); val != dst.OAuthModel {
+			dst.OAuthModel = val
+			dst.OAuthThinkingLevel = ""
+			changed = true
+		}
+	}
+	if patch.OAuthThinkingLevel != nil && *patch.OAuthThinkingLevel != dst.OAuthThinkingLevel {
+		dst.OAuthThinkingLevel = *patch.OAuthThinkingLevel
+		changed = true
+	}
 	if patch.Project != nil {
 		val := strings.TrimSpace(*patch.Project)
 		if val != dst.Project {
@@ -947,17 +1062,19 @@ func applyFeishuUpdate(dst *FeishuConfig, patch FeishuUpdateRequest) bool {
 
 func redactProvider(p ProviderConfig) ProviderView {
 	return ProviderView{
-		AuthMode:        p.AuthMode,
-		HasAPIKey:       strings.TrimSpace(p.APIKey) != "",
-		APIKeyMasked:    maskSecret(p.APIKey),
-		BaseURL:         p.BaseURL,
-		Model:           p.Model,
-		ThinkingLevel:   p.ThinkingLevel,
-		Project:         p.Project,
-		Location:        p.Location,
-		CredentialsFile: p.CredentialsFile,
-		MaxInputTokens:  p.MaxInputTokens,
-		MaxOutputTokens: p.MaxOutputTokens,
+		AuthMode:           p.AuthMode,
+		OAuthModel:         p.OAuthModel,
+		OAuthThinkingLevel: p.OAuthThinkingLevel,
+		HasAPIKey:          strings.TrimSpace(p.APIKey) != "",
+		APIKeyMasked:       maskSecret(p.APIKey),
+		BaseURL:            p.BaseURL,
+		Model:              p.Model,
+		ThinkingLevel:      p.ThinkingLevel,
+		Project:            p.Project,
+		Location:           p.Location,
+		CredentialsFile:    p.CredentialsFile,
+		MaxInputTokens:     p.MaxInputTokens,
+		MaxOutputTokens:    p.MaxOutputTokens,
 	}
 }
 

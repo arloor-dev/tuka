@@ -91,8 +91,11 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			})
 		}
 	} else if hasOtherFields || req.DefaultModel != nil {
-		restartRequired, err = s.cfg.Settings.Update(request.Context(), req)
-		if err == localsettings.ErrInvalidThinking {
+		restartRequired, err = s.cfg.Settings.UpdateWithDefaultCheck(request.Context(), req, func(candidate string) bool {
+			_, ok := s.cfg.Runtimes[candidate]
+			return ok
+		})
+		if err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel {
 			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 			return
 		}
@@ -127,7 +130,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			)
 		}
 	}
-	if hasOtherFields && req.DefaultModel != nil {
+	if hasOtherFields && req.DefaultModel != nil && !restartRequired {
 		candidate := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
 		if _, ok := s.cfg.Runtimes[candidate]; ok {
 			s.setDefaultModel(candidate)

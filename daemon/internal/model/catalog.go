@@ -1,10 +1,13 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 )
+
+var ErrNoCatalogModels = errors.New("model catalog has no usable models")
 
 // MapThinking maps canonical effort levels to a provider's supported wire
 // effort without leaking provider protocol into the bridge.

@@ -318,3 +318,63 @@ func TestMemoryIdleSettingsPatchAndLegacyClients(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIOAuthSettingsAndOfflineMetadata(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(`{"openai":{"authMode":"chatgpt_oauth","model":"gpt-5.6-terra","thinkingLevel":"low"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := New(t.Context(), dir, path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENAI_MODEL", "gpt-6-test")
+	t.Setenv("GROK_MODEL", "grok-4.7")
+	t.Setenv("GEMINI_MODEL", "gemini-3-pro")
+	view, err := store.Public(t.Context(), dir, "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.OpenAI.OAuthModel != "gpt-5.6-terra" || view.OpenAI.OAuthThinkingLevel != "low" || view.OpenAI.OAuthDefaultModel != "gpt-6.2-sol" || len(view.OpenAI.OAuthThinkingLevels) == 0 {
+		t.Fatalf("legacy OAuth view = %+v", view.OpenAI)
+	}
+	for _, tc := range []struct {
+		view ProviderView
+		id   string
+	}{
+		{view.OpenAI, "gpt-6-test"}, {view.Grok, "grok-4.7"}, {view.Gemini, "gemini-3-pro"}, {view.GoogleAIStudio, "gemini-4-hydrogen"},
+	} {
+		if tc.view.DefaultModel != tc.id || len(tc.view.ThinkingLevels) == 0 {
+			t.Errorf("want offline metadata for %s, got %+v", tc.id, tc.view)
+		}
+	}
+	for _, tc := range []struct {
+		body      string
+		wantErr   error
+		wantModel string
+		wantLevel string
+	}{
+		{`{"openai":{"oauthThinkingLevel":"invalid"}}`, ErrInvalidThinking, "", ""},
+		{`{"openai":{"apiKey":"fixture","model":"gpt-api","thinkingLevel":"medium","oauthModel":"gpt-6-test","oauthThinkingLevel":"auto"}}`, nil, "gpt-6-test", "auto"},
+		{`{"openai":{"oauthModel":""}}`, nil, "", ""},
+	} {
+		var patch UpdateRequest
+		if err := json.Unmarshal([]byte(tc.body), &patch); err != nil {
+			t.Fatal(err)
+		}
+		restart, err := store.Update(t.Context(), patch)
+		if err != tc.wantErr || restart != (tc.wantErr == nil) {
+			t.Fatalf("update %s: restart = %v, err = %v", tc.body, restart, err)
+		}
+		if err != nil {
+			continue
+		}
+		cfg, err := store.Load(t.Context())
+		if err != nil || cfg.OpenAI.OAuthModel != tc.wantModel || string(cfg.OpenAI.OAuthThinkingLevel) != tc.wantLevel ||
+			cfg.OpenAI.Model != "gpt-api" || cfg.OpenAI.ThinkingLevel != "medium" {
+			t.Fatalf("unexpected persisted model settings: model=%q level=%q oauthModel=%q oauthLevel=%q err=%v",
+				cfg.OpenAI.Model, cfg.OpenAI.ThinkingLevel, cfg.OpenAI.OAuthModel, cfg.OpenAI.OAuthThinkingLevel, err)
+		}
+	}
+}

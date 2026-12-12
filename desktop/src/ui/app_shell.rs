@@ -261,6 +261,7 @@ pub struct TukaApp {
     session_loading: bool,
     loading_session_id: Option<String>,
     settings_saving: bool,
+    settings_saving_inline: bool,
     gemini_mode_draft: Option<bool>,
     openai_oauth_mode_draft: Option<bool>,
     openai_oauth_busy: bool,
@@ -296,7 +297,8 @@ pub struct TukaApp {
     projects: Vec<Project>,
     selected_project: String,
     collapsed_projects: BTreeSet<String>,
-    agent_steps: HashMap<(String, String, String), BTreeMap<u64, AgentStepEntry>>,
+    agent_steps: AgentSteps,
+    agent_status: AgentStatus,
     agent_usage: HashMap<(String, String, String), ReplyUsage>,
     agent_compaction: HashMap<(String, String, String), SubagentCompactionStatus>,
     selected_agent: Option<(String, String, String)>,
@@ -460,6 +462,7 @@ impl TukaApp {
             &settings_inputs.openai_key,
             &settings_inputs.openai_base,
             &settings_inputs.openai_model,
+            &settings_inputs.openai_oauth_model,
             &settings_inputs.grok_key,
             &settings_inputs.grok_base,
             &settings_inputs.grok_model,
@@ -477,33 +480,11 @@ impl TukaApp {
             &settings_inputs.sched_name,
             &settings_inputs.sched_time,
         ] {
-            subs.push(cx.subscribe_in(
-                input,
-                window,
-                |this, input, event: &InputEvent, _, cx| {
+            subs.push(
+                cx.subscribe_in(input, window, |this, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change)
                         && this.active_page == ActivePage::Settings
                     {
-                        // Discard stale results, including in-flight responses, when
-                        // the credentials or catalog destination change.
-                        let fields = &mut this.settings_inputs;
-                        for (field, provider) in [
-                            (&fields.openai_key, "openai"),
-                            (&fields.openai_base, "openai"),
-                            (&fields.grok_key, "grok"),
-                            (&fields.grok_base, "grok"),
-                            (&fields.google_ai_studio_key, "googleAiStudio"),
-                            (&fields.gemini_key, "gemini"),
-                            (&fields.gemini_base, "gemini"),
-                            (&fields.gemini_project, "gemini"),
-                            (&fields.gemini_location, "gemini"),
-                            (&fields.gemini_credentials_file, "gemini"),
-                        ] {
-                            if input.entity_id() == field.entity_id() {
-                                fields.pickers.remove(provider);
-                                break;
-                            }
-                        }
                         cx.notify();
                     }
                 },
@@ -687,6 +668,7 @@ impl TukaApp {
             session_loading: false,
             loading_session_id: None,
             settings_saving: false,
+            settings_saving_inline: false,
             gemini_mode_draft: None,
             openai_oauth_mode_draft: None,
             openai_oauth_busy: false,
@@ -721,6 +703,7 @@ impl TukaApp {
             selected_project: String::new(),
             collapsed_projects: preferences.sidebar_collapsed_projects.clone(),
             agent_steps: HashMap::new(),
+            agent_status: HashMap::new(),
             agent_usage: HashMap::new(),
             agent_compaction: HashMap::new(),
             selected_agent: None,
@@ -1795,6 +1778,7 @@ impl TukaApp {
             },
         );
         self.agent_steps.retain(|(sid, _, _), _| sid != session_id);
+        self.agent_status.retain(|(sid, _, _), _| sid != session_id);
         self.agent_usage.retain(|(sid, _, _), _| sid != session_id);
         self.agent_compaction
             .retain(|(sid, _, _), _| sid != session_id);
@@ -2147,9 +2131,23 @@ impl TukaApp {
                 .await;
             if let Ok(Ok((settings, f_stat, f_bind, r_stat))) = res {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if !this.settings_inputs.models_dirty(&this.settings, cx) {
-                        this.settings_inputs.hydrate_models(&settings, window, cx);
-                    }
+                    let clean_sources: Vec<_> = MODEL_SOURCES
+                        .into_iter()
+                        .filter(|source| {
+                            !this.settings_inputs.provider_dirty(
+                                source,
+                                &this.settings,
+                                &this.keys_to_clear,
+                                cx,
+                            )
+                        })
+                        .collect();
+                    this.settings_inputs.hydrate_model_sources(
+                        &settings,
+                        &clean_sources,
+                        window,
+                        cx,
+                    );
                     if !this.settings_inputs.context_dirty(&this.settings, cx) {
                         this.settings_inputs.hydrate_context(&settings, window, cx);
                     }
@@ -2178,6 +2176,11 @@ impl TukaApp {
                     let synced_default = settings.default_model.clone();
                     this.settings = settings;
                     this.apply_synced_default_model(&synced_default);
+                    if this.active_page == ActivePage::Settings
+                        && this.settings_tab == SettingsTab::Models
+                    {
+                        this.prefill_provider_models(cx);
+                    }
                     this.feishu_status = f_stat;
                     this.feishu_bind = f_bind;
                     this.remote_status = r_stat;
@@ -2452,11 +2455,14 @@ impl TukaApp {
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                     .map(PathBuf::from);
-                                let entry_map = this
-                                    .agent_steps
-                                    .entry((sid.into(), inv.into(), call.into()))
-                                    .or_default();
-                                record_agent_progress_step(entry_map, step, action, screenshot_path);
+                                apply_agent_progress(
+                                    &mut this.agent_steps,
+                                    &mut this.agent_status,
+                                    (sid.into(), inv.into(), call.into()),
+                                    step,
+                                    action,
+                                    screenshot_path,
+                                );
                                 if this.current_vm.session_id == sid {
                                     changed = true;
                                 }
@@ -2878,12 +2884,11 @@ impl TukaApp {
         }
         match self.settings_tab {
             SettingsTab::Models => {
-                self.settings_inputs.models_dirty(&self.settings, cx)
+                self.model_settings_dirty(cx)
                     || self.settings_inputs.context_dirty(&self.settings, cx)
                     || self.default_model_draft.is_some()
                     || self.gemini_mode_draft.is_some()
                     || self.openai_oauth_mode_draft.is_some()
-                    || !self.keys_to_clear.is_empty()
             }
             SettingsTab::RemoteAccess => {
                 self.settings_inputs.remote_dirty(&self.settings, cx)
@@ -3462,6 +3467,7 @@ impl TukaApp {
         self.autostart_status = crate::autostart::status();
         self.record_nav(NavEntry::Settings(tab));
         if tab == SettingsTab::Models {
+            self.prefill_provider_models(cx);
             self.refresh_models(cx);
         }
         if tab == SettingsTab::Memory {
@@ -5942,10 +5948,18 @@ impl TukaApp {
     }
 
     fn default_use_openai_oauth(&self) -> bool {
+        if self.settings.openai.auth_mode.is_empty()
+            && let Some(model) = self.chat_models.defaults.get("openai")
+        {
+            return model.catalog_provider == "openaiOAuth";
+        }
         default_use_openai_oauth(&self.settings)
     }
 
     fn default_use_google_ai_studio(&self) -> bool {
+        if let Some(model) = self.chat_models.defaults.get("gemini") {
+            return model.catalog_provider == "googleAiStudio";
+        }
         default_use_google_ai_studio(&self.settings)
     }
 
@@ -6239,56 +6253,99 @@ impl TukaApp {
         self.settings.open_ai_oauth = Some(status);
     }
 
-    fn fetch_provider_models(&mut self, provider: &'static str, cx: &mut Context<Self>) {
+    fn model_sources(&self) -> [&'static str; 4] {
+        active_model_sources(
+            self.openai_oauth_mode_draft
+                .unwrap_or_else(|| self.default_use_openai_oauth()),
+            self.gemini_mode_draft
+                .unwrap_or_else(|| self.default_use_google_ai_studio()),
+        )
+    }
+
+    fn model_settings_dirty(&self, cx: &App) -> bool {
+        let sources = self.model_sources();
+        self.settings_inputs.models_dirty(
+            &self.settings,
+            sources[1] == "openaiOAuth",
+            sources[3] == "googleAiStudio",
+            &self.keys_to_clear,
+            cx,
+        ) || self.gemini_mode_draft.is_some()
+            || self.openai_oauth_mode_draft.is_some()
+    }
+
+    fn prefill_provider_models(&mut self, cx: &mut Context<Self>) {
+        self.sync_chat_catalogs(cx);
+        for source in self
+            .model_sources()
+            .into_iter()
+            .filter(|source| *source != "deepseek")
+        {
+            if self
+                .settings_inputs
+                .pickers
+                .get(source)
+                .is_none_or(|picker| picker.catalog.is_none() && picker.error.is_none())
+                && !self.chat_models.workers.contains_key(source)
+                && self.settings_inputs.will_be_configured(
+                    source,
+                    &self.settings,
+                    &self.keys_to_clear,
+                    false,
+                    cx,
+                )
+                && !self
+                    .settings_inputs
+                    .provider_connection_dirty(source, &self.settings, cx)
+            {
+                self.fetch_provider_models(source, true, cx);
+            }
+        }
+    }
+
+    fn fetch_provider_models(
+        &mut self,
+        provider: &'static str,
+        prefer_cache: bool,
+        cx: &mut Context<Self>,
+    ) {
         let inputs = &mut self.settings_inputs;
+        let connection = inputs.provider_connection_id(provider, &self.settings, cx);
+        let key = inputs.provider_key(provider, cx).trim().to_owned();
+        let patch = inputs.provider_patch(provider, &self.settings, &self.keys_to_clear, cx);
+        let base_url = patch
+            .get("baseUrl")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
         let picker = inputs.pickers.entry(provider).or_default();
         if picker.pending.is_some() {
             return;
         }
-        let key = match provider {
-            "openaiOAuth" => None,
-            "openai" => Some(&inputs.openai_key),
-            "grok" => Some(&inputs.grok_key),
-            "gemini" => Some(&inputs.gemini_key),
-            "googleAiStudio" => Some(&inputs.google_ai_studio_key),
-            _ => return,
-        };
-        let changed = match provider {
-            "grok" => inputs.grok_base.read(cx).value().trim() != self.settings.grok.base_url,
-            "openai" => inputs.openai_base.read(cx).value().trim() != self.settings.openai.base_url,
-            "gemini" => [
-                (&inputs.gemini_base, &self.settings.gemini.base_url),
-                (&inputs.gemini_project, &self.settings.gemini.project),
-                (&inputs.gemini_location, &self.settings.gemini.location),
-                (
-                    &inputs.gemini_credentials_file,
-                    &self.settings.gemini.credentials_file,
-                ),
-            ]
-            .into_iter()
-            .any(|(i, v)| i.read(cx).value().trim() != v),
-            _ => false,
-        };
-        if changed || self.keys_to_clear.contains(provider) {
-            picker.error = Some("请先保存连接设置再拉取模型".into());
-            cx.notify();
+        if (connection.is_some() && key.is_empty())
+            || (key.is_empty() && self.keys_to_clear.contains(provider))
+            || base_url.as_deref() == Some("")
+        {
+            if !prefer_cache {
+                picker.error = Some("请先保存连接设置（或填写新 API Key）再拉取模型".into());
+                cx.notify();
+            }
             return;
         }
-        let key = key
-            .map(|i| i.read(cx).value().to_string())
-            .unwrap_or_default();
         inputs.catalog_generation += 1;
         let generation = inputs.catalog_generation;
-        let saved_key = key.trim().is_empty();
         picker.pending = Some(generation);
         picker.error = None;
         let api = self.api.clone();
-        let task = self
-            .rt
-            .spawn(async move { api.discover_models(provider, &key, false).await });
+        let task = self.rt.spawn(async move {
+            api.discover_models(provider, &key, base_url.as_deref(), prefer_cache)
+                .await
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                let current_connection =
+                    this.settings_inputs
+                        .provider_connection_id(provider, &this.settings, cx);
                 let Some(picker) = this.settings_inputs.pickers.get_mut(provider) else {
                     return;
                 };
@@ -6296,17 +6353,26 @@ impl TukaApp {
                     return;
                 }
                 picker.pending = None;
-                match result {
-                    Ok(Ok(catalog)) => {
-                        let catalog = Arc::new(catalog);
-                        picker.catalog = Some(catalog.clone());
-                        if saved_key && this.chat_models.workers.contains_key(provider) {
-                            this.chat_models.failed.remove(provider);
-                            this.chat_models.catalogs.insert(provider.to_owned(), catalog);
+                if connection == current_connection {
+                    match result {
+                        Ok(Ok(catalog)) => {
+                            let catalog = Arc::new(catalog);
+                            if let Some(connection) = connection {
+                                picker.preview = Some((connection, catalog));
+                            } else {
+                                picker.catalog = Some(catalog.clone());
+                                if this.chat_models.workers.contains_key(provider) {
+                                    this.chat_models.failed.remove(provider);
+                                    this.chat_models
+                                        .catalogs
+                                        .insert(provider.to_owned(), catalog);
+                                }
+                            }
                         }
+                        Ok(Err(err)) if !prefer_cache => picker.error = Some(err.to_string()),
+                        Err(_) if !prefer_cache => picker.error = Some("模型列表请求已中止".into()),
+                        _ => {}
                     }
-                    Ok(Err(err)) => picker.error = Some(err.to_string()),
-                    Err(_) => picker.error = Some("模型列表请求已中止".into()),
                 }
                 cx.notify();
             });
@@ -6315,102 +6381,110 @@ impl TukaApp {
         cx.notify();
     }
 
+    fn save_default_model_fast(&mut self, dm: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_saving {
+            return;
+        }
+        if dm == self.default_model {
+            self.default_model_draft = None;
+        } else if self.models.contains(&dm) && !self.model_settings_dirty(cx) {
+            self.apply_settings_update(json!({"defaultModel": dm}), window, cx);
+        } else {
+            self.default_model_draft = Some(dm);
+        }
+        cx.notify();
+    }
+
     fn save_models_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_model_changes = self.settings_inputs.models_dirty(&self.settings, cx)
-            || self.default_model_draft.is_some()
-            || self.gemini_mode_draft.is_some()
-            || self.openai_oauth_mode_draft.is_some()
-            || !self.keys_to_clear.is_empty();
+        let has_model_changes = self.model_settings_dirty(cx) || self.default_model_draft.is_some();
         let context_dirty = self.settings_inputs.context_dirty(&self.settings, cx);
         if !has_model_changes && context_dirty {
             self.save_idle_compaction_settings(None, window, cx);
             return;
         }
-        let use_google_ai_studio = self
-            .gemini_mode_draft
-            .unwrap_or_else(|| self.default_use_google_ai_studio());
-        let use_openai_oauth = self
-            .openai_oauth_mode_draft
-            .unwrap_or_else(|| self.default_use_openai_oauth());
-        let google_ai_studio_key = self.settings_inputs.google_ai_studio_key.read(cx).value();
-        let openai_key = self.settings_inputs.openai_key.read(cx).value();
-        let openai_base = self.settings_inputs.openai_base.read(cx).value();
-        if self.gemini_mode_draft == Some(true)
-            && !self.settings.google_ai_studio.has_api_key
-            && google_ai_studio_key.trim().is_empty()
-        {
+        let sources = self.model_sources();
+        let inputs = &self.settings_inputs;
+        let providers = ["deepseek", "openai", "grok", "gemini"];
+        let available = std::array::from_fn::<_, 4, _>(|index| {
+            let source = sources[index];
+            let running = self
+                .chat_models
+                .defaults
+                .get(providers[index])
+                .is_some_and(|model| model.catalog_provider == source);
+            inputs.will_be_configured(source, &self.settings, &self.keys_to_clear, running, cx)
+        });
+        if self.gemini_mode_draft == Some(true) && !available[3] {
             self.set_banner("请先填写 Google AI Studio API Key", true, cx);
             return;
         }
-        let openai_auth_mode_payload: Option<&str> = if self.openai_oauth_mode_draft.is_some()
-            || !self.settings.openai.auth_mode.trim().is_empty()
-        {
-            Some(if use_openai_oauth {
+        let mut provider_changes = serde_json::Map::new();
+        for source in MODEL_SOURCES {
+            let mut patch = inputs.provider_patch(source, &self.settings, &self.keys_to_clear, cx);
+            let oauth = source == "openaiOAuth";
+            if !sources.contains(&source) {
+                patch.remove(if oauth {
+                    "oauthThinkingLevel"
+                } else {
+                    "thinkingLevel"
+                });
+            }
+            if !patch.is_empty() {
+                let entry = provider_changes
+                    .entry(if oauth { "openai" } else { source })
+                    .or_insert_with(|| json!({}));
+                entry.as_object_mut().unwrap().extend(patch);
+            }
+        }
+        let mut payload = serde_json::Value::Object(provider_changes);
+        if let Some(use_oauth) = self.openai_oauth_mode_draft {
+            if payload.get("openai").is_none() {
+                payload["openai"] = json!({});
+            }
+            payload["openai"]["authMode"] = json!(if use_oauth {
                 "chatgpt_oauth"
             } else {
                 "api_key"
-            })
-        } else if !use_openai_oauth
-            && (!openai_key.trim().is_empty() || !openai_base.trim().is_empty())
-        {
-            Some("api_key")
-        } else {
-            None
-        };
-        let use_google_ai_studio_payload = if self.gemini_mode_draft.is_some() {
-            self.gemini_mode_draft
-        } else if use_google_ai_studio
-            && (!google_ai_studio_key.trim().is_empty()
-                || self.settings.google_ai_studio.has_api_key)
-        {
-            Some(true)
-        } else {
-            None
-        };
-        let effort = |provider: &str| {
-            self.settings_inputs
-                .thinking_level(provider, &self.settings, cx)
-        };
-        let mut payload = json!({
-            "defaultModel": self.default_model_draft.as_ref().unwrap_or(&self.default_model),
-            "deepseek": {
-                "thinkingLevel": effort("deepseek"),
-                "clearApiKey": self.keys_to_clear.contains("deepseek"),
-                "apiKey": if self.keys_to_clear.contains("deepseek") { String::new() } else { self.settings_inputs.deepseek_key.read(cx).value().to_string() },
-                "baseUrl": self.settings_inputs.deepseek_base.read(cx).value().to_string(),
-            },
-            "openai": {
-                "thinkingLevel": effort(if use_openai_oauth { "openaiOAuth" } else { "openai" }),
-                "authMode": openai_auth_mode_payload,
-                "clearApiKey": !use_openai_oauth && self.keys_to_clear.contains("openai"),
-                "apiKey": if use_openai_oauth || self.keys_to_clear.contains("openai") { String::new() } else { openai_key.to_string() },
-                "baseUrl": if use_openai_oauth { self.settings.openai.base_url.clone() } else { openai_base.to_string() },
-                "model": self.settings_inputs.openai_model.read(cx).value().to_string(),
-            },
-            "grok": {
-                "thinkingLevel": effort("grok"),
-                "clearApiKey": self.keys_to_clear.contains("grok"),
-                "apiKey": if self.keys_to_clear.contains("grok") { String::new() } else { self.settings_inputs.grok_key.read(cx).value().to_string() },
-                "baseUrl": self.settings_inputs.grok_base.read(cx).value().to_string(),
-                "model": self.settings_inputs.grok_model.read(cx).value().to_string(),
-            },
-            "useGoogleAiStudio": use_google_ai_studio_payload,
-            "gemini": (!use_google_ai_studio).then(|| json!({
-                "thinkingLevel": effort("gemini"),
-                "clearApiKey": self.keys_to_clear.contains("gemini"),
-                "apiKey": if self.keys_to_clear.contains("gemini") { String::new() } else { self.settings_inputs.gemini_key.read(cx).value().to_string() },
-                "model": self.settings_inputs.gemini_model.read(cx).value().to_string(),
-                "project": self.settings_inputs.gemini_project.read(cx).value().to_string(),
-                "location": self.settings_inputs.gemini_location.read(cx).value().to_string(),
-                "credentialsFile": self.settings_inputs.gemini_credentials_file.read(cx).value().to_string(),
-                "baseUrl": self.settings_inputs.gemini_base.read(cx).value().to_string(),
-            })),
-            "googleAiStudio": use_google_ai_studio.then(|| json!({
-                "thinkingLevel": effort("googleAiStudio"),
-                "apiKey": google_ai_studio_key.to_string(),
-                "model": self.settings_inputs.google_ai_studio_model.read(cx).value().to_string(),
-            })),
-        });
+            });
+        }
+        if let Some(use_studio) = self.gemini_mode_draft.or_else(|| {
+            (sources[3] == "googleAiStudio"
+                && !self.settings.use_google_ai_studio
+                && payload.get("googleAiStudio").is_some())
+            .then_some(true)
+        }) {
+            payload["useGoogleAiStudio"] = json!(use_studio);
+        }
+        let wanted = self
+            .default_model_draft
+            .as_deref()
+            .unwrap_or(&self.default_model);
+        let fallback = providers
+            .iter()
+            .position(|provider| *provider == wanted)
+            .filter(|index| !available[*index])
+            .and_then(|_| {
+                providers
+                    .into_iter()
+                    .zip(available)
+                    .find_map(|(provider, configured)| configured.then_some(provider))
+            });
+        if let Some(default) = fallback {
+            payload["defaultModel"] = json!(default);
+        } else if let Some(default) = &self.default_model_draft {
+            if !providers
+                .into_iter()
+                .zip(available)
+                .any(|(provider, configured)| provider == default && configured)
+            {
+                self.set_banner("请先配置默认模型凭据", true, cx);
+                return;
+            }
+            payload["defaultModel"] = json!(default);
+        }
+        let provider_changes = payload
+            .as_object()
+            .is_some_and(|fields| fields.keys().any(|key| key != "defaultModel"));
         if has_model_changes && context_dirty {
             let minutes = self
                 .settings_inputs
@@ -6436,7 +6510,11 @@ impl TukaApp {
                 "idleCompactionMinTokens": min_tokens,
             });
         }
-        if self.current_vm.running || !self.running_sessions.is_empty() {
+        if payload.as_object().is_some_and(|fields| fields.is_empty()) {
+            self.set_banner("当前没有未保存的模型配置修改", false, cx);
+            return;
+        }
+        if provider_changes && (self.current_vm.running || !self.running_sessions.is_empty()) {
             let entity = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let entity = entity.clone();
@@ -6611,7 +6689,39 @@ impl TukaApp {
         if self.settings_saving {
             return;
         }
-        let saved_models = payload.get("defaultModel").is_some();
+        let default_changed = payload.get("defaultModel").is_some();
+        let openai = payload.get("openai");
+        let openai_patch = openai.and_then(serde_json::Value::as_object);
+        let openai_mode_changed = openai.is_some_and(|patch| patch.get("authMode").is_some());
+        let gemini_mode_changed = payload.get("useGoogleAiStudio").is_some();
+        let saved_sources: Vec<_> = [
+            ("deepseek", payload.get("deepseek").is_some()),
+            (
+                "openai",
+                openai_patch.is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .any(|key| key != "authMode" && !key.starts_with("oauth"))
+                }),
+            ),
+            (
+                "openaiOAuth",
+                openai_patch
+                    .is_some_and(|fields| fields.keys().any(|key| key.starts_with("oauth"))),
+            ),
+            ("grok", payload.get("grok").is_some()),
+            ("gemini", payload.get("gemini").is_some()),
+            ("googleAiStudio", payload.get("googleAiStudio").is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(source, saved)| saved.then_some(source))
+        .collect();
+        let saved_models = !saved_sources.is_empty() || openai_mode_changed || gemini_mode_changed;
+        let default_only =
+            default_changed && payload.as_object().is_some_and(|fields| fields.len() == 1);
+        let fallback_default = default_changed
+            && saved_models
+            && self.default_model_draft.as_deref() != payload["defaultModel"].as_str();
         let saved_context = payload.get("context").is_some();
         let saved_memory_enabled = payload
             .get("memory")
@@ -6629,7 +6739,8 @@ impl TukaApp {
             && !saved_feishu
             && !saved_remote;
         self.settings_saving = true;
-        if !memory_only {
+        self.settings_saving_inline = default_only;
+        if !memory_only && !default_only {
             self.focus_handle.focus(window, cx);
         }
         self.set_banner("正在保存设置…", false, cx);
@@ -6658,16 +6769,28 @@ impl TukaApp {
                 Ok(Ok((updated, restarted))) => {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.settings_saving = false;
-                        if saved_models {
+                        this.settings_saving_inline = false;
+                        if default_changed {
                             this.default_model_draft = None;
+                        }
+                        if gemini_mode_changed {
                             this.gemini_mode_draft = None;
+                        }
+                        if openai_mode_changed {
                             this.openai_oauth_mode_draft = None;
-                            this.keys_to_clear.clear();
-                            this.settings_inputs.pickers.clear();
-                            this.chat_models.catalogs.clear();
-                            this.chat_models.workers.clear();
-                            this.chat_models.failed.clear();
-                            this.settings_inputs.hydrate_models(&updated, window, cx);
+                        }
+                        if saved_models {
+                            for source in &saved_sources {
+                                this.keys_to_clear.remove(*source);
+                                this.settings_inputs.pickers.remove(source);
+                                this.chat_models.invalidate(source);
+                            }
+                            this.settings_inputs.hydrate_model_sources(
+                                &updated,
+                                &saved_sources,
+                                window,
+                                cx,
+                            );
                         }
                         if saved_context {
                             this.settings_inputs.hydrate_context(&updated, window, cx);
@@ -6685,6 +6808,9 @@ impl TukaApp {
                             this.remote_revealed = None;
                             this.remote_qr_image = None;
                         }
+                        if default_changed && !restarted {
+                            this.apply_synced_default_model(&updated.default_model);
+                        }
                         this.settings = updated;
                         if !this.settings.memory.enabled {
                             if !this.memories.is_empty() {
@@ -6700,7 +6826,7 @@ impl TukaApp {
                             if saved_memory_enabled && this.settings.memory.enabled {
                                 this.refresh_memories(cx);
                             }
-                        } else {
+                        } else if !default_only || restarted {
                             this.refresh_models(cx);
                             this.refresh_settings_and_feishu(window, cx);
                             if saved_memory_enabled || restarted {
@@ -6708,7 +6834,11 @@ impl TukaApp {
                             }
                         }
                         this.set_banner(
-                            if restarted {
+                            if fallback_default {
+                                "配置已保存，已切换到可用的默认模型"
+                            } else if default_only {
+                                "默认模型已切换"
+                            } else if restarted {
                                 "配置已保存，本地引擎已重启并生效"
                             } else if saved_memory_idle && !saved_models && !saved_context {
                                 "静默提炼等待已保存并实时生效"
@@ -6735,12 +6865,14 @@ impl TukaApp {
                 Ok(Err(err)) => {
                     let _ = this.update(cx, |this, cx| {
                         this.settings_saving = false;
+                        this.settings_saving_inline = false;
                         this.set_banner(format!("保存配置失败：{err}"), true, cx);
                     });
                 }
                 Err(err) => {
                     let _ = this.update(cx, |this, cx| {
                         this.settings_saving = false;
+                        this.settings_saving_inline = false;
                         this.set_banner(format!("保存未完成：{err}"), true, cx);
                     });
                 }
@@ -11196,19 +11328,11 @@ impl TukaApp {
             .map(|(_, inv, call)| (inv.clone(), call.clone()));
         let copy_entity = entity.clone();
         let callbacks = ChatTimelineCallbacks {
-            latest_steps: self
-                .agent_steps
-                .iter()
-                .filter(|((sid, _, _), _)| sid == &self.current_vm.session_id)
-                .filter_map(|((_, inv, call), steps)| {
-                    steps.last_key_value().map(|(n, entry)| {
-                        (
-                            (inv.clone(), call.clone()),
-                            format!("第 {n} 步 · {}", entry.action),
-                        )
-                    })
-                })
-                .collect(),
+            latest_steps: latest_agent_steps(
+                &self.agent_steps,
+                &self.agent_status,
+                &self.current_vm.session_id,
+            ),
             subagent_live_stats: self
                 .agent_steps
                 .iter()
@@ -13283,9 +13407,8 @@ impl TukaApp {
         let done = tc.completed || !self.current_vm.running;
         let interrupted = (done && !tc.completed) || tc.is_interrupted_result();
         let is_err = !interrupted && tc.result.as_ref().is_some_and(|r| r.get("error").is_some());
-        let steps_live =
-            self.agent_steps
-                .get(&(sid.to_owned(), tc.invocation_id.clone(), tc.call_id.clone()));
+        let agent_key = (sid.to_owned(), tc.invocation_id.clone(), tc.call_id.clone());
+        let steps_live = self.agent_steps.get(&agent_key);
         let resolved_steps = resolve_subagent_steps(steps_live, tc.result.as_ref());
         let steps_count = tc
             .result
@@ -13985,6 +14108,27 @@ impl TukaApp {
                 );
             }
             body = body.child(timeline.child(rows));
+        } else if !done {
+            let status = self
+                .agent_status
+                .get(&agent_key)
+                .map(String::as_str)
+                .unwrap_or("正在准备");
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(Spinner::new().xsmall().color(theme.primary))
+                    .child(status.to_owned()),
+            );
         }
 
         // 4. Rendered Markdown Summary or Error + unified subagent image gallery
@@ -16004,17 +16148,28 @@ impl TukaApp {
         }
 
         let body = match self.settings_tab {
-            SettingsTab::Models | SettingsTab::Feishu if self.settings_saving => h_flex()
-                .gap_2()
-                .child(Spinner::new().small())
-                .child("正在保存设置…")
-                .into_any_element(),
+            SettingsTab::Models | SettingsTab::Feishu
+                if self.settings_saving && !self.settings_saving_inline =>
+            {
+                h_flex()
+                    .gap_2()
+                    .child(Spinner::new().small())
+                    .child("正在保存设置…")
+                    .into_any_element()
+            }
             SettingsTab::Models => render_models_panel(
                 &self.settings,
                 &self.settings_inputs,
                 self.default_model_draft
                     .as_ref()
                     .unwrap_or(&self.default_model),
+                self.default_model_draft.is_some()
+                    || match self.default_model.as_str() {
+                        "openai" => self.openai_oauth_mode_draft.is_some(),
+                        "gemini" => self.gemini_mode_draft.is_some(),
+                        _ => false,
+                    },
+                &self.chat_models.defaults,
                 self.gemini_mode_draft
                     .unwrap_or_else(|| self.default_use_google_ai_studio()),
                 self.openai_oauth_mode_draft
@@ -16024,21 +16179,19 @@ impl TukaApp {
                 self.settings.context.idle_compaction_enabled,
                 &self.keys_to_clear,
                 cx,
-                |this, provider, cx| this.fetch_provider_models(provider, cx),
+                |this, provider, cx| this.fetch_provider_models(provider, false, cx),
                 |this, provider, level, cx| {
                     this.settings_inputs
                         .select_level(provider, level, &this.settings, cx);
                     cx.notify();
                 },
-                |this, dm, _, cx| {
-                    this.default_model_draft = (dm != this.default_model).then_some(dm);
-                    cx.notify();
-                },
+                |this, dm, window, cx| this.save_default_model_fast(dm, window, cx),
                 |this, use_google_ai_studio, _, cx| {
                     if !this.settings_saving {
                         let default_mode = this.default_use_google_ai_studio();
                         this.gemini_mode_draft =
                             (use_google_ai_studio != default_mode).then_some(use_google_ai_studio);
+                        this.prefill_provider_models(cx);
                         cx.notify();
                     }
                 },
@@ -16047,6 +16200,7 @@ impl TukaApp {
                         let default_mode = this.default_use_openai_oauth();
                         this.openai_oauth_mode_draft =
                             (use_openai_oauth != default_mode).then_some(use_openai_oauth);
+                        this.prefill_provider_models(cx);
                         cx.notify();
                     }
                 },
@@ -16068,9 +16222,12 @@ impl TukaApp {
                 |this, window, cx| {
                     this.save_idle_compaction_settings(None, window, cx);
                 },
-                |this, provider, _, cx| {
+                |this, provider, window, cx| {
                     if !this.keys_to_clear.remove(provider) {
                         this.keys_to_clear.insert(provider.to_owned());
+                        if let Some(input) = this.settings_inputs.provider_key_input(provider) {
+                            input.update(cx, |state, cx| state.set_value("", window, cx));
+                        }
                     }
                     cx.notify();
                 },
@@ -18718,6 +18875,47 @@ mod tests {
     }
 
     #[test]
+    fn pre_step_progress_stays_out_of_the_step_timeline() {
+        let mut steps = AgentSteps::new();
+        let mut statuses = AgentStatus::new();
+        let key: AgentProgressKey = ("session".into(), "invocation".into(), "call".into());
+        let call = (key.1.clone(), key.2.clone());
+        let queued = "排队中 · 等待上一个浏览器任务完成";
+
+        for action in [queued, "   ", "正在准备"] {
+            apply_agent_progress(&mut steps, &mut statuses, key.clone(), 0, action, None);
+            assert!(steps.is_empty());
+            let expected = if action.trim().is_empty() {
+                queued
+            } else {
+                action
+            };
+            assert_eq!(statuses[&key], expected);
+            assert_eq!(
+                latest_agent_steps(&steps, &statuses, "session")[&call],
+                expected
+            );
+        }
+        assert!(latest_agent_steps(&steps, &statuses, "other").is_empty());
+
+        apply_agent_progress(&mut steps, &mut statuses, key.clone(), 1, "open", None);
+        assert!(!statuses.contains_key(&key));
+        assert_eq!(steps[&key].len(), 1);
+        assert_eq!(
+            latest_agent_steps(&steps, &statuses, "session")[&call],
+            "第 1 步 · open"
+        );
+
+        apply_agent_progress(&mut steps, &mut statuses, key.clone(), 0, queued, None);
+        assert!(!statuses.contains_key(&key));
+        assert_eq!(steps[&key].len(), 1);
+        assert_eq!(
+            latest_agent_steps(&steps, &statuses, "session")[&call],
+            "第 1 步 · open"
+        );
+    }
+
+    #[test]
     fn resolve_subagent_steps_reconstructs_persisted_screenshot_steps_and_merges_live() {
         let result = serde_json::json!({
             "step_records": [
@@ -19003,6 +19201,55 @@ struct AgentStepEntry {
 fn is_screenshot_step(action: &str) -> bool {
     let trimmed = action.trim();
     trimmed.eq_ignore_ascii_case("screenshot") || trimmed.eq_ignore_ascii_case("capture")
+}
+
+type AgentProgressKey = (String, String, String);
+type AgentSteps = HashMap<AgentProgressKey, BTreeMap<u64, AgentStepEntry>>;
+type AgentStatus = HashMap<AgentProgressKey, String>;
+
+fn apply_agent_progress(
+    steps: &mut AgentSteps,
+    statuses: &mut AgentStatus,
+    key: AgentProgressKey,
+    step: u64,
+    action: &str,
+    screenshot_path: Option<PathBuf>,
+) {
+    if step == 0 {
+        if !steps.contains_key(&key) {
+            let action = action.trim();
+            if !action.is_empty() {
+                statuses.insert(key, action.to_owned());
+            }
+        }
+        return;
+    }
+
+    statuses.remove(&key);
+    record_agent_progress_step(steps.entry(key).or_default(), step, action, screenshot_path);
+}
+
+fn latest_agent_steps(
+    steps: &AgentSteps,
+    statuses: &AgentStatus,
+    session_id: &str,
+) -> HashMap<(String, String), String> {
+    let mut latest: HashMap<_, _> = statuses
+        .iter()
+        .filter(|((sid, _, _), _)| sid == session_id)
+        .map(|((_, inv, call), status)| ((inv.clone(), call.clone()), status.clone()))
+        .collect();
+    for ((sid, inv, call), entries) in steps {
+        if sid == session_id
+            && let Some((n, entry)) = entries.last_key_value()
+        {
+            latest.insert(
+                (inv.clone(), call.clone()),
+                format!("第 {n} 步 · {}", entry.action),
+            );
+        }
+    }
+    latest
 }
 
 fn record_agent_progress_step(

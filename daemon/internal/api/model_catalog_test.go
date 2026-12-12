@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,12 +9,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
@@ -304,6 +308,120 @@ func TestBuiltinLimitsMatchOnlyKnownEndpoints(t *testing.T) {
 		picked := c.forPicker(p)
 		if got := picked.tokenLimits(tc.id).InputBudget(0); got != tc.input || c.tokenLimits(tc.id).HasInputBudget() {
 			t.Errorf("%+v: got %d or modified source", tc, got)
+		}
+	}
+}
+
+func TestCatalogPickerSortPreservesRawModelsAndLimits(t *testing.T) {
+	raw := modelCatalog{Default: "recommended", Models: []catalogOption{
+		{ID: "gpt-3.5"}, {ID: "gpt-5-2026-01-01"}, {ID: "gpt-4o"}, {ID: "gpt-5"},
+		{ID: "gpt-6.1"}, {ID: "o3"}, {ID: "gpt-4.1", Aliases: []string{"recommended"}},
+		{ID: "gpt-6.2-preview"}, {ID: "gpt-6.2"}, {ID: "custom"}, {ID: "custom-2"}, {ID: "ft:test"},
+	}}
+	before, _ := json.Marshal(raw)
+	picker := raw.forPicker(NewCatalogProfile("openai", "fixture", "", "", "", ""))
+	want := []string{"gpt-4.1", "gpt-6.2", "gpt-6.2-preview", "gpt-6.1", "gpt-5", "gpt-5-2026-01-01", "o3", "gpt-4o", "custom", "custom-2", "gpt-3.5", "ft:test"}
+	var got []string
+	for _, m := range picker.Models {
+		got = append(got, m.ID)
+	}
+	after, _ := json.Marshal(raw)
+	if !slices.Equal(got, want) || picker.Models[0].Limits.Context == 0 || !bytes.Equal(before, after) {
+		t.Fatalf("unexpected picker ordering or cache mutation: picker=%v before=%s after=%s", got, before, after)
+	}
+}
+
+func TestDiscoverModelsDraftEndpointAndSanitizedErrors(t *testing.T) {
+	srv, local, _, _ := newTestPhase1Server(t, false)
+	var calls atomic.Int32
+	var status atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/models" || r.Header.Get("Authorization") != "Bearer fixture-draft" {
+			t.Error("unexpected draft discovery request")
+		}
+		switch code := status.Load(); code {
+		case 0:
+			fmt.Fprint(w, `{"data":[{"id":"gpt-6-fixture"}]}`)
+		case 200:
+			fmt.Fprint(w, `{"data":[{"id":"text-embedding-fixture"}]}`)
+		default:
+			http.Error(w, "private-response fixture-draft", int(code))
+		}
+	}))
+	defer upstream.Close()
+	t.Setenv("OPENAI_API_KEY", "fixture-saved")
+	t.Setenv("OPENAI_BASE_URL", "http://unused.invalid")
+	request := func(key string, wantStatus int, want string) {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"provider": "openai", "baseUrl": upstream.URL, "apiKey": key, "preferCache": true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "/api/chat/settings/models", bytes.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+local)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, r)
+		got := rec.Body.String()
+		if rec.Code != wantStatus || !strings.Contains(got, want) || strings.Contains(got, upstream.URL) || strings.Contains(got, "private-response") || strings.Contains(got, "fixture-draft") {
+			t.Fatalf("status=%d body=%s, want %d and %q", rec.Code, got, wantStatus, want)
+		}
+	}
+	request(" ", http.StatusBadRequest, "修改 Base URL 后")
+	if calls.Load() != 0 {
+		t.Fatal("draft URL was contacted without a new key")
+	}
+	request("fixture-draft", http.StatusOK, "gpt-6-fixture")
+	request("fixture-draft", http.StatusOK, "gpt-6-fixture")
+	if calls.Load() != 2 {
+		t.Fatal("draft response was cached")
+	}
+	path := filepath.Join(filepath.Dir(srv.cfg.Settings.ConfigPath()), "model-catalogs", "openai.json")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("draft cache should not exist: %v", err)
+	}
+	for _, tc := range []struct {
+		code    int32
+		message string
+	}{
+		{401, "鉴权失败（401）"}, {403, "访问被拒绝（403）"}, {404, "不支持 /models 接口（404）"}, {200, "未发现可用对话模型"},
+	} {
+		status.Store(tc.code)
+		request("fixture-draft", http.StatusBadGateway, tc.message)
+	}
+}
+
+func TestCatalogErrorMessage(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("fixture-url: %w", &openairesponses.CatalogHTTPError{StatusCode: 401}), "鉴权失败（401），请检查 API Key 或重新登录"},
+		{&openairesponses.CatalogHTTPError{StatusCode: 403}, "访问被拒绝（403），请检查密钥权限或区域设置"},
+		{&openairesponses.CatalogHTTPError{StatusCode: 404}, "当前端点不支持 /models 接口（404），请手动填写模型名"},
+		{fmt.Errorf("fixture-url: %w", context.DeadlineExceeded), "拉取模型列表超时，请检查网络连接或代理设置"},
+		{model.ErrNoCatalogModels, "未发现可用对话模型，请手动填写模型名"},
+		{nil, "未发现可用对话模型，请手动填写模型名"},
+		{contracts.E(contracts.ErrInvalidArgument, "Grok base URL must be an absolute HTTPS URL", nil), "Base URL 或连接参数格式无效（Grok/DeepSeek 仅支持 HTTPS 地址），请检查后重试"},
+		{fmt.Errorf("fixture-url and fixture-key"), "未能获取可用模型，请检查凭据、地址和网络，或手动填写模型名"},
+	} {
+		if got := catalogErrorMessage(tc.err); got != tc.want {
+			t.Errorf("message=%q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestDiscoverModelsRejectsDraftEndpointWithoutDraftCredential(t *testing.T) {
+	srv, local, _, _ := newTestPhase1Server(t, false)
+	t.Setenv("OPENAI_API_KEY", "fixture-saved")
+	for _, source := range []string{"openai", "grok", "gemini", "openaiOAuth", "googleAiStudio"} {
+		body := fmt.Sprintf(`{"provider":%q,"baseUrl":"https://draft.invalid","apiKey":" "}`, source)
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/settings/models", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+local)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "修改 Base URL 后") {
+			t.Errorf("%s: status=%d body=%s", source, rec.Code, rec.Body)
 		}
 	}
 }

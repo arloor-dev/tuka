@@ -133,3 +133,35 @@ func TestUpdateSettingsAppliesMemoryIdleDelayLive(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateSettingsValidatesDefaultBeforeSaving(t *testing.T) {
+	srv, local, _, _ := newTestPhase1Server(t, false)
+	srv.cfg.Runtimes = map[string]ModelRuntime{"deepseek": {}}
+	for _, tc := range []struct {
+		body         string
+		status       int
+		defaultModel string
+	}{
+		{`{"defaultModel":"openai","context":{"idleCompactionMinutes":45}}`, http.StatusBadRequest, ""},
+		{`{"defaultModel":"openai","workspaceDir":"/unused-test-workspace"}`, http.StatusBadRequest, ""},
+		{`{"defaultModel":"openai","openai":{}}`, http.StatusBadRequest, ""},
+		{`{"defaultModel":"deepseek"}`, http.StatusOK, "deepseek"},
+		{`{"defaultModel":"deepseek","context":{"idleCompactionEnabled":true}}`, http.StatusOK, "deepseek"},
+		{`{"defaultModel":"openai","openai":{"apiKey":"fixture"}}`, http.StatusOK, "openai"},
+	} {
+		req := httptest.NewRequest(http.MethodPut, "/api/chat/settings", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+local)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Fatalf("%s: status=%d, body=%s", tc.body, rec.Code, rec.Body)
+		}
+		if tc.status == http.StatusBadRequest && !strings.Contains(rec.Body.String(), "不支持的默认模型") {
+			t.Fatalf("unexpected error: %s", rec.Body)
+		}
+		cfg, err := srv.cfg.Settings.Load(t.Context())
+		if err != nil || cfg.DefaultModel != tc.defaultModel || cfg.Context.IdleCompactionMinutes != 0 || cfg.WorkspaceDir != "" {
+			t.Fatalf("unexpected persisted settings: default=%q context=%+v workspace=%q err=%v", cfg.DefaultModel, cfg.Context, cfg.WorkspaceDir, err)
+		}
+	}
+}

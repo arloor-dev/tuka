@@ -15,6 +15,15 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model"
 )
 
+// CatalogHTTPError contains only the upstream status, never the response or request.
+type CatalogHTTPError struct {
+	StatusCode int
+}
+
+func (e *CatalogHTTPError) Error() string {
+	return fmt.Sprintf("model catalog HTTP %d", e.StatusCode)
+}
+
 // The ChatGPT and Grok catalogs can include both shapes in one response.
 // Only project picker metadata; in particular never consume base_instructions.
 type catalogEntry struct {
@@ -61,7 +70,7 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("model catalog HTTP %d", resp.StatusCode)
+		return nil, &CatalogHTTPError{StatusCode: resp.StatusCode}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, b.cfg.MaxBody+1))
 	if err != nil {
@@ -177,7 +186,7 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 			TokenLimits: model.TokenLimits{Context: window, Input: max(0, entry.InputLimit), Output: max(0, entry.MaxOutput)}})
 	}
 	if len(out) == 0 {
-		return nil, errors.New("model catalog has no usable models")
+		return nil, model.ErrNoCatalogModels
 	}
 	return out, nil
 }

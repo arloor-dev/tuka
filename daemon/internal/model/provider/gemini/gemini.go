@@ -177,7 +177,7 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 			TokenLimits: tukemodel.TokenLimits{Input: max(0, int64(m.InputTokenLimit)), Output: max(0, int64(m.OutputTokenLimit))}})
 	}
 	if len(out) == 0 {
-		return nil, errors.New("no Gemini generation models")
+		return nil, tukemodel.ErrNoCatalogModels
 	}
 	return out, nil
 }
@@ -189,7 +189,8 @@ func (b *Backend) Capabilities(_ context.Context, modelID string) (tukemodel.Cap
 	return b.capabilitiesFor(modelID), nil
 }
 
-func (b *Backend) capabilitiesFor(modelID string) tukemodel.Capabilities {
+// ThinkingLevels returns offline thinking levels for a Gemini model.
+func ThinkingLevels(modelID string) []tukemodel.ThinkingLevel {
 	id := strings.ToLower(modelID)
 	levels := []tukemodel.ThinkingLevel{tukemodel.ThinkingLow, tukemodel.ThinkingMedium, tukemodel.ThinkingHigh}
 	switch {
@@ -204,6 +205,10 @@ func (b *Backend) capabilitiesFor(modelID string) tukemodel.Capabilities {
 	case strings.Contains(id, "gemini-2.0"):
 		levels = nil
 	}
+	return levels
+}
+
+func (b *Backend) capabilitiesFor(modelID string) tukemodel.Capabilities {
 	protocol := tukemodel.ProtocolGeminiVertex
 	if b.cfg.UseDeveloperAPI {
 		protocol = tukemodel.ProtocolGeminiDeveloper
@@ -215,7 +220,7 @@ func (b *Backend) capabilitiesFor(modelID string) tukemodel.Capabilities {
 		ParallelToolCalls:    true,
 		StrictToolSchema:     tukemodel.Conditional,
 		Thinking:             tukemodel.Supported,
-		ThinkingLevels:       levels,
+		ThinkingLevels:       ThinkingLevels(modelID),
 		ThinkingReplay:       "thought_signature",
 		CacheReadUsage:       true,
 		CacheWriteUsage:      false,
