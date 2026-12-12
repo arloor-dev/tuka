@@ -12509,17 +12509,33 @@ impl TukaApp {
                                         cx.listener(|this, _, _, cx| this.pick_attachment(cx)),
                                     ),
                             )
-                            .child(Button::new("work-mode").small().secondary()
-                                .disabled(reviewing_plan)
-                                .label(if plan_prefix || reviewing_plan { "Plan" } else { "Auto" })
-                                .tooltip("切换自动执行 / 先制定方案")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let value = this.composer_input.read(cx).value();
-                                    let next = value.strip_prefix("/plan ").map(str::to_owned)
-                                        .unwrap_or_else(|| format!("/plan {value}"));
-                                    this.composer_input.update(cx, |s, cx| s.set_value(next, window, cx));
-                                    this.composer_input.focus_handle(cx).focus(window, cx);
-                                })))
+                            .child(
+                                Button::new("work-mode")
+                                    .small()
+                                    .secondary()
+                                    .disabled(reviewing_plan)
+                                    .label(if plan_prefix || reviewing_plan {
+                                        "Plan"
+                                    } else {
+                                        "Auto"
+                                    })
+                                    .tooltip("切换自动执行 / 先制定方案")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let value = this.composer_input.read(cx).value();
+                                        let draft = value.strip_prefix("/plan ");
+                                        let next = draft
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| format!("/plan {value}"));
+                                        this.composer_input.update(cx, |s, cx| {
+                                            let end = next.len();
+                                            s.set_value(next, window, cx);
+                                            s.focus(window, cx);
+                                            if draft.is_none() {
+                                                s.set_selected_range(end..end, cx);
+                                            }
+                                        });
+                                    })),
+                            )
                             .when_some(provider_selector, |row, el| row.child(el))
                             .children(chat_selectors)
                             .when_some(openai_account_switcher, |row, el| row.child(el)),

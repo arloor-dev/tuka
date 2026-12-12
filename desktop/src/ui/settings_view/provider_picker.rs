@@ -393,6 +393,28 @@ fn selected_level<'a>(
     level.filter(|level| !level.is_empty()).unwrap_or("high")
 }
 
+fn is_same_model_label(name: &str, id: &str) -> bool {
+    fn normalize(text: &str) -> impl Iterator<Item = char> + '_ {
+        text.chars()
+            .filter(|ch| !ch.is_whitespace() && !matches!(ch, '-' | '_'))
+            .flat_map(char::to_lowercase)
+    }
+    normalize(name).eq(normalize(id))
+}
+
+fn model_menu_label(model: &ProviderModel) -> String {
+    let name = model.name.trim();
+    let mut label = if name.is_empty() || is_same_model_label(name, &model.id) {
+        model.id.clone()
+    } else {
+        format!("{name} · {}", model.id)
+    };
+    if let Some(context) = model.context_label() {
+        label.push_str(&format!(" · {context}"));
+    }
+    label
+}
+
 fn infer_thinking_levels(provider: &str, model: &str) -> Vec<String> {
     let model = model.to_ascii_lowercase();
     let standard = &["low", "medium", "high"][..];
@@ -513,14 +535,7 @@ pub(super) fn render_picker<T: 'static>(
                         menu = menu.separator();
                         for m in &catalog.models {
                             let id = m.id.clone();
-                            let mut label = if m.name.is_empty() || m.name == id {
-                                id.clone()
-                            } else {
-                                format!("{} · {}", m.name, id)
-                            };
-                            if let Some(context) = m.context_label() {
-                                label.push_str(&format!(" · {context}"));
-                            }
+                            let label = model_menu_label(m);
                             let input = input.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(label)
@@ -576,15 +591,20 @@ pub(super) fn render_picker<T: 'static>(
         .chain((input.is_some() && !levels.iter().any(|level| level == "auto")).then_some("auto"))
     {
         let value = level.to_owned();
+        let active = level == selected;
+        let btn = Button::new(named_id(format!("level:{provider}:{level}")))
+            .small()
+            .label(thinking_level_label(level).to_owned())
+            .selected(active);
         row = row.child(
-            Button::new(named_id(format!("level:{provider}:{level}")))
-                .small()
-                .secondary()
-                .label(thinking_level_label(level).to_owned())
-                .selected(level == selected)
-                .on_click(
-                    cx.listener(move |this, _, _, cx| choose(this, provider, value.clone(), cx)),
-                ),
+            if active {
+                btn.primary()
+            } else {
+                btn.secondary()
+            }
+            .on_click(
+                cx.listener(move |this, _, _, cx| choose(this, provider, value.clone(), cx)),
+            ),
         );
     }
     let mut panel = v_flex().gap_1().child(row);
@@ -724,6 +744,45 @@ mod tests {
             active_model_sources(false, true)
                 .into_iter()
                 .any(|source| hidden_drafts.contains(&source))
+        );
+    }
+
+    #[test]
+    fn model_menu_label_deduplicates_case_and_separator_variants() {
+        let model = |id: &str, name: &str, context_window: u64| -> ProviderModel {
+            serde_json::from_value(json!({
+                "id": id,
+                "name": name,
+                "defaultThinking": "high",
+                "inferred": false,
+                "tokenLimits": { "contextWindow": context_window }
+            }))
+            .unwrap()
+        };
+
+        assert_eq!(
+            model_menu_label(&model("gpt-6.2-sol", "GPT-6.2-Sol", 500_000)),
+            "gpt-6.2-sol · 500K"
+        );
+        assert_eq!(
+            model_menu_label(&model("gpt-6.1-terra", "GPT-6.1 Terra", 500_000)),
+            "gpt-6.1-terra · 500K"
+        );
+        assert_eq!(
+            model_menu_label(&model("gemini-2.5-pro", "Gemini 2.5 Pro", 1_048_576)),
+            "gemini-2.5-pro · 1048K"
+        );
+        assert_eq!(
+            model_menu_label(&model("deepseek-chat", "", 0)),
+            "deepseek-chat"
+        );
+        assert_eq!(
+            model_menu_label(&model(
+                "gemini-2.5-pro-exp-03-25",
+                "Gemini 2.5 Pro Experimental",
+                1_048_576
+            )),
+            "Gemini 2.5 Pro Experimental · gemini-2.5-pro-exp-03-25 · 1048K"
         );
     }
 }
