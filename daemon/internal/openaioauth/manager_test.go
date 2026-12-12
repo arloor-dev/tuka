@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -1314,5 +1315,59 @@ func TestRefreshWaitHonorsContextCancellation(t *testing.T) {
 	close(releaseFirst)
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first refresh failed: %v", err)
+	}
+}
+
+func TestFormatOAuthExchangeErrorIncludesStatusAndProxyHint(t *testing.T) {
+	if got := formatOAuthExchangeError("换取 ChatGPT 访问令牌失败", oauthErrorResponse{}, http.StatusForbidden, errors.New("oauth token endpoint returned 403 ()")); !strings.Contains(got, "HTTP 403") || !strings.Contains(got, "代理") {
+		t.Fatalf("403 non-JSON error = %q, want HTTP 403 and proxy hint", got)
+	}
+	if got := formatOAuthExchangeError("换取 ChatGPT 访问令牌失败", oauthErrorResponse{Error: "invalid_grant", ErrorDescription: "code expired"}, http.StatusBadRequest, errors.New("400")); got != "换取 ChatGPT 访问令牌失败: code expired" {
+		t.Fatalf("OAuth JSON error = %q", got)
+	}
+	if got := formatOAuthExchangeError("换取 ChatGPT 访问令牌失败", oauthErrorResponse{}, http.StatusBadGateway, errors.New("502")); !strings.Contains(got, "HTTP 502") {
+		t.Fatalf("502 non-JSON error = %q, want HTTP 502", got)
+	}
+	if got := formatOAuthExchangeError("换取 ChatGPT 访问令牌失败", oauthErrorResponse{}, 0, context.DeadlineExceeded); !strings.Contains(got, "超时") {
+		t.Fatalf("timeout error = %q, want timeout hint", got)
+	}
+}
+
+func TestTokenExchangeForbiddenHTMLSurfacesHTTP403(t *testing.T) {
+	blockedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<html><body>Access denied</body></html>"))
+	}))
+	defer blockedSrv.Close()
+
+	mgr, err := NewManager(Config{
+		DataDir: t.TempDir(),
+		Issuer:  blockedSrv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	startRes, err := mgr.Start(context.Background())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	authURL, err := url.Parse(startRes.AuthorizeURL)
+	if err != nil {
+		t.Fatalf("parse authorize url: %v", err)
+	}
+	q := authURL.Query()
+	cbURL := q.Get("redirect_uri") + "?code=code_403&state=" + url.QueryEscape(q.Get("state")) + "&client_id=oaiapp_403"
+	cbResp, err := http.Get(cbURL)
+	if err != nil {
+		t.Fatalf("GET callback: %v", err)
+	}
+	_ = cbResp.Body.Close()
+
+	st := mgr.Status()
+	if !strings.Contains(st.LastError, "HTTP 403") {
+		t.Fatalf("Status().LastError = %q, want HTTP 403", st.LastError)
 	}
 }

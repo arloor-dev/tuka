@@ -134,6 +134,8 @@ func IsTransientShellKey(key string) bool {
 // Start begins host developer environment hydration for local (non-headless)
 // tukad runs. It is safe to call once at startup.
 func Start(ctx context.Context, logger *slog.Logger) {
+	InstallDefaultHTTPProxy()
+	EnableSystemProxyFallback()
 	startPlatform(ctx, logger)
 }
 

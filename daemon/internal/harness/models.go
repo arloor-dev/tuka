@@ -10,6 +10,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/agentapp"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hostenv"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
 	"github.com/arloor/tuka/daemon/internal/model/contextusage"
@@ -317,9 +318,11 @@ func newModelHTTPClient() (*http.Client, error) {
 		return nil, fmt.Errorf("unexpected default HTTP transport %T", http.DefaultTransport)
 	}
 	modelTransport := transport.Clone()
+	modelTransport.Proxy = hostenv.ProxyFromEnvironment
 	modelTransport.MaxIdleConns = 32
 	modelTransport.MaxIdleConnsPerHost = 16
 	modelTransport.ResponseHeaderTimeout = 2 * time.Minute
 	modelTransport.TLSHandshakeTimeout = 10 * time.Second
+	hostenv.RegisterProxyTransport(modelTransport)
 	return &http.Client{Transport: modelTransport, Timeout: 10 * time.Minute}, nil
 }

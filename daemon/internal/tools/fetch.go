@@ -19,9 +19,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/hostenv"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
-	"golang.org/x/net/http/httpproxy"
 	"google.golang.org/adk/v2/agent"
 	adktool "google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -90,9 +90,9 @@ type FetchServiceConfig struct {
 	Now             func() time.Time
 	// ProxyFunc selects the outbound proxy for each request hop; a nil result
 	// means a direct connection with the DNS-pinned dialer. The default reads
-	// HTTP_PROXY/HTTPS_PROXY/NO_PROXY from the process environment once when
-	// the service is constructed. The proxy is deployment configuration and is
-	// never accepted from the model.
+	// HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY dynamically from the process
+	// environment (with OS system proxy fallback in local desktop mode). The
+	// proxy is deployment configuration and is never accepted from the model.
 	ProxyFunc func(*url.URL) (*url.URL, error)
 }
 
@@ -170,7 +170,7 @@ func NewFetchService(cfg FetchServiceConfig) (*FetchService, error) {
 	}
 	proxyFunc := cfg.ProxyFunc
 	if proxyFunc == nil {
-		proxyFunc = httpproxy.FromEnvironment().ProxyFunc()
+		proxyFunc = hostenv.ProxyURL
 	}
 	cacheCapacity := cfg.CacheCapacity
 	if cacheCapacity == 0 {

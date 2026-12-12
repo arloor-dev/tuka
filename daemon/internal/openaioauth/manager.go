@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/hostenv"
 	"github.com/google/uuid"
 )
 
@@ -220,7 +221,14 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		var transport http.RoundTripper
+		if defaultTr, ok := http.DefaultTransport.(*http.Transport); ok && defaultTr != nil {
+			cloned := defaultTr.Clone()
+			cloned.Proxy = hostenv.ProxyFromEnvironment
+			hostenv.RegisterProxyTransport(cloned)
+			transport = cloned
+		}
+		client = &http.Client{Transport: transport, Timeout: 30 * time.Second}
 	} else {
 		copied := *client
 		client = &copied
@@ -1025,8 +1033,15 @@ func (m *Manager) refreshAccountLocked(ctx context.Context, accountID, rejectedT
 
 	tok, oauthErr, statusCode, err := m.exchangeToken(refreshCtx, doc.TokenEndpoint, form, true)
 	if err != nil {
+		m.logger.Warn("openai oauth token refresh failed",
+			"account_id", targetID,
+			"endpoint", doc.TokenEndpoint,
+			"status_code", statusCode,
+			"oauth_error", strings.TrimSpace(oauthErr.Error),
+			"error", err,
+		)
 		if isTerminalRefreshError(oauthErr, statusCode) {
-			msg := formatOAuthError("刷新授权失败，请重新登录 ChatGPT", oauthErr)
+			msg := formatOAuthExchangeError("刷新授权失败，请重新登录 ChatGPT", oauthErr, statusCode, err)
 			updatedByReauth, currentToken, usable := m.markAccountReauthRequired(targetID, msg, expectedVersion, true, background)
 			if updatedByReauth {
 				if background {
@@ -1244,9 +1259,15 @@ func (m *Manager) handleCallback(flow *pendingFlow, w http.ResponseWriter, r *ht
 	form.Set("code_verifier", flow.verifier)
 	form.Set("resource", m.cfg.Resource)
 
-	tok, oauthErr, _, err := m.exchangeToken(exchangeCtx, doc.TokenEndpoint, form, false)
+	tok, oauthErr, statusCode, err := m.exchangeToken(exchangeCtx, doc.TokenEndpoint, form, false)
 	if err != nil {
-		msg := formatOAuthError("换取 ChatGPT 访问令牌失败", oauthErr)
+		m.logger.Warn("openai oauth token exchange failed",
+			"endpoint", doc.TokenEndpoint,
+			"status_code", statusCode,
+			"oauth_error", strings.TrimSpace(oauthErr.Error),
+			"error", err,
+		)
+		msg := formatOAuthExchangeError("换取 ChatGPT 访问令牌失败", oauthErr, statusCode, err)
 		m.recordFailure(msg)
 		writeCallbackHTML(w, http.StatusOK, false, msg+"。请关闭此页面并返回 Tuka 重试。")
 		return
@@ -1669,15 +1690,31 @@ func isTerminalRefreshError(oerr oauthErrorResponse, statusCode int) bool {
 	return statusCode == http.StatusUnauthorized
 }
 
-func formatOAuthError(prefix string, oerr oauthErrorResponse) string {
+func formatOAuthExchangeError(prefix string, oerr oauthErrorResponse, statusCode int, err error) string {
 	detail := strings.TrimSpace(oerr.ErrorDescription)
 	if detail == "" {
 		detail = strings.TrimSpace(oerr.Error)
 	}
-	if detail == "" {
-		return prefix
+	if detail != "" {
+		return prefix + ": " + detail
 	}
-	return prefix + ": " + detail
+	if statusCode == http.StatusForbidden {
+		return prefix + "（HTTP 403，请检查本机网络或代理设置）"
+	}
+	if statusCode > 0 {
+		return fmt.Sprintf("%s（HTTP %d）", prefix, statusCode)
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return prefix + "（请求超时，请检查本机网络或代理设置）"
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return prefix + "（网络超时，请检查本机网络或代理设置）"
+		}
+		return prefix + "（网络请求失败，请检查本机网络或代理设置）"
+	}
+	return prefix
 }
 
 func writeCallbackHTML(w http.ResponseWriter, statusCode int, success bool, message string) {

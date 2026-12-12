@@ -128,6 +128,11 @@ func main() {
 		}()
 	}
 
+	// Replace Go's one-shot http.ProxyFromEnvironment before any outbound HTTP
+	// request runs so asynchronously hydrated shell/registry proxy env vars and
+	// local OS system proxy settings take effect immediately.
+	hostenv.InstallDefaultHTTPProxy()
+
 	cfg, fileCfg, err := loadConfig(opts, os.Getenv, logger)
 	if err != nil {
 		logger.Error("load tukad configuration failed", "error", err)

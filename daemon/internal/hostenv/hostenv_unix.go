@@ -240,6 +240,7 @@ func existingUnixFallbackDirs(goos, home string) []string {
 
 func applyCapturedUnixEnv(initialPath string, captured map[string]string) int {
 	applied := 0
+	proxyUpdated := false
 	if capturedPath := strings.TrimSpace(captured["PATH"]); capturedPath != "" {
 		fallback := []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
 		merged := MergePath(runtime.GOOS, initialPath, capturedPath, fallback)
@@ -258,7 +259,13 @@ func applyCapturedUnixEnv(initialPath string, captured map[string]string) int {
 		}
 		if err := os.Setenv(k, v); err == nil {
 			applied++
+			if isProxyEnvKey(k) {
+				proxyUpdated = true
+			}
 		}
+	}
+	if proxyUpdated {
+		notifyProxyEnvChanged()
 	}
 	return applied
 }

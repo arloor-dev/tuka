@@ -355,6 +355,40 @@ const LINK_DARK: u32 = 0xbcaeff;
 const LINK_DARK_HOVER: u32 = 0xd3cbff;
 const LINK_DARK_ACTIVE: u32 = 0xa898ff;
 
+// Semantic warning (warm amber) and info (sky) palettes calibrated to maintain
+// WCAG AA contrast (>= 4.5:1) on both light (#ffffff / #f3f2ee) and dark
+// (#17181c / #1e2026 / #111215) surfaces, replacing gpui-component's low-contrast
+// default light yellow-500 (#eab308) and cyan-500 (#06b6d4).
+const WARNING_LIGHT: u32 = 0xad4e08;
+const WARNING_LIGHT_HOVER: u32 = 0x92400e;
+const WARNING_LIGHT_ACTIVE: u32 = 0x78350f;
+const WARNING_DARK: u32 = 0xfbbf24;
+const WARNING_DARK_HOVER: u32 = 0xfcd34d;
+const WARNING_DARK_ACTIVE: u32 = 0xf59e0b;
+
+const INFO_LIGHT: u32 = 0x0369a1;
+const INFO_LIGHT_HOVER: u32 = 0x075985;
+const INFO_LIGHT_ACTIVE: u32 = 0x0c4a6e;
+const INFO_DARK: u32 = 0x38bdf8;
+const INFO_DARK_HOVER: u32 = 0x7dd3fc;
+const INFO_DARK_ACTIVE: u32 = 0x0ea5e9;
+
+// Dedicated sidebar source-badge palettes (scheduled task & Feishu) with crisp
+// borders and strong foreground contrast against both active card and sidebar fills.
+const SCHEDULE_BADGE_LIGHT_BG: u32 = 0xfdebc4;
+const SCHEDULE_BADGE_LIGHT_BORDER: u32 = 0xd99b38;
+const SCHEDULE_BADGE_LIGHT_FG: u32 = 0x8f3f09;
+const SCHEDULE_BADGE_DARK_BG: u32 = 0x3b2a10;
+const SCHEDULE_BADGE_DARK_BORDER: u32 = 0x8c6320;
+const SCHEDULE_BADGE_DARK_FG: u32 = 0xfcd34d;
+
+const FEISHU_BADGE_LIGHT_BG: u32 = 0xe0f2fe;
+const FEISHU_BADGE_LIGHT_BORDER: u32 = 0x6dbce6;
+const FEISHU_BADGE_LIGHT_FG: u32 = 0x0369a1;
+const FEISHU_BADGE_DARK_BG: u32 = 0x122d42;
+const FEISHU_BADGE_DARK_BORDER: u32 = 0x2a6691;
+const FEISHU_BADGE_DARK_FG: u32 = 0x7dd3fc;
+
 pub fn apply(
     mode: ThemeMode,
     ui_scale_pct: u16,
@@ -408,6 +442,14 @@ pub fn apply(
         c.link = color(LINK_LIGHT, LINK_DARK);
         c.link_hover = color(LINK_LIGHT_HOVER, LINK_DARK_HOVER);
         c.link_active = color(LINK_LIGHT_ACTIVE, LINK_DARK_ACTIVE);
+        c.warning = color(WARNING_LIGHT, WARNING_DARK);
+        c.warning_hover = color(WARNING_LIGHT_HOVER, WARNING_DARK_HOVER);
+        c.warning_active = color(WARNING_LIGHT_ACTIVE, WARNING_DARK_ACTIVE);
+        c.warning_foreground = color(0xffffff, 0x111214);
+        c.info = color(INFO_LIGHT, INFO_DARK);
+        c.info_hover = color(INFO_LIGHT_HOVER, INFO_DARK_HOVER);
+        c.info_active = color(INFO_LIGHT_ACTIVE, INFO_DARK_ACTIVE);
+        c.info_foreground = color(0xffffff, 0x111214);
         c.secondary = color(0xf5f4f0, 0x22242c);
         c.secondary_foreground = c.foreground;
         c.secondary_hover = color(0xebe9e2, 0x2b2e38);
@@ -474,6 +516,48 @@ pub fn inline_code_bg(is_dark: bool) -> Hsla {
 /// Subtle elevated badge fill for micro tags and metadata chips inside cards.
 pub fn subtle_pill_bg(is_dark: bool) -> Hsla {
     rgb(if is_dark { 0x242731 } else { 0xf4f2ec }).into()
+}
+
+/// High-contrast surface, border, and foreground colors for compact icon badges.
+#[derive(Clone, Copy, Debug)]
+pub struct BadgeColors {
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub fg: Hsla,
+}
+
+/// Sidebar badge palette for scheduled-task sessions (`source == "schedule"`).
+pub fn schedule_badge_colors(is_dark: bool) -> BadgeColors {
+    if is_dark {
+        BadgeColors {
+            bg: rgb(SCHEDULE_BADGE_DARK_BG).into(),
+            border: rgb(SCHEDULE_BADGE_DARK_BORDER).into(),
+            fg: rgb(SCHEDULE_BADGE_DARK_FG).into(),
+        }
+    } else {
+        BadgeColors {
+            bg: rgb(SCHEDULE_BADGE_LIGHT_BG).into(),
+            border: rgb(SCHEDULE_BADGE_LIGHT_BORDER).into(),
+            fg: rgb(SCHEDULE_BADGE_LIGHT_FG).into(),
+        }
+    }
+}
+
+/// Sidebar badge palette for Feishu-origin sessions (`source == "feishu"`).
+pub fn feishu_badge_colors(is_dark: bool) -> BadgeColors {
+    if is_dark {
+        BadgeColors {
+            bg: rgb(FEISHU_BADGE_DARK_BG).into(),
+            border: rgb(FEISHU_BADGE_DARK_BORDER).into(),
+            fg: rgb(FEISHU_BADGE_DARK_FG).into(),
+        }
+    } else {
+        BadgeColors {
+            bg: rgb(FEISHU_BADGE_LIGHT_BG).into(),
+            border: rgb(FEISHU_BADGE_LIGHT_BORDER).into(),
+            fg: rgb(FEISHU_BADGE_LIGHT_FG).into(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -708,5 +792,126 @@ mod tests {
         // like plain body text. Keep a visible difference from the prose color.
         assert!(contrast_ratio(LINK_LIGHT, 0x1b1a17) >= 1.5);
         assert!(contrast_ratio(LINK_DARK, 0xeeeff3) >= 1.5);
+    }
+
+    #[test]
+    fn semantic_and_source_badge_palettes_meet_contrast_in_both_modes() {
+        fn contrast_ratio(a: u32, b: u32) -> f32 {
+            fn channel(value: u32) -> f32 {
+                let srgb = value as f32 / 255.0;
+                if srgb <= 0.04045 {
+                    srgb / 12.92
+                } else {
+                    ((srgb + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            let luminance = |color: u32| {
+                0.2126 * channel((color >> 16) & 0xff)
+                    + 0.7152 * channel((color >> 8) & 0xff)
+                    + 0.0722 * channel(color & 0xff)
+            };
+            let (l1, l2) = (luminance(a), luminance(b));
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        // Semantic warning/info tokens must meet WCAG AA text contrast on both
+        // active card (`popover`) and `sidebar` surfaces in light and dark mode.
+        for (fg, bg, label) in [
+            (WARNING_LIGHT, 0xffffff, "light warning on popover"),
+            (WARNING_LIGHT, 0xf3f2ee, "light warning on sidebar"),
+            (WARNING_DARK, 0x1e2026, "dark warning on popover"),
+            (WARNING_DARK, 0x111215, "dark warning on sidebar"),
+            (INFO_LIGHT, 0xffffff, "light info on popover"),
+            (INFO_LIGHT, 0xf3f2ee, "light info on sidebar"),
+            (INFO_DARK, 0x1e2026, "dark info on popover"),
+            (INFO_DARK, 0x111215, "dark info on sidebar"),
+        ] {
+            assert!(
+                contrast_ratio(fg, bg) >= 4.5,
+                "{label} contrast too low: {:.2}",
+                contrast_ratio(fg, bg)
+            );
+        }
+
+        // Source badges (scheduled task & Feishu) must keep crisp icon readability
+        // on their badge fills and clear border separation on active/inactive rows.
+        for (fg, bg, min_ratio, label) in [
+            (
+                SCHEDULE_BADGE_LIGHT_FG,
+                SCHEDULE_BADGE_LIGHT_BG,
+                5.5,
+                "light schedule badge icon",
+            ),
+            (
+                SCHEDULE_BADGE_DARK_FG,
+                SCHEDULE_BADGE_DARK_BG,
+                7.0,
+                "dark schedule badge icon",
+            ),
+            (
+                FEISHU_BADGE_LIGHT_FG,
+                FEISHU_BADGE_LIGHT_BG,
+                4.5,
+                "light feishu badge icon",
+            ),
+            (
+                FEISHU_BADGE_DARK_FG,
+                FEISHU_BADGE_DARK_BG,
+                7.0,
+                "dark feishu badge icon",
+            ),
+        ] {
+            assert!(
+                contrast_ratio(fg, bg) >= min_ratio,
+                "{label} contrast too low: {:.2}",
+                contrast_ratio(fg, bg)
+            );
+        }
+
+        for (border, surface, min_ratio, label) in [
+            (
+                SCHEDULE_BADGE_LIGHT_BORDER,
+                0xffffff,
+                2.0,
+                "light schedule border vs white card",
+            ),
+            (
+                SCHEDULE_BADGE_LIGHT_BORDER,
+                0xf3f2ee,
+                2.0,
+                "light schedule border vs sidebar",
+            ),
+            (
+                SCHEDULE_BADGE_DARK_BORDER,
+                0x1e2026,
+                2.5,
+                "dark schedule border vs dark card",
+            ),
+            (
+                SCHEDULE_BADGE_DARK_BORDER,
+                0x111215,
+                3.0,
+                "dark schedule border vs dark sidebar",
+            ),
+            (
+                FEISHU_BADGE_LIGHT_BORDER,
+                0xffffff,
+                1.8,
+                "light feishu border vs white card",
+            ),
+            (
+                FEISHU_BADGE_DARK_BORDER,
+                0x1e2026,
+                2.2,
+                "dark feishu border vs dark card",
+            ),
+        ] {
+            assert!(
+                contrast_ratio(border, surface) >= min_ratio,
+                "{label} contrast too low: {:.2}",
+                contrast_ratio(border, surface)
+            );
+        }
     }
 }

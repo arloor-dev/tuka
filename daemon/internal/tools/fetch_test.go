@@ -409,6 +409,41 @@ func TestFetchFollowsEnvironmentProxy(t *testing.T) {
 	}
 }
 
+func TestFetchFollowsLateHydratedEnvironmentProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("all_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	resolver := &fakeDNSResolver{answers: map[string][]netip.Addr{"public.example": {testPublicIP}}}
+	// Construct the service BEFORE proxy env vars exist (mirrors async hostenv hydration).
+	service, err := NewFetchService(FetchServiceConfig{Resolver: resolver, DisableCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var proxyRequests int
+	proxy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		proxyRequests++
+		writer.Header().Set("Content-Type", "text/plain")
+		_, _ = writer.Write([]byte("late-proxied"))
+	}))
+	defer proxy.Close()
+
+	t.Setenv("http_proxy", proxy.URL)
+	output, err := service.Fetch(context.Background(), WebFetchInput{URL: "http://public.example/"})
+	if err != nil {
+		t.Fatalf("Fetch after late proxy env hydration: %v", err)
+	}
+	if output.Content != "late-proxied" || proxyRequests != 1 {
+		t.Fatalf("output = %#v, proxyRequests = %d", output, proxyRequests)
+	}
+}
+
 func TestFetchHTTPSViaProxyIssuesConnect(t *testing.T) {
 	connectHost := ""
 	proxy := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

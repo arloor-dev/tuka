@@ -80,6 +80,7 @@ func refreshWindowsRegistryEnvSnapshot() ([]string, map[string]string) {
 	windowsLiveMu.Unlock()
 
 	merged, applied, nextReg := MergeWindowsRegistryEnv(os.Environ(), machineVars, userVars, prevReg)
+	proxyUpdated := false
 	for k, v := range applied {
 		if strings.EqualFold(k, "PATH") {
 			if current := os.Getenv("PATH"); current != v {
@@ -88,6 +89,12 @@ func refreshWindowsRegistryEnvSnapshot() ([]string, map[string]string) {
 			continue
 		}
 		_ = os.Setenv(k, v)
+		if isProxyEnvKey(k) {
+			proxyUpdated = true
+		}
+	}
+	if proxyUpdated {
+		notifyProxyEnvChanged()
 	}
 
 	windowsLiveMu.Lock()

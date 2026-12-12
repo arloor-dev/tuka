@@ -10226,6 +10226,11 @@ impl TukaApp {
                 } else {
                     "定时任务"
                 };
+                let badge_colors = if is_feishu {
+                    crate::ui::theme::feishu_badge_colors(is_dark)
+                } else {
+                    crate::ui::theme::schedule_badge_colors(is_dark)
+                };
                 title_row = title_row.child(
                     h_flex()
                         .id(named_id(format!("sess-src:{row_id_prefix}:{}", item.id)))
@@ -10235,16 +10240,14 @@ impl TukaApp {
                         .justify_center()
                         .items_center()
                         .rounded(px(5.))
-                        .bg(if is_feishu {
-                            theme.info.opacity(if is_dark { 0.18 } else { 0.11 })
-                        } else {
-                            theme.warning.opacity(if is_dark { 0.18 } else { 0.12 })
-                        })
+                        .border_1()
+                        .border_color(badge_colors.border)
+                        .bg(badge_colors.bg)
                         .aria_label(b)
                         .child(
                             Icon::new(badge_icon)
-                                .size(px(10.5))
-                                .text_color(if is_feishu { theme.info } else { theme.warning }),
+                                .size(px(11.5))
+                                .text_color(badge_colors.fg),
                         ),
                 );
             }
