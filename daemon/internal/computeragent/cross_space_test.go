@@ -47,7 +47,7 @@ func TestPlatformPromptContracts(t *testing.T) {
 		}
 	}
 	for _, prompt := range []string{macInstruction, computerSubagentInstruction} {
-		for _, forbidden := range []string{"--mode background", "--mode activate", "--mode auto", "绝不抢焦点", "严禁激活"} {
+		for _, forbidden := range []string{"--mode background", "--mode activate", "--mode auto", "绝不抢焦点", "严禁激活", "只读不写"} {
 			if strings.Contains(prompt, forbidden) {
 				t.Errorf("prompt must not contain %q", forbidden)
 			}
