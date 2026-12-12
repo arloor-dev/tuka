@@ -122,11 +122,51 @@ import Testing
     #expect(BackgroundPolicy.processStartMicros(-1) == nil)
 }
 
-@Test func keyboardCannotActivateInBackgroundMode() async {
-    for key in [true, false] {
-        await #expect(throws: BackgroundPolicy.denied) {
-            _ = try await Engine.keyboard(selector: WindowSelector(windowId: 0), value: "a", key: key,
-                                          options: ActionOptions(mode: .background))
-        }
-    }
+@Test func activationPolicyAllowsFocusedWindowEvenWhenHostDisablesFocusSwitching() {
+    #expect(BackgroundPolicy.canActivate(isTargetFocused: false, allowFocus: true, axOnly: false))
+    #expect(!BackgroundPolicy.canActivate(isTargetFocused: false, allowFocus: false, axOnly: false))
+    #expect(BackgroundPolicy.canActivate(isTargetFocused: true, allowFocus: false, axOnly: false))
+    #expect(!BackgroundPolicy.canActivate(isTargetFocused: true, allowFocus: true, axOnly: true))
+}
+
+@Test func windowIdentityAllowsUnbundledBinariesAndTitleOrFrontmostChanges() {
+    #expect(BackgroundTarget.sameBundle(nil, ""))
+    #expect(BackgroundTarget.sameBundle("com.arloor.tuka", "com.arloor.tuka"))
+    #expect(!BackgroundTarget.sameBundle("com.other.app", "com.arloor.tuka"))
+    let before = WindowInfo(
+        windowId: 22534, pid: 19331, appName: "tuka-desktop", bundleId: "", title: "Old Title",
+        bounds: RectDTO(x: 100, y: 100, w: 1200, h: 800), isOnScreen: true, isFrontmost: false
+    )
+    var after = before
+    after.title = "New Title"
+    after.isFrontmost = true
+    #expect(BackgroundTarget.sameWindowIdentity(before, after))
+    var resized = before
+    resized.bounds.w = 1201
+    #expect(!BackgroundTarget.sameWindowIdentity(before, resized))
+}
+
+@Test func refIdentityToleratesVolatileDescriptionWhenTitleMatches() {
+    let node = AxNode(
+        ref: "@e15", role: "AXGroup", title: "UI样本 · 任务执行",
+        description: "模型：mock，默认工作区，55m", frame: RectDTO(x: 10, y: 20, w: 200, h: 40), axPath: [0, 2]
+    )
+    #expect(Accessibility.matchesRefIdentity(
+        node: node,
+        liveTitle: "UI样本 · 任务执行",
+        liveDescription: "模型：mock，默认工作区，56m",
+        liveValue: nil
+    ))
+    #expect(!Accessibility.matchesRefIdentity(
+        node: node,
+        liveTitle: "UI样本 · 方案审阅",
+        liveDescription: "模型：mock，默认工作区，55m",
+        liveValue: nil
+    ))
+    let untitled = AxNode(
+        ref: "@e2", role: "AXButton", description: "关闭",
+        frame: RectDTO(x: 10, y: 20, w: 20, h: 20), axPath: [0, 1]
+    )
+    #expect(Accessibility.matchesRefIdentity(node: untitled, liveTitle: nil, liveDescription: "关闭", liveValue: nil))
+    #expect(!Accessibility.matchesRefIdentity(node: untitled, liveTitle: nil, liveDescription: "打开", liveValue: nil))
 }

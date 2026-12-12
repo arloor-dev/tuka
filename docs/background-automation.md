@@ -4,17 +4,16 @@
 
 ```mermaid
 flowchart TD
-  A[computer_agent] --> B[tukad: 串行、命令白名单、写前核验 background-first-v4]
-  B --> C[mac-ctl CLI]
+  A[computer_agent] --> B[tukad: 串行、命令白名单、写前核验 background-first-v5、透传宿主 TUKA_COMPUTER_ALLOW_FOCUS]
+  B --> C[mac-ctl CLI（零 mode 参数）]
   C --> E[Swift Engine]
   M[原生 MCP] --> E
   E --> R[只读: AX 快照 / ScreenCaptureKit]
   E --> W[写入: BackgroundTarget 校验窗口、快照、进程和隔离状态]
-  W -->|auto / background| X[AX 引用或坐标匹配]
-  X -->|尚未写入且不支持| P[按动作判定 PID 资格并预构造完整事件]
-  P -->|无可用路径且 auto| F[临时激活、核对焦点、操作、尝试恢复]
-  P -->|无可用路径且 background| S[停止]
-  W -->|显式 activate| F
+  W --> X[AX 引用或坐标匹配]
+  X -->|尚未写入且不支持| P[目标已在前台直接操作；后台则尝试 PID 预构造事件]
+  P -->|无可用路径且宿主允许切前台| F[临时激活、核对焦点、操作、尝试恢复]
+  P -->|无可用路径且宿主禁止切前台| S[返回 background_requires_activation 停止]
   X -->|已执行| V[只读核验效果，不自动重放]
   P -->|postToPid| V
   F --> V
@@ -28,7 +27,7 @@ flowchart TD
 | 填充 / 键盘 | `fill` 优先 AX 写值；`key`、`type` 仅前台 | AX 回读文本；前台操作须核对实际界面 |
 
 - [Engine.swift](../computer-use/macos/Sources/MacCtlCore/Engine.swift) 决定路由；[Accessibility.swift](../computer-use/macos/Sources/MacCtlCore/Accessibility.swift) 复核引用，坐标匹配不做全局命中测试。并列分支、失效引用、已知禁用或敏感控件不是降级信号。`TUKA_MAC_AX_GRANTS` 显式设置时保留原有仅可验证 AX 的限制，详见[运行时规则](automation.md)。
-- [EventInjector.swift](../computer-use/macos/Sources/MacCtlCore/EventInjector.swift) 共享窗口路由，绑定全局点、翻转后的窗口局部点和窗口 ID。每对按下/释放前检查隔离，逐事件复核进程启动时间；双击使用 clickState 1、2，不移动真实鼠标预热。`ok [pid_event]` 不代表业务成功。`AXPress` 返回 `cannotComplete` 也可能已执行，绝不因此自动再点击。`background` 禁止主动激活，不能保证目标应用不自行激活。
+- [EventInjector.swift](../computer-use/macos/Sources/MacCtlCore/EventInjector.swift) 共享窗口路由，绑定全局点、翻转后的窗口局部点和窗口 ID。每对按下/释放前检查隔离，逐事件复核进程启动时间；双击使用 clickState 1、2，不移动真实鼠标预热。`ok [pid_event]` 不代表业务成功。`AXPress` 返回 `cannotComplete` 也可能已执行，绝不因此自动再点击。宿主通过 `TUKA_COMPUTER_ALLOW_FOCUS=false` 禁止把非前台窗口切到前台（目标已在前台时允许直接操作，不触发切换），不能保证目标应用不自行激活。
 - [点击矩阵](../computer-use/macos/Tests/Integration/ScrollMatrix/README.md) 中 PID 单击 4/16（仅 GPUI）、双击和右键各 16/16。结果只描述夹具，不用于推断任意应用的能力。Bundle ID 仍用于身份核验、敏感应用拦截和可选的 AX 限制。派发后画面不变不足以判定未生效，不能自动补点。虚拟屏和 Electron CDP 不是运行时兜底。
 
 ---

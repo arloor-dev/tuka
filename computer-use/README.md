@@ -40,9 +40,9 @@ Like `mac-ctl`, `win-ctl` returns compact agent output with `wid=` window IDs an
 
 Designed for **Antigravity**, **Tuka**, **Codex**, **Claude Code**, and any local coding agent that needs to inspect, screenshot, and interact with macOS desktop applications **without stealing foreground focus whenever possible**.
 
-## macOS background-first mode
+## macOS automatic routing
 
-Snapshot the explicit window before each write. `auto` prefers AX, then eligible PID clicks and scrolling, then temporary foreground activation only when necessary (may change Spaces; focus restoration is best effort). A coordinate single click first resolves a unique AX branch. If AX cannot act, try a single PID click without a bundle allowlist. Some apps ignore it. Explicit right or double clicks can also use PID. Never substitute double for single. Verify ordinary AXPress and PID clicks via the resulting UI; do not replay. `key` and `type` require foreground. Use `--mode background` to prohibit activation. For scrolling, `pid_event` means dispatched only: wait and verify the pane before using `--mode activate` for a confirmed no-op away from a boundary. Never replay uncertain actions. Setting `TUKA_MAC_AX_GRANTS` restricts writes to listed AX `bundleID:action` pairs (empty means read-only).
+Snapshot the explicit window before each write. Routing is automatic with zero `--mode` flags: AX first, then eligible PID clicks and scrolling (or direct foreground click when the target window is already focused), and temporary foreground activation last when permitted by host policy (`TUKA_COMPUTER_ALLOW_FOCUS`, default `true`). A coordinate single click first resolves a unique AX branch. Explicit right or double clicks can also use PID. Never substitute double for single. Verify ordinary AXPress and PID clicks via the resulting UI; never replay uncertain actions. Setting `TUKA_MAC_AX_GRANTS` restricts writes to listed AX `bundleID:action` pairs (empty means read-only).
 
 ## Requirements
 
@@ -85,9 +85,9 @@ MAC_CTL="/Applications/Tuka.app/Contents/Helpers/mac-ctl"
 "$MAC_CTL" screenshot --window <WID> -o /tmp/win.png --annotate
 "$MAC_CTL" screenshot --window <WID> -o /tmp/win.png --grid
 
-# Request background-only click & fill
-"$MAC_CTL" click --mode background --window <WID> @e6 --wait-ms 200 --screenshot /tmp/after.png
-"$MAC_CTL" fill --mode background --window <WID> @e3 "hello world"
+# Click & fill (automatic routing; host controls focus via TUKA_COMPUTER_ALLOW_FOCUS)
+"$MAC_CTL" click --window <WID> @e6 --wait-ms 200 --screenshot /tmp/after.png
+"$MAC_CTL" fill --window <WID> @e3 "hello world"
 
 "$MAC_CTL" scroll --window <WID> 500 300 --direction down --amount 120
 ```

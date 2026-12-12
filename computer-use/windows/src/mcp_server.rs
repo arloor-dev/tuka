@@ -1,6 +1,6 @@
 use crate::engine;
 use crate::models::{
-    ActionOptions, CtlError, RequestedMode, ScrollInput, SnapshotFormatOptions, WindowSelector,
+    ActionOptions, CtlError, ScrollInput, SnapshotFormatOptions, WindowSelector,
     sort_json_value,
 };
 use crate::output_formatter;
@@ -27,11 +27,11 @@ pub fn run_stdio_loop() {
     }
 }
 
-const SERVER_INSTRUCTIONS: &str = "Background-first Windows desktop controller. Tool results use compact text.\n\
+const SERVER_INSTRUCTIONS: &str = "Background-first Windows desktop controller with automatic routing. Tool results use compact text.\n\
 1. Use `win_snapshot` to inspect UI Automation `@eN` controls before calling `win_click` or `win_fill` by ref. Use `interactiveOnly` or `query` to narrow the output, `withBounds` for logical coordinates, and `diff` to compare with the cached snapshot.\n\
-2. Omit `mode` for background-first input. Plain clicks try L1 UIA press by ref or L1.5 UIA hit-testing by coordinates, then fall back to L2 `PostMessageW`. Use `mode: background` to bypass UIA Invoke and other press patterns while allowing verified selection. Scrolling and typing default to L2.\n\
-3. Snapshot and screenshot are read-only and can target hidden, minimized, offscreen, and other-desktop windows without changing focus. Use `win_show` before input to hidden, tray, minimized, or same-desktop offscreen windows, even in activate mode.\n\
-4. For an other-desktop interaction, call `win_show` with `restoreFocus: false`, keep `previousPid`, and pass it to `win_restore_focus` after the interaction. Explicit activate mode can cross desktops for a single action and restore focus by default. Auto/background reject other-desktop input. For a visible window on the current desktop, use activate mode only after verifying background delivery was ineffective. Run focus-changing calls serially.";
+2. Routing is automatic (no `mode` parameter). Plain clicks try L1 UIA press by ref or L1.5 UIA hit-testing by coordinates, then fall back to L2 `PostMessageW`. Scrolling and typing default to L2. Focus switching is controlled by host policy (`TUKA_COMPUTER_ALLOW_FOCUS`).\n\
+3. Snapshot and screenshot are read-only and can target hidden, minimized, offscreen, and other-desktop windows without changing focus. Use `win_show` before input to hidden, tray, minimized, or same-desktop offscreen windows.\n\
+4. For an other-desktop interaction, call `win_show` with `restoreFocus: false`, keep `previousPid`, and pass it to `win_restore_focus` after the interaction. Run focus-changing calls serially.";
 
 pub fn handle_line(line: &str) -> Option<String> {
     let req: Value = match serde_json::from_str(line) {
@@ -208,7 +208,7 @@ fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, Dispatc
         }
         "win_click" => {
             let sel = parse_selector(args);
-            let opts = parse_action_options(args);
+            let opts = parse_action_options(args)?;
             let right_button = arg_bool(args, "rightButton").unwrap_or(false);
             let double_click = arg_bool(args, "doubleClick").unwrap_or(false);
             let res = if let Some(node_ref) = arg_str(args, "ref") {
@@ -226,7 +226,7 @@ fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, Dispatc
         }
         "win_fill" => {
             let sel = parse_selector(args);
-            let opts = parse_action_options(args);
+            let opts = parse_action_options(args)?;
             let node_ref = arg_str(args, "ref").ok_or_else(|| {
                 CtlError::new("invalid_argument", "win_fill 需要传入 ref 参数。")
             })?;
@@ -238,7 +238,7 @@ fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, Dispatc
         }
         "win_key" => {
             let sel = parse_selector(args);
-            let opts = parse_action_options(args);
+            let opts = parse_action_options(args)?;
             let combo = arg_str(args, "combo").ok_or_else(|| {
                 CtlError::new("invalid_argument", "win_key 需要传入 combo 参数。")
             })?;
@@ -247,7 +247,7 @@ fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, Dispatc
         }
         "win_type" => {
             let sel = parse_selector(args);
-            let opts = parse_action_options(args);
+            let opts = parse_action_options(args)?;
             let text = arg_str(args, "text").ok_or_else(|| {
                 CtlError::new("invalid_argument", "win_type 需要传入 text 参数。")
             })?;
@@ -256,7 +256,7 @@ fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, Dispatc
         }
         "win_scroll" => {
             let sel = parse_selector(args);
-            let opts = parse_action_options(args);
+            let opts = parse_action_options(args)?;
             let rx = arg_f64(args, "rx").ok_or_else(|| {
                 CtlError::new("invalid_argument", "win_scroll 需要传入 rx 参数。")
             })?;
@@ -297,18 +297,24 @@ fn parse_selector(args: &Map<String, Value>) -> WindowSelector {
     }
 }
 
-fn parse_action_options(args: &Map<String, Value>) -> ActionOptions {
-    let mut opts = ActionOptions::default();
-    if let Some(m) = arg_str(args, "mode") {
-        opts.mode = RequestedMode::parse(&m);
+fn parse_action_options(args: &Map<String, Value>) -> Result<ActionOptions, CtlError> {
+    if args.contains_key("mode")
+        || args.contains_key("background")
+        || args.contains_key("activate")
+    {
+        return Err(CtlError::new(
+            "invalid_argument",
+            "已移除 mode 参数，控制器自动路由并由宿主控制焦点策略。",
+        ));
     }
+    let mut opts = ActionOptions::default();
     if let Some(rf) = arg_bool(args, "restoreFocus") {
         opts.restore_focus = rf;
     }
     if let Some(allow) = arg_bool(args, "allowSensitive") {
         opts.allow_sensitive = allow;
     }
-    opts
+    Ok(opts)
 }
 
 fn arg_str(args: &Map<String, Value>, key: &str) -> Option<String> {
@@ -371,14 +377,9 @@ fn merge_props(extra: Value) -> Value {
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    let mode_schema = json!({
-        "type": "string",
-        "enum": ["auto", "background", "activate"],
-        "description": "Execution tier. Omit for 'auto', which keeps clicks, scrolling and typing in the background. 'background' also keeps modifier key combos in the background. 'activate' temporarily brings the window to the foreground and restores focus by default."
-    });
     let restore_schema = json!({
         "type": "boolean",
-        "description": "Restore previous foreground window after temporary activation (default true; only relevant when mode='activate' or modifier key combos)."
+        "description": "Restore previous foreground window after temporary activation (default true; only relevant for modifier key combos)."
     });
 
     vec![
@@ -448,14 +449,13 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "win_click",
-            "description": "Click by @eN ref from win_snapshot or by relative logical coordinates (rx, ry). For plain clicks, 'auto' tries L1 UIA press by ref or L1.5 UIA hit-testing by coordinates, then L2 background PostMessageW. 'background' bypasses UIA Invoke and other press patterns, tries verified selection, then falls back to L2. Right and double clicks go straight to L2 in both modes. 'activate' uses L3 SendInput with temporary foreground activation.",
+            "description": "Click by @eN ref from win_snapshot or by relative logical coordinates (rx, ry). Plain clicks try L1 UIA press by ref or L1.5 UIA hit-testing by coordinates, then fall back to L2 background PostMessageW. Right and double clicks go straight to L2.",
             "inputSchema": {
                 "type": "object",
                 "properties": merge_props(json!({
                     "ref": { "type": "string", "description": "Element reference like '@e1' from win_snapshot (preferred)." },
                     "rx": { "type": "number", "description": "Relative X coordinate in logical pixels from window top-left." },
                     "ry": { "type": "number", "description": "Relative Y coordinate in logical pixels from window top-left." },
-                    "mode": mode_schema,
                     "restoreFocus": restore_schema,
                     "doubleClick": { "type": "boolean" },
                     "rightButton": { "type": "boolean" }
@@ -464,47 +464,44 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "win_fill",
-            "description": "Fill text into a control in the background by @eN ref (L1 UIA ValuePattern, falling back to L2 background click+WM_CHAR without stealing focus).",
+            "description": "Fill text into a control in the background by @eN ref (L1 UIA ValuePattern, falling back to L2 background click+WM_CHAR).",
             "inputSchema": {
                 "type": "object",
                 "required": ["ref", "text"],
                 "properties": merge_props(json!({
                     "ref": { "type": "string" },
                     "text": { "type": "string" },
-                    "mode": mode_schema,
                     "restoreFocus": restore_schema
                 }))
             }
         }),
         json!({
             "name": "win_key",
-            "description": "Send a key or shortcut combo (e.g. 'enter', 'esc', 'ctrl+b') to a target window. Plain keys run in background (L2 PostMessageW); modifier combos activate briefly unless mode='background'.",
+            "description": "Send a key or shortcut combo (e.g. 'enter', 'esc', 'ctrl+b') to a target window. Plain keys run in background (L2 PostMessageW); modifier combos activate briefly when permitted by host policy.",
             "inputSchema": {
                 "type": "object",
                 "required": ["combo"],
                 "properties": merge_props(json!({
                     "combo": { "type": "string" },
-                    "mode": mode_schema,
                     "restoreFocus": restore_schema
                 }))
             }
         }),
         json!({
             "name": "win_type",
-            "description": "Type Unicode text into a target window in the background (L2 WM_CHAR by default without stealing focus; only use mode='activate' if background typing fails).",
+            "description": "Type Unicode text into a target window in the background (L2 WM_CHAR).",
             "inputSchema": {
                 "type": "object",
                 "required": ["text"],
                 "properties": merge_props(json!({
                     "text": { "type": "string" },
-                    "mode": mode_schema,
                     "restoreFocus": restore_schema
                 }))
             }
         }),
         json!({
             "name": "win_scroll",
-            "description": "Scroll smoothly at relative window coordinates (rx, ry) in the background (defaults to L2 WM_MOUSEWHEEL without stealing focus); use direction up/down/left/right and positive amount (default 120 wheel units). Omit mode unless background scroll was verified ineffective.",
+            "description": "Scroll smoothly at relative window coordinates (rx, ry) in the background (L2 WM_MOUSEWHEEL); use direction up/down/left/right and positive amount (default 120 wheel units).",
             "inputSchema": {
                 "type": "object",
                 "required": ["rx", "ry", "direction"],
@@ -514,7 +511,6 @@ pub fn tool_definitions() -> Vec<Value> {
                     "ry": { "type": "number" },
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"], "description": "Which content to reveal; the controller maps platform-specific signs." },
                     "amount": { "type": "integer", "minimum": 1, "maximum": 32767, "default": 120, "description": "Positive wheel units (120 is one notch), not pixels; actual distance depends on the app and system settings." },
-                    "mode": mode_schema,
                     "restoreFocus": restore_schema
                 }))
             }
@@ -527,7 +523,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn win_click_schema_and_description_expose_click_modes() {
+    fn win_click_schema_omits_mode_and_dispatch_rejects_mode() {
+        for tool in tool_definitions() {
+            assert!(tool["inputSchema"]["properties"]["mode"].is_null());
+        }
         let click = tool_definitions()
             .into_iter()
             .find(|tool| tool["name"] == "win_click")
@@ -537,9 +536,6 @@ mod tests {
             "L1 UIA press by ref",
             "L1.5 UIA hit-testing by coordinates",
             "L2 background PostMessageW",
-            "'background' bypasses UIA Invoke",
-            "verified selection",
-            "'activate' uses L3 SendInput",
         ] {
             assert!(
                 description.contains(text),
@@ -552,14 +548,22 @@ mod tests {
         assert_eq!(props["ref"]["type"], "string");
         assert_eq!(props["rx"]["type"], "number");
         assert_eq!(props["ry"]["type"], "number");
-        assert_eq!(props["mode"]["type"], "string");
-        assert_eq!(
-            props["mode"]["enum"],
-            json!(["auto", "background", "activate"])
-        );
         assert_eq!(props["rightButton"]["type"], "boolean");
         assert_eq!(props["doubleClick"]["type"], "boolean");
         assert_eq!(props["restoreFocus"]["type"], "boolean");
         assert!(schema["required"].is_null());
+
+        let req = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "win_click", "arguments": { "windowId": 1, "ref": "@e1", "mode": "background" } }
+        });
+        let reply: Value = serde_json::from_str(&handle_line(&req.to_string()).unwrap()).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[invalid_argument]")
+        );
     }
 }

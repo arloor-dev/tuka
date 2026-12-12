@@ -2,7 +2,7 @@ import Foundation
 import AppKit
 
 public struct ActionOptions: Sendable {
-    public var mode: RequestedMode
+    public var allowFocus: Bool
     public var allowSensitive: Bool
     public var waitMs: Int
     public var screenshotOut: String?
@@ -10,14 +10,14 @@ public struct ActionOptions: Sendable {
     public var gridScreenshot: Bool
 
     public init(
-        mode: RequestedMode = .auto,
+        allowFocus: Bool = BackgroundPolicy.hostAllowFocus(),
         allowSensitive: Bool = false,
         waitMs: Int = 150,
         screenshotOut: String? = nil,
         annotateScreenshot: Bool = false,
         gridScreenshot: Bool = false
     ) {
-        self.mode = mode
+        self.allowFocus = allowFocus
         self.allowSensitive = allowSensitive
         self.waitMs = waitMs
         self.screenshotOut = screenshotOut
@@ -124,38 +124,59 @@ public enum Engine {
         options: ActionOptions = ActionOptions()
     ) async throws -> ActionResult {
         let kind = try ClickKind(right: rightButton, double: doubleClick)
-        let target = try BackgroundTarget(selector, options: options, action: "click")
+        let target = try BackgroundTarget(selector, options: options, action: "click", requireSnapshot: ref != nil)
+        let canUseForeground = BackgroundPolicy.canActivate(
+            isTargetFocused: target.isAlreadyFocused,
+            allowFocus: options.allowFocus,
+            axOnly: target.axOnly
+        )
         let point: CGPoint
         let resolved: (AxNode, AXUIElement)?
         if let ref, rx == nil, ry == nil {
-            let pair = try Accessibility.resolveRef(ref, snapshot: target.snapshot)
+            let snap = try target.requireSnapshot()
+            let pair = try Accessibility.resolveRef(ref, snapshot: snap)
             point = CGPoint(x: pair.0.frame.centerX, y: pair.0.frame.centerY)
             resolved = pair
         } else if ref == nil, let rx, let ry {
             point = CGPoint(x: rx, y: ry)
             _ = try target.absolute(point)
-            if options.mode != .activate, !target.axOnly, kind == .single,
-               let node = try Accessibility.clickNode(at: point, nodes: target.snapshot.nodes) {
-                resolved = try Accessibility.resolveRef(node.ref, snapshot: target.snapshot)
+            if !target.axOnly, kind == .single, let snap = target.snapshot {
+                do {
+                    if let node = try Accessibility.clickNode(at: point, nodes: snap.nodes) {
+                        resolved = try Accessibility.resolveRef(node.ref, snapshot: snap)
+                    } else {
+                        resolved = nil
+                    }
+                } catch let err as MacCtlError where err == BackgroundPolicy.denied {
+                    throw err
+                } catch {
+                    // Coordinate click must not abort on overlapping AX siblings (e.g. popovers) or stale refs.
+                    resolved = nil
+                }
             } else { resolved = nil }
         } else { throw MacCtlError("invalid_argument", "需要 ref 或窗口内坐标。") }
 
-        if options.mode != .activate, kind == .single, let (node, element) = resolved,
-           let detail = try await Accessibility.clickIfSupported(element: element, target: target) {
+        if kind == .single, let (node, element) = resolved,
+           let detail = try await Accessibility.clickIfSupported(
+               element: element,
+               target: target,
+               allowUnverifiedPress: !canUseForeground
+           ) {
             return try await finish(target, action: "click", detail: "\(detail) \(node.ref)", options: options)
         }
         let absolute = try target.absolute(point)
         guard !target.axOnly else { throw BackgroundPolicy.unsupported }
-        // A routable event is an attempt, not evidence that the application accepts it.
-        // Once posted, never fall through to a foreground replay.
-        if options.mode != .activate,
+        // When the host allows focus (or the target is already focused), use reliable
+        // foreground mouse delivery for unverified clicks instead of best-effort PID events
+        // that many macOS/GPUI/AppKit windows silently ignore in the background.
+        if !canUseForeground,
            let events = try EventInjector.routedClick(kind, window: target.window, point: point) {
             try await EventInjector.postClick(events, target: target)
             return try await finish(target, action: "click", detail: "\(kind) posted only; verify effect, do not replay",
                                     options: options, mode: .pidEvent)
         }
         return try await foreground(target, action: "click", options: options) {
-            if let ref { _ = try Accessibility.resolveRef(ref, snapshot: target.snapshot) }
+            if let ref, let snap = target.snapshot { _ = try Accessibility.resolveRef(ref, snapshot: snap) }
             let button: CGMouseButton = rightButton ? .right : .left
             for count in 1...(doubleClick ? 2 : 1) {
                 try target.checkPoint(absolute)
@@ -173,19 +194,24 @@ public enum Engine {
         text: String,
         options: ActionOptions = ActionOptions()
     ) async throws -> ActionResult {
-        let target = try BackgroundTarget(selector, options: options, action: "fill")
-        let (node, element) = try Accessibility.resolveRef(ref, snapshot: target.snapshot)
-        if options.mode != .activate {
-            do {
-                try Accessibility.performFill(element: element, text: text, target: target)
-                return try await finish(target, action: "fill", detail: "AX value verified \(node.ref)", options: options)
-            } catch let error as MacCtlError where error == BackgroundPolicy.unsupported { /* No writable AX value. */ }
-        }
-        guard [kAXTextFieldRole, kAXTextAreaRole].contains(node.role) else { throw BackgroundPolicy.unsupported }
+        let target = try BackgroundTarget(selector, options: options, action: "fill", requireSnapshot: true)
+        let snap = try target.requireSnapshot()
+        let (node, element) = try Accessibility.resolveRef(ref, snapshot: snap)
+        do {
+            try Accessibility.performFill(element: element, text: text, target: target)
+            return try await finish(target, action: "fill", detail: "AX value verified \(node.ref)", options: options)
+        } catch let error as MacCtlError where error == BackgroundPolicy.unsupported { /* No writable AX value. */ }
+        guard Accessibility.fillableRoles.contains(node.role) else { throw BackgroundPolicy.unsupported }
+        let center = try target.absolute(CGPoint(x: node.frame.centerX, y: node.frame.centerY))
         return try await foreground(target, action: "fill", options: options) {
-            let (_, field) = try Accessibility.resolveRef(ref, snapshot: target.snapshot)
+            let (_, field) = try Accessibility.resolveRef(ref, snapshot: snap)
             try target.checkForeground()
             _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            // Click the field center too so GPUI/Electron inputs reliably take keyboard focus.
+            try target.checkPoint(center)
+            let down = EventInjector.makeMouseEvent(type: .leftMouseDown, point: center, button: .left)
+            let up = EventInjector.makeMouseEvent(type: .leftMouseUp, point: center, button: .left)
+            try target.postPair(down, up)
             try await Task.sleep(nanoseconds: 50_000_000)
             try target.input("cmd+a", key: true, field: field)
             try await Task.sleep(nanoseconds: 50_000_000)
@@ -203,11 +229,10 @@ public enum Engine {
         let target = try BackgroundTarget(selector, options: options, action: "scroll")
         let point = CGPoint(x: rx, y: ry)
         let absolute = try target.absolute(point)
-        guard options.mode != .activate,
-              let bar = Accessibility.scrollBar(at: point, in: target.window, direction: input.direction),
+        guard let bar = Accessibility.scrollBar(at: point, in: target.window, direction: input.direction),
               let before = Accessibility.scrollBarValue(bar) else {
             guard !target.axOnly else { throw BackgroundPolicy.unsupported }
-            if options.mode != .activate, let events = try EventInjector.routedScroll(input, window: target.window, point: point) {
+            if let events = try EventInjector.routedScroll(input, window: target.window, point: point) {
                 try await EventInjector.postGesture(events, target: target, foreground: false)
                 return try await finish(target, action: "scroll", detail: "posted only; verify visible rows before continuing", options: options, mode: .pidEvent)
             }

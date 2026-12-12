@@ -17,9 +17,9 @@
 
 ## 按平台选择操作方式
 
-macOS 后台优先：每次写前指定 `--window` 重新 `snapshot`。`auto` 单击优先 `@eN` 或坐标匹配的 AX 控件（含普通按钮）；无 AX 路径时，通过目标校验且允许事件输入的应用均可尝试一次 PID 单击。明确请求的双击、右键和无原生滚动条的滚动可走 PID。禁止用双击替代单击。`pid_event`、无状态 `AXPress` 仅表示派发，须回读结果；效果不明禁止重发。无后台路径时才临时激活（可能切 Space，尽力恢复焦点）；`key`、`type` 需要前台。`--mode background` 禁止激活；隐藏、最小化不自动恢复。
+macOS 自动路由：每次写前指定 `--window` 重新 `snapshot`，无需 `--mode` 参数。单击优先 `@eN` 或坐标匹配的 AX 控件（含普通按钮）；无 AX 路径时若目标已在前台直接点击，否则尝试一次 PID 单击；必要时按宿主策略（`TUKA_COMPUTER_ALLOW_FOCUS`）决定是否临时激活。明确请求的双击、右键和无原生滚动条的滚动可走 PID。禁止用双击替代单击。`pid_event`、无状态 `AXPress` 仅表示派发，须回读结果；效果不明禁止重发。隐藏、最小化不自动恢复。
 
-Windows 仍优先 UIA 语义操作，再尝试 PostMessageW，必要时显式短时激活。
+Windows 同样自动路由（无需 `--mode` 参数）：优先 UIA 语义操作，再尝试 PostMessageW，修饰键快捷键在宿主允许切前台时自动短时激活。
 
 ## Windows 标准工作流
 
@@ -58,11 +58,8 @@ Windows 仍优先 UIA 语义操作，再尝试 PostMessageW，必要时显式短
 ### 4. 执行交互（后台优先，支持操作后顺手截屏验收）
 > **PowerShell 提示**：`@eN` 在 PowerShell 中会被解析为数组 Splatting 语法，调用 `click` / `fill` 时务必用单引号包裹（例如 `'@e5'`）。
 ```powershell
-# L1 真后台语义点击（推荐）
+# L1 真后台语义点击（失败自动回退 L2 PostMessageW）
 & $WIN_CTL click --window $WID '@e5' --wait-ms 250 --screenshot $env:TEMP\after.png
-
-# 已确认 UIA Invoke 无效时，绕过 Invoke 后重试
-& $WIN_CTL click --window $WID '@e5' --mode background
 
 # L1 真后台文本填充
 & $WIN_CTL fill --window $WID '@e8' "Hello Tuka"
@@ -152,5 +149,5 @@ Windows 隐藏、最小化或托盘应用需要先 `show`；macOS 不自动恢�
 - 遇到 `show_failed`、`window_other_space` 或 `window_other_desktop`，但 `snapshot` 已有节点时，禁止连打 `show`，直接读树。
 - `--query` 同时尝试中文和英文标识：例如「香港」以及 URL/Header 中的 `hongkong`、`account`，不能仅凭中文 `matched=0` 判断不存在。
 - macOS 通过 `[other-space]` / `window_other_space` 标记其他 Space，判定基于前台窗口匹配整个活跃显示器矩形及目标正常坐标。Windows 通过 `[other-desktop]` / `window_other_desktop` 标记其他虚拟桌面。两平台均将当前 Space 或桌面上被遮挡的窗口视为 on-screen。
-- macOS 后台优先：每次写前指定 `--window` 重新 `snapshot`。`auto` 单击优先 `@eN` 或坐标匹配的 AX 控件（含普通按钮）；无 AX 路径时，通过目标校验且允许事件输入的应用均可尝试一次 PID 单击。明确请求的双击、右键和无原生滚动条的滚动可走 PID。禁止用双击替代单击。`pid_event`、无状态 `AXPress` 仅表示派发，须回读结果；效果不明禁止重发。无后台路径时才临时激活（可能切 Space，尽力恢复焦点）；`key`、`type` 需要前台。`--mode background` 禁止激活；隐藏、最小化不自动恢复。
+- macOS 自动路由：每次写前指定 `--window` 重新 `snapshot`，不暴露 `--mode` 参数。单击优先 `@eN` 或坐标匹配的 AX 控件（含普通按钮）；无 AX 路径时若目标已在前台直接点击，否则尝试一次 PID 单击；必要时按宿主策略（`TUKA_COMPUTER_ALLOW_FOCUS`）临时激活。明确请求的双击、右键和无原生滚动条的滚动可走 PID。禁止用双击替代单击。`pid_event`、无状态 `AXPress` 仅表示派发，须回读结果；效果不明禁止重发。隐藏、最小化不自动恢复。
 - Windows 跨桌面输入仍返回 `window_other_desktop`。仅 Windows 可以按需用 `show --window <WID> --no-restore-focus`，记录 `previousPid`，结束时 `restore-focus --pid <previousPid>`（MCP：`win_show`、`win_restore_focus`）。

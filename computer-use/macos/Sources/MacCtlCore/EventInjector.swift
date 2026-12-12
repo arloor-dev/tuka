@@ -215,7 +215,7 @@ extension EventInjector {
             try target.check()
             // Finish each down/up pair even on cancellation. Never redirect an up to a reused PID.
             for event in events[i...i+1] {
-                guard BackgroundPolicy.processStartMicros(target.window.pid) == target.snapshot.processStartMicros else {
+                guard BackgroundPolicy.processStartMicros(target.window.pid) == target.processStartMicros else {
                     throw BackgroundPolicy.changed
                 }
                 event.timestamp = DispatchTime.now().uptimeNanoseconds
@@ -230,7 +230,7 @@ extension EventInjector {
         var open = false
         defer {
             // Close an interrupted gesture only on the original process, never on a new foreground app.
-            if open, BackgroundPolicy.processStartMicros(target.window.pid) == target.snapshot.processStartMicros {
+            if open, BackgroundPolicy.processStartMicros(target.window.pid) == target.processStartMicros {
                 events.last?.postToPid(target.window.pid)
             }
         }

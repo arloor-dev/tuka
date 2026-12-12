@@ -1,13 +1,12 @@
 use crate::accessibility;
 use crate::event_injector::{self, CoverZOrderGuard};
 use crate::models::{
-    ActionOptions, ActionResult, CtlError, CtlResult, DoctorResult, ExecutionMode, RequestedMode,
+    ActionOptions, ActionResult, CtlError, CtlResult, DoctorResult, ExecutionMode,
     ScreenshotResult, ScrollInput, SnapshotResult, WindowInfo, WindowSelector,
 };
 use crate::overlay;
 use crate::safety;
 use crate::screen_capture;
-use crate::show::activate_other_desktop;
 use crate::window_manager;
 use std::thread;
 use std::time::Duration;
@@ -154,25 +153,25 @@ pub fn require_visible(win: &WindowInfo) -> CtlResult<()> {
     Ok(())
 }
 
+fn ensure_focus_allowed(win: &WindowInfo, opts: &ActionOptions) -> CtlResult<()> {
+    if opts.allow_focus || win.is_frontmost {
+        return Ok(());
+    }
+    Err(CtlError::new(
+        "background_requires_activation",
+        "宿主策略禁止切换前台焦点。",
+    ))
+}
+
 fn prepare_input(
     selector: &WindowSelector,
     opts: &ActionOptions,
 ) -> CtlResult<(WindowInfo, Option<event_injector::FocusReturn>)> {
     window_manager::require_unlocked_session()?;
-    let mut win = window_manager::resolve_window(selector)?;
+    let win = window_manager::resolve_window(selector)?;
     safety::check_allowed(&win, opts.allow_sensitive)?;
-    let mut focus = None;
-    if win.is_other_desktop
-        && opts.mode == RequestedMode::Activate
-        && !win.is_hidden
-        && !win.is_minimized
-    {
-        focus = Some(event_injector::FocusReturn::capture(win.pid));
-        win = activate_other_desktop(&win)?;
-        safety::check_allowed(&win, opts.allow_sensitive)?;
-    }
     require_visible(&win)?;
-    Ok((win, focus))
+    Ok((win, None))
 }
 
 fn activated_action(
@@ -265,47 +264,22 @@ pub fn click_ref(
     double_click: bool,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let (win, focus) = prepare_input(selector, opts)?;
+    let (win, _focus) = prepare_input(selector, opts)?;
     let (el, node) = accessibility::resolve_ref(&win, node_ref)?;
 
     let cx = node.frame.center_x();
     let cy = node.frame.center_y();
     overlay::notify_click(&win, cx, cy, Some(&node.frame), right_button, double_click);
     let position = format!("{} at ({}, {})", node.node_ref, cx as i32, cy as i32);
-    if opts.mode == RequestedMode::Activate {
-        return activated_action(
-            win,
-            "click",
-            format!("click {position}"),
-            opts,
-            focus,
-            |win| event_injector::send_mouse_click_hid(win, cx, cy, right_button, double_click),
-        );
-    }
     let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
-    if !right_button && !double_click {
-        let detail = match opts.mode {
-            RequestedMode::Background
-                if covers.guard(|| accessibility::perform_select_row(&el)) =>
-            {
-                Some(format!("UIA Select {}", node.node_ref))
-            }
-            RequestedMode::Auto if covers.guard(|| accessibility::perform_press(&el)) => {
-                let label = node
-                    .title
-                    .as_deref()
-                    .or(node.description.as_deref())
-                    .unwrap_or("");
-                Some(format!(
-                    "UIA Press {} ({} {})",
-                    node.node_ref, node.role, label
-                ))
-            }
-            _ => None,
-        };
-        if let Some(detail) = detail {
-            return background_result(win, "click", detail, ExecutionMode::Ax, opts, covers);
-        }
+    if !right_button && !double_click && covers.guard(|| accessibility::perform_press(&el)) {
+        let label = node
+            .title
+            .as_deref()
+            .or(node.description.as_deref())
+            .unwrap_or("");
+        let detail = format!("UIA Press {} ({} {})", node.node_ref, node.role, label);
+        return background_result(win, "click", detail, ExecutionMode::Ax, opts, covers);
     }
 
     event_injector::post_mouse_click_background(&win, cx, cy, right_button, double_click, &covers)?;
@@ -327,21 +301,14 @@ pub fn click_coords(
     double_click: bool,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let (win, focus) = prepare_input(selector, opts)?;
+    let (win, _focus) = prepare_input(selector, opts)?;
     overlay::notify_click(&win, rx, ry, None, right_button, double_click);
     let detail = format!("click rel({}, {})", rx as i32, ry as i32);
 
-    if opts.mode == RequestedMode::Activate {
-        return activated_action(win, "click", detail, opts, focus, |win| {
-            event_injector::send_mouse_click_hid(win, rx, ry, right_button, double_click)
-        });
-    }
     let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
     if !right_button
         && !double_click
-        && let Some(hit_desc) = covers.guard(|| {
-            accessibility::perform_press_at(&win, rx, ry, opts.mode == RequestedMode::Background)
-        })
+        && let Some(hit_desc) = covers.guard(|| accessibility::perform_press_at(&win, rx, ry, false))
     {
         let detail = format!("UIA Press rel({}, {}) -> {hit_desc}", rx as i32, ry as i32);
         return background_result(win, "click", detail, ExecutionMode::Ax, opts, covers);
@@ -356,7 +323,7 @@ pub fn fill_ref(
     text: &str,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let (win, focus) = prepare_input(selector, opts)?;
+    let (win, _focus) = prepare_input(selector, opts)?;
     let (el, node) = accessibility::resolve_ref(&win, node_ref)?;
 
     let cx = node.frame.center_x();
@@ -365,20 +332,6 @@ pub fn fill_ref(
     let count = text.chars().count();
     let target = format!("{} ({count} chars)", node.node_ref);
 
-    if opts.mode == RequestedMode::Activate {
-        return activated_action(
-            win,
-            "fill",
-            format!("fallback click+type {target}"),
-            opts,
-            focus,
-            |win| {
-                event_injector::send_mouse_click_hid(win, cx, cy, false, false)?;
-                event_injector::require_foreground(win)?;
-                event_injector::send_unicode_text_hid(text)
-            },
-        );
-    }
     let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
     if covers.guard(|| accessibility::perform_fill(&el, text)) {
         return background_result(
@@ -412,13 +365,9 @@ pub fn key(
     overlay::notify_key(&win, combo);
     let detail = format!("key {combo}");
 
-    // Modifier combos typically rely on GetKeyState and need real keyboard input in auto mode.
-    let use_activated = match opts.mode {
-        RequestedMode::Activate => true,
-        RequestedMode::Background => false,
-        RequestedMode::Auto => ks.has_modifiers(),
-    };
-    if use_activated {
+    // Modifier combos typically rely on GetKeyState and need real keyboard input.
+    if ks.has_modifiers() {
+        ensure_focus_allowed(&win, opts)?;
         return activated_action(win, "key", detail, opts, focus, |_| {
             event_injector::send_key_hid(&ks)
         });
@@ -433,15 +382,10 @@ pub fn type_text(
     text: &str,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let (win, focus) = prepare_input(selector, opts)?;
+    let (win, _focus) = prepare_input(selector, opts)?;
     overlay::notify_type(&win);
     let detail = format!("type {} chars", text.chars().count());
 
-    if opts.mode == RequestedMode::Activate {
-        return activated_action(win, "type", detail, opts, focus, |_| {
-            event_injector::send_unicode_text_hid(text)
-        });
-    }
     let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
     event_injector::post_unicode_text_background(&win, text)?;
     background_result(win, "type", detail, ExecutionMode::PidEvent, opts, covers)
@@ -454,7 +398,7 @@ pub fn scroll(
     input: &ScrollInput,
     opts: &ActionOptions,
 ) -> CtlResult<ActionResult> {
-    let (win, focus) = prepare_input(selector, opts)?;
+    let (win, _focus) = prepare_input(selector, opts)?;
     let (dx, dy) = (input.dx, input.dy);
     overlay::notify_scroll(&win, rx, ry, dx, dy);
     let detail = format!(
@@ -462,11 +406,6 @@ pub fn scroll(
         rx as i32, ry as i32, input.direction, input.amount
     );
 
-    if opts.mode == RequestedMode::Activate {
-        return activated_action(win, "scroll", detail, opts, focus, |win| {
-            event_injector::send_scroll_hid(win, rx, ry, dx, dy)
-        });
-    }
     let covers = CoverZOrderGuard::capture(window_manager::hwnd_from_id(win.window_id));
     event_injector::post_scroll_background(&win, rx, ry, dx, dy)?;
     background_result(win, "scroll", detail, ExecutionMode::PidEvent, opts, covers)

@@ -29,12 +29,38 @@ const (
 	maxCLITimeout     = 180 * time.Second
 	maxCLIOutputBytes = 64 << 10
 	maxCLIArgs        = 64
+	allowFocusEnv     = "TUKA_COMPUTER_ALLOW_FOCUS"
 )
+
+type allowFocusContextKey struct{}
+
+func withAllowFocus(ctx context.Context, allow bool) context.Context {
+	return context.WithValue(ctx, allowFocusContextKey{}, allow)
+}
+
+func allowFocusFromContext(ctx context.Context) (bool, bool) {
+	v, ok := ctx.Value(allowFocusContextKey{}).(bool)
+	return v, ok
+}
+
+// ParseAllowFocus parses the host TUKA_COMPUTER_ALLOW_FOCUS flag (default true).
+func ParseAllowFocus(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
 
 // ManagerConfig configures native computer-use binary discovery and execution.
 type ManagerConfig struct {
 	// ControlBin overrides auto-discovery for win-ctl.exe / mac-ctl when non-empty.
 	ControlBin string
+	// AllowFocus controls whether the native controller may switch focus to a
+	// non-frontmost window when background paths are unavailable. Defaults to
+	// TUKA_COMPUTER_ALLOW_FOCUS (true when unset).
+	AllowFocus *bool
 	Logger     *slog.Logger
 
 	// Test hooks (nil in production).
@@ -144,6 +170,13 @@ func (m *Manager) startOverlay(ctx context.Context, bin string) (overlayHandle, 
 // Platform returns the configured target operating system ("windows", "darwin", ...).
 func (m *Manager) Platform() string {
 	return m.cfg.goos
+}
+
+func (m *Manager) allowFocus() bool {
+	if m != nil && m.cfg.AllowFocus != nil {
+		return *m.cfg.AllowFocus
+	}
+	return ParseAllowFocus(os.Getenv(allowFocusEnv))
 }
 
 func (m *Manager) binaryName() (string, error) {
@@ -301,8 +334,7 @@ func strictMacCommand(args []string) (bool, error) {
 	default:
 		return false, denied
 	}
-	mode := false
-	for i, arg := range args {
+	for _, arg := range args {
 		if !strings.HasPrefix(arg, "-") {
 			continue
 		}
@@ -311,11 +343,6 @@ func strictMacCommand(args []string) (bool, error) {
 			if args[0] != "click" {
 				return false, denied
 			}
-		case "--mode", "--background":
-			if mode || arg == "--mode" && (i+1 >= len(args) || args[i+1] != "auto" && args[i+1] != "background" && args[i+1] != "activate") {
-				return false, denied
-			}
-			mode = true
 		case "--window", "-w", "--pid", "--app", "-a", "--title", "-t", "--out", "-o", "--query", "-q", "--max-nodes", "--max-depth", "--on-screen", "--interactive", "--no-text", "--diff", "--bounds", "--with-bounds", "--grid", "--annotate", "--retina", "--wait", "--wait-ms", "--screenshot", "--direction", "--amount":
 		default:
 			return false, denied
@@ -355,10 +382,11 @@ func (m *Manager) executeCLI(
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	cmdCtx = withAllowFocus(cmdCtx, m.allowFocus())
 
 	if write {
 		cap, probeErr := m.cfg.runCLICommandFn(cmdCtx, bin, []string{"capabilities"})
-		if probeErr != nil || cap.ExitCode != 0 || cap.TimedOut || cap.Truncated || strings.TrimSpace(cap.Stdout) != "background-first-v4" {
+		if probeErr != nil || cap.ExitCode != 0 || cap.TimedOut || cap.Truncated || strings.TrimSpace(cap.Stdout) != "background-first-v5" {
 			return SubagentCLIOutput{}, &tools.ToolError{Code: tools.ErrorUnavailable, Operation: "computer_ctl", Detail: "background-first helper unavailable; read only"}
 		}
 	}
@@ -492,6 +520,15 @@ func validateSubagentCLIArgs(args []string) ([]string, error) {
 				Detail:    "flag --allow-sensitive is blocked by host safety policy",
 			}
 		}
+		if lower == "--mode" || strings.HasPrefix(lower, "--mode=") ||
+			lower == "--background" || strings.HasPrefix(lower, "--background=") ||
+			lower == "--activate" || strings.HasPrefix(lower, "--activate=") {
+			return nil, &tools.ToolError{
+				Code:      tools.ErrorPermissionDenied,
+				Operation: "computer_ctl",
+				Detail:    "mode flags (--mode/--background/--activate) are not exposed; routing is automatic and focus policy is host-controlled",
+			}
+		}
 	}
 
 	return cleaned, nil
@@ -588,8 +625,30 @@ func normalizePathInDir(targetPath, screenshotDir string, seq int) string {
 func defaultRunCLICommand(ctx context.Context, bin string, args []string) (cliExecResult, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	configureCLICommand(cmd)
-	if addr := overlayAddrFromContext(ctx); addr != "" {
-		cmd.Env = append(os.Environ(), overlayAddrEnv+"="+addr)
+	addr := overlayAddrFromContext(ctx)
+	allowFocus, hasAllowFocus := allowFocusFromContext(ctx)
+	if addr != "" || hasAllowFocus {
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, entry := range os.Environ() {
+			if hasAllowFocus && strings.HasPrefix(entry, allowFocusEnv+"=") {
+				continue
+			}
+			if addr != "" && strings.HasPrefix(entry, overlayAddrEnv+"=") {
+				continue
+			}
+			env = append(env, entry)
+		}
+		if hasAllowFocus {
+			if allowFocus {
+				env = append(env, allowFocusEnv+"=true")
+			} else {
+				env = append(env, allowFocusEnv+"=false")
+			}
+		}
+		if addr != "" {
+			env = append(env, overlayAddrEnv+"="+addr)
+		}
+		cmd.Env = env
 	}
 	stdout := &boundedBuffer{limit: maxCLIOutputBytes}
 	stderr := &boundedBuffer{limit: maxCLIOutputBytes}

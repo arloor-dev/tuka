@@ -180,26 +180,23 @@ impl WindowSelector {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestedMode {
-    Auto,
-    Background,
-    Activate,
+pub fn host_allow_focus() -> bool {
+    parse_allow_focus(std::env::var("TUKA_COMPUTER_ALLOW_FOCUS").ok().as_deref())
 }
 
-impl RequestedMode {
-    pub fn parse(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "background" => Self::Background,
-            "activate" => Self::Activate,
-            _ => Self::Auto,
-        }
+pub fn parse_allow_focus(raw: Option<&str>) -> bool {
+    let Some(val) = raw.map(|s| s.trim().to_ascii_lowercase()) else {
+        return true;
+    };
+    if val.is_empty() {
+        return true;
     }
+    !matches!(val.as_str(), "0" | "false" | "no" | "off")
 }
 
 #[derive(Debug, Clone)]
 pub struct ActionOptions {
-    pub mode: RequestedMode,
+    pub allow_focus: bool,
     pub restore_focus: bool,
     pub wait_ms: u64,
     pub screenshot_out: Option<String>,
@@ -211,7 +208,7 @@ pub struct ActionOptions {
 impl Default for ActionOptions {
     fn default() -> Self {
         Self {
-            mode: RequestedMode::Auto,
+            allow_focus: host_allow_focus(),
             restore_focus: true,
             wait_ms: 150,
             screenshot_out: None,

@@ -48,6 +48,8 @@ pub enum ArtifactStatus {
 }
 
 pub struct WorkDocument<'a> {
+    pub work_id: &'a str,
+    pub summary: Option<&'a str>,
     pub file_path: Option<&'a str>,
     pub file: Option<&'a str>,
     pub artifact_id: Option<&'a str>,
@@ -82,6 +84,8 @@ impl<'a> WorkDocument<'a> {
             _ => None,
         };
         Some(Self {
+            work_id: id,
+            summary: args["summary"].as_str(),
             file_path: result["file_path"].as_str(),
             file: result["file"].as_str(),
             artifact_id: result["artifact_id"].as_str(),
@@ -102,10 +106,45 @@ impl<'a> WorkDocument<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TodoSnapshot<'a> {
+    pub work_id: &'a str,
+    pub revision: u64,
+    pub items: &'a [Value],
+}
+
+impl<'a> TodoSnapshot<'a> {
+    pub fn from_call(call: &'a ToolCallItem) -> Option<Self> {
+        if call.name != "update_todos" {
+            return None;
+        }
+        let result = call.result.as_ref()?;
+        let items = call.args.as_ref()?["todos"].as_array()?;
+        if items.is_empty() || result.get("error").is_some_and(|e| !e.is_null()) {
+            return None;
+        }
+        Some(Self {
+            work_id: result["work_id"].as_str()?,
+            revision: result["revision"].as_u64()?,
+            items,
+        })
+    }
+
+    pub fn finished(self) -> bool {
+        self.items
+            .iter()
+            .all(|t| matches!(t["status"].as_str(), Some("completed" | "cancelled")))
+    }
+}
+
+fn standalone_work_call(name: &str) -> bool {
+    matches!(name, "write_artifact" | "update_todos")
+}
+
 #[derive(Default)]
 pub struct WorkArtifacts<'a> {
     pub documents: Vec<WorkDocument<'a>>,
-    pub todos: Option<&'a [Value]>,
+    pub todos: Option<TodoSnapshot<'a>>,
 }
 
 impl<'a> WorkArtifacts<'a> {
@@ -629,18 +668,16 @@ impl SessionViewModel {
                 }
             }
             for call in &turn.tool_calls {
-                if call.name == "update_todos"
-                    && call.result.as_ref().is_some_and(|result| {
-                        result["work_id"].is_string() && result["revision"].is_u64()
-                    })
-                    && let Some(items) =
-                        call.args.as_ref().and_then(|args| args["todos"].as_array())
-                {
-                    artifacts.todos = Some(items);
+                if let Some(snapshot) = TodoSnapshot::from_call(call) {
+                    artifacts.todos = Some(snapshot);
+                    continue;
                 }
                 let Some(mut doc) = WorkDocument::from_call(call) else {
                     continue;
                 };
+                if artifacts.todos.is_some_and(|t| t.work_id != doc.work_id) {
+                    artifacts.todos = None;
+                }
                 let index = artifacts.documents.len();
                 let latest = if doc.is_plan() {
                     pending = doc.ticket.map(|_| index);
@@ -947,8 +984,8 @@ impl SessionViewModel {
                         .push(ToolCallItem::from_part(&event.invocation_id, part));
                     if let Some(PendingSegment::ToolCalls(range)) = raw_segments.last_mut()
                         && range.end == tool_idx
-                        && part.name != "write_artifact"
-                        && canonical.tool_calls[range.start].name != "write_artifact"
+                        && !standalone_work_call(&part.name)
+                        && !standalone_work_call(&canonical.tool_calls[range.start].name)
                     {
                         range.end += 1;
                     } else {
@@ -1209,8 +1246,8 @@ fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
                     .push(ToolCallItem::from_part(&turn.invocation_id, part));
                 if let Some(TurnSegment::ToolCalls(range)) = turn.segments.last_mut()
                     && range.end == tool_idx
-                    && part.name != "write_artifact"
-                    && turn.tool_calls[range.start].name != "write_artifact"
+                    && !standalone_work_call(&part.name)
+                    && !standalone_work_call(&turn.tool_calls[range.start].name)
                 {
                     range.end += 1;
                 } else {
@@ -1697,7 +1734,12 @@ mod tests {
                 ArtifactStatus::Historical
             ]
         );
-        assert_eq!(todo_progress(artifacts.todos.unwrap()), (1, 1));
+        assert_eq!(todo_progress(artifacts.todos.unwrap().items), (1, 1));
+        assert!(artifacts.todos.unwrap().finished());
+        let mut next = doc(3, "implementation_plan", None);
+        next.parts[1].result.as_mut().unwrap()["work_id"] = json!("next");
+        vm.apply_event(&next);
+        assert!(vm.work_artifacts().todos.is_none());
     }
 
     #[test]

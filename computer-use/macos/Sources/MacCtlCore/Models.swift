@@ -253,12 +253,6 @@ public enum ExecutionMode: String, Codable, Equatable, Sendable {
     case activated = "activated"
 }
 
-public enum RequestedMode: String, Codable, Equatable, Sendable {
-    case auto = "auto"
-    case background = "background"
-    case activate = "activate"
-}
-
 public struct ActionResult: Codable, Equatable, Sendable {
     public var ok: Bool
     public var action: String

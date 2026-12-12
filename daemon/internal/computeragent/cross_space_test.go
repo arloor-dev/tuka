@@ -41,9 +41,16 @@ func TestPlatformPromptContracts(t *testing.T) {
 			}
 		}
 	}
-	for _, required := range []string{"[other-space]", "禁止 show / restore-focus", "每次写前重新 snapshot", "隔离变化禁止重试"} {
+	for _, required := range []string{"[other-space]", "禁止 show / restore-focus", "使用 @eN 前需有最新 snapshot", "隔离变化"} {
 		if !strings.Contains(macInstruction, required) || strings.Contains(computerSubagentInstruction, required) {
 			t.Errorf("expected macOS-only instruction %q", required)
+		}
+	}
+	for _, prompt := range []string{macInstruction, computerSubagentInstruction} {
+		for _, forbidden := range []string{"--mode background", "--mode activate", "--mode auto", "绝不抢焦点", "严禁激活"} {
+			if strings.Contains(prompt, forbidden) {
+				t.Errorf("prompt must not contain %q", forbidden)
+			}
 		}
 	}
 }
@@ -139,7 +146,7 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			case "wrong_pid":
 				commands = append(commands, []any{"restore-focus", "--pid", "99"})
 			case "multiple", "cancelled", "timeout":
-				commands = append(commands, []any{"click", "--window", "7", "10", "10", "--mode", "activate", "--no-restore-focus"})
+				commands = append(commands, []any{"click", "--window", "7", "10", "10", "--no-restore-focus"})
 			}
 			if !windows {
 				// Even misleading previousPid output must never start a focus lease.
@@ -260,9 +267,9 @@ func TestParseActionPreviousPIDRequiresTrailingMetadata(t *testing.T) {
 	}
 }
 
-func TestMacPromptVerifiesBackgroundClicks(t *testing.T) {
-	for _, required := range []string{"click @eN", "click x y", "AXPress", "pid_event", "--mode background",
-		"尝试一次 PID 单击", "禁止用双击替代单击", "cannotComplete", "回读确认后台点击未生效", "低风险且可安全重复", "--mode activate 重试一次"} {
+func TestMacPromptVerifiesClicksWithoutModes(t *testing.T) {
+	for _, required := range []string{"click @eN", "click x y", "AXPress", "pid_event",
+		"禁止用双击替代单击", "cannotComplete", "禁止盲目重试", "宿主策略"} {
 		if !strings.Contains(macInstruction, required) {
 			t.Errorf("missing macOS click guidance %q", required)
 		}
@@ -281,7 +288,19 @@ func TestStrictMacCommands(t *testing.T) {
 	if m.shouldStartOverlay() {
 		t.Fatal("overlay enabled")
 	}
-	for _, args := range [][]string{{"mac-ctl", "show"}, {"restore-focus"}, {"key", "--allow-sensitive"}, {"type", "--no-restore-focus"}, {"click", "--activate"}, {"fill", "--mode=activate"}, {"scroll", "--mode", "auto", "--background"}, {"doctor", "--request"}} {
+	for _, args := range [][]string{
+		{"mac-ctl", "show"},
+		{"restore-focus"},
+		{"key", "--allow-sensitive"},
+		{"type", "--no-restore-focus"},
+		{"click", "--activate"},
+		{"click", "--background"},
+		{"click", "--mode", "auto"},
+		{"click", "--mode", "background"},
+		{"fill", "--mode=activate"},
+		{"scroll", "--mode", "auto", "--background"},
+		{"doctor", "--request"},
+	} {
 		if _, err := m.executeCLI(context.Background(), "mac-ctl", SubagentCLIInput{Args: args}, "", 1); err == nil {
 			t.Error(args)
 		}
@@ -297,10 +316,40 @@ func TestStrictMacCommands(t *testing.T) {
 	}
 }
 
-func TestMacBackgroundFirstModes(t *testing.T) {
-	for _, args := range [][]string{{"key", "--window", "1", "cmd+a"}, {"type", "--window", "1", "text"}, {"scroll", "--mode", "activate"}, {"click", "--right"}, {"scroll", "--mode", "background"}} {
+func TestSubagentZeroModesAndHostFocusPolicy(t *testing.T) {
+	for _, args := range [][]string{{"key", "--window", "1", "cmd+a"}, {"type", "--window", "1", "text"}, {"scroll", "--window", "1", "10", "20", "--direction", "down"}, {"click", "--window", "1", "--right", "10", "20"}} {
 		if write, err := strictMacCommand(args); !write || err != nil {
 			t.Errorf("%v: %v", args, err)
 		}
+	}
+	for _, args := range [][]string{
+		{"click", "--window", "1", "@e1", "--mode", "auto"},
+		{"click", "--window", "1", "@e1", "--mode=background"},
+		{"click", "--window", "1", "@e1", "--background"},
+		{"click", "--window", "1", "@e1", "--activate"},
+	} {
+		if _, err := validateSubagentCLIArgs(args); err == nil {
+			t.Errorf("validateSubagentCLIArgs must reject mode flags: %v", args)
+		}
+	}
+	allowFalse := false
+	var sawAllowFocus bool
+	var sawValue bool
+	m := NewManager(ManagerConfig{
+		goos:       "darwin",
+		AllowFocus: &allowFalse,
+		runCLICommandFn: func(ctx context.Context, _ string, args []string) (cliExecResult, error) {
+			sawValue, sawAllowFocus = allowFocusFromContext(ctx)
+			if args[0] == "capabilities" {
+				return cliExecResult{Stdout: "background-first-v5"}, nil
+			}
+			return cliExecResult{Stdout: "ok click [ax] wid=1: pressed"}, nil
+		},
+	})
+	if _, err := m.executeCLI(context.Background(), "mac-ctl", SubagentCLIInput{Args: []string{"click", "--window", "1", "@e1"}}, "", 1); err != nil {
+		t.Fatalf("executeCLI: %v", err)
+	}
+	if !sawAllowFocus || sawValue {
+		t.Fatalf("allowFocusFromContext = (%v, %v), want (false, true)", sawValue, sawAllowFocus)
 	}
 }

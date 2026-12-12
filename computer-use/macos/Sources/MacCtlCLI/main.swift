@@ -15,7 +15,6 @@ struct CLIParser {
             "--title", "-t",
             "--pid",
             "--out", "-o",
-            "--mode",
             "--wait", "--wait-ms",
             "--screenshot",
             "--max-nodes",
@@ -84,10 +83,8 @@ struct CLIParser {
     }
 
     func actionOptions() -> ActionOptions {
-        let modeStr = string("--mode") ?? (has("--background") ? "background" : "auto")
-        let mode = RequestedMode(rawValue: modeStr) ?? .auto
         return ActionOptions(
-            mode: mode,
+            allowFocus: BackgroundPolicy.hostAllowFocus(),
             waitMs: int("--wait-ms", "--wait") ?? 150,
             screenshotOut: string("--screenshot"),
             annotateScreenshot: has("--annotate"),
@@ -112,8 +109,8 @@ func printUsage() {
       mac-ctl fill --window <id> <@eN> <text>
       mac-ctl scroll --window <id> <rx> <ry> --direction up|down|left|right [--amount N]
 
-    Snapshot first. AX first, then eligible PID clicks/scrolls, temporary activation last. Verify effects; never replay uncertain clicks.
-    --mode auto|background|activate. 120 requests 10% via AX or 120 pixels via events.
+    Snapshot first. Routing is automatic (AX first, then eligible PID clicks/scrolls, temporary activation last when allowed by host TUKA_COMPUTER_ALLOW_FOCUS). Verify effects; never replay uncertain clicks.
+    Scroll 120 requests 10% via AX or 120 pixels via events.
     """
     print(usage)
 }
@@ -150,7 +147,7 @@ struct MacCtlMain {
         do {
             try BackgroundPolicy.validate(args)
             switch subcommand {
-            case "capabilities": print("background-first-v4")
+            case "capabilities": print("background-first-v5")
             case "show", "restore-focus", "overlay": throw BackgroundPolicy.denied
             case "doctor":
                 let res = Engine.doctor()

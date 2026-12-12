@@ -5,8 +5,8 @@ import CoreFoundation
 /// Supports Antigravity and any MCP-compatible coding agent directly via `mac-ctl mcp`.
 public enum McpServer {
     public static let instructions = """
-    Background first. Read snapshot/screenshot directly across Spaces. Use the latest windowId and snapshot.
-    Auto prefers AX, then eligible PID clicks and scrolling, with temporary activation last. Background never activates. Never retry uncertain results. Check visible rows after scroll.
+    Background first with automatic routing. Read snapshot/screenshot directly across Spaces. Use the latest windowId and snapshot.
+    Routing prefers AX, then eligible PID clicks and scrolling, with temporary activation last when permitted by host policy (TUKA_COMPUTER_ALLOW_FOCUS). Never retry uncertain results. Check visible rows after scroll.
     """
 
     public static func runStdioLoop() async {
@@ -137,20 +137,18 @@ public enum McpServer {
                 ],
             ],
             [
-                "name": "mac_key", "description": "Temporary foreground key in a verified window.",
+                "name": "mac_key", "description": "Send key chord in a verified window (uses foreground when permitted by host policy).",
                 "inputSchema": ["type": "object", "required": ["windowId", "key"],
-                    "properties": writeProperties(["key": ["type": "string"],
-                        "mode": ["type": "string", "enum": ["auto", "activate"]]])],
+                    "properties": writeProperties(["key": ["type": "string"]])],
             ],
             [
-                "name": "mac_type", "description": "Temporary foreground type in a verified window.",
+                "name": "mac_type", "description": "Type text in a verified window (uses foreground when permitted by host policy).",
                 "inputSchema": ["type": "object", "required": ["windowId", "text"],
-                    "properties": writeProperties(["text": ["type": "string"],
-                        "mode": ["type": "string", "enum": ["auto", "activate"]]])],
+                    "properties": writeProperties(["text": ["type": "string"]])],
             ],
             [
                 "name": "mac_click",
-                "description": "Prefer a snapshot ref. Single clicks use AX first, including coordinate matches. If AX cannot act, try one PID click regardless of framework. Dispatch does not prove acceptance. Verify effects, never substitute double for single.",
+                "description": "Prefer a snapshot ref. Single clicks use AX first, including coordinate matches. If AX cannot act, try one PID click (or direct foreground click if already focused). Dispatch does not prove acceptance. Verify effects, never substitute double for single.",
                 "inputSchema": [
                     "type": "object",
                     "required": ["windowId"],
@@ -159,26 +157,24 @@ public enum McpServer {
                         "rx": ["type": "number"], "ry": ["type": "number"],
                         "rightButton": ["type": "boolean"], "doubleClick": ["type": "boolean"],
                         "ref": ["type": "string", "description": "Element reference like @e3 from mac_snapshot."],
-                        "mode": ["type": "string", "enum": ["auto", "background", "activate"]],
                     ]),
                 ],
             ],
             [
                 "name": "mac_fill",
-                "description": "Fill text into an @eN input field via AXSetValue first, then temporary activation if necessary.",
+                "description": "Fill text into an @eN input field via AXSetValue first, then temporary activation if necessary and permitted by host policy.",
                 "inputSchema": [
                     "type": "object",
                     "required": ["windowId", "ref", "text"],
                     "properties": writeProperties([
                         "ref": ["type": "string", "description": "Input element reference like @e5."],
                         "text": ["type": "string", "description": "Text to set in the input field."],
-                        "mode": ["type": "string", "enum": ["auto", "background", "activate"]],
                     ]),
                 ],
             ],
             [
                 "name": "mac_scroll",
-                "description": "Prefer AX (120 = 10%), then PID gesture (pixels). Verify visible rows before any explicit activation.",
+                "description": "Prefer AX (120 = 10%), then PID gesture (pixels). Verify visible rows after scrolling.",
                 "inputSchema": [
                     "type": "object",
                     "required": ["windowId", "rx", "ry", "direction"],
@@ -188,7 +184,6 @@ public enum McpServer {
                         "ry": ["type": "number", "description": "Y in logical points from window top; choose a point inside the target scrollable pane."],
                         "direction": ["type": "string", "enum": ["up", "down", "left", "right"], "description": "Which content to reveal: down reveals lower content, right reveals content to the right."],
                         "amount": ["type": "integer", "minimum": 1, "maximum": 2147483647, "default": 120, "description": "Positive step size for direction. Requires direction; actual movement depends on app handling and boundaries."],
-                        "mode": ["type": "string", "enum": ["auto", "background", "activate"]],
                     ]),
                 ],
             ],
@@ -199,10 +194,9 @@ public enum McpServer {
         do {
             if paused && ["mac_click", "mac_scroll", "mac_fill", "mac_key", "mac_type"].contains(name) { throw BackgroundPolicy.changed }
             if ["mac_show", "mac_restore_focus"].contains(name) ||
-                args.keys.contains(where: { ["restorefocus", "activate", "background", "allowsensitive"].contains($0.lowercased()) }) {
+                args.keys.contains(where: { ["mode", "restorefocus", "activate", "background", "allowsensitive"].contains($0.lowercased()) }) {
                 throw BackgroundPolicy.denied
             }
-            if let mode = args["mode"], !["auto", "background", "activate"].contains(mode as? String ?? "") { throw BackgroundPolicy.denied }
             if let value = args["windowId"], !(value is UInt32) || CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() {
                 throw MacCtlError("invalid_argument", "Invalid windowId")
             }
@@ -217,7 +211,7 @@ public enum McpServer {
                 let actionKeys: Set<String> = name == "mac_scroll" ? ["rx", "ry", "direction", "amount"] :
                     (name == "mac_fill" ? ["ref", "text"] : name == "mac_click" ? ["ref", "rx", "ry", "rightButton", "doubleClick"] :
                      [name == "mac_key" ? "key" : "text"])
-                guard Set(args.keys).isSubset(of: actionKeys.union(["windowId", "mode", "pid"])) else {
+                guard Set(args.keys).isSubset(of: actionKeys.union(["windowId", "pid"])) else {
                     throw MacCtlError("invalid_argument", "Unsupported action option")
                 }
             }
@@ -228,8 +222,7 @@ public enum McpServer {
                 pid: (args["pid"] as? NSNumber)?.int32Value
             )
             let allowSensitive = false
-            let mode = RequestedMode(rawValue: (args["mode"] as? String) ?? "auto") ?? .auto
-            let opts = ActionOptions(mode: mode)
+            let opts = ActionOptions(allowFocus: BackgroundPolicy.hostAllowFocus())
 
             switch name {
             case "mac_doctor":

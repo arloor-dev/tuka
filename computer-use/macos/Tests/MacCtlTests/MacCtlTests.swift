@@ -326,13 +326,26 @@ import Testing
     #expect(formatted.contains("ad-hoc"))
 }
 
-@Test func modeValidationRejectsConflicts() throws {
-    try BackgroundPolicy.validate(["--mode", "auto"])
-    try BackgroundPolicy.validate(["--mode=background"])
-    try BackgroundPolicy.validate(["--mode=activate"])
-    for args in [["--activate"], ["--mode=invalid"], ["--mode", "auto", "--background"], ["--allow-sensitive"], ["-w", "1", "--window=2"]] {
+@Test func modeFlagsRejectedAndHostFocusPolicyParsed() throws {
+    for args in [
+        ["--mode", "auto"],
+        ["--mode=background"],
+        ["--mode=activate"],
+        ["--background"],
+        ["--activate"],
+        ["--mode=invalid"],
+        ["--allow-sensitive"],
+        ["-w", "1", "--window=2"],
+    ] {
         #expect(throws: MacCtlError.self) { try BackgroundPolicy.validate(args) }
     }
+    try BackgroundPolicy.validate(["--window", "1", "--right"])
+    #expect(BackgroundPolicy.hostAllowFocus(env: [:]))
+    #expect(BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "true"]))
+    #expect(BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "1"]))
+    #expect(!BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "false"]))
+    #expect(!BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "0"]))
+    #expect(!BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "off"]))
     #expect(!BackgroundPolicy.approved("test", action: "click", grants: ""))
     #expect(!BackgroundPolicy.approved("test", action: "key", grants: "test:key"))
     #expect(BackgroundPolicy.approved("test", action: "fill", grants: "test:fill,test:click"))
@@ -422,11 +435,15 @@ import Testing
 }
 
 @Test func mcpStrictPolicyPrecedesAnyWindowInteraction() async {
-    for fields in [#""mode":"invalid""#, #""activate":true"#, #""restoreFocus":false"#, #""allowSensitive":true"#] {
+    for fields in [#""mode":"auto""#, #""mode":"background""#, #""mode":"activate""#, #""activate":true"#, #""background":true"#, #""restoreFocus":false"#, #""allowSensitive":true"#] {
         let request = #"{"id":1,"method":"tools/call","params":{"name":"mac_click","arguments":{\#(fields)}}}"#
         let result = await McpServer.handleLine(request)?["result"] as? [String: Any]
         let content = result?["content"] as? [[String: Any]]
         #expect((content?.first?["text"] as? String)?.contains("background_requires_activation") == true)
+    }
+    for tool in McpServer.toolSchemas() {
+        let props = (tool["inputSchema"] as? [String: Any])?["properties"] as? [String: Any]
+        #expect(props?["mode"] == nil)
     }
     let request = #"{"id":1,"method":"tools/call","params":{"name":"mac_fill","arguments":{}}}"#
     let result = await McpServer.handleLine(request, paused: true)?["result"] as? [String: Any]

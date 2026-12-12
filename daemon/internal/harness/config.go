@@ -119,6 +119,7 @@ type BrowserToolsConfig struct {
 
 type ComputerToolsConfig struct {
 	ControlBin string
+	AllowFocus *bool
 }
 
 type MemoryConfig struct {

@@ -56,12 +56,13 @@ import Testing
     let properties = schema?["properties"] as? [String: Any]
     #expect(properties?["dx"] == nil)
     #expect(properties?["dy"] == nil)
+    #expect(properties?["mode"] == nil)
     for fields in [
         #""direction":"down","dy":0"#, #""direction":"down","dx":0"#,
         #""direction":"down","amount":false"#, #""direction":"down","amount":1.5"#,
         #""direction":"down","amount":2147483648"#, #""direction":"down","amount":0"#,
         #""direction":123"#, #""direction":"diagonal""#, #""dy":true"#,
-        #""dx":0"#, #""dy":120"#, #""mode":"background""#, #""direction":"down","amount":null"#,
+        #""dx":0"#, #""dy":120"#, #""direction":"down","amount":null"#,
         #""dy":2147483648"#, #""dy":"120""#, #""amount":120"#,
     ] {
         let request = #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mac_scroll","arguments":{"rx":1,"ry":1,"windowId":0,"# + fields + "}}}"

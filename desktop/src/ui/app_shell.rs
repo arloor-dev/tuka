@@ -5,7 +5,7 @@ use crate::macos_permissions::{self, MacOsPermissionStatus};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::sidecar::SidecarManager;
 use crate::state::message_queue::MessageQueue;
-use crate::state::session_vm::{SessionViewModel, ToolCallItem, WorkArtifacts, WorkCommand};
+use crate::state::session_vm::{SessionViewModel, ToolCallItem, WorkCommand};
 use crate::tray::TrayHandle;
 use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_heading_with, a11y_label, a11y_label_with, a11y_status,
@@ -129,11 +129,10 @@ enum InspectorTab {
     Changes,
     Context,
     Touched,
-    Artifacts,
 }
 
 impl InspectorTab {
-    const ALL: [Self; 4] = [Self::Changes, Self::Context, Self::Touched, Self::Artifacts];
+    const ALL: [Self; 3] = [Self::Changes, Self::Context, Self::Touched];
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|tab| *tab == self).unwrap()
@@ -5387,6 +5386,14 @@ impl TukaApp {
             cx.stop_propagation();
             return;
         }
+        if self.image_viewer.is_none()
+            && !window.has_active_dialog(cx)
+            && !self.search_visible
+            && self.close_work_overlay(window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         let action = escape_action(
             self.image_viewer.is_some() || window.has_active_dialog(cx),
             self.diff_fullscreen || self.search_visible || self.active_page != ActivePage::Chat,
@@ -8807,13 +8814,7 @@ impl TukaApp {
             )
     }
 
-    fn render_workspace_inspector(
-        &self,
-        artifacts: &WorkArtifacts<'_>,
-        on_work_action: &OnWorkAction,
-        on_preview_image: &OnPreviewImage,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_workspace_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border_color = cx.theme().border;
         let sidebar_bg = cx.theme().sidebar;
         let is_dark = self.is_dark;
@@ -8891,23 +8892,6 @@ impl TukaApp {
                             format!("本轮改动文件，共 {} 个", touched.len())
                         },
                         cx,
-                    ))
-                    .child(self.render_inspector_tab_btn(
-                        "itab-artifacts",
-                        "artifacts",
-                        InspectorTab::Artifacts,
-                        IconName::FileText,
-                        if artifacts.pending().is_some() {
-                            "产物 · 待审".into()
-                        } else {
-                            "产物".into()
-                        },
-                        if artifacts.pending().is_some() {
-                            "会话产物，有待审方案".into()
-                        } else {
-                            "会话产物".into()
-                        },
-                        cx,
                     )),
             )
             .child(
@@ -8942,11 +8926,6 @@ impl TukaApp {
                     "本轮改动文件",
                     self.render_touched_files_tab(&touched, cx)
                         .into_any_element(),
-                ),
-                InspectorTab::Artifacts => (
-                    "artifacts",
-                    "会话产物",
-                    self.render_artifacts_tab(artifacts, on_work_action, on_preview_image, cx),
                 ),
             };
 
@@ -11389,6 +11368,33 @@ impl TukaApp {
         sidebar
     }
 
+    fn work_handler(&self, cx: &Context<Self>) -> OnWorkAction {
+        let work_entity = cx.entity();
+        let work_session = self.current_vm.session_id.clone();
+        Rc::new(move |action, key, window, cx| {
+            work_entity.update(cx, |this, cx| {
+                if this.current_vm.session_id == work_session && !this.session_loading {
+                    this.handle_work_action(action, key, window, cx);
+                }
+            });
+        })
+    }
+    fn work_preview(cx: &Context<Self>) -> OnPreviewImage {
+        let e10 = cx.entity();
+        let e10_prewarm = e10.clone();
+        OnPreviewImage::new(
+            move |key, fallback, cx| {
+                e10.update(cx, |this, cx| {
+                    this.open_conversation_image(key, fallback, cx);
+                });
+            },
+            move |source, cx| {
+                e10_prewarm.update(cx, |this, cx| {
+                    this.prewarm_preview_image(source, ImageGallerySource::Session, cx);
+                });
+            },
+        )
+    }
     fn render_chat_workspace(
         &mut self,
         window: &mut Window,
@@ -11398,7 +11404,7 @@ impl TukaApp {
         let reviewing_plan = self.current_vm.reviewing_plan();
         let pending_plan = artifacts.pending().filter(|_| reviewing_plan);
         let placeholder = if pending_plan.is_some() {
-            "输入修改意见（发送后仅修订方案），或点击上方「批准并执行」…"
+            "发送修改意见以修订方案，或打开「审阅方案」批准执行…"
         } else {
             "输入任务指令，粘贴图片、代码或报错信息…"
         };
@@ -11424,7 +11430,6 @@ impl TukaApp {
         let e_browser = entity.clone();
         let e_dismiss_browser = entity.clone();
         let e7 = entity.clone();
-        let e10 = entity.clone();
 
         let agent_entity = entity.clone();
         let selected_agent = self
@@ -11433,17 +11438,8 @@ impl TukaApp {
             .filter(|(sid, _, _)| self.inspector_visible && sid == &self.current_vm.session_id)
             .map(|(_, inv, call)| (inv.clone(), call.clone()));
         let copy_entity = entity.clone();
-        let work_entity = entity.clone();
-        let work_session = self.current_vm.session_id.clone();
-        let on_work_action: OnWorkAction = Rc::new(move |action, key, window, cx| {
-            work_entity.update(cx, |this, cx| {
-                if this.current_vm.session_id == work_session && !this.session_loading {
-                    this.handle_work_action(action, key, window, cx);
-                }
-            });
-        });
         let callbacks = ChatTimelineCallbacks {
-            on_work_action,
+            on_work_action: self.work_handler(cx),
             latest_steps: latest_agent_steps(
                 &self.agent_steps,
                 &self.agent_status,
@@ -11517,6 +11513,9 @@ impl TukaApp {
             }),
             on_toggle_tool: Rc::new(move |key, cx| {
                 e2.update(cx, |this, cx| {
+                    if key.starts_with("todos:") {
+                        this.follow_output = false;
+                    }
                     if !this.expanded_tools.remove(&key) {
                         this.expanded_tools.insert(key);
                     }
@@ -11647,21 +11646,7 @@ impl TukaApp {
                     this.load_file_diff(path, cx);
                 });
             }),
-            on_preview_image: {
-                let e10_prewarm = e10.clone();
-                OnPreviewImage::new(
-                    move |key, fallback, cx| {
-                        e10.update(cx, |this, cx| {
-                            this.open_conversation_image(key, fallback, cx);
-                        });
-                    },
-                    move |source, cx| {
-                        e10_prewarm.update(cx, |this, cx| {
-                            this.prewarm_preview_image(source, ImageGallerySource::Session, cx);
-                        });
-                    },
-                )
-            },
+            on_preview_image: Self::work_preview(cx),
         };
 
         let primary_root = self
@@ -12429,7 +12414,6 @@ impl TukaApp {
         let focused_border = crate::ui::theme::focused_card_border(self.is_dark);
 
         let mut inner_card = v_flex()
-            .children(artifacts.todos.map(|items| self.composer_todos(items, cx)))
             .w_full()
             .px_3p5()
             .pt_2p5()
@@ -12715,7 +12699,7 @@ impl TukaApp {
                     self.render_inline_work_document(
                         doc,
                         &callbacks.on_work_action,
-                        &callbacks.on_preview_image,
+                        pending_plan.is_some_and(|p| p.key == doc.key),
                         cx,
                     ),
                 )
@@ -13493,9 +13477,13 @@ impl TukaApp {
                         v_flex()
                             .w_full()
                             .gap_2()
-                            .children(pending_plan.map(|doc| {
-                                self.plan_review_bar(doc, &callbacks.on_work_action, cx)
-                            }))
+                            .children(self.work_strip(
+                                pending_plan,
+                                artifacts.todos,
+                                &callbacks.on_work_action,
+                                window,
+                                cx,
+                            ))
                             .child(composer),
                     ),
             );
@@ -13548,12 +13536,7 @@ impl TukaApp {
             {
                 workspace_row = workspace_row.child(self.render_subagent_detail_panel(tc, sid, cx));
             } else {
-                workspace_row = workspace_row.child(self.render_workspace_inspector(
-                    &artifacts,
-                    &callbacks.on_work_action,
-                    &callbacks.on_preview_image,
-                    cx,
-                ));
+                workspace_row = workspace_row.child(self.render_workspace_inspector(cx));
             }
         }
         workspace_row
@@ -17597,6 +17580,7 @@ impl Render for TukaApp {
         }
         self.sync_image_caches(window, cx);
         self.sync_question_draft(window, cx);
+        self.sync_work_overlays(window, cx);
         if self.image_viewer_focus_pending && self.image_viewer.is_some() {
             self.image_viewer_focus_pending = false;
             self.image_viewer_return_focus = window.focused(cx);
@@ -17936,6 +17920,11 @@ impl Render for TukaApp {
             shell.style().text.font_fallbacks = Some(fallbacks);
         }
 
+        if self.active_page == ActivePage::Chat
+            && let Some(reader) = self.work_reader(window, cx)
+        {
+            shell = shell.child(reader);
+        }
         if let Some(viewer) = &self.image_viewer {
             let entity = cx.entity().clone();
             let e_close = entity.clone();
@@ -18729,13 +18718,12 @@ mod tests {
 
 
     #[test]
-    fn inspector_arrow_navigation_includes_artifacts_and_wraps() {
+    fn inspector_arrow_navigation_wraps_three_tabs() {
         use InspectorTab::*;
         for (tab, left, right) in [
-            (Changes, Artifacts, Context),
+            (Changes, Touched, Context),
             (Context, Changes, Touched),
-            (Touched, Context, Artifacts),
-            (Artifacts, Touched, Changes),
+            (Touched, Context, Changes),
         ] {
             assert_eq!(tab.adjacent(false), left);
             assert_eq!(tab.adjacent(true), right);

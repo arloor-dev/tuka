@@ -2,8 +2,8 @@ use crate::api::client::ApiClient;
 use crate::api::types::{CacheAnomalyView, UsageView};
 use crate::state::patch::{FileOp, PatchFile};
 use crate::state::session_vm::{
-    DisplayTurn, SessionViewModel, ToolCallItem, TurnSegment, WorkCommand, WorkDocument,
-    todo_progress,
+    DisplayTurn, SessionViewModel, TodoSnapshot, ToolCallItem, TurnSegment, WorkCommand,
+    WorkDocument, todo_progress,
 };
 use crate::ui::a11y::{a11y_heading, a11y_label, a11y_label_with, is_activation_key, named_id};
 use crate::ui::app_shell::{copy_button, work_panel::OnWorkAction};
@@ -245,6 +245,12 @@ enum TimelineItem {
     Thinking(Vec<ActivitySegmentRef>),
     Compaction(usize),
     UserTurn(usize),
+    Progress {
+        turn_idx: usize,
+        calls: std::ops::Range<usize>,
+        previous: Option<(usize, usize)>,
+        attach_usage: bool,
+    },
     Artifact {
         turn_idx: usize,
         key: String,
@@ -382,6 +388,7 @@ fn timeline_items(turns: &[DisplayTurn], running: bool) -> Vec<TimelineItem> {
     let mut pending = Vec::new();
     let mut has_usage = false;
     let mut reply_start = 0;
+    let mut last_todos = HashMap::new();
     for (idx, turn) in turns.iter().enumerate() {
         if turn.is_user() {
             flush_activity_segments(&mut items, &mut pending, turns);
@@ -427,6 +434,36 @@ fn timeline_items(turns: &[DisplayTurn], running: bool) -> Vec<TimelineItem> {
                         attach_error,
                         attach_usage,
                     });
+                }
+                TurnSegment::ToolCalls(range)
+                    if range.len() == 1
+                        && let Some(snapshot) =
+                            TodoSnapshot::from_call(&turn.tool_calls[range.start]) =>
+                {
+                    flush_activity_segments(&mut items, &mut pending, turns);
+                    let previous = last_todos.insert(snapshot.work_id, (idx, range.start));
+                    let usage =
+                        Some(seg_idx) == last_seg_idx && has_request_usage && turn.error.is_none();
+                    if let Some(TimelineItem::Progress {
+                        turn_idx,
+                        calls,
+                        attach_usage,
+                        ..
+                    }) = items.last_mut()
+                        && *turn_idx == idx
+                        && calls.end == range.start
+                        && previous == Some((idx, calls.end - 1))
+                    {
+                        calls.end = range.end;
+                        *attach_usage = usage;
+                    } else {
+                        items.push(TimelineItem::Progress {
+                            turn_idx: idx,
+                            calls: range.clone(),
+                            previous,
+                            attach_usage: usage,
+                        });
+                    }
                 }
                 TurnSegment::ToolCalls(range)
                     if range.len() == 1
@@ -1104,13 +1141,43 @@ pub fn render_chat_timeline(
                 }
                 list = list.child(group);
             }
-            TimelineItem::Artifact {
+            TimelineItem::Progress {
                 turn_idx,
-                key,
                 attach_usage,
+                ..
+            }
+            | TimelineItem::Artifact {
+                turn_idx,
+                attach_usage,
+                ..
             } => {
-                if let Some(card) = inline_artifacts.remove(key) {
-                    let turn = &vm.turns[*turn_idx];
+                let turn = &vm.turns[*turn_idx];
+                let (key, card) = match item {
+                    TimelineItem::Artifact { key, .. } => {
+                        (key.clone(), inline_artifacts.remove(key))
+                    }
+                    TimelineItem::Progress {
+                        calls, previous, ..
+                    } => {
+                        let key = format!(
+                            "todos:{}:{}",
+                            turn.key, turn.tool_calls[calls.start].call_id
+                        );
+                        let prior = previous
+                            .and_then(|(i, j)| TodoSnapshot::from_call(&vm.turns[i].tool_calls[j]));
+                        let card = super::app_shell::work_panel::progress_event(
+                            &key,
+                            &turn.tool_calls[calls.clone()],
+                            prior,
+                            expanded_tools.contains(&key),
+                            callbacks.on_toggle_tool.clone(),
+                            cx,
+                        );
+                        (key, Some(card))
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(card) = card {
                     let mut group = v_flex().w_full().min_w_0().gap_2();
                     if show_header {
                         group = group.child(render_assistant_header(
@@ -5525,6 +5592,75 @@ mod tests {
         ] if before.len() == 1 && key == "w:implementation_plan:1" && after.len() == 1),
             "{items:?}"
         );
+    }
+
+    #[test]
+    fn progress_groups_only_adjacent_successes_and_preserves_history() {
+        use serde_json::json;
+        let mut parts = vec![json!({"type":"tool_call","name":"Read","callId":"read"})];
+        for revision in 1..=4 {
+            if revision == 3 {
+                parts.push(json!({"type":"text","text":"checkpoint"}));
+            }
+            let id = format!("t{revision}");
+            let status = if revision == 1 {
+                "pending"
+            } else {
+                "completed"
+            };
+            parts.push(json!({"type":"tool_call","name":"update_todos","callId":id,
+                "args":{"todos":[{"id":"x","status":status,"content":"Check"}]}}));
+            let result = if revision == 4 {
+                json!({"error":"rejected"})
+            } else {
+                json!({"work_id":"w","revision":revision})
+            };
+            parts.push(
+                json!({"type":"tool_result","name":"update_todos","callId":id,"result":result}),
+            );
+        }
+        let events = json!([{"id":"a","invocationId":"i","author":"assistant","parts":parts}]);
+        let vm = replay(events.clone());
+        let items = timeline_items(&vm.turns, false);
+        assert!(
+            matches!(items.as_slice(), [
+            TimelineItem::Activity(_),
+            TimelineItem::Progress { calls, previous: None, .. },
+            TimelineItem::AssistantBody { .. },
+            TimelineItem::Progress { previous: Some((0, 2)), .. },
+            TimelineItem::Activity(_)
+        ] if *calls == (1..3)),
+            "{items:?}"
+        );
+        assert_eq!(vm.work_artifacts().todos.unwrap().revision, 3);
+        assert!(
+            !TodoSnapshot::from_call(&vm.turns[0].tool_calls[1])
+                .unwrap()
+                .finished()
+        );
+        let mut stream = SessionViewModel::new("stream");
+        let mut event: crate::api::types::EventView =
+            serde_json::from_value(events[0].clone()).unwrap();
+        event.response_id = "stream-response".into();
+        let (results, calls): (Vec<_>, Vec<_>) = event
+            .parts
+            .into_iter()
+            .partition(|part| part.part_type == "tool_result");
+        event.parts = calls;
+        event.partial = true;
+        stream.apply_event(&event);
+        assert!(
+            !timeline_items(&stream.turns, true)
+                .iter()
+                .any(|item| matches!(item, TimelineItem::Progress { .. }))
+        );
+        event.partial = false;
+        event.id = "canonical".into();
+        stream.apply_event(&event);
+        for result in results {
+            assert!(stream.apply_early_tool_result("i", &result.call_id, result.result));
+        }
+        assert_eq!(timeline_items(&stream.turns, true), items);
     }
 
     #[test]

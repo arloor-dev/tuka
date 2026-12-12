@@ -12,8 +12,7 @@ mod tray;
 mod window_manager;
 
 use crate::models::{
-    ActionOptions, CtlError, CtlResult, RequestedMode, ScrollInput, SnapshotFormatOptions,
-    WindowSelector,
+    ActionOptions, CtlError, CtlResult, ScrollInput, SnapshotFormatOptions, WindowSelector,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,7 +27,6 @@ const VALUE_FLAGS: &[&str] = &[
     "--pid",
     "--out",
     "-o",
-    "--mode",
     "--wait",
     "--wait-ms",
     "--screenshot",
@@ -136,14 +134,15 @@ impl ParsedArgs {
     }
 
     fn action_options(&self) -> CtlResult<ActionOptions> {
-        let mut opts = ActionOptions::default();
-        if let Some(m) = self.str_flag(&["--mode"]) {
-            opts.mode = RequestedMode::parse(&m);
-        } else if self.has_flag(&["--background"]) {
-            opts.mode = RequestedMode::Background;
-        } else if self.has_flag(&["--activate"]) {
-            opts.mode = RequestedMode::Activate;
+        if self.values.contains_key("--mode")
+            || self.has_flag(&["--mode", "--background", "--activate"])
+        {
+            return Err(CtlError::new(
+                "invalid_argument",
+                "已移除 --mode/--background/--activate，控制器自动路由并由宿主通过 TUKA_COMPUTER_ALLOW_FOCUS 控制焦点策略。",
+            ));
         }
+        let mut opts = ActionOptions::default();
         if self.has_flag(&["--no-restore-focus"]) {
             opts.restore_focus = false;
         }
@@ -198,26 +197,22 @@ SNAPSHOT FLAGS:
   --diff                              Compare with the previous cached snapshot for the window
 
 ACTION FLAGS:
-  --mode <auto|background|activate>   Execution tier (default: auto)
-  --background / --activate           Shorthand mode flags
   --no-restore-focus                  Keep the target foreground after activation or show
   --wait-ms <ms>                      Delay after action (default: 150)
   --screenshot <path>                 Capture post-action 1x PNG
   --annotate / --grid                 Overlay @eN boxes or 100px coordinate grid
   --allow-sensitive                   Allow operating blocked system/password apps
 
-CLICK MODES
-  auto tries L1 UIA press for a ref or L1.5 UIA hit-testing for coordinates, then L2 background PostMessageW.
-  background bypasses UIA Invoke and other press patterns. It tries verified selection, then L2 PostMessageW.
-  Right and double clicks go straight to L2 in auto and background.
-  activate uses L3 SendInput with temporary foreground activation.
+ROUTING & HOST FOCUS POLICY
+  Routing is automatic (no --mode flag). Plain clicks try L1 UIA press or L1.5 UIA hit-testing, then L2 background PostMessageW.
+  Right/double clicks, scrolling, plain keys, and typing use L2 background messages.
+  Modifier key combos use temporary activation when permitted by host env TUKA_COMPUTER_ALLOW_FOCUS (default true).
 
 WINDOW VISIBILITY
   Snapshot and screenshot are read-only and can target hidden, minimized, offscreen, or other-desktop windows.
-  Use show before input to hidden, tray, minimized, or same-desktop offscreen windows, even with --mode activate.
+  Use show before input to hidden, tray, minimized, or same-desktop offscreen windows.
   For [other-desktop], use show --window <HWND> --no-restore-focus, save previousPid, then
-  run restore-focus --pid <previousPid> when done. Explicit --mode activate can also switch
-  desktops for one action and return focus by default. Auto/background reject other-desktop input.
+  run restore-focus --pid <previousPid> when done.
 
 OUTPUT
   Command results and errors use compact text. Legacy --pretty is accepted."#
@@ -544,25 +539,42 @@ mod tests {
     }
 
     #[test]
-    fn focus_return_requires_explicit_activation_and_target_still_foreground() {
-        for requested in [
-            RequestedMode::Auto,
-            RequestedMode::Background,
-            RequestedMode::Activate,
-        ] {
+    fn focus_return_requires_activation_and_target_still_foreground() {
+        for activated in [false, true] {
             for previous in [None, Some(0), Some(12), Some(34)] {
                 for current in [None, Some(0), Some(12), Some(34), Some(56)] {
-                    let expected = (requested == RequestedMode::Activate
-                        && previous == Some(12)
-                        && current == Some(34))
-                    .then_some(12);
+                    let expected =
+                        (activated && previous == Some(12) && current == Some(34)).then_some(12);
                     assert_eq!(
-                        event_injector::focus_return_pid(requested, previous, 34, current),
+                        event_injector::focus_return_pid(activated, previous, 34, current),
                         expected
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn cli_rejects_removed_mode_flags_and_parses_host_allow_focus() {
+        let parse = |args: &[&str]| {
+            ParsedArgs::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        for flags in [
+            &["--mode", "auto"][..],
+            &["--mode=background"],
+            &["--mode=activate"],
+            &["--background"],
+            &["--activate"],
+        ] {
+            assert_eq!(
+                parse(flags).action_options().unwrap_err().code,
+                "invalid_argument"
+            );
+        }
+        assert!(crate::models::parse_allow_focus(None));
+        assert!(crate::models::parse_allow_focus(Some("true")));
+        assert!(!crate::models::parse_allow_focus(Some("false")));
+        assert!(!crate::models::parse_allow_focus(Some("0")));
     }
 
     #[test]
@@ -772,7 +784,7 @@ mod tests {
         assert_eq!(init_val["result"]["protocolVersion"], "2024-11-05");
         let instructions = init_val["result"]["instructions"].as_str().unwrap_or("");
         assert!(instructions.contains("win_snapshot"));
-        assert!(instructions.contains("activate"));
+        assert!(instructions.contains("automatic"));
         assert!(instructions.contains("compact text"));
 
         // tools/list -> 11 tools

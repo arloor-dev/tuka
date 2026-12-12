@@ -1,4 +1,4 @@
-use crate::models::{CtlError, CtlResult, RequestedMode, WindowInfo};
+use crate::models::{CtlError, CtlResult, WindowInfo};
 use crate::window_manager::{
     hwnd_from_id, id_from_hwnd, is_window_cloaked, physical_window_rect, raw_window_rect,
     require_unlocked_session, window_dpi_scale, window_pid,
@@ -315,16 +315,13 @@ impl Drop for CoverZOrderGuard {
 }
 
 pub fn focus_return_pid(
-    mode: RequestedMode,
+    activated: bool,
     previous_pid: Option<u32>,
     target_pid: u32,
     current_pid: Option<u32>,
 ) -> Option<u32> {
     previous_pid.filter(|&pid| {
-        mode == RequestedMode::Activate
-            && pid > 0
-            && pid != target_pid
-            && current_pid == Some(target_pid)
+        activated && pid > 0 && pid != target_pid && current_pid == Some(target_pid)
     })
 }
 
@@ -352,7 +349,7 @@ impl FocusReturn {
 
     fn return_pid(&self) -> Option<u32> {
         focus_return_pid(
-            RequestedMode::Activate,
+            true,
             self.previous_pid,
             self.target_pid,
             window_pid(unsafe { GetForegroundWindow() }),
@@ -777,6 +774,7 @@ pub fn send_key_hid(ks: &ParsedKeystroke) -> CtlResult<()> {
 }
 
 /// L3 hardware-level Unicode text injection via KEYEVENTF_UNICODE.
+#[allow(dead_code)]
 pub fn send_unicode_text_hid(text: &str) -> CtlResult<()> {
     for ch in text.chars() {
         if ch == '\n' {
@@ -848,6 +846,7 @@ fn move_mouse_absolute(screen_x: i32, screen_y: i32) {
 }
 
 /// L3 hardware-level mouse click via SendInput.
+#[allow(dead_code)]
 pub fn send_mouse_click_hid(
     window: &WindowInfo,
     rx: f64,
@@ -906,6 +905,7 @@ pub fn send_mouse_click_hid(
 }
 
 /// L3 hardware-level smooth scroll via SendInput.
+#[allow(dead_code)]
 pub fn send_scroll_hid(window: &WindowInfo, rx: f64, ry: f64, dx: i32, dy: i32) -> CtlResult<()> {
     let (sx, sy) = logical_to_physical_screen(window, rx, ry);
     move_mouse_absolute(sx, sy);

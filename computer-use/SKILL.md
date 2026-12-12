@@ -74,5 +74,5 @@ Windows 的 command 使用 `tukad.exe`。更改配置后刷新 MCP 连接。暴�
 - 遇到 `show_failed`、`window_other_space` 或 `window_other_desktop`，但 `snapshot` 已有节点时，禁止连打 `show`，直接读树。
 - `--query` 同时尝试中文和英文标识：例如「香港」以及 URL/Header 中的 `hongkong`、`account`，不能仅凭中文 `matched=0` 判断不存在。
 - macOS 使用 `[other-space]` / `window_other_space` 标记其他 Space 窗口，判定基于前台窗口匹配整个活跃显示器矩形及目标正常坐标。Windows 使用 `[other-desktop]` / `window_other_desktop` 标记其他虚拟桌面窗口。同 Space 或同桌面被遮挡的窗口仍是 on-screen。
-- macOS 后台优先：每次写前指定 `--window` 重新 `snapshot`。`auto` 单击优先 `@eN` 或坐标匹配的 AX 控件（含普通按钮）；无 AX 路径时，通过目标校验且允许事件输入的应用均可尝试一次 PID 单击。明确请求的双击、右键和无原生滚动条的滚动可走 PID。禁止用双击替代单击。`pid_event`、无状态 `AXPress` 仅表示派发，须回读结果；效果不明禁止重发。无后台路径时才临时激活（可能切 Space，尽力恢复焦点）；`key`、`type` 需要前台。`--mode background` 禁止激活；隐藏、最小化不自动恢复。
+- macOS 自动路由：每次写前指定 `--window` 重新 `snapshot`。子代理侧不暴露 `--mode` 参数；单击优先 `@eN` 或坐标匹配的 AX 控件（含普通按钮），无 AX 路径时若目标已在前台直接点击，否则尝试一次 PID 单击，必要时按宿主策略（`TUKA_COMPUTER_ALLOW_FOCUS`，默认允许）临时激活并尽力恢复焦点。明确请求的双击、右键和无原生滚动条的滚动可走 PID。禁止用双击替代单击。`pid_event`、无状态 `AXPress` 仅表示派发，须回读结果；效果不明禁止重发。隐藏、最小化不自动恢复。
 - Windows 跨桌面输入仍返回 `window_other_desktop`。仅 Windows 可以按需用 `show --window <WID> --no-restore-focus`，记录 `previousPid`，结束时 `restore-focus --pid <previousPid>`（MCP：`win_show`、`win_restore_focus`）。

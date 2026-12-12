@@ -253,11 +253,32 @@ public enum Accessibility {
               boolAttr(element, kAXEnabledAttribute) != false,
               stringAttr(element, kAXRoleAttribute) == node.role,
               stringAttr(element, kAXSubroleAttribute) == node.subrole, node.subrole != "AXSecureTextField",
-              cleanText(stringAttr(element, kAXTitleAttribute)) == node.title,
-              (cleanText(stringAttr(element, kAXDescriptionAttribute)) ?? cleanText(stringAttr(element, kAXHelpAttribute))) == node.description,
-              cleanValue(element) == node.value, matchesCrossSpaceReference(element, node: node, window: window)
+              matchesRefIdentity(
+                node: node,
+                liveTitle: cleanText(stringAttr(element, kAXTitleAttribute)),
+                liveDescription: cleanText(stringAttr(element, kAXDescriptionAttribute)) ?? cleanText(stringAttr(element, kAXHelpAttribute)),
+                liveValue: cleanValue(element)
+              ),
+              matchesCrossSpaceReference(element, node: node, window: window)
         else { throw MacCtlError("stale_ref", "控件已失效，请重新读取 snapshot。") }
         return (node, element)
+    }
+
+    static func matchesRefIdentity(
+        node: AxNode,
+        liveTitle: String?,
+        liveDescription: String?,
+        liveValue: String?
+    ) -> Bool {
+        if let title = node.title {
+            // Volatile descriptions (e.g., relative timestamps like "55m" -> "56m")
+            // must not invalidate a stable titled control at the same axPath.
+            return liveTitle == title
+        }
+        if let desc = node.description {
+            return liveDescription == desc
+        }
+        return liveTitle == nil && liveDescription == nil && liveValue == node.value
     }
 
     static let crossSpacePressRoles: Set<String> = [
@@ -279,21 +300,22 @@ public enum Accessibility {
     }
 
     // nil means no write was attempted; errors after AXPress must never trigger a second click.
-    static func clickIfSupported(element: AXUIElement, target: BackgroundTarget) async throws -> String? {
+    static func clickIfSupported(element: AXUIElement, target: BackgroundTarget, allowUnverifiedPress: Bool = false) async throws -> String? {
+        do {
+            try await performVerifiedClick(element: element, target: target)
+            return "AX state verified"
+        } catch let error as MacCtlError where error == BackgroundPolicy.unsupported {
+            // Fall through to unverified AXPress only when foreground click is disallowed.
+        }
         let role = stringAttr(element, kAXRoleAttribute) ?? ""
-        if role == kAXButtonRole && !target.axOnly && actionNames(element).contains(kAXPressAction) {
+        if allowUnverifiedPress && role == kAXButtonRole && !target.axOnly && actionNames(element).contains(kAXPressAction) {
             try target.check()
             guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else {
                 throw BackgroundPolicy.unknown
             }
             return "AXPress dispatched; verify effect"
         }
-        do {
-            try await performVerifiedClick(element: element, target: target)
-            return "AX state verified"
-        } catch let error as MacCtlError where error == BackgroundPolicy.unsupported {
-            return nil
-        }
+        return nil
     }
 
     private static func performVerifiedClick(element: AXUIElement, target: BackgroundTarget) async throws {
@@ -378,15 +400,20 @@ public enum Accessibility {
         return value
     }
 
+    static let fillableRoles: Set<String> = [
+        kAXTextFieldRole, kAXTextAreaRole, "AXSearchField", kAXComboBoxRole,
+    ]
+
     static func performFill(element: AXUIElement, text: String, target: BackgroundTarget) throws {
-        guard [kAXTextFieldRole, kAXTextAreaRole].contains(stringAttr(element, kAXRoleAttribute) ?? ""),
-              boolAttr(element, kAXEnabledAttribute) != false, let old = stringAttr(element, kAXValueAttribute),
+        guard fillableRoles.contains(stringAttr(element, kAXRoleAttribute) ?? ""),
+              boolAttr(element, kAXEnabledAttribute) != false,
               isSettable(element, kAXValueAttribute) else { throw BackgroundPolicy.unsupported }
+        let old = stringAttr(element, kAXValueAttribute) ?? ""
         if old == text { return }
         try target.check()
         _ = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFTypeRef)
         for _ in 0..<3 {
-            if stringAttr(element, kAXValueAttribute) == text { return }
+            if (stringAttr(element, kAXValueAttribute) ?? "") == text { return }
             usleep(40_000)
         }
         throw BackgroundPolicy.unknown

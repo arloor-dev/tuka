@@ -19,17 +19,15 @@ func TestBackgroundScrollToolExampleUsesSemanticDirection(t *testing.T) {
 }
 
 // RED contract: invisible targets need an explicit restore-first instruction.
-// Existing fallback wording permits activate after an ineffective screenshot comparison.
 func TestBackgroundPromptRequiresRestoringInvisibleWindows(t *testing.T) {
 	for _, state := range []string{"离屏", "最小化", "隐藏"} {
 		t.Run(state, func(t *testing.T) {
 			for _, line := range strings.Split(computerSubagentInstruction, "\n") {
-				if strings.Contains(line, state) && strings.Contains(line, "恢复") &&
-					(strings.Contains(line, "禁止") || strings.Contains(line, "不得")) && strings.Contains(line, "activate") {
+				if strings.Contains(line, state) && strings.Contains(line, "show") && strings.Contains(line, "恢复") {
 					return
 				}
 			}
-			t.Errorf("missing restore-before-activate prohibition for %s windows", state)
+			t.Errorf("missing restore-before-input instruction for %s windows", state)
 		})
 	}
 }

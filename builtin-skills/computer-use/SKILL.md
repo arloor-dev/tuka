@@ -23,11 +23,13 @@ Call the `computer_agent` tool with a clear task description and completion crit
 - If the current detail pane already answers the question, return the evidence. Additional screenshots or navigation are needed only to resolve a real ambiguity.
 - A `partial` result may already answer the user’s question. Use verified findings first and explain uncertainty. Continue only for an unmet core requirement with new information or a materially different method; do not automatically repeat the same task.
 
-## Background-first execution tiers
+## Background-first automatic routing
 
-1. **L1 Semantic Background (`snapshot` + `@eN`)**: Uses Windows UI Automation (`Invoke` / `Toggle` / `Select` / `ExpandCollapse` / `SetValue`) or macOS `AXUIElement` without stealing foreground focus or moving the cursor—even when the window is occluded.
-2. **Windows only: L2 Window/Process Event (`PostMessageW`)**: Handles scrolling, plain keys, text typing, and coordinate clicks when L1.5 semantic hit-testing cannot act. Runs in the background.
-3. **Windows only: L3 Temporary Activation (`--mode activate`)**: Last resort only (global modifier shortcuts like `ctrl+b`, or apps verified via screenshot to ignore background messages), automatically restoring the user's previous foreground window and cursor afterward.
+The native controller routes each action automatically (no `--mode` flags are exposed to the subagent); whether temporary foreground activation is permitted is controlled by host policy (`TUKA_COMPUTER_ALLOW_FOCUS`, default `true`):
+
+1. **L1 Semantic Background (`snapshot` + `@eN`)**: Uses Windows UI Automation (`Invoke` / `Toggle` / `Select` / `ExpandCollapse` / `SetValue`) or macOS `AXUIElement` even when the window is occluded.
+2. **L2 Window/Process Event**: Uses `PostMessageW` (Windows) or PID-routed `CGEvent` (macOS) for eligible clicks, scrolling, and background input when semantic controls cannot act.
+3. **L3 Temporary Foreground Activation**: Used automatically only when background paths are unavailable and permitted by host policy (or directly when the target window is already focused), restoring the previous foreground window afterward when switched.
 
 ## Compact output (macOS & Windows)
 
@@ -49,5 +51,5 @@ Both `mac-ctl` and `win-ctl` return compact text for agents, with window IDs sho
 - After `show_failed`, `window_other_space` or `window_other_desktop`, use the snapshot directly when it already contains nodes. Avoid repeated `show` calls.
 - Try both Chinese and English identifiers with `--query`: e.g. 香港 and URL/Header values such as `hongkong` or `account`. A Chinese-only `matched=0` is not evidence of absence.
 - macOS marks other-Space windows with `[other-space]` and reports `window_other_space` for blocked input. Its detection uses an offscreen window with normal bounds while the foreground window fills an active display. Windows uses `[other-desktop]` and `window_other_desktop` for windows on another virtual desktop. Occluded windows on the current Space or desktop remain on-screen.
-- macOS: Snapshot the explicit window before each write. `auto` prefers AX, then eligible PID clicks and scrolling, then temporary foreground activation only when necessary (may change Spaces; focus restoration is best effort). A coordinate single click first resolves a unique AX branch. If AX cannot act, try a single PID click without a bundle allowlist. Some apps ignore it. Explicit right or double clicks can also use PID. Never substitute double for single. Verify ordinary AXPress and PID clicks via the resulting UI; do not replay. `key` and `type` require foreground. Use `--mode background` to prohibit activation. For scrolling, `pid_event` means dispatched only: wait and verify the pane before using `--mode activate` for a confirmed no-op away from a boundary. Never replay uncertain actions.
+- macOS: Snapshot the explicit window before each write. Routing is automatic: AX first, then eligible PID clicks/scrolls (or direct foreground click if the target window is already focused), and temporary foreground activation last when permitted by host policy (`TUKA_COMPUTER_ALLOW_FOCUS`). Explicit right or double clicks can also use PID. Never substitute double for single. Verify ordinary AXPress and PID clicks via the resulting UI; do not replay uncertain actions. Hidden and minimized windows are not automatically restored.
 - Windows only: use `show --window <WID> --no-restore-focus` if necessary and return `previousPid` via `restore-focus --pid` (`win_show` / `win_restore_focus`).
