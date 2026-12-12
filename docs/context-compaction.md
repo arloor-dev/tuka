@@ -63,7 +63,7 @@ flowchart TD
 | --- | --- | --- | --- | --- | --- |
 | **主对话前台压缩** | `adkbridge.Bridge.GenerateContent` → `compactionbridge.CompactWithHooks` → `Summarizer` | 默认 `0`（全量重写，ADK 保留 `liveHead`） | 继承静态前缀与缓存键，按选窗决定复用完整历史或按事件 ID 恢复内容 | 继承 `mainLLM.HostedTools`（原样声明） | `none` |
 | **子代理压缩（进程内 & 独立 Worker）** | 进程内走 `adkbridge`，独立 Worker 走 `agentworker` IPC (`summarize`) → 宿主机 `Summarizer` | 默认 `0`（全量重写，ADK 保留 `liveHead`） | 沿用前台选窗规则，独立 Worker 经 IPC 传入前缀并由宿主机恢复缓存身份 | 继承子代理自身配置（当前为空） | `none` |
-| **后台闲时压缩（Idle Compaction）** | `contextcompact.IdleWorker` → `compactionbridge.CompactIdle` → `Summarizer` | 默认 `0`，显式配置最多保留 `4` 条 | 按事件 ID 恢复选中窗口的原生多轮内容及工具签名，再追加 `RoleUser` 压缩指令 | 空 | `none` |
+| **后台闲时压缩（Idle Compaction）** | `contextcompact.IdleWorker` → `compactionbridge.CompactIdle` → `Summarizer` | 固定 `0`（全量收口，不留原生 event） | 按事件 ID 恢复选中窗口的原生多轮内容及工具签名，再追加 `RoleUser` 压缩指令 | 空 | `none` |
 
 ---
 
@@ -180,7 +180,7 @@ const (
 | **ADK 压缩桥接模块** | `daemon/adkcontextcompact/compaction.go`、`idle.go` | `RunnerConfig` 用占位值兼容 ADK 的零尾留校验。选窗后决定复用完整历史或从会话恢复窗口内容及签名 |
 | **压缩核心层** | `daemon/internal/contextcompact/summarizer.go` | 1. 彻底移除 `renderTranscript` / `sharedCap` / 多轮重试截断；<br>2. 实现单一路径原生多轮同上下文压缩（优先复用 `Prefix` 的 `SystemInstruction` / `Tools` / `Contents`，无 `Prefix` 时用 `eventsToContents`）；<br>3. 摘要落盘包装为 `RoleUser` 续跑检查点；<br>4. 升级 `DefaultPromptTemplate` 与 `SubagentPromptTemplate` 为 User-role 全量交接模板 |
 | **独立 Worker IPC** | `daemon/internal/agentworker/worker.go` | `summarize` RPC 传递可选 `Prefix`（`SystemInstruction`、`Tools`、`Contents`），宿主机用子会话和 Agent 身份生成 `PromptCacheKey` |
-| **模型栈与闲时装配** | `daemon/internal/harness/models.go`<br>`daemon/internal/harness/bootstrap.go`<br>`daemon/internal/contextcompact/idle_worker.go` | 默认闲时尾留为 `0`，显式配置上限为 `4` |
+| **模型栈与闲时装配** | `daemon/internal/harness/models.go`<br>`daemon/internal/harness/bootstrap.go`<br>`daemon/internal/contextcompact/idle_worker.go` | 默认全量重写（`0`），闲时压缩固定 `0` 尾留全量收口 |
 | **测试与文档** | `daemon/internal/model/provider/*/*_test.go`<br>`daemon/internal/model/adkbridge/compaction_test.go`<br>`daemon/internal/contextcompact/summarizer_test.go`<br>`daemon/internal/agentworker/worker_test.go`<br>`daemon/internal/harness/models_test.go`<br>`docs/architecture.md` | 补齐四家 Provider `ToolChoiceNone` 协议单测、前台 Cache-Safe Fork 前缀逐字节一致单测、`RoleUser` 续跑单测、零尾留全量重写单测、Worker IPC 透传单测，并同步更新 `docs/architecture.md` |
 
 ---

@@ -17,7 +17,6 @@ import (
 const (
 	DefaultIdleScanInterval       = 30 * time.Second
 	DefaultIdleEventRetentionSize = 0
-	MaxIdleEventRetentionSize     = 4
 	DefaultIdleMinTokens          = 85_000
 	idleCandidatePageSize         = 32
 	maxIdleCandidatesPerRun       = 256

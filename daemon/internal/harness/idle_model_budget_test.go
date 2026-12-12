@@ -36,7 +36,7 @@ func (f idleModelTransport) RoundTrip(req *http.Request) (*http.Response, error)
 func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
 	for _, tt := range []struct {
 		retention, want int
-	}{{0, 0}, {2, 2}, {10, 4}} {
+	}{{0, 0}, {2, 0}, {10, 0}} {
 		t.Run(fmt.Sprintf("retention_%d", tt.retention), func(t *testing.T) {
 			testIdleCompactionWithRetention(t, tt.retention, tt.want)
 		})
