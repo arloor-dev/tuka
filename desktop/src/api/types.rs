@@ -236,6 +236,8 @@ pub struct RunEventsResponse {
     pub early_tool_results: Vec<EarlyToolResult>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pending_steers: Vec<SteerMessage>,
+    #[serde(default)]
+    pub error: Option<ErrorView>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -1133,6 +1135,21 @@ mod tests {
         let response: ModelsResponse =
             serde_json::from_str(r#"{"defaultModel":"","models":[]}"#).unwrap();
         assert!(response.models.is_empty());
+    }
+
+    #[test]
+    fn run_events_decodes_terminal_error() {
+        let response: RunEventsResponse = serde_json::from_value(serde_json::json!({
+            "running": false,
+            "error": {"code": "timeout", "message": "stream stalled", "retryable": true}
+        }))
+        .unwrap();
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "timeout");
+        assert_eq!(error.message, "stream stalled");
+        assert!(error.retryable);
+        let legacy: RunEventsResponse = serde_json::from_str("{}").unwrap();
+        assert!(legacy.error.is_none());
     }
 
     #[test]

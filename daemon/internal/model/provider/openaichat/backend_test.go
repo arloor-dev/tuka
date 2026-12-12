@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
@@ -407,5 +408,75 @@ func TestChatJSONResponseFormatOnWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestStreamIdleTimeout(t *testing.T) {
+	const timeout = 400 * time.Millisecond
+	for _, silent := range []bool{false, true} {
+		name := "active"
+		if silent {
+			name = "silent"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &http.Client{Transport: chatRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					_ = r.Body.Close()
+					reader, writer := io.Pipe()
+					go func() {
+						defer func() { _ = writer.CloseWithError(r.Context().Err()) }()
+						for range 5 {
+							if _, err := io.WriteString(writer, ": heartbeat\n\n"); err != nil {
+								return
+							}
+							if silent {
+								<-r.Context().Done()
+								return
+							}
+							select {
+							case <-time.After(100 * time.Millisecond):
+							case <-r.Context().Done():
+								return
+							}
+						}
+						_, _ = io.WriteString(writer, "data: {\"id\":\"fixture\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+					}()
+					return &http.Response{
+						StatusCode: http.StatusOK, Body: reader,
+						Header: http.Header{"Content-Type": {"text/event-stream"}},
+					}, nil
+				})}
+				backend := mustBackend(t, Config{
+					ID: "deepseek", BaseURL: "https://fixture.invalid", HTTPClient: client,
+					APIKey: func(context.Context) (string, error) { return "fixture", nil },
+				})
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				started := time.Now()
+				stream, err := backend.Stream(ctx, tukemodel.Request{
+					Model: "fixture", RequestTimeout: timeout,
+					Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var done bool
+				for event, streamErr := range stream {
+					if streamErr != nil {
+						err = streamErr
+						break
+					}
+					done = done || event.Type == tukemodel.EventResponseDone
+				}
+				if silent {
+					var providerErr *contracts.Error
+					if done || !errors.As(err, &providerErr) || providerErr.Code != contracts.ErrTimeout || ctx.Err() != nil {
+						t.Fatalf("done=%v stream error=%v parent error=%v", done, err, ctx.Err())
+					}
+				} else if !done || err != nil || time.Since(started) <= timeout {
+					t.Fatalf("done=%v stream error=%v elapsed=%v", done, err, time.Since(started))
+				}
+			})
+		})
 	}
 }

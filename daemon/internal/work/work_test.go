@@ -325,13 +325,23 @@ func TestReviewPromptInvitesCardReview(t *testing.T) {
 		t.Fatalf("review mode must keep static SystemInstruction, got %q", sys)
 	}
 	tail := requestTailText(req)
-	for _, forbidden := range []string{"/approve", "/keep", "private-ticket"} {
+	for _, forbidden := range []string{"/approve", "/keep", "private-ticket", "file://"} {
 		if strings.Contains(sys, forbidden) || strings.Contains(tail, forbidden) {
 			t.Fatalf("review prompt exposes %q", forbidden)
 		}
 	}
-	if !strings.Contains(tail, "邀请用户审阅方案卡片") || !strings.Contains(tail, "不要对工作区文件、系统环境或外部状态做任何实际变更") {
-		t.Fatal("review tail context should remind against edits and direct the user to the plan card")
+	for _, want := range []string{
+		"邀请用户审阅方案卡片",
+		"不要对工作区文件、系统环境或外部状态做任何实际变更",
+		"实施方案质量标准",
+		"背景与现状/根因",
+		"目标与约束",
+		"详细改动设计",
+		"验证与回归清单",
+	} {
+		if !strings.Contains(tail, want) {
+			t.Fatalf("review tail context missing %q", want)
+		}
 	}
 }
 

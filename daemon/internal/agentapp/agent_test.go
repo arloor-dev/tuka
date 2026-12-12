@@ -232,6 +232,104 @@ func TestSystemInstructionStaysStableAcrossToolLoop(t *testing.T) {
 	}
 }
 
+func TestCalendarContextFreezesPerSessionAcrossMidnightAndNextDayTurns(t *testing.T) {
+	location := time.FixedZone("CST", 8*60*60)
+	var mu sync.Mutex
+	current := time.Date(2026, 12, 12, 23, 59, 55, 0, location)
+	setNow := func(next time.Time) {
+		mu.Lock()
+		current = next
+		mu.Unlock()
+	}
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return current
+	}
+
+	fixtureTool, err := functiontool.New(functiontool.Config{
+		Name: "fixture_tool", Description: "Advance the clock past midnight.",
+	}, func(agent.Context, struct{}) (map[string]any, error) {
+		setNow(time.Date(2026, 12, 13, 0, 0, 7, 0, location))
+		return map[string]any{"ok": true}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fixtureModel := &instructionRecordingModel{}
+	agentValue, err := New(Config{
+		Model: fixtureModel,
+		Tools: []tool.Tool{fixtureTool},
+		Now:   getNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := session.InMemoryService()
+	run, err := runner.New(runner.Config{
+		AppName: "tuke-test", Agent: agentValue,
+		SessionService: sessions, AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runTurn := func(sessionID, prompt string) {
+		t.Helper()
+		for _, runErr := range run.Run(
+			context.Background(), "user", sessionID,
+			genai.NewContentFromText(prompt, genai.RoleUser),
+			agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
+		) {
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+		}
+	}
+
+	// Turn 1 starts before midnight and its tool call crosses into the next day.
+	runTurn("session-a", "turn 1")
+	// Turn 2 resumes the same session two days later; the frozen calendar must stay identical.
+	setNow(time.Date(2026, 12, 14, 9, 30, 0, 0, location))
+	runTurn("session-a", "turn 2")
+	// A brand new session freezes the new date.
+	runTurn("session-b", "fresh session")
+
+	instructions := fixtureModel.recordedInstructions()
+	if len(instructions) != 4 {
+		t.Fatalf("model calls = %d, want 4", len(instructions))
+	}
+	day1 := calendarContext(time.Date(2026, 12, 12, 23, 59, 55, 0, location))
+	day3 := calendarContext(time.Date(2026, 12, 14, 9, 30, 0, 0, location))
+	if instructions[0] != instructions[1] {
+		t.Fatalf("system instruction mutated across midnight within tool loop:\nbefore: %q\nafter:  %q", instructions[0], instructions[1])
+	}
+	if instructions[0] != instructions[2] {
+		t.Fatalf("system instruction mutated on next-day turn in same session:\nturn1: %q\nturn2: %q", instructions[0], instructions[2])
+	}
+	if !strings.HasSuffix(strings.TrimSpace(instructions[0]), day1) {
+		t.Fatalf("session-a did not freeze initial calendar %q: %q", day1, instructions[0])
+	}
+	if !strings.HasSuffix(strings.TrimSpace(instructions[3]), day3) {
+		t.Fatalf("session-b did not freeze its own initial calendar %q: %q", day3, instructions[3])
+	}
+	storedA, err := sessions.Get(context.Background(), &session.GetRequest{AppName: "tuke-test", UserID: "user", SessionID: "session-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := storedA.Session.State().Get(calendarContextStateKey); err != nil || got != day1 {
+		t.Fatalf("session-a state[%q] = %#v (err=%v), want %q", calendarContextStateKey, got, err, day1)
+	}
+	storedB, err := sessions.Get(context.Background(), &session.GetRequest{AppName: "tuke-test", UserID: "user", SessionID: "session-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := storedB.Session.State().Get(calendarContextStateKey); err != nil || got != day3 {
+		t.Fatalf("session-b state[%q] = %#v (err=%v), want %q", calendarContextStateKey, got, err, day3)
+	}
+}
+
 func TestBaseInstructionDoesNotAdvertiseSkillAdditionalTools(t *testing.T) {
 	if strings.Contains(DefaultInstruction, "inspect_image") {
 		t.Fatal("base instruction advertises inspect_image before its declaring skill is loaded")

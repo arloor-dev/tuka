@@ -2720,11 +2720,25 @@ impl TukaApp {
                                     this.action_banners.retain(|(_, action)| {
                                         !matches!(action, BannerAction::Reply(session) if session == sid)
                                     });
-                                    this.send_next_queued_message(sid.to_string(), cx);
+                                    let (failed, error) = run_finished_error(&evt.payload);
+                                    if !failed {
+                                        this.send_next_queued_message(sid.to_string(), cx);
+                                    }
                                     if let Some(old) = this.pending_questions.remove(sid) {
                                         this.question_drafts.remove(&old.request_id);
                                     }
-                                    if this.current_vm.session_id == sid && !this.session_loading {
+                                    if failed {
+                                        if let Some(error) =
+                                            error.filter(|e| !e.message.trim().is_empty())
+                                        {
+                                            this.run_notices
+                                                .entry(sid.to_string())
+                                                .or_insert((error.message, false));
+                                        }
+                                        if this.current_vm.session_id == sid {
+                                            this.current_vm.running = false;
+                                        }
+                                    } else if this.current_vm.session_id == sid && !this.session_loading {
                                         this.current_vm.running = false;
                                         this.reload_session(sid.to_string(), None, cx);
                                     }
@@ -4374,6 +4388,7 @@ impl TukaApp {
                 let reset_preview = page.next_cursor < cursor && !page.events.is_empty();
                 cursor = page.next_cursor;
                 let still_running = page.running;
+                let terminal_error = page.error;
                 let pending_steers = page.pending_steers;
                 let keep_going = this
                     .update(cx, |this, cx| {
@@ -4437,7 +4452,14 @@ impl TukaApp {
                         this.running_sessions.remove(&session_id);
                         this.cancelling_sessions.remove(&session_id);
                         this.pending_steers.remove(&session_id);
-                        this.reload_session(session_id.clone(), None, cx);
+                        if let Some(error) = terminal_error.filter(|e| e.code != "cancelled") {
+                            this.current_vm.running = false;
+                            this.run_notices
+                                .insert(session_id.clone(), (error.message, false));
+                            this.notify_if_visible(cx);
+                        } else {
+                            this.reload_session(session_id.clone(), None, cx);
+                        }
                         this.refresh_git_status_if_visible(cx);
                     });
                     return;
@@ -18675,9 +18697,36 @@ fn prune_nav_history_for_session(
     *index = next_index.min(history.len().saturating_sub(1));
 }
 
+fn run_finished_error(payload: &serde_json::Value) -> (bool, Option<ErrorView>) {
+    let status = payload.get("status").and_then(|v| v.as_str());
+    let error = payload
+        .get("error")
+        .and_then(|v| serde_json::from_value::<ErrorView>(v.clone()).ok());
+    let failed = status == Some("error") || error.as_ref().is_some_and(|e| e.code != "cancelled");
+    (failed, error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_finished_distinguishes_errors_from_normal_and_legacy_events() {
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"status": "completed"}),
+            serde_json::json!({"status": "cancelled", "error": {"code": "cancelled", "message": "stopped"}}),
+        ] {
+            assert!(!run_finished_error(&payload).0);
+        }
+        assert!(run_finished_error(&serde_json::json!({"status": "error"})).0);
+        let (failed, error) = run_finished_error(&serde_json::json!({
+            "error": {"code": "timeout", "message": "stream stalled", "retryable": true}
+        }));
+        assert!(failed);
+        assert_eq!(error.unwrap().message, "stream stalled");
+    }
+
 
     #[test]
     fn inspector_arrow_navigation_includes_artifacts_and_wraps() {

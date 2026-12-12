@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3064,4 +3065,139 @@ func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testi
 	if !strings.Contains(body, "停掉命令，直接总结") {
 		t.Fatalf("expected steer message on SSE stream:\n%s", body)
 	}
+}
+
+func TestRunSSETerminalErrorIsPublishedAndClearedOnNextRun(t *testing.T) {
+	service := session.InMemoryService()
+	hub := NewEventHub()
+	defer hub.Close()
+	_, events := hub.subscribe()
+	successStarted := make(chan struct{})
+	finishSuccess := make(chan struct{})
+	fake, err := agent.New(agent.Config{
+		Name: "terminal_error_agent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				if ctx.UserContent().Parts[0].Text == "fail" {
+					partial := session.NewEvent(ctx, ctx.InvocationID())
+					partial.Author = "terminal_error_agent"
+					partial.Partial = true
+					partial.Content = genai.NewContentFromText("partial preview", genai.RoleModel)
+					if yield(partial, nil) {
+						yield(nil, contracts.ContextError("provider stream", context.DeadlineExceeded))
+					}
+					return
+				}
+				close(successStarted)
+				<-finishSuccess
+				final := session.NewEvent(ctx, ctx.InvocationID())
+				final.Author = "terminal_error_agent"
+				final.Content = genai.NewContentFromText("success", genai.RoleModel)
+				final.TurnComplete = true
+				yield(final, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := serverWithAgent(t, fake, service, func(cfg *Config) { cfg.Events = hub })
+	const userID, sessionID = "owner", "terminal-error-session"
+	if _, err := service.Create(t.Context(), &session.CreateRequest{
+		AppName: "tuke", UserID: userID, SessionID: sessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(message string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse",
+			strings.NewReader(fmt.Sprintf(`{"sessionId":%q,"message":%q}`, sessionID, message)))
+		setTestIdentity(request, userID)
+		response := httptest.NewRecorder()
+		server.ServeHTTP(response, request)
+		return response
+	}
+	finished := func(status string) map[string]any {
+		t.Helper()
+		timeout := time.After(2 * time.Second)
+		for {
+			select {
+			case event := <-events:
+				if event.Type != "run_finished" {
+					continue
+				}
+				if event.Payload["sessionId"] != sessionID || event.Payload["source"] != "desktop" || event.Payload["status"] != status {
+					t.Fatalf("run_finished payload = %#v", event.Payload)
+				}
+				return event.Payload
+			case <-timeout:
+				t.Fatal("run_finished was not published")
+			}
+		}
+	}
+	poll := func(wantRunning bool, wantError *ErrorView) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, "/api/chat/sessions/"+sessionID+"/run_events", nil)
+		setTestIdentity(request, userID)
+		response := httptest.NewRecorder()
+		server.ServeHTTP(response, request)
+		var page struct {
+			Running bool       `json:"running"`
+			Error   *ErrorView `json:"error"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != http.StatusOK || page.Running != wantRunning ||
+			(page.Error == nil) != (wantError == nil) || (page.Error != nil && *page.Error != *wantError) {
+			t.Fatalf("run_events status=%d body=%s", response.Code, response.Body)
+		}
+	}
+
+	failed := run("fail")
+	if failed.Code != http.StatusOK || !strings.Contains(failed.Body.String(), "event: error") ||
+		!strings.Contains(failed.Body.String(), "partial preview") {
+		t.Fatalf("failed run status=%d body=%s", failed.Code, failed.Body)
+	}
+	view, ok := finished("error")["error"].(*ErrorView)
+	if !ok || view.Code != string(contracts.ErrTimeout) || view.Message == "" || !view.Retryable {
+		t.Fatalf("run_finished error = %#v", view)
+	}
+	poll(false, view)
+	stored, err := service.Get(t.Context(), &session.GetRequest{AppName: "tuke", UserID: userID, SessionID: sessionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for event := range stored.Session.Events().All() {
+		if event.Partial {
+			t.Fatalf("partial event persisted: %#v", event)
+		}
+	}
+
+	release := sync.OnceFunc(func() { close(finishSuccess) })
+	defer release()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- run("succeed") }()
+	select {
+	case <-successStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("next run did not start")
+	}
+	if last := server.runs.lastError(userID, sessionID); last != nil {
+		t.Fatalf("new run retained previous error: %#v", last)
+	}
+	poll(true, nil)
+	release()
+	select {
+	case response := <-done:
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "event: done") {
+			t.Fatalf("successful run status=%d body=%s", response.Code, response.Body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("next run did not complete")
+	}
+	if payload := finished("completed"); payload["error"] != nil {
+		t.Fatalf("successful run carried an error: %#v", payload)
+	}
+	poll(false, nil)
 }

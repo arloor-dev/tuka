@@ -329,26 +329,37 @@ func TestModelHTTPClientCompactionTimeouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if client.Timeout != 10*time.Minute || client.Transport.(*http.Transport).ResponseHeaderTimeout != 2*time.Minute {
-		t.Fatalf("unexpected model client timeouts: total=%v headers=%v",
-			client.Timeout, client.Transport.(*http.Transport).ResponseHeaderTimeout)
+	transport := client.Transport.(*http.Transport)
+	if client.Timeout != 0 || transport.ResponseHeaderTimeout != 2*time.Minute || transport.TLSHandshakeTimeout != 10*time.Second {
+		t.Fatalf("unexpected model client timeouts: total=%v headers=%v TLS=%v",
+			client.Timeout, transport.ResponseHeaderTimeout, transport.TLSHandshakeTimeout)
 	}
 }
 
+type modelTestTransport func(*http.Request) (*http.Response, error)
+
+func (f modelTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client, err := newModelHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Transport = modelTestTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		w := httptest.NewRecorder()
 		var req struct {
 			Contents []*genai.Content `json:"contents"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Errorf("decode Gemini request: %v", err)
 			http.Error(w, "invalid request", http.StatusBadRequest)
-			return
+			return w.Result(), nil
 		}
 		if len(req.Contents) != 1 || len(req.Contents[0].Parts) != 1 {
 			t.Errorf("unexpected Gemini request contents: %+v", req.Contents)
 			http.Error(w, "unexpected contents", http.StatusBadRequest)
-			return
+			return w.Result(), nil
 		}
 		want := 300
 		if strings.Contains(req.Contents[0].Parts[0].Text, "<recent_events>") {
@@ -360,15 +371,11 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done\"}]},\"finishReason\":\"STOP\"}]}\n\n")
-	}))
-	defer server.Close()
-	client, err := newModelHTTPClient()
-	if err != nil {
-		t.Fatal(err)
-	}
+		return w.Result(), nil
+	})
 	stack, err := buildModelStack(t.Context(), ModelConfig{
 		Provider: ProviderGemini, Model: gemini.DefaultModel, GeminiAIStudio: true,
-		BaseURL: server.URL, APIKey: "fixture", EnableLocalCompaction: true, MaxInputTokens: 200_000,
+		BaseURL: "https://fixture.invalid", APIKey: "fixture", EnableLocalCompaction: true, MaxInputTokens: 200_000,
 	}, client, nil, slog.Default())
 	if err != nil {
 		t.Fatal(err)

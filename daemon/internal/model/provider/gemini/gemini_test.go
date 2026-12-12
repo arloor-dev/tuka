@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"cloud.google.com/go/auth"
 	"github.com/arloor/tuka/daemon/internal/contracts"
@@ -797,5 +800,82 @@ func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
 		if err != nil || cfg.ThinkingBudget == nil || *cfg.ThinkingBudget != want {
 			t.Fatalf("%s: %v %v", level, cfg, err)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestStreamIdleTimeout(t *testing.T) {
+	const timeout = 400 * time.Millisecond
+	for _, silent := range []bool{false, true} {
+		name := "active"
+		if silent {
+			name = "silent"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					_ = r.Body.Close()
+					reader, writer := io.Pipe()
+					go func() {
+						defer func() { _ = writer.CloseWithError(r.Context().Err()) }()
+						for range 5 {
+							if _, err := io.WriteString(writer, "data: {\"responseId\":\"fixture\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\"}]}}]}\n\n"); err != nil {
+								return
+							}
+							if silent {
+								<-r.Context().Done()
+								return
+							}
+							select {
+							case <-time.After(100 * time.Millisecond):
+							case <-r.Context().Done():
+								return
+							}
+						}
+						_, _ = io.WriteString(writer, "data: {\"responseId\":\"fixture\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+					}()
+					return &http.Response{
+						StatusCode: http.StatusOK, Body: reader,
+						Header: http.Header{"Content-Type": {"text/event-stream"}},
+					}, nil
+				})}
+				backend, err := New(Config{
+					BaseURL: "https://fixture.invalid", HTTPClient: client,
+					APIKey: func(context.Context) (string, error) { return "fixture", nil },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				started := time.Now()
+				stream, err := backend.Stream(ctx, tukemodel.Request{
+					Model: DefaultModel, RequestTimeout: timeout,
+					Messages: []tukemodel.Message{{Role: "user", Content: "hello"}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var done bool
+				for event, streamErr := range stream {
+					if streamErr != nil {
+						err = streamErr
+						break
+					}
+					done = done || event.Type == tukemodel.EventResponseDone
+				}
+				if silent {
+					var providerErr *contracts.Error
+					if done || !errors.As(err, &providerErr) || providerErr.Code != contracts.ErrTimeout || ctx.Err() != nil {
+						t.Fatalf("done=%v stream error=%v parent error=%v", done, err, ctx.Err())
+					}
+				} else if !done || err != nil || time.Since(started) <= timeout {
+					t.Fatalf("done=%v stream error=%v elapsed=%v", done, err, time.Since(started))
+				}
+			})
+		})
 	}
 }

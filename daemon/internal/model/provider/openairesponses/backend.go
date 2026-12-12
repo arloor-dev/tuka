@@ -314,15 +314,15 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	if req.RequestTimeout > 0 {
 		timeout = req.RequestTimeout
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	requestCtx, touch, stop := providerhttp.NewIdleContext(ctx, timeout)
 	if err := requestCtx.Err(); err != nil {
-		cancel()
+		stop()
 		return nil, contracts.ContextError(provider+" request", err)
 	}
 	key, err := b.cfg.APIKey(requestCtx)
 	if err != nil {
 		contextErr := requestCtx.Err()
-		cancel()
+		stop()
 		if contextErr != nil {
 			return nil, contracts.ContextError(provider+" credential resolution", contextErr)
 		}
@@ -330,7 +330,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	}
 	key = strings.TrimSpace(key)
 	if key == "" {
-		cancel()
+		stop()
 		return nil, contracts.E(contracts.ErrAuthRequired, provider+" credential is empty", nil)
 	}
 	comparisonResponseID := b.comparisonResponseID(req)
@@ -345,19 +345,19 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	for {
 		wire, err := b.toWireRequestContext(requestCtx, req)
 		if err != nil {
-			cancel()
+			stop()
 			return nil, err
 		}
 		payload, err := marshalStreamingRequest(wire)
 		if err != nil {
-			cancel()
+			stop()
 			return nil, contracts.E(contracts.ErrInvalidArgument, "encode "+provider+" request", err)
 		}
 		httpRequest, err := http.NewRequestWithContext(
 			requestCtx, http.MethodPost, b.cfg.BaseURL+"/responses", bytes.NewReader(payload),
 		)
 		if err != nil {
-			cancel()
+			stop()
 			return nil, contracts.E(contracts.ErrInvalidArgument, "create "+provider+" request", err)
 		}
 		httpRequest.Header.Set("Authorization", "Bearer "+key)
@@ -374,7 +374,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		response, err := b.cfg.HTTPClient.Do(httpRequest)
 		if err != nil {
 			contextErr := requestCtx.Err()
-			cancel()
+			stop()
 			if contextErr != nil {
 				return nil, contracts.ContextError(provider+" request", contextErr)
 			}
@@ -387,14 +387,16 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			response.Body.Close()
 			if response.StatusCode == http.StatusUnauthorized && !authRetried && b.cfg.OnAuthRejected != nil {
 				authRetried = true
+				touch()
 				refreshedKey, refreshErr := b.cfg.OnAuthRejected(requestCtx, key)
 				if refreshErr == nil && strings.TrimSpace(refreshedKey) != "" {
 					key = strings.TrimSpace(refreshedKey)
+					touch()
 					b.cfg.Logger.Info("refreshed OAuth token after 401; retrying OpenAI Responses request", "model", req.Model)
 					continue
 				}
 				if refreshErr != nil {
-					cancel()
+					stop()
 					var contractErr *contracts.Error
 					if errors.As(refreshErr, &contractErr) {
 						return nil, contractErr
@@ -410,10 +412,11 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 					// Changing the level makes this branch ineligible on the
 					// next attempt, so negotiation retries at most once.
 					req.Thinking.Level = level
+					touch()
 					continue
 				}
 			}
-			cancel()
+			stop()
 			code, retryable := classifyStatus(response.StatusCode)
 			message := sanitize(raw, key)
 			if isContextOverflowMessage(string(code), message) {
@@ -436,7 +439,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			if parseErr != nil || mediaType != "text/event-stream" {
 				raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
 				response.Body.Close()
-				cancel()
+				stop()
 				b.cfg.Logger.ErrorContext(requestCtx, provider+" did not return an event stream",
 					"status", response.StatusCode,
 					"content_type", contentType,
@@ -446,11 +449,12 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 				return nil, contracts.E(contracts.ErrProviderProtocol, provider+" did not return an event stream", parseErr)
 			}
 		}
-		response.Body = &boundedReadCloser{source: response.Body, remaining: b.cfg.MaxBody}
+		touch()
+		response.Body = &boundedReadCloser{source: providerhttp.WrapActivityReadCloser(response.Body, touch), remaining: b.cfg.MaxBody}
 		allowApplyPatch := b.profile.SupportsCodexApplyPatch && slices.ContainsFunc(req.Tools, func(tool tukemodel.ToolDefinition) bool {
 			return tool.Name == codexApplyPatchName
 		})
-		return b.decode(requestCtx, cancel, response, key, req.PromptCacheKey, comparisonResponseID,
+		return b.decode(requestCtx, stop, response, key, req.PromptCacheKey, comparisonResponseID,
 			req.Continuation.ProviderResponseID == "", allowApplyPatch), nil
 	}
 }

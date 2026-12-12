@@ -26,6 +26,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/provider/internal/providerhttp"
 	"google.golang.org/genai"
 )
 
@@ -267,9 +268,9 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		timeout = 5 * time.Minute
 	}
 	return func(yield func(tukemodel.StreamEvent, error) bool) {
-		requestCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		b.runStream(requestCtx, client, modelName, contents, genCfg, req, yield)
+		requestCtx, touch, stop := providerhttp.NewIdleContext(ctx, timeout)
+		defer stop()
+		b.runStream(requestCtx, touch, client, modelName, contents, genCfg, req, yield)
 	}, nil
 }
 
@@ -990,6 +991,7 @@ func buildToolResponsePart(msg tukemodel.Message) (*genai.Part, error) {
 
 func (b *Backend) runStream(
 	ctx context.Context,
+	touch func(),
 	client *genai.Client,
 	modelName string,
 	contents []*genai.Content,
@@ -1046,6 +1048,7 @@ func (b *Backend) runStream(
 		if resp == nil {
 			continue
 		}
+		touch()
 
 		if resp.ResponseID != "" && responseID == "" {
 			responseID = resp.ResponseID

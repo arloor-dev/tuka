@@ -252,29 +252,33 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	if ctx == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, "nil request context", nil)
 	}
-	requestCtx, cancel := b.requestContext(ctx)
+	timeout := b.cfg.RequestTimeout
+	if req.RequestTimeout > 0 {
+		timeout = req.RequestTimeout
+	}
+	requestCtx, touch, stop := providerhttp.NewIdleContext(ctx, timeout)
 	if err := requestCtx.Err(); err != nil {
-		cancel()
+		stop()
 		return nil, contracts.ContextError("provider request", err)
 	}
 	key, err := b.cfg.APIKey(requestCtx)
 	if err != nil {
 		if requestCtx.Err() != nil {
-			cancel()
+			stop()
 			return nil, contracts.ContextError("provider credential resolution", requestCtx.Err())
 		}
-		cancel()
+		stop()
 		return nil, contracts.E(contracts.ErrAuthRequired, "resolve provider credential", err)
 	}
 	if strings.TrimSpace(key) == "" {
-		cancel()
+		stop()
 		return nil, contracts.E(contracts.ErrAuthRequired, "provider credential is empty", nil)
 	}
 	if strings.TrimSpace(req.Model) == "" {
 		if len(b.cfg.Models) == 1 {
 			req.Model = b.cfg.Models[0].ID
 		} else {
-			cancel()
+			stop()
 			return nil, contracts.E(contracts.ErrInvalidArgument, "model is required", nil)
 		}
 	}
@@ -314,7 +318,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	if req.Thinking.Level != "" {
 		level, mapErr := tukemodel.MapThinking(b.cfg.ID, req.Thinking.Level, req.AllowDowngrade)
 		if mapErr != nil {
-			cancel()
+			stop()
 			return nil, mapErr
 		}
 		switch b.cfg.ID {
@@ -335,7 +339,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 
 	payload, err := json.Marshal(wire)
 	if err != nil {
-		cancel()
+		stop()
 		return nil, contracts.E(contracts.ErrInvalidArgument, "encode provider request", err)
 	}
 	httpRequest, err := http.NewRequestWithContext(
@@ -345,7 +349,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		bytes.NewReader(payload),
 	)
 	if err != nil {
-		cancel()
+		stop()
 		return nil, contracts.E(contracts.ErrInvalidArgument, "create provider request", err)
 	}
 	httpRequest.Header.Set("Authorization", "Bearer "+key)
@@ -359,7 +363,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	response, err := b.cfg.HTTPClient.Do(httpRequest)
 	if err != nil {
 		contextErr := requestCtx.Err()
-		cancel()
+		stop()
 		if contextErr != nil {
 			return nil, contracts.ContextError("provider request", contextErr)
 		}
@@ -370,7 +374,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		defer response.Body.Close()
 		raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
-		cancel()
+		stop()
 		code, retryable := classifyProviderStatus(response.StatusCode)
 		return nil, &contracts.Error{
 			Code:       code,
@@ -383,12 +387,13 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		mediaType, _, parseErr := mime.ParseMediaType(contentType)
 		if parseErr != nil || mediaType != "text/event-stream" {
 			response.Body.Close()
-			cancel()
+			stop()
 			return nil, contracts.E(contracts.ErrProviderProtocol, "provider did not return an event stream", parseErr)
 		}
 	}
-	response.Body = &boundedReadCloser{source: response.Body, remaining: b.cfg.MaxBody}
-	return b.decode(requestCtx, cancel, response), nil
+	touch()
+	response.Body = &boundedReadCloser{source: providerhttp.WrapActivityReadCloser(response.Body, touch), remaining: b.cfg.MaxBody}
+	return b.decode(requestCtx, stop, response), nil
 }
 
 func classifyProviderStatus(status int) (contracts.ErrorCode, bool) {

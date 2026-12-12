@@ -258,8 +258,9 @@ func (l *sessionTurnLocks) tryAcquire(userID, sessionID string) (func(), bool) {
 // at most one run per session at a time, so register never fights over a live
 // entry.
 type runRegistry struct {
-	mu   sync.Mutex
-	runs map[string]*activeRun
+	mu         sync.Mutex
+	runs       map[string]*activeRun
+	lastErrors map[string]*ErrorView
 }
 
 type EarlyToolResult struct {
@@ -289,6 +290,7 @@ func (r *runRegistry) registerStream(userID, sessionID string, cancel context.Ca
 		r.runs = make(map[string]*activeRun)
 	}
 	r.runs[key] = run
+	delete(r.lastErrors, key)
 	r.mu.Unlock()
 	unregister = func() {
 		r.mu.Lock()
@@ -305,6 +307,35 @@ func (r *runRegistry) registerStream(userID, sessionID string, cancel context.Ca
 		r.mu.Unlock()
 	}
 	return unregister, appendEvent
+}
+
+func (r *runRegistry) setLastError(userID, sessionID string, err ErrorView) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := userID + "\x00" + sessionID
+	const maxLastErrors = 128
+	if r.lastErrors == nil {
+		r.lastErrors = make(map[string]*ErrorView)
+	}
+	if len(r.lastErrors) >= maxLastErrors && r.lastErrors[key] == nil {
+		for evictedKey := range r.lastErrors {
+			delete(r.lastErrors, evictedKey)
+			break
+		}
+	}
+	r.lastErrors[key] = &err
+}
+
+func (r *runRegistry) clearLastError(userID, sessionID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.lastErrors, userID+"\x00"+sessionID)
+}
+
+func (r *runRegistry) lastError(userID, sessionID string) *ErrorView {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastErrors[userID+"\x00"+sessionID]
 }
 
 func (r *runRegistry) cancel(userID, sessionID string) bool {
@@ -1101,6 +1132,11 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 	payload := map[string]any{
 		"events": events, "nextCursor": nextCursor, "running": running,
 	}
+	if !running {
+		if lastErr := s.runs.lastError(userID, sessionID); lastErr != nil {
+			payload["error"] = lastErr
+		}
+	}
 	if early := s.runs.earlyToolResultsSnapshot(userID, sessionID); len(early) > 0 {
 		payload["earlyToolResults"] = early
 	}
@@ -1485,9 +1521,15 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	publishedRunStart := false
+	runFinishStatus := "completed"
+	var runFinishErr *ErrorView
 	defer func() {
 		if publishedRunStart && s.cfg.Events != nil {
-			s.cfg.Events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "desktop"})
+			payload := map[string]any{"sessionId": sessionID, "source": "desktop", "status": runFinishStatus}
+			if runFinishErr != nil {
+				payload["error"] = runFinishErr
+			}
+			s.cfg.Events.Publish("run_finished", payload)
 		}
 	}()
 	defer func() {
@@ -1936,6 +1978,14 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 					view.EstimatedInputTokens = rejection.Estimated
 					view.MaxInputTokens = rejection.Limit
 				}
+				if view.Code == string(contracts.ErrCancelled) {
+					runFinishStatus = "cancelled"
+					s.runs.clearLastError(userID, sessionID)
+				} else {
+					runFinishStatus = "error"
+					runFinishErr = &view
+					s.runs.setLastError(userID, sessionID, view)
+				}
 				s.cfg.Logger.ErrorContext(runContext, "Agent run failed",
 					"session_id", sessionID,
 					"error_code", view.Code,
@@ -2044,6 +2094,10 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 		turnIdx++
 	}
+	if runContext.Err() == context.Canceled {
+		runFinishStatus = "cancelled"
+	}
+	s.runs.clearLastError(userID, sessionID)
 	stopKeepalive()
 	s.waitForAsyncTitle(titleDone, titleApplyWait)
 	if !stream.isGone() {

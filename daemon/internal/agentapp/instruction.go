@@ -11,11 +11,14 @@ import (
 	"google.golang.org/genai"
 )
 
+const calendarContextStateKey = "_tukeCalendarContextV1"
+
 var chineseWeekdays = [...]string{"星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"}
 
-// calendarContext is the day-stable suffix appended to the assembled system
-// prompt. It includes the local calendar date and timezone but never the clock
-// time, so same-day model calls keep a reusable DeepSeek prefix.
+// calendarContext formats the calendar date and timezone suffix appended to the
+// assembled system prompt. It omits the clock time and is frozen into session
+// state on the first model call so a session crossing midnight never mutates
+// its SystemInstruction and invalidates Prompt Cache.
 func calendarContext(now time.Time) string {
 	if now.Location() == nil {
 		now = now.UTC()
@@ -44,17 +47,43 @@ func newCalendarBeforeModelCallback(now func() time.Time) llmagent.BeforeModelCa
 	if now == nil {
 		now = time.Now
 	}
-	return func(_ agent.Context, request *model.LLMRequest) (*model.LLMResponse, error) {
-		appendCalendarContext(request, now())
+	return func(ctx agent.Context, request *model.LLMRequest) (*model.LLMResponse, error) {
+		appendCalendarSuffix(request, sessionCalendarContext(ctx, now))
 		return nil, nil
 	}
 }
 
+func sessionCalendarContext(ctx agent.Context, now func() time.Time) string {
+	if ctx != nil {
+		if state := ctx.State(); state != nil {
+			if raw, err := state.Get(calendarContextStateKey); err == nil {
+				if frozen, ok := raw.(string); ok && frozen != "" {
+					return frozen
+				}
+			}
+			suffix := calendarContext(now())
+			_ = state.Set(calendarContextStateKey, suffix)
+			return suffix
+		}
+		if state := ctx.ReadonlyState(); state != nil {
+			if raw, err := state.Get(calendarContextStateKey); err == nil {
+				if frozen, ok := raw.(string); ok && frozen != "" {
+					return frozen
+				}
+			}
+		}
+	}
+	return calendarContext(now())
+}
+
 func appendCalendarContext(request *model.LLMRequest, now time.Time) {
-	if request == nil {
+	appendCalendarSuffix(request, calendarContext(now))
+}
+
+func appendCalendarSuffix(request *model.LLMRequest, suffix string) {
+	if request == nil || suffix == "" {
 		return
 	}
-	suffix := calendarContext(now)
 	if request.Config == nil {
 		request.Config = &genai.GenerateContentConfig{}
 	}

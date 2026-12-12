@@ -88,7 +88,7 @@ type Config struct {
 	MaxOutputTokens int32
 	// BeforeModelCallbacks run after ADK has assembled the complete request.
 	BeforeModelCallbacks []llmagent.BeforeModelCallback
-	// Now, if set, supplies the clock for the day-stable calendar suffix.
+	// Now, if set, supplies the clock for the session-frozen calendar suffix.
 	// Nil uses time.Now. The suffix never includes the time of day.
 	Now func() time.Time
 	// AfterModelCallbacks observe provider usage after each model response.
@@ -118,8 +118,8 @@ func New(cfg Config) (agent.Agent, error) {
 	if cfg.MaxOutputTokens <= 0 {
 		cfg.MaxOutputTokens = DefaultMaxOutputTokens
 	}
-	// Append the day-stable date/timezone suffix after ADK instruction, identity,
-	// and skill catalog processors.
+	// Append the session-frozen date/timezone suffix after ADK instruction,
+	// identity, and skill catalog processors.
 	beforeModel := append([]llmagent.BeforeModelCallback{
 		newCalendarBeforeModelCallback(cfg.Now),
 	}, cfg.BeforeModelCallbacks...)

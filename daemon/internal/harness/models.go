@@ -344,5 +344,5 @@ func newModelHTTPClient() (*http.Client, error) {
 	modelTransport.ResponseHeaderTimeout = 2 * time.Minute
 	modelTransport.TLSHandshakeTimeout = 10 * time.Second
 	hostenv.RegisterProxyTransport(modelTransport)
-	return &http.Client{Transport: modelTransport, Timeout: 10 * time.Minute}, nil
+	return &http.Client{Transport: modelTransport}, nil
 }

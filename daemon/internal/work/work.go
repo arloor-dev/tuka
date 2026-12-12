@@ -40,7 +40,7 @@ type Document struct {
 	Source           string `json:"source_path,omitempty" jsonschema:"Original artifact path only when explicitly importing a new plan for review"`
 	Type             string `json:"type" jsonschema:"implementation_plan (Plan mode or explicit plan request)"`
 	Title            string `json:"title"`
-	Content          string `json:"content" jsonschema:"Markdown document"`
+	Content          string `json:"content" jsonschema:"Markdown implementation plan grounded in verified file paths, symbols, constraints, module-level changes, and concrete verification steps"`
 	Summary          string `json:"summary,omitempty" jsonschema:"Keep key decisions, constraints and verification criteria for resumption"`
 	NewWork          bool   `json:"new_work,omitempty" jsonschema:"Only when starting a different user task"`
 }
@@ -218,6 +218,23 @@ func BeforeTool(ctx agent.Context, candidate tool.Tool, _ map[string]any) (map[s
 
 const workPrompt = `工作产物：默认直接回答或执行，不主动建卡片/清单。仅在 ≥3 个实质阶段（或用户要求）时用 update_todos；Auto 模式不主动写 implementation_plan（除非用户明确要求写方案/设计文档）。`
 
+const planModePrompt = `当前 Plan 模式：仅做调研、澄清与方案编写，不要对工作区文件、系统环境或外部状态做任何实际变更。
+
+调研与决策：
+- 落笔前先充分只读排查相关代码、配置、调用链与测试，不得凭猜测写方案；存在影响架构或行为的关键歧义时先用 ask_user 澄清，常规可逆细节按仓库约定自行敲定。
+
+实施方案质量标准（通过 write_artifact 写入 implementation_plan）：
+- 以可直接评审并照单实施为标准，信息密集、克制准确，不写空泛套话，也不粘贴大段完整实现代码。
+- 按任务性质组织清晰结构（简单任务可精简，复杂改动推荐包含以下部分）：
+  1. 背景与现状/根因：基于已核实的代码事实说明问题链路或现状，用反引号锚定具体文件路径、关键符号或行号（如 ` + "`path/to/file.go:42`" + `），必要时说明为何某些部分不应改动。
+  2. 目标与约束：列出预期行为、范围边界、兼容性要求及不可破坏的不变量。
+  3. 详细改动设计：按模块/文件分节，明确新增或修改的文件、核心类型/函数/字段签名、关键分支与边界处理（仅在接口或数据结构需要明确时附简短代码片段）。
+  4. 验证与回归清单：列出需新增或更新的测试文件、核心用例场景，以及具体的构建/测试验证命令。
+- 同时在 summary 中提炼关键决策、硬约束与验收标准，便于后续执行与恢复。
+
+结束本轮：
+- 用 write_artifact 写入完整方案后立即结束本轮；聊天正文仅用 1–3 句简述核心思路并邀请用户审阅方案卡片。客户端会展示正文及「批准并执行 / 提出修改」按钮。不要在回复正文中输出原始审批或保留命令，也不要展示审批 UUID。禁止执行实际变更，不能自行批准。`
+
 func BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 	t := current(ctx)
 	if t == nil {
@@ -248,7 +265,7 @@ func BeforeModel(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, 
 	case t.keep:
 		tailNotes = append(tailNotes, "当前为仅保留操作：仅告知用户方案已保留，不执行任何操作。")
 	case s.Review:
-		tailNotes = append(tailNotes, "当前 Plan 模式：仅做调研、澄清与方案编写，不要对工作区文件、系统环境或外部状态做任何实际变更。可按需使用各类工具进行只读排查与信息收集，用 write_artifact 写入完整的 implementation_plan，写完立即结束本轮。聊天正文仅用 1–3 句简述结论并邀请用户审阅方案卡片。客户端会展示正文及「批准并执行 / 提出修改」按钮。不要在回复正文中输出原始审批或保留命令，也不要展示审批 UUID。禁止执行实际变更，不能自行批准。")
+		tailNotes = append(tailNotes, planModePrompt)
 	case t.justApproved && s.Approved:
 		tailNotes = append(tailNotes, "用户已批准当前方案，按该版本及用户的执行附注（如有）执行。若需实质变更请提示用户重新 /plan。")
 	}
