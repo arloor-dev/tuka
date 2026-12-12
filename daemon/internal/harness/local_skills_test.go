@@ -32,7 +32,7 @@ func TestLocalSkillToolsUseSessionCatalog(t *testing.T) {
 		"bundled/SKILL.md": &fstest.MapFile{Data: []byte("---\nname: bundled\ndescription: bundled only\n---\nBUNDLED_ONLY_BODY")},
 	})
 	loader := workspace.Loader{Home: home, Fallback: fallback}
-	ts, err := newSkillToolset(context.Background(), loader.SkillSource(base), nil)
+	ts, err := newSkillToolset(context.Background(), loader.SkillSource(base))
 	if err != nil {
 		t.Fatal(err)
 	}

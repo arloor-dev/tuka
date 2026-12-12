@@ -475,7 +475,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			}
 		}
 		var inspectTool tool.Tool
-		var additional []tool.Tool
 		if cfg.Tools.InspectImage {
 			var inspectErr error
 			inspectTool, inspectErr = webtools.NewInspectImageTool(webtools.InspectImageConfig{
@@ -491,7 +490,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			if inspectErr != nil {
 				return app, fmt.Errorf("configure inspect_image: %w", inspectErr)
 			}
-			additional = append(additional, inspectTool)
+			providerTools = append(providerTools, inspectTool)
 		}
 		if app.browserSessions != nil {
 			browserConfig := browseragent.ToolConfig{
@@ -597,7 +596,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			}
 			computerTasks[provider] = taskRunner
 		}
-		agentSkillToolset, skillErr := newSkillToolset(ctx, skillSource, additional)
+		agentSkillToolset, skillErr := newSkillToolset(ctx, skillSource)
 		if skillErr != nil {
 			return app, skillErr
 		}

@@ -330,12 +330,6 @@ func TestCalendarContextFreezesPerSessionAcrossMidnightAndNextDayTurns(t *testin
 	}
 }
 
-func TestBaseInstructionDoesNotAdvertiseSkillAdditionalTools(t *testing.T) {
-	if strings.Contains(DefaultInstruction, "inspect_image") {
-		t.Fatal("base instruction advertises inspect_image before its declaring skill is loaded")
-	}
-}
-
 func TestBaseInstructionDocumentsCrossPlatformShellWithoutBashSession(t *testing.T) {
 	if !strings.Contains(DefaultInstruction, "shell") {
 		t.Fatal("base instruction is missing shell tool guidance")

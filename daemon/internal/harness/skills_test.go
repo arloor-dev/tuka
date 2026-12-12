@@ -33,7 +33,7 @@ func TestNewSkillToolsetLoadsBundledSkills(t *testing.T) {
 	if !slices.Equal(names, wantNames) {
 		t.Fatalf("built-in skill names = %v, want %v", names, wantNames)
 	}
-	toolset, err := newSkillToolset(context.Background(), builtin, []tool.Tool{namedTool{name: "inspect_image"}})
+	toolset, err := newSkillToolset(context.Background(), builtin)
 	if err != nil {
 		t.Fatalf("newSkillToolset: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestNewSkillToolsetLoadsBundledSkills(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Tools: %v", err)
 	}
-	want := []string{"list_skills", "load_skill", "load_skill_resource", "inspect_image"}
+	want := []string{"list_skills", "load_skill", "load_skill_resource"}
 	if len(tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d", len(tools), len(want))
 	}
@@ -105,210 +105,33 @@ func TestValidateConfigAllowsZeroModelsForDesktopOnboarding(t *testing.T) {
 	}
 }
 
-func TestSkillToolsetExposesDeclaredAdditionalTools(t *testing.T) {
+// Prompt-cache invariant: tool declarations (including inspect_image) must stay
+// identical before and after load_skill across turns and sessions.
+func TestSkillLoadKeepsToolDeclarationsStable(t *testing.T) {
 	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
-		{Name: "other-skill", Description: "No extra tools."},
 		{
 			Name:        "wechat-messages",
 			Description: "WeChat history.",
-			Metadata:    map[string]string{additionalToolsMetadataKey: "inspect_image, missing_tool, inspect_image"},
+			Metadata:    map[string]string{"adk_additional_tools": "inspect_image"},
 		},
 	}}
-	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{
-		namedTool{name: "zeta_tool"},
-		namedTool{name: "inspect_image"},
-		namedTool{name: "load_skill"},
-	})
+	toolset, err := newSkillToolset(context.Background(), source)
 	if err != nil {
 		t.Fatalf("newSkillToolset: %v", err)
 	}
-	tools, err := toolset.Tools(nil)
-	if err != nil {
-		t.Fatalf("Tools: %v", err)
-	}
-	want := []string{"list_skills", "load_skill", "load_skill_resource", "inspect_image"}
-	if len(tools) != len(want) {
-		t.Fatalf("tool names = %v, want %v", toolNames(tools), want)
-	}
-	for index, name := range want {
-		if tools[index].Name() != name {
-			t.Fatalf("tool %d name = %q, want %q", index, tools[index].Name(), name)
-		}
-	}
-}
-
-func TestSkillToolsetMergesAdditionalToolsInNameOrder(t *testing.T) {
-	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
-		{Name: "alpha", Description: "A.", Metadata: map[string]string{additionalToolsMetadataKey: "zeta_tool"}},
-		{Name: "beta", Description: "B.", Metadata: map[string]string{additionalToolsMetadataKey: "inspect_image"}},
-	}}
-	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{
-		namedTool{name: "zeta_tool"},
-		namedTool{name: "inspect_image"},
-	})
-	if err != nil {
-		t.Fatalf("newSkillToolset: %v", err)
-	}
-	tools, err := toolset.Tools(nil)
-	if err != nil {
-		t.Fatalf("Tools: %v", err)
-	}
-	got := toolNames(tools)
-	want := []string{"list_skills", "load_skill", "load_skill_resource", "inspect_image", "zeta_tool"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("tool names = %v, want %v", got, want)
-	}
-}
-
-func TestSkillToolsetFallsBackToAllowedTools(t *testing.T) {
-	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
-		{Name: "wechat-messages", Description: "WeChat history.", AllowedTools: []string{"shell", "inspect_image"}},
-	}}
-	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{namedTool{name: "inspect_image"}})
-	if err != nil {
-		t.Fatalf("newSkillToolset: %v", err)
-	}
-	tools, err := toolset.Tools(nil)
-	if err != nil {
-		t.Fatalf("Tools: %v", err)
-	}
-	got := toolNames(tools)
-	want := []string{"list_skills", "load_skill", "load_skill_resource", "inspect_image"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("tool names = %v, want %v", got, want)
-	}
-}
-
-func TestAdditionalToolHiddenUntilDeclaringSkillIsLoaded(t *testing.T) {
-	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
-		{Name: "other-skill", Description: "Other.", Metadata: map[string]string{additionalToolsMetadataKey: "zeta_tool"}},
-		{Name: "wechat-messages", Description: "WeChat history.", Metadata: map[string]string{additionalToolsMetadataKey: "inspect_image"}},
-	}}
-	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{
-		namedTool{name: "zeta_tool"},
-		namedTool{name: "inspect_image"},
-	})
-	if err != nil {
-		t.Fatalf("newSkillToolset: %v", err)
-	}
-	tools, err := toolset.Tools(nil)
-	if err != nil {
-		t.Fatalf("Tools: %v", err)
-	}
-	inspect := findTool(t, tools, "inspect_image")
-	processor, ok := inspect.(requestProcessor)
-	if !ok {
-		t.Fatalf("inspect_image type %T does not process requests", inspect)
-	}
-
-	loadSkill := findTool(t, tools, "load_skill").(functionTool)
-	ctx := newTestAgentContext("invocation-1")
-	beforeLoad := &model.LLMRequest{}
-	if err := processor.ProcessRequest(ctx, beforeLoad); err != nil {
-		t.Fatalf("ProcessRequest before load_skill: %v", err)
-	}
-	if _, visible := beforeLoad.Tools["inspect_image"]; visible {
-		t.Fatal("inspect_image is visible before load_skill")
-	}
-
-	if _, err := loadSkill.Run(ctx, map[string]any{"name": "other-skill"}); err != nil {
-		t.Fatalf("load other skill: %v", err)
-	}
-	afterOtherSkill := &model.LLMRequest{}
-	if err := processor.ProcessRequest(ctx, afterOtherSkill); err != nil {
-		t.Fatalf("ProcessRequest after other skill: %v", err)
-	}
-	if _, visible := afterOtherSkill.Tools["inspect_image"]; visible {
-		t.Fatal("inspect_image is visible after loading an unrelated skill")
-	}
-
-	if _, err := loadSkill.Run(ctx, map[string]any{"name": "wechat-messages"}); err != nil {
-		t.Fatalf("load declaring skill: %v", err)
-	}
-	afterDeclaringSkill := &model.LLMRequest{}
-	if err := processor.ProcessRequest(ctx, afterDeclaringSkill); err != nil {
-		t.Fatalf("ProcessRequest after declaring skill: %v", err)
-	}
-	if _, visible := afterDeclaringSkill.Tools["inspect_image"]; !visible {
-		t.Fatal("inspect_image is hidden after loading wechat-messages")
-	}
-	if got := functionDeclarationNames(afterDeclaringSkill); !slices.Equal(got, []string{"inspect_image"}) {
-		t.Fatalf("function declarations = %v, want [inspect_image]", got)
-	}
-
-	repeatedRequest := &model.LLMRequest{}
-	if err := processor.ProcessRequest(ctx, repeatedRequest); err != nil {
-		t.Fatalf("ProcessRequest after repeated load state: %v", err)
-	}
-	if got := functionDeclarationNames(repeatedRequest); !slices.Equal(got, []string{"inspect_image"}) {
-		t.Fatalf("repeated function declarations = %v, want [inspect_image]", got)
-	}
-}
-
-func TestFailedLoadSkillDoesNotExposeAdditionalTool(t *testing.T) {
-	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
-		{Name: "wechat-messages", Description: "WeChat history.", Metadata: map[string]string{additionalToolsMetadataKey: "inspect_image"}},
-	}}
-	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{namedTool{name: "inspect_image"}})
-	if err != nil {
-		t.Fatalf("newSkillToolset: %v", err)
-	}
-	tools, err := toolset.Tools(nil)
-	if err != nil {
-		t.Fatalf("Tools: %v", err)
-	}
-	loadSkill := findTool(t, tools, "load_skill").(functionTool)
-	processor := findTool(t, tools, "inspect_image").(requestProcessor)
-	ctx := newTestAgentContext("invocation-failed-load")
-	if _, err := loadSkill.Run(ctx, map[string]any{"name": "missing-skill"}); err == nil {
-		t.Fatal("load_skill unexpectedly loaded a missing skill")
-	}
-	req := &model.LLMRequest{}
-	if err := processor.ProcessRequest(ctx, req); err != nil {
-		t.Fatalf("ProcessRequest: %v", err)
-	}
-	if _, visible := req.Tools["inspect_image"]; visible {
-		t.Fatal("inspect_image is visible after a failed load_skill")
-	}
-}
-
-func TestLoadedAdditionalToolSkillsAcceptsPersistedJSONList(t *testing.T) {
-	state := testState{
-		loadedAdditionalToolSkillsStateKey: []any{"wechat-messages", " other-skill ", "wechat-messages"},
-	}
-	loaded, err := loadedAdditionalToolSkills(state)
-	if err != nil {
-		t.Fatalf("loadedAdditionalToolSkills: %v", err)
-	}
-	if _, ok := loaded["wechat-messages"]; !ok {
-		t.Fatal("persisted wechat-messages skill is missing")
-	}
-	if _, ok := loaded["other-skill"]; !ok {
-		t.Fatal("persisted other-skill is missing")
-	}
-	if len(loaded) != 2 {
-		t.Fatalf("loaded skills = %v, want two unique names", loaded)
-	}
-}
-
-func TestAdditionalToolAppearsAndRunsAfterLoadSkillInADKLoop(t *testing.T) {
-	source := staticSkillSource{frontmatters: []*skill.Frontmatter{
-		{Name: "wechat-messages", Description: "WeChat history.", Metadata: map[string]string{additionalToolsMetadataKey: "inspect_image"}},
-	}}
-	toolset, err := newSkillToolset(context.Background(), source, []tool.Tool{namedTool{name: "inspect_image"}})
-	if err != nil {
-		t.Fatalf("newSkillToolset: %v", err)
-	}
-	fixtureModel := &additionalToolSequenceModel{}
+	fixtureModel := &stableToolsSequenceModel{}
 	agentValue, err := llmagent.New(llmagent.Config{
-		Name: "skill-gate-test", Model: fixtureModel, Toolsets: []tool.Toolset{toolset},
+		Name:     "skill-stable-tools-test",
+		Model:    fixtureModel,
+		Tools:    []tool.Tool{namedTool{name: "inspect_image"}},
+		Toolsets: []tool.Toolset{toolset},
 	})
 	if err != nil {
 		t.Fatalf("llmagent.New: %v", err)
 	}
 	sessions := session.InMemoryService()
 	run, err := runner.New(runner.Config{
-		AppName: "skill-gate-test", Agent: agentValue,
+		AppName: "skill-stable-tools-test", Agent: agentValue,
 		SessionService: sessions, AutoCreateSession: true,
 	})
 	if err != nil {
@@ -322,24 +145,7 @@ func TestAdditionalToolAppearsAndRunsAfterLoadSkillInADKLoop(t *testing.T) {
 			t.Fatal(runErr)
 		}
 	}
-	restoredToolset, err := newSkillToolset(context.Background(), source, []tool.Tool{namedTool{name: "inspect_image"}})
-	if err != nil {
-		t.Fatalf("restore newSkillToolset: %v", err)
-	}
-	restoredAgent, err := llmagent.New(llmagent.Config{
-		Name: "skill-gate-test", Model: fixtureModel, Toolsets: []tool.Toolset{restoredToolset},
-	})
-	if err != nil {
-		t.Fatalf("restore llmagent.New: %v", err)
-	}
-	restoredRun, err := runner.New(runner.Config{
-		AppName: "skill-gate-test", Agent: restoredAgent,
-		SessionService: sessions, AutoCreateSession: true,
-	})
-	if err != nil {
-		t.Fatalf("restore runner.New: %v", err)
-	}
-	for _, runErr := range restoredRun.Run(
+	for _, runErr := range run.Run(
 		context.Background(), "user", "session",
 		genai.NewContentFromText("start a new turn", genai.RoleUser), agent.RunConfig{},
 	) {
@@ -347,48 +153,20 @@ func TestAdditionalToolAppearsAndRunsAfterLoadSkillInADKLoop(t *testing.T) {
 			t.Fatal(runErr)
 		}
 	}
-	for _, runErr := range restoredRun.Run(
-		context.Background(), "user", "new-session",
-		genai.NewContentFromText("start a separate session", genai.RoleUser), agent.RunConfig{},
-	) {
-		if runErr != nil {
-			t.Fatal(runErr)
-		}
-	}
 
-	want := [][]string{
-		{"list_skills", "load_skill", "load_skill_resource"},
-		{"list_skills", "load_skill", "load_skill_resource", "inspect_image"},
-		{"list_skills", "load_skill", "load_skill_resource", "inspect_image"},
-		{"list_skills", "load_skill", "load_skill_resource", "inspect_image"},
-		{"list_skills", "load_skill", "load_skill_resource"},
+	want := []string{"inspect_image", "list_skills", "load_skill", "load_skill_resource"}
+	if len(fixtureModel.declarations) != 4 {
+		t.Fatalf("model requests = %d, want 4: %v", len(fixtureModel.declarations), fixtureModel.declarations)
 	}
-	if len(fixtureModel.declarations) != len(want) {
-		t.Fatalf("model requests = %d, want %d: %v", len(fixtureModel.declarations), len(want), fixtureModel.declarations)
-	}
-	for index := range want {
-		if !slices.Equal(fixtureModel.declarations[index], want[index]) {
-			t.Fatalf("request %d declarations = %v, want %v", index+1, fixtureModel.declarations[index], want[index])
+	for index, got := range fixtureModel.declarations {
+		if !slices.Equal(got, want) {
+			t.Fatalf("request %d declarations = %v, want %v", index+1, got, want)
 		}
-	}
-	if len(fixtureModel.instructions) != len(want) {
-		t.Fatalf("system instructions = %d, want %d", len(fixtureModel.instructions), len(want))
 	}
 	for index := 1; index < len(fixtureModel.instructions); index++ {
 		if fixtureModel.instructions[index] != fixtureModel.instructions[0] {
 			t.Fatalf("system instruction changed between requests 1 and %d", index+1)
 		}
-	}
-}
-
-func TestAdditionalToolMetadataParsing(t *testing.T) {
-	content := []byte("---\nname: sample-vision\ndescription: Vision helper\nmetadata:\n  adk_additional_tools: inspect_image\n---\nUse inspect_image.\n")
-	frontmatter, _, err := skill.ParseBytes(content)
-	if err != nil {
-		t.Fatalf("parse sample skill: %v", err)
-	}
-	if !slices.Contains(additionalToolNames(frontmatter), "inspect_image") {
-		t.Fatalf("adk_additional_tools = %q, want inspect_image", frontmatter.Metadata[additionalToolsMetadataKey])
 	}
 }
 
@@ -448,25 +226,6 @@ func (s testState) All() iter.Seq2[string, any] {
 	}
 }
 
-func toolNames(tools []tool.Tool) []string {
-	names := make([]string, 0, len(tools))
-	for _, candidate := range tools {
-		names = append(names, candidate.Name())
-	}
-	return names
-}
-
-func findTool(t *testing.T, tools []tool.Tool, name string) tool.Tool {
-	t.Helper()
-	for _, candidate := range tools {
-		if candidate.Name() == name {
-			return candidate
-		}
-	}
-	t.Fatalf("tool %q not found in %v", name, toolNames(tools))
-	return nil
-}
-
 func functionDeclarationNames(req *model.LLMRequest) []string {
 	if req.Config == nil {
 		return nil
@@ -480,15 +239,15 @@ func functionDeclarationNames(req *model.LLMRequest) []string {
 	return names
 }
 
-type additionalToolSequenceModel struct {
+type stableToolsSequenceModel struct {
 	calls        int
 	declarations [][]string
 	instructions []string
 }
 
-func (*additionalToolSequenceModel) Name() string { return "additional-tool-sequence" }
+func (*stableToolsSequenceModel) Name() string { return "stable-tools-sequence" }
 
-func (m *additionalToolSequenceModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+func (m *stableToolsSequenceModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	m.calls++
 	m.declarations = append(m.declarations, functionDeclarationNames(req))
 	var instruction strings.Builder

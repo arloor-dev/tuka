@@ -2,8 +2,6 @@
 name: agent-browser
 description: Browser automation via Tuka's isolated browser subagent powered by agent-browser. Use when the user needs to interact with websites, including navigating pages, filling forms, clicking buttons, taking screenshots, extracting data from JS-rendered pages, testing web apps, or automating any browser task using the user's Edge (or fallback Chrome) profile.
 allowed-tools: Bash(agent-browser:*), Bash(npx agent-browser:*)
-metadata:
-  adk_additional_tools: inspect_image
 ---
 
 # agent-browser (Subagent Mode)

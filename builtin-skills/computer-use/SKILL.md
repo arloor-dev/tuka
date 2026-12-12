@@ -1,8 +1,6 @@
 ---
 name: computer-use
 description: Background-first desktop application automation via Tuka's isolated computer subagent (`computer_agent`), backed by native `win-ctl` (Windows UI Automation + PrintWindow + PostMessageW) and `mac-ctl` (macOS AXUIElement + ScreenCaptureKit + CGEvent). Use when the user needs to inspect, screenshot, click, type, or automate native desktop applications (such as GPUI/Electron/Win32/AppKit apps) outside web browsers.
-metadata:
-  adk_additional_tools: inspect_image
 ---
 
 # computer-use (Subagent Mode)
