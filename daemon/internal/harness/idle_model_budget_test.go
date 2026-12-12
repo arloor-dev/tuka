@@ -19,13 +19,36 @@ import (
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 )
 
+type idleModelTransport http.HandlerFunc
+
+func (f idleModelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	f(w, req)
+	res := w.Result()
+	res.Request = req
+	return res, nil
+}
+
 func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
+	for _, tt := range []struct {
+		retention, want int
+	}{{0, 0}, {2, 2}, {10, 4}} {
+		t.Run(fmt.Sprintf("retention_%d", tt.retention), func(t *testing.T) {
+			testIdleCompactionWithRetention(t, tt.retention, tt.want)
+		})
+	}
+}
+
+func testIdleCompactionWithRetention(t *testing.T, retention, wantRetained int) {
+	t.Helper()
 	ctx := t.Context()
 	var catalogCalls, summaryCalls, chatCalls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const upstream = "https://idle-model.test"
+	transport := idleModelTransport(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
 			catalogCalls.Add(1)
@@ -57,8 +80,7 @@ func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
 			t.Errorf("unexpected provider path: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 		}
-	}))
-	defer upstream.Close()
+	})
 
 	root := t.TempDir()
 	t.Setenv("HOME", root)
@@ -102,17 +124,19 @@ func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("OPENAI_BASE_URL", "")
 	if err := localsettings.SaveFile(configPath, localsettings.FileConfig{
-		OpenAI: localsettings.ProviderConfig{APIKey: "fixture", BaseURL: upstream.URL + "/v1/"},
+		OpenAI: localsettings.ProviderConfig{APIKey: "fixture", BaseURL: upstream + "/v1/"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	app, err := Bootstrap(ctx, Config{
 		AppName: "tuka", AgentName: "tuka_general_agent", Instruction: "Answer briefly.",
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), DataDir: dataDir, ConfigPath: configPath,
-		Isolation: IsolationConfig{DatabasePath: dbPath, WorkspaceDir: filepath.Join(root, "workspace")},
+		Isolation:  IsolationConfig{DatabasePath: dbPath, WorkspaceDir: filepath.Join(root, "workspace")},
+		HTTPClient: &http.Client{Transport: transport},
 		Models: []ModelConfig{{
-			Provider: ProviderOpenAI, Model: "gpt-large", BaseURL: upstream.URL + "/v1", APIKey: "fixture",
+			Provider: ProviderOpenAI, Model: "gpt-large", BaseURL: upstream + "/v1", APIKey: "fixture",
 			MaxInputTokens: 100000, MaxOutputTokens: 2000, EnableLocalCompaction: true,
+			EventRetentionSize: &retention,
 		}},
 		IdleCompaction: IdleCompactionConfig{Enabled: true, IdleAfter: 20 * time.Minute, MinTokens: 50000},
 		HTTP:           HTTPConfig{InternalAPIKey: token, DefaultUserID: "local", DefaultModel: ProviderOpenAI},
@@ -133,11 +157,11 @@ func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
 		}
 		return rec.Body.String()
 	}
-	if body := request("/api/chat/settings/models", `{"provider":"openai","preferCache":true}`); !strings.Contains(body, `"contextWindow":15000`) {
-		t.Fatalf("picker did not expose model limits: %s", body)
-	}
 	if got := app.idleCompactor.RunOnce(ctx); got != 0 {
 		t.Fatalf("before switch: compacted %d sessions, want 0", got)
+	}
+	if body := request("/api/chat/settings/models", `{"provider":"openai","preferCache":true}`); !strings.Contains(body, `"contextWindow":15000`) {
+		t.Fatalf("picker did not expose model limits: %s", body)
 	}
 	request("/api/chat/run_sse", `{"sessionId":"chat","message":"hello","chatModel":{"id":"gpt-small","thinkingLevel":"low"}}`)
 	if chatCalls.Load() != 1 || summaryCalls.Load() != 0 {
@@ -172,5 +196,14 @@ func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
 	}
 	if !found || catalogCalls.Load() != 1 {
 		t.Fatalf("want persisted idle compaction and one shared catalog fetch: found=%v catalog calls=%d", found, catalogCalls.Load())
+	}
+	retained := 0
+	for _, ev := range compactionbridge.EffectiveEvents(stored.Session) {
+		if ev != nil && ev.Actions.Compaction == nil {
+			retained++
+		}
+	}
+	if retained != wantRetained {
+		t.Fatalf("retention %d left %d raw events, want %d", retention, retained, wantRetained)
 	}
 }

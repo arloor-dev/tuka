@@ -14,6 +14,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -39,14 +40,56 @@ type Result struct {
 	Err         error
 }
 
+// Prefix carries the caller's static prompt prefix and verbatim history into
+// the summarizer for cache-safe in-context compaction.
+type Prefix struct {
+	SystemInstruction *genai.Content
+	Tools             []*genai.Tool
+	Contents          []*genai.Content
+}
+
+type prefixContextKey struct{}
+
+// WithPrefix attaches a cache-safe fork prefix to ctx for downstream summarizers.
+func WithPrefix(ctx context.Context, prefix Prefix) context.Context {
+	return context.WithValue(ctx, prefixContextKey{}, prefix)
+}
+
+// PrefixFromContext returns the fork prefix attached by CompactWithHooks or an
+// isolated worker RPC, if any.
+func PrefixFromContext(ctx context.Context) (Prefix, bool) {
+	p, ok := ctx.Value(prefixContextKey{}).(Prefix)
+	return p, ok
+}
+
+type zeroRetentionSummarizer struct {
+	compaction.Summarizer
+}
+
+func (s zeroRetentionSummarizer) GetGoogleLLMVariant() genai.Backend {
+	if summarizer, ok := s.Summarizer.(interface{ GetGoogleLLMVariant() genai.Backend }); ok {
+		return summarizer.GetGoogleLLMVariant()
+	}
+	return genai.BackendUnspecified
+}
+
 // RunnerConfig keeps stored summaries enabled but prevents ADK from triggering
-// on billing usage before the actual prompt has been assembled.
+// on billing usage before the actual prompt has been assembled. When the caller
+// configures EventRetentionSize == 0 (full rewrite), RunnerConfig substitutes a
+// placeholder 1 to satisfy ADK Validate() and marks the summarizer so
+// CompactWithHooks restores 0 at execution time.
 func RunnerConfig(cfg *compaction.Config) *compaction.Config {
 	if cfg == nil {
 		return nil
 	}
 	out := *cfg
 	out.TokenThreshold = math.MaxInt
+	if out.EventRetentionSize == 0 {
+		out.EventRetentionSize = 1
+		if out.Summarizer != nil {
+			out.Summarizer = zeroRetentionSummarizer{Summarizer: out.Summarizer}
+		}
+	}
 	return &out
 }
 
@@ -93,10 +136,23 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 	// threshold or progress gate to the rest of the invocation.
 	forced := *rt.Config()
 	forced.TokenThreshold = 1
+	if wrapped, ok := forced.Summarizer.(zeroRetentionSummarizer); ok {
+		forced.EventRetentionSize = 0
+		forced.Summarizer = wrapped.Summarizer
+	}
+	var prefix Prefix
+	if req.Config != nil {
+		prefix.SystemInstruction = req.Config.SystemInstruction
+		prefix.Tools = req.Config.Tools
+	}
 	forced.Summarizer = tracedSummarizer{
 		Summarizer: forced.Summarizer,
 		threshold:  threshold,
 		budgetUsed: budgetUsed,
+		invocation: ic,
+		prefix:     prefix,
+		original:   original.Contents,
+		retention:  forced.EventRetentionSize,
 		onStart: func(eventCount int) {
 			result.Started = true
 			result.EventCount = eventCount
@@ -116,7 +172,8 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 	for range adkCompactionFailureLimit - 1 {
 		attemptGate.Failed()
 	}
-	attemptCtx := ic.WithContext(compactionctx.ToContext(ctx, attempt))
+	baseCtx := compactionctx.ToContext(ctx, attempt)
+	attemptCtx := ic.WithContext(baseCtx)
 	for _, err := range llminternal.CompactionRequestProcessor(attemptCtx, nil, nil) {
 		if err != nil {
 			gate.Failed()
@@ -213,6 +270,10 @@ func appendedContents(original, outgoing []*genai.Content) ([]*genai.Content, bo
 type tracedSummarizer struct {
 	compaction.Summarizer
 	threshold, budgetUsed int
+	invocation            agent.InvocationContext
+	prefix                Prefix
+	original              []*genai.Content
+	retention             int
 	onStart               func(eventCount int)
 	onError               func(err error)
 }
@@ -232,11 +293,41 @@ func (s tracedSummarizer) SummarizeEvents(ctx context.Context, events []*session
 		}
 		span.SetAttributes(attribute.String("gen_ai.compaction.summarizer_type", typ.Name()))
 	}
+	prefix := s.prefix
+	if s.retention == 0 && len(s.original) > 0 && windowMatchesInvocation(s.invocation, events) {
+		// Reuse the verbatim prompt, including the live head, only when the
+		// summary and every visible content event share the invocation's scope.
+		prefix.Contents = s.original
+	} else {
+		prefix.Contents = resolveWindowContents(s.invocation.Session(), events)
+	}
+	ctx = s.invocation.WithContext(WithPrefix(ctx, prefix))
 	res, err := s.Summarizer.SummarizeEvents(ctx, events)
 	if err != nil && s.onError != nil {
 		s.onError(err)
 	}
 	return res, err
+}
+
+func windowMatchesInvocation(ic agent.InvocationContext, window []*session.Event) bool {
+	branch, scope := ic.Branch(), ic.IsolationScope()
+	for _, ev := range window {
+		if ev == nil || ev.Branch != branch || ev.IsolationScope != scope {
+			return false
+		}
+	}
+	for _, ev := range EffectiveEvents(ic.Session()) {
+		if ev == nil || ev.Partial || strings.HasPrefix(ev.InvocationID, "metadata-") ||
+			ev.IsolationScope != scope || ev.Branch == branch ||
+			!utils.EventBelongsToBranch(branch, ev.Branch) {
+			continue
+		}
+		if (ev.Content != nil && ev.Content.Role != "" && len(ev.Content.Parts) > 0) ||
+			ev.InputTranscription != nil || ev.OutputTranscription != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (s tracedSummarizer) GetGoogleLLMVariant() genai.Backend {

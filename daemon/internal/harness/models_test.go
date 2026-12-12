@@ -225,14 +225,14 @@ func TestNativeCompactionConfigDisabled(t *testing.T) {
 	}
 }
 
-func TestNativeCompactionConfigRejectsZeroRetention(t *testing.T) {
-	retention := 0
+func TestNativeCompactionConfigRejectsNegativeRetention(t *testing.T) {
+	retention := -1
 	if _, err := nativeCompactionConfig(ModelConfig{
 		EnableLocalCompaction: true,
 		MaxInputTokens:        270_000,
 		EventRetentionSize:    &retention,
 	}, nil, nil); err == nil {
-		t.Fatal("zero EventRetentionSize unexpectedly accepted")
+		t.Fatal("negative EventRetentionSize unexpectedly accepted")
 	}
 }
 
@@ -356,14 +356,17 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return w.Result(), nil
 		}
-		if len(req.Contents) != 1 || len(req.Contents[0].Parts) != 1 {
+		if len(req.Contents) != 1 || len(req.Contents[0].Parts) == 0 {
 			t.Errorf("unexpected Gemini request contents: %+v", req.Contents)
 			http.Error(w, "unexpected contents", http.StatusBadRequest)
 			return w.Result(), nil
 		}
 		want := 300
-		if strings.Contains(req.Contents[0].Parts[0].Text, "<recent_events>") {
-			want = 480
+		for _, part := range req.Contents[0].Parts {
+			if part != nil && strings.Contains(part.Text, "STOP executing the task") {
+				want = 480
+				break
+			}
 		}
 		timeout, err := strconv.Atoi(r.Header.Get("X-Server-Timeout"))
 		if err != nil || timeout < want-1 || timeout > want {

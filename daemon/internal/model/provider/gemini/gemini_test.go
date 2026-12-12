@@ -879,3 +879,52 @@ func TestStreamIdleTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestToolChoiceNonePreservesHostedTools(t *testing.T) {
+	var capturedBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &capturedBody)
+		writeSSEChunks(w,
+			`{"responseId":"resp-none","modelVersion":"gemini-4-hydrogen","candidates":[{"content":{"role":"model","parts":[{"text":"Summary"}]},"finishReason":"STOP"}]}`,
+		)
+	}))
+	defer server.Close()
+
+	backend, err := New(Config{
+		BaseURL:    server.URL,
+		APIKey:     func(context.Context) (string, error) { return "key", nil },
+		HTTPClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := backend.Stream(context.Background(), tukemodel.Request{
+		Model:       DefaultModel,
+		Messages:    []tukemodel.Message{{Role: "user", Content: "first"}, {Role: "user", Content: "summarize"}},
+		Tools:       []tukemodel.ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+		HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+		ToolChoice:  tukemodel.ToolChoiceNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range stream {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	toolsRaw, _ := capturedBody["tools"].([]any)
+	if len(toolsRaw) != 2 {
+		t.Fatalf("expected functionDeclarations + googleSearch preserved, got %#v", capturedBody["tools"])
+	}
+	toolConfig, _ := capturedBody["toolConfig"].(map[string]any)
+	fcCfg, _ := toolConfig["functionCallingConfig"].(map[string]any)
+	if fcCfg["mode"] != "NONE" {
+		t.Fatalf("toolConfig = %#v, want functionCallingConfig.mode=NONE", capturedBody["toolConfig"])
+	}
+	contentsRaw, _ := capturedBody["contents"].([]any)
+	if len(contentsRaw) != 1 {
+		t.Fatalf("expected consecutive user turns merged into 1 content, got %#v", capturedBody["contents"])
+	}
+}

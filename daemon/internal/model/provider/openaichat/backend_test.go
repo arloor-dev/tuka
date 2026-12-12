@@ -480,3 +480,50 @@ func TestStreamIdleTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestToolChoiceNone(t *testing.T) {
+	var seen []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode payload: %v", err)
+		}
+		seen = append(seen, payload)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"fixture\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	b := mustBackend(t, Config{
+		ID: "deepseek", BaseURL: server.URL, APIKey: func(context.Context) (string, error) { return "fixture", nil },
+	})
+	base := tukemodel.Request{
+		Model:    "fixture",
+		Messages: []tukemodel.Message{{Role: "user", Content: "summarize"}},
+		Tools:    []tukemodel.ToolDefinition{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}},
+	}
+	for _, choice := range []tukemodel.ToolChoiceMode{tukemodel.ToolChoiceAuto, tukemodel.ToolChoiceNone} {
+		req := base
+		req.ToolChoice = choice
+		stream, err := b.Stream(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, err := range stream {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("seen = %d, want 2", len(seen))
+	}
+	if _, present := seen[0]["tool_choice"]; present {
+		t.Fatalf("auto request should omit tool_choice, got %#v", seen[0]["tool_choice"])
+	}
+	if seen[1]["tool_choice"] != "none" {
+		t.Fatalf("none request tool_choice = %#v, want \"none\"", seen[1]["tool_choice"])
+	}
+	if tools, _ := seen[1]["tools"].([]any); len(tools) != 1 {
+		t.Fatalf("tools should stay declared with tool_choice=none, got %#v", seen[1]["tools"])
+	}
+}

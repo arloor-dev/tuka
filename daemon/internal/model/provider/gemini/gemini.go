@@ -136,6 +136,13 @@ func (b *Backend) ID() string { return ProviderID }
 
 func (b *Backend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
 
+func (b *Backend) GetGoogleLLMVariant() genai.Backend {
+	if b.cfg.UseDeveloperAPI {
+		return genai.BackendGeminiAPI
+	}
+	return genai.BackendVertexAI
+}
+
 func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -561,6 +568,13 @@ func (b *Backend) buildGenerateConfig(req tukemodel.Request, modelName string, s
 	}
 	if len(tools) > 0 {
 		cfg.Tools = tools
+	}
+	if req.ToolChoice == tukemodel.ToolChoiceNone && len(req.Tools) > 0 {
+		cfg.ToolConfig = &genai.ToolConfig{
+			FunctionCallingConfig: &genai.FunctionCallingConfig{
+				Mode: genai.FunctionCallingConfigModeNone,
+			},
+		}
 	}
 
 	return cfg, nil

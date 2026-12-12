@@ -100,6 +100,13 @@ func (b *Bridge) Name() string {
 	return "tuke/" + b.Backend.ID()
 }
 
+func (b *Bridge) GetGoogleLLMVariant() genai.Backend {
+	if backend, ok := b.Backend.(interface{ GetGoogleLLMVariant() genai.Backend }); ok {
+		return backend.GetGoogleLLMVariant()
+	}
+	return genai.BackendUnspecified
+}
+
 // EstimateBudget measures the estimated input token budget for request using
 // the same normalization and calibrated ContextEstimator as GenerateContent.
 func (b *Bridge) EstimateBudget(ctx context.Context, request *model.LLMRequest) (int, error) {
@@ -223,7 +230,14 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 				// Only the preview contributes to the decision. The stored history
 				// and untouched request don't include these unpersisted messages.
-				compactResult = compactionbridge.CompactWithHooks(ctx, request, budgetBefore, threshold, hooks)
+				compactCtx := WithHostedToolsOverride(ctx, b.HostedTools)
+				if key := promptCacheKey(ctx, canonical.Model); key != "" {
+					compactCtx = WithPromptCacheKey(compactCtx, key)
+				}
+				if ic != nil {
+					compactCtx = ic.WithContext(compactCtx)
+				}
+				compactResult = compactionbridge.CompactWithHooks(compactCtx, request, budgetBefore, threshold, hooks)
 			}
 		}
 		if compactionStreamStopped {
@@ -311,7 +325,11 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		canonical.RequestTimeout = b.RequestTimeout
 		canonical.PromptCacheKey = promptCacheKey(ctx, canonical.Model)
 		callStart := time.Now()
-		cacheCheck := b.cacheGuard.checkBefore(canonical.PromptCacheKey, canonical, promptCacheToolScope(ctx), compactResult.Compacted, b.now())
+		trackCacheGuard := b.Role != "summary"
+		var cacheCheck cacheGuardCheck
+		if trackCacheGuard {
+			cacheCheck = b.cacheGuard.checkBefore(canonical.PromptCacheKey, canonical, promptCacheToolScope(ctx), compactResult.Compacted, b.now())
+		}
 		var callErr error
 		var usage contracts.TokenUsage
 		var diagnostics contracts.LLMCallDiagnostics
@@ -325,7 +343,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			cacheAnomalyRecords = append(cacheAnomalyRecords, anomaly.Record())
 		}
 		defer func() {
-			if done && callErr == nil && !cacheRecorded {
+			if trackCacheGuard && done && callErr == nil && !cacheRecorded {
 				cacheRecorded = true
 				if anomaly := b.cacheGuard.recordAfter(canonical.PromptCacheKey, cacheCheck, usage, usageSeen, nil, b.now()); anomaly != nil {
 					b.reportCacheAnomaly(ctx, &diagnostics, *anomaly)
@@ -1110,6 +1128,18 @@ func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukemodel.T
 	return context.WithValue(ctx, turnModelKey{b}, turnModel{id, level})
 }
 
+type hostedToolsContextKey struct{}
+type hostedToolsOverride struct {
+	tools []tukemodel.HostedToolDefinition
+}
+
+// WithHostedToolsOverride overrides a bridge's HostedTools for calls under ctx
+// so foreground compaction inherits the invoking agent's exact HostedTools
+// prefix without mutating the shared summary bridge.
+func WithHostedToolsOverride(ctx context.Context, tools []tukemodel.HostedToolDefinition) context.Context {
+	return context.WithValue(ctx, hostedToolsContextKey{}, hostedToolsOverride{tools: slices.Clone(tools)})
+}
+
 func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model.LLMRequest, tukemodel.Request, error) {
 	normalized := *request
 	thinking := b.Thinking
@@ -1121,7 +1151,11 @@ func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model
 	}
 	normalized.Contents = normalizeToolHistory(request.Contents)
 	canonical, err := toRequest(&normalized, b.DefaultModel, thinking)
-	canonical.HostedTools = b.HostedTools
+	if override, ok := ctx.Value(hostedToolsContextKey{}).(hostedToolsOverride); ok {
+		canonical.HostedTools = override.tools
+	} else {
+		canonical.HostedTools = b.HostedTools
+	}
 	return &normalized, canonical, err
 }
 
@@ -1141,6 +1175,11 @@ func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemode
 		out.MaxOutputTokens = int64(request.Config.MaxOutputTokens)
 		out.ResponseMIMEType = request.Config.ResponseMIMEType
 		out.Temperature = request.Config.Temperature
+		if request.Config.ToolConfig != nil &&
+			request.Config.ToolConfig.FunctionCallingConfig != nil &&
+			request.Config.ToolConfig.FunctionCallingConfig.Mode == genai.FunctionCallingConfigModeNone {
+			out.ToolChoice = tukemodel.ToolChoiceNone
+		}
 		if request.Config.SystemInstruction != nil {
 			systemStart := len(out.Messages)
 			messages, err := contentToMessages(request.Config.SystemInstruction, "system")

@@ -70,6 +70,7 @@ type message struct {
 	Event                             *session.Event
 	Budget                            int
 	Events                            []*session.Event
+	Prefix                            *compactionbridge.Prefix
 	Summary                           *compaction.SummarizeResult
 	Compaction                        *CompactionEvent
 }
@@ -113,15 +114,16 @@ func (o *CompactionOptions) BindWorker(ctx context.Context, cfg llmagent.Config)
 
 func NewWithOptions(cfg llmagent.Config, executable string, parent agent.Context, sessions session.Service, onPID func(int), opts *CompactionOptions) (*Runner, error) {
 	if opts != nil && (opts.Config == nil || opts.Config.Summarizer == nil || opts.Estimate == nil ||
-		opts.Config.TokenThreshold <= 0 || opts.Config.EventRetentionSize <= 0) {
+		opts.Config.TokenThreshold <= 0 || opts.Config.EventRetentionSize < 0) {
 		opts = nil
 	}
 	r := &Runner{cfg: cfg, executable: executable, parent: parent, sessions: sessions, onPID: onPID, compaction: opts}
 	if executable == "" {
 		var compactionCfg *compaction.Config
 		if opts != nil {
-			compactionCfg = compactionbridge.RunnerConfig(opts.Config)
-			compactionCfg.Summarizer = usageSummarizer{Summarizer: compactionCfg.Summarizer, onUsage: opts.OnUsage}
+			cfgCopy := *opts.Config
+			cfgCopy.Summarizer = usageSummarizer{Summarizer: cfgCopy.Summarizer, onUsage: opts.OnUsage}
+			compactionCfg = compactionbridge.RunnerConfig(&cfgCopy)
 			cfg.Model = &compactingModel{LLM: cfg.Model, options: opts, beforeModel: cfg.BeforeModelCallbacks}
 			cfg.BeforeModelCallbacks = nil
 		}
@@ -224,7 +226,17 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 			reply := message{}
 			switch req.Kind {
 			case "estimate", "summarize", "compaction_event":
-				reply = r.handleCompactionRPC(ctx, req)
+				rpcCtx := ctx
+				if req.Kind == "summarize" {
+					if stored, getErr := r.sessions.Get(ctx, &session.GetRequest{AppName: r.cfg.Name, UserID: userID, SessionID: sessionID}); getErr == nil && stored != nil && stored.Session != nil {
+						rpcCtx = workerModelContext{
+							Context: ctx,
+							session: stored.Session,
+							agent:   workerAgentIdentity{name: r.cfg.Name},
+						}
+					}
+				}
+				reply = r.handleCompactionRPC(rpcCtx, req)
 				if err = enc.Encode(reply); err != nil {
 					yield(nil, err)
 					return
@@ -322,8 +334,16 @@ func (r *Runner) handleCompactionRPC(ctx context.Context, req message) (reply me
 	case "estimate":
 		reply.Budget, err = r.compaction.Estimate(ctx, req.Request)
 	case "summarize":
+		summarizeCtx := ctx
+		if req.Prefix != nil {
+			summarizeCtx = compactionbridge.WithPrefix(summarizeCtx, *req.Prefix)
+			if identity, ok := ctx.(workerModelContext); ok {
+				identity.Context = summarizeCtx
+				summarizeCtx = identity
+			}
+		}
 		summarizer := usageSummarizer{Summarizer: r.compaction.Config.Summarizer, onUsage: r.compaction.OnUsage}
-		result, summarizeErr := summarizer.SummarizeEvents(ctx, req.Events)
+		result, summarizeErr := summarizer.SummarizeEvents(summarizeCtx, req.Events)
 		reply.Summary, err = &result, summarizeErr
 	case "compaction_event":
 		if r.compaction.OnEvent != nil && req.Compaction != nil {
@@ -543,8 +563,12 @@ func (m *remoteModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 
 type remoteSummarizer struct{ c *client }
 
-func (s remoteSummarizer) SummarizeEvents(_ context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
-	reply, err := s.c.call(message{Kind: "summarize", Events: events})
+func (s remoteSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	msg := message{Kind: "summarize", Events: events}
+	if prefix, ok := compactionbridge.PrefixFromContext(ctx); ok {
+		msg.Prefix = &prefix
+	}
+	reply, err := s.c.call(msg)
 	if reply.Summary != nil {
 		return *reply.Summary, err
 	}
@@ -609,7 +633,7 @@ func Serve() error {
 	c := &client{enc: json.NewEncoder(os.Stdout), in: incoming}
 	m := &remoteModel{name: init.Model, c: c}
 	var compactionCfg *compaction.Config
-	if init.CompactionThreshold > 0 && init.CompactionRetention > 0 {
+	if init.CompactionThreshold > 0 && init.CompactionRetention >= 0 {
 		m.threshold = init.CompactionThreshold
 		compactionCfg = compactionbridge.RunnerConfig(&compaction.Config{
 			TokenThreshold: init.CompactionThreshold, EventRetentionSize: init.CompactionRetention,

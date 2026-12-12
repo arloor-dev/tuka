@@ -284,7 +284,7 @@ func buildModelStack(
 }
 
 const (
-	defaultEventRetentionSize = 10
+	defaultEventRetentionSize = 0
 	defaultCompactionTimeout  = contextcompact.DefaultTimeout
 )
 
@@ -303,8 +303,8 @@ func nativeCompactionConfig(modelCfg ModelConfig, compactionLLM adkmodel.LLM, lo
 	if modelCfg.EventRetentionSize != nil {
 		retention = *modelCfg.EventRetentionSize
 	}
-	if retention <= 0 {
-		return nil, fmt.Errorf("context compaction EventRetentionSize must be at least 1")
+	if retention < 0 {
+		return nil, fmt.Errorf("context compaction EventRetentionSize must be non-negative")
 	}
 	summarizer, err := contextcompact.NewSummarizer(compactionSummarizerConfig(modelCfg, compactionLLM, logger, contextcompact.DefaultPromptTemplate))
 	if err != nil {
@@ -324,11 +324,9 @@ func effectiveTriggerRatio(ratio float64) float64 {
 	return ratio
 }
 
-func compactionSummarizerConfig(modelCfg ModelConfig, llm adkmodel.LLM, logger *slog.Logger, promptTemplate string) contextcompact.Config {
-	// Clamp before multiplying so a large configured token budget cannot overflow.
-	maxTranscriptChars := int(min(max(modelCfg.MaxInputTokens, 100_000), 600_000)) * 2
+func compactionSummarizerConfig(_ ModelConfig, llm adkmodel.LLM, logger *slog.Logger, promptTemplate string) contextcompact.Config {
 	return contextcompact.Config{
-		Model: llm, MaxTranscriptChars: maxTranscriptChars, Timeout: defaultCompactionTimeout, Logger: logger, PromptTemplate: promptTemplate,
+		Model: llm, Timeout: defaultCompactionTimeout, Logger: logger, PromptTemplate: promptTemplate,
 	}
 }
 

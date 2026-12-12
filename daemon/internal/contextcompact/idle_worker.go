@@ -16,7 +16,8 @@ import (
 
 const (
 	DefaultIdleScanInterval       = 30 * time.Second
-	DefaultIdleEventRetentionSize = 4
+	DefaultIdleEventRetentionSize = 0
+	MaxIdleEventRetentionSize     = 4
 	DefaultIdleMinTokens          = 85_000
 	idleCandidatePageSize         = 32
 	maxIdleCandidatesPerRun       = 256
@@ -335,7 +336,7 @@ func (w *IdleWorker) processCandidate(
 		w.recordAttempt(gen, key, actualActivityMs)
 		return false
 	}
-	if target.EventRetentionSize <= 0 {
+	if target.EventRetentionSize < 0 {
 		target.EventRetentionSize = DefaultIdleEventRetentionSize
 	}
 

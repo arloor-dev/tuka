@@ -663,6 +663,11 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	}
 	if len(wire.Tools) > 0 {
 		wire.ParallelToolCalls = openai.Bool(true)
+		if req.ToolChoice == tukemodel.ToolChoiceNone {
+			wire.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+				OfToolChoiceMode: param.NewOpt(responses.ToolChoiceOptionsNone),
+			}
+		}
 	}
 	temperatureAllowed := true
 	omitOff := b.profile.OmitReasoningWhenOff && !strings.HasPrefix(req.Model, "grok-4.3")

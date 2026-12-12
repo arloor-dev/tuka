@@ -90,6 +90,7 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 	)
 	gated := &idleGateSummarizer{
 		inner:           opts.Summarizer,
+		session:         opts.Session,
 		shouldSkipEvent: opts.ShouldSkipEvent,
 		shouldSummarize: opts.ShouldSummarize,
 		onEvaluated: func(count int, skip bool) {
@@ -185,6 +186,7 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 
 type idleGateSummarizer struct {
 	inner           compaction.Summarizer
+	session         session.Session
 	shouldSkipEvent func(*session.Event) bool
 	shouldSummarize func(window []*session.Event, uncovered []*session.Event) bool
 	onEvaluated     func(eventCount int, declined bool)
@@ -216,7 +218,7 @@ func (s *idleGateSummarizer) SummarizeEvents(ctx context.Context, events []*sess
 	if s.onEvaluated != nil {
 		s.onEvaluated(len(uncovered), false)
 	}
-	return s.inner.SummarizeEvents(ctx, events)
+	return s.inner.SummarizeEvents(WithPrefix(ctx, Prefix{Contents: resolveWindowContents(s.session, events)}), events)
 }
 
 func (s *idleGateSummarizer) GetGoogleLLMVariant() genai.Backend {
@@ -236,6 +238,45 @@ func collectSessionEvents(sess session.Session) []*session.Event {
 		out = append(out, ev)
 	}
 	return out
+}
+
+// resolveWindowContents keeps ADK's window order while reading the original
+// content by event ID. ADK snapshots can omit tool-call thought signatures.
+func resolveWindowContents(sess session.Session, window []*session.Event) []*genai.Content {
+	stored := make(map[string]*session.Event)
+	if sess = compactioninternal.UnwrapSession(sess); sess != nil && sess.Events() != nil {
+		for ev := range sess.Events().All() {
+			if ev != nil && ev.ID != "" {
+				stored[ev.ID] = ev
+			}
+		}
+	}
+	contents := make([]*genai.Content, 0, len(window))
+	for _, ev := range window {
+		if ev == nil || ev.Partial {
+			continue
+		}
+		original := stored[ev.ID]
+		if original != nil && original.Partial {
+			continue
+		}
+		content := ev.Content
+		if original != nil && original.Content != nil {
+			content = original.Content
+		}
+		if seed := ev.Actions.Compaction; seed != nil {
+			if original != nil && original.Actions.Compaction != nil {
+				seed = original.Actions.Compaction
+			}
+			if compactionSummaryText(seed) != "" {
+				content = seed.CompactedContent
+			}
+		}
+		if content != nil && len(content.Parts) > 0 {
+			contents = append(contents, content)
+		}
+	}
+	return contents
 }
 
 func knownEventIDs(events []*session.Event) map[string]struct{} {

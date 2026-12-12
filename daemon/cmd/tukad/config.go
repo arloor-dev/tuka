@@ -60,8 +60,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		triggerRatio = 0 // Let the compaction mode choose its own default.
 	}
 	retention := fileCfg.Context.EventRetentionSize
-	if retention <= 0 {
-		retention = 10
+	if retention < 0 {
+		retention = 0
 	}
 
 	headless := opts.Headless

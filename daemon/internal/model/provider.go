@@ -219,11 +219,23 @@ type Continuation struct {
 	Epoch              uint64            `json:"epoch,omitempty"`
 }
 
+type ToolChoiceMode string
+
+const (
+	// ToolChoiceAuto leaves tool selection up to the provider default without
+	// emitting an explicit tool_choice parameter.
+	ToolChoiceAuto ToolChoiceMode = ""
+	// ToolChoiceNone prevents function tool invocation while preserving tool
+	// declarations in the prompt prefix for cache reuse.
+	ToolChoiceNone ToolChoiceMode = "none"
+)
+
 type Request struct {
 	Model                           string                 `json:"model"`
 	Messages                        []Message              `json:"messages"`
 	Tools                           []ToolDefinition       `json:"tools,omitempty"`
 	HostedTools                     []HostedToolDefinition `json:"hosted_tools,omitempty"`
+	ToolChoice                      ToolChoiceMode         `json:"tool_choice,omitempty"`
 	MaxOutputTokens                 int64                  `json:"max_output_tokens,omitempty"`
 	Temperature                     *float32               `json:"temperature,omitempty"`
 	Thinking                        ThinkingRequest        `json:"thinking,omitempty"`

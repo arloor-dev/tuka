@@ -215,6 +215,7 @@ type chatRequest struct {
 	Model             string            `json:"model"`
 	Messages          []chatMessage     `json:"messages"`
 	Tools             []chatTool        `json:"tools,omitempty"`
+	ToolChoice        string            `json:"tool_choice,omitempty"`
 	Stream            bool              `json:"stream"`
 	StreamOptions     map[string]bool   `json:"stream_options,omitempty"`
 	ResponseFormat    map[string]string `json:"response_format,omitempty"`
@@ -314,6 +315,9 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	}
 	if len(wire.Tools) > 0 {
 		wire.ParallelToolCalls = true
+		if req.ToolChoice == tukemodel.ToolChoiceNone {
+			wire.ToolChoice = "none"
+		}
 	}
 	if req.Thinking.Level != "" {
 		level, mapErr := tukemodel.MapThinking(b.cfg.ID, req.Thinking.Level, req.AllowDowngrade)

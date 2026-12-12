@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
@@ -458,5 +460,240 @@ func TestCatalogBudgetRestrictsWireOutput(t *testing.T) {
 	b.OmitOutputLimit = true
 	if got := b.CompactionThresholdFor(limits, 65536); got != 135000 {
 		t.Fatal(got)
+	}
+}
+
+func TestFullRewriteCacheSafeForkMatchesMainPrefixAndHostedTools(t *testing.T) {
+	ctx := t.Context()
+	mainBackend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: "main-reply"},
+		{Type: tukemodel.EventResponseDone, Model: "fixture-model", Finish: &tukemodel.Finish{Reason: "stop"}},
+	}}
+	summaryBackend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: "Conversation Language: Simplified Chinese\n\n## Background, Project Context & User Goal\n完整交接。"},
+		{Type: tukemodel.EventResponseDone, Model: "fixture-model", Finish: &tukemodel.Finish{Reason: "stop"}},
+	}}
+	var summaryAnomalies []PromptCacheAnomaly
+	hosted := []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}}
+	summaryBridge := &Bridge{
+		Backend:          summaryBackend,
+		DefaultModel:     "fixture-model",
+		Role:             "summary",
+		ContextEstimator: &contextusage.Estimator{},
+		OnCacheAnomaly:   func(a PromptCacheAnomaly) { summaryAnomalies = append(summaryAnomalies, a) },
+	}
+	mainBridge := &Bridge{
+		Backend:             mainBackend,
+		DefaultModel:        "fixture-model",
+		Role:                "main",
+		HostedTools:         hosted,
+		Summary:             summaryBridge,
+		ContextEstimator:    &contextusage.Estimator{},
+		CompactionThreshold: 1200,
+	}
+	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Model: summaryBridge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dummyTool, err := functiontool.New(functiontool.Config{Name: "Read", Description: "read file"}, func(_ agent.Context, args struct {
+		Path string `json:"path"`
+	}) (map[string]any, error) {
+		return map[string]any{"content": args.Path}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := agentapp.New(agentapp.Config{
+		Name:        "main",
+		Model:       mainBridge,
+		Instruction: "static root instruction",
+		Tools:       []tool.Tool{dummyTool},
+		Now:         func() time.Time { return time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := session.InMemoryService()
+	created, err := store.Create(ctx, &session.CreateRequest{AppName: "main", UserID: "u1", SessionID: "s-fork"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed an older large turn that stays under threshold until turn 2 pushes over.
+	older := session.NewEvent(ctx, "inv-1")
+	older.Author = "user"
+	older.Content = genai.NewContentFromText("turn1: "+strings.Repeat("历史详情 ", 700), genai.RoleUser)
+	if err := store.AppendEvent(ctx, created.Session, older); err != nil {
+		t.Fatal(err)
+	}
+	olderReply := session.NewEvent(ctx, "inv-1")
+	olderReply.Author = "main"
+	olderReply.Content = genai.NewContentFromText("turn1-answer", genai.RoleModel)
+	if err := store.AppendEvent(ctx, created.Session, olderReply); err != nil {
+		t.Fatal(err)
+	}
+
+	run, err := runner.New(runner.Config{
+		AppName:        "main",
+		Agent:          root,
+		SessionService: store,
+		Compaction: compactionbridge.RunnerConfig(&compaction.Config{
+			TokenThreshold:     1200,
+			EventRetentionSize: 0,
+			Summarizer:         summarizer,
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, runErr := range run.Run(ctx, "u1", "s-fork", genai.NewContentFromText("turn2: current question", genai.RoleUser), agent.RunConfig{}) {
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+	}
+	if len(summaryBackend.requests) != 1 || len(mainBackend.requests) != 1 {
+		t.Fatalf("summary=%d main=%d, want 1 and 1", len(summaryBackend.requests), len(mainBackend.requests))
+	}
+	if len(summaryAnomalies) != 0 {
+		t.Fatalf("summary bridge should not emit cache anomalies, got %+v", summaryAnomalies)
+	}
+	sumReq := summaryBackend.requests[0]
+	mainReq := mainBackend.requests[0]
+	if sumReq.PromptCacheKey == "" || sumReq.PromptCacheKey != mainReq.PromptCacheKey {
+		t.Fatalf("PromptCacheKey mismatch: summary=%q main=%q", sumReq.PromptCacheKey, mainReq.PromptCacheKey)
+	}
+	if sumReq.ToolChoice != tukemodel.ToolChoiceNone {
+		t.Fatalf("summary ToolChoice = %q, want %q", sumReq.ToolChoice, tukemodel.ToolChoiceNone)
+	}
+	if mainReq.ToolChoice != tukemodel.ToolChoiceAuto {
+		t.Fatalf("main ToolChoice = %q, want auto", mainReq.ToolChoice)
+	}
+	if !slices.Equal(sumReq.HostedTools, hosted) || !slices.Equal(mainReq.HostedTools, hosted) {
+		t.Fatalf("HostedTools mismatch: summary=%+v main=%+v", sumReq.HostedTools, mainReq.HostedTools)
+	}
+	if len(sumReq.Tools) != len(mainReq.Tools) || len(sumReq.Tools) != 1 || sumReq.Tools[0].Name != "Read" {
+		t.Fatalf("Tools mismatch: summary=%+v main=%+v", sumReq.Tools, mainReq.Tools)
+	}
+	// Summary request must contain system + turn1 + turn1-answer + turn2 (liveHead) + compaction prompt.
+	var sawLiveHead, sawCompactionPrompt bool
+	for _, m := range sumReq.Messages {
+		if strings.Contains(m.Content, "turn2: current question") {
+			sawLiveHead = true
+		}
+		if m.Role == "user" && strings.Contains(m.Content, "STOP executing the task") {
+			sawCompactionPrompt = true
+		}
+	}
+	if !sawLiveHead || !sawCompactionPrompt {
+		t.Fatalf("summary missing liveHead=%v or compactionPrompt=%v", sawLiveHead, sawCompactionPrompt)
+	}
+	// Resumed main request must have compacted summary + liveHead, with old turn1 fully replaced.
+	var sawSummaryInMain, sawOldTurnInMain, sawLiveHeadInMain bool
+	for _, m := range mainReq.Messages {
+		if m.Role == "assistant" && strings.Contains(m.Content, "完整交接") {
+			sawSummaryInMain = true
+		}
+		if strings.Contains(m.Content, "turn1: ") {
+			sawOldTurnInMain = true
+		}
+		if m.Role == "user" && strings.Contains(m.Content, "turn2: current question") {
+			sawLiveHeadInMain = true
+		}
+	}
+	if !sawSummaryInMain || sawOldTurnInMain || !sawLiveHeadInMain {
+		t.Fatalf("resumed main request unexpected: summary=%v old=%v liveHead=%v", sawSummaryInMain, sawOldTurnInMain, sawLiveHeadInMain)
+	}
+}
+
+func TestFullRewriteSummarizesOnlyTheSelectedBranch(t *testing.T) {
+	for _, selectedBranch := range []string{"parent", "parent.child"} {
+		t.Run(selectedBranch, func(t *testing.T) {
+			ctx := t.Context()
+			summaryBackend := &recordingBackend{events: []tukemodel.StreamEvent{
+				{Type: tukemodel.EventTextStart},
+				{Type: tukemodel.EventTextDelta, Delta: "handoff"},
+				{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+			}}
+			summaryBridge := &Bridge{Backend: summaryBackend, DefaultModel: "fixture-model", Role: "summary"}
+			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Model: summaryBridge})
+			if err != nil {
+				t.Fatal(err)
+			}
+			otherBranch := "parent.child"
+			if selectedBranch == otherBranch {
+				otherBranch = "parent"
+			}
+			mainBackend := &recordingBackend{events: summaryBackend.events}
+			child, err := llmagent.New(llmagent.Config{
+				Name: "child", Instruction: "branch fixture system instruction",
+				Model: &Bridge{
+					Backend: mainBackend, DefaultModel: "fixture-model", Summary: summaryBridge,
+					ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: 100,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := agent.New(agent.Config{
+				Name: "parent", SubAgents: []agent.Agent{child},
+				Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					branch := "parent.child"
+					return child.Run(ic.WithICDelta(&agent.InvocationContextDelta{Agent: &child, Branch: &branch}))
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			store := session.InMemoryService()
+			created, err := store.Create(ctx, &session.CreateRequest{AppName: "parent", UserID: "u", SessionID: "s"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldTime := time.Now().Add(-time.Hour)
+			for i, branch := range []string{selectedBranch, otherBranch} {
+				ev := session.NewEvent(ctx, fmt.Sprintf("inv-%d", i))
+				ev.Author, ev.Branch, ev.Timestamp = "user", branch, oldTime.Add(time.Duration(i)*time.Minute)
+				text := "excluded branch text"
+				if i == 0 {
+					text = "selected branch text " + strings.Repeat("history ", 500)
+				}
+				ev.Content = genai.NewContentFromText(text, genai.RoleUser)
+				if err := store.AppendEvent(ctx, created.Session, ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run, err := runner.New(runner.Config{
+				AppName: "parent", Agent: root, SessionService: store,
+				Compaction: compactionbridge.RunnerConfig(&compaction.Config{
+					TokenThreshold: 100, EventRetentionSize: 0, Summarizer: summarizer,
+				}),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range run.Run(ctx, "u", "s", genai.NewContentFromText("live head", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(summaryBackend.requests) != 1 || len(mainBackend.requests) != 1 {
+				t.Fatalf("summary requests=%d, main requests=%d, want one each", len(summaryBackend.requests), len(mainBackend.requests))
+			}
+			sumMessages := summaryBackend.requests[0].Messages
+			if !slices.ContainsFunc(sumMessages, func(m tukemodel.Message) bool { return strings.Contains(m.Content, "selected branch text") }) {
+				t.Fatal("summary missed the selected branch")
+			}
+			if slices.ContainsFunc(sumMessages, func(m tukemodel.Message) bool {
+				return strings.Contains(m.Content, "excluded branch text") || strings.Contains(m.Content, "live head")
+			}) {
+				t.Fatal("summary included content outside the selected window")
+			}
+			if !slices.ContainsFunc(mainBackend.requests[0].Messages, func(m tukemodel.Message) bool {
+				return strings.Contains(m.Content, "excluded branch text")
+			}) {
+				t.Fatal("the other branch was not visible to the child agent")
+			}
+		})
 	}
 }

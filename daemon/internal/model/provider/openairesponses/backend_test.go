@@ -1744,3 +1744,60 @@ func TestStreamIdleTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestToolChoiceNonePreservesToolsAndHostedTools(t *testing.T) {
+	for _, profile := range []ProviderProfile{openAIProfile(), OpenAIOAuthProfile(), DeepSeekProfile(), GrokProfile()} {
+		t.Run(profile.DisplayName+"/"+profile.ID+fmt.Sprint(profile.ForceStoreFalse), func(t *testing.T) {
+			backend := mustBackend(t, Config{
+				BaseURL: "https://example.invalid",
+				Model:   "gpt-5.6-test",
+				APIKey:  func(context.Context) (string, error) { return "fixture", nil },
+				Profile: &profile,
+			})
+			baseReq := tukemodel.Request{
+				Model:       "gpt-5.6-test",
+				Messages:    []tukemodel.Message{{Role: "user", Content: "summarize"}},
+				HostedTools: []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
+				Tools:       []tukemodel.ToolDefinition{{Name: "Read", Parameters: json.RawMessage(`{"type":"object"}`)}},
+			}
+
+			autoWire, err := backend.toWireRequest(baseReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			autoRaw, err := marshalStreamingRequest(autoWire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var autoPayload map[string]any
+			if err := json.Unmarshal(autoRaw, &autoPayload); err != nil {
+				t.Fatal(err)
+			}
+			if _, present := autoPayload["tool_choice"]; present {
+				t.Fatalf("default ToolChoiceAuto should omit tool_choice, got %#v", autoPayload["tool_choice"])
+			}
+
+			noneReq := baseReq
+			noneReq.ToolChoice = tukemodel.ToolChoiceNone
+			noneWire, err := backend.toWireRequest(noneReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			noneRaw, err := marshalStreamingRequest(noneWire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var nonePayload map[string]any
+			if err := json.Unmarshal(noneRaw, &nonePayload); err != nil {
+				t.Fatal(err)
+			}
+			if nonePayload["tool_choice"] != "none" {
+				t.Fatalf("tool_choice = %#v, want \"none\"", nonePayload["tool_choice"])
+			}
+			tools, _ := nonePayload["tools"].([]any)
+			if len(tools) != 2 {
+				t.Fatalf("expected hosted web_search + Read function preserved, got %#v", nonePayload["tools"])
+			}
+		})
+	}
+}

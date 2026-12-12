@@ -1,6 +1,7 @@
 package contextcompact
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -77,6 +78,61 @@ func appendCompactableIdleHistory(t *testing.T, svc session.Service, sess sessio
 	}
 }
 
+func TestIdleCompactionRestoresToolCallThoughtSignature(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signature := []byte("original-gemini-signature")
+	now := time.Now().Add(-time.Hour)
+	appendTextEvent(t, services.Sessions, created.Session, "inv", "user", genai.RoleUser, "run the probe", now)
+	call := session.NewEvent(ctx, "inv")
+	call.Author, call.Timestamp = "tuka", now.Add(time.Second)
+	call.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "probe-1", Name: "probe"}, ThoughtSignature: signature,
+	}}}
+	result := session.NewEvent(ctx, "inv")
+	result.Author, result.Timestamp = "tuka", now.Add(2*time.Second)
+	result.Content = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "probe-1", Name: "probe", Response: map[string]any{"output": "done"}},
+	}}}
+	for _, ev := range []*session.Event{call, result} {
+		if err := services.Sessions.AppendEvent(ctx, created.Session, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summarizer := &stubIdleSummarizer{fn: func(ctx context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+		prefix, ok := compactionbridge.PrefixFromContext(ctx)
+		if !ok || len(prefix.Contents) != 3 || prefix.SystemInstruction != nil || len(prefix.Tools) != 0 {
+			t.Fatalf("unexpected idle summary prefix: %+v", prefix)
+		}
+		part := prefix.Contents[1].Parts[0]
+		if part.FunctionCall == nil || part.FunctionCall.ID != "probe-1" || !bytes.Equal(part.ThoughtSignature, signature) {
+			t.Fatalf("saved tool signature was not restored: %+v", part)
+		}
+		if part := prefix.Contents[2].Parts[0]; part.FunctionResponse == nil || part.FunctionResponse.ID != "probe-1" {
+			t.Fatalf("matching tool result lost: %+v", part)
+		}
+		return compaction.SummarizeResult{Content: genai.NewContentFromText("handoff", genai.RoleModel)}, nil
+	}}
+	res := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{
+		Sessions: services.Sessions, Session: stored.Session, Summarizer: summarizer,
+	})
+	if !res.Compacted || res.Err != nil || summarizer.calls.Load() != 1 {
+		t.Fatalf("idle result=%+v, summaries=%d", res, summarizer.calls.Load())
+	}
+}
+
 func TestIdleWorkerCompactsEligibleSessionAndIsIdempotent(t *testing.T) {
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "tuka.db")
@@ -96,7 +152,7 @@ func TestIdleWorkerCompactsEligibleSessionAndIsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tailIDs := appendCompactableIdleHistory(t, services.Sessions, created.Session, idleAt, 30_000)
+	_ = appendCompactableIdleHistory(t, services.Sessions, created.Session, idleAt, 30_000)
 
 	summarizer := &stubIdleSummarizer{}
 	var compactedEvents []IdleCompactedEvent
@@ -146,11 +202,11 @@ func TestIdleWorkerCompactsEligibleSessionAndIsIdempotent(t *testing.T) {
 	if len(compactedEvents) != 1 || compactedEvents[0].SessionID != "sess-idle-1" {
 		t.Fatalf("unexpected compacted notifications: %+v", compactedEvents)
 	}
-	if compactedEvents[0].BudgetBefore < 60_000 || compactedEvents[0].BudgetAfter < 5_000 || compactedEvents[0].BudgetAfter >= 8_000 {
+	if compactedEvents[0].BudgetBefore < 60_000 || compactedEvents[0].BudgetAfter <= 0 || compactedEvents[0].BudgetAfter >= 3_000 {
 		t.Fatalf("unexpected before/after budgets: %+v", compactedEvents[0])
 	}
-	if compactedEvents[0].EventCount != 2 {
-		t.Fatalf("compacted %d events, want 2", compactedEvents[0].EventCount)
+	if compactedEvents[0].EventCount != 6 {
+		t.Fatalf("compacted %d events, want 6", compactedEvents[0].EventCount)
 	}
 
 	// Persisted session must carry the compaction event with durable metadata
@@ -178,17 +234,12 @@ func TestIdleWorkerCompactsEligibleSessionAndIsIdempotent(t *testing.T) {
 		t.Fatalf("unexpected compaction record metadata: %#v", foundCompaction.CustomMetadata)
 	}
 	effective := compactionbridge.EffectiveEvents(reloaded.Session)
-	if len(effective) != 1+len(tailIDs) || effective[0].ID != foundCompaction.ID {
-		t.Fatalf("expected a summary followed by four raw events, got %d events", len(effective))
-	}
-	for i, id := range tailIDs {
-		if effective[i+1].ID != id {
-			t.Fatalf("retained event %d = %q, want %q", i, effective[i+1].ID, id)
-		}
+	if len(effective) != 1 || effective[0].ID != foundCompaction.ID {
+		t.Fatalf("expected full idle handoff to leave only the summary event, got %d events", len(effective))
 	}
 
-	// The retained tail still exceeds the new threshold after Apply clears the cache.
-	worker.Apply(true, 20*time.Minute, 5_000)
+	// Second idle pass after Apply clears the attempt cache must stay idempotent.
+	worker.Apply(true, 20*time.Minute, 500)
 	if n := worker.RunOnce(ctx); n != 0 || summarizer.calls.Load() != 1 {
 		t.Fatalf("second idle pass compacted %d sessions with %d total calls, want 0 and 1", n, summarizer.calls.Load())
 	}
@@ -317,7 +368,7 @@ func TestIdleWorkerSkipsSmallOrIneffectiveCompaction(t *testing.T) {
 		fn: func(_ context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
 			// Summary is just as large as the original history -> should be discarded.
 			return compaction.SummarizeResult{
-				Content: genai.NewContentFromText(strings.Repeat("s", 58_000), genai.RoleModel),
+				Content: genai.NewContentFromText(strings.Repeat("s", 64_000), genai.RoleModel),
 			}, nil
 		},
 	}
