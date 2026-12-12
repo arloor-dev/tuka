@@ -1,5 +1,6 @@
 use crate::api::types::{ErrorView, EventPart, EventView, UsageView};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
+use crate::state::patch::{FileOp, PatchFile, applied_change};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -23,11 +24,34 @@ pub struct ToolCallItem {
     pub call_id: String,
     pub name: String,
     pub args: Option<Value>,
+    pub patch_files: Vec<PatchFile>,
     pub result: Option<Value>,
     pub completed: bool,
 }
 
 impl ToolCallItem {
+    fn from_part(invocation_id: &str, part: &EventPart) -> Self {
+        let patch_files = if part.name == "apply_patch" {
+            part.args
+                .as_ref()
+                .and_then(|args| args.get("patch"))
+                .and_then(Value::as_str)
+                .map(PatchFile::parse)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Self {
+            invocation_id: invocation_id.into(),
+            call_id: part.call_id.clone(),
+            name: part.name.clone(),
+            args: part.args.clone(),
+            patch_files,
+            result: None,
+            completed: false,
+        }
+    }
+
     /// Returns true when the recorded tool result indicates a user-initiated
     /// stop/interruption rather than an unexpected tool execution error.
     pub fn is_interrupted_result(&self) -> bool {
@@ -67,7 +91,7 @@ impl ToolCallItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TouchedFileItem {
     pub path: String,
-    pub op: String,
+    pub op: FileOp,
     pub count: usize,
 }
 
@@ -348,28 +372,47 @@ impl SessionViewModel {
     /// Returns files modified or written by the agent during this session in order of first touch.
     pub fn touched_files(&self) -> Vec<TouchedFileItem> {
         let mut order: Vec<String> = Vec::new();
-        let mut stats: HashMap<String, (String, usize)> = HashMap::new();
+        let mut stats: HashMap<String, (FileOp, usize)> = HashMap::new();
+        let mut record = |path: &str, op| {
+            let path = path.trim();
+            if path.is_empty() {
+                return;
+            }
+            if let Some(entry) = stats.get_mut(path) {
+                entry.0 = op;
+                entry.1 += 1;
+            } else {
+                order.push(path.to_string());
+                stats.insert(path.to_string(), (op, 1));
+            }
+        };
         for turn in &self.turns {
             for tc in &turn.tool_calls {
-                if tc.name != "Edit" && tc.name != "Write" {
-                    continue;
-                }
-                let path = tc
-                    .args
-                    .as_ref()
-                    .and_then(|a| a.get("path"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if path.is_empty() {
-                    continue;
-                }
-                if let Some(entry) = stats.get_mut(path) {
-                    entry.0 = tc.name.clone();
-                    entry.1 += 1;
-                } else {
-                    order.push(path.to_string());
-                    stats.insert(path.to_string(), (tc.name.clone(), 1));
+                match tc.name.as_str() {
+                    "Edit" | "Write" => {
+                        if let Some(path) = tc.args.as_ref().and_then(|a| a.get("path")?.as_str()) {
+                            record(
+                                path,
+                                if tc.name == "Write" {
+                                    FileOp::Write
+                                } else {
+                                    FileOp::Edit
+                                },
+                            );
+                        }
+                    }
+                    "apply_patch" => {
+                        if let Some(changes) = tc
+                            .result
+                            .as_ref()
+                            .and_then(|r| r.get("changes")?.as_array())
+                        {
+                            for (path, op) in changes.iter().filter_map(applied_change) {
+                                record(path, op);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -442,6 +485,7 @@ impl SessionViewModel {
                     "browser_agent" => "正在使用浏览器子代理",
                     "computer_agent" => "正在使用桌面操控子代理",
                     "Edit" => "正在编辑文件",
+                    "apply_patch" => "正在应用补丁",
                     "Write" => "正在写入文件",
                     "Read" => "正在读取文件",
                     "Grep" => "正在检索代码",
@@ -647,14 +691,9 @@ impl SessionViewModel {
                 }),
                 "tool_call" => {
                     let tool_idx = canonical.tool_calls.len();
-                    canonical.tool_calls.push(ToolCallItem {
-                        invocation_id: event.invocation_id.clone(),
-                        call_id: part.call_id.clone(),
-                        name: part.name.clone(),
-                        args: part.args.clone(),
-                        result: None,
-                        completed: false,
-                    });
+                    canonical
+                        .tool_calls
+                        .push(ToolCallItem::from_part(&event.invocation_id, part));
                     if let Some(PendingSegment::ToolCalls(range)) = raw_segments.last_mut() {
                         if range.end == tool_idx {
                             range.end += 1;
@@ -915,14 +954,8 @@ fn apply_parts_incremental(turn: &mut DisplayTurn, parts: &[EventPart]) {
             }
             "tool_call" => {
                 let tool_idx = turn.tool_calls.len();
-                turn.tool_calls.push(ToolCallItem {
-                    invocation_id: turn.invocation_id.clone(),
-                    call_id: part.call_id.clone(),
-                    name: part.name.clone(),
-                    args: part.args.clone(),
-                    result: None,
-                    completed: false,
-                });
+                turn.tool_calls
+                    .push(ToolCallItem::from_part(&turn.invocation_id, part));
                 if let Some(TurnSegment::ToolCalls(range)) = turn.segments.last_mut() {
                     if range.end == tool_idx {
                         range.end += 1;
@@ -1415,9 +1448,9 @@ mod tests {
         let touched = vm.touched_files();
         assert_eq!(touched.len(), 2);
         assert_eq!(touched[0].path, "src/main.rs");
-        assert_eq!(touched[0].op, "Edit");
+        assert_eq!(touched[0].op, FileOp::Edit);
         assert_eq!(touched[1].path, "src/new.rs");
-        assert_eq!(touched[1].op, "Write");
+        assert_eq!(touched[1].op, FileOp::Write);
     }
 
     #[test]
@@ -1468,6 +1501,7 @@ mod tests {
             call_id: "c1".into(),
             name: "browser_agent".into(),
             args: None,
+            patch_files: Vec::new(),
             result: Some(result),
             completed: true,
         };

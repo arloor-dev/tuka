@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -157,6 +158,7 @@ type scheduleAPI interface {
 
 type ModelRuntime struct {
 	Runner         *runner.Runner
+	MainLLM        *adkbridge.Bridge
 	TitleGenerator *TitleGenerator
 	ModelSystem    string
 }
@@ -524,6 +526,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/workspace/git", server.workspaceGitStatus)
 	mux.HandleFunc("GET /api/chat/workspace/diff", server.workspaceGitDiff)
 	mux.HandleFunc("GET /api/chat/settings", server.getSettings)
+	mux.HandleFunc("POST /api/chat/settings/models", server.discoverModels)
 	mux.HandleFunc("PUT /api/chat/settings", server.updateSettings)
 	mux.HandleFunc("GET /api/chat/auth/openai/status", server.getOpenAIOAuthStatus)
 	mux.HandleFunc("POST /api/chat/auth/openai/start", server.startOpenAIOAuth)
@@ -966,6 +969,11 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		"events":  window.Events,
 		"running": s.sessionRunning(userID, stored.ID()),
 	}
+	if llm := s.cfg.Runtimes[summary.Model].MainLLM; llm != nil && AuthScopeFromContext(ctx) == ScopeLocalAdmin {
+		if choice := sessionChatModel(stored); choice.ID != "" {
+			payload["chatModel"] = s.chatModelView(ctx, llm, choice)
+		}
+	}
 	if window.Windowed {
 		payload["totalEvents"] = window.Total
 		payload["eventsOffset"] = window.Offset
@@ -1385,10 +1393,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	var input struct {
-		SessionID string `json:"sessionId"`
-		ProjectID string `json:"projectId"`
-		Message   string `json:"message"`
-		Model     string `json:"model,omitempty"`
+		SessionID string     `json:"sessionId"`
+		ProjectID string     `json:"projectId"`
+		Message   string     `json:"message"`
+		Model     string     `json:"model,omitempty"`
+		ChatModel *chatModel `json:"chatModel,omitempty"`
 		Images    []struct {
 			Name     string `json:"name"`
 			MIMEType string `json:"mimeType"`
@@ -1506,7 +1515,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	} else {
 		selectedModel = s.sessionModel(existingSession)
 		if requestedModel != "" && requestedModel != selectedModel {
-			writeError(w, http.StatusConflict, "model_locked", "对话开始后不能修改模型")
+			writeError(w, http.StatusConflict, "model_locked", "对话开始后不能修改模型提供商")
 			return
 		}
 		if _, supported := s.cfg.Runtimes[selectedModel]; !supported {
@@ -1519,6 +1528,22 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	modelRuntime := s.cfg.Runtimes[selectedModel]
+	previous := sessionChatModel(existingSession)
+	choice := previous
+	if input.ChatModel != nil {
+		if AuthScopeFromContext(request.Context()) != ScopeLocalAdmin {
+			writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端切换对话模型")
+			return
+		}
+		choice = *input.ChatModel
+	}
+	if !choice.valid(runContext, modelRuntime.MainLLM) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度，请重新选择或恢复默认")
+		return
+	}
+	if choice.ID != "" {
+		runContext = modelRuntime.MainLLM.WithTurnModel(runContext, choice.ID, choice.ThinkingLevel)
+	}
 	if (len(input.Images) > 0 && !modelSupportsImages(selectedModel)) || (len(input.Files) > 0 && !modelSupportsFiles(selectedModel)) {
 		writeError(w, http.StatusBadRequest, "unsupported_capability", "当前模型不支持附件输入")
 		return
@@ -1657,6 +1682,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		workspace.ProjectKey: projectID, workspace.RootsKey: roots,
 		"createdAt": time.Now().UTC().Format(time.RFC3339Nano),
 	}
+	if isNew && choice.ID != "" {
+		maps.Copy(initialState, choice.stateDelta())
+	}
 	precreated := false
 	if isNew && s.cfg.Sessions != nil {
 		// Persist the new session before exposing sessionId over SSE so immediate
@@ -1711,6 +1739,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	options := []runner.RunOption{runner.WithYieldUserMessage()}
 	if isNew && !precreated {
 		options = append(options, runner.WithStateDelta(initialState))
+	} else if !isNew && choice != previous {
+		// Pin the inferred provider too, for legacy sessions without a binding.
+		delta := choice.stateDelta()
+		delta[sessionModelKey] = selectedModel
+		options = append(options, runner.WithStateDelta(delta))
 	}
 	projection := s.projector()
 	content := genai.NewContentFromText(message, genai.RoleUser)
@@ -1876,7 +1909,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 // presentation order, so downstream BFFs and clients never hardcode the
 // catalog. It is not user-specific: internal authentication still applies,
 // but no user header is required.
-func (s *Server) listModels(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 	names := s.cfg.Models
 	if len(names) == 0 {
 		names = make([]string, 0, len(s.cfg.Runtimes))
@@ -1887,11 +1920,15 @@ func (s *Server) listModels(w http.ResponseWriter, _ *http.Request) {
 	}
 	models := make([]map[string]any, 0, len(names))
 	for _, name := range names {
-		models = append(models, map[string]any{
+		entry := map[string]any{
 			"name":           name,
 			"supportsImages": modelSupportsImages(name),
 			"supportsFiles":  modelSupportsFiles(name),
-		})
+		}
+		if llm := s.cfg.Runtimes[name].MainLLM; llm != nil && AuthScopeFromContext(r.Context()) == ScopeLocalAdmin {
+			entry["chatModel"] = s.chatModelView(r.Context(), llm, chatModel{llm.DefaultModel, llm.Thinking.Level})
+		}
+		models = append(models, entry)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"defaultModel": s.defaultModel(),

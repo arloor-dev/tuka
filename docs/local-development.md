@@ -36,6 +36,23 @@ chmod +x scripts/dev.sh
 - 并行调试多实例时，可设置 `TUKA_DATA_DIR` 指向临时目录（或 `TUKA_ALLOW_MULTI_INSTANCE=1`）。
 - 桌面端可在「设置 → 远程连接」开启远程监听并展示 `tuka://connect?...` 二维码，供 Android 或 Web 端扫码直连本机 `tukad`。
 
+### 桌面端模型列表与思考等级
+
+桌面端启动或保存模型配置后，自动加载已启用的 OpenAI、Grok 和 Gemini 模型目录。「设置 → 模型」仍可手动刷新或使用临时 Key 测试。拉取不修改配置，也可以继续手填模型名。修改 OpenAI、Grok Base URL 或 Vertex AI 连接参数时先保存，再拉取。旧配置未指定 `thinkingLevel` 时沿用 `high`；“模型默认”表示不指定思考等级。
+
+- DeepSeek 固定 `deepseek-flash`，本地列出关闭、`low`、`high`、`max`，不发探测请求。
+- OpenAI API Key 使用配置的 Base URL；ChatGPT 登录模式只请求 OpenAI 官方接口。Gemini 按当前选择的 Google AI Studio 或 Vertex AI 身份分页查询。
+- **Grok 密钥去向**：只请求当前生效的 Base URL 下的 `/models`（`GROK_BASE_URL` 优先于保存的设置，均为空时默认 `https://api.x.ai/v1`）。不跟随重定向，不跨地址回退。
+- 优先使用上游声明的思考等级。Grok 优先读取 xAI 的 `capabilities.reasoning_effort` 和 `capabilities.default_reasoning_effort`，兼容旧网关的 `reasoning_efforts`。只提供模型 ID 或思考能力标记的接口按模型系列推断，界面标注“推断”；Gemini 2.5 的低、中、高分别对应 1024、4096、16384 个思考 token 的预算。
+
+本机管理接口 `POST /api/chat/settings/models` 接收 `provider`（`deepseek`、`openai`、`openaiOAuth`、`grok`、`gemini`、`googleAiStudio`）和可选的临时 `apiKey`。远程客户端和无头模式不能调用。`GET /api/chat/models` 仍返回已配置的运行时列表。
+
+桌面端自动请求带 `preferCache: true`，优先读取 `config.json` 同级 `model-catalogs/` 中的目录。每个认证来源保留一份，按连接和凭据指纹校验，不保存密钥或上游原始响应。缓存 6 小时后先展示旧目录，再后台刷新（`refreshAfterSeconds` 为剩余秒数）。失败保留上次成功结果，60 秒后重试。临时 Key 不读写缓存。
+
+在桌面端输入框下方点击模型名，直接在当前提供商内切换，不触发网络请求。旁边的「思考」菜单可单独调整强度；「模型默认」让上游决定强度，「跟随设置」则恢复该提供商在设置中的模型和强度。切换随下次发送保存到当前会话，不影响全局设置、其他会话、正在执行的回复或实时引导。排队消息保留入队时的选择。
+
+本机 `POST /api/chat/run_sse` 的 `model` 仍表示会话创建后不可更改的提供商，另可传 `chatModel: {"id":"模型 ID","thinkingLevel":"low"}`。省略时沿用会话选择，传空对象恢复跟随设置。本机 `GET /api/chat/models` 的各条目提供 `chatModel` 运行时默认值，`GET /api/chat/sessions/{id}` 顶层仅在会话有覆盖时返回 `chatModel`。旧客户端无需改动。
+
 ### 已修复问题与诊断：macOS 外接屏唤醒后界面不重绘 / 会话加载排查
 
 **已确认根因与修复（2026-12-08）**

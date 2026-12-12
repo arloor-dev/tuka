@@ -1,5 +1,6 @@
 use crate::api::client::ApiClient;
 use crate::api::types::UsageView;
+use crate::state::patch::{FileOp, PatchFile};
 use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem, TurnSegment};
 use crate::ui::a11y::{
     a11y_heading, a11y_label, a11y_label_with, is_activation_key, named_id,
@@ -8,7 +9,8 @@ use crate::ui::app_shell::copy_button;
 use crate::ui::image_cache::{fit_inline_box, lookup_image_dimensions};
 use crate::ui::image_viewer::{ImagePreviewItem, OnPreviewImage};
 use crate::ui::markdown_view::{
-    build_inline_diff_lines, render_compact_markdown_doc, render_diff_lines, render_markdown_doc,
+    build_inline_diff_lines, patch_diff_lines, render_compact_markdown_doc, render_diff_lines,
+    render_markdown_doc,
 };
 use crate::ui::selectable_text::selectable_text;
 use crate::ui::spinner::Spinner;
@@ -524,6 +526,7 @@ fn activity_tool_label(name: &str) -> &str {
         "Read" => "读取文件",
         "Write" => "写入文件",
         "Edit" => "编辑文件",
+        "apply_patch" => "应用补丁",
         "Grep" | "Glob" => "搜索文件",
         "shell" | "bash" | "bash_session" => "执行命令",
         "inspect_image" => "查看图片",
@@ -3332,12 +3335,28 @@ fn render_semantic_tool_card(
     }
 
     let is_err = tool_result_has_error(tc);
+    if !tc.patch_files.is_empty() && !is_err && !tc.is_interrupted_result() {
+        let mut stack = v_flex().w_full().min_w_0().gap_1();
+        for (idx, file) in tc.patch_files.iter().enumerate() {
+            stack = stack.child(render_file_diff_card(
+                &format!("{tool_key}:file:{idx}"),
+                &format!("{a11y_key}:file:{idx}"),
+                tc,
+                Some(file),
+                running,
+                callbacks,
+                cx,
+            ));
+        }
+        return stack.into_any_element();
+    }
     if !is_open && (tc.name != "Edit" || is_err) {
         let theme = cx.theme();
         let (action, icon_name, icon_color, is_mono) = match tc.name.as_str() {
             "Read" => ("读取", IconName::FileText, theme.info, true),
             "Write" => ("写入", IconName::FilePlus, theme.success, true),
             "Edit" => ("编辑", IconName::FilePen, theme.warning, true),
+            "apply_patch" => ("应用补丁", IconName::FileDiff, theme.warning, true),
             "Grep" => ("搜索", IconName::Search, theme.info, true),
             "Glob" => ("查找", IconName::FolderOpen, theme.info, true),
             "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, theme.primary, true),
@@ -3473,7 +3492,7 @@ fn render_semantic_tool_card(
             .into_any_element();
     }
     match tc.name.as_str() {
-        "Edit" => render_edit_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
+        "Edit" => render_file_diff_card(tool_key, a11y_key, tc, None, running, callbacks, cx),
         "Write" => render_write_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
         "Read" => render_read_tool_card(tool_key, a11y_key, tc, is_open, running, callbacks, cx),
         "Grep" | "Glob" => {
@@ -3565,26 +3584,63 @@ fn res_str<'a>(tc: &'a ToolCallItem, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
-fn render_edit_tool_card(
+pub(super) fn file_op_style(op: FileOp, cx: &App) -> (&'static str, IconName, gpui::Hsla) {
+    let theme = cx.theme();
+    match op {
+        FileOp::Edit => ("编辑", IconName::FilePen, theme.warning),
+        FileOp::Write => ("新建", IconName::FilePlus, theme.success),
+        FileOp::Delete => ("删除", IconName::Trash, theme.danger),
+        FileOp::Move => ("移动", IconName::ArrowRight, theme.info),
+    }
+}
+
+fn render_file_diff_card(
     tool_key: &str,
     a11y_key: &str,
     tc: &ToolCallItem,
-    is_open: bool,
+    patch: Option<&PatchFile>,
     running: bool,
     callbacks: &ChatTimelineCallbacks,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let ring = theme.ring;
-    let path = arg_str(tc, "path");
-    let display_path = if path.is_empty() { "file" } else { path };
-    let old_s = arg_str(tc, "old_string");
-    let new_s = arg_str(tc, "new_string");
-    let (diff_lines, added, removed) = build_inline_diff_lines(old_s, new_s);
+    let is_open = callbacks.expanded_tools.contains(tool_key);
+    let limit = if is_open { usize::MAX } else { 12 };
+    let (op, path, display_path) = match patch {
+        Some(file) => match file.move_to.as_deref() {
+            Some(to) => (file.op, to, format!("{} → {to}", file.path)),
+            None => (file.op, file.path.as_str(), file.path.clone()),
+        },
+        None => {
+            let path = arg_str(tc, "path");
+            let display = if path.is_empty() { "file" } else { path };
+            (FileOp::Edit, path, display.to_string())
+        }
+    };
+    let (action, icon, color) = file_op_style(op, cx);
+    let (diff_lines, total, added, removed) = if let Some(file) = patch {
+        let body = &arg_str(tc, "patch")[file.body.clone()];
+        (
+            patch_diff_lines(body, limit),
+            file.rows,
+            file.added,
+            file.removed,
+        )
+    } else {
+        let (mut lines, added, removed) =
+            build_inline_diff_lines(arg_str(tc, "old_string"), arg_str(tc, "new_string"));
+        let total = lines.len();
+        lines.truncate(limit);
+        (lines, total, added, removed)
+    };
     let is_err = tool_result_has_error(tc);
     let status_word = tool_status_spoken(tc, is_err);
-    let card_summary =
-        format!("编辑 {display_path}，新增 {added} 行，删除 {removed} 行，{status_word}");
+    let card_summary = if op == FileOp::Delete {
+        format!("删除 {display_path}，{status_word}")
+    } else {
+        format!("{action} {display_path}，新增 {added} 行，删除 {removed} 行，{status_word}")
+    };
     let toggle_click = tool_key.to_string();
     let toggle_key = tool_key.to_string();
     let cb_click = callbacks.on_toggle_tool.clone();
@@ -3604,19 +3660,15 @@ fn render_edit_tool_card(
             .xsmall()
             .text_color(theme.muted_foreground),
         )
-        .child(
-            Icon::new(IconName::FilePen)
-                .xsmall()
-                .text_color(theme.warning),
-        )
-        .child(div().text_xs().font_semibold().child("编辑"))
+        .child(Icon::new(icon).xsmall().text_color(color))
+        .child(div().text_xs().font_semibold().child(action))
         .child(
             div()
                 .text_xs()
                 .font_family(theme.mono_font_family.clone())
                 .text_color(theme.foreground)
                 .truncate()
-                .child(display_path.to_string()),
+                .child(display_path.clone()),
         );
 
     if added > 0 {
@@ -3708,9 +3760,7 @@ fn render_edit_tool_card(
                 .child(header_right),
         );
 
-    // Show compact inline diff immediately (up to 12 lines), or full diff when expanded!
     if !diff_lines.is_empty() {
-        let max_lines = if is_open { None } else { Some(12) };
         card = card.child(
             div()
                 .border_t_1()
@@ -3719,9 +3769,24 @@ fn render_edit_tool_card(
                 .child(render_diff_lines(
                     SharedString::from(format!("diff:{a11y_key}")),
                     &diff_lines,
-                    max_lines,
+                    total,
+                    added,
+                    removed,
                     cx,
                 )),
+        );
+    } else if is_open && patch.is_some() {
+        card = card.child(
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(if op == FileOp::Delete {
+                    "整文件删除，补丁不包含原文。"
+                } else {
+                    "空文件"
+                }),
         );
     }
 
@@ -5429,6 +5494,78 @@ mod tests {
         )
     }
 
+    #[test]
+    fn apply_patch_replay_indexes_each_file_and_keeps_hunk_order() {
+        use crate::ui::markdown_view::DiffLineKind::{Added, Context, Hunk, Removed};
+        use serde_json::json;
+        let patch = "*** Begin Patch\n*** Update File: 旧.rs\n*** Move to: 新.rs\n\
+                     @@ fn f()\n keep\n-\told\n+\tnew\n@@\n--- old\n+++ new\n*** End of File\n\
+                     *** Add File: notes.txt\n+first\n+\n*** Delete File: gone.txt\n*** End Patch"
+            .replace('\n', "\r\n");
+        let vm = replay(json!([
+            {"id":"a","author":"assistant","invocationId":"run","parts":[
+                {"type":"tool_call","callId":"p","name":"apply_patch","args":{"patch":patch}}
+            ]},
+            {"id":"r","invocationId":"run","parts":[
+                {"type":"tool_result","callId":"p","result":{"changes":[
+                    {"action":"move","path":"旧.rs","move_to":"新.rs"},
+                    {"action":"add","path":"notes.txt"},
+                    {"action":"delete","path":"gone.txt"}
+                ]}}
+            ]}
+        ]));
+        let tc = &vm.turns[0].tool_calls[0];
+        assert!(tc.completed && !tool_result_has_error(tc));
+        let files = &tc.patch_files;
+        assert_eq!(files.len(), 3);
+        let moved = &files[0];
+        assert_eq!(moved.op, FileOp::Move);
+        assert_eq!(moved.path, "旧.rs");
+        assert_eq!(moved.move_to.as_deref(), Some("新.rs"));
+        assert_eq!((moved.rows, moved.added, moved.removed), (7, 2, 2));
+        let body = &arg_str(tc, "patch")[moved.body.clone()];
+        let lines = patch_diff_lines(body, usize::MAX);
+        assert_eq!(
+            lines.iter().map(|l| l.kind).collect::<Vec<_>>(),
+            [Hunk, Context, Removed, Added, Hunk, Removed, Added]
+        );
+        assert_eq!(lines[3].text, "+     new");
+        assert_eq!(patch_diff_lines(body, 3), lines[..3]);
+        assert_eq!((files[1].op, files[1].added), (FileOp::Write, 2));
+        assert_eq!((files[2].op, files[2].rows), (FileOp::Delete, 0));
+        let touched = vm.touched_files();
+        assert_eq!(touched.len(), 3);
+        assert_eq!(touched[0].path, "新.rs");
+        assert_eq!(touched[1].op, FileOp::Write);
+        assert_eq!(touched[2].op, FileOp::Delete);
+    }
+
+    #[test]
+    fn apply_patch_partial_failure_only_counts_confirmed_changes() {
+        use serde_json::json;
+        let patch =
+            "*** Begin Patch\n*** Update File: a\n-old\n+new\n*** Delete File: b\n*** End Patch";
+        let vm = replay(json!([
+            {"id":"a","author":"assistant","invocationId":"run","parts":[
+                {"type":"tool_call","callId":"w","name":"Write","args":{"path":"a"}},
+                {"type":"tool_call","callId":"p","name":"apply_patch","args":{"patch":patch}}
+            ]},
+            {"id":"r","invocationId":"run","parts":[
+                {"type":"tool_result","callId":"p","result":{
+                    "changes":[{"action":"update","path":"a"}],"error":"Failed to delete b"
+                }}
+            ]}
+        ]));
+        let tc = &vm.turns[0].tool_calls[1];
+        assert!(tool_result_has_error(tc));
+        assert_eq!(tc.patch_files.len(), 2);
+        let touched = vm.touched_files();
+        assert_eq!(touched.len(), 1);
+        assert_eq!(touched[0].path, "a");
+        assert_eq!((touched[0].op, touched[0].count), (FileOp::Edit, 2));
+        assert!(PatchFile::parse("*** Begin Patch\n*** Add File: a\n+partial").is_empty());
+    }
+
     fn seg(turn_idx: usize, seg_idx: usize) -> ActivitySegmentRef {
         ActivitySegmentRef { turn_idx, seg_idx }
     }
@@ -6176,6 +6313,7 @@ mod tests {
             call_id: "call1".into(),
             name: "browser_agent".into(),
             args: Some(json!({ "task": "check kafka" })),
+            patch_files: Vec::new(),
             result: None,
             completed: false,
         };
@@ -6194,6 +6332,7 @@ mod tests {
             call_id: "call1".into(),
             name: "browser_agent".into(),
             args: Some(json!({ "task": "check kafka" })),
+            patch_files: Vec::new(),
             result: Some(json!({
                 "steps": 32,
                 "step_records": [
@@ -6221,6 +6360,7 @@ mod tests {
             call_id: "call2".into(),
             name: "computer_agent".into(),
             args: None,
+            patch_files: Vec::new(),
             result: Some(json!({
                 "screenshots": [
                     "/tmp/computer-runs/s1/r2/screenshots/shot-1.png",

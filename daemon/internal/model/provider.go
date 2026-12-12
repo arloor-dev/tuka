@@ -40,12 +40,14 @@ const (
 type ThinkingLevel string
 
 const (
-	ThinkingOff    ThinkingLevel = "off"
-	ThinkingLow    ThinkingLevel = "low"
-	ThinkingMedium ThinkingLevel = "medium"
-	ThinkingHigh   ThinkingLevel = "high"
-	ThinkingXHigh  ThinkingLevel = "xhigh"
-	ThinkingMax    ThinkingLevel = "max"
+	ThinkingAuto    ThinkingLevel = "auto" // Leave effort to the provider.
+	ThinkingMinimal ThinkingLevel = "minimal"
+	ThinkingOff     ThinkingLevel = "off"
+	ThinkingLow     ThinkingLevel = "low"
+	ThinkingMedium  ThinkingLevel = "medium"
+	ThinkingHigh    ThinkingLevel = "high"
+	ThinkingXHigh   ThinkingLevel = "xhigh"
+	ThinkingMax     ThinkingLevel = "max"
 )
 
 type Capabilities struct {
@@ -67,9 +69,11 @@ type Capabilities struct {
 }
 
 type ModelDescriptor struct {
-	ID           string       `json:"id"`
-	DisplayName  string       `json:"display_name,omitempty"`
-	Capabilities Capabilities `json:"capabilities"`
+	DefaultThinking ThinkingLevel `json:"default_thinking,omitempty"`
+	InferredLevels  bool          `json:"inferred_levels,omitempty"`
+	ID              string        `json:"id"`
+	DisplayName     string        `json:"display_name,omitempty"`
+	Capabilities    Capabilities  `json:"capabilities"`
 }
 
 type BackendDescriptor interface {

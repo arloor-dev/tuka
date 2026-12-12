@@ -93,7 +93,7 @@ func (b *Bridge) EstimateBudget(ctx context.Context, request *model.LLMRequest) 
 	if b == nil || b.ContextEstimator == nil || request == nil {
 		return 0, nil
 	}
-	_, canonical, err := b.prepare(request)
+	_, canonical, err := b.prepare(ctx, request)
 	if err != nil {
 		return 0, err
 	}
@@ -131,7 +131,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				candidate = &copy
 			}
 		}
-		normalized, canonical, err := b.prepare(candidate)
+		normalized, canonical, err := b.prepare(ctx, candidate)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -190,7 +190,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			hitl.InjectSteeringIntoRequest(request, delivered)
 		}
 		if compactResult.Compacted || !slices.Equal(preview, delivered) {
-			normalized, canonical, err = b.prepare(request)
+			normalized, canonical, err = b.prepare(ctx, request)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -897,13 +897,29 @@ func (b *Bridge) measure(ctx context.Context, req tukemodel.Request) (contextusa
 	return b.ContextEstimator.Measure(ctx, req), nil
 }
 
-func (b *Bridge) prepare(request *model.LLMRequest) (*model.LLMRequest, tukemodel.Request, error) {
+type turnModelKey struct{ bridge *Bridge }
+type turnModel struct {
+	id    string
+	level tukemodel.ThinkingLevel
+}
+
+// WithTurnModel scopes a choice to this bridge and run. Auxiliary models share
+// the context, and other sessions share the bridge, but neither inherits it.
+func (b *Bridge) WithTurnModel(ctx context.Context, id string, level tukemodel.ThinkingLevel) context.Context {
+	return context.WithValue(ctx, turnModelKey{b}, turnModel{id, level})
+}
+
+func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model.LLMRequest, tukemodel.Request, error) {
 	normalized := *request
-	if normalized.Model == "" || normalized.Model == b.Name() {
+	thinking := b.Thinking
+	if choice, ok := ctx.Value(turnModelKey{b}).(turnModel); ok {
+		normalized.Model = choice.id
+		thinking.Level = choice.level
+	} else if normalized.Model == "" || normalized.Model == b.Name() {
 		normalized.Model = b.DefaultModel
 	}
 	normalized.Contents = normalizeToolHistory(request.Contents)
-	canonical, err := toRequest(&normalized, b.DefaultModel, b.Thinking)
+	canonical, err := toRequest(&normalized, b.DefaultModel, thinking)
 	canonical.HostedTools = b.HostedTools
 	return &normalized, canonical, err
 }

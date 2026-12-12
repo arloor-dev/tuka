@@ -122,7 +122,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			TriggerRatio:          triggerRatio,
 			EventRetentionSize:    &retention,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true},
+			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 		}
 		if grKey != "" {
 			dsCfg.WebSearchModel = harness.ProviderGrok
@@ -160,7 +160,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			TriggerRatio:           triggerRatio,
 			EventRetentionSize:     &retention,
 			EnableLocalCompaction:  true,
-			Thinking:               tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
+			Thinking:               tukemodel.ThinkingRequest{Level: fileCfg.OpenAI.MainThinking(), PreserveItems: true, Summary: true},
 			HostedTools:            []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
 		})
 	}
@@ -180,7 +180,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			TriggerRatio:          triggerRatio,
 			EventRetentionSize:    &retention,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
+			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.Grok.MainThinking(), PreserveItems: true, Summary: true},
 			HostedTools: []tukemodel.HostedToolDefinition{
 				{Type: tukemodel.HostedToolWebSearch, EnableImageUnderstanding: true, EnableImageSearch: true},
 				{Type: tukemodel.HostedToolXSearch, EnableImageUnderstanding: true, EnableVideoUnderstanding: true},
@@ -208,7 +208,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			TriggerRatio:          triggerRatio,
 			EventRetentionSize:    &retention,
 			EnableLocalCompaction: true,
-			Thinking:              tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh, PreserveItems: true, Summary: true},
+			Thinking:              tukemodel.ThinkingRequest{Level: gmConfig.MainThinking(), PreserveItems: true, Summary: true},
 			WebSearchModel:        harness.ProviderGemini,
 		})
 	}

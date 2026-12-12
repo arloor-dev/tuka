@@ -1,0 +1,91 @@
+package api
+
+import (
+	"context"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/arloor/tuka/daemon/internal/model"
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
+	"google.golang.org/adk/v2/session"
+)
+
+// The provider is still bound by modelProvider. An absent selection inherits
+// session state; an explicit empty pair restores the runtime defaults.
+type chatModel struct {
+	ID            string              `json:"id"`
+	ThinkingLevel model.ThinkingLevel `json:"thinkingLevel"`
+}
+
+func sessionChatModel(sess session.Session) chatModel {
+	if sess == nil {
+		return chatModel{}
+	}
+	id, _ := sess.State().Get("chatModelId")
+	level, _ := sess.State().Get("chatThinkingLevel")
+	name, _ := id.(string)
+	effort, _ := level.(string)
+	return chatModel{name, model.ThinkingLevel(effort)}
+}
+
+func (m chatModel) stateDelta() map[string]any {
+	return map[string]any{"chatModelId": m.ID, "chatThinkingLevel": string(m.ThinkingLevel)}
+}
+
+var geminiChatModelID = regexp.MustCompile(`^gemini-[a-zA-Z0-9._-]+$`)
+
+func (m chatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
+	if m == (chatModel{}) {
+		return true
+	}
+	if llm == nil || m.ID == "" || len(m.ID) > 256 || strings.ContainsAny(m.ID, " \t\r\n\x00") || m.ThinkingLevel == "" {
+		return false
+	}
+	provider := llm.Backend.ID()
+	switch provider {
+	case "deepseek":
+		return m.ID == llm.DefaultModel && slices.Contains(openairesponses.DeepSeekProfile().ThinkingLevels, m.ThinkingLevel)
+	case "gemini":
+		if m.ID != llm.DefaultModel && !geminiChatModelID.MatchString(m.ID) {
+			return false
+		}
+		caps, err := llm.Backend.Capabilities(ctx, m.ID)
+		return err == nil && (m.ThinkingLevel == model.ThinkingAuto || slices.Contains(caps.ThinkingLevels, m.ThinkingLevel))
+	case "grok":
+		if m.ID != llm.DefaultModel && m.ID != "latest" && !strings.HasPrefix(strings.ToLower(m.ID), "grok-") {
+			return false
+		}
+		provider = "grok_responses"
+	case "openai":
+		// Compatible endpoints may expose custom IDs and effort lists.
+	default:
+		return false
+	}
+	_, err := model.MapThinking(provider, m.ThinkingLevel, false)
+	return err == nil || m.ThinkingLevel == model.ThinkingAuto
+}
+
+// Provide offline hints without contacting an upstream on every session load.
+// The desktop's explicitly fetched catalog takes precedence over these hints.
+func (s *Server) chatModelView(ctx context.Context, llm *adkbridge.Bridge, m chatModel) map[string]any {
+	provider := llm.Backend.ID()
+	var levels []model.ThinkingLevel
+	switch provider {
+	case "openai", "grok":
+		levels = openairesponses.InferredLevels(provider, m.ID)
+		if provider == "openai" && s.cfg.OpenAIOAuthActive {
+			provider = "openaiOAuth"
+		}
+	default:
+		caps, _ := llm.Backend.Capabilities(ctx, m.ID)
+		levels = caps.ThinkingLevels
+		if caps.Protocol == model.ProtocolGeminiDeveloper {
+			provider = "googleAiStudio"
+		}
+	}
+	return map[string]any{
+		"id": m.ID, "thinkingLevel": m.ThinkingLevel, "thinkingLevels": levels, "catalogProvider": provider,
+	}
+}

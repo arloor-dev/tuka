@@ -104,7 +104,7 @@ func openAIProfile() ProviderProfile {
 	return ProviderProfile{
 		ID: "openai", DisplayName: "OpenAI", ThinkingProvider: "openai",
 		ThinkingLevels: []tukemodel.ThinkingLevel{
-			tukemodel.ThinkingOff, tukemodel.ThinkingLow, tukemodel.ThinkingMedium,
+			tukemodel.ThinkingOff, tukemodel.ThinkingMinimal, tukemodel.ThinkingLow, tukemodel.ThinkingMedium,
 			tukemodel.ThinkingHigh, tukemodel.ThinkingXHigh, tukemodel.ThinkingMax,
 		},
 		ThinkingReplay: "encrypted_items", StrictToolSchema: tukemodel.Supported,
@@ -141,7 +141,7 @@ func DeepSeekProfile() ProviderProfile {
 		ID: "deepseek", DisplayName: "DeepSeek", ThinkingProvider: "deepseek_responses",
 		FixedModel: DeepSeekFlashModel,
 		ThinkingLevels: []tukemodel.ThinkingLevel{
-			tukemodel.ThinkingOff, tukemodel.ThinkingHigh, tukemodel.ThinkingMax,
+			tukemodel.ThinkingOff, tukemodel.ThinkingLow, tukemodel.ThinkingHigh, tukemodel.ThinkingMax,
 		},
 		ThinkingReplay: "plain_text_items", StrictToolSchema: tukemodel.Conditional,
 		CacheWriteUsage: false, ExposeReasoningText: true,
@@ -277,7 +277,10 @@ func validateBaseURL(raw, provider string) (string, error) {
 func (b *Backend) ID() string                  { return b.profile.ID }
 func (b *Backend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
 
-func (b *Backend) DiscoverModels(context.Context) ([]tukemodel.ModelDescriptor, error) {
+func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
+	if b.profile.FixedModel == "" {
+		return b.listModels(ctx)
+	}
 	models := append([]tukemodel.ModelDescriptor(nil), b.models...)
 	for index := range models {
 		models[index].Capabilities.ThinkingLevels = append(
@@ -658,7 +661,8 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 		wire.ParallelToolCalls = openai.Bool(true)
 	}
 	temperatureAllowed := true
-	if req.Thinking.Level != "" && !(req.Thinking.Level == tukemodel.ThinkingOff && b.profile.OmitReasoningWhenOff) {
+	omitOff := b.profile.OmitReasoningWhenOff && !strings.HasPrefix(req.Model, "grok-4.3")
+	if req.Thinking.Level != "" && req.Thinking.Level != tukemodel.ThinkingAuto && !(req.Thinking.Level == tukemodel.ThinkingOff && omitOff) {
 		effort, err := tukemodel.MapThinking(b.profile.ThinkingProvider, req.Thinking.Level, req.AllowDowngrade)
 		if err != nil {
 			return responses.ResponseNewParams{}, err

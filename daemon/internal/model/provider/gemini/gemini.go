@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -76,7 +77,6 @@ type Config struct {
 // Backend implements tukemodel.LLMBackend for Gemini.
 type Backend struct {
 	cfg     Config
-	models  []tukemodel.ModelDescriptor
 	clientM sync.Mutex
 	client  *genai.Client
 }
@@ -128,26 +128,56 @@ func New(cfg Config) (*Backend, error) {
 		cfg.Logger = slog.Default()
 	}
 
-	displayName := DisplayName
-	if cfg.UseDeveloperAPI {
-		displayName = DeveloperDisplayName
-	}
-	b := &Backend{cfg: cfg}
-	b.models = []tukemodel.ModelDescriptor{{
-		ID:           cfg.Model,
-		DisplayName:  displayName,
-		Capabilities: b.capabilitiesFor(cfg.Model),
-	}}
-	return b, nil
+	return &Backend{cfg: cfg}, nil
 }
 
 func (b *Backend) ID() string { return ProviderID }
 
 func (b *Backend) Kind() tukemodel.BackendKind { return tukemodel.BackendLLM }
 
-func (b *Backend) DiscoverModels(_ context.Context) ([]tukemodel.ModelDescriptor, error) {
-	out := make([]tukemodel.ModelDescriptor, len(b.models))
-	copy(out, b.models)
+func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescriptor, error) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	client, err := b.getClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []tukemodel.ModelDescriptor
+	seen := map[string]bool{}
+	for m, err := range client.Models.All(ctx) {
+		if err != nil {
+			return nil, err
+		}
+		if m == nil {
+			continue
+		}
+		id := path.Base(m.Name)
+		if !strings.HasPrefix(id, "gemini-") || seen[id] ||
+			strings.Contains(id, "image") || strings.Contains(id, "embedding") ||
+			strings.Contains(id, "-tts") || strings.Contains(id, "-live") ||
+			strings.Contains(id, "-audio") || strings.Contains(id, "-banana") {
+			continue
+		}
+		if b.cfg.UseDeveloperAPI && len(m.SupportedActions) > 0 && !slices.Contains(m.SupportedActions, "generateContent") {
+			continue
+		}
+		seen[id] = true
+		caps := b.capabilitiesFor(id)
+		caps.ModelDiscovery = "remote"
+		// Vertex publisher entries often omit thinking, unlike AI Studio.
+		if b.cfg.UseDeveloperAPI && !m.Thinking && !isGemini4Model(id) && !strings.HasPrefix(id, "gemini-3") && !strings.HasPrefix(id, "gemini-2.5") {
+			caps.Thinking = tukemodel.Unsupported
+			caps.ThinkingLevels = nil
+		}
+		def := tukemodel.ThinkingHigh
+		if len(caps.ThinkingLevels) == 0 {
+			def = tukemodel.ThinkingAuto
+		}
+		out = append(out, tukemodel.ModelDescriptor{ID: id, DisplayName: m.DisplayName, Capabilities: caps, InferredLevels: true, DefaultThinking: def})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no Gemini generation models")
+	}
 	return out, nil
 }
 
@@ -159,19 +189,19 @@ func (b *Backend) Capabilities(_ context.Context, modelID string) (tukemodel.Cap
 }
 
 func (b *Backend) capabilitiesFor(modelID string) tukemodel.Capabilities {
-	levels := []tukemodel.ThinkingLevel{
-		tukemodel.ThinkingLow,
-		tukemodel.ThinkingMedium,
-		tukemodel.ThinkingHigh,
-		tukemodel.ThinkingXHigh,
-	}
-	if isGemini25Model(modelID) {
-		levels = []tukemodel.ThinkingLevel{
-			tukemodel.ThinkingOff,
-			tukemodel.ThinkingLow,
-			tukemodel.ThinkingMedium,
-			tukemodel.ThinkingHigh,
-		}
+	id := strings.ToLower(modelID)
+	levels := []tukemodel.ThinkingLevel{tukemodel.ThinkingLow, tukemodel.ThinkingMedium, tukemodel.ThinkingHigh}
+	switch {
+	case strings.Contains(id, "gemini-4-hydrogen"), strings.Contains(id, "gemini-4-neon"):
+		levels = append(levels, tukemodel.ThinkingXHigh)
+	case strings.Contains(id, "gemini-3-pro"):
+		levels = []tukemodel.ThinkingLevel{tukemodel.ThinkingLow, tukemodel.ThinkingHigh}
+	case strings.Contains(id, "gemini-3") && strings.Contains(id, "flash") && !strings.Contains(id, "gemini-3.8"):
+		levels = append([]tukemodel.ThinkingLevel{tukemodel.ThinkingMinimal}, levels...)
+	case strings.Contains(id, "gemini-2.5-flash"):
+		levels = append([]tukemodel.ThinkingLevel{tukemodel.ThinkingOff}, levels...)
+	case strings.Contains(id, "gemini-2.0"):
+		levels = nil
 	}
 	protocol := tukemodel.ProtocolGeminiVertex
 	if b.cfg.UseDeveloperAPI {
@@ -530,6 +560,9 @@ func (b *Backend) buildGenerateConfig(req tukemodel.Request, modelName string, s
 }
 
 func buildThinkingConfig(modelName string, req tukemodel.ThinkingRequest, allowDowngrade bool) (*genai.ThinkingConfig, error) {
+	if req.Level == tukemodel.ThinkingAuto || strings.Contains(strings.ToLower(modelName), "gemini-2.0") {
+		return nil, nil
+	}
 	if isGemini25Model(modelName) {
 		return buildGemini25ThinkingConfig(modelName, req), nil
 	}
@@ -573,9 +606,15 @@ func buildGemini25ThinkingConfig(modelName string, req tukemodel.ThinkingRequest
 			IncludeThoughts: false,
 		}
 	}
-	return &genai.ThinkingConfig{
-		IncludeThoughts: true,
+	// generateContent on 2.5 accepts a token budget rather than a level.
+	budget := int32(16384)
+	switch req.Level {
+	case tukemodel.ThinkingLow:
+		budget = 1024
+	case tukemodel.ThinkingMedium:
+		budget = 4096
 	}
+	return &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &budget}
 }
 
 func isGemini4Model(modelName string) bool {

@@ -96,3 +96,29 @@ func TestAuxiliaryThinkingNegotiation(t *testing.T) {
 		})
 	}
 }
+
+func TestCatalogEffortOnWire(t *testing.T) {
+	for _, tc := range []struct {
+		profile ProviderProfile
+		id      string
+		level   tukemodel.ThinkingLevel
+		want    string
+	}{
+		{DeepSeekProfile(), DeepSeekFlashModel, "off", "none"},
+		{DeepSeekProfile(), DeepSeekFlashModel, "low", "low"},
+		{DeepSeekProfile(), DeepSeekFlashModel, "max", "max"},
+		{GrokProfile(), "grok-4.3", "off", "none"},
+		{GrokProfile(), "grok-4.6", "auto", ""},
+		{openAIProfile(), "gpt-5", "minimal", "minimal"},
+		{openAIProfile(), "gpt-4.1", "auto", ""},
+	} {
+		b, err := New(Config{Profile: &tc.profile, Model: tc.id, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := b.toWireRequest(tukemodel.Request{Model: tc.id, Messages: []tukemodel.Message{{Role: "user", Content: "test"}}, Thinking: tukemodel.ThinkingRequest{Level: tc.level}})
+		if err != nil || string(wire.Reasoning.Effort) != tc.want {
+			t.Errorf("%s %q: got %q err=%v", tc.id, tc.level, wire.Reasoning.Effort, err)
+		}
+	}
+}

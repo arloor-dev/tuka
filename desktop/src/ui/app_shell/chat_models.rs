@@ -1,0 +1,347 @@
+use super::*;
+
+#[derive(Default)]
+pub(super) struct ChatModels {
+    pub defaults: HashMap<String, ChatModel>,
+    pub selection: Option<ChatModel>,
+    pub dirty: bool,
+    // Never mix chat catalogs (saved credentials) with unsaved settings drafts.
+    pub catalogs: HashMap<String, Arc<ProviderCatalog>>,
+    pub workers: HashMap<String, gpui::Task<()>>,
+    pub failed: std::collections::HashSet<String>,
+}
+
+impl ChatModels {
+    pub fn invalidate(&mut self, provider: &str) {
+        self.catalogs.remove(provider);
+        self.workers.remove(provider);
+        self.failed.remove(provider);
+    }
+
+    pub fn restore(&mut self, selection: Option<ChatModel>) {
+        self.selection = selection;
+        self.dirty = false;
+    }
+
+    pub fn select(&mut self, choice: ChatModel) {
+        self.selection = Some(choice);
+        self.dirty = true;
+    }
+
+    // A paused queue can be reordered. Explicitly snapshot "follow settings"
+    // so it cannot accidentally inherit a different queued message's choice.
+    pub fn queued_selection(&self, provider: &str) -> Option<ChatModel> {
+        self.defaults
+            .contains_key(provider)
+            .then(|| self.selection.clone().unwrap_or_default())
+    }
+
+    fn effective<'a>(&'a self, default: &'a ChatModel) -> &'a ChatModel {
+        self.selection
+            .as_ref()
+            .filter(|m| !m.id.is_empty())
+            .unwrap_or(default)
+    }
+}
+
+fn level_label(level: &str) -> &str {
+    match level {
+        "auto" => "模型默认",
+        "off" => "关闭",
+        "minimal" => "极低",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "超高",
+        "max" => "最高",
+        other => other,
+    }
+}
+
+impl TukaApp {
+    // One worker per configured identity. Dropping the task on a settings or
+    // account change also prevents late responses from updating the new menu.
+    pub(super) fn sync_chat_catalogs(&mut self, cx: &mut Context<Self>) {
+        let models = &mut self.chat_models;
+        let sources: Vec<_> = ["openai", "openaiOAuth", "grok", "gemini", "googleAiStudio"]
+            .into_iter()
+            .filter(|source| {
+                models
+                    .defaults
+                    .values()
+                    .any(|m| m.catalog_provider == *source)
+            })
+            .collect();
+        models.workers.retain(|s, _| sources.contains(&s.as_str()));
+        models.catalogs.retain(|s, _| sources.contains(&s.as_str()));
+        models.failed.retain(|s| sources.contains(&s.as_str()));
+        for source in sources {
+            if let Some(catalog) = models.catalogs.get(source)
+                && self.keys_to_clear.is_empty()
+                && !self.settings_inputs.models_dirty(&self.settings, cx)
+            {
+                let picker = self.settings_inputs.pickers.entry(source).or_default();
+                picker.catalog.get_or_insert_with(|| catalog.clone());
+            }
+            if models.workers.contains_key(source) {
+                continue;
+            }
+            let api = self.api.clone();
+            let rt = self.rt.clone();
+            let fetch = move |prefer_cache| {
+                let api = api.clone();
+                rt.spawn(async move { api.discover_models(source, "", prefer_cache).await })
+            };
+            let mut request = fetch(true);
+            let worker = cx.spawn(async move |this, cx| {
+                loop {
+                    let catalog = request.await.ok().and_then(Result::ok);
+                    let delay = catalog
+                        .as_ref()
+                        .map_or(60, |c| c.refresh_after_seconds.unwrap_or(6 * 3600));
+                    if this
+                        .update(cx, |this, cx| {
+                            let models = &mut this.chat_models;
+                            if let Some(catalog) = catalog {
+                                models.failed.remove(source);
+                                let catalog = Arc::new(catalog);
+                                if this.keys_to_clear.is_empty()
+                                    && !this.settings_inputs.models_dirty(&this.settings, cx)
+                                {
+                                    let picker =
+                                        this.settings_inputs.pickers.entry(source).or_default();
+                                    if picker.pending.is_none() {
+                                        picker.catalog = Some(catalog.clone());
+                                        picker.error = None;
+                                    }
+                                }
+                                models.catalogs.insert(source.to_owned(), catalog);
+                            } else if models.catalogs.contains_key(source)
+                                || !models.failed.insert(source.to_owned())
+                            {
+                                return;
+                            }
+                            this.notify_if_visible(cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if delay > 0 {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(delay))
+                            .await;
+                    }
+                    request = fetch(false);
+                }
+            });
+            models.workers.insert(source.to_owned(), worker);
+        }
+    }
+
+    pub(super) fn render_chat_models(
+        &self,
+        provider: &str,
+        locked: bool,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let models = &self.chat_models;
+        let Some(default) = models.defaults.get(provider) else {
+            return if locked {
+                vec![
+                    h_flex()
+                        .gap_1()
+                        .text_xs()
+                        .child(model_logo_icon(provider, cx).size(px(13.)))
+                        .child(model_display_name(provider))
+                        .into_any_element(),
+                ]
+            } else {
+                vec![]
+            };
+        };
+        let current = models.effective(default);
+        let source = default.catalog_provider.clone();
+        let fixed = source == "deepseek";
+        let failed = models.failed.contains(&source);
+        let catalog = models.catalogs.get(&source).cloned();
+        let option = catalog
+            .as_ref()
+            .and_then(|c| c.models.iter().find(|m| m.id == current.id));
+        let inferred = option.map_or(!fixed, |m| m.inferred);
+        let levels = option
+            .map_or(&current.thinking_levels, |m| &m.thinking_levels)
+            .clone();
+        let disabled = self.session_loading
+            || self.models_loading
+            || self.models_error.is_some()
+            || (!locked && self.current_vm.running);
+        let app = cx.weak_entity();
+        let sid = self.current_vm.session_id.clone();
+        let selected_provider = provider.to_owned();
+        let choose = move |choice: ChatModel, cx: &mut App| {
+            let _ = app.update(cx, |this, cx| {
+                if this.current_vm.session_id == sid
+                    && this.selected_model == selected_provider
+                    && !this.session_loading
+                {
+                    this.chat_models.select(choice);
+                    cx.notify();
+                }
+            });
+        };
+        let choose_model = choose.clone();
+        let id = current.id.clone();
+        let follows_default = models.selection.as_ref().is_none_or(|m| m.id.is_empty());
+        let default_label = format!(
+            "跟随设置 · {} · {}",
+            default.id,
+            level_label(&default.thinking_level)
+        );
+        let provider_name = model_display_name(provider);
+        let short_id = if id.chars().count() > 24 {
+            format!("{}…", id.chars().take(23).collect::<String>())
+        } else {
+            id.clone()
+        };
+        let model = Button::new("chat-model-id")
+            .accessibility_id("tuka.chat.model-id")
+            .accessibility_label(format!("{provider_name} 对话模型：{id}"))
+            .tooltip(format!(
+                "{provider_name} · {id}，仅对本对话的下一条及后续消息生效"
+            ))
+            .secondary()
+            .small()
+            .rounded_full()
+            .when(locked, |b| b.icon(model_logo_icon(provider, cx)))
+            .label(short_id)
+            .dropdown_caret(true)
+            .disabled(disabled)
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu
+                    .check_side(Side::Right)
+                    .scrollable(true)
+                    .max_h(px(320.))
+                    .label(format!("{provider_name} · 当前对话"));
+                let reset = choose_model.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(default_label.clone())
+                        .checked(follows_default)
+                        .on_click(move |_, _, cx| reset(ChatModel::default(), cx)),
+                );
+                if !fixed && catalog.is_none() {
+                    menu = menu.label(if failed {
+                        "模型列表暂不可用，将自动重试"
+                    } else {
+                        "正在加载模型列表…"
+                    });
+                }
+                if let Some(catalog) = &catalog {
+                    menu = menu.separator();
+                    for m in &catalog.models {
+                        let choose = choose_model.clone();
+                        let choice = ChatModel {
+                            id: m.id.clone(),
+                            thinking_level: m.default_thinking.clone(),
+                            thinking_levels: m.thinking_levels.clone(),
+                            catalog_provider: source.clone(),
+                        };
+                        menu = menu.item(
+                            PopupMenuItem::new(m.id.clone())
+                                .checked(!follows_default && m.id == id)
+                                .on_click(move |_, _, cx| choose(choice.clone(), cx)),
+                        );
+                    }
+                }
+                menu
+            });
+        let current = current.clone();
+        let effort = Button::new("chat-thinking-level")
+            .accessibility_id("tuka.chat.thinking-level")
+            .accessibility_label(format!(
+                "思考强度：{}",
+                level_label(&current.thinking_level)
+            ))
+            .tooltip("调整下一条及后续消息的思考强度")
+            .secondary()
+            .small()
+            .rounded_full()
+            .label(format!("思考 · {}", level_label(&current.thinking_level)))
+            .dropdown_caret(true)
+            .disabled(disabled)
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.check_side(Side::Right).label(if inferred {
+                    "思考强度（推断）"
+                } else {
+                    "思考强度"
+                });
+                for level in levels
+                    .iter()
+                    .map(String::as_str)
+                    .chain((!fixed).then_some("auto"))
+                {
+                    let choose = choose.clone();
+                    let mut choice = current.clone();
+                    choice.thinking_level = level.to_string();
+                    let label = if level == "auto" {
+                        level_label(level).to_string()
+                    } else {
+                        format!("{} · {level}", level_label(level))
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(current.thinking_level == level)
+                            .on_click(move |_, _, cx| choose(choice.clone(), cx)),
+                    );
+                }
+                menu
+            });
+        vec![model.into_any_element(), effort.into_any_element()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_and_reset_are_distinct_from_inheriting_the_session() {
+        let defaults: ModelsResponse = serde_json::from_value(json!({
+            "models": [{"name":"openai","chatModel":{
+                "id":"configured", "catalogProvider":"openaiOAuth",
+                "thinkingLevel":"high", "thinkingLevels":null
+            }}]
+        }))
+        .unwrap();
+        let default = defaults.models[0].chat_model.as_ref().unwrap();
+        let detail: SessionDetailResponse = serde_json::from_value(json!({
+            "session":{"id":"a","title":"chat","updatedAt":"now","model":"openai"},
+            "chatModel":{"id":"custom","thinkingLevel":"low","thinkingLevels":["low","high"]}
+        }))
+        .unwrap();
+        let mut models = ChatModels::default();
+        models.defaults.insert("openai".into(), default.clone());
+        assert_eq!(
+            models.queued_selection("openai"),
+            Some(ChatModel::default())
+        );
+        assert!(models.queued_selection("unknown").is_none());
+        models.restore(detail.chat_model);
+        assert_eq!(models.effective(default).id, "custom");
+        assert!(!models.dirty);
+        let mut choice = models.effective(default).clone();
+        choice.thinking_level = "high".into();
+        models.select(choice);
+        assert!(models.dirty);
+        assert_eq!(
+            json!(models.selection),
+            json!({"id":"custom","thinkingLevel":"high"})
+        );
+        models.select(ChatModel::default());
+        assert_eq!(models.effective(default), default);
+        assert_eq!(json!(models.selection), json!({"id":"","thinkingLevel":""}));
+        models.restore(None);
+        assert!(models.selection.is_none());
+        assert_eq!(models.effective(default), default);
+    }
+}

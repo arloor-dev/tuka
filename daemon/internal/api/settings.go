@@ -92,6 +92,10 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		}
 	} else if hasOtherFields || req.DefaultModel != nil {
 		restartRequired, err = s.cfg.Settings.Update(request.Context(), req)
+		if err == localsettings.ErrInvalidThinking {
+			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
+			return
+		}
 		if err != nil {
 			s.internalError(w, "update local settings", err)
 			return

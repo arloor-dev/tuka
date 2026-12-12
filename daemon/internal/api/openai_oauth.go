@@ -13,6 +13,7 @@ import (
 
 // OpenAIOAuthController abstracts the local-only Sign in with ChatGPT manager.
 type OpenAIOAuthController interface {
+	Token(context.Context) (string, error)
 	Status() openaioauth.Status
 	StartWithOptions(ctx context.Context, opts openaioauth.StartOptions) (openaioauth.StartResult, error)
 	SwitchAccount(accountID string) (openaioauth.Status, error)

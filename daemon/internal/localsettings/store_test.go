@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"testing"
 
@@ -166,7 +167,7 @@ func TestSettingsPersistenceAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !pub.UseGoogleAIStudio || pub.Gemini != vertexView ||
+	if !pub.UseGoogleAIStudio || !reflect.DeepEqual(pub.Gemini, vertexView) ||
 		!pub.GoogleAIStudio.HasAPIKey || pub.GoogleAIStudio.APIKeyMasked == studioKey ||
 		pub.GoogleAIStudio.Model != studioModel {
 		t.Fatal("settings did not preserve and redact the two profiles separately")

@@ -1,0 +1,209 @@
+package openairesponses
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/arloor/tuka/daemon/internal/model"
+)
+
+// The ChatGPT and Grok catalogs can include both shapes in one response.
+// Only project picker metadata; in particular never consume base_instructions.
+type catalogEntry struct {
+	ID            string            `json:"id"`
+	Slug          string            `json:"slug"`
+	DisplayName   string            `json:"display_name"`
+	Visibility    string            `json:"visibility"`
+	Default       string            `json:"default_reasoning_level"`
+	Levels        []json.RawMessage `json:"supported_reasoning_levels"`
+	Efforts       []json.RawMessage `json:"reasoning_efforts"`
+	ContextLength int64             `json:"context_length"`
+	ImagePrice    *int64            `json:"image_price"`
+	Pricing       []json.RawMessage `json:"pricing"`
+	Capabilities  *struct {
+		Efforts []json.RawMessage `json:"reasoning_effort"`
+		Default string            `json:"default_reasoning_effort"`
+	} `json:"capabilities"`
+}
+
+func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	key, err := b.cfg.APIKey(ctx)
+	if err != nil || strings.TrimSpace(key) == "" {
+		return nil, errors.New("missing model catalog credential")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.cfg.BaseURL+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+	req.Header.Set("Accept", "application/json")
+	resp, err := b.cfg.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("model catalog HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, b.cfg.MaxBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > b.cfg.MaxBody {
+		return nil, errResponseTooLarge
+	}
+	var catalog struct {
+		Models []catalogEntry `json:"models"`
+		Data   []catalogEntry `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &catalog); err != nil {
+		return nil, err
+	}
+	entries := catalog.Models
+	if len(entries) == 0 {
+		entries = catalog.Data
+	}
+	seen := map[string]bool{}
+	var out []model.ModelDescriptor
+	for _, entry := range entries {
+		id := strings.TrimSpace(entry.Slug)
+		if id == "" {
+			id = strings.TrimSpace(entry.ID)
+		}
+		if id == "" || seen[id] || len(id) > 256 || strings.ContainsAny(id, "\r\n\t ") || (entry.Visibility != "" && entry.Visibility != "list") {
+			continue
+		}
+		name := strings.ToLower(id)
+		if b.profile.ID == "grok" && name != "latest" && !strings.HasPrefix(name, "grok-") {
+			continue
+		}
+		if !textModel(name) || (b.profile.ID == "grok" && (entry.ImagePrice != nil || len(entry.Pricing) > 0)) {
+			continue
+		}
+		seen[id] = true
+		caps := b.models[0].Capabilities
+		caps.ModelDiscovery = "remote"
+		caps.ThinkingLevels = nil
+		if entry.ContextLength > 0 {
+			caps.MaxContextTokens = entry.ContextLength
+		}
+		def := catalogLevel(entry.Default)
+		inferred := entry.Levels == nil && entry.Efforts == nil
+		efforts := slices.Concat(entry.Efforts, entry.Levels)
+		explicitDefault := false
+		if b.profile.ID == "grok" && entry.Capabilities != nil && entry.Capabilities.Efforts != nil {
+			efforts = entry.Capabilities.Efforts
+			def = catalogLevel(entry.Capabilities.Default)
+			inferred = false
+			explicitDefault = true
+		}
+		for _, raw := range efforts {
+			var item struct {
+				Effort  string `json:"effort"`
+				ID      string `json:"id"`
+				Value   string `json:"value"`
+				Default bool   `json:"default"`
+			}
+			if json.Unmarshal(raw, &item) != nil && json.Unmarshal(raw, &item.Effort) != nil {
+				continue
+			}
+			level := catalogLevel(cmp.Or(item.Effort, item.Value, item.ID))
+			if level == "" {
+				continue
+			}
+			if _, err := model.MapThinking(b.profile.ThinkingProvider, level, false); err != nil {
+				continue
+			}
+			if !explicitDefault && item.Default && def == "" {
+				def = level
+			}
+			if !slices.Contains(caps.ThinkingLevels, level) {
+				caps.ThinkingLevels = append(caps.ThinkingLevels, level)
+			}
+		}
+		if !explicitDefault && !inferred && len(efforts) > 0 && len(caps.ThinkingLevels) == 0 {
+			// An unreadable nonempty effort list is not a usable gateway result.
+			continue
+		}
+		if inferred {
+			caps.ThinkingLevels = InferredLevels(b.profile.ID, name)
+		}
+		if !slices.Contains(caps.ThinkingLevels, def) {
+			def = model.ThinkingAuto
+			if !explicitDefault && slices.Contains(caps.ThinkingLevels, model.ThinkingHigh) {
+				def = model.ThinkingHigh
+			}
+		}
+		out = append(out, model.ModelDescriptor{ID: id, DisplayName: entry.DisplayName, Capabilities: caps, DefaultThinking: def, InferredLevels: inferred})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("model catalog has no usable models")
+	}
+	return out, nil
+}
+
+func textModel(id string) bool {
+	for _, part := range []string{"embedding", "-image", "-audio", "-realtime", "tts-", "-tts", "-transcribe", "-imagine", "-video", "moderation", "whisper-", "dall-e", "sora-"} {
+		if strings.Contains(id, part) {
+			return false
+		}
+	}
+	return true
+}
+
+func catalogLevel(raw string) model.ThinkingLevel {
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if value == "none" {
+		return model.ThinkingOff
+	}
+	return model.ThinkingLevel(value)
+}
+
+// InferredLevels provides conservative hints when /models returns only IDs.
+// An explicit (even empty) list always takes precedence over family defaults.
+func InferredLevels(provider, id string) []model.ThinkingLevel {
+	id = strings.ToLower(id)
+	standard := []model.ThinkingLevel{model.ThinkingLow, model.ThinkingMedium, model.ThinkingHigh}
+	if provider == "grok" {
+		switch {
+		case strings.HasPrefix(id, "grok-4.3"):
+			return []model.ThinkingLevel{model.ThinkingOff, model.ThinkingLow, model.ThinkingMedium}
+		case strings.HasPrefix(id, "grok-4.5"):
+			return standard
+		case strings.HasPrefix(id, "grok-4.6"), strings.HasPrefix(id, "grok-4.7"):
+			return append(standard, model.ThinkingXHigh)
+		case strings.HasPrefix(id, "grok-3-mini"):
+			return []model.ThinkingLevel{model.ThinkingLow, model.ThinkingHigh}
+		}
+		return nil
+	}
+	switch {
+	case strings.HasPrefix(id, "o1"), strings.HasPrefix(id, "o3"), strings.HasPrefix(id, "o4"):
+		return standard
+	case strings.HasPrefix(id, "gpt-5-pro"):
+		return []model.ThinkingLevel{model.ThinkingHigh}
+	case strings.HasPrefix(id, "gpt-5.1"):
+		return append([]model.ThinkingLevel{model.ThinkingOff}, standard...)
+	case strings.HasPrefix(id, "gpt-5."), strings.HasPrefix(id, "gpt-6"):
+		if strings.Contains(id, "-pro") {
+			return []model.ThinkingLevel{model.ThinkingMedium, model.ThinkingHigh, model.ThinkingXHigh}
+		}
+		if strings.Contains(id, "-codex") {
+			return append(standard, model.ThinkingXHigh)
+		}
+		return []model.ThinkingLevel{model.ThinkingOff, model.ThinkingLow, model.ThinkingMedium, model.ThinkingHigh, model.ThinkingXHigh}
+	case strings.HasPrefix(id, "gpt-5"):
+		return append([]model.ThinkingLevel{model.ThinkingMinimal}, standard...)
+	}
+	return nil
+}

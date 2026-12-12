@@ -15,9 +15,28 @@ pub struct ModelsResponse {
 pub struct ModelInfo {
     pub name: String,
     #[serde(default)]
+    pub chat_model: Option<ChatModel>,
+    #[serde(default)]
     pub supports_images: bool,
     #[serde(default)]
     pub supports_files: bool,
+}
+
+/// Only the ID and effort travel back on run_sse. Empty strings reset the
+/// session to the provider's configured defaults; omission inherits state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatModel {
+    pub id: String,
+    pub thinking_level: String,
+    #[serde(default, skip_serializing)]
+    pub catalog_provider: String,
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub thinking_levels: Vec<String>,
 }
 
 pub const TASK_PREVIEW_LIMIT: usize = 8;
@@ -186,6 +205,8 @@ pub struct EarlyToolResult {
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
     pub session: SessionSummary,
+    #[serde(default)]
+    pub chat_model: Option<ChatModel>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub events: Vec<EventView>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -356,6 +377,8 @@ pub struct RunSSERequest {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_model: Option<ChatModel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<AttachmentRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -381,9 +404,34 @@ pub struct GlobalEvent {
     pub payload: Value,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCatalog {
+    pub default_model: String,
+    #[serde(default)]
+    pub refresh_after_seconds: Option<u64>,
+    pub models: Vec<ProviderModel>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModel {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
+    pub default_thinking: String,
+    pub inferred: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderView {
+    #[serde(default)]
+    pub thinking_level: String,
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
     #[serde(default)]
     pub auth_mode: String,
     #[serde(default)]

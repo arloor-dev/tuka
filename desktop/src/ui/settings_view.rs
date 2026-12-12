@@ -1,3 +1,4 @@
+mod provider_picker;
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
 use crate::ui::a11y::{
@@ -26,6 +27,7 @@ use gpui_component::{
     ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex,
 };
 use gpui_kit_assets::IconName;
+use provider_picker::{ProviderPicker, render_picker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -103,6 +105,8 @@ impl SettingsTab {
 }
 
 pub struct SettingsInputs {
+    pub pickers: std::collections::HashMap<&'static str, ProviderPicker>,
+    pub catalog_generation: u64,
     pub deepseek_key: Entity<InputState>,
     pub deepseek_base: Entity<InputState>,
     pub openai_key: Entity<InputState>,
@@ -147,6 +151,8 @@ pub struct SettingsInputs {
 impl SettingsInputs {
     pub fn new(window: &mut Window, cx: &mut App) -> Self {
         Self {
+            pickers: Default::default(),
+            catalog_generation: 0,
             deepseek_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -403,6 +409,7 @@ impl SettingsInputs {
         ]
         .into_iter()
         .any(|(input, saved)| input.read(cx).value().as_str() != saved)
+            || self.levels_dirty(settings, cx)
     }
 
     pub fn feishu_dirty(&self, settings: &PublicSettings, cx: &App) -> bool {
@@ -795,6 +802,8 @@ pub fn render_models_panel<T: 'static>(
     idle_compaction_enabled: bool,
     keys_to_clear: &std::collections::HashSet<String>,
     cx: &mut Context<T>,
+    refresh: impl Fn(&mut T, &'static str, &mut Context<T>) + Copy + 'static,
+    choose: impl Fn(&mut T, &'static str, String, &mut Context<T>) + Copy + 'static,
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
     on_select_gemini_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_select_openai_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
@@ -1070,7 +1079,8 @@ pub fn render_models_panel<T: 'static>(
                 &inputs.deepseek_base,
                 Some(InputContentType::Url),
                 cx,
-            )),
+            ))
+            .child(render_picker("deepseek", settings, inputs, cx, refresh, choose)),
         )
         .child(
             render_section_card_with_header(
@@ -1615,7 +1625,8 @@ pub fn render_models_panel<T: 'static>(
                     Some(InputContentType::Url),
                     cx,
                 ))
-            }),
+            })
+            .child(render_picker(if use_openai_oauth { "openaiOAuth" } else { "openai" }, settings, inputs, cx, refresh, choose)),
         )
         .child(
             render_section_card_with_header(
@@ -1663,7 +1674,8 @@ pub fn render_models_panel<T: 'static>(
                 &inputs.grok_base,
                 Some(InputContentType::Url),
                 cx,
-            )),
+            ))
+            .child(render_picker("grok", settings, inputs, cx, refresh, choose)),
         )
         .child(
             render_section_card_with_header(
@@ -1786,7 +1798,8 @@ pub fn render_models_panel<T: 'static>(
                             cx,
                         )),
                 )
-            }),
+            })
+            .child(render_picker(if use_google_ai_studio { "googleAiStudio" } else { "gemini" }, settings, inputs, cx, refresh, choose)),
         )
         .child(
             div()

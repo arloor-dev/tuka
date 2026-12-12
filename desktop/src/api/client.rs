@@ -755,6 +755,21 @@ impl ApiClient {
         Ok(Self::check_json::<Wrap>(resp, None).await?.settings)
     }
 
+    pub async fn discover_models(
+        &self,
+        provider: &str,
+        key: &str,
+        prefer_cache: bool,
+    ) -> Result<ProviderCatalog> {
+        let resp = self
+            .request(Method::POST, "/api/chat/settings/models")
+            .timeout(SESSION_RPC_TIMEOUT)
+            .json(&json!({"provider":provider,"apiKey":key,"preferCache":prefer_cache}))
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
     pub async fn update_settings(&self, payload: Value) -> Result<(PublicSettings, bool)> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]

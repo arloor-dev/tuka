@@ -14,7 +14,9 @@ func MapThinking(provider string, requested ThinkingLevel, allowDowngrade bool) 
 		switch requested {
 		case "", ThinkingOff:
 			return "disabled", nil
-		case ThinkingLow, ThinkingMedium, ThinkingHigh:
+		case ThinkingLow:
+			return "low", nil
+		case ThinkingMedium, ThinkingHigh:
 			return "high", nil
 		case ThinkingXHigh, ThinkingMax:
 			return "max", nil
@@ -23,7 +25,9 @@ func MapThinking(provider string, requested ThinkingLevel, allowDowngrade bool) 
 		switch requested {
 		case "", ThinkingOff:
 			return "none", nil
-		case ThinkingLow, ThinkingMedium, ThinkingHigh:
+		case ThinkingLow:
+			return "low", nil
+		case ThinkingMedium, ThinkingHigh:
 			return "high", nil
 		case ThinkingXHigh, ThinkingMax:
 			return "max", nil
@@ -32,7 +36,7 @@ func MapThinking(provider string, requested ThinkingLevel, allowDowngrade bool) 
 		switch requested {
 		case "", ThinkingOff:
 			return "none", nil
-		case ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh, ThinkingMax:
+		case ThinkingMinimal, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh, ThinkingMax:
 			return string(requested), nil
 		}
 	case "grok_responses":
@@ -50,6 +54,8 @@ func MapThinking(provider string, requested ThinkingLevel, allowDowngrade bool) 
 		switch requested {
 		case "", ThinkingOff:
 			return "none", nil
+		case ThinkingMinimal:
+			return "MINIMAL", nil
 		case ThinkingLow:
 			return "LOW", nil
 		case ThinkingMedium:

@@ -109,6 +109,31 @@ fn expand_tabs(s: &str) -> String {
     }
 }
 
+/// Patch bodies have no unified-diff file headers: even `+++ ` is added text.
+pub fn patch_diff_lines(body: &str, limit: usize) -> Vec<DiffLine> {
+    body.lines()
+        .filter(|line| line.trim_end() != "*** End of File")
+        .take(limit)
+        .map(|line| {
+            let (kind, text) = if let Some(s) = line.strip_prefix('+') {
+                (DiffLineKind::Added, format!("+ {s}"))
+            } else if let Some(s) = line.strip_prefix('-') {
+                (DiffLineKind::Removed, format!("- {s}"))
+            } else if line.starts_with("@@") {
+                (DiffLineKind::Hunk, line.to_string())
+            } else {
+                (DiffLineKind::Context, format!(" {line}"))
+            };
+            let text = if text.contains('\t') {
+                expand_tabs(&text)
+            } else {
+                text
+            };
+            DiffLine { kind, text }
+        })
+        .collect()
+}
+
 /// Parses standard unified diff text (`git diff` or ```diff blocks) into styled diff lines.
 pub fn parse_unified_diff_lines(diff_text: &str) -> Vec<DiffLine> {
     diff_text
@@ -140,29 +165,16 @@ pub fn parse_unified_diff_lines(diff_text: &str) -> Vec<DiffLine> {
 /// Renders a list of classified `DiffLine` rows with high-contrast green/red/hunk highlights.
 pub fn render_diff_lines(
     id: SharedString,
-    lines: &[DiffLine],
-    max_lines: Option<usize>,
+    shown: &[DiffLine],
+    total: usize,
+    added_count: usize,
+    removed_count: usize,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let limit = max_lines.unwrap_or(lines.len());
-    let shown = &lines[..lines.len().min(limit)];
-    let hidden = lines.len().saturating_sub(shown.len());
-
-    let added_count = lines
-        .iter()
-        .filter(|l| l.kind == DiffLineKind::Added)
-        .count();
-    let removed_count = lines
-        .iter()
-        .filter(|l| l.kind == DiffLineKind::Removed)
-        .count();
-    let summary = format!(
-        "代码差异，共 {} 行，新增 {} 行，删除 {} 行",
-        lines.len(),
-        added_count,
-        removed_count
-    );
+    let hidden = total.saturating_sub(shown.len());
+    let summary =
+        format!("代码差异，共 {total} 行，新增 {added_count} 行，删除 {removed_count} 行");
     let shown_text = shown
         .iter()
         .map(|l| l.text.as_str())
@@ -235,7 +247,16 @@ pub fn render_unified_diff_view(
     cx: &App,
 ) -> AnyElement {
     let lines = parse_unified_diff_lines(diff_text);
-    render_diff_lines(id, &lines, max_lines, cx)
+    let shown = &lines[..lines.len().min(max_lines.unwrap_or(usize::MAX))];
+    let added = lines
+        .iter()
+        .filter(|l| l.kind == DiffLineKind::Added)
+        .count();
+    let removed = lines
+        .iter()
+        .filter(|l| l.kind == DiffLineKind::Removed)
+        .count();
+    render_diff_lines(id, shown, lines.len(), added, removed, cx)
 }
 
 /// Renders an `IncrementalMarkdownDoc` block-by-block.

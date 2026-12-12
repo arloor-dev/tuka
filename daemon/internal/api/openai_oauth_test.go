@@ -26,7 +26,8 @@ type stubOpenAIOAuth struct {
 	lastResetClient bool
 }
 
-func (s *stubOpenAIOAuth) Status() openaioauth.Status { return s.status }
+func (s *stubOpenAIOAuth) Token(context.Context) (string, error) { return "fixture", nil }
+func (s *stubOpenAIOAuth) Status() openaioauth.Status            { return s.status }
 func (s *stubOpenAIOAuth) StartWithOptions(_ context.Context, opts openaioauth.StartOptions) (openaioauth.StartResult, error) {
 	s.lastStartOpts = opts
 	s.status.Pending = true

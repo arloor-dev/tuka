@@ -13,14 +13,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
+	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/openaioauth"
 )
 
+var ErrInvalidThinking = errors.New("不支持的思考等级")
 var ErrNotFound = errors.New("setting not found")
 
 const (
@@ -39,15 +43,25 @@ func NormalizeOpenAIAuthMode(mode string) string {
 
 // ProviderConfig holds credentials and tuning for one LLM provider.
 type ProviderConfig struct {
-	AuthMode        string `json:"authMode,omitempty"`
-	APIKey          string `json:"apiKey,omitempty"`
-	BaseURL         string `json:"baseUrl,omitempty"`
-	Model           string `json:"model,omitempty"`
-	Project         string `json:"project,omitempty"`
-	Location        string `json:"location,omitempty"`
-	CredentialsFile string `json:"credentialsFile,omitempty"`
-	MaxInputTokens  int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
+	AuthMode        string              `json:"authMode,omitempty"`
+	APIKey          string              `json:"apiKey,omitempty"`
+	BaseURL         string              `json:"baseUrl,omitempty"`
+	Model           string              `json:"model,omitempty"`
+	ThinkingLevel   model.ThinkingLevel `json:"thinkingLevel,omitempty"`
+	Project         string              `json:"project,omitempty"`
+	Location        string              `json:"location,omitempty"`
+	CredentialsFile string              `json:"credentialsFile,omitempty"`
+	MaxInputTokens  int64               `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens int32               `json:"maxOutputTokens,omitempty"`
+}
+
+// MainThinking keeps existing installations on high unless explicitly changed.
+func (p ProviderConfig) MainThinking() model.ThinkingLevel {
+	switch p.ThinkingLevel {
+	case model.ThinkingAuto, model.ThinkingOff, model.ThinkingMinimal, model.ThinkingLow, model.ThinkingMedium, model.ThinkingHigh, model.ThinkingXHigh, model.ThinkingMax:
+		return p.ThinkingLevel
+	}
+	return model.ThinkingHigh
 }
 
 // FeishuConfig holds local Feishu WebSocket channel settings and access controls.
@@ -184,13 +198,13 @@ const DefaultRemoteAddr = "127.0.0.1:18789"
 
 // FileConfig is the full local configuration stored in <data_dir>/config.json.
 type FileConfig struct {
-	DefaultModel string          `json:"defaultModel,omitempty"`
-	WorkspaceDir string          `json:"workspaceDir,omitempty"`
-	DeepSeek     ProviderConfig  `json:"deepseek,omitempty"`
-	OpenAI       ProviderConfig  `json:"openai,omitempty"`
-	Grok         ProviderConfig  `json:"grok,omitempty"`
-	Gemini       ProviderConfig  `json:"gemini,omitempty"`
-	Feishu       FeishuConfig    `json:"feishu,omitempty"`
+	DefaultModel string             `json:"defaultModel,omitempty"`
+	WorkspaceDir string             `json:"workspaceDir,omitempty"`
+	DeepSeek     ProviderConfig     `json:"deepseek,omitempty"`
+	OpenAI       ProviderConfig     `json:"openai,omitempty"`
+	Grok         ProviderConfig     `json:"grok,omitempty"`
+	Gemini       ProviderConfig     `json:"gemini,omitempty"`
+	Feishu       FeishuConfig       `json:"feishu,omitempty"`
 	Memory       MemoryConfig       `json:"memory,omitempty"`
 	Context      ContextConfig      `json:"context,omitempty"`
 	Telemetry    TelemetryConfig    `json:"telemetry,omitempty"`
@@ -202,16 +216,18 @@ type FileConfig struct {
 
 // ProviderView is the redacted view of ProviderConfig returned to desktop UI.
 type ProviderView struct {
-	AuthMode        string `json:"authMode,omitempty"`
-	HasAPIKey       bool   `json:"hasApiKey"`
-	APIKeyMasked    string `json:"apiKeyMasked,omitempty"`
-	BaseURL         string `json:"baseUrl,omitempty"`
-	Model           string `json:"model,omitempty"`
-	Project         string `json:"project,omitempty"`
-	Location        string `json:"location,omitempty"`
-	CredentialsFile string `json:"credentialsFile,omitempty"`
-	MaxInputTokens  int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens int32  `json:"maxOutputTokens,omitempty"`
+	ThinkingLevels  []model.ThinkingLevel `json:"thinkingLevels,omitempty"`
+	AuthMode        string                `json:"authMode,omitempty"`
+	HasAPIKey       bool                  `json:"hasApiKey"`
+	APIKeyMasked    string                `json:"apiKeyMasked,omitempty"`
+	BaseURL         string                `json:"baseUrl,omitempty"`
+	Model           string                `json:"model,omitempty"`
+	ThinkingLevel   model.ThinkingLevel   `json:"thinkingLevel,omitempty"`
+	Project         string                `json:"project,omitempty"`
+	Location        string                `json:"location,omitempty"`
+	CredentialsFile string                `json:"credentialsFile,omitempty"`
+	MaxInputTokens  int64                 `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens int32                 `json:"maxOutputTokens,omitempty"`
 }
 
 // FeishuView is the redacted view of FeishuConfig returned to desktop UI.
@@ -225,14 +241,14 @@ type FeishuView struct {
 
 // PublicView is the secret-redacted settings snapshot served by GET /api/chat/settings.
 type PublicView struct {
-	DefaultModel string          `json:"defaultModel"`
-	WorkspaceDir string          `json:"workspaceDir"`
-	DataDir      string          `json:"dataDir"`
-	DeepSeek     ProviderView    `json:"deepseek"`
-	OpenAI       ProviderView    `json:"openai"`
-	Grok         ProviderView    `json:"grok"`
-	Gemini       ProviderView    `json:"gemini"`
-	Feishu       FeishuView      `json:"feishu"`
+	DefaultModel string           `json:"defaultModel"`
+	WorkspaceDir string           `json:"workspaceDir"`
+	DataDir      string           `json:"dataDir"`
+	DeepSeek     ProviderView     `json:"deepseek"`
+	OpenAI       ProviderView     `json:"openai"`
+	Grok         ProviderView     `json:"grok"`
+	Gemini       ProviderView     `json:"gemini"`
+	Feishu       FeishuView       `json:"feishu"`
 	Memory       MemoryConfig     `json:"memory"`
 	Context      ContextConfig    `json:"context"`
 	Telemetry    TelemetryConfig  `json:"telemetry"`
@@ -247,13 +263,13 @@ type PublicView struct {
 // Empty secret strings keep the existing stored value; set ClearAPIKey/ClearAppSecret
 // to explicitly erase a stored credential.
 type UpdateRequest struct {
-	DefaultModel *string                `json:"defaultModel,omitempty"`
-	WorkspaceDir *string                `json:"workspaceDir,omitempty"`
-	DeepSeek     *ProviderUpdateRequest `json:"deepseek,omitempty"`
-	OpenAI       *ProviderUpdateRequest `json:"openai,omitempty"`
-	Grok         *ProviderUpdateRequest `json:"grok,omitempty"`
-	Gemini       *ProviderUpdateRequest `json:"gemini,omitempty"`
-	Feishu       *FeishuUpdateRequest   `json:"feishu,omitempty"`
+	DefaultModel *string                    `json:"defaultModel,omitempty"`
+	WorkspaceDir *string                    `json:"workspaceDir,omitempty"`
+	DeepSeek     *ProviderUpdateRequest     `json:"deepseek,omitempty"`
+	OpenAI       *ProviderUpdateRequest     `json:"openai,omitempty"`
+	Grok         *ProviderUpdateRequest     `json:"grok,omitempty"`
+	Gemini       *ProviderUpdateRequest     `json:"gemini,omitempty"`
+	Feishu       *FeishuUpdateRequest       `json:"feishu,omitempty"`
 	Memory       *MemoryUpdateRequest       `json:"memory,omitempty"`
 	Context      *ContextUpdateRequest      `json:"context,omitempty"`
 	RemoteAccess *RemoteAccessUpdateRequest `json:"remoteAccess,omitempty"`
@@ -279,16 +295,17 @@ func (r UpdateRequest) HasNonDefaultModelFields() bool {
 }
 
 type ProviderUpdateRequest struct {
-	AuthMode        *string `json:"authMode,omitempty"`
-	APIKey          *string `json:"apiKey,omitempty"`
-	ClearAPIKey     bool    `json:"clearApiKey,omitempty"`
-	BaseURL         *string `json:"baseUrl,omitempty"`
-	Model           *string `json:"model,omitempty"`
-	Project         *string `json:"project,omitempty"`
-	Location        *string `json:"location,omitempty"`
-	CredentialsFile *string `json:"credentialsFile,omitempty"`
-	MaxInputTokens  *int64  `json:"maxInputTokens,omitempty"`
-	MaxOutputTokens *int32  `json:"maxOutputTokens,omitempty"`
+	AuthMode        *string              `json:"authMode,omitempty"`
+	APIKey          *string              `json:"apiKey,omitempty"`
+	ClearAPIKey     bool                 `json:"clearApiKey,omitempty"`
+	BaseURL         *string              `json:"baseUrl,omitempty"`
+	Model           *string              `json:"model,omitempty"`
+	ThinkingLevel   *model.ThinkingLevel `json:"thinkingLevel,omitempty"`
+	Project         *string              `json:"project,omitempty"`
+	Location        *string              `json:"location,omitempty"`
+	CredentialsFile *string              `json:"credentialsFile,omitempty"`
+	MaxInputTokens  *int64               `json:"maxInputTokens,omitempty"`
+	MaxOutputTokens *int32               `json:"maxOutputTokens,omitempty"`
 }
 
 type FeishuUpdateRequest struct {
@@ -448,6 +465,7 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	}
 	deepSeek := redactProvider(cfg.DeepSeek)
 	deepSeek.Model = deepseek.DefaultModel
+	deepSeek.ThinkingLevels = openairesponses.DeepSeekProfile().ThinkingLevels
 	contextView := cfg.Context
 	contextView.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(contextView.IdleCompactionMinutes)
 	contextView.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(contextView.IdleCompactionMinTokens)
@@ -487,6 +505,28 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 
 // Update merges changes into config.json and SQLite and reports whether a daemon restart is required.
 func (s *Store) Update(ctx context.Context, req UpdateRequest) (restartRequired bool, err error) {
+	for _, item := range []struct {
+		provider string
+		patch    *ProviderUpdateRequest
+	}{
+		{"deepseek", req.DeepSeek}, {"openai", req.OpenAI}, {"grok_responses", req.Grok},
+		{"gemini", req.Gemini}, {"gemini", req.GoogleAIStudio},
+	} {
+		p := item.patch
+		if p == nil || p.ThinkingLevel == nil || *p.ThinkingLevel == "" {
+			continue
+		}
+		level := *p.ThinkingLevel
+		if item.provider == "deepseek" {
+			if !slices.Contains(openairesponses.DeepSeekProfile().ThinkingLevels, level) {
+				return false, ErrInvalidThinking
+			}
+		} else if level != model.ThinkingAuto {
+			if _, err := model.MapThinking(item.provider, level, false); err != nil {
+				return false, ErrInvalidThinking
+			}
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cfg, err := LoadFile(s.configPath)
@@ -829,8 +869,13 @@ func applyProviderUpdate(dst *ProviderConfig, patch ProviderUpdateRequest) bool 
 		val := strings.TrimSpace(*patch.Model)
 		if val != dst.Model {
 			dst.Model = val
+			dst.ThinkingLevel = ""
 			changed = true
 		}
+	}
+	if patch.ThinkingLevel != nil && *patch.ThinkingLevel != dst.ThinkingLevel {
+		dst.ThinkingLevel = *patch.ThinkingLevel
+		changed = true
 	}
 	if patch.Project != nil {
 		val := strings.TrimSpace(*patch.Project)
@@ -907,6 +952,7 @@ func redactProvider(p ProviderConfig) ProviderView {
 		APIKeyMasked:    maskSecret(p.APIKey),
 		BaseURL:         p.BaseURL,
 		Model:           p.Model,
+		ThinkingLevel:   p.ThinkingLevel,
 		Project:         p.Project,
 		Location:        p.Location,
 		CredentialsFile: p.CredentialsFile,

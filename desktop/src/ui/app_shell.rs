@@ -37,7 +37,7 @@ use crate::ui::memory_view::{
     clear_memory_inputs, hydrate_memory_inputs, memory_form_from_file, memory_form_from_inputs,
     memory_path_for_name, pick_next_memory_after_delete, render_memory_panel, validate_memory_form,
 };
-use crate::ui::model_icons::{model_display_name, model_logo_icon};
+use crate::ui::model_icons::{ModelProvider, model_display_name, model_logo_icon};
 use crate::ui::preferences::{
     DesktopPreferences, ProjectSortOrder, SidebarGroupBy, UI_SCALE_PRESETS, UiTextSmoothing,
     normalize_ui_scale_pct,
@@ -82,6 +82,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod chat_models;
 
 /// Coalescing interval for high-frequency partial SSE streaming deltas (~20 fps).
 /// First token and non-partial/control events still flush immediately with 0 ms delay.
@@ -225,6 +227,7 @@ pub struct TukaApp {
     default_model: String,
     default_model_draft: Option<String>,
     selected_model: String,
+    chat_models: chat_models::ChatModels,
     task_lists: HashMap<TaskListScope, TaskList>,
     deleting_sessions: HashSet<String>,
     running_sessions: HashSet<String>,
@@ -458,6 +461,8 @@ impl TukaApp {
             &settings_inputs.grok_key,
             &settings_inputs.grok_base,
             &settings_inputs.grok_model,
+            &settings_inputs.google_ai_studio_key,
+            &settings_inputs.google_ai_studio_model,
             &settings_inputs.gemini_key,
             &settings_inputs.gemini_base,
             &settings_inputs.gemini_model,
@@ -473,10 +478,30 @@ impl TukaApp {
             subs.push(cx.subscribe_in(
                 input,
                 window,
-                |this, _, event: &InputEvent, _, cx| {
+                |this, input, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change)
                         && this.active_page == ActivePage::Settings
                     {
+                        // Discard stale results, including in-flight responses, when
+                        // the credentials or catalog destination change.
+                        let fields = &mut this.settings_inputs;
+                        for (field, provider) in [
+                            (&fields.openai_key, "openai"),
+                            (&fields.openai_base, "openai"),
+                            (&fields.grok_key, "grok"),
+                            (&fields.grok_base, "grok"),
+                            (&fields.google_ai_studio_key, "googleAiStudio"),
+                            (&fields.gemini_key, "gemini"),
+                            (&fields.gemini_base, "gemini"),
+                            (&fields.gemini_project, "gemini"),
+                            (&fields.gemini_location, "gemini"),
+                            (&fields.gemini_credentials_file, "gemini"),
+                        ] {
+                            if input.entity_id() == field.entity_id() {
+                                fields.pickers.remove(provider);
+                                break;
+                            }
+                        }
                         cx.notify();
                     }
                 },
@@ -627,6 +652,7 @@ impl TukaApp {
             default_model: String::new(),
             default_model_draft: None,
             selected_model: String::new(),
+            chat_models: Default::default(),
             task_lists: HashMap::new(),
             deleting_sessions: HashSet::new(),
             running_sessions: HashSet::new(),
@@ -1553,10 +1579,12 @@ impl TukaApp {
         }
         if self.current_vm.session_id.is_empty()
             && !self.current_vm.running
+            && self.selected_model != next
             && (self.selected_model.is_empty()
                 || (!self.models.is_empty() && !self.models.contains(&self.selected_model))
-                || self.selected_model == prev_default)
+                || (self.selected_model == prev_default && !self.chat_models.dirty))
         {
+            self.chat_models.restore(None);
             self.selected_model = next;
         }
     }
@@ -1587,6 +1615,12 @@ impl TukaApp {
                 this.models_loading = false;
                 match result {
                     Ok(Ok(resp)) => {
+                        this.chat_models.defaults = resp
+                            .models
+                            .iter()
+                            .filter_map(|model| Some((model.name.clone(), model.chat_model.clone()?)))
+                            .collect();
+                        this.sync_chat_catalogs(cx);
                         this.models = resp.models.into_iter().map(|model| model.name).collect();
                         let next_default = if this.models.contains(&resp.default_model) {
                             resp.default_model
@@ -1595,7 +1629,10 @@ impl TukaApp {
                         };
                         if next_default.is_empty() {
                             this.default_model.clear();
-                            this.selected_model.clear();
+                            if this.current_vm.session_id.is_empty() {
+                                this.selected_model.clear();
+                                this.chat_models.restore(None);
+                            }
                         } else {
                             this.apply_synced_default_model(&next_default);
                         }
@@ -1782,6 +1819,7 @@ impl TukaApp {
             self.session_loading = false;
             self.loading_session_id = None;
             self.current_vm = SessionViewModel::default();
+            self.chat_models.restore(None);
             self.pending_read = None;
         }
         cx.notify();
@@ -2549,7 +2587,7 @@ impl TukaApp {
                                 } else {
                                     String::new()
                                 };
-                                this.settings.open_ai_oauth = Some(status);
+                                this.set_oauth_status(status);
                                 changed = true;
                                 if !was_busy && !is_silent {
                                     if ready {
@@ -2916,6 +2954,7 @@ impl TukaApp {
                 self.gemini_mode_draft = None;
                 self.openai_oauth_mode_draft = None;
                 self.keys_to_clear.clear();
+                self.settings_inputs.pickers.clear();
                 self.settings_inputs
                     .hydrate_models(&self.settings, window, cx);
                 self.settings_inputs
@@ -3953,6 +3992,7 @@ impl TukaApp {
         self.activity_overrides.clear();
         self.active_page = ActivePage::Chat;
         self.current_vm = SessionViewModel::default();
+        self.chat_models.restore(None);
         self.pending_read = None;
         self.selected_model = self.default_model.clone();
         self.selected_diff_path.clear();
@@ -4090,6 +4130,9 @@ impl TukaApp {
                         this.banner_message = None;
                         if this.current_vm.session_id != sid {
                             this.follow_output = true;
+                        }
+                        if this.current_vm.session_id != sid || !this.chat_models.dirty {
+                            this.chat_models.restore(detail.chat_model);
                         }
                         this.selected_model = detail.session.model.clone();
                         this.selected_project = detail.session.project_id.clone();
@@ -4420,6 +4463,7 @@ impl TukaApp {
                 session_id: Some(sid.clone()),
                 project_id: None,
                 model: None,
+                chat_model: self.chat_models.queued_selection(&self.selected_model),
                 message,
                 images: Vec::new(),
                 files: Vec::new(),
@@ -4466,6 +4510,9 @@ impl TukaApp {
         let Some(request) = self.message_queue.take_for_edit(&sid, id) else {
             return;
         };
+        if let Some(choice) = request.chat_model {
+            self.chat_models.select(choice);
+        }
         let draft = self.composer_input.read(cx).value().to_string();
         let text = if draft.is_empty() {
             request.message
@@ -4705,6 +4752,7 @@ impl TukaApp {
             session_id: session_id_opt,
             message,
             model: model_opt,
+            chat_model: self.chat_models.selection.clone(),
             images,
             files,
         };
@@ -4755,6 +4803,7 @@ impl TukaApp {
             project_id: None,
             session_id: Some(sid),
             model: None,
+            chat_model: self.chat_models.selection.clone(),
             message: turn.user_text.clone(),
             images,
             files,
@@ -4763,6 +4812,7 @@ impl TukaApp {
     }
 
     fn start_run_request(&mut self, req: RunSSERequest, cx: &mut Context<Self>) {
+        self.chat_models.dirty = false;
         self.run_notices.remove(&self.current_vm.session_id);
         self.current_vm.running = true;
         self.follow_output = true;
@@ -5990,7 +6040,7 @@ impl TukaApp {
                         };
                         let ready =
                             status.connected && status.plan_usage_granted && !status.needs_reauth;
-                        this.settings.open_ai_oauth = Some(status);
+                        this.set_oauth_status(status);
                         if ready {
                             this.settings.openai.auth_mode = "chatgpt_oauth".to_string();
                             this.openai_oauth_mode_draft = None;
@@ -6037,7 +6087,7 @@ impl TukaApp {
                 this.openai_oauth_authorize_url = None;
                 match res {
                     Ok(Ok(status)) => {
-                        this.settings.open_ai_oauth = Some(status);
+                        this.set_oauth_status(status);
                         this.set_banner("已取消 ChatGPT 登录授权", false, cx);
                     }
                     Ok(Err(err)) => {
@@ -6097,7 +6147,7 @@ impl TukaApp {
                         } else {
                             None
                         };
-                        this.settings.open_ai_oauth = Some(status);
+                        this.set_oauth_status(status);
                         if restarted {
                             this.refresh_models(cx);
                             this.refresh_settings_and_feishu(window, cx);
@@ -6123,6 +6173,92 @@ impl TukaApp {
             });
         })
         .detach();
+    }
+
+    fn set_oauth_status(&mut self, status: OpenAiOAuthStatus) {
+        if self.settings.open_ai_oauth.as_ref().map(|s| &s.active_account_id)
+            != Some(&status.active_account_id)
+        {
+            self.settings_inputs.pickers.remove("openaiOAuth");
+            self.chat_models.invalidate("openaiOAuth");
+        }
+        self.settings.open_ai_oauth = Some(status);
+    }
+
+    fn fetch_provider_models(&mut self, provider: &'static str, cx: &mut Context<Self>) {
+        let inputs = &mut self.settings_inputs;
+        let picker = inputs.pickers.entry(provider).or_default();
+        if picker.pending.is_some() {
+            return;
+        }
+        let key = match provider {
+            "openaiOAuth" => None,
+            "openai" => Some(&inputs.openai_key),
+            "grok" => Some(&inputs.grok_key),
+            "gemini" => Some(&inputs.gemini_key),
+            "googleAiStudio" => Some(&inputs.google_ai_studio_key),
+            _ => return,
+        };
+        let changed = match provider {
+            "grok" => inputs.grok_base.read(cx).value().trim() != self.settings.grok.base_url,
+            "openai" => inputs.openai_base.read(cx).value().trim() != self.settings.openai.base_url,
+            "gemini" => [
+                (&inputs.gemini_base, &self.settings.gemini.base_url),
+                (&inputs.gemini_project, &self.settings.gemini.project),
+                (&inputs.gemini_location, &self.settings.gemini.location),
+                (
+                    &inputs.gemini_credentials_file,
+                    &self.settings.gemini.credentials_file,
+                ),
+            ]
+            .into_iter()
+            .any(|(i, v)| i.read(cx).value().trim() != v),
+            _ => false,
+        };
+        if changed || self.keys_to_clear.contains(provider) {
+            picker.error = Some("请先保存连接设置再拉取模型".into());
+            cx.notify();
+            return;
+        }
+        let key = key
+            .map(|i| i.read(cx).value().to_string())
+            .unwrap_or_default();
+        inputs.catalog_generation += 1;
+        let generation = inputs.catalog_generation;
+        let saved_key = key.trim().is_empty();
+        picker.pending = Some(generation);
+        picker.error = None;
+        let api = self.api.clone();
+        let task = self
+            .rt
+            .spawn(async move { api.discover_models(provider, &key, false).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(picker) = this.settings_inputs.pickers.get_mut(provider) else {
+                    return;
+                };
+                if picker.pending != Some(generation) {
+                    return;
+                }
+                picker.pending = None;
+                match result {
+                    Ok(Ok(catalog)) => {
+                        let catalog = Arc::new(catalog);
+                        picker.catalog = Some(catalog.clone());
+                        if saved_key && this.chat_models.workers.contains_key(provider) {
+                            this.chat_models.failed.remove(provider);
+                            this.chat_models.catalogs.insert(provider.to_owned(), catalog);
+                        }
+                    }
+                    Ok(Err(err)) => picker.error = Some(err.to_string()),
+                    Err(_) => picker.error = Some("模型列表请求已中止".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn save_models_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6177,14 +6313,20 @@ impl TukaApp {
         } else {
             None
         };
+        let effort = |provider: &str| {
+            self.settings_inputs
+                .thinking_level(provider, &self.settings, cx)
+        };
         let mut payload = json!({
             "defaultModel": self.default_model_draft.as_ref().unwrap_or(&self.default_model),
             "deepseek": {
+                "thinkingLevel": effort("deepseek"),
                 "clearApiKey": self.keys_to_clear.contains("deepseek"),
                 "apiKey": if self.keys_to_clear.contains("deepseek") { String::new() } else { self.settings_inputs.deepseek_key.read(cx).value().to_string() },
                 "baseUrl": self.settings_inputs.deepseek_base.read(cx).value().to_string(),
             },
             "openai": {
+                "thinkingLevel": effort(if use_openai_oauth { "openaiOAuth" } else { "openai" }),
                 "authMode": openai_auth_mode_payload,
                 "clearApiKey": !use_openai_oauth && self.keys_to_clear.contains("openai"),
                 "apiKey": if use_openai_oauth || self.keys_to_clear.contains("openai") { String::new() } else { openai_key.to_string() },
@@ -6192,6 +6334,7 @@ impl TukaApp {
                 "model": self.settings_inputs.openai_model.read(cx).value().to_string(),
             },
             "grok": {
+                "thinkingLevel": effort("grok"),
                 "clearApiKey": self.keys_to_clear.contains("grok"),
                 "apiKey": if self.keys_to_clear.contains("grok") { String::new() } else { self.settings_inputs.grok_key.read(cx).value().to_string() },
                 "baseUrl": self.settings_inputs.grok_base.read(cx).value().to_string(),
@@ -6199,6 +6342,7 @@ impl TukaApp {
             },
             "useGoogleAiStudio": use_google_ai_studio_payload,
             "gemini": (!use_google_ai_studio).then(|| json!({
+                "thinkingLevel": effort("gemini"),
                 "clearApiKey": self.keys_to_clear.contains("gemini"),
                 "apiKey": if self.keys_to_clear.contains("gemini") { String::new() } else { self.settings_inputs.gemini_key.read(cx).value().to_string() },
                 "model": self.settings_inputs.gemini_model.read(cx).value().to_string(),
@@ -6208,6 +6352,7 @@ impl TukaApp {
                 "baseUrl": self.settings_inputs.gemini_base.read(cx).value().to_string(),
             })),
             "googleAiStudio": use_google_ai_studio.then(|| json!({
+                "thinkingLevel": effort("googleAiStudio"),
                 "apiKey": google_ai_studio_key.to_string(),
                 "model": self.settings_inputs.google_ai_studio_model.read(cx).value().to_string(),
             })),
@@ -6464,6 +6609,10 @@ impl TukaApp {
                             this.gemini_mode_draft = None;
                             this.openai_oauth_mode_draft = None;
                             this.keys_to_clear.clear();
+                            this.settings_inputs.pickers.clear();
+                            this.chat_models.catalogs.clear();
+                            this.chat_models.workers.clear();
+                            this.chat_models.failed.clear();
                             this.settings_inputs.hydrate_models(&updated, window, cx);
                         }
                         if saved_context {
@@ -6708,6 +6857,7 @@ impl TukaApp {
                                         this.session_loading = false;
                                         this.loading_session_id = None;
                                         this.current_vm = SessionViewModel::default();
+                                        this.chat_models.restore(None);
                                         this.pending_read = None;
                                     }
                                 }
@@ -9786,7 +9936,7 @@ impl TukaApp {
             .gap_2();
 
         if touched.is_empty() {
-            let empty_msg = "当前任务尚未通过 Edit / Write 修改任何文件。";
+            let empty_msg = "当前任务尚未修改任何文件。";
             let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
             return col.child(
                 v_flex()
@@ -9867,18 +10017,11 @@ impl TukaApp {
             } else {
                 abbreviate_home(raw_parent_dir)
             };
-            let is_write = item.op == "Write";
+            let (label, icon, badge_color) = crate::ui::chat_view::file_op_style(item.op, cx);
             let op_badge = if item.count > 1 {
-                format!("{} ×{}", if is_write { "新建" } else { "编辑" }, item.count)
-            } else if is_write {
-                "新建".to_string()
+                format!("{label} ×{}", item.count)
             } else {
-                "编辑".to_string()
-            };
-            let badge_color = if is_write {
-                theme.success
-            } else {
-                theme.warning
+                label.to_string()
             };
             list = list.child(
                 h_flex()
@@ -9900,15 +10043,7 @@ impl TukaApp {
                             .gap_2()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                Icon::new(if is_write {
-                                    IconName::FilePlus
-                                } else {
-                                    IconName::FilePen
-                                })
-                                .xsmall()
-                                .text_color(badge_color),
-                            )
+                            .child(Icon::new(icon).xsmall().text_color(badge_color))
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -11366,56 +11501,43 @@ impl TukaApp {
             );
         }
 
-        // Composer model picker: distinct clickable selector on new chats vs clearly read-only badge on existing chats
-        let model_locked = !self.current_vm.session_id.is_empty();
-        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
-        let model_selector = if model_locked {
-            let locked_model = self.current_vm.model.clone();
-            let locked_label = if locked_model.trim().is_empty() {
-                "默认模型".to_string()
-            } else {
-                model_display_name(&locked_model)
-            };
-            let locked_tip = format!("当前对话已锁定模型 {locked_label}（新建对话可切换其他模型）");
-            h_flex()
-                .id("chat-model-locked")
-                .accessibility_id("tuka.chat.model-locked")
-                .role(Role::Status)
-                .aria_label(format!("当前任务已锁定模型：{locked_label}"))
-                .tooltip(move |window, cx| Tooltip::new(locked_tip.clone()).build(window, cx))
-                .items_center()
-                .gap_1p5()
-                .px_1p5()
-                .py_1()
-                .text_xs()
-                .text_color(crate::ui::theme::quiet_text(self.is_dark))
-                .child(model_logo_icon(&locked_model, cx).size(px(13.)))
-                .child(locked_label)
-                .into_any_element()
+        let provider_locked = !self.current_vm.session_id.is_empty();
+        let effective_model = if provider_locked {
+            self.current_vm.model.as_str()
         } else {
+            self.selected_model.as_str()
+        };
+        let card_border = crate::ui::theme::subtle_card_border(self.is_dark);
+        let provider_selector = (!provider_locked).then(|| {
             let models = self.models.clone();
             let selected = self.selected_model.clone();
             let label = if selected.trim().is_empty() {
-                "选择模型".to_string()
+                "选择提供商".to_string()
             } else {
                 model_display_name(&selected)
             };
             let app = cx.weak_entity();
             Button::new("chat-model-selector")
                 .accessibility_id("tuka.chat.model-selector")
-                .accessibility_label(format!("选择模型，当前：{label}"))
-                .tooltip("切换新对话使用的模型")
+                .accessibility_label(format!("选择模型提供商，当前：{label}"))
+                .tooltip("切换新对话使用的模型提供商")
                 .secondary()
                 .small()
                 .rounded_full()
                 .icon(model_logo_icon(&selected, cx))
                 .label(label)
                 .dropdown_caret(true)
-                .disabled(models.is_empty() || self.models_loading || self.models_error.is_some())
+                .disabled(
+                    models.is_empty()
+                        || self.models_loading
+                        || self.models_error.is_some()
+                        || self.current_vm.running
+                        || self.session_loading,
+                )
                 .dropdown_menu(move |mut menu, _, cx| {
                     menu = menu
                         .check_side(Side::Right)
-                        .label("新对话使用的模型")
+                        .label("新对话使用的模型提供商")
                         .scrollable(true)
                         .max_h(px(300.));
                     for model in &models {
@@ -11428,8 +11550,14 @@ impl TukaApp {
                                 .checked(model == &selected)
                                 .on_click(move |_, _, cx| {
                                     let _ = app.update(cx, |this, cx| {
-                                        this.selected_model = value.clone();
-                                        cx.notify();
+                                        if this.current_vm.session_id.is_empty()
+                                            && !this.current_vm.running
+                                            && this.selected_model != value
+                                        {
+                                            this.chat_models.restore(None);
+                                            this.selected_model = value.clone();
+                                            cx.notify();
+                                        }
                                     });
                                 }),
                         );
@@ -11437,13 +11565,8 @@ impl TukaApp {
                     menu
                 })
                 .into_any_element()
-        };
-
-        let effective_model = if model_locked {
-            self.current_vm.model.as_str()
-        } else {
-            self.selected_model.as_str()
-        };
+        });
+        let chat_selectors = self.render_chat_models(effective_model, provider_locked, cx);
         let openai_account_switcher: Option<gpui::AnyElement> = if effective_model
             .eq_ignore_ascii_case("openai")
                 && self.default_use_openai_oauth()
@@ -11542,7 +11665,7 @@ impl TukaApp {
 
         // Antigravity Composer Top Context Strip: Environment · Project Picker · Git Branch
         let project_name = self.active_project_name();
-        let project_picker: gpui::AnyElement = if model_locked {
+        let project_picker: gpui::AnyElement = if provider_locked {
             h_flex()
                 .items_center()
                 .gap_1()
@@ -12204,7 +12327,8 @@ impl TukaApp {
                                         cx.listener(|this, _, _, cx| this.pick_attachment(cx)),
                                     ),
                             )
-                            .child(model_selector)
+                            .when_some(provider_selector, |row, el| row.child(el))
+                            .children(chat_selectors)
                             .when_some(openai_account_switcher, |row, el| row.child(el)),
                     )
                     .child(bottom_right),
@@ -14070,6 +14194,11 @@ impl TukaApp {
             self.active_page == ActivePage::Chat && !self.current_vm.session_id.is_empty();
         let export_sid = self.current_vm.session_id.clone();
         let inspector_open = self.inspector_visible;
+        let chatgpt_account_badge = resolve_session_chatgpt_account_badge(
+            in_session,
+            &self.current_vm.model,
+            &self.settings,
+        );
         let session_usage = if in_session {
             let live_subagent_usage: HashMap<(String, String), ReplyUsage> = self
                 .agent_usage
@@ -14281,6 +14410,18 @@ impl TukaApp {
         };
 
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
+        if let Some(chatgpt_account) = chatgpt_account_badge {
+            right_cluster = right_cluster.child(
+                div()
+                    .when(session_usage.is_none(), |d| d.mr_1p5())
+                    .flex_shrink_0()
+                    .child(render_session_chatgpt_account_pill(
+                        &chatgpt_account,
+                        is_dark,
+                        cx,
+                    )),
+            );
+        }
         if let Some(session_usage) = session_usage {
             right_cluster = right_cluster.child(div().mr_1p5().flex_shrink_0().child(
                 render_usage_compact_pill("session-token-count", &session_usage, cx),
@@ -15763,6 +15904,12 @@ impl TukaApp {
                 self.settings.context.idle_compaction_enabled,
                 &self.keys_to_clear,
                 cx,
+                |this, provider, cx| this.fetch_provider_models(provider, cx),
+                |this, provider, level, cx| {
+                    this.settings_inputs
+                        .select_level(provider, level, &this.settings, cx);
+                    cx.notify();
+                },
                 |this, dm, _, cx| {
                     this.default_model_draft = (dm != this.default_model).then_some(dm);
                     cx.notify();
@@ -16604,6 +16751,216 @@ fn parse_idle_compaction_parameters(
         _ => return Err("最小上下文阈值须为 5000–500000 之间的整数（Token）"),
     };
     Ok((minutes, min_tokens))
+}
+
+const CHATGPT_USAGE_OVERVIEW_URL: &str = "https://chatgpt.com/settings/usage?tab=overview";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionChatGptAccountBadge {
+    name: String,
+    email: String,
+    plan_label: String,
+    needs_reauth: bool,
+}
+
+impl SessionChatGptAccountBadge {
+    fn display_parts(&self) -> (String, Option<String>) {
+        let name = self.name.trim();
+        let email = self.email.trim();
+        if !name.is_empty() && !email.is_empty() && !name.eq_ignore_ascii_case(email) {
+            (name.to_string(), Some(email.to_string()))
+        } else if !email.is_empty() {
+            (email.to_string(), None)
+        } else if !name.is_empty() {
+            (name.to_string(), None)
+        } else {
+            ("ChatGPT 账号".to_string(), None)
+        }
+    }
+
+    fn identity_label(&self) -> String {
+        match self.display_parts() {
+            (primary, Some(secondary)) => format!("{primary} · {secondary}"),
+            (primary, None) => primary,
+        }
+    }
+
+    fn tooltip_text(&self) -> String {
+        let mut text = format!("ChatGPT 账号：{}", self.identity_label());
+        if !self.plan_label.is_empty() {
+            text.push_str(&format!(" · {}", self.plan_label));
+        }
+        if self.needs_reauth {
+            text.push_str(" · 授权已失效");
+        }
+        text.push_str(" · 点击在浏览器中查看用量详情");
+        text
+    }
+}
+
+fn resolve_session_chatgpt_account_badge(
+    in_session: bool,
+    session_model: &str,
+    settings: &PublicSettings,
+) -> Option<SessionChatGptAccountBadge> {
+    if !in_session || ModelProvider::parse(session_model) != Some(ModelProvider::OpenAI) {
+        return None;
+    }
+    if !settings
+        .openai
+        .auth_mode
+        .trim()
+        .eq_ignore_ascii_case("chatgpt_oauth")
+    {
+        return None;
+    }
+    let oauth = settings.open_ai_oauth.as_ref()?;
+    let active_acct = oauth
+        .accounts
+        .iter()
+        .find(|acct| acct.active)
+        .or_else(|| {
+            let active_id = oauth.active_account_id.trim();
+            (!active_id.is_empty())
+                .then(|| oauth.accounts.iter().find(|acct| acct.id == active_id))
+                .flatten()
+        })
+        .or_else(|| oauth.connected.then(|| oauth.accounts.first()).flatten());
+
+    if !oauth.connected && active_acct.is_none() {
+        return None;
+    }
+
+    let name = active_acct
+        .map(|acct| acct.name.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| oauth.name.trim())
+        .to_string();
+    let email = active_acct
+        .map(|acct| acct.email.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| oauth.email.trim())
+        .to_string();
+    let plan_raw = active_acct
+        .map(|acct| acct.plan_type.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| oauth.plan_type.trim());
+    let plan_label = crate::ui::settings_view::format_openai_plan_label(plan_raw);
+    let needs_reauth = active_acct
+        .map(|acct| acct.needs_reauth)
+        .unwrap_or(oauth.needs_reauth);
+
+    Some(SessionChatGptAccountBadge {
+        name,
+        email,
+        plan_label,
+        needs_reauth,
+    })
+}
+
+fn render_session_chatgpt_account_pill(
+    badge: &SessionChatGptAccountBadge,
+    is_dark: bool,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let ring = theme.ring;
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let hover_border = crate::ui::theme::focused_card_border(is_dark);
+    let quiet = crate::ui::theme::quiet_text(is_dark);
+    let (primary, secondary) = badge.display_parts();
+    let tooltip_text = badge.tooltip_text();
+    let aria_label = format!(
+        "ChatGPT 账号：{}，点击在浏览器中打开用量详情",
+        badge.identity_label()
+    );
+
+    let mut pill = h_flex()
+        .id("session-chatgpt-account")
+        .accessibility_id("tuka.chat.chatgpt-account")
+        .role(Role::Link)
+        .aria_label(aria_label)
+        .focusable()
+        .tab_stop(true)
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .h(px(26.))
+        .px_2()
+        .gap_1p5()
+        .flex_shrink_0()
+        .items_center()
+        .rounded_full()
+        .bg(theme.popover.opacity(0.65))
+        .border_1()
+        .border_color(card_border.opacity(0.8))
+        .focus_visible(move |s| s.border_color(ring))
+        .hover(move |s| s.bg(theme.popover).border_color(hover_border))
+        .cursor_pointer()
+        .on_click(|_, _, cx| {
+            cx.open_url(CHATGPT_USAGE_OVERVIEW_URL);
+        })
+        .on_key_down(|event: &gpui::KeyDownEvent, _, cx| {
+            if is_activation_key(event) {
+                cx.stop_propagation();
+                cx.open_url(CHATGPT_USAGE_OVERVIEW_URL);
+            }
+        })
+        .child(model_logo_icon("openai", cx).size(px(12.)).flex_shrink_0());
+
+    if badge.needs_reauth {
+        pill = pill.child(
+            div()
+                .size(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(theme.warning),
+        );
+    }
+
+    if let Some(email) = secondary {
+        pill = pill
+            .child(
+                div()
+                    .max_w(px(120.))
+                    .truncate()
+                    .text_size(typography::META)
+                    .font_medium()
+                    .text_color(theme.foreground.opacity(0.88))
+                    .child(primary),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(typography::META)
+                    .text_color(quiet.opacity(0.65))
+                    .child("·"),
+            )
+            .child(
+                div()
+                    .max_w(px(180.))
+                    .truncate()
+                    .text_size(typography::META)
+                    .text_color(quiet)
+                    .child(email),
+            );
+    } else {
+        pill = pill.child(
+            div()
+                .max_w(px(220.))
+                .truncate()
+                .text_size(typography::META)
+                .font_medium()
+                .text_color(theme.foreground.opacity(0.88))
+                .child(primary),
+        );
+    }
+
+    pill.child(
+        Icon::new(IconName::ExternalLink)
+            .size(px(11.))
+            .flex_shrink_0()
+            .text_color(quiet),
+    )
+    .into_any_element()
 }
 
 fn default_use_openai_oauth(settings: &PublicSettings) -> bool {
@@ -18394,6 +18751,117 @@ mod tests {
 
             handle.abort();
         });
+    }
+
+    #[test]
+    fn session_chatgpt_account_badge_requires_session_openai_provider_and_chatgpt_oauth() {
+        let mut settings = PublicSettings::default();
+        settings.openai.auth_mode = "chatgpt_oauth".to_string();
+        settings.open_ai_oauth = Some(OpenAiOAuthStatus {
+            connected: true,
+            plan_usage_granted: true,
+            active_account_id: "acct-2".to_string(),
+            email: "fallback@example.com".to_string(),
+            name: "Fallback".to_string(),
+            plan_type: "plus".to_string(),
+            accounts: vec![
+                OpenAiOAuthAccount {
+                    id: "acct-1".to_string(),
+                    active: false,
+                    plan_usage_granted: true,
+                    email: "first@example.com".to_string(),
+                    name: "First User".to_string(),
+                    plan_type: "plus".to_string(),
+                    ..Default::default()
+                },
+                OpenAiOAuthAccount {
+                    id: "acct-2".to_string(),
+                    active: true,
+                    plan_usage_granted: true,
+                    email: "alice@example.com".to_string(),
+                    name: "Alice".to_string(),
+                    plan_type: "pro".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        let badge = resolve_session_chatgpt_account_badge(true, "openai", &settings)
+            .expect("OpenAI session with ChatGPT OAuth should show badge");
+        assert_eq!(badge.name, "Alice");
+        assert_eq!(badge.email, "alice@example.com");
+        assert_eq!(
+            badge.display_parts(),
+            ("Alice".to_string(), Some("alice@example.com".to_string()))
+        );
+        assert_eq!(badge.identity_label(), "Alice · alice@example.com");
+        assert!(badge.tooltip_text().contains("Alice · alice@example.com"));
+        assert!(badge.tooltip_text().contains("Pro"));
+        assert_eq!(
+            CHATGPT_USAGE_OVERVIEW_URL,
+            "https://chatgpt.com/settings/usage?tab=overview"
+        );
+
+        // OpenAI model IDs (e.g. gpt-*) are also recognized as OpenAI provider.
+        assert!(resolve_session_chatgpt_account_badge(true, "gpt-6.2-sol", &settings).is_some());
+
+        // Hidden outside a session or on non-OpenAI providers.
+        assert!(resolve_session_chatgpt_account_badge(false, "openai", &settings).is_none());
+        assert!(resolve_session_chatgpt_account_badge(true, "deepseek", &settings).is_none());
+        assert!(resolve_session_chatgpt_account_badge(true, "gemini", &settings).is_none());
+        assert!(resolve_session_chatgpt_account_badge(true, "grok", &settings).is_none());
+        assert!(resolve_session_chatgpt_account_badge(true, "", &settings).is_none());
+
+        // Hidden when OpenAI uses API Key mode (or unset auth mode).
+        settings.openai.auth_mode = "api_key".to_string();
+        assert!(resolve_session_chatgpt_account_badge(true, "openai", &settings).is_none());
+        settings.openai.auth_mode.clear();
+        assert!(resolve_session_chatgpt_account_badge(true, "openai", &settings).is_none());
+
+        // Hidden when OAuth has no connected/stored account.
+        settings.openai.auth_mode = "chatgpt_oauth".to_string();
+        settings.open_ai_oauth = Some(OpenAiOAuthStatus::default());
+        assert!(resolve_session_chatgpt_account_badge(true, "openai", &settings).is_none());
+    }
+
+    #[test]
+    fn session_chatgpt_account_badge_display_parts_handles_partial_and_duplicate_fields() {
+        let same = SessionChatGptAccountBadge {
+            name: "alice@example.com".to_string(),
+            email: "Alice@Example.com".to_string(),
+            plan_label: String::new(),
+            needs_reauth: false,
+        };
+        assert_eq!(same.display_parts(), ("Alice@Example.com".to_string(), None));
+
+        let email_only = SessionChatGptAccountBadge {
+            name: String::new(),
+            email: "alice@example.com".to_string(),
+            plan_label: String::new(),
+            needs_reauth: false,
+        };
+        assert_eq!(
+            email_only.display_parts(),
+            ("alice@example.com".to_string(), None)
+        );
+
+        let name_only = SessionChatGptAccountBadge {
+            name: "Alice".to_string(),
+            email: String::new(),
+            plan_label: String::new(),
+            needs_reauth: false,
+        };
+        assert_eq!(name_only.display_parts(), ("Alice".to_string(), None));
+
+        let empty = SessionChatGptAccountBadge {
+            name: String::new(),
+            email: String::new(),
+            plan_label: String::new(),
+            needs_reauth: true,
+        };
+        assert_eq!(empty.display_parts(), ("ChatGPT 账号".to_string(), None));
+        assert!(empty.tooltip_text().contains("授权已失效"));
     }
 }
 

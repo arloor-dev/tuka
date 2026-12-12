@@ -751,3 +751,41 @@ func TestGenerateConfigPassesResponseMIMEType(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
+	for _, studio := range []bool{false, true} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if studio {
+				if r.URL.Path != "/v1beta/models" {
+					t.Errorf("studio path %q", r.URL.Path)
+				}
+				if r.URL.Query().Get("pageToken") == "" {
+					fmt.Fprint(w, `{"models":[{"name":"models/gemini-embedding-001"}],"nextPageToken":"more"}`)
+					return
+				}
+				fmt.Fprint(w, `{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"],"thinking":true}]}`)
+			} else {
+				if !strings.HasSuffix(r.URL.Path, "/publishers/google/models") {
+					t.Errorf("vertex path %q", r.URL.Path)
+				}
+				fmt.Fprint(w, `{"publisherModels":[{"name":"publishers/google/models/gemini-4-hydrogen"}]}`)
+			}
+		}))
+		b, err := New(Config{UseDeveloperAPI: studio, BaseURL: server.URL, HTTPClient: server.Client(), APIKey: func(context.Context) (string, error) { return "fixture", nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		models, err := b.DiscoverModels(t.Context())
+		server.Close()
+		if err != nil || len(models) != 1 || models[0].ID != "gemini-4-hydrogen" || len(models[0].Capabilities.ThinkingLevels) != 4 {
+			t.Fatalf("studio=%v models=%+v err=%v", studio, models, err)
+		}
+	}
+	for level, want := range map[tukemodel.ThinkingLevel]int32{"low": 1024, "medium": 4096, "high": 16384} {
+		cfg, err := buildThinkingConfig("gemini-2.5-flash", tukemodel.ThinkingRequest{Level: level}, false)
+		if err != nil || cfg.ThinkingBudget == nil || *cfg.ThinkingBudget != want {
+			t.Fatalf("%s: %v %v", level, cfg, err)
+		}
+	}
+}

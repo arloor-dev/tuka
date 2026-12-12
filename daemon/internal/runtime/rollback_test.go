@@ -166,6 +166,8 @@ func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
 		if i == 3 {
 			e.Actions.StateDelta["skill"] = "new"
 			e.Actions.StateDelta["removed"] = true
+			e.Actions.StateDelta["chatModelId"] = "gpt-test"
+			e.Actions.StateDelta["chatThinkingLevel"] = "low"
 		}
 		if err := svc.AppendEvent(ctx, created.Session, e); err != nil {
 			t.Fatal(err)
@@ -238,6 +240,12 @@ func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
 	}
 	if v, _ := got.Session.State().Get("modelProvider"); v != "openai" {
 		t.Fatal("model lock lost")
+	}
+	if id, _ := got.Session.State().Get("chatModelId"); id != "gpt-test" {
+		t.Fatal("chat model lost")
+	}
+	if level, _ := got.Session.State().Get("chatThinkingLevel"); level != "low" {
+		t.Fatal("chat thinking level lost")
 	}
 	e := session.NewEvent(ctx, "replacement")
 	e.Author = "user"

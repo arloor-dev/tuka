@@ -138,10 +138,43 @@ mod tests {
             session_id: Some(sid.into()),
             project_id: None,
             model: None,
+            chat_model: None,
             message: message.into(),
             images: vec![],
             files: vec![],
         }
+    }
+
+    #[test]
+    fn queued_messages_keep_the_model_chosen_at_enqueue_time() {
+        let mut queue = MessageQueue::default();
+        let mut req = request("a", "first");
+        assert!(
+            serde_json::to_value(&req)
+                .unwrap()
+                .get("chatModel")
+                .is_none()
+        );
+        req.chat_model = Some(crate::api::types::ChatModel {
+            id: "model-a".into(),
+            thinking_level: "low".into(),
+            ..Default::default()
+        });
+        let first = queue.push(req.clone()).unwrap();
+        req.chat_model.as_mut().unwrap().thinking_level = "high".into();
+        let second = queue.push(req).unwrap();
+        let sent = serde_json::to_value(queue.begin("a", first).unwrap()).unwrap();
+        assert_eq!(sent["chatModel"]["id"], "model-a");
+        assert_eq!(sent["chatModel"]["thinkingLevel"], "low");
+        assert_eq!(
+            queue
+                .take_for_edit("a", second)
+                .unwrap()
+                .chat_model
+                .unwrap()
+                .thinking_level,
+            "high"
+        );
     }
 
     #[test]

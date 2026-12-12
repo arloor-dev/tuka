@@ -638,7 +638,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			return app, fmt.Errorf("create %s ADK runner: %w", provider, runnerErr)
 		}
 		modelRuntimes[provider] = api.ModelRuntime{
-			Runner: adkRunner,
+			Runner:  adkRunner,
+			MainLLM: stack.LLM,
 			TitleGenerator: &api.TitleGenerator{
 				Model: stack.AuxiliaryLLM, ModelName: stack.ModelName,
 				MaxOutputTokens: defaultTitleMaxTokens, Timeout: defaultTitleTimeout,

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -420,6 +421,40 @@ func TestLoadConfigMemoryIdleSeconds(t *testing.T) {
 		}, slog.Default())
 		if err != nil || !cfg.Memory.Enabled || cfg.Memory.IdleAfter != tc.expect {
 			t.Fatalf("file=%d env=%q memory=%+v err=%v", tc.file, tc.env, cfg.Memory, err)
+		}
+	}
+}
+
+func TestProviderThinkingSettingsReachMainModels(t *testing.T) {
+	dir := t.TempDir()
+	store, err := localsettings.New(t.Context(), dir, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patch localsettings.UpdateRequest
+	if err := json.Unmarshal([]byte(`{"deepseek":{"apiKey":"fixture","thinkingLevel":"low"},"grok":{"apiKey":"fixture","thinkingLevel":"medium"},"openai":{"apiKey":"fixture","thinkingLevel":"off"},"gemini":{"apiKey":"fixture","thinkingLevel":"xhigh"},"googleAiStudio":{"apiKey":"fixture","thinkingLevel":"minimal"}}`), &patch); err != nil {
+		t.Fatal(err)
+	}
+	restart, err := store.Update(t.Context(), patch)
+	if err != nil || !restart {
+		t.Fatalf("restart=%t err=%v", restart, err)
+	}
+	for _, studio := range []bool{false, true} {
+		if _, err := store.Update(t.Context(), localsettings.UpdateRequest{UseGoogleAIStudio: &studio}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"}, nil, slog.Default())
+		if err != nil || len(cfg.Models) != 4 {
+			t.Fatalf("models=%d err=%v", len(cfg.Models), err)
+		}
+		want := map[string]string{"deepseek": "low", "grok": "medium", "openai": "off", "gemini": "xhigh"}
+		if studio {
+			want["gemini"] = "minimal"
+		}
+		for _, m := range cfg.Models {
+			if string(m.Thinking.Level) != want[m.Provider] || !m.Thinking.PreserveItems {
+				t.Errorf("%s: %+v", m.Provider, m.Thinking)
+			}
 		}
 	}
 }

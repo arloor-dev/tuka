@@ -167,7 +167,7 @@ func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, 
 	// Metadata remains current; event-derived agent state is replayed from the
 	// retained prefix, so removed skills and memory snapshots cannot leak back.
 	metadata := map[string]any{}
-	for _, k := range []string{"title", "starred", "modelProvider", "source", "scheduleName"} {
+	for _, k := range []string{"title", "starred", "modelProvider", "chatModelId", "chatThinkingLevel", "source", "scheduleName"} {
 		if v, ok := state[k]; ok {
 			metadata[k] = v
 		}
