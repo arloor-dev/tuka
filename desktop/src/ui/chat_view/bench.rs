@@ -405,9 +405,13 @@ pub fn run(scene: String) {
 fn open_replay(scene: String, scale: f64, cx: &mut App) {
     gpui_component::init(cx);
     ui::theme::init_bundled_fonts(cx);
+    let workspace = std::env::var_os("TUKA_BENCH_WORKSPACE").is_some();
+    let custom_titlebar = cfg!(target_os = "macos") && workspace;
     let options = WindowOptions {
+        app_owns_titlebar_drag: custom_titlebar,
         titlebar: Some(gpui::TitlebarOptions {
             appears_transparent: true,
+            traffic_light_position: custom_titlebar.then_some(point(px(14.), px(14.))),
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -440,7 +444,7 @@ fn open_replay(scene: String, scale: f64, cx: &mut App) {
         );
         let mut vm = fixture(&scene);
         let turns = vm.turns.len();
-        let workspace = std::env::var_os("TUKA_BENCH_WORKSPACE").map(|_| {
+        let workspace = workspace.then(|| {
             cx.new(|cx| {
                 ui::app_shell::TukaApp::replay_workspace(
                     std::mem::take(&mut vm),

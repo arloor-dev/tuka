@@ -555,6 +555,8 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
         window_min_size: Some(size(px(980.), px(640.))),
         show: !start_hidden,
         focus: !start_hidden,
+        // The custom title bar handles both dragging and double-clicks on macOS.
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
         titlebar: Some(TitlebarOptions {
             title: Some("Tuka".into()),
             appears_transparent: cfg!(any(target_os = "windows", target_os = "macos")),

@@ -92,6 +92,7 @@ use work_panel::OnWorkAction;
 const STREAM_UI_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// Polling interval for `attach_running_session_stream` while the window is occluded/hidden.
 const HIDDEN_RUN_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const TOP_CHROME_HEIGHT: gpui::Pixels = px(42.);
 
 actions!(
     tuka,
@@ -15107,62 +15108,48 @@ impl TukaApp {
                     .child(div().text_xs().text_color(quiet).child(search_shortcut)),
             );
 
-        // Keep top chrome serene and integrate titlebar drag across Windows & macOS
         let is_windows = cfg!(target_os = "windows");
         let is_macos = cfg!(target_os = "macos");
-        let has_custom_drag = is_windows || is_macos;
         let macos_traffic_lights = is_macos && !window.is_fullscreen();
-        let settings_chrome_title = match self.settings_tab {
-            SettingsTab::Schedules => "定时任务",
-            SettingsTab::Memory => "长期记忆",
-            _ => "设置",
+        let title = match self.active_page {
+            ActivePage::Settings => Some(match self.settings_tab {
+                SettingsTab::Schedules => "定时任务",
+                SettingsTab::Memory => "长期记忆",
+                _ => "设置",
+            }),
+            ActivePage::Projects => Some("项目管理"),
+            ActivePage::Chat => None,
         };
-        let center_cluster = match self.active_page {
-            ActivePage::Settings => h_flex()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .justify_center()
-                .items_center()
-                .px_4()
-                .when(has_custom_drag, |el| {
-                    el.window_control_area(gpui::WindowControlArea::Drag)
-                })
-                .child(
+        let center_cluster = h_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .justify_center()
+            .when(is_windows, |el| {
+                el.window_control_area(gpui::WindowControlArea::Drag)
+            })
+            .when_some(title, |el, title| {
+                el.px_4().child(
                     div()
                         .text_size(typography::CHROME_LABEL)
                         .font_medium()
                         .text_color(theme.muted_foreground)
-                        .child(settings_chrome_title),
+                        .child(title),
                 )
-                .into_any_element(),
-            ActivePage::Projects => h_flex()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .justify_center()
-                .items_center()
-                .px_4()
-                .when(has_custom_drag, |el| {
-                    el.window_control_area(gpui::WindowControlArea::Drag)
-                })
-                .child(
-                    div()
-                        .text_size(typography::CHROME_LABEL)
-                        .font_medium()
-                        .text_color(theme.muted_foreground)
-                        .child("项目管理"),
-                )
-                .into_any_element(),
-            ActivePage::Chat => div()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .when(has_custom_drag, |el| {
-                    el.window_control_area(gpui::WindowControlArea::Drag)
-                })
-                .into_any_element(),
-        };
+            });
+        // AppKit doesn't use WindowControlArea::Drag. Only the non-interactive
+        // center should move the window and honor the system double-click action.
+        #[cfg(target_os = "macos")]
+        let center_cluster = div().flex_1().min_w_0().child(
+            gpui_component::TitleBar::new()
+                .window_controls(false)
+                .h(TOP_CHROME_HEIGHT)
+                .p_0()
+                .border_0()
+                .rounded_none()
+                .bg(theme.sidebar)
+                .child(center_cluster),
+        );
 
         let mut right_cluster = h_flex().items_center().gap_1().flex_shrink_0();
         if let Some(chatgpt_account) = chatgpt_account_badge {
@@ -15475,7 +15462,7 @@ impl TukaApp {
             .role(Role::Banner)
             .aria_label("顶部导航栏")
             .w_full()
-            .h(px(42.))
+            .h(TOP_CHROME_HEIGHT)
             .flex_shrink_0()
             .justify_between()
             .items_center()
@@ -17989,7 +17976,7 @@ impl TukaApp {
         let (key, style) = match pane {
             ChatPane::Header => ("chat-header-view", style.w_full().h(px(46.))),
             ChatPane::Composer => ("composer-view", style.w_full()),
-            ChatPane::Navigation => ("chat-chrome", style.w_full().h(px(42.))),
+            ChatPane::Navigation => ("chat-chrome", style.w_full().h(TOP_CHROME_HEIGHT)),
             ChatPane::Sidebar => ("chat-sidebar", style.w(px(sidebar)).h_full()),
             ChatPane::Inspector => ("chat-inspector", style.w(px(inspector)).h_full()),
         };
