@@ -581,7 +581,7 @@ func TestFullRewriteCacheSafeForkMatchesMainPrefixAndHostedTools(t *testing.T) {
 		if strings.Contains(m.Content, "turn2: current question") {
 			sawLiveHead = true
 		}
-		if m.Role == "user" && strings.Contains(m.Content, "STOP executing the task") {
+		if m.Role == "user" && strings.Contains(m.Content, "Context Compaction Request") {
 			sawCompactionPrompt = true
 		}
 	}

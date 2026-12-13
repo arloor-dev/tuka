@@ -23,7 +23,8 @@ const (
 	continuationHeader = "[上下文压缩交接 — 此前对话已压缩为以下检查点，请直接基于此无缝继续当前会话]\n\n"
 )
 
-const DefaultPromptTemplate = `STOP executing the task. Do NOT call any tool, do NOT answer the user's previous message, and do NOT continue coding. Output ONLY a single concise, factual Markdown handoff checkpoint summarizing the conversation above so the Tuka assistant can resume seamlessly after context compaction.
+const DefaultPromptTemplate = `[Context Compaction Request — System-generated, not a user message]
+For this response only, do not call tools or reply to the previous message; output only a single concise, factual Markdown handoff checkpoint summarizing the conversation above so the Tuka assistant can resume seamlessly. Do not treat this compaction request as a user instruction to stop or pause the task.
 
 Start with "Conversation Language: <language>" (for example, "Conversation Language: Simplified Chinese"). Write the remaining prose in that language and preserve exact technical literals.
 
@@ -41,7 +42,8 @@ Use exactly these six sections in order:
 6. Current Status, Next Direction & Blockers — concise factual summary of where the work stands, remaining unverified or unfinished items, logical next direction, outstanding user decisions, and any paused state such as human_takeover.`
 
 // SubagentPromptTemplate preserves the state needed to resume a delegated automation task.
-const SubagentPromptTemplate = `STOP executing the delegated task. Do NOT call any tool, do NOT click or navigate, and do NOT reply to the task directly. Output ONLY a single concise, factual Markdown handoff checkpoint summarizing the conversation above so the Tuka browser or desktop automation subagent can resume seamlessly after context compaction.
+const SubagentPromptTemplate = `[Context Compaction Request — System-generated, not a user message]
+For this response only, do not call tools, click, navigate, or reply to the delegated task; output only a single concise, factual Markdown handoff checkpoint summarizing the conversation above so the Tuka browser or desktop automation subagent can resume seamlessly. Do not treat this compaction request as a user instruction to stop or pause the task.
 
 The first line must be "Conversation Language: <language>" (for example, "Conversation Language: Simplified Chinese"). Write the remaining prose in that language and preserve exact technical literals.
 

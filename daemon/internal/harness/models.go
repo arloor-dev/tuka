@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -328,6 +329,40 @@ func compactionSummarizerConfig(_ ModelConfig, llm adkmodel.LLM, logger *slog.Lo
 	return contextcompact.Config{
 		Model: llm, Timeout: defaultCompactionTimeout, Logger: logger, PromptTemplate: promptTemplate,
 	}
+}
+
+// NewCompactionSummarizer constructs a standalone context compaction summarizer
+// backed by the same provider adapter, thinking configuration, and output
+// budget limits used by tukad. When promptTemplate is empty,
+// contextcompact.DefaultPromptTemplate is used.
+func NewCompactionSummarizer(
+	ctx context.Context,
+	modelCfg ModelConfig,
+	promptTemplate string,
+	timeout time.Duration,
+	logger *slog.Logger,
+) (*contextcompact.Summarizer, error) {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	modelClient, err := newModelHTTPClient()
+	if err != nil {
+		return nil, err
+	}
+	modelCfg.EnableLocalCompaction = true
+	stack, err := buildModelStack(ctx, modelCfg, modelClient, nil, logger)
+	if err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = defaultCompactionTimeout
+	}
+	return contextcompact.NewSummarizer(contextcompact.Config{
+		Model:          stack.CompactionLLM,
+		PromptTemplate: promptTemplate,
+		Timeout:        timeout,
+		Logger:         logger,
+	})
 }
 
 func newModelHTTPClient() (*http.Client, error) {

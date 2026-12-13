@@ -363,7 +363,7 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 		}
 		want := 300
 		for _, part := range req.Contents[0].Parts {
-			if part != nil && strings.Contains(part.Text, "STOP executing the task") {
+			if part != nil && strings.Contains(part.Text, "Context Compaction Request") {
 				want = 480
 				break
 			}

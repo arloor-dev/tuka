@@ -473,7 +473,7 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 		!strings.Contains(summary.Messages[0].Content, "stable worker instructions") {
 		t.Fatalf("summary system prefix was lost: %+v", summary.Messages)
 	}
-	for _, want := range []string{"live delegated task", "STOP executing the task"} {
+	for _, want := range []string{"live delegated task", "Context Compaction Request"} {
 		if !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool { return strings.Contains(m.Content, want) }) {
 			t.Errorf("summary prefix missing %q", want)
 		}

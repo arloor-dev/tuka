@@ -104,10 +104,14 @@ func TestDefaultPromptTemplateAndContinuationRole(t *testing.T) {
 	if llm.request.Contents[1].Role != genai.RoleUser {
 		t.Fatalf("prompt role = %q, want user", llm.request.Contents[1].Role)
 	}
+	if strings.Contains(prompt, "STOP executing") {
+		t.Fatalf("compaction prompt must not instruct model to STOP executing: %q", prompt)
+	}
 	last := -1
 	for _, marker := range []string{
-		"STOP executing the task",
-		"Do NOT call any tool",
+		"[Context Compaction Request — System-generated, not a user message]",
+		"do not call tools",
+		"Do not treat this compaction request as a user instruction to stop or pause the task.",
 		"1. Conversation Language",
 		"2. Background, Project Context & User Goal",
 		"3. Key Decisions & Pitfalls / Dead Ends",
@@ -137,10 +141,14 @@ func TestSubagentPromptTemplate(t *testing.T) {
 		t.Fatalf("unexpected request contents: %+v", llm.request.Contents)
 	}
 	prompt := llm.request.Contents[1].Parts[0].Text
+	if strings.Contains(prompt, "STOP executing") {
+		t.Fatalf("subagent compaction prompt must not instruct model to STOP executing: %q", prompt)
+	}
 	last := -1
 	for _, marker := range []string{
-		"STOP executing the delegated task",
-		"Do NOT call any tool",
+		"[Context Compaction Request — System-generated, not a user message]",
+		"do not call tools",
+		"Do not treat this compaction request as a user instruction to stop or pause the task.",
 		"1. Conversation Language",
 		"2. Delegated Task & Stopping Condition",
 		"3. Current Environment & Target State",
