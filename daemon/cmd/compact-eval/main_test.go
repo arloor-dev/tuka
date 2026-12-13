@@ -2,11 +2,14 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/glebarez/sqlite"
 	"google.golang.org/adk/v2/model"
@@ -170,5 +173,24 @@ func TestRenderMarkdownReportFencing(t *testing.T) {
 	}
 	if !strings.Contains(md, "## Baseline (Stored Compaction)") {
 		t.Fatalf("missing baseline section:\n%s", md)
+	}
+}
+
+func TestCompactionModePromptsAndReports(t *testing.T) {
+	for _, mode := range []contextcompact.Mode{contextcompact.ModeLegacy, contextcompact.ModeCacheSafeFork} {
+		for _, sub := range []bool{false, true} {
+			prompt, _, err := resolvePromptTemplate(cliOptions{mode: mode, subagent: sub})
+			if err != nil || prompt != contextcompact.PromptTemplateForMode(mode, sub) {
+				t.Fatalf("mode=%s subagent=%v err=%v", mode, sub, err)
+			}
+		}
+		report := evalReport{Mode: mode}
+		raw, err := json.Marshal(report)
+		if err != nil || !strings.Contains(string(raw), `"mode":"`+string(mode)+`"`) || !strings.Contains(renderMarkdownReport(report), string(mode)) {
+			t.Errorf("missing report mode %s", mode)
+		}
+	}
+	if err := run(t.Context(), []string{"--mode", "bad", "--session", "test"}, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "invalid --mode") {
+		t.Fatalf("invalid mode: %v", err)
 	}
 }

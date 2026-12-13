@@ -184,6 +184,8 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 	}
 }
 
+func (s idleGateSummarizer) UsesCacheSafeFork() bool { return usesCacheSafeFork(s.inner) }
+
 type idleGateSummarizer struct {
 	inner           compaction.Summarizer
 	session         session.Session
@@ -217,6 +219,9 @@ func (s *idleGateSummarizer) SummarizeEvents(ctx context.Context, events []*sess
 	}
 	if s.onEvaluated != nil {
 		s.onEvaluated(len(uncovered), false)
+	}
+	if !s.UsesCacheSafeFork() {
+		return s.inner.SummarizeEvents(ctx, events)
 	}
 	return s.inner.SummarizeEvents(WithPrefix(ctx, Prefix{Contents: resolveWindowContents(s.session, events)}), events)
 }

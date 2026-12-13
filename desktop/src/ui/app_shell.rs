@@ -6601,17 +6601,60 @@ impl TukaApp {
             self.set_banner("当前没有未保存的模型配置修改", false, cx);
             return;
         }
-        if provider_changes && (self.current_vm.running || !self.running_sessions.is_empty()) {
+        if provider_changes {
+            self.confirm_settings_restart(
+                payload,
+                "保存模型设置？",
+                "修改模型或密钥可能重启本地引擎，并中断正在运行的任务。",
+                "保存设置",
+                "继续编辑",
+                window,
+                cx,
+            );
+        } else {
+            self.apply_settings_update(payload, window, cx);
+        }
+    }
+
+    fn save_cache_safe_fork_compaction(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_settings_restart(
+            json!({"context": {"cacheSafeForkEnabled": enabled}}),
+            "切换上下文压缩机制？",
+            "切换上下文压缩机制需要重启本地引擎，并会中断正在运行的任务。",
+            "切换并重启",
+            "取消",
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_settings_restart(
+        &mut self,
+        payload: serde_json::Value,
+        title: &'static str,
+        description: &'static str,
+        ok_text: &'static str,
+        cancel_text: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current_vm.running || !self.running_sessions.is_empty() {
             let entity = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let entity = entity.clone();
                 let payload = payload.clone();
                 alert
-                    .title("保存模型设置？")
-                    .description("修改模型或密钥可能重启本地引擎，并中断正在运行的任务。")
+                    .title(title)
+                    .description(description)
                     .confirm()
-                    .ok_text("保存设置")
-                    .cancel_text("继续编辑")
+                    .ok_text(ok_text)
+                    .cancel_text(cancel_text)
                     .on_ok(move |_, window, cx| {
                         let _ = entity.update(cx, |this, cx| {
                             this.apply_settings_update(payload.clone(), window, cx)
@@ -6810,6 +6853,14 @@ impl TukaApp {
             && saved_models
             && self.default_model_draft.as_deref() != payload["defaultModel"].as_str();
         let saved_context = payload.get("context").is_some();
+        let saved_idle_compaction = payload
+            .get("context")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|fields| {
+                fields.contains_key("idleCompactionEnabled")
+                    || fields.contains_key("idleCompactionMinutes")
+                    || fields.contains_key("idleCompactionMinTokens")
+            });
         let saved_memory_enabled = payload
             .get("memory")
             .and_then(|memory| memory.get("enabled"))
@@ -6935,7 +6986,7 @@ impl TukaApp {
                                 } else {
                                     "长期记忆已关闭"
                                 }
-                            } else if saved_context && !saved_models {
+                            } else if saved_idle_compaction && !saved_models {
                                 if this.settings.context.idle_compaction_enabled {
                                     "闲时自动压缩已启用并实时生效"
                                 } else {
@@ -16328,6 +16379,7 @@ impl TukaApp {
                     .unwrap_or_else(|| self.default_use_openai_oauth()),
                 self.openai_oauth_busy,
                 self.openai_oauth_authorize_url.as_deref(),
+                self.settings.context.cache_safe_fork_enabled,
                 self.settings.context.idle_compaction_enabled,
                 &self.keys_to_clear,
                 cx,
@@ -16367,6 +16419,9 @@ impl TukaApp {
                 },
                 |this, account_id, window, cx| {
                     this.logout_openai_oauth(account_id, window, cx);
+                },
+                |this, enabled, window, cx| {
+                    this.save_cache_safe_fork_compaction(enabled, window, cx);
                 },
                 |this, enabled, window, cx| {
                     this.save_idle_compaction_settings(Some(enabled), window, cx);

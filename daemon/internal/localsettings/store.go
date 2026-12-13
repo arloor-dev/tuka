@@ -130,6 +130,7 @@ type TelemetryConfig struct {
 
 // ContextConfig configures ADK tail-retention and background idle context compaction.
 type ContextConfig struct {
+	CacheSafeForkEnabled    bool    `json:"cacheSafeForkEnabled,omitempty"`
 	TriggerRatio            float64 `json:"triggerRatio,omitempty"`
 	EventRetentionSize      int     `json:"eventRetentionSize,omitempty"`
 	IdleCompactionEnabled   bool    `json:"idleCompactionEnabled,omitempty"`
@@ -177,9 +178,10 @@ func NormalizeIdleCompactionMinTokens(tokens int) int {
 }
 
 // ContextUpdateRequest updates context compaction settings via PUT /api/chat/settings.
-// Only TriggerRatio and EventRetentionSize require a daemon restart; idle compaction
+// Mode, trigger ratio and retention changes require a daemon restart; idle compaction
 // settings apply immediately at runtime.
 type ContextUpdateRequest struct {
+	CacheSafeForkEnabled    *bool    `json:"cacheSafeForkEnabled,omitempty"`
 	TriggerRatio            *float64 `json:"triggerRatio,omitempty"`
 	EventRetentionSize      *int     `json:"eventRetentionSize,omitempty"`
 	IdleCompactionEnabled   *bool    `json:"idleCompactionEnabled,omitempty"`
@@ -794,6 +796,10 @@ func (s *Store) RotateRemoteToken(ctx context.Context) (RemoteAccessConfig, erro
 func applyContextUpdate(dst *ContextConfig, patch ContextUpdateRequest) (restartRequired bool) {
 	if patch.TriggerRatio != nil && *patch.TriggerRatio != dst.TriggerRatio {
 		dst.TriggerRatio = *patch.TriggerRatio
+		restartRequired = true
+	}
+	if patch.CacheSafeForkEnabled != nil && *patch.CacheSafeForkEnabled != dst.CacheSafeForkEnabled {
+		dst.CacheSafeForkEnabled = *patch.CacheSafeForkEnabled
 		restartRequired = true
 	}
 	if patch.EventRetentionSize != nil && *patch.EventRetentionSize != dst.EventRetentionSize {

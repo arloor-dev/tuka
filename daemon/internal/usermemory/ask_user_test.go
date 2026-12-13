@@ -153,7 +153,8 @@ func TestExtractionRejectsUntrustedAskUserResponses(t *testing.T) {
 	}
 	// The older response passes the barrier but predates activation. The event
 	// at the barrier is newer than activation and must still be dropped.
-	base := s.enabledAt.Add(time.Minute)
+	// SQLite persists event timestamps at microsecond precision.
+	base := s.enabledAt.Add(time.Minute).Truncate(time.Microsecond)
 	barrier := base.Add(time.Minute)
 	appendResponse := func(author, toolName string, role string, at time.Time, response map[string]any) {
 		t.Helper()

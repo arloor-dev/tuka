@@ -2,6 +2,7 @@ package agentworker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -25,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tuka/compactionbridge"
 	"google.golang.org/genai"
 )
 
@@ -409,81 +411,91 @@ func (b *cacheKeyRecordingBackend) Stream(_ context.Context, req tukemodel.Reque
 }
 
 func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	store := session.InMemoryService()
-	if _, err := store.Create(ctx, &session.CreateRequest{AppName: "worker_summary", UserID: "u", SessionID: "s"}); err != nil {
-		t.Fatal(err)
-	}
-	probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(_ agent.Context, args struct {
-		Value string `json:"value"`
-	}) (map[string]any, error) {
-		return map[string]any{"echo": args.Value}, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	backend := &cacheKeyRecordingBackend{}
-	bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "gpt-6.2-sol"}
-	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Model: bridge})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := NewWithOptions(llmagent.Config{
-		Name: "worker_summary", Instruction: "stable worker instructions", Model: bridge, Tools: []tool.Tool{probe},
-	}, exe, nil, store, nil, &CompactionOptions{
-		Config: &compaction.Config{TokenThreshold: 100, Summarizer: summarizer},
-		Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
-			for _, content := range req.Contents {
-				for _, part := range content.Parts {
-					if part.FunctionResponse != nil && part.FunctionResponse.Response["echo"] == "step1" {
-						return 120, nil
+	for _, mode := range []contextcompact.Mode{contextcompact.ModeLegacy, contextcompact.ModeCacheSafeFork} {
+		t.Run(string(mode), func(t *testing.T) {
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			store := session.InMemoryService()
+			if _, err := store.Create(ctx, &session.CreateRequest{AppName: "worker_summary", UserID: "u", SessionID: "s"}); err != nil {
+				t.Fatal(err)
+			}
+			probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(_ agent.Context, args struct {
+				Value string `json:"value"`
+			}) (map[string]any, error) {
+				return map[string]any{"echo": args.Value}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			backend := &cacheKeyRecordingBackend{}
+			bridge := &adkbridge.Bridge{Backend: backend, DefaultModel: "gpt-6.2-sol"}
+			summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: mode, Model: bridge})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := NewWithOptions(llmagent.Config{
+				Name: "worker_summary", Instruction: "stable worker instructions", Model: bridge, Tools: []tool.Tool{probe},
+			}, exe, nil, store, nil, &CompactionOptions{
+				Config: &compaction.Config{TokenThreshold: 100, Summarizer: summarizer},
+				Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
+					for _, content := range req.Contents {
+						for _, part := range content.Parts {
+							if part.FunctionResponse != nil && part.FunctionResponse.Response["echo"] == "step1" {
+								return 120, nil
+							}
+						}
 					}
+					return 20, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("live delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+				if err != nil {
+					t.Fatal(err)
 				}
 			}
-			return 20, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("live delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(backend.requests) != 3 {
-		t.Fatalf("backend requests=%d, want initial model, summary, and resumed model requests", len(backend.requests))
-	}
-	summary, modelReq := backend.requests[1], backend.requests[2]
-	if summary.PromptCacheKey == "" || summary.PromptCacheKey != modelReq.PromptCacheKey ||
-		summary.PromptCacheKey != backend.requests[0].PromptCacheKey {
-		t.Fatalf("cache keys: summarize=%q, model=%q", summary.PromptCacheKey, modelReq.PromptCacheKey)
-	}
-	if summary.ToolChoice != tukemodel.ToolChoiceNone || len(summary.Tools) != 1 ||
-		summary.Tools[0].Name != "probe" || len(modelReq.Tools) != 1 || summary.Tools[0].Description != modelReq.Tools[0].Description {
-		t.Fatalf("summary tool prefix=%+v, model tools=%+v, choice=%q", summary.Tools, modelReq.Tools, summary.ToolChoice)
-	}
-	if len(summary.Messages) < 2 || len(modelReq.Messages) == 0 || summary.Messages[0].Role != "system" ||
-		summary.Messages[0].Content != modelReq.Messages[0].Content ||
-		!strings.Contains(summary.Messages[0].Content, "stable worker instructions") {
-		t.Fatalf("summary system prefix was lost: %+v", summary.Messages)
-	}
-	for _, want := range []string{"live delegated task", "Context Compaction Request"} {
-		if !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool { return strings.Contains(m.Content, want) }) {
-			t.Errorf("summary prefix missing %q", want)
-		}
-	}
-	if !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool {
-		return len(m.ToolCalls) == 1 && m.ToolCalls[0].Name == "probe" && strings.Contains(string(m.ToolCalls[0].Arguments), "step1")
-	}) || !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool {
-		return m.Role == "tool" && strings.Contains(m.Content, "step1")
-	}) {
-		t.Fatal("summary prefix lost the original tool exchange")
+			if len(backend.requests) != 3 {
+				t.Fatalf("backend requests=%d, want initial model, summary, and resumed model requests", len(backend.requests))
+			}
+			summary, modelReq := backend.requests[1], backend.requests[2]
+			if mode == contextcompact.ModeLegacy {
+				if len(summary.Tools) != 0 || len(summary.HostedTools) != 0 || summary.PromptCacheKey != "" || len(summary.Messages) != 1 || !strings.Contains(summary.Messages[0].Content, "<recent_events>") {
+					t.Fatalf("legacy summary must be an isolated transcript: %+v", summary)
+				}
+				return
+			}
+			if summary.PromptCacheKey == "" || summary.PromptCacheKey != modelReq.PromptCacheKey ||
+				summary.PromptCacheKey != backend.requests[0].PromptCacheKey {
+				t.Fatalf("cache keys: summarize=%q, model=%q", summary.PromptCacheKey, modelReq.PromptCacheKey)
+			}
+			if summary.ToolChoice != tukemodel.ToolChoiceNone || len(summary.Tools) != 1 ||
+				summary.Tools[0].Name != "probe" || len(modelReq.Tools) != 1 || summary.Tools[0].Description != modelReq.Tools[0].Description {
+				t.Fatalf("summary tool prefix=%+v, model tools=%+v, choice=%q", summary.Tools, modelReq.Tools, summary.ToolChoice)
+			}
+			if len(summary.Messages) < 2 || len(modelReq.Messages) == 0 || summary.Messages[0].Role != "system" ||
+				summary.Messages[0].Content != modelReq.Messages[0].Content ||
+				!strings.Contains(summary.Messages[0].Content, "stable worker instructions") {
+				t.Fatalf("summary system prefix was lost: %+v", summary.Messages)
+			}
+			for _, want := range []string{"live delegated task", "Context Compaction Request"} {
+				if !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool { return strings.Contains(m.Content, want) }) {
+					t.Errorf("summary prefix missing %q", want)
+				}
+			}
+			if !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool {
+				return len(m.ToolCalls) == 1 && m.ToolCalls[0].Name == "probe" && strings.Contains(string(m.ToolCalls[0].Arguments), "step1")
+			}) || !slices.ContainsFunc(summary.Messages, func(m tukemodel.Message) bool {
+				return m.Role == "tool" && strings.Contains(m.Content, "step1")
+			}) {
+				t.Fatal("summary prefix lost the original tool exchange")
+			}
+		})
 	}
 }
 
@@ -531,5 +543,21 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 	}
 	if subprocessKeys[0] != inProcessKeys[0] {
 		t.Fatalf("subprocess key %q != in-process key %q", subprocessKeys[0], inProcessKeys[0])
+	}
+}
+
+func TestRemoteSummarizerOmitsLegacyPrefix(t *testing.T) {
+	ctx := compactionbridge.WithPrefix(t.Context(), compactionbridge.Prefix{SystemInstruction: genai.NewContentFromText("worker instruction", genai.RoleUser)})
+	for _, fork := range []bool{false, true} {
+		var wire strings.Builder
+		replies := make(chan message, 1)
+		replies <- message{Summary: &compaction.SummarizeResult{}}
+		remote := remoteSummarizer{c: &client{enc: json.NewEncoder(&wire), in: replies}, cacheSafeFork: fork}
+		if _, err := remote.SummarizeEvents(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(wire.String(), `"Prefix"`) != fork || strings.Contains(wire.String(), "worker instruction") != fork {
+			t.Errorf("fork=%t: %s", fork, wire.String())
+		}
 	}
 }

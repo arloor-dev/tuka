@@ -39,6 +39,7 @@ import (
 )
 
 type cliOptions struct {
+	mode            contextcompact.Mode
 	dataDir         string
 	appName         string
 	userID          string
@@ -75,16 +76,17 @@ type evalResult struct {
 }
 
 type evalReport struct {
-	GeneratedAt      string       `json:"generated_at"`
-	SessionID        string       `json:"session_id"`
-	CutoffEventID    string       `json:"cutoff_event_id,omitempty"`
-	CompactionIndex  int          `json:"compaction_index,omitempty"`
-	SliceMode        string       `json:"slice_mode"`
-	PromptKind       string       `json:"prompt_kind"`
-	InputEventCount  int          `json:"input_event_count"`
-	BaselineSummary  string       `json:"baseline_summary,omitempty"`
-	BaselineChars    int          `json:"baseline_chars,omitempty"`
-	Results          []evalResult `json:"results"`
+	Mode            contextcompact.Mode `json:"mode"`
+	GeneratedAt     string              `json:"generated_at"`
+	SessionID       string              `json:"session_id"`
+	CutoffEventID   string              `json:"cutoff_event_id,omitempty"`
+	CompactionIndex int                 `json:"compaction_index,omitempty"`
+	SliceMode       string              `json:"slice_mode"`
+	PromptKind      string              `json:"prompt_kind"`
+	InputEventCount int                 `json:"input_event_count"`
+	BaselineSummary string              `json:"baseline_summary,omitempty"`
+	BaselineChars   int                 `json:"baseline_chars,omitempty"`
+	Results         []evalResult        `json:"results"`
 }
 
 type sliceOutcome struct {
@@ -102,6 +104,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	var opts cliOptions
+	var mode string
 	fs := flag.NewFlagSet("compact-eval", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&opts.dataDir, "data-dir", defaultAppDataDir(), "Tuka data directory (read-only)")
@@ -112,10 +115,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs.IntVar(&opts.listLimit, "limit", 20, "Maximum number of sessions to show with --list")
 	fs.StringVar(&opts.beforeEventID, "before-event", "", "Slice events strictly before this event ID")
 	fs.IntVar(&opts.compactionIndex, "compaction-index", 0, "1-based compaction event index in the session to use as cutoff and baseline")
+	fs.StringVar(&mode, "mode", "legacy", "Compaction mode: legacy or experimental cache-safe-fork (cache_safe_fork)")
 	fs.StringVar(&opts.sliceMode, "slice-mode", "effective", "Event slice mode before cutoff: effective (apply earlier compactions) or raw")
 	fs.IntVar(&opts.maxEvents, "max-events", 0, "Optional cap on number of events kept in the slice (simulates mid-turn compaction)")
 	fs.StringVar(&opts.models, "models", "", "Comma-separated provider IDs to run (default: all configured in config.json, e.g. openai,gemini,grok,deepseek)")
-	fs.BoolVar(&opts.subagent, "subagent", false, "Use SubagentPromptTemplate instead of DefaultPromptTemplate")
+	fs.BoolVar(&opts.subagent, "subagent", false, "Use the subagent prompt for the selected mode")
 	fs.StringVar(&opts.promptFile, "prompt-file", "", "Optional path to a custom prompt template file for A/B testing")
 	fs.DurationVar(&opts.timeout, "timeout", contextcompact.DefaultTimeout, "Per-model compaction timeout")
 	fs.StringVar(&opts.outMarkdown, "out", "", "Write Markdown report to this file (otherwise prints to stdout)")
@@ -125,6 +129,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
+	parsedMode, ok := contextcompact.ParseMode(mode)
+	if !ok {
+		return fmt.Errorf("invalid --mode %q: want legacy or cache-safe-fork", mode)
+	}
+	opts.mode = parsedMode
 	if !opts.list && strings.TrimSpace(opts.sessionID) == "" {
 		return fmt.Errorf("specify --list to browse sessions or --session <id> to run compaction evaluation")
 	}
@@ -230,12 +239,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	fmt.Fprintf(stderr, "Session %s: %d events in slice (mode=%s, cutoff=%q, prompt=%s), running %d model(s)...\n",
+	fmt.Fprintf(stderr, "Session %s: %d events in slice (slice_mode=%s, cutoff=%q, prompt=%s), running %d model(s)...\n",
 		opts.sessionID, len(sliced.Events), opts.sliceMode, sliced.CutoffEventID, promptKind, len(modelCfgs))
 
 	results := make([]evalResult, len(modelCfgs))
 	var wg sync.WaitGroup
 	for i, mc := range modelCfgs {
+		mc.CompactionMode = opts.mode
 		wg.Add(1)
 		go func(idx int, cfg harness.ModelConfig) {
 			defer wg.Done()
@@ -278,6 +288,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	wg.Wait()
 
 	report := evalReport{
+		Mode:            opts.mode,
 		GeneratedAt:     time.Now().Format(time.RFC3339),
 		SessionID:       opts.sessionID,
 		CutoffEventID:   sliced.CutoffEventID,
@@ -497,9 +508,9 @@ func resolvePromptTemplate(opts cliOptions) (string, string, error) {
 		return text, "file:" + opts.promptFile, nil
 	}
 	if opts.subagent {
-		return contextcompact.SubagentPromptTemplate, "subagent", nil
+		return contextcompact.PromptTemplateForMode(opts.mode, true), "subagent", nil
 	}
-	return contextcompact.DefaultPromptTemplate, "default", nil
+	return contextcompact.PromptTemplateForMode(opts.mode, false), "default", nil
 }
 
 func buildEventSlice(sess session.Session, beforeEventID string, compactionIndex int, sliceMode string, maxEvents int) (sliceOutcome, error) {
@@ -581,7 +592,7 @@ func (e sliceEvents) All() iter.Seq[*session.Event] {
 		}
 	}
 }
-func (e sliceEvents) Len() int               { return len(e) }
+func (e sliceEvents) Len() int                { return len(e) }
 func (e sliceEvents) At(i int) *session.Event { return e[i] }
 
 func buildModelConfigs(
@@ -590,7 +601,6 @@ func buildModelConfigs(
 	mediaReader func(context.Context, string) ([]byte, string, error),
 	filterCSV string,
 ) ([]harness.ModelConfig, error) {
-	retention := 0
 	var all []harness.ModelConfig
 
 	if fileCfg.OpenAI.AuthMode == localsettings.OpenAIAuthModeChatGPTOAuth && oauthMgr != nil {
@@ -607,7 +617,6 @@ func buildModelConfigs(
 			MaxInputTokens:        positiveOrDefault64(fileCfg.OpenAI.MaxInputTokens, openairesponses.DefaultMaxContextTokens),
 			InputLimitOverride:    fileCfg.OpenAI.MaxInputTokens,
 			TriggerRatio:          0.9,
-			EventRetentionSize:    &retention,
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: oaThinking, PreserveItems: true, Summary: true},
 			MediaReader:           mediaReader,
@@ -623,7 +632,6 @@ func buildModelConfigs(
 			MaxInputTokens:        positiveOrDefault64(fileCfg.OpenAI.MaxInputTokens, openairesponses.DefaultMaxContextTokens),
 			InputLimitOverride:    fileCfg.OpenAI.MaxInputTokens,
 			TriggerRatio:          0.9,
-			EventRetentionSize:    &retention,
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.OpenAI.MainThinking(), PreserveItems: true, Summary: true},
 			MediaReader:           mediaReader,
@@ -653,7 +661,6 @@ func buildModelConfigs(
 			MaxInputTokens:        positiveOrDefault64(gmCfg.MaxInputTokens, gemini.DefaultMaxContextTokens),
 			InputLimitOverride:    gmCfg.MaxInputTokens,
 			TriggerRatio:          0.9,
-			EventRetentionSize:    &retention,
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: gmCfg.MainThinking(), PreserveItems: true, Summary: true},
 			MediaReader:           mediaReader,
@@ -671,7 +678,6 @@ func buildModelConfigs(
 			MaxInputTokens:        positiveOrDefault64(fileCfg.Grok.MaxInputTokens, grok.DefaultMaxContextTokens),
 			InputLimitOverride:    fileCfg.Grok.MaxInputTokens,
 			TriggerRatio:          0.9,
-			EventRetentionSize:    &retention,
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.Grok.MainThinking(), PreserveItems: true, Summary: true},
 			MediaReader:           mediaReader,
@@ -689,7 +695,6 @@ func buildModelConfigs(
 			MaxInputTokens:        positiveOrDefault64(fileCfg.DeepSeek.MaxInputTokens, deepseek.DefaultMaxContextTokens),
 			InputLimitOverride:    fileCfg.DeepSeek.MaxInputTokens,
 			TriggerRatio:          0.9,
-			EventRetentionSize:    &retention,
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 			MediaReader:           mediaReader,
@@ -745,7 +750,8 @@ func renderMarkdownReport(r evalReport) string {
 		}
 		b.WriteByte('\n')
 	}
-	fmt.Fprintf(&b, "- Slice: `%d` events (`mode=%s`, `prompt=%s`)\n\n", r.InputEventCount, r.SliceMode, r.PromptKind)
+	fmt.Fprintf(&b, "- Compaction mode: `%s`\n", r.Mode)
+	fmt.Fprintf(&b, "- Slice: `%d` events (`slice_mode=%s`, `prompt=%s`)\n\n", r.InputEventCount, r.SliceMode, r.PromptKind)
 
 	fmt.Fprintf(&b, "## Summary\n\n")
 	fmt.Fprintf(&b, "| Provider | Model | Thinking | Latency | Prompt Tokens | Output Tokens | Thought Tokens | Cached Tokens | Chars | Status |\n")

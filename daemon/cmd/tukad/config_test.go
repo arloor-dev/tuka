@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/model/provider/gemini"
@@ -476,6 +477,32 @@ func TestProviderThinkingSettingsReachMainModels(t *testing.T) {
 		for _, m := range cfg.Models {
 			if string(m.Thinking.Level) != want[m.Provider] || !m.Thinking.PreserveItems {
 				t.Errorf("%s: %+v", m.Provider, m.Thinking)
+			}
+		}
+	}
+}
+
+func TestCompactionModeFileAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		file      bool
+		env       string
+		retention int
+		want      contextcompact.Mode
+	}{
+		{false, "", 0, contextcompact.ModeLegacy}, {true, "", -1, contextcompact.ModeCacheSafeFork}, {true, "false", 8, contextcompact.ModeLegacy}, {false, "1", 5, contextcompact.ModeCacheSafeFork}, {true, "bad", 0, contextcompact.ModeCacheSafeFork},
+	} {
+		env := map[string]string{"TUKA_COMPACTION_CACHE_SAFE_FORK": tc.env, "OPENAI_API_KEY": "fixture", "DEEPSEEK_API_KEY": "fixture", "GROK_API_KEY": "fixture", "VERTEX_API_KEY": "fixture"}
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{Context: localsettings.ContextConfig{CacheSafeForkEnabled: tc.file, EventRetentionSize: tc.retention}}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"}, func(key string) string { return env[key] }, slog.Default())
+		if err != nil || len(cfg.Models) != 4 {
+			t.Fatalf("models=%d err=%v", len(cfg.Models), err)
+		}
+		for _, m := range cfg.Models {
+			if m.CompactionMode != tc.want || (m.EventRetentionSize != nil) != (tc.retention > 0) || m.EventRetentionSize != nil && *m.EventRetentionSize != tc.retention {
+				t.Errorf("%s mode=%s retention=%v for %+v", m.Provider, m.CompactionMode, m.EventRetentionSize, tc)
 			}
 		}
 	}

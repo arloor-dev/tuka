@@ -378,3 +378,22 @@ func TestOpenAIOAuthSettingsAndOfflineMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheSafeForkUpdateRequiresRestartOnlyOnChange(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := New(ctx, dir, filepath.Join(dir, "config.json"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ enabled, restart bool }{{false, false}, {true, true}, {true, false}, {false, true}} {
+		restart, err := store.Update(ctx, UpdateRequest{Context: &ContextUpdateRequest{CacheSafeForkEnabled: &tc.enabled}})
+		if err != nil || restart != tc.restart {
+			t.Fatalf("enabled=%v restart=%v err=%v", tc.enabled, restart, err)
+		}
+		view, err := store.Public(ctx, dir, "fixture")
+		if err != nil || view.Context.CacheSafeForkEnabled != tc.enabled {
+			t.Fatalf("context=%+v err=%v", view.Context, err)
+		}
+	}
+}

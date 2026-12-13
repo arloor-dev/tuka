@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -2898,7 +2899,8 @@ func TestConsecutiveSteersPreserveUnpersistedFollowup(t *testing.T) {
 }
 
 type steerShellInterruptModel struct {
-	calls int
+	command string
+	calls   int
 }
 
 func (m *steerShellInterruptModel) Name() string { return "steer-shell-interrupt-model" }
@@ -2918,7 +2920,7 @@ func (m *steerShellInterruptModel) GenerateContent(ctx context.Context, req *mod
 						FunctionCall: &genai.FunctionCall{
 							ID:   "call-shell-1",
 							Name: "shell",
-							Args: map[string]any{"command": "echo partial-before-steer; echo stderr-before-steer >&2; sleep 30"},
+							Args: map[string]any{"command": m.command},
 						},
 					}},
 				},
@@ -2964,8 +2966,13 @@ func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testi
 	}
 	t.Cleanup(func() { _ = persistent.Close() })
 
+	dir := t.TempDir()
+	command := "echo partial-before-steer; echo stderr-before-steer >&2; touch ready; sleep 30"
+	if os.PathSeparator == '\\' {
+		command = `[Console]::Out.WriteLine('partial-before-steer'); [Console]::Error.WriteLine('stderr-before-steer'); New-Item ready -ItemType File | Out-Null; Start-Sleep 30`
+	}
 	shellTool, err := tools.NewShellTool(tools.ShellServiceConfig{
-		WorkingDirectory: t.TempDir(),
+		WorkingDirectory: dir,
 		LocalEnvironment: true,
 	})
 	if err != nil {
@@ -2974,7 +2981,7 @@ func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testi
 	shellStarted := make(chan struct{}, 1)
 	rootAgent, err := llmagent.New(llmagent.Config{
 		Name:  "tuke_agent",
-		Model: &steerShellInterruptModel{},
+		Model: &steerShellInterruptModel{command: command},
 		Tools: []adktool.Tool{shellTool},
 		BeforeToolCallbacks: []llmagent.BeforeToolCallback{
 			func(_ agent.Context, _ adktool.Tool, _ map[string]any) (map[string]any, error) {
@@ -3038,8 +3045,16 @@ func TestSteerImmediatelyKillsRealShellProcessAndPreservesPartialOutput(t *testi
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for shell tool to start")
 	}
-	// Give the shell child process a brief moment to emit stdout before entering sleep 30.
-	time.Sleep(150 * time.Millisecond)
+	// Wait for both writes, including on cold PowerShell startup.
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+			break
+		}
+		if time.Since(startedAt) > 3*time.Second {
+			t.Fatal("shell did not emit partial output")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	steerReq := httptest.NewRequest(http.MethodPost, "/api/chat/sessions/sess-steer-shell/steer", strings.NewReader(`{"message":"停掉命令，直接总结"}`))
 	setTestIdentity(steerReq, "alice")

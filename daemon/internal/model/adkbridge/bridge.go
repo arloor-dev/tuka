@@ -52,18 +52,19 @@ type Bridge struct {
 	RequestTimeout time.Duration
 	// HostedTools are provider-executed tools made available on every request
 	// through this bridge. They are intentionally separate from ADK functions.
-	HostedTools         []tukemodel.HostedToolDefinition
-	ContextEstimator    *contextusage.Estimator
-	CompactionThreshold int
-	CompactionRatio     float64
-	InputLimitOverride  int64
-	FallbackInput       int64
-	Logger              *slog.Logger
-	Role                string
-	OmitOutputLimit     bool
-	ResolveLimits       func(context.Context, string) tukemodel.TokenLimits
-	Summary             *Bridge
-	Steering            *hitl.SteerBroker
+	HostedTools             []tukemodel.HostedToolDefinition
+	ContextEstimator        *contextusage.Estimator
+	CompactionThreshold     int
+	CacheSafeForkCompaction bool
+	CompactionRatio         float64
+	InputLimitOverride      int64
+	FallbackInput           int64
+	Logger                  *slog.Logger
+	Role                    string
+	OmitOutputLimit         bool
+	ResolveLimits           func(context.Context, string) tukemodel.TokenLimits
+	Summary                 *Bridge
+	Steering                *hitl.SteerBroker
 	// Observer, when set, receives one notification per completed
 	// GenerateContent call for observability. Nil disables reporting.
 	Observer CallObserver
@@ -230,12 +231,15 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 				// Only the preview contributes to the decision. The stored history
 				// and untouched request don't include these unpersisted messages.
-				compactCtx := WithHostedToolsOverride(ctx, b.HostedTools)
-				if key := promptCacheKey(ctx, canonical.Model); key != "" {
-					compactCtx = WithPromptCacheKey(compactCtx, key)
-				}
-				if ic != nil {
-					compactCtx = ic.WithContext(compactCtx)
+				compactCtx := ctx
+				if b.CacheSafeForkCompaction {
+					compactCtx = WithHostedToolsOverride(ctx, b.HostedTools)
+					if key := promptCacheKey(ctx, canonical.Model); key != "" {
+						compactCtx = WithPromptCacheKey(compactCtx, key)
+					}
+					if ic != nil {
+						compactCtx = ic.WithContext(compactCtx)
+					}
 				}
 				compactResult = compactionbridge.CompactWithHooks(compactCtx, request, budgetBefore, threshold, hooks)
 			}

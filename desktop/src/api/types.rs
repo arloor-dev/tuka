@@ -557,6 +557,8 @@ impl Default for MemorySettings {
 #[serde(rename_all = "camelCase")]
 pub struct ContextSettings {
     #[serde(default)]
+    pub cache_safe_fork_enabled: bool,
+    #[serde(default)]
     pub trigger_ratio: f64,
     #[serde(default)]
     pub event_retention_size: i32,
@@ -1170,6 +1172,7 @@ mod tests {
                 "context": {
                     "triggerRatio": 0.9,
                     "eventRetentionSize": 10,
+                    "cacheSafeForkEnabled": true,
                     "idleCompactionEnabled": true,
                     "idleCompactionMinutes": 25,
                     "idleCompactionMinTokens": 60000
@@ -1177,6 +1180,9 @@ mod tests {
             }"#,
         )
         .unwrap();
+        assert!(settings.context.cache_safe_fork_enabled);
+        let legacy: super::ContextSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.cache_safe_fork_enabled);
         assert!(settings.context.idle_compaction_enabled);
         assert_eq!(settings.context.idle_compaction_minutes, 25);
         assert_eq!(settings.context.idle_compaction_min_tokens, 60_000);

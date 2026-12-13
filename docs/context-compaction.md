@@ -1,43 +1,43 @@
-# 同上下文压缩架构设计（Cache-Safe Fork 全量重写）
+# 上下文压缩机制与配置
 
-> 状态：已实现（基于提交 `5cabe54` 后主线代码基线）
+## 1. 选择压缩机制
 
----
+默认使用传统压缩（`legacy`）。实验性 Cache-Safe Fork（`cache_safe_fork`）默认关闭。两者共用 ADK 选窗、持久化和回放流程。前台默认在估算输入达到预算的 90% 时触发，`context.triggerRatio` 可调整阈值。
 
-## 1. 背景与设计目标
+| 模式 | 前台和子代理默认尾留 | 闲时尾留 | 摘要输入与输出 |
+| --- | ---: | ---: | --- |
+| 传统压缩 | 10 条 | 前台尾留与 4 的较小值 | 独立单轮文本转录，直接返回模型的 `response.Content` |
+| Cache-Safe Fork（实验性） | 0 条 | 固定 0 条 | 原生多轮历史，生成带交接提示的 `RoleUser` 检查点 |
 
-当前 `daemon/internal/contextcompact/summarizer.go` 采用**第三方旁观者 + 尾留 10 条**的压缩模式：将待压缩的早期 `[]*session.Event` 拼装成单轮纯文本 `<recent_events>`，剥离 `Thought`、按 4000 字符截断工具字段，再以全新 Prompt 发给压缩模型。该方式存在三类固有问题：
+`context.eventRetentionSize` 为正数时覆盖两种模式的前台和子代理默认值。缺省、零或负值使用模式默认值。零尾留时 ADK 仍保护当前轮首条用户消息 `liveHead`。
 
-1. **语义失真与错误牵引**：第三方视角看不到原多轮对话结构、超长工具输出原文与多模态内容，容易丢掉项目定位、用户隐含取舍、踩坑根因，或把早期失败路径平滑化，导致恢复后轨迹拉长（Trajectory Elongation）。
-2. **前台触发压缩时 Prompt Cache 0% 命中**：在上下文达到输入预算 90%（最贵、最长）时另起炉灶，导致 100K+ Token 全价重算且首字延迟高。
-3. **尾留 10 条释放不彻底且与摘要边界耦合**：如果最后 10 条包含大文件读取或截图，压完后上下文仍高企；且摘要提示词不得不时刻规避与尾留最新进展冲突。
+在桌面端「设置 → 模型与密钥 → 上下文策略」切换「同上下文全量压缩（Cache-Safe Fork）」。保存后自动重启本地引擎，有任务运行时会先请求确认。闲时自动压缩有独立开关，可实时启停。
 
-本次架构升级参考 Claude Code 的 **Cache-Safe Fork 全量重写** 范式，核心目标如下：
+也可在 `config.json` 的 `context` 对象中设置 `"cacheSafeForkEnabled": true`，重启后生效。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先于文件和桌面设置，按 Go 的 `strconv.ParseBool` 解析。设为 `false` 可强制使用传统模式，未设置或无效时沿用文件值。日志字段 `compaction_mode` 和前台 OTel 属性 `tuka.compaction.mode` 可用于核对实际模式。
 
-1. **全量重写（默认 `EventRetentionSize = 0`）**：压缩时不再保留最后 10 条原生事件，直接将整段历史浓缩为单一高保真交接摘要，彻底释放上下文并消除前序摘要与尾留原文冲突；ADK 仍自动保护当前轮首条用户提问（`liveHead`）不被丢失，回放时将压缩检查点作为前序 `model` 上下文注入，并在末尾若落在 `model` 轮时自动补发 `user` 续跑消息，确保首轮长工具循环压缩后四家 Provider 均能无缝继续执行。
-2. **前台压缩复用热 Prompt Cache**：前台压缩保留 `SystemInstruction`、`Tools`、`HostedTools` 和 `PromptCacheKey`（及 OpenAI OAuth 的 `session_id` 路由头）。当尾留为 `0` 且选窗、可见对话与当前调用处于同一分支和隔离域时，逐字节复用完整的 `original.Contents`（含 `liveHead`），仅在末尾追加一条 `RoleUser` 压缩指令。
-3. **协议层锁死普通函数工具、保留 Hosted Tools**：
-   - 通过 `tool_choice: "none"`（OpenAI / DeepSeek / Grok / OpenAI Chat）与 `ToolConfig.FunctionCallingConfig.Mode = NONE`（Gemini）禁止调用普通函数工具，杜绝多轮工具循环且**不删除 `Tools` 声明**；
-   - **Hosted Tools 保持原样声明、不做特殊剥离或拦截**：在 OpenAI / Grok / DeepSeek 上 `tool_choice: "none"` 会顺带禁止 Hosted Tools；在 Gemini 上即使 `FunctionCallingConfig.Mode = NONE` 下偶尔触发原生 Hosted Tool（如 `GoogleSearch`），也允许其正常执行，将该偶发开销视为余量兜底，换取前缀一致与实现极简。
-4. **单一清晰路径，不做三级降级**：在 90% 阈值下直接发送原生多轮 Cache-Safe Fork 请求（为非 OAuth 通道设置合理的摘要 `MaxOutputTokens` 上限避免吃光余量），彻底移除复杂的 `renderTranscript` / `sharedCap` 多轮重试截断状态机。
+### 传统压缩怎样保留历史
 
----
+`legacy.go` 以旁观者视角将上次摘要放入 `<previous_compaction_summary>`，将本次选中的早期事件写入 `<recent_events>`。转录跳过思考内容，转义事件文本中的边界标签，以附件说明代替二进制内容。默认不对单条消息或工具字段做固定字符截断，完整保留工具输出原文；仅在总转录超过字符上限（默认 400000 字符，模型栈将其设为输入预算限制在 100000 到 600000 之间后的两倍）或实测 Token 预算时，才由 `sharedCap` 在长字段间按比例缩容（优先保留短字段与上一份摘要，最多缩容 6 轮），无法容纳时返回错误。
 
-## 2. 总体架构与数据流
+主 Agent 和子代理各有六节模板，均通过 `{conversation_history}` 插入转录，仅描述切片内的事实，避免把旧进度当成最新状态。传统请求不继承主请求的工具声明、托管工具或缓存键覆盖，Worker 也不通过 IPC 发送 `Prefix`。返回结果不加交接前缀。
+
+## 2. 实验性 Cache-Safe Fork 的数据流
+
+第 2 至 6 节描述实验性模式。它通过复用前台请求前缀提高缓存命中机会。实际命中率取决于模型、缓存有效期和选窗范围。全量重写后，原文细节能否保留取决于摘要质量。
 
 ```mermaid
 flowchart TD
     Main["主循环 / 子代理请求 req"] --> Measure["估算本次完整请求预算"]
     Measure -->|"budget < threshold"| SendMain["正常发送主请求"]
     Measure -->|"budget >= threshold"| Window["ADK TailRetention 选窗\n(自动保护 liveHead)"]
-    Window --> Build["组装单一路径同上下文压缩请求\n静态前缀 + 原生多轮 Contents + 末尾 RoleUser 压缩指令 + ToolChoice=none"]
+    Window --> Build["组装同上下文压缩请求\n静态前缀 + 原生多轮 Contents + 末尾 RoleUser 压缩指令 + ToolChoice=none"]
     Build --> CallLLM["单次 compactionLLM.GenerateContent"]
     CallLLM --> Wrap["提取纯文本摘要并包装为 RoleUser 续跑检查点"]
     Wrap --> Persist["持久化 EventCompaction 摘要\n重建主请求 Contents (摘要 + liveHead + 动态尾注)"]
     Persist --> SendMain
 ```
 
-### 2.1 前缀对齐关系（为什么能接近 100% 命中 Prompt Cache）
+### 2.1 前缀对齐关系
 
 当默认尾留为 `0`，且选窗与可见对话都属于当前调用的分支和隔离域时，前缀对齐如下。
 
@@ -47,7 +47,7 @@ flowchart TD
 
 前台 Cache-Safe Fork 压缩请求:
   [Tools + HostedTools] + [SystemInstruction] + [完整历史 original.Contents (含 liveHead)] + [RoleUser 压缩指令]
-  └────────────────────────── 与主请求逐字节一致的 100% 缓存前缀 ──────────────────────────┘
+  └────────────────────────── 可与主请求复用的前缀 ──────────────────────────┘
 ```
 
 - 不修改 `Tools` 与 `HostedTools` 声明列表与顺序；
@@ -132,7 +132,7 @@ const (
 
 ### 5.2 单一路径发送与输出预算控制
 
-- 不做三级降级、不再维护 `renderTranscript` 与 `sharedCap` 文本截断逻辑；直接基于原生多轮 `Contents` + 末尾 `RoleUser` 压缩指令单次发送。
+- 实验性模式跳过传统转录，直接基于原生多轮 `Contents` + 末尾 `RoleUser` 压缩指令单次发送。
 - 若后端支持 `SummaryLimit(ctx, 0)`，将摘要 `MaxOutputTokens` 设为 `min(8192, available/8)`（OpenAI OAuth 保持不发 `max_output_tokens`），避免输出预留反向挤占 10% 触发余量。
 - 摘要落盘时前置简短交接提示，ADK 回放时自动将其作为前序 `model` 上下文注入，若首轮长工具循环压缩后末尾落在摘要消息上，ADK `ContentsRequestProcessor` 会自动追加 `user` 续跑消息，四家 Provider 均可无缝续跑。
 
@@ -170,20 +170,15 @@ const (
 
 ---
 
-## 7. 模块边界与改动清单
+## 7. 模块边界
 
-| 层级 | 文件 | 职责边界与核心改动 |
-| --- | --- | --- |
-| **模型协议层** | `daemon/internal/model/provider.go` | 新增 `ToolChoiceMode`（`ToolChoiceAuto` / `ToolChoiceNone`）与 `Request.ToolChoice` 字段 |
-| **Provider 编码层** | `daemon/internal/model/provider/openairesponses/backend.go`<br>`daemon/internal/model/provider/openaichat/backend.go`<br>`daemon/internal/model/provider/gemini/gemini.go` | 仅当 `req.ToolChoice == ToolChoiceNone` 时映射协议层禁工具字段（OpenAI/Grok/DeepSeek/OpenAI Chat 发 `tool_choice: "none"`；Gemini 发 `FunctionCallingConfigModeNone`）；**Hosted Tools 保持原样声明** |
-| **ADK 桥接层** | `daemon/internal/model/adkbridge/bridge.go`<br>`daemon/internal/model/adkbridge/cache_guard.go` | 1. `toRequest` 读取 `request.Config.ToolConfig.FunctionCallingConfig.Mode == NONE` 映射为 `ToolChoiceNone`；<br>2. 新增 `WithHostedToolsOverride(ctx, tools)` 供 `compactionLLM.prepare()` 继承发起方 `HostedTools`；<br>3. 前台调用 `compactionbridge.CompactWithHooks` 前通过 `ic.WithContext(...)` 写入 `HostedTools` 覆盖（保持 `InvocationContext`）；<br>4. `Role == "summary"` 的压缩调用跳过 `cacheGuard` 前缀突变误报 |
-| **ADK 压缩桥接模块** | `daemon/adkcontextcompact/compaction.go`、`idle.go` | `RunnerConfig` 用占位值兼容 ADK 的零尾留校验。选窗后决定复用完整历史或从会话恢复窗口内容及签名 |
-| **压缩核心层** | `daemon/internal/contextcompact/summarizer.go` | 1. 彻底移除 `renderTranscript` / `sharedCap` / 多轮重试截断；<br>2. 实现单一路径原生多轮同上下文压缩（优先复用 `Prefix` 的 `SystemInstruction` / `Tools` / `Contents`，无 `Prefix` 时用 `eventsToContents`）；<br>3. 摘要落盘包装为 `RoleUser` 续跑检查点；<br>4. 升级 `DefaultPromptTemplate` 与 `SubagentPromptTemplate` 为 User-role 全量交接模板 |
-| **独立 Worker IPC** | `daemon/internal/agentworker/worker.go` | `summarize` RPC 传递可选 `Prefix`（`SystemInstruction`、`Tools`、`Contents`），宿主机用子会话和 Agent 身份生成 `PromptCacheKey` |
-| **模型栈与闲时装配** | `daemon/internal/harness/models.go`<br>`daemon/internal/harness/bootstrap.go`<br>`daemon/internal/contextcompact/idle_worker.go` | 默认全量重写（`0`），闲时压缩固定 `0` 尾留全量收口 |
-| **测试与文档** | `daemon/internal/model/provider/*/*_test.go`<br>`daemon/internal/model/adkbridge/compaction_test.go`<br>`daemon/internal/contextcompact/summarizer_test.go`<br>`daemon/internal/agentworker/worker_test.go`<br>`daemon/internal/harness/models_test.go`<br>`docs/architecture.md` | 补齐四家 Provider `ToolChoiceNone` 协议单测、前台 Cache-Safe Fork 前缀逐字节一致单测、`RoleUser` 续跑单测、零尾留全量重写单测、Worker IPC 透传单测，并同步更新 `docs/architecture.md` |
-
----
+| 位置 | 职责 |
+| --- | --- |
+| `daemon/internal/localsettings/store.go`、`daemon/cmd/tukad/config.go` | 保存开关、判断重启、解析环境变量并配置各 Provider |
+| `daemon/internal/harness/` | 根据模式配置主模型、子代理和闲时尾留，设置转录上限 |
+| `daemon/internal/contextcompact/` | `summarizer.go` 选择模板和模式，`legacy.go` 与 `cache_safe_fork.go` 分别构造请求并处理结果 |
+| `daemon/adkcontextcompact/`、`daemon/internal/model/adkbridge/` | 仅实验模式恢复窗口内容、附加前缀和前台缓存身份 |
+| `daemon/internal/agentworker/worker.go` | 启动时同步模式，仅实验模式在摘要 RPC 中传输前缀 |
 
 ## 8. 风险与验证策略
 
@@ -197,7 +192,9 @@ const (
 
 仓库内置离线评估命令行工具 `daemon/cmd/compact-eval`，用于基于本地真实历史会话横向对比不同模型或不同提示词的压缩效果。工具通过 SQLite `VACUUM INTO` 自动创建临时只读快照并复制临时 `openai-oauth.json`，**不会修改线上数据库或凭据**。
 
-常用命令（在 `daemon/` 目录执行）：
+评估默认使用 `--mode legacy`。实验模式接受 `--mode cache-safe-fork` 和 `--mode cache_safe_fork`。Markdown 和 JSON 报告记录规范化的模式名。`--slice-mode` 单独控制历史切片，`--subagent` 选择对应模式的子代理模板。使用 `--prompt-file` 时，传统模板必须包含 `{conversation_history}`。
+
+评估会调用选定模型，可能产生费用。实验模式从会话事件重建多轮内容，无法重现实时请求的完整缓存状态。在 `daemon/` 目录运行以下示例。
 
 ```bash
 # 1. 列出最近的会话（含事件数与压缩次数）
@@ -209,14 +206,14 @@ go run ./cmd/compact-eval --list --session <session-id>
 # 3. 复现第 1 次压缩前的完整输入切片，并发跑所有已配置模型并输出 Markdown + JSON 报告
 go run ./cmd/compact-eval \
   --session <session-id> \
-  --compaction-index 1 \
+  --mode legacy --compaction-index 1 \
   --out /tmp/compaction-report.md \
   --json /tmp/compaction-report.json
 
 # 4. 指定模型子集、自定义提示词文件（A/B 对比）或模拟轮中压缩（--max-events）
 go run ./cmd/compact-eval \
   --session <session-id> \
-  --compaction-index 2 \
+  --mode cache-safe-fork --compaction-index 2 \
   --slice-mode effective \
   --models openai,gemini,grok \
   --prompt-file /tmp/custom-prompt.txt

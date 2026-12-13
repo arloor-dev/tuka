@@ -62,6 +62,14 @@ func PrefixFromContext(ctx context.Context) (Prefix, bool) {
 	return p, ok
 }
 
+func usesCacheSafeFork(s compaction.Summarizer) bool {
+	aware, ok := s.(interface{ UsesCacheSafeFork() bool })
+	return !ok || aware.UsesCacheSafeFork()
+}
+
+func (s zeroRetentionSummarizer) UsesCacheSafeFork() bool { return usesCacheSafeFork(s.Summarizer) }
+func (s tracedSummarizer) UsesCacheSafeFork() bool        { return usesCacheSafeFork(s.Summarizer) }
+
 type zeroRetentionSummarizer struct {
 	compaction.Summarizer
 }
@@ -141,7 +149,7 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 		forced.Summarizer = wrapped.Summarizer
 	}
 	var prefix Prefix
-	if req.Config != nil {
+	if usesCacheSafeFork(forced.Summarizer) && req.Config != nil {
 		prefix.SystemInstruction = req.Config.SystemInstruction
 		prefix.Tools = req.Config.Tools
 	}
@@ -293,15 +301,20 @@ func (s tracedSummarizer) SummarizeEvents(ctx context.Context, events []*session
 		}
 		span.SetAttributes(attribute.String("gen_ai.compaction.summarizer_type", typ.Name()))
 	}
-	prefix := s.prefix
-	if s.retention == 0 && len(s.original) > 0 && windowMatchesInvocation(s.invocation, events) {
-		// Reuse the verbatim prompt, including the live head, only when the
-		// summary and every visible content event share the invocation's scope.
-		prefix.Contents = s.original
-	} else {
-		prefix.Contents = resolveWindowContents(s.invocation.Session(), events)
+	mode := "legacy"
+	if s.UsesCacheSafeFork() {
+		mode = "cache_safe_fork"
+		prefix := s.prefix
+		if s.retention == 0 && len(s.original) > 0 && windowMatchesInvocation(s.invocation, events) {
+			// Reuse the verbatim prompt, including the live head, only when the
+			// summary and every visible content event share the invocation's scope.
+			prefix.Contents = s.original
+		} else {
+			prefix.Contents = resolveWindowContents(s.invocation.Session(), events)
+		}
+		ctx = s.invocation.WithContext(WithPrefix(ctx, prefix))
 	}
-	ctx = s.invocation.WithContext(WithPrefix(ctx, prefix))
+	span.SetAttributes(attribute.String("tuka.compaction.mode", mode))
 	res, err := s.Summarizer.SummarizeEvents(ctx, events)
 	if err != nil && s.onError != nil {
 		s.onError(err)

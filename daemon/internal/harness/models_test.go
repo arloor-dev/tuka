@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
@@ -363,7 +364,7 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 		}
 		want := 300
 		for _, part := range req.Contents[0].Parts {
-			if part != nil && strings.Contains(part.Text, "Context Compaction Request") {
+			if part != nil && strings.Contains(part.Text, "<recent_events>") {
 				want = 480
 				break
 			}
@@ -394,5 +395,29 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 	})
 	if err != nil || result.Content == nil {
 		t.Fatalf("compaction result = %+v, err = %v", result, err)
+	}
+}
+
+func TestCompactionModeStack(t *testing.T) {
+	seven := 7
+	for _, tt := range []struct {
+		mode     contextcompact.Mode
+		override *int
+		want     int
+	}{
+		{"", nil, 10}, {contextcompact.ModeLegacy, new(int), 10}, {contextcompact.ModeCacheSafeFork, nil, 0}, {contextcompact.ModeCacheSafeFork, &seven, 7},
+	} {
+		cfg := ModelConfig{Provider: ProviderOpenAI, Model: "fixture", APIKey: "fixture", EnableLocalCompaction: true, MaxInputTokens: 200000, CompactionMode: tt.mode, EventRetentionSize: tt.override}
+		stack, err := buildModelStack(t.Context(), cfg, http.DefaultClient, nil, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		fork := tt.mode == contextcompact.ModeCacheSafeFork
+		if stack.LLM.CacheSafeForkCompaction != fork || stack.SubagentLLM.CacheSafeForkCompaction != fork ||
+			stack.Compaction.EventRetentionSize != tt.want || stack.SubagentCompaction.EventRetentionSize != tt.want ||
+			stack.Compaction.Summarizer.(*contextcompact.Summarizer).UsesCacheSafeFork() != fork ||
+			stack.SubagentCompaction.Summarizer.(*contextcompact.Summarizer).UsesCacheSafeFork() != fork {
+			t.Errorf("mode %q: main=%+v subagent=%+v", tt.mode, stack.Compaction, stack.SubagentCompaction)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/harness"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
@@ -59,9 +60,17 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 	if triggerRatio <= 0 || triggerRatio > 0.95 {
 		triggerRatio = 0 // Let the compaction mode choose its own default.
 	}
-	retention := fileCfg.Context.EventRetentionSize
-	if retention < 0 {
-		retention = 0
+	fork := fileCfg.Context.CacheSafeForkEnabled
+	if parsed, err := strconv.ParseBool(strings.TrimSpace(getenv("TUKA_COMPACTION_CACHE_SAFE_FORK"))); err == nil {
+		fork = parsed
+	}
+	compactionMode := contextcompact.ModeLegacy
+	if fork {
+		compactionMode = contextcompact.ModeCacheSafeFork
+	}
+	var retentionOverride *int
+	if retention := fileCfg.Context.EventRetentionSize; retention > 0 {
+		retentionOverride = &retention
 	}
 
 	headless := opts.Headless
@@ -121,7 +130,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			MaxInputTokens:        maxInput,
 			InputLimitOverride:    fileCfg.DeepSeek.MaxInputTokens,
 			TriggerRatio:          triggerRatio,
-			EventRetentionSize:    &retention,
+			CompactionMode:        compactionMode,
+			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 		}
@@ -161,7 +171,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			MaxInputTokens:         maxInput,
 			InputLimitOverride:     fileCfg.OpenAI.MaxInputTokens,
 			TriggerRatio:           triggerRatio,
-			EventRetentionSize:     &retention,
+			CompactionMode:         compactionMode,
+			EventRetentionSize:     retentionOverride,
 			EnableLocalCompaction:  true,
 			Thinking:               tukemodel.ThinkingRequest{Level: oaThinking, PreserveItems: true, Summary: true},
 			HostedTools:            []tukemodel.HostedToolDefinition{{Type: tukemodel.HostedToolWebSearch}},
@@ -182,7 +193,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			MaxInputTokens:        maxInput,
 			InputLimitOverride:    fileCfg.Grok.MaxInputTokens,
 			TriggerRatio:          triggerRatio,
-			EventRetentionSize:    &retention,
+			CompactionMode:        compactionMode,
+			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.Grok.MainThinking(), PreserveItems: true, Summary: true},
 			HostedTools: []tukemodel.HostedToolDefinition{
@@ -211,7 +223,8 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			MaxInputTokens:        maxInput,
 			InputLimitOverride:    gmConfig.MaxInputTokens,
 			TriggerRatio:          triggerRatio,
-			EventRetentionSize:    &retention,
+			CompactionMode:        compactionMode,
+			EventRetentionSize:    retentionOverride,
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: gmConfig.MainThinking(), PreserveItems: true, Summary: true},
 			WebSearchModel:        harness.ProviderGemini,

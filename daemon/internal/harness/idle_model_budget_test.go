@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
@@ -35,15 +36,16 @@ func (f idleModelTransport) RoundTrip(req *http.Request) (*http.Response, error)
 
 func TestIdleCompactionUsesSwitchedModelAndSharedCatalog(t *testing.T) {
 	for _, tt := range []struct {
+		mode            contextcompact.Mode
 		retention, want int
-	}{{0, 0}, {2, 0}, {10, 0}} {
-		t.Run(fmt.Sprintf("retention_%d", tt.retention), func(t *testing.T) {
-			testIdleCompactionWithRetention(t, tt.retention, tt.want)
+	}{{contextcompact.ModeLegacy, 0, 4}, {contextcompact.ModeLegacy, 2, 2}, {contextcompact.ModeLegacy, 10, 4}, {contextcompact.ModeCacheSafeFork, 0, 0}, {contextcompact.ModeCacheSafeFork, 10, 0}} {
+		t.Run(fmt.Sprintf("%s_retention_%d", tt.mode, tt.retention), func(t *testing.T) {
+			testIdleCompactionWithRetention(t, tt.mode, tt.retention, tt.want)
 		})
 	}
 }
 
-func testIdleCompactionWithRetention(t *testing.T, retention, wantRetained int) {
+func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, retention, wantRetained int) {
 	t.Helper()
 	ctx := t.Context()
 	var catalogCalls, summaryCalls, chatCalls atomic.Int32
@@ -136,7 +138,7 @@ func testIdleCompactionWithRetention(t *testing.T, retention, wantRetained int) 
 		Models: []ModelConfig{{
 			Provider: ProviderOpenAI, Model: "gpt-large", BaseURL: upstream + "/v1", APIKey: "fixture",
 			MaxInputTokens: 100000, MaxOutputTokens: 2000, EnableLocalCompaction: true,
-			EventRetentionSize: &retention,
+			CompactionMode: mode, EventRetentionSize: &retention,
 		}},
 		IdleCompaction: IdleCompactionConfig{Enabled: true, IdleAfter: 20 * time.Minute, MinTokens: 50000},
 		HTTP:           HTTPConfig{InternalAPIKey: token, DefaultUserID: "local", DefaultModel: ProviderOpenAI},

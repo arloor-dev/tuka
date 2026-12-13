@@ -725,6 +725,10 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 		modelRuntimes[provider] = modelRuntime
 		if stack.Compaction != nil && stack.Compaction.Summarizer != nil && stack.LLM != nil {
+			idleRetention := min(stack.Compaction.EventRetentionSize, contextcompact.MaxIdleEventRetentionSize)
+			if stack.LLM.CacheSafeForkCompaction {
+				idleRetention = 0
+			}
 			toolDecls := buildIdleToolDeclarations(append(providerTools, workTools...))
 			idleTargets[provider] = func(ctx context.Context, sess session.Session) contextcompact.IdleModelTarget {
 				choice := api.SessionChatModel(sess)
@@ -740,7 +744,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 					},
 					Summarizer:         stack.Compaction.Summarizer,
 					HardThreshold:      stack.LLM.CompactionThresholdFor(limits, int64(stack.MaxOutputTokens)),
-					EventRetentionSize: contextcompact.DefaultIdleEventRetentionSize,
+					EventRetentionSize: idleRetention,
 					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
 						if choice.ID != "" {
 							estCtx = stack.LLM.WithTurnModel(estCtx, modelName, choice.ThinkingLevel)

@@ -15,14 +15,14 @@ import (
 )
 
 const (
-	DefaultIdleScanInterval       = 30 * time.Second
-	DefaultIdleEventRetentionSize = 0
-	DefaultIdleMinTokens          = 85_000
-	idleCandidatePageSize         = 32
-	maxIdleCandidatesPerRun       = 256
-	maxIdleCompactionsPerRun      = 8
-	maxObservedOverheadTokens     = 32_000
-	maxTrackedIdleAttempts        = 2048
+	DefaultIdleScanInterval   = 30 * time.Second
+	MaxIdleEventRetentionSize = 4
+	DefaultIdleMinTokens      = 85_000
+	idleCandidatePageSize     = 32
+	maxIdleCandidatesPerRun   = 256
+	maxIdleCompactionsPerRun  = 8
+	maxObservedOverheadTokens = 32_000
+	maxTrackedIdleAttempts    = 2048
 )
 
 // IdleSessionCandidate describes one candidate session returned by the catalog.
@@ -336,7 +336,7 @@ func (w *IdleWorker) processCandidate(
 		return false
 	}
 	if target.EventRetentionSize < 0 {
-		target.EventRetentionSize = DefaultIdleEventRetentionSize
+		target.EventRetentionSize = MaxIdleEventRetentionSize
 	}
 
 	effectiveBefore := compactionbridge.EffectiveEvents(sess)
