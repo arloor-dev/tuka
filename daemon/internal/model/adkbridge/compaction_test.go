@@ -466,6 +466,94 @@ func TestCatalogBudgetRestrictsWireOutputWithoutShrinkingInputWindow(t *testing.
 	}
 }
 
+func TestFirstTurnFullRewriteResumesAfterToolWithoutSuffix(t *testing.T) {
+	const (
+		task    = "inspect the fixture"
+		payload = "large tool result "
+		handoff = "fixture inspected"
+	)
+	backend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventToolCallEnd, ToolCall: &tukemodel.ToolCall{ID: "read-1", Name: "read_fixture", Arguments: []byte(`{}`)}},
+		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "tool_call"}},
+	}}
+	read, err := functiontool.New(functiontool.Config{Name: "read_fixture", Description: "Read the fixture"}, func(agent.Context, struct{}) (map[string]any, error) {
+		backend.events = []tukemodel.StreamEvent{
+			{Type: tukemodel.EventTextStart},
+			{Type: tukemodel.EventTextDelta, Delta: "done"},
+			{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+		}
+		return map[string]any{"content": strings.Repeat(payload, 2000)}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summaryBackend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: handoff},
+		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	}}
+	summary := &Bridge{Backend: summaryBackend, DefaultModel: "fixture-model", Role: "summary"}
+	summarizer, err := contextcompact.NewSummarizer(contextcompact.Config{Mode: contextcompact.ModeCacheSafeFork, Model: summary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := &Bridge{
+		Backend: backend, DefaultModel: "fixture-model", Summary: summary, CacheSafeForkCompaction: true,
+		ContextEstimator: &contextusage.Estimator{}, CompactionThreshold: 1200,
+	}
+	root, err := llmagent.New(llmagent.Config{Name: "main", Model: main, Tools: []tool.Tool{read}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{
+		AppName: "testapp", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true,
+		Compaction: compactionbridge.RunnerConfig(&compaction.Config{
+			TokenThreshold: main.CompactionThreshold, EventRetentionSize: 0, Summarizer: summarizer,
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range run.Run(t.Context(), "user", "session", genai.NewContentFromText(task, genai.RoleUser), agent.RunConfig{MaxLLMCalls: 2}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(backend.requests) != 2 || len(summaryBackend.requests) != 1 {
+		t.Fatalf("main calls=%d, summary calls=%d; want 2 and 1", len(backend.requests), len(summaryBackend.requests))
+	}
+	if !slices.ContainsFunc(summaryBackend.request.Messages, func(m tukemodel.Message) bool {
+		return m.Role == "tool" && strings.Contains(m.Content, payload)
+	}) {
+		t.Fatal("summary request did not include the tool result")
+	}
+
+	// On turn one the live user instruction precedes the summary. With no
+	// request-only suffix, ADK alone must supply the final user turn.
+	var messages []tukemodel.Message
+	var roles []string
+	var text strings.Builder
+	for _, m := range backend.requests[1].Messages {
+		if m.Role == "system" {
+			continue
+		}
+		if len(m.ToolCalls) != 0 || strings.Contains(m.Content, payload) {
+			t.Fatal("compacted tool exchange leaked into the resumed request")
+		}
+		messages = append(messages, m)
+		roles = append(roles, m.Role)
+		text.WriteString(m.Content)
+	}
+	if !slices.Equal(roles, []string{"user", "assistant", "user"}) {
+		t.Fatalf("resumed roles = %v, want [user assistant user]", roles)
+	}
+	if messages[0].Content != task || strings.Count(text.String(), task) != 1 ||
+		!strings.Contains(messages[1].Content, handoff) || strings.Count(text.String(), handoff) != 1 ||
+		strings.TrimSpace(messages[2].Content) == "" {
+		t.Fatal("expected one original instruction, one summary and a non-empty continuation")
+	}
+}
+
 func TestFullRewriteCacheSafeForkMatchesMainPrefixAndHostedTools(t *testing.T) {
 	for _, mode := range []contextcompact.Mode{contextcompact.ModeLegacy, contextcompact.ModeCacheSafeFork} {
 		t.Run(string(mode), func(t *testing.T) {

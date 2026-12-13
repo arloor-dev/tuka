@@ -98,9 +98,9 @@ func (s *Summarizer) summarizeCacheSafeFork(ctx context.Context, events []*sessi
 		}
 		if parts := proseParts(response.Content); hasProse(parts) {
 			summary := strings.TrimSpace(strings.Join(parts, "\n"))
-			// Persist as a RoleUser continuation checkpoint so full-rewrite
-			// compaction mid-turn (even during turn 1) ends on a user turn and
-			// seamlessly resumes across OpenAI, Gemini, DeepSeek, and Grok.
+			// RoleUser applies only to the summarizer result. ADK v2.8 stores
+			// the summary as RoleModel. If replay ends on that summary,
+			// ContentsRequestProcessor appends a synthetic user turn.
 			result.Content = genai.NewContentFromText(continuationHeader+summary, genai.RoleUser)
 			return result, nil
 		}

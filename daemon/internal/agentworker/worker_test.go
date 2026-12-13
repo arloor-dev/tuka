@@ -136,6 +136,9 @@ func TestWorkerCompaction(t *testing.T) {
 			}
 			llm := &workerTestModel{twoSteps: true}
 			var notifications []CompactionEvent
+			// Retention 2 keeps the last tool call and response. The callback
+			// below also appends a user note after compaction, so this fixture
+			// cannot detect a missing user continuation after a full rewrite.
 			opts := &CompactionOptions{
 				Config: &compaction.Config{TokenThreshold: 100, EventRetentionSize: 2, Summarizer: compactionTestSummarizer{order: &order, fail: tc.fail}},
 				Estimate: func(_ context.Context, req *model.LLMRequest) (int, error) {
