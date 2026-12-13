@@ -956,7 +956,7 @@ func (p *Plugin) persistGeneratedTitle(ctx context.Context, userID, sessionID, e
 	persistContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	for attempt := 0; attempt < feishuTitlePersistMaxAttempts; attempt++ {
-		stored, err := p.cfg.Sessions.Get(persistContext, &session.GetRequest{
+		stored, err := p.cfg.Sessions.Get(sessioncatalog.WithReadSource(persistContext, "title"), &session.GetRequest{NumRecentEvents: 1,
 			AppName: p.cfg.AppName, UserID: userID, SessionID: sessionID,
 		})
 		if err != nil {

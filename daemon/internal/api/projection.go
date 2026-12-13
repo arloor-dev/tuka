@@ -121,25 +121,48 @@ func (s *Server) projector() *projector {
 	}
 }
 
-func (p *projector) lookupMediaDimensions(ref string) (int, int) {
-	if p == nil || p.media == nil || strings.TrimSpace(ref) == "" {
-		return 0, 0
+func (p *projector) preloadMedia(ctx context.Context, history session.Events) {
+	if p.media == nil {
+		return
 	}
-	if p.mediaDims != nil {
-		if dims, ok := p.mediaDims[ref]; ok {
-			return dims[0], dims[1]
+	for ev := range history.All() {
+		if ev == nil || ev.Content == nil || isInternalEvent(ev) {
+			continue
+		}
+		for _, part := range ev.Content.Parts {
+			if part == nil || part.FileData == nil || !strings.HasPrefix(part.FileData.MIMEType, "image/") {
+				continue
+			}
+			if id, ok := localmedia.ParseReference(part.FileData.FileURI); ok {
+				if p.mediaDims == nil {
+					p.mediaDims = make(map[string][2]int)
+				}
+				p.mediaDims[id] = [2]int{}
+			}
 		}
 	}
-	w, h, ok := p.media.Dimensions(context.Background(), ref)
+	if len(p.mediaDims) > 0 {
+		p.media.LookupDimensions(ctx, p.mediaDims)
+	}
+}
+
+func (p *projector) lookupMediaDimensions(ref string) (int, int) {
+	if p == nil || p.media == nil {
+		return 0, 0
+	}
+	id, ok := localmedia.ParseReference(ref)
+	if !ok {
+		return 0, 0
+	}
+	if dims, ok := p.mediaDims[id]; ok {
+		return dims[0], dims[1]
+	}
+	w, h, _ := p.media.Dimensions(context.Background(), id)
 	if p.mediaDims == nil {
 		p.mediaDims = make(map[string][2]int)
 	}
-	if ok {
-		p.mediaDims[ref] = [2]int{w, h}
-		return w, h
-	}
-	p.mediaDims[ref] = [2]int{0, 0}
-	return 0, 0
+	p.mediaDims[id] = [2]int{w, h}
+	return w, h
 }
 
 func isCompactionEvent(event *session.Event) bool {
@@ -719,23 +742,32 @@ func (item citationMarkdownItem) markdown() string {
 	return fmt.Sprintf("[来源 %d](<%s> \"%s\")", item.number, item.url, title)
 }
 
-func sessionSummary(value session.Session) SessionSummary {
+func sessionTitle(value session.Session) string {
 	title := "新对话"
 	if stateTitle, err := value.State().Get(sessionTitleKey); err == nil {
 		if text, ok := stateTitle.(string); ok && strings.TrimSpace(text) != "" {
 			title = strings.TrimSpace(text)
 		}
 	}
+	return title
+}
+
+func sessionSummary(value session.Session) SessionSummary {
+	return summarizeEvents(value, value.Events())
+}
+
+func summarizeEvents(value session.Session, events session.Events) SessionSummary {
+	title := sessionTitle(value)
 	preview := ""
 	eventCount := 0
-	for event := range value.Events().All() {
+	for event := range events.All() {
 		if !isInternalEvent(event) && !isCompactionEvent(event) {
 			eventCount++
 		}
 	}
 	model := sessionStateModel(value)
-	for index := value.Events().Len() - 1; index >= 0 && preview == ""; index-- {
-		event := value.Events().At(index)
+	for index := events.Len() - 1; index >= 0 && preview == ""; index-- {
+		event := events.At(index)
 		if event == nil || event.Content == nil || event.Author != "user" {
 			continue
 		}
@@ -755,16 +787,10 @@ func sessionSummary(value session.Session) SessionSummary {
 }
 
 func sessionListItem(value session.Session) SessionListItem {
-	title := "新对话"
-	if stateTitle, err := value.State().Get(sessionTitleKey); err == nil {
-		if text, ok := stateTitle.(string); ok && strings.TrimSpace(text) != "" {
-			title = strings.TrimSpace(text)
-		}
-	}
 	return SessionListItem{
 		ProjectID: workspace.SessionProject(value.State()),
 		ID:        value.ID(),
-		Title:     title,
+		Title:     sessionTitle(value),
 		Source:    sessionStateSource(value),
 		Model:     sessionStateModel(value),
 		UpdatedAt: formatSessionActivityTime(sessionActivityTime(value)),

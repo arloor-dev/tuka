@@ -312,7 +312,7 @@ func (w *IdleWorker) processCandidate(
 		return false
 	}
 
-	resp, err := w.cfg.Sessions.Get(ctx, &session.GetRequest{
+	resp, err := w.cfg.Sessions.Get(sessioncatalog.WithReadSource(ctx, "idle"), &session.GetRequest{
 		AppName:   w.cfg.AppName,
 		UserID:    cand.UserID,
 		SessionID: cand.SessionID,

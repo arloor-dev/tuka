@@ -142,6 +142,23 @@ func TestPinnedFilteringPaginationAndExplicitUnread(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("pinned=%v: got %v, want %v", pinned, got, want)
 		}
+		query.After = nil
+		// Use the actual oldest item as boundary; a reverse page returns the newest.
+		oldest, err := store.List(ctx, Query{AppName: "app", UserID: "me", Limit: 2, Navigation: query.Navigation})
+		if err != nil || len(oldest.Items) != 2 {
+			t.Fatal(err)
+		}
+		last := oldest.Items[1]
+		query.Before = &Cursor{Pinned: pinned, ID: last.ID, UpdatedAt: last.UpdatedAt}
+		page, err := store.List(ctx, query)
+		if err != nil || len(page.Items) != 1 || page.Items[0].ID != want[0] {
+			t.Fatalf("reverse: %+v %v", page, err)
+		}
+		query.Before.Pinned = !pinned
+		page, err = store.List(ctx, query)
+		if err != nil || page.HasMore != pinned || (len(page.Items) > 0) != pinned {
+			t.Fatalf("cross partition: %+v %v", page, err)
+		}
 	}
 
 	readAt := base.Add(4 * time.Minute)
@@ -587,5 +604,48 @@ func TestListIdleCandidatesFiltersWindowArchiveScheduleAndEmpty(t *testing.T) {
 	}
 	if page, err := store.ListIdleCandidates(ctx, "tuka", minAt, maxAt, after, 1); err != nil || len(page) != 0 {
 		t.Fatalf("page after the last candidate = %+v, %v", page, err)
+	}
+}
+
+func TestCatalogProductionQueryPlans(t *testing.T) {
+	db, err := sql.Open(sqlite.DriverName, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE sessions(app_name TEXT,user_id TEXT,id TEXT,state TEXT,update_time TIMESTAMP,PRIMARY KEY(app_name,user_id,id));CREATE TABLE events(app_name TEXT,user_id TEXT,session_id TEXT,timestamp TIMESTAMP,id TEXT);CREATE INDEX idx_events_session_lookup_v1 ON events(app_name,user_id,session_id,timestamp DESC,id DESC)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Migrate(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range []string{ActivityIndexName, IdleIndexName} {
+		pinned := false
+		q, args := pageSQL(Query{AppName: "a", UserID: "u", Limit: 20, Navigation: &NavigationFilter{Pinned: &pinned}})
+		if index == IdleIndexName {
+			q, args = idleSQL("a", time.Unix(1, 0), time.Unix(2, 0), nil, 32)
+		}
+		rows, err := db.Query("EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err = rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if err = rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		t.Log(plan)
+		if !strings.Contains(plan, index) || strings.Contains(plan, "TEMP B-TREE FOR ORDER BY") {
+			t.Fatalf("%s: %s", index, plan)
+		}
 	}
 }

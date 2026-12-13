@@ -21,6 +21,9 @@ const ActivityTimeStateKey = "_tukeActivityAtUnixMilli"
 // expression or column order changes.
 const ActivityIndexName = "idx_sessions_catalog_activity_v1"
 
+// IdleIndexName orders idle candidates across all users of one app.
+const IdleIndexName = "idx_sessions_idle_activity_v1"
+
 const activityTimeExpression = `COALESCE(
 	CAST(json_extract(state, '$.` + ActivityTimeStateKey + `') AS INTEGER),
 	CAST(strftime('%s', update_time) AS INTEGER) * 1000 + CAST(substr(strftime('%f', update_time), 4, 3) AS INTEGER)
@@ -98,14 +101,22 @@ type IdleCursor struct {
 // Store implements the product-level pagination missing from ADK's generic
 // SessionService. Desktop navigation flags are independent of chat history.
 type Store struct {
-	db *sql.DB
+	reader *sql.DB
+	db     *sql.DB
 }
 
 func New(db *sql.DB) (*Store, error) {
+	return NewWithReader(db, db)
+}
+
+func NewWithReader(db, reader *sql.DB) (*Store, error) {
+	if reader == nil {
+		return nil, fmt.Errorf("reader is required")
+	}
 	if db == nil {
 		return nil, fmt.Errorf("session catalog database is required")
 	}
-	return &Store{db: db}, nil
+	return &Store{reader: reader, db: db}, nil
 }
 
 // Migrate installs product-owned schema additions after ADK/GORM has migrated
@@ -120,6 +131,9 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		ON sessions (app_name, user_id, ` + activityTimeExpression + ` DESC, id DESC)`
 	if _, err := db.ExecContext(ctx, statement); err != nil {
 		return fmt.Errorf("create session activity index: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+IdleIndexName+` ON sessions (app_name, `+activityTimeExpression+` DESC, user_id DESC, id DESC)`); err != nil {
+		return fmt.Errorf("create idle activity index: %w", err)
 	}
 	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_navigation (
         app_name TEXT NOT NULL, user_id TEXT NOT NULL, id TEXT NOT NULL,
@@ -188,73 +202,8 @@ func (s *Store) List(ctx context.Context, query Query) (Page, error) {
 		return Page{}, fmt.Errorf("after and before cursors are mutually exclusive")
 	}
 
-	const titleExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(state, '$.title') AS TEXT)), ''), '` + defaultTitle + `')`
-	const projectExpression = `COALESCE(CAST(json_extract(state, '$.projectId') AS TEXT), '')`
-	const modelExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(state, '$.modelProvider') AS TEXT)), ''), '')`
-	const sourceExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(state, '$.source') AS TEXT)), ''), '')`
-	flags, join := `0 AS pinned, 0 AS archived, 0 AS read_ms`, ""
-	if query.Navigation != nil {
-		flags = `COALESCE(n.pinned,0) AS pinned, COALESCE(n.archived,0) AS archived, COALESCE(n.read_ms,0) AS read_ms`
-		join = ` LEFT JOIN session_navigation n USING (app_name,user_id,id)`
-	}
-	statement := `WITH candidates AS (
-        SELECT id, ` + projectExpression + ` AS project_id, ` + activityTimeExpression + ` AS activity_time, ` + titleExpression + ` AS title, ` + modelExpression + ` AS model, ` + sourceExpression + ` AS source, ` + flags + `
-        FROM sessions` + join + ` WHERE app_name = ? AND user_id = ?`
-	args := []any{query.AppName, query.UserID}
-	if query.FilterProject {
-		statement += ` AND ` + projectExpression + ` = ?`
-		args = append(args, query.ProjectID)
-	}
-	source := strings.TrimSpace(query.Source)
-	if source != "" {
-		statement += ` AND ` + sourceExpression + ` = ?`
-		args = append(args, source)
-	}
-	if !query.IncludeEmptyFeishu {
-		statement += `
-				AND (` + sourceExpression + ` <> 'feishu' OR EXISTS (
-					SELECT 1 FROM events
-					WHERE events.app_name = sessions.app_name
-						AND events.user_id = sessions.user_id
-						AND events.session_id = sessions.id
-				))`
-	}
-	statement += `) SELECT id,title,model,source,activity_time,project_id,pinned,archived,(activity_time > read_ms)
-        FROM candidates WHERE (? = '' OR instr(lower(title),lower(?)) > 0)`
-	title := strings.TrimSpace(query.Title)
-	args = append(args, title, title)
-	if nav := query.Navigation; nav != nil {
-		statement += ` AND archived = ?`
-		args = append(args, nav.Archived)
-		if nav.UnreadOnly {
-			statement += ` AND activity_time > read_ms`
-		}
-		if nav.Pinned != nil {
-			statement += ` AND pinned = ?`
-			args = append(args, *nav.Pinned)
-		}
-	}
-	cursor, cmp, order := query.After, "<", " DESC"
-	if query.Before != nil {
-		cursor, cmp, order = query.Before, ">", " ASC"
-	}
-	if cursor != nil {
-		if query.Navigation != nil {
-			statement += ` AND (pinned,activity_time,id) ` + cmp + ` (?,?,?)`
-			args = append(args, cursor.Pinned)
-		} else {
-			statement += ` AND (activity_time,id) ` + cmp + ` (?,?)`
-		}
-		args = append(args, cursor.UpdatedAt.UnixMilli(), cursor.ID)
-	}
-	statement += ` ORDER BY `
-	if query.Navigation != nil {
-		statement += `pinned` + order + `,`
-	}
-	statement += `activity_time` + order + `,id` + order + ` LIMIT ?`
-	args = append(args, query.Limit+1)
-
-	rows, err := s.db.QueryContext(ctx, statement, args...)
+	statement, args := pageSQL(query)
+	rows, err := s.reader.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return Page{}, fmt.Errorf("query session page: %w", err)
 	}
@@ -299,33 +248,8 @@ func (s *Store) ListIdleCandidates(ctx context.Context, appName string, minActiv
 	if maxActivityAt.Before(minActivityAt) {
 		return nil, nil
 	}
-	const modelExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(s.state, '$.modelProvider') AS TEXT)), ''), '')`
-	const sourceExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(s.state, '$.source') AS TEXT)), ''), '')`
-	const sessionActivityExpr = `COALESCE(
-		CAST(json_extract(s.state, '$.` + ActivityTimeStateKey + `') AS INTEGER),
-		CAST(strftime('%s', s.update_time) AS INTEGER) * 1000 + CAST(substr(strftime('%f', s.update_time), 4, 3) AS INTEGER)
-	)`
-	statement := `SELECT s.user_id, s.id, ` + modelExpression + ` AS model, ` + sourceExpression + ` AS source, ` + sessionActivityExpr + ` AS activity_time
-		FROM sessions s
-		LEFT JOIN session_navigation n ON n.app_name = s.app_name AND n.user_id = s.user_id AND n.id = s.id
-		WHERE s.app_name = ?
-			AND COALESCE(n.archived, 0) = 0
-			AND ` + sourceExpression + ` <> 'schedule'
-			AND ` + sessionActivityExpr + ` >= ?
-			AND ` + sessionActivityExpr + ` <= ?
-			AND EXISTS (
-				SELECT 1 FROM events e
-				WHERE e.app_name = s.app_name
-					AND e.user_id = s.user_id
-					AND e.session_id = s.id
-			)`
-	args := []any{appName, minActivityAt.UnixMilli(), maxActivityAt.UnixMilli()}
-	if after != nil {
-		statement += ` AND (` + sessionActivityExpr + `, s.user_id, s.id) < (?, ?, ?)`
-		args = append(args, after.ActivityAt.UnixMilli(), after.UserID, after.SessionID)
-	}
-	statement += ` ORDER BY activity_time DESC, s.user_id DESC, s.id DESC LIMIT ?`
-	rows, err := s.db.QueryContext(ctx, statement, append(args, limit)...)
+	statement, args := idleSQL(appName, minActivityAt, maxActivityAt, after, limit)
+	rows, err := s.reader.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query idle compaction candidates: %w", err)
 	}
@@ -344,4 +268,106 @@ func (s *Store) ListIdleCandidates(ctx context.Context, appName string, minActiv
 		return nil, fmt.Errorf("iterate idle compaction candidates: %w", err)
 	}
 	return candidates, nil
+}
+
+func pageSQL(query Query) (string, []any) {
+	const titleExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(state, '$.title') AS TEXT)), ''), '` + defaultTitle + `')`
+	const projectExpression = `COALESCE(CAST(json_extract(state, '$.projectId') AS TEXT), '')`
+	const modelExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(state, '$.modelProvider') AS TEXT)), ''), '')`
+	const sourceExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(state, '$.source') AS TEXT)), ''), '')`
+	flags, from := `0 AS pinned, 0 AS archived, 0 AS read_ms`, "sessions"
+	if query.Navigation != nil {
+		flags = `COALESCE(n.pinned,0) AS pinned, COALESCE(n.archived,0) AS archived, COALESCE(n.read_ms,0) AS read_ms`
+		from = `sessions LEFT JOIN session_navigation n USING (app_name,user_id,id)`
+		if pinned := query.Navigation.Pinned; pinned != nil && *pinned {
+			// CROSS JOIN with USING fixes SQLite's loop order for sparse pins:
+			// filter navigation rows before probing sessions by primary key.
+			from = `session_navigation n CROSS JOIN sessions USING (app_name,user_id,id)`
+		}
+	}
+	statement := `WITH candidates AS (
+        SELECT id, ` + projectExpression + ` AS project_id, ` + activityTimeExpression + ` AS activity_time, ` + titleExpression + ` AS title, ` + modelExpression + ` AS model, ` + sourceExpression + ` AS source, ` + flags + `
+        FROM ` + from + ` WHERE app_name = ? AND user_id = ?`
+	args := []any{query.AppName, query.UserID}
+	if query.FilterProject {
+		statement += ` AND ` + projectExpression + ` = ?`
+		args = append(args, query.ProjectID)
+	}
+	source := strings.TrimSpace(query.Source)
+	if source != "" {
+		statement += ` AND ` + sourceExpression + ` = ?`
+		args = append(args, source)
+	}
+	if !query.IncludeEmptyFeishu {
+		statement += `
+				AND (` + sourceExpression + ` <> 'feishu' OR EXISTS (
+					SELECT 1 FROM events
+					WHERE events.app_name = sessions.app_name
+						AND events.user_id = sessions.user_id
+						AND events.session_id = sessions.id
+				))`
+	}
+	statement += `) SELECT id,title,model,source,activity_time,project_id,pinned,archived,(activity_time > read_ms)
+        FROM candidates WHERE (? = '' OR instr(lower(title),lower(?)) > 0)`
+	title := strings.TrimSpace(query.Title)
+	args = append(args, title, title)
+	if nav := query.Navigation; nav != nil {
+		statement += ` AND archived = ?`
+		args = append(args, nav.Archived)
+		if nav.UnreadOnly {
+			statement += ` AND activity_time > read_ms`
+		}
+		if nav.Pinned != nil {
+			statement += ` AND pinned = ?`
+			args = append(args, *nav.Pinned)
+		}
+	}
+	cursor, cmp, order := query.After, "<", " DESC"
+	if query.Before != nil {
+		cursor, cmp, order = query.Before, ">", " ASC"
+	}
+	if cursor != nil {
+		if nav := query.Navigation; nav != nil && (nav.Pinned == nil || cursor.Pinned != *nav.Pinned) {
+			statement += ` AND (pinned,activity_time,id) ` + cmp + ` (?,?,?)`
+			args = append(args, cursor.Pinned)
+		} else {
+			statement += ` AND (activity_time,id) ` + cmp + ` (?,?)`
+		}
+		args = append(args, cursor.UpdatedAt.UnixMilli(), cursor.ID)
+	}
+	statement += ` ORDER BY `
+	// A fixed partition needs only the activity index, not a temporary sort on the joined column.
+	if query.Navigation != nil && query.Navigation.Pinned == nil {
+		statement += `pinned` + order + `,`
+	}
+	statement += `activity_time` + order + `,id` + order + ` LIMIT ?`
+	args = append(args, query.Limit+1)
+
+	return statement, args
+}
+
+func idleSQL(appName string, minActivityAt, maxActivityAt time.Time, after *IdleCursor, limit int) (string, []any) {
+	const modelExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(s.state, '$.modelProvider') AS TEXT)), ''), '')`
+	const sourceExpression = `COALESCE(NULLIF(TRIM(CAST(json_extract(s.state, '$.source') AS TEXT)), ''), '')`
+	statement := `SELECT s.user_id, s.id, ` + modelExpression + ` AS model, ` + sourceExpression + ` AS source, ` + activityTimeExpression + ` AS activity_time
+		FROM sessions s
+		LEFT JOIN session_navigation n ON n.app_name = s.app_name AND n.user_id = s.user_id AND n.id = s.id
+		WHERE s.app_name = ?
+			AND COALESCE(n.archived, 0) = 0
+			AND ` + sourceExpression + ` <> 'schedule'
+			AND ` + activityTimeExpression + ` >= ?
+			AND ` + activityTimeExpression + ` <= ?
+			AND EXISTS (
+				SELECT 1 FROM events e
+				WHERE e.app_name = s.app_name
+					AND e.user_id = s.user_id
+					AND e.session_id = s.id
+			)`
+	args := []any{appName, minActivityAt.UnixMilli(), maxActivityAt.UnixMilli()}
+	if after != nil {
+		statement += ` AND (` + activityTimeExpression + `, s.user_id, s.id) < (?, ?, ?)`
+		args = append(args, after.ActivityAt.UnixMilli(), after.UserID, after.SessionID)
+	}
+	statement += ` ORDER BY activity_time DESC, s.user_id DESC, s.id DESC LIMIT ?`
+	return statement, append(args, limit)
 }

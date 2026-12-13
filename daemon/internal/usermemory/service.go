@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -47,6 +48,7 @@ var (
 type Config struct {
 	Directory, AppName, AgentName string
 	Sessions                      session.Service
+	SessionLookup                 *sessioncatalog.Store
 	ProjectName                   func(ctx context.Context, userID, projectID string) (string, error)
 	Model                         model.LLM // The dedicated memory bridge, with ThinkingMedium.
 	Logger                        *slog.Logger

@@ -187,7 +187,7 @@ func (s *Server) exportSession(w http.ResponseWriter, request *http.Request) {
 		s.writeSessionLookupError(w, "export session", err)
 		return
 	}
-	title := sessionSummary(current).Title
+	title := sessionTitle(current)
 	proj := s.projector()
 	var md strings.Builder
 	fmt.Fprintf(&md, "# %s\n\n", title)

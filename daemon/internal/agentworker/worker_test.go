@@ -46,6 +46,7 @@ type workerTestModel struct {
 	block    bool
 	entered  chan struct{}
 	twoSteps bool
+	steps    int32
 }
 
 func (m *workerTestModel) Name() string { return "worker-test" }
@@ -58,7 +59,7 @@ func (m *workerTestModel) GenerateContent(ctx context.Context, req *model.LLMReq
 			return
 		}
 		switch call := m.calls.Add(1); {
-		case call == 1:
+		case call == 1 || call <= m.steps:
 			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("probe", map[string]any{"value": "hello"})}}}, nil)
 		case call == 2 && m.twoSteps:
 			yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromFunctionCall("probe", map[string]any{"value": "retained result"})}}}, nil)
@@ -202,7 +203,7 @@ func TestWorkerCompaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			var finished bool
-			for event, err := range r.Run(ctx, get.UserID, get.SessionID, genai.NewContentFromText("delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+			for event, err := range r.RunExclusive(ctx, get.UserID, get.SessionID, genai.NewContentFromText("delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -458,7 +459,7 @@ func TestWorkerSummarizeRPCPreservesPrefixAndPromptCacheKey(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("live delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+			for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("live delegated task", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -528,7 +529,7 @@ func TestWorkerPreservesPromptCacheKeyAcrossSubprocessSteps(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
+		for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{MaxLLMCalls: 4}) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -562,5 +563,92 @@ func TestRemoteSummarizerOmitsLegacyPrefix(t *testing.T) {
 		if strings.Contains(wire.String(), `"Prefix"`) != fork || strings.Contains(wire.String(), "worker instruction") != fork {
 			t.Errorf("fork=%t: %s", fork, wire.String())
 		}
+	}
+}
+
+type workerReads struct {
+	session.Service
+	full, tail int
+}
+
+func (s *workerReads) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
+	if req.NumRecentEvents == 1 {
+		s.tail++
+	} else {
+		s.full++
+	}
+	return s.Service.Get(ctx, req)
+}
+
+func TestExclusiveWorkerReads(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, steps := range []int32{1, 10, 50, 2} {
+		t.Run(fmt.Sprint(steps), func(t *testing.T) {
+			ctx := t.Context()
+			svc, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "test.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer svc.Close()
+			_, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reads := &workerReads{Service: svc.Sessions}
+			probe, err := functiontool.New(functiontool.Config{Name: "probe", Description: "probe"}, func(ctx agent.Context, args struct {
+				Value string `json:"value"`
+			}) (map[string]any, error) {
+				return map[string]any{"echo": args.Value}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := llmagent.Config{Name: "worker_test", Instruction: "test", Model: &workerTestModel{steps: steps}, Tools: []tool.Tool{probe}}
+			wantReads, wantEvents := 1, 2*int(steps)+2
+			if steps == 2 {
+				// Unlike a normal step, image/steer bookkeeping appends at the same
+				// timestamp and forces the next callback to see a freshly sorted history.
+				wantReads++
+				wantEvents++
+				var recorded bool
+				cfg.BeforeModelCallbacks = []llmagent.BeforeModelCallback{func(ctx agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
+					if recorded {
+						return nil, nil
+					}
+					recorded = true
+					sess := ModelSession(ctx)
+					if sess == nil {
+						return nil, errors.New("no worker session")
+					}
+					ev := session.NewEvent(ctx, "metadata-test")
+					ev.Author = "agent"
+					ev.Timestamp = sess.LastUpdateTime()
+					ev.CustomMetadata = map[string]any{"images": []string{"ref"}}
+					return nil, reads.AppendEvent(ctx, sess, ev)
+				}}
+			}
+			r, err := New(cfg, exe, nil, reads, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range r.RunExclusive(ctx, "u", "s", genai.NewContentFromText("go", "user"), agent.RunConfig{MaxLLMCalls: int(steps) + 2}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if reads.full != wantReads || reads.tail != wantReads {
+				t.Fatalf("full %d tail %d", reads.full, reads.tail)
+			}
+			got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "worker_test", UserID: "u", SessionID: "s"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := got.Session.Events().Len(); n != wantEvents {
+				t.Fatalf("events=%d", n)
+			}
+		})
 	}
 }

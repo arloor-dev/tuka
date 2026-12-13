@@ -86,11 +86,13 @@ type Config struct {
 	Runtimes map[string]ModelRuntime
 	// Models lists the runtime IDs in presentation order for GET
 	// /api/chat/models. Empty falls back to sorted Runtimes keys.
-	Models         []string
-	DefaultModel   string
-	WorkDataDir    string
-	Sessions       session.Service
-	SessionCatalog interface {
+	Models             []string
+	DefaultModel       string
+	WorkDataDir        string
+	RunnerRestoresWork bool // All configured runners have the work.BeforeRun plugin.
+	Sessions           session.Service
+	SessionLookup      *sessioncatalog.Store
+	SessionCatalog     interface {
 		List(context.Context, sessioncatalog.Query) (sessioncatalog.Page, error)
 		UpdateNavigation(context.Context, string, string, string, sessioncatalog.NavigationPatch) error
 	}
@@ -883,11 +885,15 @@ func (s *Server) patchSessionNavigation(w http.ResponseWriter, request *http.Req
 }
 
 func (s *Server) storedSession(ctx context.Context, userID, sessionID string) (session.Session, error) {
+	return s.recentSession(ctx, userID, sessionID, 0)
+}
+
+func (s *Server) recentSession(ctx context.Context, userID, sessionID string, limit int) (session.Session, error) {
 	if !safeIdentity.MatchString(sessionID) {
 		return nil, errInvalidSessionID
 	}
 	response, err := s.cfg.Sessions.Get(ctx, &session.GetRequest{
-		AppName: s.cfg.AppName, UserID: userID, SessionID: sessionID,
+		AppName: s.cfg.AppName, UserID: userID, SessionID: sessionID, NumRecentEvents: limit,
 	})
 	if err != nil {
 		return nil, err
@@ -905,28 +911,10 @@ func (s *Server) storedSession(ctx context.Context, userID, sessionID string) (s
 // continuation explicitly instead of silently replaying provider-owned
 // history on a different backend.
 func SessionProvider(value session.Session, defaultProvider string) string {
-	if stateModel, err := value.State().Get(sessionModelKey); err == nil {
-		if model, ok := stateModel.(string); ok {
-			if model = strings.TrimSpace(model); model != "" {
-				return model
-			}
-		}
+	if model := sessionStateModel(value); model != "" {
+		return model
 	}
-	for index := value.Events().Len() - 1; index >= 0; index-- {
-		event := value.Events().At(index)
-		if event == nil || event.Content == nil {
-			continue
-		}
-		for _, part := range event.Content.Parts {
-			if part == nil {
-				continue
-			}
-			if provider, ok := adkbridge.ContinuationProvider(part.ThoughtSignature); ok {
-				return provider
-			}
-		}
-	}
-	return defaultProvider
+	return adkbridge.HistoryProvider(value.Events(), defaultProvider)
 }
 
 func (s *Server) sessionModel(value session.Session) string {
@@ -939,7 +927,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 	requestID := request.Header.Get(sessionLoadRequestIDHeader)
 	ctx := request.Context()
 	var storedSessionTime, projectionTime, payloadTime, responseTime time.Duration
-	var storedEvents, projectedEvents int
+	var storedEvents, projectedEvents, visibleEvents int
 	outcome := "invalid_user"
 	if safeIdentity.MatchString(requestID) {
 		var timing tukeruntime.SessionGetTiming
@@ -960,11 +948,13 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 				slog.Int("stored_events", storedEvents),
 				slog.Int64("projection_ms", projectionTime.Milliseconds()),
 				slog.Int("projected_events", projectedEvents),
+				slog.Int("visible_events", visibleEvents),
 				slog.Int64("payload_ms", payloadTime.Milliseconds()),
 				slog.Int64("response_write_ms", responseTime.Milliseconds()),
 			}
 			if timing.PoolBefore.MaxOpenConnections > 0 {
 				attrs = append(attrs,
+					slog.String("sqlite_pool", timing.Pool), slog.String("source", "detail"), slog.String("range", "full"),
 					slog.Int64("session_lock_wait_ms", timing.LockWait.Milliseconds()),
 					slog.Int("sqlite_pool_in_use_at_get_start", timing.PoolBefore.InUse),
 					slog.Int64("sqlite_pool_wait_count_delta", timing.PoolAfter.WaitCount-timing.PoolBefore.WaitCount),
@@ -981,7 +971,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	lookupStarted := time.Now()
-	stored, err := s.storedSession(ctx, userID, sessionID)
+	stored, err := s.storedSession(sessioncatalog.WithReadSource(ctx, "detail"), userID, sessionID)
 	storedSessionTime = time.Since(lookupStarted)
 	if err != nil {
 		outcome = "lookup_error"
@@ -994,10 +984,12 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 	projection := s.projector()
 	projection.restoreHostedSearches = true
 	files := s.workFiles(request.Context(), userID)
-	catalog := files.Catalog(stored)
-	storedEvents = stored.Events().Len()
+	history := stored.Events()
+	catalog := files.CatalogFromEvents(stored.ID(), history, "")
+	storedEvents = history.Len()
+	projection.preloadMedia(ctx, history)
 	events := make([]EventView, 0, storedEvents)
-	for event := range stored.Events().All() {
+	for event := range history.All() {
 		if isInternalEvent(event) {
 			continue
 		}
@@ -1012,6 +1004,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 			events = append(events, view)
 		}
 	}
+	visibleEvents = len(events)
 	projectionTime = time.Since(projectionStarted)
 	window, windowErr := sliceSessionEvents(events, request.URL.Query())
 	if windowErr != nil {
@@ -1023,8 +1016,10 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 	}
 	projectedEvents = len(window.Events)
 	payloadStarted := time.Now()
-	summary := sessionSummary(stored)
-	summary.Model = s.sessionModel(stored)
+	summary := summarizeEvents(stored, history)
+	if summary.Model == "" {
+		summary.Model = adkbridge.HistoryProvider(history, s.defaultModel())
+	}
 	payload := map[string]any{
 		"session": summary,
 		"events":  window.Events,
@@ -1124,7 +1119,13 @@ func (s *Server) getRunEvents(w http.ResponseWriter, request *http.Request) {
 	}
 	running = running || s.sessionRunning(userID, sessionID)
 	if !running {
-		if _, err := s.storedSession(request.Context(), userID, sessionID); err != nil {
+		var err error
+		if lookup := s.cfg.SessionLookup; lookup != nil {
+			err = lookup.CheckSession(request.Context(), s.cfg.AppName, userID, sessionID)
+		} else {
+			_, err = s.storedSession(request.Context(), userID, sessionID)
+		}
+		if err != nil {
 			s.writeSessionLookupError(w, "get run events", err)
 			return
 		}
@@ -1205,10 +1206,14 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 		s.internalError(w, "rename session", err)
 		return
 	}
-	updated, err := s.storedSession(request.Context(), userID, stored.ID())
-	if err != nil {
-		s.internalError(w, "reload renamed session", err)
-		return
+	// ADK updates the local session on successful append. Older backends may not.
+	updated := stored
+	if sessionTitle(stored) != title {
+		updated, err = s.storedSession(request.Context(), userID, stored.ID())
+		if err != nil {
+			s.internalError(w, "reload renamed session", err)
+			return
+		}
 	}
 	if s.cfg.Events != nil {
 		s.cfg.Events.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
@@ -1575,7 +1580,16 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	}()
 	var existingSession session.Session
 	if !isNew {
-		stored, lookupErr := s.storedSession(request.Context(), userID, sessionID)
+		preflight := sessioncatalog.WithReadSource(request.Context(), "run_preflight")
+		limit := 0
+		if s.cfg.RunnerRestoresWork {
+			limit = 1
+		}
+		stored, lookupErr := s.recentSession(preflight, userID, sessionID, limit)
+		if lookupErr == nil && limit > 0 && sessionStateModel(stored) == "" {
+			// Legacy continuation signatures can occur arbitrarily far back.
+			stored, lookupErr = s.storedSession(preflight, userID, sessionID)
+		}
 		if lookupErr != nil {
 			s.writeSessionLookupError(w, "run session lookup", lookupErr)
 			return
@@ -1780,9 +1794,15 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	if existingSession != nil {
-		title = sessionSummary(existingSession).Title
+		title = sessionTitle(existingSession)
 	}
-	runContext = s.workFiles(request.Context(), userID).Begin(runContext, existingSession, planMode)
+	files := s.workFiles(request.Context(), userID)
+	if s.cfg.RunnerRestoresWork {
+		runContext = files.BeginPending(runContext, planMode)
+	} else {
+		runContext = files.Begin(runContext, existingSession, planMode)
+	}
+	runContext = sessioncatalog.WithReadSource(runContext, "runner")
 	initialState := map[string]any{
 		sessionTitleKey: title, sessionModelKey: selectedModel,
 		workspace.ProjectKey: projectID, workspace.RootsKey: roots,
@@ -2246,14 +2266,14 @@ func (s *Server) waitForAsyncTitle(done <-chan struct{}, wait time.Duration) {
 // away from expectedInitialTitle, persistence is skipped without error.
 func (s *Server) persistGeneratedTitle(ctx context.Context, userID, sessionID, expectedInitialTitle, title string) (bool, error) {
 	for attempt := 0; attempt < titlePersistMaxAttempts; attempt++ {
-		stored, err := s.storedSession(ctx, userID, sessionID)
+		stored, err := s.recentSession(sessioncatalog.WithReadSource(ctx, "title"), userID, sessionID, 1)
 		if err != nil {
 			if isSessionNotFound(err) {
 				return false, nil
 			}
 			return false, err
 		}
-		if expectedInitialTitle != "" && sessionSummary(stored).Title != expectedInitialTitle {
+		if expectedInitialTitle != "" && sessionTitle(stored) != expectedInitialTitle {
 			return false, nil
 		}
 		event := session.NewEvent(ctx, "metadata-"+platform.NewUUID(ctx))

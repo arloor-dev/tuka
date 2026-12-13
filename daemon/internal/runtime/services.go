@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -28,7 +30,7 @@ import (
 
 // EventsSessionIndexName indexes ADK's events table by session and timestamp order
 // so session loads (Get), deletions (Delete), and Feishu non-empty session checks
-// avoid full table scans under the single SQLite connection.
+// avoid full table scans.
 const EventsSessionIndexName = "idx_events_session_lookup_v1"
 
 // Services groups the official ADK persistence services and local SQLite stores.
@@ -38,7 +40,7 @@ type Services struct {
 	FeishuSelections *feishuselection.Store
 	Artifacts        artifact.Service
 	Memory           memory.Service
-	db               *sql.DB
+	db, readDB       *sql.DB
 }
 
 // DB exposes the shared WAL-mode SQLite connection for local product stores.
@@ -46,10 +48,16 @@ func (s Services) DB() *sql.DB {
 	return s.db
 }
 
-// Close releases the underlying SQLite handle.
+// ReadDB exposes the query-only pool for product stores, not migrations or claims.
+func (s Services) ReadDB() *sql.DB { return s.readDB }
+
+// Close is called after stopping callers. Close readers before the WAL writer.
 func (s Services) Close() error {
 	if s.db == nil {
 		return nil
+	}
+	if s.readDB != nil && s.readDB != s.db {
+		return errors.Join(s.readDB.Close(), s.db.Close())
 	}
 	return s.db.Close()
 }
@@ -57,6 +65,10 @@ func (s Services) Close() error {
 // NewPersistentServices opens the unified local SQLite database and migrates
 // all ADK and Tuka product tables idempotently.
 func NewPersistentServices(ctx context.Context, databasePath string) (Services, error) {
+	return newPersistentServices(ctx, databasePath, true)
+}
+
+func newPersistentServices(ctx context.Context, databasePath string, separateReaders bool) (Services, error) {
 	if strings.TrimSpace(databasePath) == "" {
 		return Services{}, fmt.Errorf("database path is required")
 	}
@@ -64,8 +76,13 @@ func NewPersistentServices(ctx context.Context, databasePath string) (Services, 
 	if err != nil {
 		return Services{}, fmt.Errorf("resolve database path: %w", err)
 	}
-	dsn := "file:" + strings.ReplaceAll(filepath.ToSlash(absolute), "?", "%3F") +
-		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	path := filepath.ToSlash(absolute)
+	// Use file:///C:/... for Windows drive letters.
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	uri := (&url.URL{Scheme: "file", Path: path}).String() + "?_pragma=busy_timeout(5000)"
+	dsn := uri + "&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 	rawDB, err := sql.Open(sqlite.DriverName, dsn)
 	if err != nil {
 		return Services{}, fmt.Errorf("open ADK session database: %w", err)
@@ -73,124 +90,178 @@ func NewPersistentServices(ctx context.Context, databasePath string) (Services, 
 	// Single connection eliminates SQLITE_BUSY across concurrent desktop, Feishu, and scheduler writers.
 	rawDB.SetMaxOpenConns(1)
 	rawDB.SetMaxIdleConns(1)
+	handles := Services{db: rawDB, readDB: rawDB}
+	initialized := false
+	defer func() {
+		if !initialized {
+			_ = handles.Close()
+		}
+	}()
 
 	service, err := database.NewSessionService(
 		sqlite.Dialector{Conn: rawDB},
 		&gorm.Config{Logger: gormlogger.Discard},
 	)
 	if err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("create ADK session service: %w", err)
 	}
 	if err := database.AutoMigrate(service); err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("migrate ADK session service: %w", err)
 	}
 	if _, err := rawDB.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+EventsSessionIndexName+`
 		ON events (app_name, user_id, session_id, timestamp DESC, id DESC)`); err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("create events session lookup index: %w", err)
 	}
 	if err := sessioncatalog.Migrate(ctx, rawDB); err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("migrate session catalog: %w", err)
 	}
 	if err := feishuselection.Migrate(ctx, rawDB); err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("migrate Feishu session selections: %w", err)
 	}
 	if err := feishubind.Migrate(ctx, rawDB); err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("migrate Feishu bindings: %w", err)
 	}
 	if err := scheduletask.Migrate(ctx, rawDB); err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("migrate scheduled tasks: %w", err)
 	}
 	if err := localmedia.Migrate(ctx, rawDB); err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("migrate local media: %w", err)
 	}
 	if err := localsettings.Migrate(ctx, rawDB); err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("migrate local settings: %w", err)
-	}
-	catalog, err := sessioncatalog.New(rawDB)
-	if err != nil {
-		_ = rawDB.Close()
-		return Services{}, fmt.Errorf("create session catalog: %w", err)
 	}
 	feishuSelections, err := feishuselection.New(rawDB)
 	if err != nil {
-		_ = rawDB.Close()
 		return Services{}, fmt.Errorf("create Feishu session selections: %w", err)
 	}
-	return Services{
-		Sessions:         &serializedSessionService{next: service, db: rawDB},
-		Catalog:          catalog,
-		FeishuSelections: feishuSelections,
-		Artifacts:        artifact.InMemoryService(),
-		Memory:           memory.InMemoryService(),
-		db:               rawDB,
-	}, nil
+	readDB := rawDB
+	if separateReaders {
+		var mode string
+		if err := rawDB.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+			return Services{}, fmt.Errorf("SQLite WAL unavailable (mode=%q): %v", mode, err)
+		}
+		readDB, err = sql.Open(sqlite.DriverName, uri+"&mode=ro&_pragma=query_only(1)")
+		if err != nil {
+			return Services{}, fmt.Errorf("open SQLite reader: %w", err)
+		}
+		readDB.SetMaxOpenConns(4)
+		readDB.SetMaxIdleConns(2)
+	}
+	handles.readDB = readDB
+	if err := readDB.PingContext(ctx); err != nil {
+		return Services{}, fmt.Errorf("ping SQLite reader: %w", err)
+	}
+	reader, err := gorm.Open(sqlite.Dialector{Conn: readDB}, &gorm.Config{Logger: gormlogger.Discard})
+	if err != nil {
+		return Services{}, fmt.Errorf("initialize SQLite reader: %w", err)
+	}
+	catalog, err := sessioncatalog.NewWithReader(rawDB, readDB)
+	if err != nil {
+		return Services{}, fmt.Errorf("create session catalog: %w", err)
+	}
+	handles.Sessions = &serializedSessionService{next: service, db: rawDB, reader: reader, readDB: readDB}
+	handles.Catalog = catalog
+	handles.FeishuSelections = feishuSelections
+	handles.Artifacts = artifact.InMemoryService()
+	handles.Memory = memory.InMemoryService()
+	initialized = true
+	return handles, nil
 }
 
 type serializedSessionService struct {
-	next      session.Service
-	db        *sql.DB
-	runs      map[string]*sessionRun
-	rollbacks map[string]bool
-	bgCommits map[string]*bgCommit
-	mu        sync.RWMutex
+	next       session.Service
+	db         *sql.DB
+	runs       map[string]*sessionRun
+	rollbacks  map[string]bool
+	bgCommits  map[string]*bgCommit
+	reader     *gorm.DB
+	readDB     *sql.DB
+	registryMu sync.RWMutex
+	writeMu    sync.Mutex
 }
 
 // SessionGetTimingKey carries optional diagnostics for a single Sessions.Get call.
 type SessionGetTimingKey struct{}
 
 type SessionGetTiming struct {
+	Pool       string
 	LockWait   time.Duration
 	PoolBefore sql.DBStats
 	PoolAfter  sql.DBStats
 }
 
 func (s *serializedSessionService) Create(ctx context.Context, request *session.CreateRequest) (*session.CreateResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	return s.next.Create(ctx, request)
 }
 
 func (s *serializedSessionService) Get(ctx context.Context, request *session.GetRequest) (*session.GetResponse, error) {
 	timing, _ := ctx.Value(SessionGetTimingKey{}).(*SessionGetTiming)
-	var lockStarted time.Time
-	if timing != nil {
-		lockStarted = time.Now()
+	pool := "reader"
+	if s.db == s.readDB {
+		pool = "shared"
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if timing != nil {
-		timing.LockWait = time.Since(lockStarted)
-		timing.PoolBefore = s.db.Stats()
+		timing.Pool = pool
+		timing.PoolBefore = s.readDB.Stats()
 	}
-	response, err := s.next.Get(ctx, request)
-	if p, _ := ctx.Value(pendingInputKey{}).(*PendingInput); err == nil && p != nil && p.current == nil && request.SessionID == p.id {
+	started := time.Now()
+	var response *session.GetResponse
+	err := s.readSnapshot(ctx, func(svc session.Service) error {
+		var err error
+		response, err = svc.Get(ctx, request)
+		return err
+	})
+	if timing != nil {
+		timing.PoolAfter = s.readDB.Stats()
+	}
+	if elapsed := time.Since(started); elapsed >= 500*time.Millisecond && request != nil {
+		count := 0
+		if response != nil && response.Session != nil {
+			count = response.Session.Events().Len()
+		}
+		source := sessioncatalog.ReadSource(ctx)
+		slog.WarnContext(ctx, "slow_session_get", "source", source, "pool", pool, "recent", request.NumRecentEvents, "after", !request.After.IsZero(), "events", count, "elapsed_ms", elapsed.Milliseconds(), "failed", err != nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if p, _ := ctx.Value(pendingInputKey{}).(*PendingInput); p != nil && request.SessionID == p.id && request.NumRecentEvents == 0 && request.After.IsZero() && p.current == nil {
 		p.current = &previewSession{response.Session, p}
 		response.Session = p.current
 	}
-	if timing != nil {
-		timing.PoolAfter = s.db.Stats()
-	}
-	return response, err
+	return response, nil
+}
+
+// ADK reads session, events and shared state separately. Even the single-pool
+// fallback needs one snapshot; no transaction escapes to a model or tool call.
+func (s *serializedSessionService) readSnapshot(ctx context.Context, read func(session.Service) error) error {
+	return s.reader.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		service, err := database.NewSessionServiceFromDB(tx)
+		if err != nil {
+			return err
+		}
+		return read(service)
+	})
 }
 
 func (s *serializedSessionService) List(ctx context.Context, request *session.ListRequest) (*session.ListResponse, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.next.List(ctx, request)
+	var response *session.ListResponse
+	err := s.readSnapshot(ctx, func(svc session.Service) error {
+		var err error
+		response, err = svc.List(ctx, request)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 func (s *serializedSessionService) Delete(ctx context.Context, request *session.DeleteRequest) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	return s.next.Delete(ctx, request)
 }
 
@@ -204,8 +275,14 @@ func (s *serializedSessionService) AppendEvent(ctx context.Context, current sess
 		defer cancel()
 		ctx = persistCtx
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	started := time.Now()
+	defer func() {
+		if elapsed := time.Since(started); elapsed >= 500*time.Millisecond {
+			slog.WarnContext(ctx, "slow_session_append", "pool", "writer", "elapsed_ms", elapsed.Milliseconds())
+		}
+	}()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if preview, ok := current.(*previewSession); ok {
 		if !preview.p.accepted && event.Author == "user" && !event.Partial && preview.p.event == nil {
 			preview.p.event = event

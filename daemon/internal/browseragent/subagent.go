@@ -749,7 +749,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 		stopReason        string
 		stopDetail        string
 	)
-	for event, runErr := range subRunner.Run(
+	for event, runErr := range subRunner.RunExclusive(
 		runCtx,
 		userID,
 		subSessionID,

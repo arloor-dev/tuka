@@ -127,6 +127,24 @@ Tuka **零 MySQL 依赖、零对象存储 / media-gateway 依赖**，全部状�
 
 > 图片与文档附件落盘为 `media/blobs/<sha256>`，SQLite 会话中仅引用 `tuka-media://<sha256>`，仅在发送给大模型时按需实时编码为 Base64 Data URI，避免数据库体积膨胀。
 
+### SQLite 会话：单写、多读与一致性
+
+`daemon/internal/runtime/services.go` 仍以同一份 WAL 文件和官方 ADK 表为准。启动先迁移，再验证 WAL、打开独立只读池；启动失败关闭已打开的句柄。停止 API 和后台使用方后，先关读池，再关写池。
+
+| 入口 | 连接上限 / 空闲 | 职责 |
+| --- | --- | --- |
+| `Services.DB()` | 1 / 1 | DDL、ADK 写、导航、回滚、媒体回填、任务认领、配对替换等。开启外键。 |
+| `Services.ReadDB()` | 4 / 2 | `mode=ro`、每连接 `query_only(1)`。ADK Get/List、会话目录、项目、轻量查询及媒体元数据。 |
+
+两池均设置 5 秒 busy timeout。Get/List 的每次调用都通过 GORM 事务内的 `database.NewSessionServiceFromDB(tx)` 执行，避免把旧 Session 与新 events、app/user state 拼在一起。事务涵盖 ADK 解码，返回后不再占用连接；不能跨模型、工具、文件探测或 HTTP 发送持有事务。长读会延后 WAL 回收。`registryMu` 仅保护运行、回滚与后台提交登记，释放后才能取消、等待或访问数据库。`writeMu` 串行化 ADK Create/Delete/AppendEvent 和回滚的读取、重放、提交，不阻塞普通读取。ADK 追加失败时本地对象可能已改变，不能用原句柄重试。
+
+- 目录按用户活动时间索引分页；混合列表保留置顶排序，固定非置顶省去常量排序，固定置顶先过滤导航记录。跨用户空闲扫描使用 `idx_sessions_idle_activity_v1`。工作区绑定、会话存在性、记忆来源及回滚目标均按应用、用户、会话精确查询。媒体尺寸按 SHA 去重，每批最多 256 个，关掉 Rows 再探测、回填。
+- 生产续聊先检查尾部 64 条未闭合调用，再读最近 1 条和 State。缺少有效 provider 时额外全读以恢复旧绑定。Runner 仍完整读历史，固定的 `work.BeforeRun` 从该快照恢复文档和 Todo，一轮仅一次，跳过本次输入。预提交、Steer、压缩后重载以及模型请求前缀规则不变。
+- 浏览器和桌面自动化为每个 Run 创建独占子会话，父进程串行 RPC 在 `RunExclusive` 内复用完整句柄；追加没有完整句柄时只取最近 1 条。回调取用 `ModelSession`、同时间戳或倒序追加、压缩、错误都会使缓存失效。普通 `Run` 不假定独占；修复工具配对时不截断所需历史。
+- 回滚先验证单个目标，再预留、取消并等待清理。写锁内重新读完整历史、验证目标并解析旧 provider。按 ADK 的 `(timestamp,id)` 确定切点，按精确 ID 每批最多 256 条删除，与状态重放结果同事务提交并核对行数。提交后重新读取标准详情；不单独追加模型绑定事件。长回滚仍会阻塞其他写入。
+
+**回退**：在构建时将独占调用改回 `Run`，将 API 的 `RunnerRestoresWork` 设为 `false` 恢复完整预检；需要单池时，在 `NewPersistentServices` 内改用 `newPersistentServices(ctx, databasePath, false)`，Get/List 仍保留事务。不是运行时开关。轻量查找可取消注入 `SessionLookup`；无需清库、删除索引或改写历史。
+
 ---
 
 ## 4. 打包、内置工具与平台签名

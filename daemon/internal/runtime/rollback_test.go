@@ -185,14 +185,14 @@ func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
 	if !acquired {
 		t.Fatal("cannot acquire run")
 	}
-	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2]); !errors.Is(err, ErrSessionBusy) {
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2], "default"); !errors.Is(err, ErrSessionBusy) {
 		t.Fatalf("active run rollback: %v", err)
 	}
 	release()
-	if err := svc.Rollback(ctx, "app", "bob", "chat", ids[2]); err == nil {
+	if err := svc.Rollback(ctx, "app", "bob", "chat", ids[2], "default"); err == nil {
 		t.Fatal("cross-user rollback succeeded")
 	}
-	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[3]); !errors.Is(err, ErrRollbackTarget) {
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[3], "default"); !errors.Is(err, ErrRollbackTarget) {
 		t.Fatalf("assistant target: %v", err)
 	}
 	// Fail halfway through deletion: no partial truncation may be committed.
@@ -200,7 +200,7 @@ func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2]); err == nil {
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2], "default"); err == nil {
 		t.Fatal("expected transaction failure")
 	}
 	got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "alice", SessionID: "chat"})
@@ -210,7 +210,7 @@ func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
 	if _, err := services.db.Exec("DROP TRIGGER fail_rollback"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2]); err != nil {
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[2], "default"); err != nil {
 		t.Fatal(err)
 	}
 	got, err = svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "alice", SessionID: "chat"})
@@ -231,7 +231,7 @@ func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
 			t.Fatal("continuation changed")
 		}
 	}
-	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[0]); err != nil {
+	if err := svc.Rollback(ctx, "app", "alice", "chat", ids[0], "default"); err != nil {
 		t.Fatal(err)
 	}
 	got, err = svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "alice", SessionID: "chat"})
@@ -252,5 +252,85 @@ func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
 	e.Content = &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "edited question"}}}
 	if err := svc.AppendEvent(ctx, got.Session, e); err != nil {
 		t.Fatalf("continue after rollback: %v", err)
+	}
+}
+
+func TestRollbackSameTimestampAcrossBatches(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "batch.db")
+	svc, err := NewPersistentServices(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	s := svc.Sessions.(*serializedSessionService)
+	c, err := s.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "alice", SessionID: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := session.NewEvent(ctx, "turn")
+	ev.Author = "user"
+	ev.ID = "0000"
+	ev.Content = genai.NewContentFromText("first", genai.RoleUser)
+	if err := s.AppendEvent(ctx, c.Session, ev); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.DB().Exec(`WITH RECURSIVE seq(i) AS (VALUES(520) UNION ALL SELECT i-1 FROM seq WHERE i>1)
+ INSERT INTO events(app_name,user_id,session_id,id,timestamp,author,invocation_id,actions,content)
+ SELECT app_name,user_id,session_id,printf('%04d',i),timestamp,author,invocation_id,actions,content FROM seq CROSS JOIN events WHERE id='0000';
+ CREATE TRIGGER ignore_last BEFORE DELETE ON events WHEN OLD.id='0520' BEGIN SELECT RAISE(IGNORE); END;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := session.NewEvent(ctx, "turn")
+	model.ID = "9999"
+	model.Timestamp = ev.Timestamp
+	model.Author = "agent"
+	model.Content = genai.NewContentFromText("model", genai.RoleModel)
+	model.Content.Parts[0].ThoughtSignature = []byte(`tuke-provider-continuation-v1:{"version":1,"provider":"openai","items":[{"type":"reasoning","encrypted_content":"opaque"}]}`)
+	if err := s.AppendEvent(ctx, c.Session, model); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rollback(ctx, "app", "alice", "chat", "0001", "default"); err == nil {
+		t.Fatal("ignored partial deletion")
+	}
+	req := &session.GetRequest{AppName: "app", UserID: "alice", SessionID: "chat"}
+	got, err := s.Get(ctx, req)
+	if err != nil || got.Session.Events().Len() != 522 {
+		t.Fatal("lost events", err)
+	}
+	if _, err := got.Session.State().Get("modelProvider"); err == nil {
+		t.Fatal("metadata escaped failed transaction")
+	}
+	if _, err := svc.DB().Exec("DROP TRIGGER ignore_last"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rollback(ctx, "app", "alice", "chat", "0001", "default"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewPersistentServices(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got, err = reopened.Sessions.Get(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := got.Session.Events()
+	if events.Len() != 1 || events.At(0).ID != "0000" {
+		t.Fatal("wrong cut")
+	}
+	if v, _ := got.Session.State().Get("modelProvider"); v != "openai" {
+		t.Fatal("lost provider", v)
+	}
+	for q, want := range map[string]string{"PRAGMA integrity_check": "ok", "SELECT count(*) FROM pragma_foreign_key_check": "0"} {
+		var got string
+		if err := reopened.ReadDB().QueryRow(q).Scan(&got); err != nil || got != want {
+			t.Fatal(q, got, err)
+		}
 	}
 }

@@ -358,7 +358,10 @@ func TestMemoryWriteToolLeavesUnrelatedEvidenceFromSameTurn(t *testing.T) {
 		t.Fatal("turn lost the original user event")
 		return "", nil
 	})
-	s, _ := newFixture(t, m)
+	s, svc := newFixture(t, m)
+	counted := &countingSessions{Service: s.cfg.Sessions}
+	s.cfg.Sessions = counted
+	s.cfg.SessionLookup = svc.Catalog
 	ctx := t.Context()
 	r := memoryRunner(t, s, &chatModel{call: "memory_write", args: map[string]any{
 		"path": "notes/coffee.md", "content": coffeeNote, "expected_revision": "",
@@ -367,6 +370,9 @@ func TestMemoryWriteToolLeavesUnrelatedEvidenceFromSameTurn(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	if got := counted.reads.Load(); got != 1 {
+		t.Fatalf("expected only Runner Get, got %d", got)
 	}
 	manual, err := s.Read(ctx, "alice", "notes/coffee.md", 0, 0)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -108,5 +109,29 @@ func TestDimensionsAndLegacyBackfill(t *testing.T) {
 	}
 	if st.Width != 24 || st.Height != 16 {
 		t.Fatalf("backfilled SQLite row = %dx%d, want 24x16", st.Width, st.Height)
+	}
+}
+
+func TestLookupDimensionsBatchesAndBackfills(t *testing.T) {
+	db := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	store, err := New(t.Context(), t.TempDir(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := store.Save(t.Context(), samplePNG(t, 17, 19), "image/png", "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`UPDATE tuka_media_objects SET width=0,height=0`); err != nil {
+		t.Fatal(err)
+	}
+	dims := map[string][2]int{obj.ID: {}}
+	for i := range 300 {
+		dims[fmt.Sprintf("%064x", i)] = [2]int{}
+	}
+	store.LookupDimensions(t.Context(), dims)
+	if dims[obj.ID] != [2]int{17, 19} {
+		t.Fatal(dims[obj.ID])
 	}
 }

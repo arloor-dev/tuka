@@ -10,6 +10,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -231,11 +232,16 @@ func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := runner.New(runner.Config{AppName: "main", Agent: a, SessionService: svc, AutoCreateSession: true})
+	restore, err := plugin.New(plugin.Config{Name: "restore", BeforeRunCallback: BeforeRun})
 	if err != nil {
 		t.Fatal(err)
 	}
-	runCtx := Begin(ctx, nil, true)
+	r, err := runner.New(runner.Config{PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}, AppName: "main", Agent: a, SessionService: svc, AutoCreateSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := NewFiles(t.TempDir(), "main", "owner", false)
+	runCtx := files.Begin(ctx, nil, true)
 	for _, err := range r.Run(runCtx, "owner", "s1", genai.NewContentFromText("design it", genai.RoleUser), agent.RunConfig{}) {
 		if err != nil {
 			t.Fatal(err)
@@ -246,12 +252,27 @@ func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Reload in a second turn (stateless auto turn): latest open todos are recovered from history.
-	nextCtx := Begin(ctx, stored.Session, false)
+	nextCtx := files.Begin(ctx, stored.Session, false)
 	nt := current(nextCtx)
 	if nt.planMode {
 		t.Fatal("next auto turn must not stay in plan mode")
 	}
 	if len(nt.todos) != 1 || nt.todos[0].ID != "1" || nt.todos[0].Status != "in_progress" {
 		t.Fatalf("expected latest todos recovered from history, got %+v", nt.todos)
+	}
+	pending := files.BeginPending(ctx, false)
+	for i := 0; i < 2; i++ {
+		for _, err := range r.Run(pending, "owner", "s1", genai.NewContentFromText("continue", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := current(pending)
+		if len(got.docs) != 2 || got.docs[1].Revision != 2 || got.docs[1].ID != m.docID || len(got.todos) != 1 || got.todos[0] != nt.todos[0] {
+			t.Fatalf("restored work differs: %v %v", got.docs, got.todos)
+		}
+		// A subsequent Steer invocation must not reset in-turn changes.
+		got.todos[0].Content = "changed"
+		nt.todos[0].Content = "changed"
 	}
 }

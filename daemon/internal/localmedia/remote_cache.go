@@ -303,7 +303,7 @@ func (c *RemoteImageCache) LookupDimensions(ctx context.Context, urls []string) 
 		if len(args) == 0 {
 			return
 		}
-		rows, err := c.store.db.QueryContext(ctx, `SELECT url_hash, width, height FROM tuka_remote_image_cache
+		rows, err := c.store.reader.QueryContext(ctx, `SELECT url_hash, width, height FROM tuka_remote_image_cache
 			WHERE width > 0 AND height > 0 AND url_hash IN (?`+strings.Repeat(",?", len(args)-1)+`)`, args...)
 		if err != nil {
 			return

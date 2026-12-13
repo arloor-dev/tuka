@@ -26,17 +26,25 @@ type Project struct {
 }
 
 type Store struct {
+	reader *sql.DB
 	db     *sql.DB
 	denied []string
 }
 
 func NewStore(ctx context.Context, db *sql.DB, denied []string) (*Store, error) {
+	return NewStoreWithReader(ctx, db, db, denied)
+}
+
+func NewStoreWithReader(ctx context.Context, db, reader *sql.DB, denied []string) (*Store, error) {
+	if reader == nil {
+		return nil, fmt.Errorf("reader is required")
+	}
 	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS projects (
  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, roots TEXT NOT NULL, updated_at TEXT NOT NULL)`)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, denied: denied}, nil
+	return &Store{reader: reader, db: db, denied: denied}, nil
 }
 
 func NormalizeRoots(roots []string, denied []string) ([]string, error) {
@@ -131,7 +139,7 @@ func (s *Store) Save(ctx context.Context, user, id, name string, roots []string)
 }
 
 func (s *Store) List(ctx context.Context, user string) ([]Project, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,roots,updated_at FROM projects WHERE user_id=? ORDER BY name,id`, user)
+	rows, err := s.reader.QueryContext(ctx, `SELECT id,name,roots,updated_at FROM projects WHERE user_id=? ORDER BY name,id`, user)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +162,7 @@ func (s *Store) List(ctx context.Context, user string) ([]Project, error) {
 func (s *Store) Get(ctx context.Context, user, id string) (Project, error) {
 	var p Project
 	var roots string
-	err := s.db.QueryRowContext(ctx, `SELECT id,name,roots,updated_at FROM projects WHERE user_id=? AND id=?`, user, id).Scan(&p.ID, &p.Name, &roots, &p.UpdatedAt)
+	err := s.reader.QueryRowContext(ctx, `SELECT id,name,roots,updated_at FROM projects WHERE user_id=? AND id=?`, user, id).Scan(&p.ID, &p.Name, &roots, &p.UpdatedAt)
 	if err == nil {
 		err = json.Unmarshal([]byte(roots), &p.Roots)
 	}
@@ -178,23 +186,29 @@ func (s *Store) Delete(ctx context.Context, user, id string) error {
 
 // SessionRoots accepts both in-memory and SQLite JSON-decoded state.
 func SessionRoots(state session.ReadonlyState, fallback string) []string {
+	var value any
 	if state != nil {
-		value, _ := state.Get(RootsKey)
-		switch v := value.(type) {
-		case []string:
-			if len(v) > 0 {
-				return append([]string(nil), v...)
+		value, _ = state.Get(RootsKey)
+	}
+	return RootsFromValue(value, fallback)
+}
+
+// RootsFromValue applies the same legacy fallback for ADK and catalog reads.
+func RootsFromValue(value any, fallback string) []string {
+	switch v := value.(type) {
+	case []string:
+		if len(v) > 0 {
+			return append([]string(nil), v...)
+		}
+	case []any:
+		roots := []string{}
+		for _, item := range v {
+			if p, ok := item.(string); ok && p != "" {
+				roots = append(roots, p)
 			}
-		case []any:
-			roots := []string{}
-			for _, item := range v {
-				if p, ok := item.(string); ok && p != "" {
-					roots = append(roots, p)
-				}
-			}
-			if len(roots) > 0 {
-				return roots
-			}
+		}
+		if len(roots) > 0 {
+			return roots
 		}
 	}
 	if fallback != "" {

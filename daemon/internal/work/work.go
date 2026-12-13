@@ -86,6 +86,7 @@ type turn struct {
 	memBodies    map[string]string
 	todos        []Todo
 	planMode     bool
+	pending      bool
 	mu           sync.Mutex
 	docWritten   bool
 	todosWritten bool
@@ -108,14 +109,38 @@ func Begin(ctx context.Context, stored session.Session, planMode bool) context.C
 }
 
 func (f Files) Begin(ctx context.Context, stored session.Session, planMode bool) context.Context {
-	t := &turn{
-		files:     f,
-		docs:      f.Catalog(stored),
-		memBodies: map[string]string{},
-		todos:     latestTodos(stored),
-		planMode:  planMode,
+	ctx = f.BeginPending(ctx, planMode)
+	current(ctx).restore(stored, "")
+	return ctx
+}
+
+// BeginPending attaches the turn before tool discovery. The runner already
+// loads full history; defer work recovery until that snapshot is available.
+func (f Files) BeginPending(ctx context.Context, planMode bool) context.Context {
+	return context.WithValue(ctx, turnKey{}, &turn{files: f, memBodies: map[string]string{}, planMode: planMode, pending: true})
+}
+
+// BeforeRun never changes model inputs. Skip the just-appended (or staged)
+// invocation and preserve the same turn across subsequent Steer invocations.
+func BeforeRun(ctx agent.InvocationContext) (*genai.Content, error) {
+	if t := current(ctx); t != nil {
+		t.restore(ctx.Session(), ctx.InvocationID())
 	}
-	return context.WithValue(ctx, turnKey{}, t)
+	return nil, nil
+}
+
+func (t *turn) restore(stored session.Session, skipInvocation string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.pending {
+		return
+	}
+	t.pending = false
+	if stored != nil {
+		events := stored.Events()
+		t.docs = t.files.CatalogFromEvents(stored.ID(), events, skipInvocation)
+		t.todos = latestTodos(events, skipInvocation)
+	}
 }
 
 const workPrompt = `工作产物：默认直接回答或执行，不主动建卡片/清单。仅在 ≥3 个实质阶段（或用户要求）时用 update_todos；Auto 模式不主动写 implementation_plan（除非用户明确要求写方案/设计文档）。`

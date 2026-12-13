@@ -43,7 +43,7 @@ func (r *Run) Bind(ctx agent.Context, sessions session.Service, appName string, 
 	event := session.NewEvent(ctx, "metadata-subagent-run-"+r.ID)
 	event.Author = ctx.AgentName()
 	event.CustomMetadata = map[string]any{"subagent_run": r.link, "recorded_at": event.Timestamp}
-	parent, err := sessions.Get(ctx, &session.GetRequest{AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID()})
+	parent, err := sessions.Get(ctx, &session.GetRequest{NumRecentEvents: 1, AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID()})
 	if err != nil {
 		return fmt.Errorf("load parent session: %w", err)
 	}
@@ -67,7 +67,7 @@ func (r *Run) Input(ctx context.Context, kind string, value any) error {
 	}
 	sess := agentworker.ModelSession(ctx)
 	if sess == nil || sess.ID() != r.ID {
-		stored, err := r.sessions.Get(ctx, &session.GetRequest{AppName: r.appName, UserID: r.userID, SessionID: r.ID})
+		stored, err := r.sessions.Get(ctx, &session.GetRequest{NumRecentEvents: 1, AppName: r.appName, UserID: r.userID, SessionID: r.ID})
 		if err != nil {
 			return err
 		}
@@ -99,7 +99,7 @@ func (r *Run) Finish(ctx context.Context, data map[string]any) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_, repairErr := tukaruntime.CloseInterruptedToolCalls(ctx, r.sessions, r.appName, r.userID, r.ID)
-	stored, err := r.sessions.Get(ctx, &session.GetRequest{AppName: r.appName, UserID: r.userID, SessionID: r.ID})
+	stored, err := r.sessions.Get(ctx, &session.GetRequest{NumRecentEvents: 1, AppName: r.appName, UserID: r.userID, SessionID: r.ID})
 	if err != nil {
 		return err
 	}

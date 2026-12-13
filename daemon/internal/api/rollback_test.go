@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"google.golang.org/adk/v2/agent"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/runtime"
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
@@ -21,7 +21,7 @@ func TestRollbackEndpointOwnershipBusyAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = services.Close() }()
-	server, _ := testServer(t, func(c *Config) { c.Sessions = services.Sessions })
+	server, _ := testServer(t, func(c *Config) { c.Sessions = services.Sessions; c.SessionLookup = services.Catalog })
 	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)
@@ -88,6 +88,7 @@ func TestRollbackCancelsActiveRunAndWaitsForCleanup(t *testing.T) {
 		yield(nil, ctx.Err())
 	})
 	server := serverWithAgent(t, fake, services.Sessions)
+	server.cfg.SessionLookup = services.Catalog
 	req := httptest.NewRequest("POST", "/api/chat/run_sse", strings.NewReader(`{"sessionId":"chat","message":"question"}`))
 	setTestIdentity(req, "owner")
 	go func() { defer close(done); server.ServeHTTP(httptest.NewRecorder(), req) }()

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/google/uuid"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -144,6 +145,17 @@ func NewWithOptions(cfg llmagent.Config, executable string, parent agent.Context
 }
 
 func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *genai.Content, rc agent.RunConfig) iter.Seq2[*session.Event, error] {
+	return r.run(ctx, userID, sessionID, content, rc, false)
+}
+
+// RunExclusive is for a dedicated child session created by subagentrun.Bind.
+// Only this serial RPC loop and its synchronous callbacks may append until
+// iteration ends. Generic embedders use Run, which assumes no such ownership.
+func (r *Runner) RunExclusive(ctx context.Context, userID, sessionID string, content *genai.Content, rc agent.RunConfig) iter.Seq2[*session.Event, error] {
+	return r.run(ctx, userID, sessionID, content, rc, true)
+}
+
+func (r *Runner) run(ctx context.Context, userID, sessionID string, content *genai.Content, rc agent.RunConfig, exclusive bool) iter.Seq2[*session.Event, error] {
 	if r.local != nil {
 		return r.local.Run(ctx, userID, sessionID, content, rc)
 	}
@@ -200,6 +212,9 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 			yield(nil, err)
 			return
 		}
+		var history session.Session
+		readCtx := sessioncatalog.WithReadSource(ctx, "worker")
+		get := session.GetRequest{AppName: r.cfg.Name, UserID: userID, SessionID: sessionID}
 		for {
 			var req message
 			if err = dec.Decode(&req); err != nil {
@@ -229,8 +244,11 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 			switch req.Kind {
 			case "estimate", "summarize", "compaction_event":
 				rpcCtx := ctx
+				if req.Kind != "estimate" {
+					history = nil
+				}
 				if req.Kind == "summarize" && init.CacheSafeFork {
-					if stored, getErr := r.sessions.Get(ctx, &session.GetRequest{AppName: r.cfg.Name, UserID: userID, SessionID: sessionID}); getErr == nil && stored != nil && stored.Session != nil {
+					if stored, getErr := r.sessions.Get(readCtx, &get); getErr == nil && stored != nil && stored.Session != nil {
 						rpcCtx = workerModelContext{
 							Context: ctx,
 							session: stored.Session,
@@ -245,16 +263,41 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 				}
 				continue
 			}
-			stored, getErr := r.sessions.Get(ctx, &session.GetRequest{AppName: r.cfg.Name, UserID: userID, SessionID: sessionID})
-			if getErr != nil {
-				yield(nil, getErr)
+			if req.Kind != "append" && req.Kind != "model" && req.Kind != "tool" {
+				yield(nil, fmt.Errorf("unknown worker request %q", req.Kind))
 				return
 			}
-			ac := &callContext{Context: r.parent, base: ctx, current: stored.Session, invocationID: req.InvocationID, callID: req.CallID, actions: &session.EventActions{}}
+			current := history
+			if current == nil {
+				request := get
+				if req.Kind == "append" {
+					request.NumRecentEvents = 1
+				}
+				stored, getErr := r.sessions.Get(readCtx, &request)
+				if getErr != nil {
+					yield(nil, getErr)
+					return
+				}
+				current = stored.Session
+				if exclusive && request.NumRecentEvents == 0 {
+					history = current
+				}
+			}
+			ac := &callContext{Context: r.parent, base: ctx, current: current, invocationID: req.InvocationID, callID: req.CallID, actions: &session.EventActions{}}
 			switch req.Kind {
 			case "append":
-				err = r.sessions.AppendEvent(ctx, stored.Session, req.Event)
+				previous := current.LastUpdateTime()
+				err = r.sessions.AppendEvent(ctx, current, req.Event)
+				// Out-of-order timestamps and equal-time metadata need ADK's (time,id)
+				// sort on reload. Failed writes may already have mutated the local handle.
+				if err != nil || req.Event == nil || req.Event.Actions.Compaction != nil || !req.Event.Timestamp.After(previous) {
+					history = nil
+				}
 			case "model":
+				// Journal writes through ModelSession can add same-time metadata.
+				// Invalidate on access rather than trusting update_time as a version.
+				callbackSession := &modelCallbackSession{session: current}
+				ac.base = context.WithValue(ctx, modelSessionKey{}, callbackSession)
 				var response *model.LLMResponse
 				for _, cb := range r.cfg.BeforeModelCallbacks {
 					response, err = cb(ac, req.Request)
@@ -268,7 +311,7 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 				if err == nil && response == nil {
 					modelCtx := workerModelContext{
 						Context: ctx,
-						session: stored.Session,
+						session: current,
 						agent:   workerAgentIdentity{name: r.cfg.Name},
 					}
 					for response, modelErr := range r.cfg.Model.GenerateContent(modelCtx, req.Request, false) {
@@ -278,6 +321,9 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 						}
 						reply.Responses = append(reply.Responses, response)
 					}
+				}
+				if callbackSession.used {
+					history = nil
 				}
 			case "tool":
 				t, ok := registered[req.Tool]
@@ -312,10 +358,9 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 						err = cbErr
 					}
 				}
-			default:
-				err = fmt.Errorf("unknown worker request %q", req.Kind)
 			}
 			if err != nil {
+				history = nil
 				reply.Error = err.Error()
 			}
 			if err = enc.Encode(reply); err != nil {
@@ -431,10 +476,19 @@ type compactingModel struct {
 }
 
 type modelSessionKey struct{}
+type modelCallbackSession struct {
+	session session.Session
+	used    bool
+}
 
 // ModelSession returns the live local ADK session for model callback bookkeeping.
 func ModelSession(ctx context.Context) session.Session {
-	sess, _ := ctx.Value(modelSessionKey{}).(session.Session)
+	value := ctx.Value(modelSessionKey{})
+	if ref, ok := value.(*modelCallbackSession); ok {
+		ref.used = true
+		return ref.session
+	}
+	sess, _ := value.(session.Session)
 	return sess
 }
 

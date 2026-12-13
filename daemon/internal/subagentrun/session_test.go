@@ -1,0 +1,82 @@
+package subagentrun
+
+import (
+	"context"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/session"
+)
+
+type parentContext struct{ agent.Context }
+
+func (parentContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (parentContext) Value(any) any               { return nil }
+func (parentContext) Done() <-chan struct{}       { return nil }
+func (parentContext) Err() error                  { return nil }
+func (parentContext) AppName() string             { return "app" }
+func (parentContext) AgentName() string           { return "main" }
+func (parentContext) UserID() string              { return "owner" }
+func (parentContext) SessionID() string           { return "parent" }
+func (parentContext) InvocationID() string        { return "turn" }
+func (parentContext) FunctionCallID() string      { return "call" }
+
+type journalReads struct {
+	session.Service
+	limits []int
+}
+
+func (s *journalReads) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
+	s.limits = append(s.limits, req.NumRecentEvents)
+	return s.Service.Get(ctx, req)
+}
+
+func TestJournalUsesTailForBookkeeping(t *testing.T) {
+	ctx := t.Context()
+	svc, err := tukaruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	parent, err := svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "owner", SessionID: "parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := New(t.TempDir(), "owner", "parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer run.Close()
+	reads := &journalReads{Service: svc.Sessions}
+	if err := run.Bind(parentContext{}, reads, "child", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Input(ctx, "images", []string{"ref"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Finish(ctx, map[string]any{"status": "done"}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(reads.limits, []int{1, 1, 64, 1}) {
+		t.Fatalf("unexpected reads %v", reads.limits)
+	}
+	got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "app", UserID: "owner", SessionID: "parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Session.Events().Len() != 1 || got.Session.LastUpdateTime().UnixMicro() != parent.Session.LastUpdateTime().UnixMicro() {
+		t.Fatal("parent history anchor changed")
+	}
+	child, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "child", UserID: "owner", SessionID: run.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := child.Session.State().Get("subagent_run")
+	if err != nil || state.(map[string]any)["status"] != "done" || child.Session.Events().Len() != 2 {
+		t.Fatalf("child history: %v", err)
+	}
+}

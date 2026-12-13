@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -25,8 +28,8 @@ type bgCommit struct {
 // TryAcquireBackgroundCommit reserves an idle session for a background write.
 func (s *serializedSessionService) TryAcquireBackgroundCommit(app, user, id string) (func(), bool) {
 	key := app + "\x00" + user + "\x00" + id
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.registryMu.Lock()
+	defer s.registryMu.Unlock()
 	if s.runs[key] != nil || s.rollbacks[key] || s.bgCommits[key] != nil {
 		return nil, false
 	}
@@ -36,8 +39,8 @@ func (s *serializedSessionService) TryAcquireBackgroundCommit(app, user, id stri
 	bg := &bgCommit{done: make(chan struct{})}
 	s.bgCommits[key] = bg
 	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		s.registryMu.Lock()
+		defer s.registryMu.Unlock()
 		delete(s.bgCommits, key)
 		close(bg.done)
 	}, true
@@ -46,13 +49,13 @@ func (s *serializedSessionService) TryAcquireBackgroundCommit(app, user, id stri
 // AcquireRun coordinates HTTP and Feishu runners with history truncation.
 func (s *serializedSessionService) AcquireRun(app, user, id string, cancel context.CancelFunc) (func(), bool) {
 	key := app + "\x00" + user + "\x00" + id
-	s.mu.Lock()
+	s.registryMu.Lock()
 	for bg := s.bgCommits[key]; bg != nil; bg = s.bgCommits[key] {
-		s.mu.Unlock()
+		s.registryMu.Unlock()
 		<-bg.done
-		s.mu.Lock()
+		s.registryMu.Lock()
 	}
-	defer s.mu.Unlock()
+	defer s.registryMu.Unlock()
 	if s.runs[key] != nil || s.rollbacks[key] {
 		return nil, false
 	}
@@ -62,8 +65,8 @@ func (s *serializedSessionService) AcquireRun(app, user, id string, cancel conte
 	run := &sessionRun{cancel: cancel, done: make(chan struct{})}
 	s.runs[key] = run
 	return func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		s.registryMu.Lock()
+		defer s.registryMu.Unlock()
 		delete(s.runs, key)
 		close(run.done)
 	}, true
@@ -71,16 +74,16 @@ func (s *serializedSessionService) AcquireRun(app, user, id string, cancel conte
 
 // RunActive reports execution across all channels, including cancellation cleanup.
 func (s *serializedSessionService) RunActive(app, user, id string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.registryMu.RLock()
+	defer s.registryMu.RUnlock()
 	return s.runs[app+"\x00"+user+"\x00"+id] != nil
 }
 
 // CancelRun requests cancellation without releasing the reservation before cleanup.
 func (s *serializedSessionService) CancelRun(app, user, id string) bool {
-	s.mu.RLock()
+	s.registryMu.RLock()
 	run := s.runs[app+"\x00"+user+"\x00"+id]
-	s.mu.RUnlock()
+	s.registryMu.RUnlock()
 	if run == nil {
 		return false
 	}
@@ -93,22 +96,22 @@ func (s *serializedSessionService) CancelRun(app, user, id string) bool {
 // The caller must keep the reservation until history and client state are read.
 func (s *serializedSessionService) BeginRollback(ctx context.Context, app, user, id string) (func(), error) {
 	key := app + "\x00" + user + "\x00" + id
-	s.mu.Lock()
+	s.registryMu.Lock()
 	for bg := s.bgCommits[key]; bg != nil; bg = s.bgCommits[key] {
-		s.mu.Unlock()
+		s.registryMu.Unlock()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-bg.done:
 		}
-		s.mu.Lock()
+		s.registryMu.Lock()
 	}
 	if err := ctx.Err(); err != nil {
-		s.mu.Unlock()
+		s.registryMu.Unlock()
 		return nil, err
 	}
 	if s.rollbacks[key] {
-		s.mu.Unlock()
+		s.registryMu.Unlock()
 		return nil, ErrSessionBusy
 	}
 	if s.rollbacks == nil {
@@ -116,8 +119,8 @@ func (s *serializedSessionService) BeginRollback(ctx context.Context, app, user,
 	}
 	s.rollbacks[key] = true
 	run := s.runs[key]
-	s.mu.Unlock()
-	release := func() { s.mu.Lock(); delete(s.rollbacks, key); s.mu.Unlock() }
+	s.registryMu.Unlock()
+	release := func() { s.registryMu.Lock(); delete(s.rollbacks, key); s.registryMu.Unlock() }
 	if run != nil {
 		run.cancel()
 		select {
@@ -133,27 +136,37 @@ func (s *serializedSessionService) BeginRollback(ctx context.Context, app, user,
 // Rollback removes the selected user turn, including all its tool and model
 // events. ADK has no truncate API; this SQLite extension changes the event log
 // and its derived session state in one transaction under the service writer lock.
-func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, eventID string) error {
+func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, eventID, defaultProvider string) error {
 	key := app + "\x00" + user + "\x00" + id
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.registryMu.Lock()
 	if s.runs[key] != nil || s.bgCommits[key] != nil {
+		s.registryMu.Unlock()
 		return ErrSessionBusy
 	}
-	response, err := s.next.Get(ctx, &session.GetRequest{AppName: app, UserID: user, SessionID: id})
+	// Direct callers may not have reserved the session via BeginRollback.
+	if !s.rollbacks[key] {
+		if s.rollbacks == nil {
+			s.rollbacks = make(map[string]bool)
+		}
+		s.rollbacks[key] = true
+		defer func() { s.registryMu.Lock(); delete(s.rollbacks, key); s.registryMu.Unlock() }()
+	}
+	s.registryMu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	response, err := s.Get(sessioncatalog.WithReadSource(ctx, "rollback"), &session.GetRequest{AppName: app, UserID: user, SessionID: id})
 	if err != nil {
 		return err
 	}
 	stored := response.Session
-	var events []*session.Event
+	events := stored.Events()
 	cut := -1
-	for e := range stored.Events().All() {
-		if e.Author == "user" && e.Content != nil && e.Actions.Compaction == nil {
-			if e.ID == eventID {
-				cut = len(events)
-			}
+	for i := 0; i < events.Len(); i++ {
+		e := events.At(i)
+		if e.ID == eventID && e.Author == "user" && e.Content != nil && e.Actions.Compaction == nil {
+			cut = i
+			break
 		}
-		events = append(events, e)
 	}
 	if cut < 0 {
 		return ErrRollbackTarget
@@ -172,14 +185,20 @@ func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, 
 			metadata[k] = v
 		}
 	}
-	for _, e := range events {
+	// Preserve the provider atomically, without a synthetic event that would
+	// survive if a later DELETE or UPDATE failed.
+	if provider, _ := metadata["modelProvider"].(string); strings.TrimSpace(provider) == "" {
+		metadata["modelProvider"] = adkbridge.HistoryProvider(events, defaultProvider)
+	}
+	for e := range events.All() {
 		for k := range e.Actions.StateDelta {
 			delete(state, k)
 		}
 	}
-	for _, e := range events[:cut] {
+	for i := 0; i < cut; i++ {
+		e := events.At(i)
 		for k, v := range e.Actions.StateDelta {
-			if !strings.Contains(k, ":") || (!strings.HasPrefix(k, "app:") && !strings.HasPrefix(k, "user:") && !strings.HasPrefix(k, "temp:")) {
+			if !strings.HasPrefix(k, "app:") && !strings.HasPrefix(k, "user:") && !strings.HasPrefix(k, "temp:") {
 				state[k] = v
 			}
 		}
@@ -196,13 +215,37 @@ func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, e := range events[cut:] {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM events WHERE app_name=? AND user_id=? AND session_id=? AND id=?", app, user, id, e.ID); err != nil {
+	// Exact IDs preserve ADK's (timestamp,id) cut even for tied timestamps
+	// and legacy timestamp encodings. All chunks share this transaction.
+	for start := cut; start < events.Len(); start += 256 {
+		end := min(start+256, events.Len())
+		args := make([]any, 3, 3+end-start)
+		args[0], args[1], args[2] = app, user, id
+		for i := start; i < end; i++ {
+			args = append(args, events.At(i).ID)
+		}
+		result, err := tx.ExecContext(ctx, `DELETE FROM events WHERE app_name=? AND user_id=? AND session_id=? AND id IN (?`+strings.Repeat(",?", end-start-1)+`)`, args...)
+		if err != nil {
 			return err
 		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != int64(end-start) {
+			return fmt.Errorf("rollback deleted %d events, expected %d", n, end-start)
+		}
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE sessions SET state=?, update_time=? WHERE app_name=? AND user_id=? AND id=?", string(encoded), time.Now().UTC(), app, user, id); err != nil {
+	result, err := tx.ExecContext(ctx, "UPDATE sessions SET state=?, update_time=? WHERE app_name=? AND user_id=? AND id=?", string(encoded), time.Now().UTC(), app, user, id)
+	if err != nil {
 		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return session.ErrNotFound
 	}
 	return tx.Commit()
 }

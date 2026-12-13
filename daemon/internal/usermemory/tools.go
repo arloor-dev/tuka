@@ -1,6 +1,7 @@
 package usermemory
 
 import (
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -60,14 +61,24 @@ func (s *Service) Tools() ([]tool.Tool, error) {
 		if !Eligible(ctx.UserID()) {
 			return Note{}, ErrIdentity
 		}
-		stored, err := s.cfg.Sessions.Get(ctx, &session.GetRequest{AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID()})
-		if err != nil {
-			return Note{}, err
-		}
 		var sources []Source
-		for e := range stored.Session.Events().All() {
-			if e.Author == "user" && e.InvocationID == ctx.InvocationID() {
-				sources = append(sources, Source{SessionID: ctx.SessionID(), EventID: e.ID})
+		if lookup := s.cfg.SessionLookup; lookup != nil {
+			ids, err := lookup.UserEventIDs(ctx, ctx.AppName(), ctx.UserID(), ctx.SessionID(), ctx.InvocationID())
+			if err != nil {
+				return Note{}, err
+			}
+			for _, id := range ids {
+				sources = append(sources, Source{SessionID: ctx.SessionID(), EventID: id})
+			}
+		} else {
+			stored, err := s.cfg.Sessions.Get(sessioncatalog.WithReadSource(ctx, "memory"), &session.GetRequest{AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID()})
+			if err != nil {
+				return Note{}, err
+			}
+			for e := range stored.Session.Events().All() {
+				if e.Author == "user" && e.InvocationID == ctx.InvocationID() {
+					sources = append(sources, Source{SessionID: ctx.SessionID(), EventID: e.ID})
+				}
 			}
 		}
 		return s.Write(ctx, ctx.UserID(), in.Path, in.Content, in.ExpectedRevision, sources)

@@ -23,24 +23,36 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid_argument", "请选择需要重新编辑的用户问答轮次")
 		return
 	}
-	stored, err := s.storedSession(r.Context(), user, id)
+	if !safeIdentity.MatchString(id) {
+		s.writeSessionLookupError(w, "rollback session lookup", errInvalidSessionID)
+		return
+	}
+	var valid bool
+	var err error
+	if lookup := s.cfg.SessionLookup; lookup != nil {
+		valid, err = lookup.IsRollbackTarget(r.Context(), s.cfg.AppName, user, id, input.EventID)
+	} else {
+		var stored session.Session
+		stored, err = s.storedSession(r.Context(), user, id)
+		if err == nil {
+			for event := range stored.Events().All() {
+				if event.ID == input.EventID && event.Author == "user" && event.Content != nil && event.Actions.Compaction == nil {
+					valid = true
+					break
+				}
+			}
+		}
+	}
 	if err != nil {
 		s.writeSessionLookupError(w, "rollback session lookup", err)
 		return
-	}
-	valid := false
-	for event := range stored.Events().All() {
-		if event.ID == input.EventID && event.Author == "user" && event.Content != nil && event.Actions.Compaction == nil {
-			valid = true
-			break
-		}
 	}
 	if !valid {
 		writeError(w, 400, "invalid_argument", "回滚目标不是已保存的用户消息")
 		return
 	}
 	service, ok := s.cfg.Sessions.(interface {
-		Rollback(context.Context, string, string, string, string) error
+		Rollback(context.Context, string, string, string, string, string) error
 		BeginRollback(context.Context, string, string, string) (func(), error)
 	})
 	if !ok {
@@ -73,30 +85,20 @@ func (s *Server) rollbackSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer release()
-	// Cancellation may have persisted final tool results; use a fresh snapshot.
-	stored, err = s.storedSession(r.Context(), user, id)
-	if err != nil {
-		s.writeSessionLookupError(w, "reload stopped session", err)
-		return
-	}
-	// Upgrade legacy sessions before their last provider continuation is removed.
-	if value, _ := stored.State().Get(sessionModelKey); value == nil || value == "" {
-		event := session.NewEvent(r.Context(), "metadata-rollback-model")
-		event.Author = "system"
-		event.Actions.StateDelta[sessionModelKey] = s.sessionModel(stored)
-		if err := s.cfg.Sessions.AppendEvent(r.Context(), stored, event); err != nil {
-			s.internalError(w, "preserve rollback model", err)
-			return
-		}
-	}
+	// The writer revalidates the target and resolves any legacy provider on
+	// the same post-cleanup snapshot used for state replay.
 	if s.cfg.Memories != nil {
-		if err := s.cfg.Memories.CancelSessionLearning(r.Context(), user, id); err != nil {
+		if err := s.cfg.Memories.CancelSessionLearning(ctx, user, id); err != nil {
 			s.internalError(w, "cancel rollback learning", err)
 			return
 		}
 	}
-	if err := service.Rollback(r.Context(), s.cfg.AppName, user, id, input.EventID); err != nil {
-		if errors.Is(err, tukeruntime.ErrSessionBusy) {
+	if err := service.Rollback(ctx, s.cfg.AppName, user, id, input.EventID, s.defaultModel()); err != nil {
+		if isSessionNotFound(err) {
+			s.writeSessionLookupError(w, "reload stopped session", err)
+			return
+		}
+		if errors.Is(err, tukeruntime.ErrSessionBusy) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			writeError(w, 409, "session_busy", "会话正在生成回答，请稍后回滚")
 			return
 		}

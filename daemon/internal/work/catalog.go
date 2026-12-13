@@ -117,13 +117,18 @@ func (f Files) migrate(sid string, ev *session.Event, call string, raw map[strin
 }
 
 func (f Files) Catalog(stored session.Session) catalog {
-	var c catalog
 	if stored == nil {
 		return nil
 	}
+	return f.CatalogFromEvents(stored.ID(), stored.Events(), "")
+}
+
+// CatalogFromEvents reuses an immutable snapshot, excluding any uncommitted invocation.
+func (f Files) CatalogFromEvents(id string, events session.Events, skipInvocation string) catalog {
+	var c catalog
 	calls := map[string]Document{}
-	for ev := range stored.Events().All() {
-		if ev.Partial {
+	for ev := range events.All() {
+		if (skipInvocation != "" && ev.InvocationID == skipInvocation) || ev.Partial {
 			continue
 		}
 		if f.root != "" && ev.Content != nil {
@@ -148,7 +153,7 @@ func (f Files) Catalog(stored session.Session) catalog {
 					if !ok || res.Response["artifact_id"] != nil || res.Response["error"] != nil || ev.Actions.StateDelta[versionKey] != nil {
 						continue
 					}
-					if e, ok := f.migrate(stored.ID(), ev, res.ID, res.Response, doc); ok {
+					if e, ok := f.migrate(id, ev, res.ID, res.Response, doc); ok {
 						c = append(c, e)
 					}
 				}
@@ -165,14 +170,11 @@ func (f Files) Catalog(stored session.Session) catalog {
 	return c
 }
 
-func latestTodos(stored session.Session) []Todo {
-	if stored == nil {
-		return nil
-	}
+func latestTodos(events session.Events, skipInvocation string) []Todo {
 	calls := map[string][]Todo{}
 	var latest []Todo
-	for ev := range stored.Events().All() {
-		if ev.Partial || ev.Content == nil {
+	for ev := range events.All() {
+		if (skipInvocation != "" && ev.InvocationID == skipInvocation) || ev.Partial || ev.Content == nil {
 			continue
 		}
 		for _, part := range ev.Content.Parts {

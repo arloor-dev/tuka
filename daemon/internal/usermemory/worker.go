@@ -16,6 +16,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -442,6 +443,14 @@ func (s *Service) extract(ctx context.Context, state userState, notes []Note, jo
 	evidence := extractionEvidence{missingSessions: map[string]bool{}}
 	sourceTimes := map[Source]time.Time{}
 	loadedSessions := make(map[string]session.Session)
+	// Group the requested invocations once, but emit evidence in job order.
+	grouped := make(map[string]map[string][]*session.Event)
+	for _, j := range jobs {
+		if grouped[j.SessionID] == nil {
+			grouped[j.SessionID] = make(map[string][]*session.Event)
+		}
+		grouped[j.SessionID][j.InvocationID] = nil
+	}
 	var lastUserText string
 	var lastUserJob time.Time
 	for _, j := range jobs {
@@ -450,7 +459,7 @@ func (s *Service) extract(ctx context.Context, state userState, notes []Note, jo
 		}
 		sess, loaded := loadedSessions[j.SessionID]
 		if !loaded {
-			result, err := s.cfg.Sessions.Get(ctx, &session.GetRequest{AppName: s.cfg.AppName, UserID: state.UserID, SessionID: j.SessionID})
+			result, err := s.cfg.Sessions.Get(sessioncatalog.WithReadSource(ctx, "memory"), &session.GetRequest{AppName: s.cfg.AppName, UserID: state.UserID, SessionID: j.SessionID})
 			if err == nil {
 				sess = result.Session
 			} else if ctx.Err() != nil {
@@ -459,13 +468,21 @@ func (s *Service) extract(ctx context.Context, state userState, notes []Note, jo
 				return nil, evidence, &extractionError{"session_read_failed", err}
 			}
 			loadedSessions[j.SessionID] = sess
+			if sess != nil {
+				byInvocation := grouped[j.SessionID]
+				for e := range sess.Events().All() {
+					if _, ok := byInvocation[e.InvocationID]; ok {
+						byInvocation[e.InvocationID] = append(byInvocation[e.InvocationID], e)
+					}
+				}
+			}
 		}
 		if sess == nil {
 			evidence.missingSessions[j.InvocationID] = true
 			continue
 		}
-		for e := range sess.Events().All() {
-			if e.InvocationID != j.InvocationID || e.Partial || e.Actions.Compaction != nil || IsSnapshot(e) || strings.HasPrefix(e.InvocationID, "metadata-") || e.Timestamp.Before(s.enabledAt) || !e.Timestamp.After(state.ManualBarrier) {
+		for _, e := range grouped[j.SessionID][j.InvocationID] {
+			if e.Partial || e.Actions.Compaction != nil || IsSnapshot(e) || strings.HasPrefix(e.InvocationID, "metadata-") || e.Timestamp.Before(s.enabledAt) || !e.Timestamp.After(state.ManualBarrier) {
 				continue
 			}
 			if e.Content == nil {

@@ -62,6 +62,18 @@ func (s *Server) projects(w http.ResponseWriter, r *http.Request) {
 func (s *Server) resolveWorkspaceRoots(w http.ResponseWriter, r *http.Request, user string) ([]string, bool) {
 	roots := []string{s.cfg.WorkspaceDir}
 	if sid := r.URL.Query().Get("sessionId"); sid != "" {
+		if !safeIdentity.MatchString(sid) {
+			s.writeSessionLookupError(w, "workspace session", errInvalidSessionID)
+			return nil, false
+		}
+		if lookup := s.cfg.SessionLookup; lookup != nil {
+			value, err := lookup.WorkspaceRoots(r.Context(), s.cfg.AppName, user, sid)
+			if err != nil {
+				s.writeSessionLookupError(w, "workspace session", err)
+				return nil, false
+			}
+			return workspace.RootsFromValue(value, s.cfg.WorkspaceDir), true
+		}
 		sess, err := s.storedSession(r.Context(), user, sid)
 		if err != nil {
 			s.writeSessionLookupError(w, "workspace session", err)

@@ -803,6 +803,26 @@ func ContinuationProvider(signature []byte) (string, bool) {
 	return envelope.Provider, true
 }
 
+// HistoryProvider recovers the binding of a legacy session before continuation
+// envelopes are replayed or removed by a rollback.
+func HistoryProvider(events session.Events, defaultProvider string) string {
+	for index := events.Len() - 1; index >= 0; index-- {
+		event := events.At(index)
+		if event == nil || event.Content == nil {
+			continue
+		}
+		for _, part := range event.Content.Parts {
+			if part == nil {
+				continue
+			}
+			if provider, ok := ContinuationProvider(part.ThoughtSignature); ok {
+				return provider
+			}
+		}
+	}
+	return defaultProvider
+}
+
 // StoredWebSearchStatuses recovers display statuses from persisted model
 // content without exposing the provider's search payload or reasoning.
 func StoredWebSearchStatuses(content *genai.Content) []tukemodel.HostedToolStatus {

@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,8 +61,9 @@ type Object struct {
 
 // Store persists blobs under <root>/blobs/<aa>/<sha256> and indexes metadata in SQLite.
 type Store struct {
-	root string
-	db   *sql.DB
+	reader *sql.DB
+	root   string
+	db     *sql.DB
 
 	pdfMu    sync.Mutex
 	pdfPages map[string]int
@@ -93,6 +95,13 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 
 // New initializes a local media store rooted at root using the shared SQLite db.
 func New(ctx context.Context, root string, db *sql.DB) (*Store, error) {
+	return NewWithReader(ctx, root, db, db)
+}
+
+func NewWithReader(ctx context.Context, root string, db, reader *sql.DB) (*Store, error) {
+	if reader == nil {
+		return nil, fmt.Errorf("reader is required")
+	}
 	root = strings.TrimSpace(root)
 	if root == "" {
 		return nil, fmt.Errorf("localmedia root directory is required")
@@ -110,7 +119,7 @@ func New(ctx context.Context, root string, db *sql.DB) (*Store, error) {
 	if err := Migrate(ctx, db); err != nil {
 		return nil, err
 	}
-	return &Store{root: absRoot, db: db}, nil
+	return &Store{reader: reader, root: absRoot, db: db}, nil
 }
 
 // Root returns the absolute media root directory.
@@ -236,7 +245,7 @@ func (s *Store) Stat(ctx context.Context, ref string) (Object, error) {
 	}
 	var obj Object
 	var createdAt string
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader.QueryRowContext(ctx, `
 		SELECT sha256, mime_type, size_bytes, width, height, original_name, created_at
 		FROM tuka_media_objects
 		WHERE sha256 = ?`, id,
@@ -267,7 +276,7 @@ func (s *Store) Dimensions(ctx context.Context, ref string) (int, int, bool) {
 		return 0, 0, false
 	}
 	var width, height int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.reader.QueryRowContext(ctx, `
 		SELECT width, height
 		FROM tuka_media_objects
 		WHERE sha256 = ?`, id,
@@ -278,6 +287,46 @@ func (s *Store) Dimensions(ctx context.Context, ref string) (int, int, bool) {
 	if width > 0 && height > 0 {
 		return width, height, true
 	}
+	return s.probeDimensions(ctx, id)
+}
+
+// LookupDimensions fills a de-duplicated set of SHA-256 IDs. Close each read
+// before probing legacy blobs: their backfill needs the writer connection.
+func (s *Store) LookupDimensions(ctx context.Context, dims map[string][2]int) {
+	args := make([]any, 0, len(dims))
+	for id := range dims {
+		args = append(args, id)
+	}
+	for batch := range slices.Chunk(args, 256) {
+		rows, err := s.reader.QueryContext(ctx, `SELECT sha256,width,height FROM tuka_media_objects WHERE sha256 IN (?`+strings.Repeat(",?", len(batch)-1)+`)`, batch...)
+		if err != nil {
+			return
+		}
+		var legacy []string
+		for rows.Next() {
+			var id string
+			var w, h int
+			if err := rows.Scan(&id, &w, &h); err != nil {
+				continue
+			}
+			if w > 0 && h > 0 {
+				dims[id] = [2]int{w, h}
+			} else {
+				legacy = append(legacy, id)
+			}
+		}
+		rows.Close()
+		for _, id := range legacy {
+			if ctx.Err() != nil {
+				return
+			}
+			w, h, _ := s.probeDimensions(ctx, id)
+			dims[id] = [2]int{w, h}
+		}
+	}
+}
+
+func (s *Store) probeDimensions(ctx context.Context, id string) (int, int, bool) {
 	f, err := os.Open(s.blobPath(id))
 	if err != nil {
 		return 0, 0, false

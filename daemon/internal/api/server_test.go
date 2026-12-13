@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,11 +56,26 @@ func (sessionCatalogFunc) UpdateNavigation(context.Context, string, string, stri
 
 type countingSessionService struct {
 	session.Service
-	getCalls int
+	getCalls    atomic.Int64
+	fullCalls   atomic.Int64
+	oneCalls    atomic.Int64
+	repairCalls atomic.Int64
+	afterCalls  atomic.Int64
 }
 
 func (s *countingSessionService) Get(ctx context.Context, request *session.GetRequest) (*session.GetResponse, error) {
-	s.getCalls++
+	s.getCalls.Add(1)
+	switch {
+	case !request.After.IsZero():
+		s.afterCalls.Add(1)
+	case request.NumRecentEvents == 1:
+		s.oneCalls.Add(1)
+	case request.NumRecentEvents == 64:
+		s.repairCalls.Add(1)
+	}
+	if request.NumRecentEvents == 0 && request.After.IsZero() {
+		s.fullCalls.Add(1)
+	}
 	return s.Service.Get(ctx, request)
 }
 
@@ -336,8 +352,8 @@ func TestLegacySessionListDoesNotLoadSessionDetails(t *testing.T) {
 	setTestIdentity(request, "test-user")
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusOK || counted.getCalls != 0 {
-		t.Fatalf("status = %d, get calls = %d, body = %s", recorder.Code, counted.getCalls, recorder.Body.String())
+	if recorder.Code != http.StatusOK || counted.getCalls.Load() != 0 {
+		t.Fatalf("status = %d, get calls = %d, body = %s", recorder.Code, counted.getCalls.Load(), recorder.Body.String())
 	}
 	var response struct {
 		Sessions []map[string]any `json:"sessions"`
@@ -814,6 +830,22 @@ func TestHistoricalSessionInfersProviderFromContinuationEnvelope(t *testing.T) {
 	if got := server.sessionModel(stored); got != "openai" {
 		t.Fatalf("session model = %q, want openai", got)
 	}
+	tail := session.NewEvent(t.Context(), "metadata-later")
+	tail.Author = "system"
+	if err := service.AppendEvent(t.Context(), created.Session, tail); err != nil {
+		t.Fatal(err)
+	}
+	counted := &countingSessionService{Service: service}
+	server.cfg.Sessions = counted
+	server.cfg.RunnerRestoresWork = true
+	req := httptest.NewRequest("POST", "/api/chat/run_sse", strings.NewReader(`{"sessionId":"historical-openai","message":"follow-up","model":"deepseek"}`))
+	setTestIdentity(req, "test-user")
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, req)
+	if w.Code != 409 || counted.oneCalls.Load() != 1 || counted.fullCalls.Load() != 1 || !strings.Contains(w.Body.String(), "model_locked") {
+		t.Fatalf("legacy fallback: %d %s", w.Code, w.Body.String())
+	}
+
 }
 
 func TestProjectorExposesThinkingByDefault(t *testing.T) {
@@ -1610,12 +1642,13 @@ func TestSessionDetailLogsSQLitePoolWait(t *testing.T) {
 		config.Sessions = services.Sessions
 		config.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	})
-	conn, err := services.DB().Conn(ctx)
+	services.ReadDB().SetMaxOpenConns(1)
+	conn, err := services.ReadDB().Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	waitCount := services.DB().Stats().WaitCount
+	waitCount := services.ReadDB().Stats().WaitCount
 	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/chat/sessions/timed-session", nil)
 	setTestIdentity(request, "owner")
 	request.Header.Set(sessionLoadRequestIDHeader, "desktop-request")
@@ -1627,7 +1660,7 @@ func TestSessionDetailLogsSQLitePoolWait(t *testing.T) {
 	}()
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
-	for services.DB().Stats().WaitCount == waitCount {
+	for services.ReadDB().Stats().WaitCount == waitCount {
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
@@ -3199,4 +3232,71 @@ func TestRunSSETerminalErrorIsPublishedAndClearedOnNextRun(t *testing.T) {
 		t.Fatalf("successful run carried an error: %#v", payload)
 	}
 	poll(false, nil)
+}
+
+func TestSessionDetailAndWorkspaceReadOnce(t *testing.T) {
+	ctx := t.Context()
+	svc, err := runtime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "open.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	root := t.TempDir()
+	c, err := svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat", State: map[string]any{"workspaceRoots": []string{root}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, author := range []string{"user", "agent", "user"} {
+		e := session.NewEvent(ctx, "turn")
+		e.Author = author
+		e.Content = genai.NewContentFromText("hi", genai.RoleUser)
+		if err := svc.Sessions.AppendEvent(ctx, c.Session, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids, err := svc.Catalog.UserEventIDs(ctx, "tuke", "owner", "chat", "turn")
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("ids=%v: %v", ids, err)
+	}
+	if _, err := svc.Catalog.UserEventIDs(ctx, "tuke", "other", "chat", "turn"); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("ownership: %v", err)
+	}
+	counted := &countingSessionService{Service: svc.Sessions}
+	server, _ := testServer(t, func(cfg *Config) { cfg.Sessions = counted; cfg.SessionLookup = svc.Catalog })
+	for _, path := range []string{"sessions/chat", "workspace?sessionId=chat", "workspace/git?sessionId=chat", "sessions/chat/run_events"} {
+		for user, status := range map[string]int{"owner": 200, "other": 404} {
+			req := httptest.NewRequest("GET", "/api/chat/"+path, nil)
+			setTestIdentity(req, user)
+			w := httptest.NewRecorder()
+			server.ServeHTTP(w, req)
+			if w.Code != status {
+				t.Fatalf("%s %s: %d", user, path, w.Code)
+			}
+		}
+	}
+	// The detail endpoint is the only full read, once for each identity.
+	if counted.getCalls.Load() != 2 || counted.fullCalls.Load() != 2 {
+		t.Fatalf("gets %d full %d", counted.getCalls.Load(), counted.fullCalls.Load())
+	}
+	req := httptest.NewRequest("PATCH", "/api/chat/sessions/chat", strings.NewReader(`{"title":"updated"}`))
+	setTestIdentity(req, "owner")
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, req)
+	if w.Code != 200 || counted.fullCalls.Load() != 3 {
+		t.Fatalf("rename status=%d full=%d", w.Code, counted.fullCalls.Load())
+	}
+	var payload struct{ Session SessionSummary }
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := sessionSummary(got.Session); !reflect.DeepEqual(payload.Session, want) {
+		t.Fatalf("summary: %+v want %+v", payload.Session, want)
+	}
+	if changed, err := server.persistGeneratedTitle(ctx, "owner", "chat", "updated", "auto"); err != nil || !changed || counted.fullCalls.Load() != 3 || counted.oneCalls.Load() != 1 {
+		t.Fatalf("async title: %t %v", changed, err)
+	}
 }

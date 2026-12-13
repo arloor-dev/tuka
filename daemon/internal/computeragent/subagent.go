@@ -668,7 +668,7 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 		stopReason        string
 		stopDetail        string
 	)
-	for event, runErr := range subRunner.Run(
+	for event, runErr := range subRunner.RunExclusive(
 		runCtx,
 		userID,
 		subSessionID,

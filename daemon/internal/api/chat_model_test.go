@@ -17,20 +17,44 @@ import (
 	"github.com/arloor/tuka/daemon/internal/model/provider/deepseek"
 	"github.com/arloor/tuka/daemon/internal/model/provider/openairesponses"
 	"github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/work"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 )
+
+type countedRunSessions struct{ *countingSessionService }
+
+func (s *countedRunSessions) AcquireRun(a, u, id string, cancel context.CancelFunc) (func(), bool) {
+	return s.Service.(interface {
+		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
+	}).AcquireRun(a, u, id, cancel)
+}
+func (s *countedRunSessions) RunActive(a, u, id string) bool {
+	return s.Service.(interface {
+		RunActive(string, string, string) bool
+	}).RunActive(a, u, id)
+}
+func (s *countedRunSessions) CancelRun(a, u, id string) bool {
+	return s.Service.(interface {
+		CancelRun(string, string, string) bool
+	}).CancelRun(a, u, id)
+}
 
 func TestChatModelSwitchEndToEnd(t *testing.T) {
 	// Capture the actual Responses wire request after ADK history replay.
 	requests := make(chan string, 10)
 	var catalogCalls atomic.Int32
+	counted := &countingSessionService{}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/models" {
 			catalogCalls.Add(1)
 			_, _ = fmt.Fprint(w, `{"models":[{"slug":"gpt-5.4","context_window":8000},{"slug":"gpt-6.2","context_length":1000},{"slug":"gpt-tiny","context_window":200,"max_context_window":8000}]}`)
 			return
+		}
+		if counted.fullCalls.Load() != 1 {
+			t.Errorf("full history reads before model: %d", counted.fullCalls.Load())
 		}
 		var wire struct {
 			Model     string
@@ -82,12 +106,17 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 	}
 	defer func() { _ = services.Close() }()
 	sessions := services.Sessions
-	run, err := runner.New(runner.Config{AppName: "tuke", Agent: root, SessionService: sessions})
+	counted.Service = sessions
+	restore, err := plugin.New(plugin.Config{Name: "restore", BeforeRunCallback: work.BeforeRun})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{AppName: "tuke", Agent: root, SessionService: counted, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{restore}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server, err := NewServer(Config{
-		AppName: "tuke", Sessions: sessions, InternalAPIKey: testInternalAPIKey, DefaultModel: "openai",
+		AppName: "tuke", RunnerRestoresWork: true, Sessions: &countedRunSessions{countingSessionService: counted}, InternalAPIKey: testInternalAPIKey, DefaultModel: "openai",
 		Runtimes: map[string]ModelRuntime{"openai": {Runner: run, MainLLM: bridge}},
 	})
 	if err != nil {
@@ -126,7 +155,13 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(body))
 		setTestIdentity(req, "user")
 		rec := httptest.NewRecorder()
+		counted.fullCalls.Store(0)
+		counted.oneCalls.Store(0)
+		counted.repairCalls.Store(0)
 		server.ServeHTTP(rec, req)
+		if !tc.newSession && (counted.fullCalls.Load() != 1 || counted.oneCalls.Load() != 1 || counted.repairCalls.Load() != 1) {
+			t.Fatalf("history calls full=%d tail1=%d tail64=%d", counted.fullCalls.Load(), counted.oneCalls.Load(), counted.repairCalls.Load())
+		}
 		if tc.want == "" {
 			stored, getErr := sessions.Get(t.Context(), &session.GetRequest{AppName: "tuke", UserID: "user", SessionID: sid})
 			if getErr != nil {

@@ -167,7 +167,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	app.addCloser(func(context.Context) { _ = services.Close() })
 	_ = os.Chmod(databasePath, 0o600)
 
-	mediaStore, err := localmedia.New(ctx, mediaDir, services.DB())
+	mediaStore, err := localmedia.NewWithReader(ctx, mediaDir, services.DB(), services.ReadDB())
 	if err != nil {
 		return app, fmt.Errorf("configure local media store: %w", err)
 	}
@@ -188,7 +188,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		return app, fmt.Errorf("configure scheduled tasks store: %w", err)
 	}
 
-	projectStore, err := workspace.NewStore(ctx, services.DB(), toolDeniedDirectories)
+	projectStore, err := workspace.NewStoreWithReader(ctx, services.DB(), services.ReadDB(), toolDeniedDirectories)
 	if err != nil {
 		return app, fmt.Errorf("configure projects: %w", err)
 	}
@@ -351,7 +351,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if wsPluginErr != nil {
 		return app, fmt.Errorf("configure workspace snapshot plugin: %w", wsPluginErr)
 	}
-	runnerPlugins = append(runnerPlugins, workspacePlugin)
+	workPlugin, err := plugin.New(plugin.Config{Name: "tuka_work_restore", BeforeRunCallback: work.BeforeRun})
+	if err != nil {
+		return app, fmt.Errorf("configure work restore plugin: %w", err)
+	}
+	runnerPlugins = append(runnerPlugins, workPlugin, workspacePlugin)
 	if cfg.Memory.Enabled && len(providers) > 0 {
 		directory := cfg.Memory.Directory
 		if directory == "" {
@@ -370,7 +374,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 		memories, memErr := usermemory.New(usermemory.Config{
 			Directory: directory, AppName: cfg.AppName, AgentName: cfg.AgentName,
-			Sessions: services.Sessions, Model: stack.MemoryLLM, Logger: logger, IdleAfter: cfg.Memory.IdleAfter,
+			Sessions: services.Sessions, SessionLookup: services.Catalog, Model: stack.MemoryLLM, Logger: logger, IdleAfter: cfg.Memory.IdleAfter,
 			ProjectName: func(lookupCtx context.Context, userID, projectID string) (string, error) {
 				p, lookupErr := projectStore.Get(lookupCtx, userID, projectID)
 				if lookupErr != nil {
@@ -933,6 +937,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		Models:             providers,
 		DefaultModel:       app.DefaultModel,
 		SessionCatalog:     services.Catalog,
+		SessionLookup:      services.Catalog,
 		InternalAPIKey:     cfg.HTTP.InternalAPIKey,
 		DefaultUserID:      cfg.HTTP.DefaultUserID,
 		Logger:             logger,
@@ -960,6 +965,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		Version:            cfg.Version,
 		Headless:           cfg.Headless,
 		WorkDataDir:        workDataDir,
+		RunnerRestoresWork: true,
 		IdleCompaction:     app.idleCompactor,
 		OpenAIOAuth:        openAIOAuthMgr,
 		OpenAIOAuthActive:  openAIOAuthActive,

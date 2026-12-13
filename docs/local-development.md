@@ -213,6 +213,45 @@ cd android
 .\gradlew.bat testProdDebugUnitTest
 ```
 
+### SQLite 会话性能与并发回归
+
+在 `daemon/` 执行。只用测试临时目录的合成文件库，不要把个人聊天库用于压测。macOS 可先 `export TMPDIR=/private/tmp`。
+
+```bash
+go test -gcflags="all=-N -l" -count=1 ./...
+go test -race -gcflags="all=-N -l" -count=3 ./internal/runtime ./internal/sessioncatalog ./internal/agentworker ./internal/contextcompact ./internal/api
+go test -gcflags="all=-N -l" -run TestCatalogProductionQueryPlans -v ./internal/sessioncatalog
+go test -gcflags="all=-N -l" -run '^$' -bench 'BenchmarkSession' -benchtime=5x -benchmem -count=5 ./internal/runtime ./internal/api
+out=$(mktemp -d)
+go test -gcflags="all=-N -l" -run '^$' -bench 'BenchmarkSessionMixedDetail/events2000$' -benchtime=35x -o "$out/api.test" -cpuprofile="$out/cpu" -memprofile="$out/mem" ./internal/api
+go tool pprof -top -cum -alloc_space "$out/api.test" "$out/mem"
+go tool pprof -top -cum "$out/api.test" "$out/cpu"
+```
+
+`TestReadSnapshotDoesNotBlockWriter` 在读到 sessions 后暂停查询，验证同会话及异会话写入、运行登记与取消、共享状态一致性和读者释放后的 checkpoint。`TestConcurrentSessionSequence` 检查并发可见版本。`TestSessionServiceContract` 对照原生 ADK、单池和双池读取；契约测试用官方追加，避免产品额外注入的毫秒时间戳在 JSON 往返中从 int64 变成 float64 造成类型差异。产品追加另测。`TestRollbackSameTimestampAcrossBatches` 模拟第三批漏删并在重开后检查外键与完整性。
+
+2026-12-13，macOS arm64、Go 1.27.5，本机合成样本，基线 `d4f886c`。下表为上述禁用优化基准的五组中位数，`tail0` 代表全量。目录 5,000 条，空闲查询均实际返回 32 条。B/op 为累计分配，不是 RSS。
+
+| 操作 | 基线 | 优化后 |
+| --- | ---: | ---: |
+| 2,000 条摘要，倒序无命中 | 6.170 ms / 32,849,030 B | 0.038 ms / 16,600 B |
+| 目录前 20 条，非置顶 / 稀疏置顶 | 12.882 / 12.222 ms | 0.549 / 2.904 ms |
+| 空闲候选，宽 / 窄窗口 | 22.172 / 7.308 ms | 0.481 / 0.473 ms |
+| 2,000 条纯文本完整 Get | 42.495 ms | 43.236 ms |
+| 追加小事件，额外 State 0 / 64 KiB | 0.233 / 0.695 ms | 0.246 / 0.769 ms |
+
+另用正常优化构建、2,000 条约 2 KiB 文本，预热后每组 101 次，前后交替三组，取各分位数的中位数。跨会话样本在读池出现占用后发起另一个会话的追加；是否真正并行由上述屏障测试另行验证。不能与禁用优化基准混比。
+
+| 操作 | 基线 p50 / p95 / p99 | 优化后 p50 / p95 / p99 |
+| --- | ---: | ---: |
+| 跨会话追加（ms） | 13.804 / 14.389 / 16.089 | 0.381 / 0.518 / 0.589 |
+| 无竞争追加（µs） | 95.7 / 121.8 / 135.4 | 107.9 / 131.3 / 151.6 |
+| 完整 Get（ms） | 13.533 / 13.891 / 14.568 | 13.725 / 14.195 / 14.341 |
+
+写入代价：合成库清空 WAL 并仅在实验中关闭自动 checkpoint 后，500 次小追加的 WAL 从 13,843,232 增至 15,960,912 字节（约 +15%）。保留空闲索引以换取范围查询收益；生产不修改 checkpoint 或同步策略。跟踪详情时，`stored_events`、`visible_events`、`projected_events` 分别表示存储条数、全部可见条数、响应窗口条数。连接池等待增量是池级竞争，不等于单请求等待时长；读路径无写锁等待。
+
+**仍需评估的瓶颈**：混合 2,000 条详情的累计分配采样中，ADK Get 约 36%（含 GORM Scan 28%、事件转换 8%），投影约 33%，JSON 编码约 21%。混合 10,000 条时 `tail=80` 将响应从约 6.9 MB 降至 64 KB，但耗时仅从 210 降到 190 ms，仍分配约 145 MB。若真实桌面首屏也受此限制，优先评估按可见事件分页。64 KiB 额外 State 使追加分配从约 44 KB 增至 506 KB，是否外置需核实真实 State 分布和备份需求。这些测量不支持直接裁剪模型历史。
+
 ---
 
 ## 8. 品牌图标更新
