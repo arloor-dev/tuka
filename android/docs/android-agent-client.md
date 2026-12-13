@@ -1,23 +1,17 @@
 # Android Agent 客户端
 
-聊天是 App 里最重的一块：先上传附件，再 SSE 收流；客户端一断，服务端 run 仍继续，再用 `run_events` 续上，最后用持久 Session 对账。
+Android 先将附件上传到选中的 Tuka 目标，再用 SSE 发送消息并接收增量事件。断线不等于停止任务：客户端通过 `run_events` 续传，最终以持久化会话详情为准。
 
-HTTP 契约见 [stock-mobile-api/README.md](../../stock-mobile-api/README.md)。Event 的通用语义见 tuke [references/frontend-interaction-model.md](../../tuke/references/frontend-interaction-model.md)。这里只写 Android 落地。
+## 目标与接口路径
 
-## 边界
+`AgentScreen` → `AgentViewModel` → `AgentRepository`（OkHttp）。[AppContainer](../app/src/main/java/com/anonymous/stocknative/nativeapp/di/AppContainer.kt) 配置内置目标，[TukaTargetStore](../app/src/main/java/com/anonymous/stocknative/nativeapp/core/agent/TukaTargetStore.kt) 管理目标选择。下文的路径均相对于当前 `TukaTarget.baseUrl`。
 
-```text
-AgentScreen
-  -> AgentViewModel
-       -> AgentRepository  (OkHttp)
-            -> stock-mobile-api /api/agent/*
-                 |- run_sse / sessions / run_events  -> tuke /api/chat/*
-                 |- media                             -> media-gateway
-```
+| 目标 | `baseUrl` | 请求如何到达 `tukad` |
+| --- | --- | --- |
+| 默认云端 | `${BuildConfig.API_BASE_URL}/api/agent/tuka` | App 携带移动账号登录凭据；[Android BFF](../../android-bff/README.md) 校验登录态并使用服务端配置转发。APK 不内置云端 `tukad` 密钥。 |
+| 自定义 | 手动配置或 `tuka://connect` 导入的目标根地址 | App 使用该目标的凭据直连，不经移动 BFF。 |
 
-- 域名：`BuildConfig.AGENT_BASE_URL`，默认等于 `API_BASE_URL`。
-- 鉴权：`AuthInterceptor` 给所有请求加 `Authorization: Bearer`。
-- SSE 单独一个 `readTimeout = 0` 的 OkHttp client。
+例如发送消息时，默认目标访问 `${BuildConfig.API_BASE_URL}/api/agent/tuka/api/chat/run_sse`，经 [BFF 转发](../../android-bff/src/service/tuka_proxy_service.rs)到 `tukad` 的 `/api/chat/run_sse`。自定义目标直接访问 `${target.baseUrl}/api/chat/run_sse`。不带 `tuka` 的 `/api/agent/run_sse` 是旧 `tuke` 兼容接口。
 
 实现入口：
 
@@ -27,19 +21,16 @@ AgentScreen
 
 ## 发送一轮
 
-1. 图片/文件先 `POST /api/agent/media`（multipart 字段 `file`），拿到稳定 `url`。
-2. 界面立刻插入一条 `local=true` 的用户消息。
-3. `POST /api/agent/run_sse`，body 形如 `{"message","sessionId?","model?","images","files"}`。
-4. 新会话不带 `sessionId`。`model` 只在这时生效；已有会话沿用会话创建时的模型。
-5. 首帧 `session` 带来 `sessionId` / `title` / `isNew` / `model`，ViewModel 把草稿会话换成这个 id。
+1. 用 `GET /api/chat/capabilities` 探测目标能力，`GET /api/chat/models` 获取默认模型、模型目录和附件支持情况。
+2. 有附件时先上传，发送时在界面插入 `local=true` 的用户消息。
+3. `POST /api/chat/run_sse` 发送 `message`，可附 `sessionId`、`model`、`mode`、`projectId`、`images`、`files`。新会话省略 `sessionId`，仅新建时传选中的 `projectId`；已有会话沿用绑定的模型提供商。计划模式传 `mode: "plan"`，详见[会话工作产物](../../docs/work-artifacts.md)。
+4. 收到 `session` 帧后，用返回的 `sessionId` 关联本轮事件与会话。生成中再次发送的消息进入 `queuedMessages`，可以编辑或删除；当前轮或恢复流程结束后再续发。
 
-限制与后端一致：消息 32000 字；每轮最多 4 个附件（图+文件合计）；图 jpeg/png/webp/gif；单文件 10 MiB。模型是否支持图/文件以 `/api/agent/settings` 返回的 catalog 为准，请求失败前客户端只兜底 DeepSeek。
-
-正在生成时再发送，会进入 `queuedMessages`；当前轮 `done` 或恢复结束后再发下一条。排队中的消息可编辑、删除。
+[服务端](../../daemon/internal/api/server.go) 对去除首尾空白的消息按 UTF-8 字节数校验，上限 **64 KiB**，不是固定字符数。文本为空时必须有附件。
 
 ## SSE 帧
 
-`readAgentSse` 与 Web `decodeSseBlock` 对齐：
+`AgentRepository` 为 `run_sse` 使用无限读取超时的客户端（`readTimeout = 0`）。`readAgentSse` 解析以下帧：
 
 | `event:` | 含义 |
 | --- | --- |
@@ -50,27 +41,27 @@ AgentScreen
 | 注释行 `:` | 忽略 |
 | `data: [DONE]` | 当作 `done` |
 
-无名 message 若 JSON 里带 `type` / `event` 字段，按内嵌类型分发。
+无名 message 若 JSON 里带 `type` / `event` 字段，按内嵌类型分发。另有独立的 `GET /api/chat/events` 全局事件流，用于感知其他客户端发起的运行、待回答问题等状态变化。
 
 ## 展示合并
 
-`mergeIncomingEvent` 对照 Web `mergeIncomingEvent`：
+`AgentViewModel.kt` 中的 `mergeIncomingEvent` 按以下规则合并事件：
 
 - Session 是权威历史：只含非 partial 的 canonical event，可随时 replay。
 - 同 `id`：非 partial 覆盖 partial。
 - 同 `responseId`：partial 做 part 增量合并；最终快照替换预览。
 - `reset=true`：丢掉该 response 的 partial 预览。
-- 服务端回显的用户消息替换本地乐观消息（按文本+图片签名匹配）。
+- 服务端回显的用户消息替换本地乐观消息：匹配去除首尾空白的文本，并分别按顺序比对图片和文件的名称、MIME 类型。
 
 用户气泡看 `Event.author == user`，不要看 `Content.role`。thinking / tool_call / hosted_tool_status 与正文分开渲染。
 
 ## 断线恢复
 
-tuke 在 SSE 断开后**不取消** run。Android 的策略：
+`tukad` 将运行上下文与 HTTP 请求分离，SSE 断开后**不自动取消**运行。Android 的恢复流程：
 
-1. 流已经建立（收到过任意帧）、不是 `error`、不是用户取消、还没有 `done` → 进入恢复，不弹「网络中断」。
-2. 丢掉当前 partial 预览，`backgroundSyncing = true`。
-3. 每 1.5s 拉 `GET /api/agent/sessions/:id/run_events?cursor=`。`cursor` 只对**这一次 run** 有意义。
+1. 目标未切换、已收到消息包且已有会话 ID，流未报告失败也未正常完成，并且没有主动停止或禁止恢复时，进入恢复流程。
+2. 设置 `backgroundSyncing = true`，从 `cursor=0` 重放首批事件时先清除旧 partial 预览。
+3. 可立即发起首次请求，此后按 1.5 秒间隔拉取 `GET /api/chat/sessions/{id}/run_events?cursor=...`，用 `nextCursor` 推进。`cursor` 只对**这一次 run** 有意义。
 4. 把 batch 里的 event（含 partial）合并进当前会话。
 5. `running=false` 后 `GET` 会话详情，用持久 events 覆盖，清掉临时流。
 6. 若对账时发现会话又 `running`（紧接着开始了新 run），cursor 归零再进下一轮。
@@ -92,38 +83,33 @@ tuke 在 SSE 断开后**不取消** run。Android 的策略：
 
 ## 取消
 
-用户点停止：取消本地 SSE，并 `POST /api/agent/sessions/:id/cancel`（幂等）。短暂等待后 `GET` 会话，用持久历史替换，去掉 partial。取消失败也要停本地展示，避免卡在「生成中」。
+用户点停止：取消本地 SSE，并 `POST /api/chat/sessions/{id}/cancel`。短暂等待后 `GET` 会话，用持久历史替换，去掉 partial。取消失败也要停本地展示，避免卡在「生成中」。
 
 ## 附件
 
-1. 本地选图/文件 → `uploadMedia`。来源有四种：
+1. 选取图片或文件后调用 `uploadMedia`。支持以下来源：
    - 应用内相册（`AgentGalleryPicker.kt`）：读 MediaStore，只列 jpeg/png/webp/gif；点缩略图进入大图预览（左右滑、双指/双击缩放），预览页可直接勾选，按勾选顺序上传。需要 `READ_MEDIA_IMAGES`（Android 14+ 可只授权部分照片，横幅里点「管理」重新选择；≤ Android 12 用 `READ_EXTERNAL_STORAGE`）；拒绝授权时回退到系统 Photo Picker。
    - 输入框粘贴 / 输入法插图 / 拖放：输入框用 `TextFieldState` + `Modifier.contentReceiver`，剪贴板里的图片 URI 走附件上传，文字照常插入。
    - 相机、系统文件选择器。
-2. 用返回的 HTTPS 稳定 URL 填 `images` / `files`，不要把 bytes 再塞进 SSE。
-3. 后端会再校验 URL 形态（`/v1/media/<43 位 token>`，无 query）。
-4. Coil 以稳定 URL 做缓存键。
+2. 图片支持 JPEG、PNG、WebP、GIF；文档类型按 `agentDocumentMimeType` 判断。客户端每轮最多 **4 个附件**（图片与文件合计），单个不超过 **10 MiB**，合计不超过 **20 MiB**，计入上传中的预留字节。
+3. `POST /api/chat/media` 使用 multipart 字段 `file`，从响应的 `media` 对象读取 `id`、`name`、`mimeType`、`size`、`uri`、`url`。目标 `tukad` 的[本地媒体存储](../../daemon/internal/localmedia/store.go)按 SHA-256 寻址，持久化引用为 `tuka-media://<sha256>`，展示路径为 `/api/chat/media/<sha256>`。
+4. `run_sse` 的 `images` / `files` 各项传 `{name, mimeType, url}`，`url` 优先填上传结果中的 `uri`，为空才使用 `url`。不要重复发送文件字节，也不需要旧 `media-gateway` 的 HTTPS 地址。
 
-媒体实际上传到 media-gateway；Android 看不到 COS。Grok/OpenAI 拉图由 tuke 改写海外前缀，与客户端无关。
+## 设置与会话管理
 
-## 其它产品边界
-
-| 能力 | App |
+| 功能 | 当前 Android 行为 |
 | --- | --- |
-| 会话列表 / 搜索 / 收藏 / 改标题 / 删除 | 有 |
-| 默认模型 | 有，`/api/agent/settings` |
-| 自定义技能 | 只读列表和详情 |
-| 定时任务 | 可 CRUD；启用需已绑飞书 |
-| 长期记忆 | 可 CRUD，与 Web 一致（`feature/memories/`）；修改/删除带 `expectedRevision`，409 后刷新列表。笔记名按单个路径段编码（`addPathSegment`，不能用 `URLEncoder`） |
-| 飞书 | 只展示绑定状态和解绑；确认绑定只在 Web |
+| 会话列表、搜索、改标题、删除 | 使用 `/api/chat/sessions` 及其子资源；收藏通过 `PATCH /api/chat/sessions/{id}/navigation` 更新 `pinned` |
+| 默认模型 | `GET /api/chat/models` 读取，`PUT /api/chat/settings` 提交 `defaultModel` |
+| 自定义技能 | `listSkills()` 返回空列表，`getSkill()` 返回空详情，未接入远端技能管理 |
+| 定时任务 | `/api/chat/schedules` 支持增删改查和立即执行。无需绑定飞书；绑定后额外推送私聊 |
+| 长期记忆 | `/api/chat/memories` 及 `/api/chat/memories/files/notes/{name}`；文件名按单个路径段编码。写入和删除提交 `expectedRevision`，发生冲突后重新读取 |
+| 飞书 | 设置页显示绑定状态并支持解绑；桌面实例的配对码在桌面端确认 |
 
-Markdown 渲染（GFM 表格、任务列表、Mermaid）在 `feature/agent/`，流式时按增量块解析，不要每来一个 token 重渲整段回答。原则写在 tuke `AGENTS.md` 的 Markdown 一节。
-
+Markdown 渲染（GFM 表格、任务列表、Mermaid）在 `feature/agent/`。三端的执行过程聚合差异见[系统架构](../../docs/architecture.md#5-三端时间线与执行过程渲染差异刻意为之)。
 
 ## 对话回滚
 
-Web 和 Android 在历史用户提问旁提供「回滚并编辑」。生成中也可操作：确认后先取消并等待当前生成退出，再删除选中轮（含提问、回答、工具事件）及其后续历史，并清空客户端待发送队列，将原问题和图片/文件恢复到输入框；重新发送前可以编辑。会话 ID、标题、收藏和锁定模型保留。公开分享继续使用同一链接，内容随会话更新。
+在历史用户提问旁选择「回滚并编辑」。客户端停止该会话的本地流和同步任务、清空待发送队列，向 `POST /api/chat/sessions/{id}/rollback` 提交 `{ "eventId": "已保存的用户消息 ID" }`。成功后应用返回的会话详情，把原问题及附件恢复到输入框供编辑。
 
-接口：`POST /api/agent/sessions/{id}/rollback`（Tuke 上游为 `/api/chat/sessions/{id}/rollback`），JSON `{ "eventId": "已保存的用户消息 ID" }`，成功返回与会话详情相同的 `{session, events, running, share}`。无效目标返回 400，无权限或不存在返回 404，停止生成超过 15 秒或会话被其他操作占用时返回 409，保留历史，可稍后重试。
-
-回滚以数据库事务更新事件和会话状态，后续压缩摘要、工具上下文不再回放；未完成的记忆提炼任务被取消。已经执行的工具操作和已保存的长期记忆不会撤销。
+[服务端回滚](../../daemon/internal/api/rollback.go)先检查会话归属和目标，再等待当前生成停止，删除选中用户消息及之后的历史，并取消未完成的记忆提炼。无效目标返回 400；停止超时（15 秒）或会话忙时返回 409，可稍后重试。回滚不会撤销已执行的工具操作或已保存的长期记忆。

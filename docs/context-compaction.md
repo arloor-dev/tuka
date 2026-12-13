@@ -51,7 +51,7 @@ flowchart TD
 ```
 
 - 不修改 `Tools` 与 `HostedTools` 声明列表与顺序；
-- 不修改冻结的 `SystemInstruction`（含根 `AGENTS.md` / `TUKA.md`、Skill 元数据目录、头部记忆快照与 `workPrompt`）；
+- 构造压缩请求时不修改原请求的 `SystemInstruction`（含工作区指导文件与 Skill 元数据）。记忆快照是历史中的 `RoleUser` 事件，不是系统指令。压缩落库后，下一次 `BeforeRun` 再检查[工作区快照](workbench-and-context.md#工作区快照何时更新)和[记忆快照](feishu-and-schedules.md#存储结构与格式)；
 - 前台满足完整复用条件时，`liveHead` 保持在 `original.Contents` 中的原位置，压缩指令作为独立 `RoleUser` 消息追加到末尾。跨分支选窗或尾留大于 `0` 时，按事件 ID 从会话恢复 ADK 选窗中的内容和原始工具签名。
 - 复用主请求的 `PromptCacheKey`（OpenAI OAuth 同步复用 `session_id` 请求头）。独立 Worker 的宿主机在附加 IPC 前缀后保留子会话和 Agent 身份。
 

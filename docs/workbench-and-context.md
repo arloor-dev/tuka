@@ -66,7 +66,7 @@ Tuka 原生桌面端基于 **Rust + GPUI (`gpui-component`)** 构建，无需导
 
 ## 4. `AGENTS.md` / `TUKA.md` 规则体系
 
-Tuka 在**每次模型调用时动态重读磁盘上下文**，修改规则文件后无需重启应用即可生效：
+Tuka 在会话首次运行时按以下层级加载指导文件。普通续聊复用快照，不会因磁盘文件被编辑而更新提示词；需要立即使用新规则时，可新建会话或让 Agent 显式读取对应文件。
 
 1. **用户级规则**：
    - `~/.agents/AGENTS.md`
@@ -93,9 +93,11 @@ Tuka 统一通过 ADK `skill.Source` 接入内置与本地技能，并采用**�
 - `.codex/skills/*/SKILL.md`
 - 用户目录下的 `~/.tuka/skills/.system/*/SKILL.md` 与 `~/.agents/skills/.system/*/SKILL.md`（刻意忽略 `~/.codex/skills/.system`，避免 Codex CLI 私有系统技能静默更新打穿 Tuka 会话的 Prompt Cache）
 
-### 会话级冻结（Prompt Cache 友好）
+### 工作区快照何时更新
 
-在交互会话首轮运行时，`workspace.Loader.Plugin` 会将当前工作区的 `AGENTS.md` / `TUKA.md` 指导提示词与本地 Skill 元数据目录冻结保存到会话状态中；后续轮次直接复用该冻结快照，避免外部或同会话内修改规则文件/技能目录导致 `SystemInstruction` 漂移并击穿前缀缓存。仅当切换工作区目录或触发上下文压缩（Compaction）后才重新扫描刷新快照；调用 `load_skill` 读取技能正文或通过设置页查看技能列表时仍按实时磁盘内容读取。
+[工作区插件](../daemon/internal/workspace/snapshot.go) 在 `BeforeRun` 检查会话绑定的根目录列表和最近一次压缩标记。首次运行、缺少有效快照或任一项变化时，重新扫描指导文件与本地 Skill 元数据；否则复用已有快照。压缩发生后要等下一次运行检查。编辑 Project 不会改变已有任务绑定的目录。
+
+提示词中的技能名称和描述来自快照；`load_skill` 读取正文、`load_skill_resource` 读取资源时仍访问磁盘。两者的区别见 [SkillSource](../daemon/internal/workspace/skills.go)。
 
 ### 覆盖优先级
 
@@ -121,7 +123,7 @@ Tuka 统一通过 ADK `skill.Source` 接入内置与本地技能，并采用**�
 | 新建任务 | `Ctrl+N` | `⌘N` |
 | 展开侧栏并聚焦任务搜索 | `Ctrl+K` | `⌘K` |
 | 切换左侧项目与任务栏 | `Ctrl+B` | `⌘B` |
-| 展开 / 收起右侧检视器 | `Ctrl+Alt+B` / `Ctrl+I` | `⌘⌥B` / `⌘I` |
+| 展开 / 收起右侧检视器 | `Ctrl+Alt+B` | `⌘⌥B` |
 | 关闭右侧检视器 | `Ctrl+Shift+B`（空闲时亦可 `Esc`） | `⌘⇧B`（空闲时亦可 `Esc`） |
 | 历史视图后退 / 前进 | `Alt+Left` / `Alt+Right` | `⌘←` / `⌘→` |
 | 打开偏好设置 | `Ctrl+,` | `⌘,` |

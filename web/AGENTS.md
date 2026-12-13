@@ -13,24 +13,27 @@
 
 - `app/`: Web 应用源码（页面、服务端逻辑、API 路由）
 - `app/routes.ts`: Web 路由注册入口
-- `app/routes/api/agent/`: AI Agent BFF（代理 tuke）
+- `app/routes/api/agent/`: AI Agent BFF（`tuka-proxy.ts` 代理 `tukad`，其余为旧 `tuke` 兼容接口）
 - `public/`: Web 静态资源
 - `package.json`: Web 项目脚本
 - `tsconfig.json`: Web TypeScript 配置
 
 ## Web 服务端接口
 
-Web 路由注册在 `app/routes.ts`，当前服务端接口包括：
+路由注册在 [app/routes.ts](app/routes.ts)。`/api/stock-search` 提供股票搜索。排查 AI 功能时，先区分当前目标和旧版兼容接口。
 
-- `/api/stock-search`：股票搜索
-- `/api/agent/sessions`、`/api/agent/sessions/:sessionId`、`/api/agent/sessions/:sessionId/run_events`、`/api/agent/sessions/:sessionId/cancel`、`/api/agent/run_sse`：AI Agent BFF
-- `/api/agent/sessions/:sessionId/share`：会话公开分享链接（需登录，代理 tuke `/api/chat/sessions/{id}/share`）。POST 创建，按会话幂等返回稳定 token/url；DELETE 取消分享（幂等 204），链接立即 404，重新分享恢复同一条链接。会话详情顶层 `share` 返回当前有效链接或 `null`；聊天页用它持续展示「已公开」，分享条内提供「取消分享」按钮
-- `/share/:token`：分享会话公开落地页（无需登录；服务端凭内部凭据读 tuke `/api/chat/shares/{token}`，只读渲染会话内容 + 一个「回到首页」按钮）。聊天页顶栏的「分享」按钮生成链接并复制；剪贴板不可用时在顶栏下方显示可手动复制的链接条。会话渲染层（类型、投影、`EventMessage` 等）已抽到 `app/components/agent/agent-view.tsx`，由 `agent.tsx` 与 `share.tsx` 共用
-- `/api/agent/settings`：读取/更新当前用户默认模型（GET/PATCH，写入 `users.default_model`）
-- `/settings`：设置页（默认模型 + 飞书绑定 + 长期记忆 + 定时任务 + 自定义技能）；`/skills` 重定向到 `/settings`
- - `/api/agent/memories`、`/api/agent/memories/files/*`：长期记忆 BFF（代理 tuke `/api/chat/memories*`，Web 与移动端均可增删改查）。文件路由只放行单段 `notes/<name>.md` 并重新编码。管理入口在 `/settings`（`MemoriesManager`，格式与限制在 `app/lib/memory-notes.ts`）；查看用 `agent-view` 的 `MarkdownBlock`，所以 `settings.tsx` 也引入 `routes/agent.css`
- - `/api/agent/skills`、`/api/agent/skills/:name`：自定义技能 BFF（代理 tuke `/api/chat/skills*`；创建/更新为 multipart 透传，删除/查询直转发）。管理入口在 `/settings`（`app/routes/settings.tsx` + `app/components/SkillsManager.tsx`，含文件夹上传与 ADK 格式提示 modal；文件夹上传会自动忽略 `.DS_Store`、`__pycache__` 等系统/缓存文件）；技能的新建/修改/删除仅 Web 端提供，移动端只读
- - `/api/agent/schedules`、`/api/agent/schedules/:id`、`/api/agent/schedules/:id/run`：定时任务 BFF（代理 tuke `/api/chat/schedules*`，Web 与移动端均可 CRUD 和立即执行）。管理入口在 `/settings`（`SchedulesManager`）；到点后由 tuke 运行，也可手动执行，结果发送到已绑定飞书私聊
+### 当前 Tuka 工作台
+
+- `/agent/:sessionId?` 与 `/settings` 使用 [tukaFetch](app/lib/tuka-client.ts) 访问当前目标。直连使用目标 `/api/chat/*`，同源模式通过 [`/api/agent/tuka/*`](app/routes/api/agent/tuka-proxy.ts) 转发；`healthz` 对应目标根路径 `/healthz`。
+- [设置页](app/routes/settings.tsx)包含 Tuka 目标、默认模型、飞书绑定状态与解绑、长期记忆、定时任务。默认模型通过 `GET /api/chat/models` 读取，`PUT /api/chat/settings` 写入。记忆和定时任务使用目标的 `/api/chat/memories*`、`/api/chat/schedules*`。未绑定飞书时 `tukad` 仍可执行定时任务。
+- [聊天页](app/routes/agent.tsx)仅在目标声明 `features.share` 时显示分享，否则显示 Markdown 导出。当前仓库的 [tukad 能力列表](../daemon/internal/api/remote.go) 未声明 `share`。
+- `/skills` 重定向到 `/settings`。`app/components/SkillsManager.tsx` 仍在仓库，但设置页未挂载该组件，没有上传或管理自定义技能的入口。
+
+### 旧 `tuke` 兼容路由
+
+- `/api/agent/sessions` 及其子路由、`/api/agent/run_sse`、`/api/agent/media` 等为旧协议；`/api/agent/settings` 的 GET/PATCH 读写 `users.default_model`，不是当前目标的模型设置接口。
+- `/api/agent/sessions/:sessionId/share` 代理旧上游的分享创建和撤销；`/share/:token` 是无需登录的只读落地页，与聊天页共用 `app/components/agent/agent-view.tsx`。`/bind-feishu` 处理旧飞书绑定链接。
+- `/api/agent/memories`、`/api/agent/memories/files/*`、`/api/agent/schedules` 及其子路由、`/api/agent/skills` 和 `/api/agent/skills/:name` 仍代理旧上游。技能写接口与文件夹上传协议的保留不代表界面已接入。
 
 ### 工程边界
 
@@ -60,7 +63,7 @@ Web 路由注册在 `app/routes.ts`，当前服务端接口包括：
 
 - Web 页面或服务端逻辑改动：优先改 `app/*`
 - 登录或身份状态问题：优先检查 `app/routes/login.tsx`、`app/lib/sessions.server.ts`
-- AI Agent 功能问题：优先检查 `app/routes/api/agent/*` 与 `app/lib/tuke-agent.server.ts`
+- AI Agent 功能问题：优先检查 `app/lib/tuka-client.ts` 与 `app/routes/api/agent/tuka-proxy.ts`；旧协议再检查 `app/lib/tuke-agent.server.ts`
 
 ## 快速排障提示
 

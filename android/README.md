@@ -5,7 +5,7 @@ Tuka Monorepo 的纯原生 Android 客户端（Kotlin + Jetpack Compose，原 `s
 ## 关键点
 
 - `prod` flavor：`com.anonymous.stocknative`（正式包名，保持覆盖安装兼容）。
-- AI 助手支持直连当前选中的 Tuka 目标（云端无头 `tukad` 或桌面端 `tukad`）。
+- AI 助手的默认云端目标通过 `android-bff` 的 `/api/agent/tuka/*` 登录态代理访问无头 `tukad`，APK 不内置守护进程密钥。手动添加或通过 `tuka://connect` 配对的目标由 App 直连。
 - 移动端接口（登录、自选股、人气榜、更新检查）由同仓 [`android-bff/`](../android-bff/README.md) 提供。
 - **实时行情请求内置在 Android 端**，直接访问东方财富、腾讯或新浪公开接口，不经过后端。
 - Android 聊天 SSE / 断线恢复 / 附件：[docs/android-agent-client.md](docs/android-agent-client.md)。

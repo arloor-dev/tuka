@@ -47,7 +47,7 @@ Tuka 内置**飞书 WebSocket 长连接机器人**、**本地定时任务调度�
 Tuka 内置轻量本地调度器，按设定时间自动触发 Agent 任务（如每日科技早报、仓库依赖巡检、定时数据汇总等）：
 
 - **调度周期**：支持**每天（`daily`）**、**工作日（`weekdays`）**与**每周指定星期（`weekly`）**，默认时区 `Asia/Shanghai`，单用户最多支持 **20 个**定时任务。
-- **执行与推送**：到点自动执行并将完整过程写入本地会话列表；若已绑定飞书私聊，结果将同步通过流式卡片推送到你的飞书。
+- **执行与推送**：无需绑定飞书即可启用或立即执行 `tukad` 定时任务，结果会保存在会话列表中。绑定飞书私聊后，结果还会通过卡片推送。
 - **手动触发与状态追踪**：在桌面端左侧「定时任务」面板可随时创建、启停、删除或点击**「立即执行」**，并查看上次运行状态（`success` / `error` / `skipped` / `running`）。
 - **只读记忆安全策略**：定时任务运行期间对长期记忆为**只读**权限，防止无人值守任务意外改写用户偏好或事实笔记。
 
@@ -59,7 +59,7 @@ Tuka 的长期记忆采用**用户可读、可编辑的本地 Markdown 文件**�
 
 ### 存储结构与格式
 
-- 记忆文件存放在受保护的 `<data_dir>/memory/` 目录下，每条笔记为 `notes/<slug>.md` 格式，包含 YAML Frontmatter 与 Markdown 正文：
+[默认记忆根目录](../daemon/cmd/tukad/config.go)为 `<data_dir>/sessions/memory/`，再[按应用和用户隔离](../daemon/internal/usermemory/service.go)。每个 `<app-hash>/<user-hash>/` 下有 `MEMORY.md`、`notes/` 和 `.state/`。记忆工具使用相对于该用户目录的路径，例如 `notes/<slug>.md`。笔记由 YAML Frontmatter 与 Markdown 正文组成：
 
 ```markdown
 ---
@@ -69,7 +69,7 @@ category: preference
 scope: global
 ---
 
-- Go 守护进程改动后优先运行 `go test -race ./...`。
+- Go 守护进程改动后优先运行 `go test -race -gcflags="all=-N -l" ./...`。
 - Rust 桌面端修改 UI 后确认 `cargo test --offline` 通过。
 ```
 
@@ -77,6 +77,8 @@ scope: global
   - `category` 支持 `preference`（偏好）、`feedback`（纠偏反馈）、`fact`（长期事实）、`project`（项目专属知识）。
   - `scope` 支持 `global` 或具体项目名称（`category: project` 必须指定具体项目作用域）。
 - **容量与索引**：单用户上限 **200 个**记忆文件、单文件上限 **32 KiB**；系统维护核心偏好预览与最近更新主题目录（`MEMORY.md` 索引自动派生，无需手动编辑）。
+
+启用长期记忆后，[记忆插件](../daemon/internal/usermemory/plugin.go)在符合条件的会话首次运行时追加快照事件；若上次快照之后发生过压缩，下一次运行会追加新快照。平时编辑笔记不会改写已有事件，需要最新正文和版本号时使用 `memory_read`。
 
 ### 可靠性与管理方式
 

@@ -33,7 +33,7 @@
 **Tuka**（演进自 `tuke`）是一套以统一的 Go ADK v2 守护进程（`tukad`）为核心的多端 AI Agent Monorepo，覆盖 **原生桌面工作台（Desktop）**、**Web 端**、**Android 原生客户端**、**Android BFF** 与 **云端无头部署形态**：
 
 - **桌面端（`desktop/` + `daemon/`）**：本地优先、零外部数据库依赖的 Coding Agent，直接在你的本机代码仓库读写代码、执行命令与回归验证，内置**上下文隔离的浏览器操控子代理**与**后台优先的原生桌面操控子代理**，并支持开启远程监听与 `tuka://connect` 二维码配对。
-- **Web 端（`web/`）**：基于 React Router 7 + React 19 的浏览器工作台与同源 BFF，支持在云端无头 `tukad` 与桌面端 `tukad` 之间切换、实时查看子代理步骤与截图、生成会话公开分享页、统一管理记忆/定时任务/自定义技能，同时集成股票人气榜与实时行情面板。
+- **Web 端（`web/`）**：基于 React Router 7 + React 19 的浏览器工作台与同源 BFF，支持在云端无头 `tukad` 与桌面端 `tukad` 之间切换、实时查看子代理步骤与截图、导出会话 Markdown、管理长期记忆与定时任务，同时集成股票人气榜与实时行情面板。
 - **Android 端（`android/`）与 Android BFF（`android-bff/`）**：基于 Kotlin + Jetpack Compose 的纯原生移动端，默认云端目标经 `android-bff` `/api/agent/tuka/*` 登录态代理访问（APK 零静态密钥），自定义目标支持 `tuka://connect` 深链直连本机或局域网 `tukad`；同时支持前台保活与断线续传、子代理详情侧滑抽屉与截图浏览、应用内自动更新，以及直连行情数据源的自选股与实时行情看板。
 - **飞书长连接与定时任务**：无需公网域名与 Webhook，通过飞书 WebSocket 长连接与本地/云端定时调度随时随地与 Agent 协作。
 
@@ -53,7 +53,7 @@
 ### 2. Web 工作台与行情面板（`web/`）
 - **多目标 `tukad` 切换与远程连接**：`/agent` 支持同时维护多个 Tuka 目标（云端无头 `tukad` 或局域网/公网桌面端 `tukad`），支持粘贴/导入 `tuka://connect?...` 链接并在线测试连通性，自动选择直连或走同源代理 `/api/agent/tuka/*`（同时兼容旧 `/api/agent/*` 代理）。
 - **完整流式会话与子代理侧栏**：支持流式 GFM Markdown、Thinking 展示、排队续发、对话回滚并编辑、`ask_user` 交互卡片；点击 `browser_agent` / `computer_agent` 工具执行卡片可在右侧 `SubagentDetailSidebar` 实时查看操作步骤与截图大图画廊。
-- **会话公开分享与设置中心**：支持为任意会话生成幂等的公开只读分享链接（`/share/:token`，随时可取消分享）；`/settings` 统一管理默认模型、飞书绑定确认、长期记忆（Markdown 文件增删改查）、定时任务调度以及自定义技能文件夹上传。
+- **会话导出与设置中心**：当前 `tukad` 会话可导出为 Markdown。只有目标声明 `features.share` 时，聊天页才显示公开分享按钮；`/share/:token` 保留用于兼容旧分享链接。`/settings` 管理 Tuka 目标、默认模型、飞书绑定、长期记忆和定时任务。
 - **股票人气榜与实时行情看板**：内置人气榜首页（`/`）、自选股管理（`/stock-manager`）、实时行情看板（`/realtime`）与股票搜索接口（`/api/stock-search`）。
 
 ### 3. Kotlin + Compose 原生 Android 客户端与 BFF（`android/` + `android-bff/`）
@@ -63,8 +63,8 @@
 - **自选行情与无感应用更新**：底部四栏导航（人气榜、实时行情、AI 助手、设置）；实时行情内置在客户端直连东方财富/腾讯/新浪公开接口，不经过后端，自选股支持拖拽排序；配套 Rust Axum 实现的 `android-bff` 提供登录鉴权（30 天滑动续期）、自选同步、人气榜以及基于 GitHub Releases 的应用内 APK 自动检查与覆盖安装。
 
 ### 4. 多模型引擎与规则/技能体系（`daemon/`）
-- **四大模型 Provider 原生适配**：支持 **DeepSeek**（含独立视觉模型）、**OpenAI（Responses API）**、**Grok（xAI）** 与 **Google Gemini（Vertex AI / Google AI Studio）**；内置瞬态故障与限流自动指数退避重试、上下文自动压缩、联网搜索及新建任务级模型切换。
-- **热加载规则层级**：每次模型调用自动重读磁盘上的用户级（`~/.agents/AGENTS.md`、`~/.tuka/TUKA.md`）与项目级祖先 `AGENTS.md` / `TUKA.md` / `.tuka/TUKA.md`，无需重启。
+- **四大模型 Provider 原生适配**：支持 **DeepSeek**（文字与图片统一使用 `deepseek-flash`）、**OpenAI（Responses API）**、**Grok（xAI）** 与 **Google Gemini（Vertex AI / Google AI Studio）**；内置瞬态故障与限流自动指数退避重试、上下文自动压缩、联网搜索及新建任务级模型切换。
+- **工作区规则快照**：首轮加载用户级和项目祖先目录的指导文件与本地 Skill 元数据。后续运行复用快照，检测到绑定目录或上下文压缩标记变化时才重新扫描。修改规则后，可新建会话或让 Agent 按需读取文件。
 - **渐进式本地与内置 Skills**：自动发现用户与工作区下的 `.tuka/skills`、`.agents/skills`、`.codex/skills`（支持符号链接，遵循「项目 > 用户、`.tuka` > `.agents` > `.codex`」覆盖），仅注入名称与描述，按需加载正文与辅助资源。
 
 ### 5. 上下文隔离的浏览器操控子代理（`browser_agent`）
@@ -78,7 +78,7 @@
 - **安全护栏**：强制显式指定目标窗口/应用，默认拦截 `1Password`、`Keychain Access`、`System Settings` 等敏感凭证应用，密码字段自动脱敏为 `<redacted>`。
 
 ### 7. 飞书长连接、定时任务与本地长期记忆
-- **飞书 WebSocket 长连接**：无需公网域名与 Webhook，内网/家庭网络直连；未配对私聊默认拦截，在桌面端通过 **6 位配对码**（或在 Web 端完成绑定确认）后，即可通过飞书流式交互卡片与 `/new`、`/sessions`、`/model`、`/memory`、`/stop`、`/menu` 指令远程协作。
+- **飞书 WebSocket 长连接**：无需公网域名与 Webhook，内网/家庭网络直连；未配对私聊默认拦截，在桌面端输入 **6 位配对码** 确认绑定后，即可通过飞书流式交互卡片与 `/new`、`/sessions`、`/model`、`/memory`、`/stop`、`/menu` 指令远程协作。
 - **本地定时任务**：支持每天、工作日与每周定时触发 Agent 任务，执行记录留存会话并同步推送至已绑定飞书私聊；桌面端、Web 端与 Android 端均可管理与立即触发。
 - **可读可编辑的长期记忆**：以纯本地 Markdown 文件（`notes/*.md` + YAML Frontmatter）存储并受崩溃恢复 Redo 日志保护，后台自动提炼用户偏好与项目约定，多端与飞书私聊共享。
 
@@ -188,9 +188,10 @@ flowchart LR
     Web -.->|"tuka://connect 远程目标"| LocalDaemon
     Web --> MySQL[("MySQL\n账号 / 自选股 / 人气榜")]
 
-    Android["Tuka Android\n(Kotlin + Jetpack Compose)"] -->|"直连当前 Tuka 目标"| CloudDaemon
-    Android -.->|"tuka://connect 深链直连"| LocalDaemon
-    Android -->|"/api/mobile/*"| BFF["Android BFF\n(Rust Axum)"]
+    Android["Tuka Android\n(Kotlin + Jetpack Compose)"] -->|"默认云端 AI：/api/agent/tuka/*"| BFF["Android BFF\n(Rust Axum)"]
+    BFF -->|"登录态代理"| CloudDaemon
+    Android -->|"/api/mobile/*"| BFF
+    Android -.->|"自定义目标直连（如 tuka://connect）"| LocalDaemon
     Android -->|"客户端直连行情"| Quote["东方财富 / 腾讯 / 新浪"]
     BFF --> MySQL
     BFF --> GH["GitHub Releases\n(APK 自动更新)"]
@@ -212,7 +213,7 @@ flowchart LR
 | 新建任务 | `Ctrl+N` | `⌘N` |
 | 搜索任务（展开侧栏） | `Ctrl+K` | `⌘K` |
 | 切换左侧项目栏 | `Ctrl+B` | `⌘B` |
-| 展开 / 收起右侧检视器 | `Ctrl+Alt+B` / `Ctrl+I` | `⌘⌥B` / `⌘I` |
+| 展开 / 收起右侧检视器 | `Ctrl+Alt+B` | `⌘⌥B` |
 | 关闭右侧检视器 | `Ctrl+Shift+B` / 空闲 `Esc` | `⌘⇧B` / 空闲 `Esc` |
 | 后退 / 前进 | `Alt+Left` / `Alt+Right` | `⌘←` / `⌘→` |
 | 打开偏好设置 | `Ctrl+,` | `⌘,` |
@@ -250,7 +251,7 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
   open /Applications/Tuka.app
   ```
 
-  从 [GitHub Releases](https://github.com/arloor/tuka/releases) 下载 `.dmg` / `.zip` 时，将 `Tuka.app` 拖入 `/Applications` 即可。当前构建使用本地自签证书、未经 Apple 公证：首次打开若被 Gatekeeper 拦截，请在弹窗点「完成」后前往「系统设置 → 隐私与安全性」点「仍要打开」（旧版 macOS 也可在访达中右键 `Tuka.app` 选择「打开」）。成功启动后 Tuka 会自动清除隔离属性，之后可直接双击；应用内点击「立即重启并安装」时也会自动清理，失败则回滚。若仍无法打开，再在终端执行：
+  从 [GitHub Releases](https://github.com/arloor-dev/tuka/releases) 下载 `.dmg` / `.zip` 时，将 `Tuka.app` 拖入 `/Applications` 即可。当前构建使用本地自签证书、未经 Apple 公证：首次打开若被 Gatekeeper 拦截，请在弹窗点「完成」后前往「系统设置 → 隐私与安全性」点「仍要打开」（旧版 macOS 也可在访达中右键 `Tuka.app` 选择「打开」）。成功启动后 Tuka 会自动清除隔离属性，之后可直接双击；应用内点击「立即重启并安装」时也会自动清理，失败则回滚。若仍无法打开，再在终端执行：
 
   ```bash
   xattr -dr com.apple.quarantine /Applications/Tuka.app
@@ -386,6 +387,10 @@ Windows 下将 `command` 替换为本机 `tukad.exe` 的绝对路径，或运行
 | [本地开发与多端联调指南](docs/local-development.md) | `daemon` / `desktop` / `android` / `web` / `android-bff` 全模块环境搭建、本地联调、全仓测试矩阵与图标生成 |
 | [部署、发版与运维指南](docs/deployment.md) | 生产路由拓扑、WSL Buildx 规范、云端 `tukad` / Web / Android BFF 部署、Android APK 发版与 Argo CD 同步 |
 | [工作台、规则体系与技能指南](docs/workbench-and-context.md) | 三栏工作台操作、Project 快照、排队与实时引导、`ask_user`、`AGENTS.md`/`TUKA.md` 与 Skills 覆盖规则、托盘与自启 |
+| [会话工作产物](docs/work-artifacts.md) | Plan 模式、方案修订与跨会话复用、Todo 进度条 |
+| [上下文压缩机制与配置](docs/context-compaction.md) | 压缩触发条件、缓存前缀、前台与闲时压缩 |
+| [桌面时间线性能](docs/desktop-timeline-performance.md) | 长会话渲染、滚动行为与性能验证 |
+| [后台桌面自动化](docs/background-automation.md) | macOS 后台操作的能力边界、回读与失败处理 |
 | [浏览器与桌面操控自动化指南](docs/automation.md) | `browser_agent`（Browser Bridge 安装、页内接管、证据日志）与 `computer_agent`（三层后台策略、安全护栏、外部 CLI/MCP） |
 | [飞书长连接、定时任务与长期记忆](docs/feishu-and-schedules.md) | 飞书机器人配对与斜杠命令、定时任务调度策略、Markdown 长期记忆格式与崩溃恢复机制 |
 | [系统架构、存储模型与打包签名](docs/architecture.md) | 进程架构、Sidecar 安全握手、多模型弹性重试栈、`<data_dir>` 目录结构、macOS/Windows 打包签名细节 |

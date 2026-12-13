@@ -2,7 +2,7 @@
 
 本仓库 `tuka` 是**不使用 Git Submodule** 的多端 Monorepo，统一维护守护进程、桌面端、Android 端、Web 端与 Android BFF。
 
-> **公开仓库红线**：`arloor/tuka` 为公开仓库。**严禁**将真实生产 Token、数据库密码、大模型 API Key、GitHub PAT、`.env`、`android/local.properties` 或真实私钥提交到 Git。本地/生产凭据一律通过被 `.gitignore` 忽略的本地文件或进程环境变量注入。
+> **公开仓库红线**：`arloor-dev/tuka` 为公开仓库。**严禁**将真实生产 Token、数据库密码、大模型 API Key、GitHub PAT、`.env`、`android/local.properties` 或真实私钥提交到 Git。本地/生产凭据一律通过被 `.gitignore` 忽略的本地文件或进程环境变量注入。
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 路径 | 模块名 | 技术栈 | 职责 |
 | --- | --- | --- | --- |
-| `daemon/` | `tukad` | Go 1.24 + Google ADK v2 + SQLite WAL | 核心 AI Agent 引擎，支持桌面端本地 Sidecar 与云端无头模式（`TUKA_HEADLESS=true`） |
+| `daemon/` | `tukad` | Go（最低 1.26.10）+ Google ADK v2 + SQLite WAL | 核心 AI Agent 引擎，支持桌面端本地 Sidecar 与云端无头模式（`TUKA_HEADLESS=true`） |
 | `desktop/` | `tuka-desktop` | Rust + GPUI (`gpui-component`) | Windows / macOS 原生三栏工作台、托管 `tukad`、局域网/远程连接二维码 |
 | `android/` | `tuka-android` | Kotlin + Jetpack Compose | 原生 Android 客户端（AI 助手直连多端 `tukad`、行情自选、版本更新） |
 | `web/` | `tuka-web` | React Router 7 + React 19 + MySQL | Web 页面与同源 BFF（`/api/agent/tuka/*` 代理 `tukad`、兼容旧 `/api/agent/*`、股票/行情/设置） |
@@ -53,7 +53,7 @@ Web (web/)
   └─ /api/agent/* ──────────────> 兼容代理到遗留 tuke-agent（位于 ../stock-project）
 
 Android BFF (android-bff/)
-  ├─ /api/mobile/* ─────────────> MySQL（登录、自选股、人气榜）+ GitHub Releases（arloor/tuka）
+  ├─ /api/mobile/* ─────────────> MySQL（登录、自选股、人气榜）+ GitHub Releases（arloor-dev/tuka）
   ├─ /api/agent/tuka/* ─────────> 登录态代理到云端无头 tukad（服务端注入 TUKA_DEFAULT_TOKEN）
   └─ /api/agent/* ──────────────> 兼容代理到遗留 tuke-agent / media-gateway
 ```
@@ -103,14 +103,14 @@ Android 端到端真机/模拟器测试规范见 [`android/references/android-ap
 
 - **Docker 镜像构建硬约束（Windows 宿主机）**：
   - 必须在 WSL Debian **原生文件系统**（如 `~/build/...`）构建，**禁止**直接在 `/mnt/*` 路径执行 `docker buildx` 或 `cargo build`。
-  - 统一使用 `cache-builder`（`docker-container` driver + `--network host` + 继承 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），缓存固定为 `<image>-buildcache`（默认 `type=registry,mode=max`；`tukad` 配合 BuildKit cache mount 默认使用 `CACHE_MODE=inline` 避免双倍上传）。
+  - 使用 Buildx 推送镜像的脚本统一使用 `cache-builder`（`docker-container` driver + `--network host` + 继承 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`），缓存固定为 `<image>-buildcache`（默认 `type=registry,mode=max`；`tukad` 配合 BuildKit cache mount 默认使用 `CACHE_MODE=inline` 避免双倍上传）。
 - **服务镜像与部署脚本**：
   - 云端无头 `tukad`：[`deploy/tukad-cloud/deploy-k3s.sh`](deploy/tukad-cloud/deploy-k3s.sh) → `quay.io/arloor/app:tuka` → 重启 k3s `default/tuka-agent`
-  - Web：[`web/deploy.sh`](web/deploy.sh) → `docker.io/arloor/app:tuka-web` → 更新 `root@ttl.arloor.com:/opt/stock-stack/compose.yaml` 的 `web` 服务
+  - Web：[`web/deploy.sh`](web/deploy.sh) → 本机编译并传输镜像或构建产物（`docker.io/arloor/app:tuka-web` 为镜像标签，不走仓库推拉）→ 更新 `root@ttl.arloor.com:/opt/stock-stack/compose.yaml` 的 `web` 服务
   - Android BFF：[`android-bff/deploy.sh`](android-bff/deploy.sh) → `quay.io/arloor/app:tuka-android-bff` → 更新 `root@ttl.arloor.com:/opt/stock-stack/compose.yaml` 的 `android-bff` 服务（`RN_RELEASE_REPO_NAME=tuka`）
-  - Android 正式发版：`npm run release:apk` → 递增 `android/version.properties` 的 `versionCode`（`versionName` 来自 `desktop/Cargo.toml`）→ 构建 `assembleProdRelease` → 打 tag `vX.Y.Z+android.code.N` 并推送至 `arloor/tuka` → 创建 GitHub Release 上传 `release.apk`
+  - Android 正式发版：`npm run release:apk` → 递增 `android/version.properties` 的 `versionCode`（`versionName` 来自 `desktop/Cargo.toml`）→ 构建 `assembleProdRelease` → 打 tag `vX.Y.Z+android.code.N` 并推送至 `arloor-dev/tuka` → 创建 GitHub Release 上传 `release.apk`
   - Desktop 自包含打包：`./scripts/bundle-macos.sh` / `.\scripts\bundle-windows.ps1`
-  - 三端 SemVer 共用 `desktop/Cargo.toml`。标签为 `vX.Y.Z+macos`、`vX.Y.Z+windows`、`vX.Y.Z+android.code.N`。不带 bump 时只补发当前版本里还没有的平台；`--bump` 才推进共享版本。macOS 通过本机 `npm run release:macos` 打包签名并调用 `gh release` 发布，不走 GitHub Actions（workflow 已禁用为 `.github/workflows/release-macos.yml.disabled`）。Windows 仅通过本机 `npm run release:windows` 用 Inno Setup 生成安装包并发布，不走 GitHub Actions
+  - 三端 SemVer 共用 `desktop/Cargo.toml`。标签为 `vX.Y.Z+macos`、`vX.Y.Z+windows`、`vX.Y.Z+android.code.N`。桌面端默认补发当前版本的缺失平台标签，`--bump` 或 `--version` 可更新共享版本；Android 默认只递增 `versionCode`，用 `--bump-version` 同时递增共享版本。macOS 通过本机 `npm run release:macos` 打包签名并调用 `gh release` 发布，不走 GitHub Actions（workflow 已禁用为 `.github/workflows/release-macos.yml.disabled`）。Windows 仅通过本机 `npm run release:windows` 用 Inno Setup 生成安装包并发布，不走 GitHub Actions
 - **Argo CD / GitOps（`../settings`）**：
   - 修改 `../settings/k3s/` 前必须先 `git -C ../settings pull --ff-only`，修改后必须提交并推送到 GitHub。
   - k3s 中仅保留 `tuka-agent`（`replicas: 1`）；`web`、`android-bff` 统一由 `root@ttl.arloor.com` Docker Compose 托管。
@@ -121,16 +121,16 @@ Android 端到端真机/模拟器测试规范见 [`android/references/android-ap
 
 修改 `daemon/` 的系统提示词、工具装配、`BeforeModel` 回调或模型 Provider 适配层时，必须遵守以下前缀缓存（`Tools → SystemInstruction → 头部记忆/历史对话`）稳定原则：
 
-> **绝对红线（零例外）**：在单个会话生命周期内，**不管什么情况下**（包括模式切换、`/plan` / `/approve` / `/keep`、只读或权限边界变化、Artifact 变更、工作区文件编辑、Skill 增删改、长期记忆更新、后台刷新等），**都不允许提示词头部的 `Tools`、`Skill`、记忆（Memory）、`SystemInstruction`、工作区指导文件等任何组成部分发生变化**（不得增删、修改、重排或原地刷新）。需要最新信息一律由模型通过工具按需读取，每轮动态上下文只能追加在 `req.Contents` 最末尾。
+> **前缀稳定原则**：正常续聊、模式切换、权限变化、Artifact 变更、规则文件编辑、技能增删和记忆更新均不得原地改写已发送的提示词前缀。每轮动态上下文只能追加在 `req.Contents` 最末尾；不得将每次模型调用变成一次磁盘重扫。
 
-- **禁止修改提示词头部组成（`SystemInstruction` / 工作区规则 / `Skill` / 记忆）**：
-  - `BeforeModel` 不得根据会话状态在多套系统提示词文案之间动态切换（例如 `daemon/internal/work/work.go` 统一保留单一静态提示词，工具操作细则下沉到静态工具描述）。
-  - 禁止在 `SystemInstruction` 中拼入精确到时分秒的时间戳、随机 ID、一次性审批提示或每轮变化的工作快照；需要精确时间时由模型按需调用 `current_time`。
-  - 工作区指导文件（`AGENTS.md` / `TUKA.md`）、本地 `Skill` 元数据目录（同时忽略 `~/.codex/skills/.system`）与头部记忆快照（`usermemory`）必须在会话首轮一次性冻结；**任何情况下都不允许在会话中途修改或原地刷新头部内容**。会话中途发生规则编辑、Skill 更新或记忆增删改时，保持头部快照完全不变，由模型通过 `load_skill`、`memory_list` / `memory_read`、`read_artifact` 等工具按需获取最新内容。
-  - 每轮变化的动态上下文（如当前模式提示、工作产物状态/快照 `work.BeforeModel`、用户实时引导 `hitl.InjectSteeringIntoRequest`、临时截图 `subagentvision.InjectIntoRequest`）必须以临时 `RoleUser` part 追加在 `req.Contents` **最末尾**（克隆末尾 Content、不回写持久化历史），避免改写头部前缀打穿全部历史对话的 KV Cache。
+- **系统指令与快照边界**：
+  - `BeforeModel` 不得根据会话状态切换系统提示词。禁止将精确时间戳、随机 ID、一次性审批提示或每轮工作快照拼入 `SystemInstruction`；需要精确时间时按需调用 `current_time`。
+  - [工作区插件](daemon/internal/workspace/snapshot.go) 在 `BeforeRun` 冻结指导文件与本地 Skill 元数据（忽略 `~/.codex/skills/.system`）。仅在没有有效快照、绑定根目录列表变化或压缩标记变化时重建。普通文件编辑不触发刷新；需要新内容时按需读取文件、调用 `load_skill` 或 `load_skill_resource`。
+  - [记忆插件](daemon/internal/usermemory/plugin.go) 在符合条件的会话首次运行及压缩后追加新的记忆快照事件，不改写旧事件。笔记增删改不触发快照刷新，最新内容用 `memory_list` / `memory_read` 查询。
+  - 当前模式和工作快照（`work.BeforeModel`）、实时引导（`hitl.InjectSteeringIntoRequest`）、临时图片（`subagentvision.InjectIntoRequest`）只在请求尾部追加临时 `RoleUser` 内容，不回写持久化历史。方案正文按需通过 `read_artifact` 读取。
 - **`Tools` 声明列表与顺序严格恒定（零例外）**：
   - `Tools` 位于缓存前缀最前端，任意增删、隐藏、改写 Schema 或重排工具声明都会连带打穿整个 `SystemInstruction` 与历史对话缓存。
-  - **无论处于任何模式**（包括 Auto、`/plan`、`/approve`、`/keep` 等所有只读或受限模式），都**严禁**按条件裁剪、隐藏、新增或重排 `Tools` 声明列表（包括 `read_artifact` 等所有工具）。权限边界与只读限制一律在服务端工具执行阶段（如 `BeforeTool` 拦截）强制执行，严禁通过修改 `req.Config.Tools` 破坏 Prompt Cache 前缀。
+  - **无论处于任何模式**（包括 Auto 和 Plan），都**严禁**按条件裁剪、隐藏、新增或重排 `Tools` 声明列表（包括 `read_artifact` 等所有工具）。需要强制执行的权限边界应在服务端工具执行阶段处理。当前 [Plan 模式](docs/work-artifacts.md) 通过请求尾部提示约束模型，不是工具级只读沙箱。
 - **GPT-6.2+ Responses API 的 `instructions` 放置位置与子代理缓存键红线**：
   - **踩坑记录**：GPT-6.1 及之前版本会将 Responses API 顶层 `instructions` 拼在前缀并正常命中缓存；但从 **GPT-6.2（如 `gpt-6.2-sol`）** 起，顶层 `instructions` 会被服务端追加到 `input` 尾部且**永远不进 Prompt Cache**，导致系统提示词每轮全价未缓存计费。
   - **实现约束**：`OpenAIOAuthProfile`（`daemon/internal/model/provider/openairesponses/backend.go`）必须将所有 `system` 消息留在 `input` 中并映射为 `role: "developer"`，**严禁**抽取到顶层 `instructions`；同时将稳定的 `PromptCacheKey` 同步写入 `session_id` HTTP 请求头，避免 Sign in with ChatGPT（Codex 后端）把多轮请求打散到不同推理节点（详见 [`docs/architecture.md`](docs/architecture.md)）。

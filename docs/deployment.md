@@ -30,7 +30,7 @@ flowchart LR
 
 ## 2. Docker Buildx 统一构建规范
 
-在 Windows 宿主机上进行容器构建时，遵循以下约定：
+在 Windows 宿主机上使用 Buildx 构建并推送镜像时，遵循以下约定。Web 部署脚本不走 Buildx 推送，见第 3.2 节。
 
 1. **禁止在 `/mnt/*` 路径直接构建**：进入 WSL Debian（`wsl -d debian`），将对应目录同步到 WSL 原生文件系统（如 `~/build/tuka-web`、`~/build/tuka-android-bff`、`~/build/tuka`）后再编译和 `docker buildx build`。
 2. **统一使用 `cache-builder`**（`docker-container` driver + host 网络 + 继承代理环境变量）：
@@ -72,10 +72,13 @@ flowchart LR
 ./web/deploy.sh
 ```
 
-本机没有 Docker 时，脚本先检查 `root@ttl.arloor.com` 是否已有对应哈希的 `tuka-web-deps:<hash>`：命中时直接跳过 `node_modules` 安装与上传，仅 `gzip` 压缩传输 `build/`（约 1.6 MB）构建并 `compose up --force-recreate`；仅在 `package-lock.json` 或 `Dockerfile.deps` 变更时才会压缩上传生产 `node_modules` 重建依赖底包，并自动清理旧的 `tuka-web-deps:*` 标签。不在生产机 `docker pull` 覆盖刚构建的本地镜像。
+`docker.io/arloor/app:tuka-web` 是镜像标签。脚本不推送到镜像仓库，也不在生产机拉取该标签。根据开发机是否有 `docker` 命令，选择以下路径：
 
-- 镜像：`docker.io/arloor/app:tuka-web`
-- 远端更新：`ssh root@ttl.arloor.com "docker compose -f /opt/stock-stack/compose.yaml pull web && docker compose -f /opt/stock-stack/compose.yaml up -d web"`
+- **有 Docker**：在开发机组装运行镜像，通过 `docker save`、gzip 和 SSH 传输到远端，再由 `docker load` 加载。
+- **无 Docker**：上传本机编译的 `build/` 和运行镜像 Dockerfile，远端只组装镜像。远端缺少对应哈希的依赖底包时，才在开发机安装并上传 Linux 生产依赖，供远端组装底包。
+
+两条路径最后都在远端执行 `docker compose -f /opt/stock-stack/compose.yaml up -d --force-recreate --no-deps web`。不要在此之前拉取同名镜像，否则可能覆盖刚传输或组装的版本。
+
 - 验收：`curl -fsSI https://tuke.arloor.com/tuka.svg` 与访问 `https://tuke.arloor.com/login`。
 - 生产路径不得再使用带 `npm ci` / `npm run build` 的多阶段 Dockerfile。
 
@@ -119,11 +122,11 @@ npm run release:apk -- --bump-version patch   # 或 minor / major
 2. 执行 `assembleProdRelease`（未提供 `keystore.properties` 时回退使用 `android/debug.keystore`，保持与历史版本同签名以支持覆盖安装）；
 3. 复制产物到 `android/dist/release.apk`；
 4. 提交 `chore(android): release vX.Y.Z+android.code.N`、打 Tag 并推送到 `origin`；
-5. 调用 `gh release create --latest` 在 `arloor/tuka` 创建 GitHub Release 并上传 `release.apk`。手机升级校验仍只比较 `versionCode`。
+5. 调用 `gh release create --latest` 在 `arloor-dev/tuka` 创建 GitHub Release 并上传 `release.apk`。手机升级校验仍只比较 `versionCode`。
 
 ### 3.5 Desktop 桌面端打包与发布（`desktop/`）
 
-macOS、Windows 与 Android 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml) 里的 SemVer，发布动作按平台分开，用 SemVer build metadata 标注本次产物。Android 另有独立递增的 `versionCode`。当前共享版本是 `0.1.10`。
+macOS、Windows 与 Android 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml) 里的 SemVer，发布动作按平台分开，用 SemVer build metadata 标注本次产物。Android 另有独立递增的 `versionCode`。
 
 | 平台 | Git 标签 | 如何发布 |
 | --- | --- | --- |
@@ -131,7 +134,9 @@ macOS、Windows 与 Android 共用 [`desktop/Cargo.toml`](../desktop/Cargo.toml)
 | Windows | `vX.Y.Z+windows`（兼容旧 `Windows-vX.Y.Z`） | 仅在 Windows 本机手动执行，不使用 GitHub Actions |
 | Android | `vX.Y.Z+android.code.N`（兼容旧 `vX.Y.Z+code.N`） | `npm run release:apk`；升级检查用 `versionCode` |
 
-不带 `--bump` 时，只给**当前版本**补打本平台还没有的标签，不改版本号。因此可以先发 Mac、以后再发同一个版本的 Windows / Android，或反过来。`--bump` 才会把共享版本号往后推；如果另一平台还没发过当前版本，脚本会警告，避免把那个版本号跳过去。
+桌面端默认只补发当前版本尚未存在的平台标签；`--bump` 或 `--version` 可更新共享版本。Android 每次发版都会递增 `versionCode`，因此同一 SemVer 可以发布多个 Android 构建；需要同步递增 SemVer 时使用 `--bump-version`。
+
+**更新检查与发布仓库**：发布仓库和 Android BFF 默认查询的仓库是 `arloor-dev/tuka`。[桌面更新器](../desktop/src/updater.rs) 的默认 Releases API 和备用网页地址仍指向 `arloor/tuka`；`TUKA_UPDATE_RELEASES_URL` 只覆盖 API 地址。排查更新时应区分发布目标与客户端实际查询地址。
 
 本地打包详见 [`docs/architecture.md#4-打包内置工具与平台签名`](architecture.md#4-打包内置工具与平台签名)：
 
@@ -219,7 +224,7 @@ k3s 集群由 `argocd/settings` 应用自动同步 `https://github.com/arloor/se
 
 ## 5. 发版前安全检查清单
 
-由于 `arloor/tuka` 为公开仓库，每次提交推送前请确认：
+由于 `arloor-dev/tuka` 为公开仓库，每次提交推送前请确认：
 - `android/gradle.properties`、`android/app/build.gradle.kts` 及产出的 APK 均不包含任何 `TUKA_DEFAULT_TOKEN`（`release-native.js` 亦会自动拦截）；
 - `android-bff/deploy/k8s/android-bff.yaml`、`web/Dockerfile`、`*.env.example` 均仅包含占位符，不含真实数据库密码、会话密钥或 GitHub PAT；
 - `git status` 未追踪任何 `.env`、`local.properties`、`keystore.properties`、`*.apk` 或构建产物目录。

@@ -1,6 +1,6 @@
 # android-bff
 
-Android App 的 BFF 后端（原 `stock-mobile-api`）。登录、自选股、人气榜、应用更新走本服务；兼容模式下旧 AI 助手接口也可转发，Tuka 多端模式下 Android 亦可直连 `tukad`。
+Android App 的 BFF 后端（原 `stock-mobile-api`）。登录、自选股、人气榜、应用更新和默认云端 AI 走本服务。Android 自定义目标直连 `tukad`。旧 `tuke` 接口仍保留用于兼容。
 
 公网地址是 `https://tuke.arloor.com/mobile-api`（`ttl.arloor.com` 上的反代把 `/mobile-api/` 剥掉后再打到同机 Docker Compose 中本服务的根路径）。
 
@@ -91,7 +91,20 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 没有 `/api/mobile/realtime`。实时行情由 Android / Web 直连东方财富、新浪、腾讯。
 
-## `/api/agent/*`
+## 当前 Android 默认目标：`/api/agent/tuka/*`
+
+[代理实现](src/service/tuka_proxy_service.rs)将路径映射到配置的云端 `tukad`。下表使用去掉公网 `/mobile-api` 前缀后的 BFF 路径：
+
+| BFF 请求 | 上游请求 |
+| --- | --- |
+| `GET /api/agent/tuka/healthz` | `GET /healthz` |
+| `GET /api/agent/tuka/api/chat/models` | `GET /api/chat/models` |
+| `POST /api/agent/tuka/api/chat/media` | `POST /api/chat/media` |
+| `POST /api/agent/tuka/api/chat/run_sse` | `POST /api/chat/run_sse` |
+
+除 `healthz` 外，代理也接受省略 `api/chat/` 的相对路径。消息按 `tukad` 的 64 KiB 文本上限校验，附件保存在目标端，不经过旧媒体网关。会话恢复、回滚和附件格式见 [Android Agent 客户端](../android/docs/android-agent-client.md)。
+
+## 旧 `tuke` 兼容接口：`/api/agent/*`（不含 `/api/agent/tuka/*`）
 
 除特别注明外，路径一对一转发到 tuke 的 `/api/chat/*`，并加上：
 
@@ -108,17 +121,18 @@ cargo clippy --all-targets --all-features -- -D warnings
 | DELETE | `/api/agent/sessions/:id` | 同名 | |
 | GET | `/api/agent/sessions/:id/run_events` | 同名 | `cursor` 仅对当前活动 run 有效 |
 | POST | `/api/agent/sessions/:id/cancel` | 同名 | 幂等 204 |
+| POST | `/api/agent/sessions/:id/rollback` | 同名 | 提交 `{eventId}`，透传上游结果 |
 | POST | `/api/agent/sessions/:id/share` | 同名 | `{token, url, createdAt}`，url 指向 Web `/share/{token}` |
 | DELETE | `/api/agent/sessions/:id/share` | 同名 | 幂等 204 |
 | POST | `/api/agent/run_sse` | `/api/chat/run_sse` | 见下方 |
 | POST | `/api/agent/media` | **不转发** | multipart 字段 `file`，再打 media-gateway `POST /v1/media` |
 | GET | `/api/agent/skills` | `/api/chat/skills` | 只读 |
-| GET | `/api/agent/skills/:name` | 同名 | 只读。写操作只在 stock-vite |
+| GET | `/api/agent/skills/:name` | 同名 | 只读；写接口保留在 Web 兼容层 |
 | GET | `/api/agent/feishu/bind` | `/api/chat/feishu/bind` | `{bound, openId, boundAt}` |
-| DELETE | `/api/agent/feishu/bind` | 同名 | 解绑。绑定确认只在 Web |
-| GET/POST | `/api/agent/schedules` | `/api/chat/schedules` | Web 与 App 都可 CRUD；启用要求已绑飞书 |
+| DELETE | `/api/agent/feishu/bind` | 同名 | 解绑；旧绑定链接由 Web `/bind-feishu` 确认 |
+| GET/POST | `/api/agent/schedules` | `/api/chat/schedules` | 查询或创建；启用条件由旧上游判定 |
 | GET/PUT/DELETE | `/api/agent/schedules/:id` | 同名 | id 为正整数 |
-| POST | `/api/agent/schedules/:id/run` | 同名 | 立即执行，不消耗下次计划时间；需已绑飞书 |
+| POST | `/api/agent/schedules/:id/run` | 同名 | 转发立即执行请求；与当前 `tukad` 的本地调度分开 |
 | GET | `/api/agent/memories` | `/api/chat/memories` | 长期记忆列表；`cursor`/`limit` 原样透传。记忆关闭时 503 |
 | GET/PUT/DELETE | `/api/agent/memories/files/notes/:name.md` | 同名 | 读、写 `{content,expectedRevision}`、删 `{expectedRevision}`；revision 过期 409。只放行单段 `notes/<name>.md`，转发时重新编码 |
 
@@ -134,7 +148,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 }
 ```
 
-限制：消息 32000 字；每轮最多 4 张图、4 个文件、合计 4 个附件；图片仅 jpeg/png/webp/gif；附件 URL 必须是 media-gateway 的稳定 HTTPS 路径（`/v1/media/` + 43 位 token，无 query/fragment）。
+仅此兼容接口：[请求体上限 64 KiB，消息上限 32,000 个字符](src/api/mobile/agent.rs)；每轮最多 4 张图、4 个文件、合计 4 个附件；图片仅 jpeg/png/webp/gif；附件 URL 必须是 media-gateway 的稳定 HTTPS 路径（`/v1/media/` + 43 位 token，无 query/fragment）。
 
 **客户端断开 SSE 后，tuke 上的 run 仍会继续。** 用 `GET /api/agent/sessions/:id/run_events?cursor=` 增量拉临时 event（含 partial），结束后再 `GET` 会话做持久对账。
 
@@ -150,26 +164,15 @@ multipart 字段名 `file`，单文件不超过 10 MiB。新对象 `201`，去�
 
 把返回的 `url` 原样放进 `run_sse` 的 `images` / `files`。
 
-## 与 Web 的职责切分
+## 当前客户端与 Web 的职责切分
 
-| 能力 | App | Web（stock-vite） |
+| 能力 | Android | Web |
 | --- | --- | --- |
-| 登录 / 自选股 / 人气榜 | 本服务 | 直连 MySQL，不走本服务 |
-| AI 会话 / 流式 / 恢复 | 本服务代理 tuke | BFF 代理 tuke |
-| 自定义技能 读 | 有 | 有 |
-| 自定义技能 写 | 无 | 仅 Web |
-| 飞书绑定确认 | 无 | 仅 Web |
-| 飞书解绑 / 状态 | 有 | 有 |
-| 定时任务 CRUD | 有 | 有 |
-| 会话公开分享落地页 | 只生成链接 | `/share/:token` |
+| 登录 / 自选股 / 人气榜 | 本服务 `/api/mobile/*` | Web 服务端访问 MySQL |
+| AI 会话 / 流式 / 恢复 | 默认目标经本服务代理，自定义目标直连 | 直连或经 Web 同源代理访问 `tukad` |
+| 自定义技能管理 | 列表、详情未接入远端 | 设置页未挂载技能管理；旧接口仍保留 |
+| 飞书绑定 | 设置页查看状态、解绑 | 设置页查看状态、解绑；旧绑定链接另走 `/bind-feishu` |
+| 定时任务 | 可管理及立即执行 | 可管理及立即执行 |
+| 公开分享 | 当前 `tukad` 未声明分享能力 | 按 `features.share` 显示分享或 Markdown 导出；旧落地页为 `/share/:token` |
 
-Agent Event 的展示语义以 tuke [references/frontend-interaction-model.md](../tuke/references/frontend-interaction-model.md) 为准。
-
-
-## 对话回滚
-
-Web 和 Android 在历史用户提问旁提供「回滚并编辑」。生成中也可操作：确认后先取消并等待当前生成退出，再删除选中轮（含提问、回答、工具事件）及其后续历史，并清空客户端待发送队列，将原问题和图片/文件恢复到输入框；重新发送前可以编辑。会话 ID、标题、收藏和锁定模型保留。公开分享继续使用同一链接，内容随会话更新。
-
-接口：`POST /api/agent/sessions/{id}/rollback`（Tuke 上游为 `/api/chat/sessions/{id}/rollback`），JSON `{ "eventId": "已保存的用户消息 ID" }`，成功返回与会话详情相同的 `{session, events, running, share}`。无效目标返回 400，无权限或不存在返回 404，停止生成超过 15 秒或会话被其他操作占用时返回 409，保留历史，可稍后重试。
-
-回滚以数据库事务更新事件和会话状态，后续压缩摘要、工具上下文不再回放；未完成的记忆提炼任务被取消。已经执行的工具操作和已保存的长期记忆不会撤销。
+事件展示见[三端时间线与执行过程渲染差异](../docs/architecture.md#5-三端时间线与执行过程渲染差异刻意为之)。

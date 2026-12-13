@@ -2,7 +2,7 @@
 
 本文档面向希望深入了解 Tuka 内部架构、多模型栈、零外部依赖本地存储、打包签名策略以及完整测试验证流程的开发者。
 
-实施方案按版本写入数据目录；SQLite 事件保存目录引用、审批与结构化 Todo。删除聊天不删除正式文件。详见[会话工作产物](work-artifacts.md)。
+实施方案按版本写入数据目录，SQLite 事件保存方案引用和结构化 Todo。Plan 是单轮请求模式，不维护审批状态机；删除聊天不删除正式文件。详见[会话工作产物](work-artifacts.md)。
 
 ---
 
@@ -29,7 +29,7 @@ flowchart TB
     subgraph Storage["零外部依赖本地存储 (<data_dir>)"]
         DB["SQLite WAL (sessions/tuka.db)\n会话 / 项目 / 导航 / 绑定 / 定时任务"]
         Media["media/blobs/ (SHA-256 内容寻址)"]
-        Mem["memory/ (Markdown 笔记 + Redo Journal)"]
+        Mem["sessions/memory/ (Markdown 笔记 + Redo Journal)"]
         Evidence["browser-runs/ & computer-runs/\n(events.jsonl + screenshots/)"]
     end
 
@@ -74,7 +74,7 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 | **Google Gemini** | Vertex AI（API Key / GCP ADC / 服务账号 JSON）或 Google AI Studio | 支持 Thought Signatures 保留、原生 Web Search、超大上下文窗口 |
 
 - **DeepSeek 配置**：仍可设置 API Key 和 Base URL；旧的 `DEEPSEEK_MODEL`、`DEEPSEEK_VISION_MODEL`、`deepseek.model`、`deepseek.visionModel` 不再生效。
-- **专用桥接通道**包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、长期记忆提炼（`ThinkingMedium`）、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。上下文压缩使用独立派生通道，继承主模型及其思考强度，仅实验性 Cache-Safe Fork 在前台触发时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成、图像检查等辅助任务。
+- **专用桥接通道**包括主对话（`ThinkingHigh`）、上下文压缩、辅助任务、长期记忆提炼（`ThinkingMedium`）、联网搜索（`ThinkingLow` + `HostedToolWebSearch`）与自动化子代理（`ThinkingLow`）。上下文压缩使用独立派生通道，继承主模型及其思考强度，仅实验性 Cache-Safe Fork 在前台触发时继承发起方的 `HostedTools` 以保住缓存前缀，超时为 8 分钟。`AuxiliaryLLM`（`ThinkingOff`）用于标题生成；`inspect_image` 将图片排入下一次模型请求，不调用独立视觉模型。
 - **弹性重试与退避**：普通瞬态故障最多重试 3 次（1s–4s 退避）；遇到限流（429）自动扩展至最多 6 次指数退避（2s–30s）。
 - **本地上下文压缩（Compaction）**默认启用**实验性 Cache-Safe Fork（`cache_safe_fork`）**，也可切换回传统压缩（`legacy`）。默认触发阈值为输入预算的 90%（`0 < context.triggerRatio <= 0.95`）。
   - **实验性 Cache-Safe Fork（默认启用）**：可在「设置 → 模型与密钥 → 上下文策略」关闭，或在 `config.json` 中显式设置 `context.cacheSafeForkEnabled=false`（缺省为 `true`）回退到传统压缩。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先。切换需要重启引擎。前台同分支、同隔离域且零尾留时复用 `SystemInstruction`、`Tools`、`HostedTools`、`PromptCacheKey` 和完整 `original.Contents`，末尾追加压缩指令并禁用函数调用。默认全量重写，ADK 保护 `liveHead`。仅实验模式经 Worker IPC 传输压缩前缀。传统压缩（`legacy`）主 Agent 和自动化子代理默认保留最近 10 条事件，将早期历史转录成单轮纯文本独立摘要，不继承主请求的工具声明和缓存键覆盖。正数 `context.eventRetentionSize` 可覆盖两种模式的前台和子代理尾留。详见[上下文压缩机制与配置](context-compaction.md)。
@@ -116,16 +116,17 @@ Tuka **零 MySQL 依赖、零对象存储 / media-gateway 依赖**，全部状�
 ├── computer-endpoint.json       # Loopback 地址与令牌（供外部 CLI/MCP 动态发现，0600）
 ├── browser-extension/           # 自动生成的 Tuka Browser Bridge MV3 扩展（含本地令牌）
 ├── sessions/
-│   └── tuka.db                  # SQLite WAL 主数据库（会话、项目、导航、配对、定时任务、媒体索引）
+│   ├── tuka.db                  # SQLite WAL 主数据库（会话、项目、导航、配对、定时任务、媒体索引）
+│   └── memory/<app-hash>/<user-hash>/  # MEMORY.md、notes/ 和 .state/
 ├── media/
-│   └── blobs/                   # SHA-256 内容寻址附件存储（会话中仅存 tuka-media://<sha256>）
-├── memory/                      # 本地长期记忆 Markdown 文件与崩溃恢复 Redo 日志
+│   └── blobs/<前两位>/<sha256>  # SHA-256 内容寻址附件存储
+├── artifacts/v1/<owner-key>/    # 版本化实施方案及发布标记
 ├── browser-runs/                # 浏览器子代理独立运行证据（events.jsonl + screenshots/）
 ├── computer-runs/               # 桌面操控子代理独立运行证据（events.jsonl + screenshots/）
 └── logs/                        # tukad.log 与崩溃日志
 ```
 
-> 图片与文档附件落盘为 `media/blobs/<sha256>`，SQLite 会话中仅引用 `tuka-media://<sha256>`，仅在发送给大模型时按需实时编码为 Base64 Data URI，避免数据库体积膨胀。
+> 图片与文档附件按哈希前两位分目录，[落盘路径](../daemon/internal/localmedia/store.go)为 `media/blobs/<sha256 前两位>/<sha256>`，SQLite 会话中仅引用 `tuka-media://<sha256>`，仅在发送给大模型时按需实时编码为 Base64 Data URI，避免数据库体积膨胀。
 
 ### SQLite 会话：单写、多读与一致性
 
