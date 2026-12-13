@@ -969,8 +969,14 @@ fn build_reply_footer_data(
     Some(ReplyFooterData { key, usage })
 }
 
+#[cfg(feature = "timeline-bench")]
+pub mod bench;
+mod timeline;
+pub use timeline::{ChatTimelineView, virtual_enabled};
+
 #[derive(Default)]
 pub struct TimelinePlanCache {
+    pub rows: timeline::TimelineRowPlan,
     key: Option<(String, u64, usize, bool)>,
     last_user_idx: Option<usize>,
     items: Vec<TimelineItem>,
@@ -1019,8 +1025,7 @@ pub fn render_chat_timeline(
     inline_artifacts: &mut HashMap<String, AnyElement>,
     cx: &App,
 ) -> AnyElement {
-    let total_turns = vm.turns.len();
-    let mut list = v_flex()
+    let list = v_flex()
         .id("chat-turns-list")
         .accessibility_id("tuka.chat.turns")
         .role(Role::List)
@@ -1033,22 +1038,61 @@ pub fn render_chat_timeline(
         .pt_5()
         .pb_8();
 
+    plan_cache.sync(vm, callbacks.running);
+    render_items(
+        vm,
+        plan_cache,
+        api,
+        empty_ctx,
+        expanded_thinking,
+        expanded_tools,
+        activity_overrides,
+        callbacks,
+        inline_artifacts,
+        list,
+        0..plan_cache.items.len(),
+        false,
+        ActivityPart::Whole,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_items(
+    vm: &SessionViewModel,
+    plan_cache: &TimelinePlanCache,
+    api: &ApiClient,
+    empty_ctx: &ChatEmptyStateContext,
+    expanded_thinking: &HashSet<String>,
+    expanded_tools: &HashSet<String>,
+    activity_overrides: &HashMap<String, bool>,
+    callbacks: &ChatTimelineCallbacks,
+    inline_artifacts: &mut HashMap<String, AnyElement>,
+    mut list: gpui::Stateful<gpui::Div>,
+    range: std::ops::Range<usize>,
+    footer_only: bool,
+    activity_part: ActivityPart,
+    cx: &App,
+) -> AnyElement {
+    let total_turns = vm.turns.len();
     let workspace_root = vm
         .workspace_roots
         .first()
         .map(String::as_str)
         .unwrap_or(&empty_ctx.primary_root);
-    plan_cache.sync(vm, callbacks.running);
+
     let last_user_idx = plan_cache.last_user_idx;
     let items = &plan_cache.items;
     let show_headers = &plan_cache.show_headers;
     let request_numbers = &plan_cache.request_numbers;
     let activity_continuations = &plan_cache.activity_continuations;
     let tail_item_idx = plan_cache.tail_item_idx;
-    let mut item_idx = 0;
-    while item_idx < items.len() {
+    let mut item_idx = range.start;
+    while item_idx < range.end {
         let item = &items[item_idx];
-        let show_header = show_headers[item_idx];
+        #[cfg(feature = "timeline-bench")]
+        bench::ROWS.set(bench::ROWS.get() + 1);
+        let show_header = show_headers[item_idx] && !footer_only;
         let is_tail_timeline_item = Some(item_idx) == tail_item_idx;
         let mut advance = 1;
         match item {
@@ -1062,6 +1106,7 @@ pub fn render_chat_timeline(
                     callbacks.running,
                 );
                 let activity = render_activity_group(
+                    activity_part,
                     &vm.session_id,
                     segments,
                     &vm.turns,
@@ -1077,7 +1122,7 @@ pub fn render_chat_timeline(
                     callbacks,
                     cx,
                 );
-                if show_header {
+                if show_header && matches!(activity_part, ActivityPart::Whole | ActivityPart::Header) {
                     let first_idx = segments[0].turn_idx;
                     let header_id = format!("turn:{first_idx}:{}:heading", vm.turns[first_idx].key);
                     list = list.child(
@@ -1180,6 +1225,7 @@ pub fn render_chat_timeline(
                 let idx = *idx;
                 let turn = &vm.turns[idx];
                 list = list.child(render_turn(
+                    footer_only,
                     idx,
                     total_turns,
                     turn,
@@ -1215,6 +1261,7 @@ pub fn render_chat_timeline(
                     _ => None,
                 };
                 list = list.child(render_turn(
+                    footer_only,
                     turn_idx,
                     total_turns,
                     turn,
@@ -1247,6 +1294,7 @@ pub fn render_chat_timeline(
                     _ => None,
                 };
                 list = list.child(render_turn(
+                    footer_only,
                     turn_idx,
                     total_turns,
                     turn,
@@ -1977,6 +2025,7 @@ fn render_reply_usage_footer(footer: &ReplyFooterData, cx: &App) -> AnyElement {
 
 #[allow(clippy::too_many_arguments)]
 fn render_turn(
+    footer_only: bool,
     turn_idx: usize,
     total_turns: usize,
     turn: &DisplayTurn,
@@ -2281,7 +2330,11 @@ fn render_turn(
     };
     let mut card = v_flex()
         .id(named_id(turn_id.clone()))
-        .accessibility_id(a11y_turn_id)
+        .accessibility_id(if footer_only {
+            format!("{a11y_turn_id}.footer")
+        } else {
+            a11y_turn_id
+        })
         .role(Role::Article)
         .aria_label(format!("第 {} 条，Tuka 执行记录", turn_idx + 1))
         .aria_position_in_set(turn_idx + 1)
@@ -2294,7 +2347,7 @@ fn render_turn(
     }
 
     // 4. Incremental Markdown formal output
-    if let Some(doc) = body_doc {
+    if !footer_only && let Some(doc) = body_doc {
         card = card.child(div().w_full().min_w_0().py_0p5().child(render_markdown_doc(
             &turn_id,
             doc,
@@ -2441,8 +2494,17 @@ fn render_turn(
     card.into_any_element()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivityPart {
+    Whole,
+    Header,
+    Request(usize, usize),
+    Todos,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_activity_group(
+    part: ActivityPart,
     session_id: &str,
     segments: &[ActivitySegmentRef],
     turns: &[DisplayTurn],
@@ -2463,6 +2525,105 @@ fn render_activity_group(
     let first_idx = first_ref.turn_idx;
     let key = activity_group_key(session_id, first_ref, &turns[first_idx]);
     let expanded = is_activity_group_expanded(activity_overrides, &key, is_tail_range);
+    let is_dark = theme.mode.is_dark();
+    let render_details = |visible_slices: Vec<&[ActivitySegmentRef]>| {
+        let mut details = v_flex()
+            .id(named_id(format!("{key}:details")))
+            .min_w_0()
+            .gap_1p5()
+            .ml_3()
+            .pl_3()
+            .pt_1()
+            .pb_0p5()
+            .border_l_1()
+            .border_color(theme.border.opacity(0.55));
+        let mut has_details = false;
+        for (slice_idx, slice) in visible_slices.into_iter().enumerate() {
+            let first = slice[0];
+            let turn = &turns[first.turn_idx];
+            let mut request = v_flex().w_full().min_w_0().gap_0p5();
+            if expanded {
+                if slice_idx > 0 || matches!(part, ActivityPart::Request(start, _) if start > 0) {
+                    request = request
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border.opacity(0.45));
+                }
+                let id = turn.segment_element_id(first.turn_idx, first.seg_idx);
+                let number = request_numbers[first.turn_idx];
+                let (aria_label, label) =
+                    activity_request_label(number, continuation_starts.contains(&first));
+                let mut step_header = h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .px_1()
+                    .pb_0p5()
+                    .child(
+                        a11y_label_with(named_id(format!("{id}:request")), aria_label, label)
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_px()
+                            .rounded(px(5.))
+                            .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                            .text_size(rems(12. / typography::REM_BASE_PX))
+                            .font_medium()
+                            .text_color(theme.muted_foreground),
+                    );
+                if let Some(usage) =
+                    activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
+                {
+                    let last = slice.last().unwrap();
+                    let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
+                    step_header = step_header.child(div().min_w_0().ml_auto().child(
+                        render_request_usage(&usage_id, &usage, (number > 0).then_some(number), cx),
+                    ));
+                }
+                request = request.child(step_header);
+            }
+            let mut show_request = expanded;
+            for &seg_ref in slice {
+                if !segment_has_visible_activity(turn, seg_ref) {
+                    continue;
+                }
+                let visible_when_collapsed = matches!(
+                    turn.segments.get(seg_ref.seg_idx),
+                    Some(TurnSegment::ToolCalls(range))
+                        if turn.tool_calls[range.clone()]
+                            .iter()
+                            .any(activity_tool_visible_when_collapsed)
+                );
+                if expanded || visible_when_collapsed {
+                    show_request = true;
+                    request = request.child(render_turn_activity(
+                        seg_ref,
+                        turn,
+                        expanded,
+                        running,
+                        workspace_root,
+                        api,
+                        expanded_thinking,
+                        expanded_tools,
+                        callbacks,
+                        cx,
+                    ));
+                }
+            }
+            if show_request {
+                has_details = true;
+                details = details.child(request);
+            }
+        }
+        has_details.then(|| details.into_any_element())
+    };
+    if let ActivityPart::Request(start, end) = part {
+        return render_details(vec![&segments[start..end]])
+            .unwrap_or_else(|| div().into_any_element());
+    }
     let summary = ActivitySummary::from_segments(turns, segments, running);
     let visible_slices: Vec<_> = activity_request_slices(segments)
         .filter(|slice| slice_has_visible_activity(turns, slice))
@@ -2485,7 +2646,7 @@ fn render_activity_group(
             cx,
         )
     });
-    if visible_slices.is_empty() && !summary.todos.is_empty() {
+    if part == ActivityPart::Todos || (visible_slices.is_empty() && !summary.todos.is_empty()) {
         return group.children(todo_cards).into_any_element();
     }
     let description = summary.description(visible_slices.len());
@@ -2609,101 +2770,23 @@ fn render_activity_group(
         );
     }
     group = group.child(header);
-    let mut details = v_flex()
-        .id(named_id(format!("{key}:details")))
-        .min_w_0()
-        .gap_1p5()
-        .ml_3()
-        .pl_3()
-        .pt_1()
-        .pb_0p5()
-        .border_l_1()
-        .border_color(theme.border.opacity(0.55));
-    let mut has_details = false;
-    for (slice_idx, slice) in visible_slices.into_iter().enumerate() {
-        let first = slice[0];
-        let turn = &turns[first.turn_idx];
-        let mut request = v_flex().w_full().min_w_0().gap_0p5();
-        if expanded {
-            if slice_idx > 0 {
-                request = request
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.border.opacity(0.45));
-            }
-            let id = turn.segment_element_id(first.turn_idx, first.seg_idx);
-            let number = request_numbers[first.turn_idx];
-            let (aria_label, label) =
-                activity_request_label(number, continuation_starts.contains(&first));
-            let mut step_header = h_flex()
-                .w_full()
-                .min_w_0()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_x_2()
-                .gap_y_1()
-                .px_1()
-                .pb_0p5()
-                .child(
-                    a11y_label_with(named_id(format!("{id}:request")), aria_label, label)
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py_px()
-                        .rounded(px(5.))
-                        .bg(crate::ui::theme::subtle_pill_bg(is_dark))
-                        .text_size(rems(12. / typography::REM_BASE_PX))
-                        .font_medium()
-                        .text_color(theme.muted_foreground),
-                );
-            if let Some(usage) =
-                activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
-            {
-                let last = slice.last().unwrap();
-                let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
-                step_header = step_header.child(div().min_w_0().ml_auto().child(
-                    render_request_usage(&usage_id, &usage, (number > 0).then_some(number), cx),
-                ));
-            }
-            request = request.child(step_header);
-        }
-        let mut show_request = expanded;
-        for &seg_ref in slice {
-            if !segment_has_visible_activity(turn, seg_ref) {
-                continue;
-            }
-            let visible_when_collapsed = matches!(
-                turn.segments.get(seg_ref.seg_idx),
-                Some(TurnSegment::ToolCalls(range))
-                    if turn.tool_calls[range.clone()]
-                        .iter()
-                        .any(activity_tool_visible_when_collapsed)
-            );
-            if expanded || visible_when_collapsed {
-                show_request = true;
-                request = request.child(render_turn_activity(
-                    seg_ref,
-                    turn,
-                    expanded,
-                    running,
-                    workspace_root,
-                    api,
-                    expanded_thinking,
-                    expanded_tools,
-                    callbacks,
-                    cx,
-                ));
-            }
-        }
-        if show_request {
-            has_details = true;
-            details = details.child(request);
-        }
+    if part == ActivityPart::Header {
+        return group.into_any_element();
     }
-    if has_details {
-        group = group.child(details);
+    if part == ActivityPart::Whole {
+        if let Some(details) = render_details(visible_slices) {
+            group = group.child(details);
+        }
     }
     group.children(todo_cards).into_any_element()
+}
+
+fn timeline_tool_key(tc: &ToolCallItem, turn_idx: usize, idx: usize) -> String {
+    if tc.call_id.is_empty() {
+        format!("tool:{}:{turn_idx}:{idx}", tc.invocation_id)
+    } else {
+        format!("tool:{}:{}", tc.invocation_id, tc.call_id)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2899,15 +2982,7 @@ fn render_turn_activity(
                     {
                         continue;
                     }
-                    let tool_key = format!(
-                        "tool:{}:{}",
-                        tc.invocation_id,
-                        if tc.call_id.is_empty() {
-                            format!("{turn_idx}:{idx}")
-                        } else {
-                            tc.call_id.clone()
-                        }
-                    );
+                    let tool_key = timeline_tool_key(tc, turn_idx, idx);
                     let a11y_key = format!("{turn_id}:tool:{idx}");
                     let is_open = expanded_tools.contains(&tool_key);
                     tools_stack = tools_stack.child(render_semantic_tool_card(
@@ -4223,6 +4298,17 @@ fn render_write_tool_card(
     card.into_any_element()
 }
 
+fn read_tool_text(tc: &ToolCallItem) -> String {
+    let content = res_str(tc, "content");
+    if !content.is_empty() {
+        truncate_text(content, 4000)
+    } else if let Some(res) = &tc.result {
+        truncate_text(&serde_json::to_string_pretty(res).unwrap_or_default(), 2000)
+    } else {
+        "等待读取结果…".into()
+    }
+}
+
 fn render_read_tool_card(
     tool_key: &str,
     a11y_key: &str,
@@ -4359,14 +4445,7 @@ fn render_read_tool_card(
         );
 
     if is_open {
-        let content = res_str(tc, "content");
-        let shown = if !content.is_empty() {
-            truncate_text(content, 4000)
-        } else if let Some(res) = &tc.result {
-            truncate_text(&serde_json::to_string_pretty(res).unwrap_or_default(), 2000)
-        } else {
-            "等待读取结果…".into()
-        };
+        let shown = read_tool_text(tc);
         card = card.child(
             div()
                 .id(named_id(SharedString::from(format!("rbody:{a11y_key}"))))

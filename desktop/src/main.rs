@@ -1,4 +1,7 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(
+    not(any(debug_assertions, feature = "timeline-bench")),
+    windows_subsystem = "windows"
+)]
 
 mod api;
 mod autostart;
@@ -857,6 +860,15 @@ fn spawn_sidecar_watchdog(
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--timeline-bench")) {
+        #[cfg(feature = "timeline-bench")]
+        return ui::chat_view::bench::run(std::env::var("TUKA_BENCH_SCENE").expect("scene"));
+        #[cfg(not(feature = "timeline-bench"))]
+        {
+            eprintln!("Build with --features timeline-bench");
+            std::process::exit(2);
+        }
+    }
     use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
     use tracing_subscriber::util::SubscriberInitExt as _;
 

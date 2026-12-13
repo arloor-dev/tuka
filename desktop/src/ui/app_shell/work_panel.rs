@@ -256,8 +256,7 @@ impl TukaApp {
         true
     }
 
-    pub(super) fn render_inline_work_document(
-        &self,
+    pub(crate) fn render_inline_work_document(
         doc: &WorkDocument<'_>,
         action: &OnWorkAction,
         pending: bool,

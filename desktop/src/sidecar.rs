@@ -182,7 +182,7 @@ impl SidecarManager {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "timeline-bench"))]
     pub(crate) fn new_unmanaged_for_test(base_url: &str) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ManagedState {

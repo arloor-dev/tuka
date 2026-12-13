@@ -1,0 +1,920 @@
+use super::*;
+use crate::ui::selectable_text::TimelineSelection;
+type CopyRows = Rc<dyn Fn(std::ops::Range<usize>, &App) -> String>;
+use crate::markdown::incremental::MdBlock;
+use crate::ui::markdown_view::{self, BlockSlice};
+use gpui::{
+    AppContext as _, Context, FollowMode, ListAlignment, ListState, Pixels, Render, ScrollHandle,
+    Window,
+};
+use std::sync::OnceLock;
+
+pub fn virtual_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TUKA_TIMELINE_RENDERER").as_deref() != Ok("legacy"))
+}
+
+type Renderer = Rc<dyn Fn(usize, &mut App) -> AnyElement>;
+pub struct ChatTimelineView {
+    state: ListState,
+    row: Renderer,
+    selection: TimelineSelection,
+    copy: CopyRows,
+}
+
+impl ChatTimelineView {
+    pub fn element<T: 'static>(
+        state: ListState,
+        selection: TimelineSelection,
+        copy: CopyRows,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        render: impl Fn(usize, &mut App) -> AnyElement + 'static,
+    ) -> AnyElement {
+        let owner = cx.entity();
+        let row: Renderer = Rc::new(render);
+        // Keep a window-owned view without subscribing the app shell to every
+        // ListState scroll notification (use_keyed_state installs that observer).
+        window.with_global_id("timeline-view".into(), |id, window| {
+            type Mounted = (
+                gpui::Entity<ChatTimelineView>,
+                gpui::Subscription,
+                gpui::ListOffset,
+                bool,
+            );
+            window.with_element_state(id, |prior: Option<Mounted>, _| {
+                let anchor = state.logical_scroll_top();
+                let tail = state.is_following_tail();
+                let current = Self {
+                    state,
+                    row,
+                    selection,
+                    copy,
+                };
+                let (view, watch, moved) = if let Some((view, watch, old, following)) = prior {
+                    view.update(cx, |this, _| *this = current);
+                    (view, watch, (!tail && old != anchor) || following != tail)
+                } else {
+                    let view = cx.new(|_| current);
+                    let watch = view.update(cx, |_, cx| cx.observe(&owner, |_, _, cx| cx.notify()));
+                    (view, watch, false)
+                };
+                // A thumb drag or jump can move ListState without notifying the
+                // view. Drop its old prepaint range for this layout only.
+                let element = if moved {
+                    view.clone().into_any_element()
+                } else {
+                    view.clone()
+                        .cached(gpui::StyleRefinement::default().size_full())
+                        .into_any_element()
+                };
+                (element, (view, watch, anchor, tail))
+            })
+        })
+    }
+}
+impl Render for ChatTimelineView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let row = self.row.clone();
+        let state = self.state.clone();
+        let selection = self.selection.clone();
+        let copy = self.copy.clone();
+        let width = state.viewport_bounds().size.width;
+        div()
+            .id("chat-turns-list")
+            .accessibility_id("tuka.chat.turns")
+            .role(Role::List)
+            .aria_label("任务消息记录")
+            .size_full()
+            .child(gpui::list(self.state.clone(), move |i, _, cx| row(i, cx)).size_full())
+            // GPUI 0.3.16 clears *all* size hints in the first prepaint and
+            // on width changes. Seed missing hints after layout, once per resize.
+            .child(
+                gpui::canvas(
+                    move |_, window, cx| {
+                        selection.finish(window, cx, &copy);
+                        if state.viewport_bounds().size.width != width {
+                            state.with_uniform_item_height(px(96.));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute(),
+            )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+enum Part {
+    Item,
+    Activity(ActivityPart),
+    Header,
+    Block(usize, usize),
+    Footer,
+}
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct TimelineRowKey {
+    turn: Rc<str>,
+    segment: usize,
+    kind: std::mem::Discriminant<TimelineItem>,
+    part: Part,
+}
+struct TimelineRow {
+    key: TimelineRowKey,
+    item: usize,
+    slice: Option<BlockSlice>,
+    // Only mutable rows are invalidated on streaming updates.
+    version: u64,
+}
+#[derive(Default)]
+pub struct TimelineRowPlan {
+    session: String,
+    touched: Option<(String, u64, usize)>,
+    pub selection: TimelineSelection,
+    revision: Option<(u64, usize, bool, bool)>,
+    rows: Vec<TimelineRow>,
+    pub state: Option<ListState>,
+    metrics: Option<(Pixels, f32)>,
+}
+
+fn identity(item: &TimelineItem) -> (usize, usize) {
+    match item {
+        TimelineItem::Activity(v) | TimelineItem::Thinking(v) => (v[0].turn_idx, v[0].seg_idx),
+        TimelineItem::UserTurn(i) | TimelineItem::Compaction(i) | TimelineItem::RequestUsage(i) => {
+            (*i, 0)
+        }
+        TimelineItem::AssistantBody {
+            turn_idx, seg_idx, ..
+        } => (*turn_idx, *seg_idx),
+        TimelineItem::AssistantError { turn_idx, .. } | TimelineItem::Artifact { turn_idx, .. } => {
+            (*turn_idx, 0)
+        }
+        TimelineItem::ReplyUsageFooter(r) => (r.start, 0),
+    }
+}
+
+fn build_rows(
+    plan: &TimelinePlanCache,
+    vm: &SessionViewModel,
+    running: bool,
+    overrides: &HashMap<String, bool>,
+) -> Vec<TimelineRow> {
+    let mut rows = Vec::new();
+    for (i, item) in plan.items.iter().enumerate() {
+        if matches!(item, TimelineItem::ReplyUsageFooter(_))
+            && i > 0
+            && matches!(
+                plan.items[i - 1],
+                TimelineItem::AssistantBody { .. } | TimelineItem::AssistantError { .. }
+            )
+        {
+            continue;
+        }
+        let (t, segment) = identity(item);
+        let turn = &vm.turns[t];
+        let turn_key: Rc<str> = match item {
+            TimelineItem::Artifact { key, .. } => Rc::from(format!("{}:{key}", turn.key)),
+            _ => Rc::from(turn.key.as_str()),
+        };
+        let mut add = |part, slice, version| {
+            rows.push(TimelineRow {
+                key: TimelineRowKey {
+                    turn: turn_key.clone(),
+                    segment,
+                    kind: std::mem::discriminant(item),
+                    part,
+                },
+                item: i,
+                slice,
+                version,
+            })
+        };
+        if let TimelineItem::Activity(segments) = item {
+            let (_, tail) = activity_segments_running(
+                segments,
+                Some(i) == plan.tail_item_idx,
+                plan.last_user_idx,
+                running,
+            );
+            let key = activity_group_key(&vm.session_id, segments[0], turn);
+            let version = if tail { vm.revision() } else { 0 };
+            if is_activity_group_expanded(overrides, &key, tail) {
+                add(Part::Activity(ActivityPart::Header), None, version);
+                let mut start = 0;
+                let mut has_details = false;
+                for request in activity_request_slices(segments) {
+                    let end = start + request.len();
+                    if slice_has_visible_activity(&vm.turns, request) {
+                        has_details = true;
+                        add(
+                            Part::Activity(ActivityPart::Request(start, end)),
+                            None,
+                            version,
+                        );
+                    }
+                    start = end;
+                }
+                if has_details
+                    && !ActivitySummary::from_segments(&vm.turns, segments, running)
+                        .todos
+                        .is_empty()
+                {
+                    add(Part::Activity(ActivityPart::Todos), None, version);
+                }
+            } else {
+                add(Part::Item, None, version);
+            }
+        } else if let TimelineItem::AssistantBody {
+            is_last_text_in_turn,
+            attach_error,
+            attach_usage,
+            ..
+        } = item
+            && let TurnSegment::Text(doc) = &turn.segments[segment]
+        {
+            if plan.show_headers[i] {
+                add(Part::Header, None, 0);
+            }
+            for (b, block) in doc
+                .committed_blocks()
+                .iter()
+                .chain(doc.tail_blocks())
+                .enumerate()
+            {
+                let version = if turn.partial && b >= doc.committed_blocks().len() {
+                    vm.revision()
+                } else {
+                    0
+                };
+                let pieces = match block {
+                    MdBlock::Table { rows, .. } if rows.len() > 40 => rows.len().div_ceil(20),
+                    MdBlock::CodeBlock {
+                        language,
+                        line_count,
+                        ..
+                    } if *line_count > 100 && !language.eq_ignore_ascii_case("mermaid") => {
+                        line_count.div_ceil(50)
+                    }
+                    _ => 1,
+                };
+                let scroll = (pieces > 1).then(ScrollHandle::new);
+                let mut offset = 0;
+                for k in 0..pieces {
+                    let code_range = if pieces > 1
+                        && let MdBlock::CodeBlock { code, .. } = block
+                    {
+                        let start = offset;
+                        let end = if k + 1 == pieces {
+                            code.len()
+                        } else {
+                            code[start..]
+                                .match_indices('\n')
+                                .nth(49)
+                                .map_or(code.len(), |(n, _)| start + n)
+                        };
+                        offset = (end + 1).min(code.len());
+                        Some(start..end)
+                    } else {
+                        None
+                    };
+                    add(
+                        Part::Block(b, k),
+                        scroll.clone().map(|scroll| BlockSlice {
+                            index: k,
+                            code_range,
+                            scroll,
+                        }),
+                        version,
+                    );
+                }
+            }
+            if (*is_last_text_in_turn && !turn.partial)
+                || *attach_error
+                || *attach_usage
+                || matches!(
+                    plan.items.get(i + 1),
+                    Some(TimelineItem::ReplyUsageFooter(_))
+                )
+            {
+                add(Part::Footer, None, turn.partial as u64);
+            }
+        } else {
+            add(
+                Part::Item,
+                None,
+                if turn.partial || Some(i) == plan.tail_item_idx {
+                    vm.revision()
+                } else {
+                    0
+                },
+            );
+        }
+    }
+    rows
+}
+
+impl TimelinePlanCache {
+    pub fn prepare_list(
+        &mut self,
+        vm: &SessionViewModel,
+        running: bool,
+        notice: bool,
+        overrides: &HashMap<String, bool>,
+        window: &Window,
+    ) -> ListState {
+        let state = self.update_rows(
+            vm,
+            running,
+            notice,
+            overrides,
+            window.viewport_size().height,
+        );
+        let metrics = (window.rem_size(), window.scale_factor());
+        if self
+            .rows
+            .metrics
+            .replace(metrics)
+            .is_some_and(|old| old != metrics)
+        {
+            state.remeasure();
+        }
+        state
+    }
+    fn update_rows(
+        &mut self,
+        vm: &SessionViewModel,
+        running: bool,
+        notice: bool,
+        overrides: &HashMap<String, bool>,
+        height: Pixels,
+    ) -> ListState {
+        self.sync(vm, running);
+        let key = (vm.revision(), vm.turns.len(), running, notice);
+        let same = self.rows.session == vm.session_id && self.rows.state.is_some();
+        if !same || self.rows.revision != Some(key) {
+            let mut next = build_rows(self, vm, running, overrides);
+            let count = next.len() + usize::from(notice);
+            if !same {
+                self.rows.selection = Default::default();
+                let overdraw = (height * 0.75).clamp(px(400.), px(1200.));
+                let state = ListState::new(count, ListAlignment::Top, overdraw)
+                    .with_uniform_item_height(px(96.));
+                state.set_follow_mode(FollowMode::Tail);
+                self.rows.state = Some(state);
+                self.rows.session.clone_from(&vm.session_id);
+            } else {
+                let state = self.rows.state.as_ref().unwrap();
+                let old = &self.rows.rows;
+                let prefix = old
+                    .iter()
+                    .zip(&next)
+                    .take_while(|(a, b)| a.key == b.key)
+                    .count();
+                let suffix = old[prefix..]
+                    .iter()
+                    .rev()
+                    .zip(next[prefix..].iter().rev())
+                    .take_while(|(a, b)| a.key == b.key)
+                    .count();
+                if old.len() != prefix + suffix || next.len() != prefix + suffix {
+                    self.rows
+                        .selection
+                        .splice(prefix..old.len() - suffix, next.len() - prefix - suffix);
+                    let anchor = state.logical_scroll_top();
+                    let inside = (prefix..old.len() - suffix).contains(&anchor.item_ix);
+                    let restore = if inside && !state.is_following_tail() {
+                        next.iter().position(|r| r.key == old[anchor.item_ix].key)
+                    } else {
+                        None
+                    };
+                    state.splice(prefix..old.len() - suffix, next.len() - prefix - suffix);
+                    if let Some(item_ix) = restore {
+                        state.scroll_to(gpui::ListOffset { item_ix, ..anchor });
+                    }
+                }
+                let len = state.item_count();
+                if len != count {
+                    state.splice(len.min(count)..len, count.saturating_sub(len));
+                }
+                let end = next.len();
+                for (idx, row) in next.iter_mut().enumerate() {
+                    let prev = if idx < prefix {
+                        &old[idx]
+                    } else if idx >= end - suffix {
+                        &old[old.len() - (end - idx)]
+                    } else {
+                        continue;
+                    };
+                    if row.version != prev.version {
+                        state.remeasure_items(idx..idx + 1);
+                        #[cfg(feature = "timeline-bench")]
+                        super::bench::INVALIDATED.set(super::bench::INVALIDATED.get() + 1);
+                    }
+                    if let (Some(a), Some(b)) = (&mut row.slice, &prev.slice) {
+                        a.scroll = b.scroll.clone();
+                    }
+                }
+            }
+            self.rows.revision = Some(key);
+            self.rows.rows = next;
+        }
+        self.rows.state.clone().unwrap()
+    }
+
+    pub fn touched_count(&mut self, vm: &SessionViewModel) -> usize {
+        if let Some((sid, rev, count)) = &self.rows.touched
+            && sid == &vm.session_id
+            && *rev == vm.revision()
+        {
+            return *count;
+        }
+        let count = vm.touched_files().len();
+        self.rows.touched = Some((vm.session_id.clone(), vm.revision(), count));
+        count
+    }
+    pub fn invalidate_replay(&mut self) {
+        self.rows.touched = None;
+        self.key = None;
+        self.rows.revision = None;
+        self.rows.selection = Default::default();
+        if let Some(state) = &self.rows.state {
+            state.remeasure();
+        }
+    }
+    pub fn invalidate_disclosures(&mut self) {
+        self.rows.revision = None;
+        if let Some(state) = &self.rows.state {
+            for (i, row) in self.rows.rows.iter().enumerate() {
+                if matches!(
+                    self.items[row.item],
+                    TimelineItem::Activity(_)
+                        | TimelineItem::Thinking(_)
+                        | TimelineItem::Compaction(_)
+                ) {
+                    state.remeasure_items(i..i + 1);
+                }
+            }
+        }
+    }
+    pub fn artifact_key(&self, index: usize) -> Option<&str> {
+        match &self.items[self.rows.rows.get(index)?.item] {
+            TimelineItem::Artifact { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+    pub fn is_notice(&self, index: usize) -> bool {
+        index == self.rows.rows.len()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_row(
+        &self,
+        index: usize,
+        vm: &SessionViewModel,
+        api: &ApiClient,
+        empty: &ChatEmptyStateContext,
+        thinking: &HashSet<String>,
+        tools: &HashSet<String>,
+        overrides: &HashMap<String, bool>,
+        callbacks: &ChatTimelineCallbacks,
+        artifacts: &mut HashMap<String, AnyElement>,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(row) = self.rows.rows.get(index) else {
+            return div().into_any_element();
+        };
+        let item = row.item;
+        let (t, seg) = identity(&self.items[item]);
+        let turn = &vm.turns[t];
+        let id = turn.segment_element_id(t, seg);
+        let mut wrapper = v_flex()
+            .id(named_id(format!("{}:{:?}", self.rows.session, row.key)))
+            .w_full()
+            .max_w(px(780.))
+            .mx_auto()
+            .px_6();
+        wrapper = if index == 0 {
+            wrapper.pt_5()
+        } else if self.rows.rows[index - 1].item != item {
+            wrapper.pt_3()
+        } else {
+            match row.key.part {
+                Part::Block(_, k) if k > 0 => wrapper,
+                Part::Block(..)
+                    if matches!(self.rows.rows[index - 1].key.part, Part::Block(..)) =>
+                {
+                    wrapper.pt(px(10.5))
+                }
+                _ => wrapper.pt_2(),
+            }
+        };
+        if matches!(row.key.part, Part::Block(0, 0)) {
+            wrapper = wrapper.child(div().h_0p5());
+        }
+        if matches!(row.key.part, Part::Block(..))
+            && !self
+                .rows
+                .rows
+                .get(index + 1)
+                .is_some_and(|r| matches!(r.key.part, Part::Block(..)) && r.item == item)
+        {
+            wrapper = wrapper.pb_0p5();
+        }
+        if index + 1 == self.rows.rows.len() {
+            wrapper = wrapper.pb_8();
+        }
+        #[cfg(feature = "timeline-bench")]
+        if matches!(row.key.part, Part::Header | Part::Block(..)) {
+            super::bench::ROWS.set(super::bench::ROWS.get() + 1);
+        }
+        let inner = crate::ui::selectable_text::with_row_order(index, &self.rows.selection, || {
+            match row.key.part {
+                Part::Header => wrapper
+                    .child(render_assistant_header(format!("{id}:heading"), cx))
+                    .into_any_element(),
+                Part::Block(b, k) => {
+                    let TurnSegment::Text(doc) = &turn.segments[seg] else {
+                        unreachable!()
+                    };
+                    let mut ax = format!("tuka.chat.turn.{t}");
+                    if seg > 0 {
+                        ax.push_str(&format!(".seg{seg}"));
+                    }
+                    if b + k > 0 {
+                        ax.push_str(&format!(".block{b}.{k}"));
+                    }
+                    let root = vm.workspace_roots.first().unwrap_or(&empty.primary_root);
+                    wrapper
+                        .accessibility_id(ax)
+                        .role(Role::Article)
+                        .aria_position_in_set(t + 1)
+                        .aria_size_of_set(vm.turns.len())
+                        .aria_label(format!("第 {} 条，Tuka 执行记录", t + 1))
+                        .child(
+                            div()
+                                .id("markdown")
+                                .role(Role::Document)
+                                .aria_label("回复内容")
+                                .w_full()
+                                .child(markdown_view::render_document_block(
+                                    &id,
+                                    doc,
+                                    b,
+                                    row.slice.clone(),
+                                    root,
+                                    api,
+                                    &callbacks.on_preview_image,
+                                    cx,
+                                )),
+                        )
+                        .into_any_element()
+                }
+                _ => render_items(
+                    vm,
+                    self,
+                    api,
+                    empty,
+                    thinking,
+                    tools,
+                    overrides,
+                    callbacks,
+                    artifacts,
+                    wrapper,
+                    item..item + 1,
+                    row.key.part == Part::Footer,
+                    match row.key.part {
+                        Part::Activity(part) => part,
+                        _ => ActivityPart::Whole,
+                    },
+                    cx,
+                ),
+            }
+        });
+        div().w_full().child(inner).into_any_element()
+    }
+}
+fn block_text(block: &MdBlock, chunk: Option<usize>, out: &mut Vec<String>) {
+    use markdown_view::inline_spans_plain_text as plain;
+    match block {
+        MdBlock::Heading { spans, .. } | MdBlock::Paragraph { spans } => out.push(plain(spans)),
+        MdBlock::BlockQuote { blocks } => {
+            for b in blocks {
+                block_text(b, None, out)
+            }
+        }
+        MdBlock::List { items, .. } => {
+            for b in items.iter().flatten() {
+                block_text(b, None, out)
+            }
+        }
+        MdBlock::ThematicBreak => {}
+        MdBlock::CodeBlock { code, .. } => out.push(code.to_string()),
+        MdBlock::Table { headers, rows, .. } => {
+            let mut emit = |row: &[Vec<_>]| {
+                out.push(row.iter().map(|s| plain(s)).collect::<Vec<_>>().join("\t"))
+            };
+            if chunk.unwrap_or_default() == 0 {
+                emit(headers);
+            }
+            for row in rows
+                .iter()
+                .skip(chunk.unwrap_or_default() * 20)
+                .take(chunk.map_or(usize::MAX, |_| 20))
+            {
+                emit(row);
+            }
+        }
+    }
+}
+impl TimelinePlanCache {
+    #[cfg(any(test, feature = "timeline-bench"))]
+    pub fn selection_text(&self, vm: &SessionViewModel, range: std::ops::Range<usize>) -> String {
+        self.copy_range(vm, range, &Default::default(), &Default::default())
+    }
+
+    pub fn copy_range(
+        &self,
+        vm: &SessionViewModel,
+        range: std::ops::Range<usize>,
+        thinking: &HashSet<String>,
+        tools: &HashSet<String>,
+    ) -> String {
+        let mut out = vec![];
+        for row in self.rows.rows.iter().take(range.end).skip(range.start) {
+            let item = &self.items[row.item];
+            let (t, seg) = identity(item);
+            let turn = &vm.turns[t];
+            match (&row.key.part, item) {
+                (Part::Block(b, k), _) => {
+                    if let TurnSegment::Text(doc) = &turn.segments[seg]
+                        && let Some(block) = doc.committed_blocks().get(*b).or_else(|| {
+                            doc.tail_blocks()
+                                .get(b.saturating_sub(doc.committed_blocks().len()))
+                        })
+                    {
+                        if let MdBlock::CodeBlock { code, .. } = block
+                            && let Some(range) =
+                                row.slice.as_ref().and_then(|s| s.code_range.as_ref())
+                        {
+                            out.push(
+                                code[range.clone()]
+                                    .strip_suffix('\n')
+                                    .unwrap_or(&code[range.clone()])
+                                    .to_string(),
+                            );
+                        } else {
+                            block_text(block, row.slice.as_ref().map(|_| *k), &mut out);
+                        }
+                    }
+                }
+                (Part::Activity(ActivityPart::Request(..)), TimelineItem::Activity(segments))
+                | (_, TimelineItem::Thinking(segments)) => {
+                    let slice = match row.key.part {
+                        Part::Activity(ActivityPart::Request(a, b)) => &segments[a..b],
+                        _ => &segments[..],
+                    };
+                    for part in slice {
+                        let src = &vm.turns[part.turn_idx];
+                        match &src.segments[part.seg_idx] {
+                            TurnSegment::Thinking(doc)
+                                if thinking.contains(
+                                    &src.segment_thinking_key(part.turn_idx, part.seg_idx),
+                                ) =>
+                            {
+                                for block in doc.committed_blocks().iter().chain(doc.tail_blocks())
+                                {
+                                    block_text(block, None, &mut out);
+                                }
+                            }
+                            TurnSegment::ToolCalls(range) => {
+                                for idx in range.clone() {
+                                    let call = &src.tool_calls[idx];
+                                    if TodoSnapshot::from_call(call).is_some() {
+                                        continue;
+                                    }
+                                    let key = timeline_tool_key(call, part.turn_idx, idx);
+                                    out.push(call.name.clone());
+                                    if !tools.contains(&key) {
+                                        continue;
+                                    }
+                                    match call.name.as_str() {
+                                        "Read" => out.push(read_tool_text(call)),
+                                        "shell" | "bash" | "bash_session" => {
+                                            out.push(arg_str(call, "command").to_string());
+                                            let cwd = arg_str(call, "working_directory");
+                                            if !cwd.is_empty() {
+                                                out.push(format!(
+                                                    "工作目录　{}",
+                                                    abbreviate_home(cwd)
+                                                ));
+                                            }
+                                            let full =
+                                                tools.contains(&format!("{key}:full-output"));
+                                            for name in ["stdout", "stderr"] {
+                                                let value = res_str(call, name);
+                                                if !value.is_empty() {
+                                                    out.push(if full {
+                                                        value.to_string()
+                                                    } else {
+                                                        truncate_text(value, 4500)
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (_, TimelineItem::UserTurn(_)) => out.push(turn.user_text.to_string()),
+                (_, TimelineItem::AssistantError { .. })
+                | (
+                    Part::Footer,
+                    TimelineItem::AssistantBody {
+                        attach_error: true, ..
+                    },
+                ) => {
+                    if let Some(err) = &turn.error {
+                        out.push(err.message.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn model(events: serde_json::Value) -> SessionViewModel {
+        let events: Vec<crate::api::types::EventView> = serde_json::from_value(events).unwrap();
+        SessionViewModel::from_replay(
+            "fixture".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            &events,
+        )
+    }
+    fn sync(plan: &mut TimelinePlanCache, vm: &SessionViewModel) -> ListState {
+        plan.update_rows(vm, false, false, &Default::default(), px(800.))
+    }
+
+    #[test]
+    fn stream_append_and_rollback_preserve_history_anchor() {
+        let mut vm = model(
+            json!([{"id":"h","author":"assistant","parts":[{"type":"text","text":"# 标题\n\n历史正文"}]}]),
+        );
+        let mut plan = TimelinePlanCache::default();
+        let state = sync(&mut plan, &vm);
+        assert!(state.is_following_tail());
+        state.pause_following_tail();
+        state.scroll_to(gpui::ListOffset {
+            item_ix: 1,
+            offset_in_item: px(7.),
+        });
+        let size = state.item_count();
+        let before = plan.rows.rows[1].key.clone();
+        let history = vm.clone();
+        for delta in ["新", "内容"] {
+            vm.apply_event(&serde_json::from_value(json!({"responseId":"s","author":"assistant","partial":true,"parts":[{"type":"text","text":delta}]})).unwrap());
+            sync(&mut plan, &vm);
+            assert_eq!(plan.rows.rows[1].key, before);
+            assert_eq!(plan.rows.rows[1].version, 0);
+            assert_eq!(state.logical_scroll_top().offset_in_item, px(7.));
+            assert!(!state.is_following_tail());
+            assert!(state.item_count() > size);
+        }
+        assert!(plan.selection_text(&vm, 0..usize::MAX).ends_with("新内容"));
+        sync(&mut plan, &history);
+        assert_eq!(state.item_count(), size);
+        assert_eq!(
+            plan.selection_text(&history, 0..usize::MAX),
+            "标题\n历史正文"
+        );
+        assert_eq!(state.logical_scroll_top().item_ix, 1);
+    }
+
+    #[test]
+    fn chunks_cover_entire_code_and_table_once() {
+        let code = (0..101).map(|i| format!("value{i}\n")).collect::<String>();
+        let table = (0..41).map(|i| format!("|行{i}|是|\n")).collect::<String>();
+        let vm = model(
+            json!([{"id":"big","author":"assistant","parts":[{"type":"text","text":format!("```rust\n{code}```\n\n|序号|结果|\n|---|---|\n{table}")}]}]),
+        );
+        let mut plan = TimelinePlanCache::default();
+        sync(&mut plan, &vm);
+        assert_eq!(
+            plan.rows.rows.iter().filter(|r| r.slice.is_some()).count(),
+            6
+        );
+        let all = plan.selection_text(&vm, 0..usize::MAX);
+        assert!(all.starts_with(&code));
+        assert_eq!(all.matches("序号").count(), 1);
+        assert!(all.ends_with("行40\t是"));
+        assert_eq!(all.lines().count(), 143);
+    }
+
+    #[test]
+    fn expand_inserts_requests_between_prose_and_collapses_cleanly() {
+        let vm = model(
+            json!([{"id":"e","author":"assistant","parts":[{"type":"text","text":"before"},{"type":"tool_call","callId":"x","name":"read_file"},{"type":"text","text":"after"}]}]),
+        );
+        let mut plan = TimelinePlanCache::default();
+        let state = sync(&mut plan, &vm);
+        let size = state.item_count();
+        let anchor = size - 2;
+        let stable = plan.rows.rows[anchor].key.clone();
+        state.pause_following_tail();
+        state.scroll_to(gpui::ListOffset {
+            item_ix: anchor,
+            offset_in_item: px(5.),
+        });
+        let key = activity_group_key(
+            &vm.session_id,
+            ActivitySegmentRef {
+                turn_idx: 0,
+                seg_idx: 1,
+            },
+            &vm.turns[0],
+        );
+        plan.invalidate_disclosures();
+        plan.update_rows(&vm, false, false, &HashMap::from([(key, true)]), px(800.));
+        assert_eq!(state.item_count(), size + 1);
+        let top = state.logical_scroll_top();
+        assert_eq!(plan.rows.rows[top.item_ix].key, stable);
+        assert_eq!(top.offset_in_item, px(5.));
+        assert_eq!(
+            plan.selection_text(&vm, 0..usize::MAX),
+            "before\nread_file\nafter"
+        );
+        plan.invalidate_disclosures();
+        sync(&mut plan, &vm);
+        assert_eq!(state.item_count(), size);
+    }
+
+    #[test]
+    fn hidden_thinking_is_not_copied() {
+        let vm = model(json!([{
+            "id":"reason","author":"assistant",
+            "parts":[{"type":"thinking","text":"**分析**"},{"type":"text","text":"正文"}]
+        }]));
+        let mut plan = TimelinePlanCache::default();
+        sync(&mut plan, &vm);
+        assert_eq!(plan.selection_text(&vm, 0..usize::MAX), "正文");
+        let expanded = HashSet::from([vm.turns[0].segment_thinking_key(0, 0)]);
+        assert_eq!(
+            plan.copy_range(&vm, 0..usize::MAX, &expanded, &Default::default()),
+            "分析\n正文"
+        );
+    }
+
+    #[test]
+    fn expanded_command_preserves_order_in_offscreen_copy() {
+        let vm = model(json!([{
+            "id":"m","invocationId":"i","author":"assistant",
+            "parts":[{"type":"text","text":"前"},
+                     {"type":"tool_call","callId":"x","name":"shell","args":{"command":"echo ok"}},
+                     {"type":"text","text":"后"}]
+        }]));
+        let mut plan = TimelinePlanCache::default();
+        let key = activity_group_key(
+            &vm.session_id,
+            ActivitySegmentRef {
+                turn_idx: 0,
+                seg_idx: 1,
+            },
+            &vm.turns[0],
+        );
+        plan.update_rows(&vm, false, false, &HashMap::from([(key, true)]), px(800.));
+        let tools = HashSet::from(["tool:i:x".to_string()]);
+        assert_eq!(
+            plan.copy_range(&vm, 0..usize::MAX, &Default::default(), &tools),
+            "前\nshell\necho ok\n后"
+        );
+    }
+
+    #[test]
+    fn session_scope_and_notice() {
+        let mut vm = model(json!([{"author":"user","parts":[{"type":"text","text":"hello"}]}]));
+        let mut plan = TimelinePlanCache::default();
+        let old = sync(&mut plan, &vm);
+        old.pause_following_tail();
+        vm.session_id = "other".into();
+        let state = plan.update_rows(&vm, false, true, &Default::default(), px(600.));
+        assert!(state.is_following_tail());
+        assert!(!old.is_following_tail());
+        assert_eq!(state.item_count(), 2);
+        assert!(plan.is_notice(1));
+        sync(&mut plan, &vm);
+        assert_eq!(state.item_count(), 1);
+    }
+}

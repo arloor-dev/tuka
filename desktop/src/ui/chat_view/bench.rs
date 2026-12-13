@@ -1,0 +1,1038 @@
+//! Isolated replay window. No sidecar, preferences, network or real account.
+use super::*;
+use crate::{api::types::EventView, sidecar::DaemonEndpoint, ui};
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AppContext, Bounds, Context, PlatformInput, Render, ScrollDelta, ScrollEvent, ScrollHandle,
+    Window, WindowBounds, WindowOptions, point, size,
+};
+use gpui_component::{Root, ThemeMode};
+use serde_json::json;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
+
+thread_local! {
+    // Only the synthetic copy verifier installs a sink. Never overwrite the user's pasteboard.
+    pub(crate) static COPY_SINK: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static TIMES:std::cell::RefCell<Vec<Instant>>=const{std::cell::RefCell::new(Vec::new())};
+    static IDLE_ROWS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+    pub static ROWS:Cell<usize>=const{Cell::new(0)};
+    pub static BLOCKS:Cell<usize>=const{Cell::new(0)};
+    pub static INVALIDATED:Cell<usize>=const{Cell::new(0)};
+}
+
+fn fixture(s: &str) -> SessionViewModel {
+    if s == "S10" {
+        let events: Vec<EventView> = serde_json::from_reader(std::io::stdin().lock())
+            .expect("expected a local JSON array of EventView");
+        return SessionViewModel::from_replay(
+            "local".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            false,
+            &events,
+        );
+    }
+    let mut vm = SessionViewModel::default();
+    vm.session_id = "benchmark".into();
+    let count = match s {
+        "S1" => 10,
+        "S2" => 100,
+        "S3" => 173,
+        "S4" | "S9" => 500,
+        "S5" => 2000,
+        "S6" | "S7" => 1,
+        "S8" => 100,
+        _ => panic!("Unknown scene"),
+    };
+    for i in 0..count {
+        let user = count > 1 && i % 5 == 0;
+        let mut body = format!(
+            "第 {i} 条记录。验证时间线滚动、文本复制和布局。\n\n第二段包含 **重点**、`inline` 和普通文本。"
+        );
+        match s {
+            "S6" => body = (0..300).map(|j| format!("### 标题 {j}\n\n")).collect(),
+            "S7" => {
+                let code = (0..2000)
+                    .map(|j| format!("let v{j} = {j};\n"))
+                    .collect::<String>();
+                let rows = (0..500)
+                    .map(|j| format!("|{j}|表格行|\n"))
+                    .collect::<String>();
+                body = format!("\n```rust\n{code}```\n\n|序号|内容|\n|---|---|\n{rows}");
+            }
+            "S3" if !user => body.push_str(
+                &concat!(
+                    "\n\n### 结论\n\n|项目|结果|备注|\n|---|---|---|\n",
+                    "|一|正常|说明|\n|二|通过|说明|\n\n```rust\nlet value = 42;\n```\n"
+                )
+                .repeat(2),
+            ),
+            "S4" | "S5" | "S8" | "S9" if i % 4 == 1 => {
+                body.push_str("\n\n- 结果一\n- 结果二\n\n```sh\necho test\n```")
+            }
+            _ => {}
+        }
+        if s == "S8" && !user && i % 4 == 1 && std::env::var_os("TUKA_BENCH_SOAK").is_some() {
+            // Unlike the embedded icon, Mermaid uses the session thumbnail cache.
+            body.push_str(&format!(
+                "\n\n```mermaid\nflowchart LR\n  A --> B{i}\n```\n"
+            ));
+        }
+        let mut parts = vec![];
+        if s == "S8" && !user {
+            if i % 7 == 1 {
+                parts.push(json!({
+                    "type":"tool_call","callId":format!("doc{i}"),"name":"write_artifact",
+                    "args":{"type":"implementation_plan","title":"测试方案","content":"# 测试正文"}
+                }));
+                parts.push(json!({
+                    "type":"tool_result","callId":format!("doc{i}"),"name":"write_artifact",
+                    "result":{"artifact_id":format!("doc{i}"),"revision":1,"file_path":"demo.md"}
+                }));
+            }
+            parts.push(json!({"type":"thinking","text":"分析步骤"}));
+            parts.push(json!({
+                "type":"tool_call","callId":format!("call{i}"),"name":"read_file",
+                "args":{"path":"demo.rs"}
+            }));
+        }
+        parts.push(json!({"type":"text","text":body}));
+        if s == "S8" && user {
+            parts.push(json!({
+                "type":"image","name":"图.svg","mimeType":"image/svg+xml","url":"tuka/logo.svg"
+            }));
+        }
+        let mut ev: EventView = serde_json::from_value(json!({
+            "id":format!("e{i}"), "invocationId":format!("i{i}"),
+            "author":if user{"user"}else{"assistant"},"parts":parts
+        }))
+        .unwrap();
+        // Completed replies with usage have a whole-response button.
+        if s == "S3" && i + 1 == count && std::env::var_os("TUKA_BENCH_VERIFY").is_some() {
+            ev.usage = Some(UsageView {
+                total_tokens: 42,
+                ..Default::default()
+            });
+        }
+        vm.apply_event(&ev);
+    }
+    assert_eq!(vm.turns.len(), count);
+    vm
+}
+
+fn callbacks() -> ChatTimelineCallbacks {
+    ChatTimelineCallbacks {
+        on_work_action: Rc::new(|_, _, _, _| {}),
+        latest_steps: Default::default(),
+        subagent_live_stats: Default::default(),
+        subagent_usage: Default::default(),
+        subagent_compaction: Default::default(),
+        selected_agent: None,
+        running: false,
+        copied_key: None,
+        on_copy_text: Rc::new(|_, _, _| {}),
+        on_open_agent: Rc::new(|_, _, _| {}),
+        on_toggle_thinking: Rc::new(|_, _| {}),
+        on_toggle_tool: Rc::new(|_, _| {}),
+        on_toggle_activity: Rc::new(|_, _, _, _| {}),
+        on_rollback: Rc::new(|_, _, _| {}),
+        expanded_tools: Default::default(),
+        on_retry: Rc::new(|_, _| {}),
+        pending_call_id: None,
+        on_focus_question: Rc::new(|_, _| {}),
+        on_open_settings: Rc::new(|_| {}),
+        on_open_browser_guide: Rc::new(|_| {}),
+        on_dismiss_browser_hint: Rc::new(|_| {}),
+        on_inspect_file: Rc::new(|_, _| {}),
+        on_preview_image: OnPreviewImage::new(|_, _, _| {}, |_, _| {}),
+    }
+}
+
+struct Replay {
+    workspace: Option<gpui::Entity<ui::app_shell::TukaApp>>,
+    vm: SessionViewModel,
+    images: gpui::Entity<ui::image_cache::TukaImageCache>,
+    api: ApiClient,
+    plan: TimelinePlanCache,
+    scroll: ScrollHandle,
+}
+impl Replay {
+    fn list<'a>(&'a self, cx: &'a App) -> Option<&'a gpui::ListState> {
+        match &self.workspace {
+            Some(app) => app.read(cx).replay_list(),
+            None => self.plan.rows.state.as_ref(),
+        }
+    }
+
+    fn change(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut SessionViewModel)) {
+        if let Some(app) = &self.workspace {
+            app.update(cx, |app, cx| {
+                app.replay_change(update);
+                cx.notify();
+            });
+        } else {
+            update(&mut self.vm);
+            cx.notify();
+        }
+    }
+
+    fn cards(&self, cb: &ChatTimelineCallbacks, cx: &App) -> HashMap<String, AnyElement> {
+        let docs = self.vm.work_artifacts();
+        docs.documents
+            .iter()
+            .map(|doc| {
+                (
+                    doc.key.clone(),
+                    ui::app_shell::TukaApp::render_inline_work_document(
+                        doc,
+                        &cb.on_work_action,
+                        docs.latest_plan().is_some_and(|p| p.key == doc.key),
+                        cx,
+                    ),
+                )
+            })
+            .collect()
+    }
+}
+impl Render for Replay {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        ui::selectable_text::begin_render_frame();
+        let empty = ChatEmptyStateContext {
+            primary_root: String::new(),
+            has_models: true,
+            models_loading: false,
+            show_browser_bridge_hint: false,
+        };
+        let body = if let Some(app) = &self.workspace {
+            app.clone().into_any_element()
+        } else if virtual_enabled() {
+            let state =
+                self.plan
+                    .prepare_list(&self.vm, false, false, &Default::default(), _window);
+            let owner = cx.weak_entity();
+            let cb = callbacks();
+            let model = owner.clone();
+            ChatTimelineView::element(
+                state,
+                self.plan.rows.selection.clone(),
+                Rc::new(move |range, cx| {
+                    let entity = model.upgrade().unwrap();
+                    let replay = entity.read(cx);
+                    replay.plan.selection_text(&replay.vm, range)
+                }),
+                _window,
+                cx,
+                move |i, cx| {
+                    let entity = owner.upgrade().unwrap();
+                    let replay = entity.read(cx);
+                    let mut cards = if replay.plan.artifact_key(i).is_some() {
+                        replay.cards(&cb, cx)
+                    } else {
+                        HashMap::new()
+                    };
+                    replay.plan.render_row(
+                        i,
+                        &replay.vm,
+                        &replay.api,
+                        &empty,
+                        &Default::default(),
+                        &Default::default(),
+                        &Default::default(),
+                        &cb,
+                        &mut cards,
+                        cx,
+                    )
+                },
+            )
+            .into_any_element()
+        } else {
+            let cb = callbacks();
+            let mut cards = self.cards(&cb, cx);
+            div()
+                .id("legacy")
+                .size_full()
+                .track_scroll(&self.scroll)
+                .overflow_y_scroll()
+                .child(render_chat_timeline(
+                    &self.vm,
+                    &mut self.plan,
+                    &self.api,
+                    &empty,
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &cb,
+                    &mut cards,
+                    cx,
+                ))
+                .into_any_element()
+        };
+        div()
+            .size_full()
+            .bg(cx.theme().background)
+            .when(self.workspace.is_none(), |el| el.pt(px(85.)).pb(px(130.)))
+            .child(
+                gpui::image_cache(self.images.clone())
+                    .size_full()
+                    .child(body),
+            )
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    |_, _, _, _| {
+                        TIMES.with_borrow_mut(|times| times.push(Instant::now()));
+                        IDLE_ROWS.with_borrow_mut(|rows| {
+                            if let Some(rows) = rows {
+                                rows.push(ROWS.get());
+                            }
+                        });
+                    },
+                )
+                .absolute(),
+            )
+    }
+}
+
+/// Runs inside a real GPUI window with S6. Exercise the same registration,
+/// off-screen endpoint retention and window copy query used by the app.
+fn verify_selection(stage: u32, view: &gpui::Entity<Replay>, window: &mut Window, cx: &mut App) {
+    use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    use gpui_base::TextSelection;
+    let list = view.read(cx).plan.rows.state.clone().expect("virtual only");
+    let bounds = list.viewport_bounds();
+    let move_to = |position, window: &mut Window, cx: &mut App| {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+            cx,
+        );
+    };
+    let top = point(bounds.center().x, bounds.top() + px(80.));
+    match stage {
+        0 => {
+            assert!(list.is_following_tail());
+            let pos = point(bounds.center().x - px(351.), bounds.bottom() - px(120.));
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position: pos,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            move_to(top, window, cx);
+        }
+        1 => {
+            assert!(
+                !TextSelection::selected_text(window, cx).is_empty(),
+                "drag did not start"
+            );
+            list.scroll_to(gpui::ListOffset {
+                item_ix: 20,
+                offset_in_item: px(0.),
+            });
+            window.refresh();
+        }
+        2 => move_to(top, window, cx),
+        3 => {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position: top,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        4 => {
+            let selected = TextSelection::selected_text(window, cx);
+            for i in 50..250 {
+                assert_eq!(
+                    selected
+                        .lines()
+                        .filter(|line| *line == format!("标题 {i}"))
+                        .count(),
+                    1,
+                    "missing or repeated row {i}"
+                );
+            }
+            let replay = view.read(cx);
+            let text = replay.plan.selection_text(&replay.vm, 0..usize::MAX);
+            let selection = replay.plan.rows.selection.clone();
+            selection.select_all(text, window, cx);
+        }
+        5 => {
+            let copied = TextSelection::selected_text(window, cx);
+            assert_eq!(copied.lines().count(), 300, "full document");
+            assert!(copied.starts_with("标题 0\n") && copied.ends_with("标题 299"));
+            TextSelection::clear(window, cx);
+            list.set_follow_mode(gpui::FollowMode::Tail);
+            window.refresh();
+        }
+        _ => {
+            assert!(TextSelection::selected_text(window, cx).is_empty());
+            assert!(list.is_following_tail());
+            println!("PASS: cross-screen drag, all 300 blocks, clear and tail");
+            cx.quit();
+        }
+    }
+}
+
+pub fn run(scene: String) {
+    let scale = std::env::var("TUKA_BENCH_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _guard = rt.enter();
+    gpui_platform::application()
+        .with_assets(crate::TukaAssets)
+        .run(move |cx| open_replay(scene, scale, cx));
+}
+
+fn open_replay(scene: String, scale: f64, cx: &mut App) {
+    gpui_component::init(cx);
+    ui::theme::init_bundled_fonts(cx);
+    let options = WindowOptions {
+        titlebar: Some(gpui::TitlebarOptions {
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(980.), px(951.)),
+            cx,
+        ))),
+        ..Default::default()
+    };
+    let task = cx.open_window(options, move |window, cx| {
+        ui::theme::apply(ThemeMode::Light, 100, Default::default(), window, cx);
+        if std::env::var_os("TUKA_BENCH_STEADY_BAR").is_some() {
+            // Update the Base projection too, since it owns the scrollbar.
+            gpui_component::Theme::set_scrollbar_mode(
+                gpui_component::scroll::ScrollbarMode::Always,
+                cx,
+            );
+        }
+        if std::env::var_os("TUKA_BENCH_STEADY_CARET").is_some() {
+            gpui_component::Theme::update(cx, |theme| {
+                theme.cursor_blink = gpui_base::input::CursorBlink::steady();
+            });
+        }
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_bottom();
+        let start = Instant::now();
+        let images = ui::image_cache::TukaImageCache::new_thumbnail(
+            ui::image_cache::RawBytesCache::new(ui::image_cache::RAW_URI_BYTES_BUDGET),
+            cx,
+        );
+        let mut vm = fixture(&scene);
+        let turns = vm.turns.len();
+        let workspace = std::env::var_os("TUKA_BENCH_WORKSPACE").map(|_| {
+            cx.new(|cx| {
+                ui::app_shell::TukaApp::replay_workspace(
+                    std::mem::take(&mut vm),
+                    scroll.clone(),
+                    window,
+                    cx,
+                )
+            })
+        });
+        let view = cx.new(|_| Replay {
+            workspace,
+            images,
+            vm,
+            api: ApiClient::new(DaemonEndpoint {
+                base_url: "http://127.0.0.1:1".into(),
+                token: String::new(),
+                managed: false,
+                data_dir: String::new(),
+            }),
+            plan: Default::default(),
+            scroll: scroll.clone(),
+        });
+
+        let root = view.clone();
+        window
+            .spawn(cx, async move |cx| {
+                drive(cx, view, scene, scale, start, turns, scroll).await;
+            })
+            .detach();
+        cx.new(|cx| Root::new(root, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        task.await.unwrap();
+        cx.update(|cx| cx.activate(true));
+    })
+    .detach();
+}
+
+// Ask the platform adapter for this replay's own tree, without enabling a
+// system-wide screen reader or requiring access to other applications.
+#[cfg(target_os = "macos")]
+fn activate_accessibility() {
+    use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
+    let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let Some(window) = app.keyWindow() else {
+        eprintln!("Accessibility replay requires a foreground window in an unlocked session.");
+        std::process::exit(2);
+    };
+    let content = window.contentView().unwrap();
+    // NSView implements NSAccessibility. The returned array is autoreleased.
+    let _: *mut AnyObject = unsafe { msg_send![&*content, accessibilityChildren] };
+}
+
+// Check mounted nodes via AppKit, including release builds where GPUI's debug
+// tree is unavailable. Never log node text or inspect another process.
+#[cfg(target_os = "macos")]
+fn replay_accessibility_ids(
+    mut on_copy: impl FnMut(&str, gpui::Point<gpui::Pixels>),
+) -> HashSet<String> {
+    use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::{NSArray, NSString};
+    let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let Some(key) = app.keyWindow() else {
+        eprintln!("Accessibility verification lost the foreground window.");
+        std::process::exit(2);
+    };
+    let frame = key.frame();
+    let content = key.contentView().unwrap();
+    let mut ids = HashSet::new();
+    // SAFETY: NSView is an Objective-C object with the same retain semantics.
+    let mut stack = vec![unsafe { Retained::cast_unchecked::<AnyObject>(content) }];
+    // Keep wrappers alive so AppKit cannot reuse a visited address mid-walk.
+    let mut retained = Vec::new();
+    let mut visited = HashSet::new();
+    while let Some(node) = stack.pop() {
+        let node: Retained<AnyObject> = node;
+        if !visited.insert(Retained::as_ptr(&node)) {
+            continue;
+        }
+        // Both NSView and its AccessKit children implement NSAccessibility.
+        let id: Option<Retained<NSString>> = unsafe { msg_send![&*node, accessibilityIdentifier] };
+        if let Some(id) = id {
+            let id = id.to_string();
+            if id.ends_with(".copy") {
+                // NSAccessibility frames and window frames share the AppKit screen space.
+                let title: Option<Retained<NSString>> =
+                    unsafe { msg_send![&*node, accessibilityTitle] };
+                let rect: objc2_foundation::NSRect =
+                    unsafe { msg_send![&*node, accessibilityFrame] };
+                if let Some(title) = title {
+                    on_copy(
+                        &title.to_string(),
+                        point(
+                            px((rect.origin.x + rect.size.width / 2. - frame.origin.x) as f32),
+                            px((frame.origin.y + frame.size.height
+                                - rect.origin.y
+                                - rect.size.height / 2.) as f32),
+                        ),
+                    );
+                }
+            }
+            ids.insert(id);
+        }
+        let children: Option<Retained<NSArray<AnyObject>>> =
+            unsafe { msg_send![&*node, accessibilityChildren] };
+        if let Some(children) = children {
+            for index in 0..children.count() {
+                stack.push(children.objectAtIndex(index));
+            }
+        }
+        retained.push(node);
+    }
+    ids
+}
+
+async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
+    let executor = cx.background_executor().clone();
+    let mut anchor = gpui::ListOffset::default();
+    let mut height = px(0.);
+    let ax = cfg!(target_os = "macos") && std::env::var_os("TUKA_BENCH_AX").is_some();
+    for stage in 0..=if ax { 19 } else { 14 } {
+        executor.timer(Duration::from_millis(250)).await;
+        cx.update(|window, cx| {
+            let list = view.read(cx).list(cx).unwrap().clone();
+            let bounds = list.viewport_bounds();
+            let workspace = view.read(cx).workspace.clone().unwrap();
+            if matches!(stage, 0 | 1 | 2) {
+                assert!(workspace.read(cx).replay_composer_focused(window, cx), "lost composer focus at {stage}");
+            }
+            let edit = |value: &str, window: &mut Window, cx: &mut App| {
+                workspace.update(cx, |app, cx| app.replay_edit(value, window, cx));
+            };
+            let append = |cx: &mut App| {
+                let event = json!({"id":format!("stream{stage}"),"author":"assistant",
+                            "responseId":"stream","partial":true,"parts":[{"type":"text","text":"新增段落。\n\n"}]});
+                view.update(cx, |v, cx| {
+                    v.change(cx, |vm| {
+                        vm.apply_event(&serde_json::from_value(event).unwrap());
+                    })
+                });
+            };
+            #[cfg(target_os = "macos")]
+            if matches!(stage, 0 | 3 | 13) && std::env::var_os("TUKA_BENCH_AX").is_some() {
+                let ids = replay_accessibility_ids(|_, _| {});
+                let blocks = ids
+                    .iter()
+                    .filter(|key| key.starts_with("tuka.chat.turn.0.block"))
+                    .count();
+                println!(
+                    "AX stage {stage}: {} IDs, {blocks} off-first blocks",
+                    ids.len()
+                );
+                for id in ["tuka.chat.timeline", "tuka.chat.composer", "tuka.top-chrome"] {
+                    assert!(ids.contains(id), "missing {id} at stage {stage}");
+                }
+                match stage {
+                    0 => assert!(ids.contains("tuka.chat.turn.0.block299.0") && blocks < 100),
+                    3 => {
+                        assert!(ids.contains("tuka.chat.turn.0"));
+                        assert!(!ids.contains("tuka.chat.turn.0.block299.0"));
+                    }
+                    13 => assert!(ids.contains("tuka.chat.turn.9")),
+                    _ => unreachable!(),
+                }
+            }
+            match stage {
+                0 => {
+                    assert!(list.is_following_tail());
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: bounds.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(500.))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                1 => {
+                    assert!(!list.is_following_tail(), "wheel should pause follow");
+                    anchor = list.logical_scroll_top();
+                    append(cx);
+                }
+                2 => {
+                    assert_eq!(list.logical_scroll_top(), anchor, "stream moved history");
+                    list.scrollbar_drag_started();
+                    list.set_offset_from_scrollbar(point(px(0.), px(0.)));
+                }
+                3 => {
+                    assert_eq!(list.logical_scroll_top().item_ix, 0);
+                    assert!(list.is_scrollbar_dragging());
+                    let max = list.max_offset_for_scrollbar().y;
+                    list.set_offset_from_scrollbar(point(px(0.), -max * 0.5));
+                }
+                4 => {
+                    let i = list.logical_scroll_top().item_ix;
+                    assert!(i > 0 && i < list.item_count() - 1);
+                    list.scrollbar_drag_ended();
+                    assert!(!list.is_scrollbar_dragging());
+                    let pos = point(bounds.right() - px(70.), bounds.bottom() - px(32.));
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(gpui::MouseDownEvent {
+                            position: pos,
+                            button: gpui::MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(gpui::MouseUpEvent {
+                            position: pos,
+                            button: gpui::MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                5 => {
+                    assert!(list.is_following_tail(), "jump button");
+                    append(cx);
+                }
+                6 => {
+                    assert!(list.is_following_tail());
+                    assert_eq!(list.is_scrolled_to_end(), Some(true));
+                    height = bounds.size.height;
+                    edit("一\n二\n三\n四\n五", window, cx);
+                }
+                7 => {
+                    assert!(bounds.size.height < height, "composer did not grow");
+                    edit("", window, cx);
+                }
+                8 => {
+                    assert_eq!(bounds.size.height, height);
+                    window.resize(size(px(720.), px(760.)));
+                }
+                9 => {
+                    assert!(bounds.size.width < px(760.));
+                    assert_eq!(list.is_scrolled_to_end(), Some(true));
+                    window.resize(size(px(980.), px(951.)));
+                }
+                10 => {
+                    assert_eq!(bounds.size.height, height);
+                    ui::theme::apply(ThemeMode::Light, 125, Default::default(), window, cx);
+                }
+                11 => {
+                    assert_eq!(window.rem_size(), ui::theme::typography::scaled_rem_base(125));
+                    assert_eq!(list.is_scrolled_to_end(), Some(true));
+                    ui::theme::apply(ThemeMode::Light, 100, Default::default(), window, cx);
+                }
+                12 => {
+                    assert_eq!(window.rem_size(), ui::theme::typography::scaled_rem_base(100));
+                    assert_eq!(list.is_scrolled_to_end(), Some(true));
+                    view.update(cx, |v, cx| {
+                        v.change(cx, |vm| {
+                            *vm = fixture("S1");
+                            vm.session_id = "short".into();
+                        })
+                    });
+                }
+                13 => {
+                    assert!(list.item_count() < 100 && list.is_following_tail());
+                    view.update(cx, |v, cx| v.change(cx, |vm| *vm = fixture("S6")));
+                }
+                14 if ax => {
+                    assert!(list.item_count() >= 300 && list.is_following_tail());
+                    view.update(cx, |v, cx| v.change(cx, |vm| {
+                        *vm = fixture("S3");
+                        vm.session_id = "rich".into();
+                    }));
+                    COPY_SINK.set(Some(Vec::new()));
+                }
+                #[cfg(target_os = "macos")]
+                15 => {
+                    // Trigger a sibling redraw without forcing a full refresh. Verify
+                    // the next click uses replayed AX nodes and event listeners.
+                    ROWS.set(0);
+                    TIMES.with_borrow_mut(|v| v.clear());
+                    view.update(cx, |_, cx| cx.notify());
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                16..=18 => {
+                    if stage == 16 {
+                        assert!(TIMES.with_borrow(|v| !v.is_empty()));
+                        assert_eq!(ROWS.get(), 0, "sibling redraw rebuilt timeline");
+                    }
+                    let wanted = ["复制 rust 代码", "复制表格", "复制本轮回答"][stage - 16];
+                    let mut buttons = Vec::new();
+                    replay_accessibility_ids(|name, pos| buttons.push((name.to_owned(), pos)));
+                    let position = buttons.iter()
+                        .filter(|(name, pos)| name == wanted && bounds.contains(pos))
+                        .map(|(_, pos)| *pos).max_by_key(|pos| pos.y)
+                        .unwrap_or_else(|| panic!("missing {wanted}: {buttons:?}"));
+                    window.dispatch_event(PlatformInput::MouseDown(gpui::MouseDownEvent {
+                        position, button: gpui::MouseButton::Left, click_count: 1, ..Default::default()
+                    }), cx);
+                    window.dispatch_event(PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        position, button: gpui::MouseButton::Left, click_count: 1, ..Default::default()
+                    }), cx);
+                }
+                _ => {
+                    if ax {
+                        let copied = COPY_SINK.take().unwrap();
+                        assert_eq!(copied.len(), 3);
+                        assert_eq!(copied[0].trim(), "let value = 42;");
+                        assert!(copied[1].contains("项目") && copied[1].contains("通过"));
+                        assert!(copied[2].contains("第 172 条记录") && copied[2].matches("let value = 42;").count() == 2);
+                        println!("PASS: AX code, table and full response copy callbacks");
+                    } else {
+                        assert!(list.item_count() >= 300 && list.is_following_tail());
+                    }
+                    println!(
+                        "PASS: wheel, stream anchor, scrollbar, jump, tail, composer, resize, sessions. AX={}",
+                        window.is_a11y_active()
+                    );
+                    cx.quit();
+                }
+            }
+            window.refresh();
+        }).unwrap();
+    }
+}
+
+async fn drive(
+    cx: &mut gpui::AsyncWindowContext,
+    view: gpui::Entity<Replay>,
+    scene: String,
+    scale: f64,
+    start: Instant,
+    turns: usize,
+    scroll: ScrollHandle,
+) {
+    let executor = cx.background_executor().clone();
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("TUKA_BENCH_AX").is_some() {
+        executor.timer(Duration::from_millis(250)).await;
+        activate_accessibility();
+        executor.timer(Duration::from_millis(200)).await;
+        assert!(
+            cx.update(|w, _| w.is_a11y_active()).unwrap(),
+            "AccessKit did not activate"
+        );
+    }
+    if std::env::var_os("TUKA_BENCH_VERIFY").is_some() {
+        if std::env::var_os("TUKA_BENCH_WORKSPACE").is_some() {
+            verify_workspace(cx, &view).await;
+            return;
+        }
+        assert_eq!(scene, "S6");
+        for stage in 0..=6 {
+            executor.timer(Duration::from_millis(150)).await;
+            cx.update(|window, cx| verify_selection(stage, &view, window, cx))
+                .unwrap();
+        }
+        return;
+    }
+    let mut last = 0.;
+    let mut direction = -1.;
+    let mut dist = 0f32;
+    let mut previous = 0f32;
+    let mut visible = HashMap::<usize, f32>::new();
+    let mut started = 0.;
+    let mut step = 0;
+    let mut snapshots = None;
+    let mut first = 0.;
+    let mut stream = 0;
+    let mut hidden = 0.;
+    let mut inactive = 0.;
+    let mut last_switch = 0;
+    let soak = std::env::var_os("TUKA_BENCH_SOAK").is_some();
+    let manual = std::env::var_os("TUKA_BENCH_MANUAL").is_some();
+    let mut cache_mib = Vec::new();
+    let mut standby = soak.then(|| fixture("S8"));
+    if let Some(vm) = &mut standby {
+        vm.session_id = "second".into();
+    }
+    let probe = std::env::var_os("TUKA_BENCH_IDLE_PROBE").is_some();
+    let mut stopped = None;
+    let clock = Instant::now();
+    loop {
+        let t = clock.elapsed().as_secs_f64();
+        let phase = if soak {
+            if t < 10. {
+                t
+            } else if t < 610. {
+                10. + (t - 10.) / 15.
+            } else {
+                50. + t - 610.
+            }
+        } else {
+            t / scale
+        };
+        // Exclude time spent sleeping through the idle phase.
+        let dt = if phase >= 10. && snapshots.is_none() {
+            1. / 120.
+        } else {
+            t - last
+        };
+        last = t;
+        let done = cx.update(|window, cx| {
+            let (offset, max) = if let Some(state) = view.read(cx).list(cx) {
+                (
+                    -f32::from(state.scroll_px_offset_for_scrollbar().y),
+                    f32::from(state.max_offset_for_scrollbar().y),
+                )
+            } else {
+                (
+                    -f32::from(scroll.offset().y),
+                    f32::from(scroll.max_offset().y),
+                )
+            };
+            if first == 0.
+                && let Some(paint) = TIMES.with_borrow(|v| v.first().copied())
+            {
+                first = (paint - start).as_secs_f64() * 1000.;
+            }
+            if snapshots.is_some() {
+                if !window.is_visible() {
+                    hidden += dt;
+                }
+                if !window.is_window_active() {
+                    inactive += dt;
+                }
+            }
+            if phase >= 10. && phase < 50. && snapshots.is_none() {
+                snapshots = Some((
+                    window.frame_duration_snapshot(),
+                    window.input_latency_snapshot(),
+                ));
+                started = t;
+                TIMES.with_borrow_mut(|v| v.clear());
+                ROWS.set(0);
+                BLOCKS.set(0);
+                INVALIDATED.set(0);
+                println!("START {}", t);
+            }
+            let mut delta = (offset - previous).abs();
+            // Use a common measured row, excluding shifts in estimated height above it.
+            if let Some(state) = view.read(cx).list(cx) {
+                let mut current = HashMap::new();
+                for i in state.logical_scroll_top().item_ix..state.item_count() {
+                    let Some(bounds) = state.bounds_for_item(i) else {
+                        break;
+                    };
+                    let y = f32::from(bounds.top());
+                    if let Some(old) = visible.get(&i) {
+                        delta = (old - y).abs();
+                    }
+                    current.insert(i, y);
+                    if bounds.top() > state.viewport_bounds().bottom() {
+                        break;
+                    }
+                }
+                visible = current;
+            }
+            if snapshots.is_some() {
+                dist += delta;
+            }
+            previous = offset;
+            if phase >= 50.
+                && let Some((old, input)) = snapshots.take()
+            {
+                let mut h = window.frame_duration_snapshot();
+                let mut latency = window.input_latency_snapshot().latency_histogram;
+                latency.subtract(&input.latency_histogram).unwrap();
+                h.draw_duration_histogram
+                    .subtract(&old.draw_duration_histogram)
+                    .unwrap();
+                h.present_interval_histogram
+                    .subtract(&old.present_interval_histogram)
+                    .unwrap();
+                let draw = h.draw_duration_histogram;
+                let ms = |q| draw.value_at_quantile(q) as f64 / 1e6;
+                let over = |ns| draw.count_between(ns, u64::MAX) as f64 / draw.len().max(1) as f64;
+                let mut intervals = TIMES.with_borrow(|v| {
+                    v.windows(2)
+                        .map(|w| (w[1] - w[0]).as_secs_f64() * 1000.)
+                        .collect::<Vec<_>>()
+                });
+                intervals.sort_by(f64::total_cmp);
+                let bins = draw
+                    .iter_recorded()
+                    .map(|v| (v.value_iterated_to(), v.count_since_last_iteration()))
+                    .collect::<Vec<_>>();
+                let result = json!({
+                    "cache_samples":cache_mib,
+                    "turns":turns,"hidden_s":hidden,"inactive_s":inactive,
+                    "ax":window.is_a11y_active(),"max_paint_gap":intervals.last(),
+                    "duration":t-started,"bins":bins,
+                    "paint_interval95":intervals.get(intervals.len()*95/100),
+                    "first_ms":first,"distance":dist,"max":max,"frames":draw.len(),
+                    "draw50":ms(0.5),"draw95":ms(0.95),"draw99":ms(0.99),
+                    "over8":over(8333334),"over16":over(16666667),"over33":over(33333334),
+                    "interval95":(!h.present_interval_histogram.is_empty()).then(||h.present_interval_histogram.value_at_quantile(0.95) as f64/1e6),
+                    "latency95":(!latency.is_empty()).then(||latency.value_at_quantile(0.95) as f64/1e6),
+                    "rows":ROWS.get(),"blocks":BLOCKS.get(),"invalidated":INVALIDATED.get(),
+                    "size":format!("{:?}",window.viewport_size())
+                });
+                println!("RESULT {result}");
+                if probe {
+                    stopped = Some(Instant::now());
+                    IDLE_ROWS.set(Some(Vec::new()));
+                    TIMES.with_borrow_mut(|v| v.clear());
+                    ROWS.set(0);
+                }
+            }
+            if let Some(stop) = stopped {
+                if stop.elapsed() < Duration::from_secs(15) {
+                    return false;
+                }
+                let paints = TIMES.with_borrow(|times| times.iter().map(|p| p.duration_since(stop).as_secs_f64()).collect::<Vec<_>>());
+                let focused = view.read(cx).workspace.as_ref().map(|app| app.read(cx).replay_composer_focused(window, cx));
+                println!("IDLE {}", json!({"paints":paints,"cumulative_rows":IDLE_ROWS.take(),"rows":ROWS.get(),"focused":focused,
+                    "foreground":window.is_visible() && window.is_window_active()}));
+                cx.quit();
+                return true;
+            }
+            if phase >= 55. {
+                cx.quit();
+                return true;
+            }
+            if (5.0..10.0).contains(&phase) || phase >= 50. {
+                return false;
+            }
+            if let Some(vm) = &mut standby
+                && t as usize / 10 != last_switch
+            {
+                last_switch = t as usize / 10;
+                if let Some(app) = &view.read(cx).workspace {
+                    let bytes = app.read(cx).replay_image_bytes(cx);
+                    cache_mib.push((last_switch, bytes as f64 / 1048576., crate::ui::image_cache::REPLAY_LOADS.get()));
+                }
+                view.update(cx, |v, cx| {
+                    v.change(cx, |current| std::mem::swap(current, vm));
+                    v.scroll.scroll_to_bottom();
+                });
+                visible.clear();
+            }
+            if scene == "S9" && phase >= 10. && t * 5. > stream as f64 {
+                stream = (t * 5.).ceil() as usize;
+                view.update(cx, |v, cx| {
+                    let event = json!({
+                        "id":format!("delta{stream}"),"author":"assistant","responseId":"stream",
+                        "partial":true,"parts":[{"type":"text","text":"流式追加内容。\n\n"}]
+                    });
+                    v.change(cx, |vm| { vm.apply_event(&serde_json::from_value(event).unwrap()); });
+                });
+            }
+            if manual {
+                return false;
+            }
+            if offset < 0.5 {
+                direction = -1.;
+            } else if offset >= max - 0.5 {
+                direction = 1.;
+            }
+            if phase >= 40. && t as usize != step {
+                step = t as usize;
+                direction *= -1.;
+            }
+            let speed = match phase as u32 {
+                10..20 => 300.,
+                30..40 => 4000.,
+                _ => 1500.,
+            };
+            window.on_next_frame(|_, _| {});
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: point(px(490.), px(400.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px((direction * speed * dt) as f32))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            false
+        });
+        if done.unwrap_or(true) {
+            break;
+        }
+        let wait = ((clock.elapsed().as_secs_f64() * 120.).ceil() / 120.
+            - clock.elapsed().as_secs_f64())
+        .max(0.0001);
+        let sleep = if let Some(stop) = stopped {
+            (15.0 - stop.elapsed().as_secs_f64()).max(0.)
+        } else if (5.0..10.0).contains(&phase) {
+            (10. - phase) * if soak { 1. } else { scale }
+        } else if phase >= 50. {
+            (55. - phase) * if soak { 1. } else { scale }
+        } else {
+            wait
+        };
+        executor.timer(Duration::from_secs_f64(sleep)).await;
+    }
+}

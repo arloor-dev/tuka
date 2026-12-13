@@ -1019,6 +1019,11 @@ fn is_loopback_uri(uri: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
+#[cfg(feature = "timeline-bench")]
+thread_local! {
+    pub(crate) static REPLAY_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn spawn_cache_entry(
     resource: Resource,
     max_edge: Option<u32>,
@@ -1027,6 +1032,8 @@ fn spawn_cache_entry(
     initial_view: Option<EntityId>,
     cx: &mut App,
 ) -> CacheEntry {
+    #[cfg(feature = "timeline-bench")]
+    REPLAY_LOADS.set(REPLAY_LOADS.get() + 1);
     let mut views = HashSet::with_capacity(usize::from(initial_view.is_some()));
     if let Some(view) = initial_view {
         views.insert(view);

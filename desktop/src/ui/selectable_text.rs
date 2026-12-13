@@ -25,6 +25,155 @@ pub fn begin_render_frame() {
     FRAME_SELECTION_ORDER.with(|counter| counter.set(0));
 }
 
+// List measurement can request rows in reverse order or more than once.
+/// Selection ownership outlives GPUI list elements, but only for selected runs.
+/// The high word identifies a row, the low word its run in reading order.
+#[derive(Default, Clone)]
+pub struct TimelineSelection(Rc<RefCell<SelectionState>>);
+#[derive(Default)]
+struct SelectionState {
+    runs: std::collections::BTreeMap<u64, OwnedRichSelection>,
+    painted: std::collections::HashSet<u64>,
+    gaps: Vec<(Range<usize>, TextSelectionHandle)>,
+    all: Option<TextSelectionHandle>,
+}
+thread_local! {
+    static CURRENT:RefCell<Option<TimelineSelection>>=const{RefCell::new(None)};
+}
+
+fn register_hidden(handle: &TextSelectionHandle, order: u64, window: &mut Window, cx: &mut App) {
+    let bounds = Bounds::default();
+    let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+    handle.register(
+        TextSelectionRegistration::new(hitbox, bounds).with_document_order(order),
+        window,
+        cx,
+    );
+}
+
+impl TimelineSelection {
+    // Remap the unchanged suffix when disclosures insert or remove rows.
+    // Never reuse an endpoint handle for unrelated content at the same index.
+    pub fn splice(&self, removed: Range<usize>, inserted: usize) {
+        let mut state = self.0.borrow_mut();
+        let mut suffix = state.runs.split_off(&(((removed.start + 1) as u64) << 32));
+        for (order, run) in suffix.split_off(&(((removed.end + 1) as u64) << 32)) {
+            let shifted = order - ((removed.len() as u64) << 32) + ((inserted as u64) << 32);
+            state.runs.insert(shifted, run);
+        }
+        state.gaps.clear();
+        state.all = None;
+    }
+
+    pub fn select_all(&self, text: String, window: &mut Window, cx: &mut App) {
+        TextSelection::clear(window, cx);
+        let all = TextSelectionHandle::new(text, cx);
+        all.set_local_selection(true, cx);
+        self.0.borrow_mut().all = Some(all);
+        window.refresh();
+    }
+
+    // Called after list prepaint. Keep the endpoints alive with empty hitboxes.
+    // A fast scroll may skip entire rows. Fill those gaps from the model,
+    // without constructing elements, accessibility nodes or text layouts.
+    pub fn finish(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        text: &Rc<dyn Fn(Range<usize>, &App) -> String>,
+    ) {
+        let mut state = self.0.borrow_mut();
+        let SelectionState {
+            runs,
+            painted,
+            gaps,
+            all,
+        } = &mut *state;
+        if let Some(handle) = all.as_ref() {
+            if handle.has_local_selection(cx) {
+                register_hidden(handle, 0, window, cx);
+            } else {
+                *all = None;
+            }
+        }
+        let mut previous = None;
+        let mut count = 0;
+        let endpoint_rows = runs
+            .iter()
+            .filter_map(|(order, run)| {
+                run.handle
+                    .snapshot(cx)
+                    .filter(|s| s.coverage() != TextSelectionCoverage::Full)
+                    .map(|_| order >> 32)
+            })
+            .collect::<Vec<_>>();
+        runs.retain(|&order, run| {
+            if !painted.contains(&order) {
+                if run.handle.snapshot(cx).is_none_or(|s| {
+                    s.coverage() == TextSelectionCoverage::Full
+                        && !endpoint_rows.contains(&(order >> 32))
+                }) {
+                    return false;
+                }
+                register_hidden(&run.handle, order, window, cx);
+            }
+            if run.handle.snapshot(cx).is_some() {
+                let index = (order >> 32) as usize - 1;
+                if let Some(prev) = previous
+                    && prev + 1 < index
+                {
+                    let range = prev + 1..index;
+                    if gaps.get(count).is_none_or(|(r, _)| r != &range) {
+                        gaps.truncate(count);
+                        let gap = TextSelectionHandle::new(String::new(), cx);
+                        let model = text.clone();
+                        let rows = range.clone();
+                        gap.copy_with(move |cx| model(rows.clone(), cx), cx);
+                        gaps.push((range, gap));
+                    }
+                    register_hidden(&gaps[count].1, ((prev + 2) as u64) << 32, window, cx);
+                    count += 1;
+                }
+                previous = Some(index);
+            }
+            true
+        });
+        painted.clear();
+        gaps.truncate(count);
+    }
+}
+
+// RenderOnce elements (code cards and unified diffs) construct their text
+// during layout. Reserve their run positions when building the parent row.
+pub struct DeferredOrder(u64, Option<TimelineSelection>);
+impl DeferredOrder {
+    pub fn reserve() -> Self {
+        let start = FRAME_SELECTION_ORDER.get();
+        FRAME_SELECTION_ORDER.set(start + (1 << 20));
+        Self(start, CURRENT.with_borrow(Clone::clone))
+    }
+    pub fn render<R>(self, f: impl FnOnce() -> R) -> R {
+        let old = FRAME_SELECTION_ORDER.replace(self.0);
+        let previous = CURRENT.replace(self.1);
+        let result = f();
+        CURRENT.replace(previous);
+        FRAME_SELECTION_ORDER.set(old);
+        result
+    }
+}
+
+pub fn with_row_order<R>(
+    index: usize,
+    selection: &TimelineSelection,
+    render: impl FnOnce() -> R,
+) -> R {
+    let old = FRAME_SELECTION_ORDER.replace(((index as u64) + 1) << 32);
+    let previous = CURRENT.replace(Some(selection.clone()));
+    let result = render();
+    CURRENT.replace(previous);
+    FRAME_SELECTION_ORDER.set(old);
+    result
+}
 /// Allocates the next monotonic reading-order index for a selectable text run in this frame.
 pub fn next_document_order() -> u64 {
     FRAME_SELECTION_ORDER.with(|counter| {
@@ -61,6 +210,7 @@ pub struct SelectableRichText {
     links: Vec<(Range<usize>, String)>,
     workspace_root: String,
     document_order: u64,
+    timeline: Option<TimelineSelection>,
     selection_color: Option<Hsla>,
 }
 
@@ -74,6 +224,7 @@ impl SelectableRichText {
             links: Vec::new(),
             workspace_root: String::new(),
             document_order: next_document_order(),
+            timeline: CURRENT.with_borrow(Clone::clone),
             selection_color: None,
         }
     }
@@ -108,12 +259,7 @@ impl SelectableRichText {
         self
     }
 
-    fn paint_selection(
-        layout: &TextLayout,
-        range: Range<usize>,
-        color: Hsla,
-        window: &mut Window,
-    ) {
+    fn paint_selection(layout: &TextLayout, range: Range<usize>, color: Hsla, window: &mut Window) {
         if range.is_empty() {
             return;
         }
@@ -137,7 +283,7 @@ impl SelectableRichText {
 }
 
 struct OwnedRichSelection {
-    handle: TextSelectionHandle,
+    handle: Rc<TextSelectionHandle>,
     last_text: SharedString,
     projected_copy: Rc<RefCell<String>>,
     full_clean_text: Rc<RefCell<String>>,
@@ -221,55 +367,63 @@ impl Element for SelectableRichText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let state = window.with_element_state(
-            global_id.expect("SelectableRichText must have a stable element id"),
-            |retained: Option<OwnedRichSelection>, window| {
-                let mut retained = retained.unwrap_or_else(|| {
-                    let clean = clean_copy_text(&self.text);
-                    let handle = TextSelectionHandle::new(clean.clone(), cx);
-                    let refresh = handle.refresh_window_on_change(window, cx);
-                    let projected_copy = Rc::new(RefCell::new(String::new()));
-                    let full_clean_text = Rc::new(RefCell::new(clean));
-                    let handle_for_copy = handle.clone();
-                    let projected_for_copy = projected_copy.clone();
-                    let full_for_copy = full_clean_text.clone();
-                    handle.copy_with(
-                        move |cx| {
-                            if handle_for_copy.has_local_selection(cx) {
-                                return full_for_copy.borrow().clone();
-                            }
-                            if let Some(snapshot) = handle_for_copy.snapshot(cx)
-                                && snapshot.coverage() == TextSelectionCoverage::Full
-                            {
-                                return full_for_copy.borrow().clone();
-                            }
-                            projected_for_copy.borrow().clone()
-                        },
-                        cx,
-                    );
-                    OwnedRichSelection {
-                        handle,
-                        last_text: self.text.clone(),
-                        projected_copy,
-                        full_clean_text,
-                        pressed_link: Rc::new(RefCell::new(None)),
-                        _refresh: refresh,
-                    }
-                });
-                if retained.last_text != self.text {
-                    retained.last_text = self.text.clone();
-                    let clean = clean_copy_text(&self.text);
-                    *retained.full_clean_text.borrow_mut() = clean.clone();
-                    retained.handle.set_fallback_copy_text(clean, cx);
+        let mut build = |retained: Option<OwnedRichSelection>, window: &mut Window| {
+            let mut retained = retained.unwrap_or_else(|| {
+                let clean = clean_copy_text(&self.text);
+                let handle = Rc::new(TextSelectionHandle::new(clean.clone(), cx));
+                let refresh = handle.refresh_window_on_change(window, cx);
+                let projected_copy = Rc::new(RefCell::new(String::new()));
+                let full_clean_text = Rc::new(RefCell::new(clean));
+                let handle_for_copy = Rc::downgrade(&handle);
+                let projected_for_copy = projected_copy.clone();
+                let full_for_copy = full_clean_text.clone();
+                handle.copy_with(
+                    move |cx| {
+                        let Some(handle_for_copy) = handle_for_copy.upgrade() else {
+                            return String::new();
+                        };
+                        if handle_for_copy.has_local_selection(cx) {
+                            return full_for_copy.borrow().clone();
+                        }
+                        if let Some(snapshot) = handle_for_copy.snapshot(cx)
+                            && snapshot.coverage() == TextSelectionCoverage::Full
+                        {
+                            return full_for_copy.borrow().clone();
+                        }
+                        projected_for_copy.borrow().clone()
+                    },
+                    cx,
+                );
+                OwnedRichSelection {
+                    handle,
+                    last_text: self.text.clone(),
+                    projected_copy,
+                    full_clean_text,
+                    pressed_link: Rc::new(RefCell::new(None)),
+                    _refresh: refresh,
                 }
-                let layout_state = SelectableRichLayoutState {
-                    handle: retained.handle.clone(),
-                    projected_copy: retained.projected_copy.clone(),
-                    pressed_link: retained.pressed_link.clone(),
-                };
-                (layout_state, retained)
-            },
-        );
+            });
+            if retained.last_text != self.text {
+                retained.last_text = self.text.clone();
+                let clean = clean_copy_text(&self.text);
+                *retained.full_clean_text.borrow_mut() = clean.clone();
+                retained.handle.set_fallback_copy_text(clean, cx);
+            }
+            let layout_state = SelectableRichLayoutState {
+                handle: (*retained.handle).clone(),
+                projected_copy: retained.projected_copy.clone(),
+                pressed_link: retained.pressed_link.clone(),
+            };
+            (layout_state, retained)
+        };
+        let state = if let Some(selection) = &self.timeline {
+            let mut runs = selection.0.borrow_mut();
+            let (state, retained) = build(runs.runs.remove(&self.document_order), window);
+            runs.runs.insert(self.document_order, retained);
+            state
+        } else {
+            window.with_element_state(global_id.expect("stable text id"), build)
+        };
         let (layout_id, ()) = self
             .styled_text
             .request_layout(global_id, inspector_id, window, cx);
@@ -293,6 +447,9 @@ impl Element for SelectableRichText {
             .with_text_bounds(vec![bounds])
             .with_rendered_element(&state.handle, window, cx);
         state.handle.register(registration, window, cx);
+        if let Some(selection) = &self.timeline {
+            selection.0.borrow_mut().painted.insert(self.document_order);
+        }
         hitbox
     }
 
@@ -323,13 +480,20 @@ impl Element for SelectableRichText {
         }
         *state.projected_copy.borrow_mut() = selected;
 
-        let color = self
-            .selection_color
-            .unwrap_or_else(|| cx.theme().selection);
+        let color = self.selection_color.unwrap_or_else(|| cx.theme().selection);
         // Keep inline code backgrounds beneath the selection and glyphs above it.
         layout
             .paint_background(window, cx)
             .expect("text layout has been prepainted");
+        if self.timeline.as_ref().is_some_and(|sel| {
+            sel.0
+                .borrow()
+                .all
+                .as_ref()
+                .is_some_and(|h| h.has_local_selection(cx))
+        }) {
+            Self::paint_selection(&layout, 0..self.text.len(), color, window);
+        }
         for range in projection.ranges().iter().flatten().cloned() {
             Self::paint_selection(&layout, range, color, window);
         }

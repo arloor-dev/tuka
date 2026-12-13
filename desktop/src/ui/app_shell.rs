@@ -12,10 +12,10 @@ use crate::ui::a11y::{
     is_activation_key, named_id,
 };
 use crate::ui::chat_view::{
-    ChatEmptyStateContext, ChatTimelineCallbacks, ReplyUsage, SubagentCompactionStatus,
-    SubagentLiveStats, TimelinePlanCache, abbreviate_home, format_short_url,
-    normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench,
-    render_usage_compact_pill, split_filename_dir, toggle_activity_override,
+    ChatEmptyStateContext, ChatTimelineCallbacks, ChatTimelineView, ReplyUsage,
+    SubagentCompactionStatus, SubagentLiveStats, TimelinePlanCache, abbreviate_home,
+    format_short_url, normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench,
+    render_usage_compact_pill, split_filename_dir, toggle_activity_override, virtual_enabled,
 };
 use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
@@ -409,6 +409,64 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut app = Self::build_workspace(
+            rt, sidecar, api, updater, (preferences, preferences_path), window, cx,
+        );
+        app.bootstrap_data(window, cx);
+        app.start_global_event_listener(cx);
+        if app.macos_permissions.supported {
+            let initial_permissions = app.macos_permissions.clone();
+            app.rt.spawn_blocking(move || {
+                macos_permissions::record_observed_permissions(&initial_permissions);
+            });
+        }
+        let mut update_rx = app.updater.subscribe();
+        let update_watch_task = cx.spawn(async move |this, cx| {
+            loop {
+                if update_rx.changed().await.is_err() {
+                    break;
+                }
+                let next = update_rx.borrow_and_update().clone();
+                if this
+                    .update(cx, |this, cx| {
+                        if this.update_snapshot != next {
+                            this.update_snapshot = next;
+                            this.notify_if_visible(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        app._bg_tasks.push(update_watch_task);
+        let clock_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                if this
+                    .update(cx, |this, cx| this.notify_if_visible(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        app._bg_tasks.push(clock_task);
+        app
+    }
+
+    fn build_workspace(
+        rt: tokio::runtime::Handle,
+        sidecar: SidecarManager,
+        api: ApiClient,
+        updater: UpdateManager,
+        (preferences, preferences_path): (DesktopPreferences, PathBuf),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索对话与任务…"));
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -601,7 +659,7 @@ impl TukaApp {
         let auto_check_updates = preferences.auto_check_updates;
         let auto_download_updates = preferences.auto_download_updates;
         let skipped_update_version = preferences.skipped_update_version.clone();
-        let mut app = Self {
+        let app = Self {
             rt,
             sidecar,
             api,
@@ -796,50 +854,73 @@ impl TukaApp {
             copied_key: None,
         });
         app.composer_input.focus_handle(cx).focus(window, cx);
-        app.bootstrap_data(window, cx);
-        app.start_global_event_listener(cx);
-        if app.macos_permissions.supported {
-            let initial_permissions = app.macos_permissions.clone();
-            app.rt.spawn_blocking(move || {
-                macos_permissions::record_observed_permissions(&initial_permissions);
-            });
-        }
-        let mut update_rx = app.updater.subscribe();
-        let update_watch_task = cx.spawn(async move |this, cx| {
-            loop {
-                if update_rx.changed().await.is_err() {
-                    break;
-                }
-                let next = update_rx.borrow_and_update().clone();
-                if this
-                    .update(cx, |this, cx| {
-                        if this.update_snapshot != next {
-                            this.update_snapshot = next;
-                            this.notify_if_visible(cx);
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        app._bg_tasks.push(update_watch_task);
-        let clock_task = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(60))
-                    .await;
-                if this
-                    .update(cx, |this, cx| this.notify_if_visible(cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        app._bg_tasks.push(clock_task);
         app
+    }
+
+    #[cfg(feature = "timeline-bench")]
+    pub(crate) fn replay_workspace(
+        vm: SessionViewModel,
+        scroll: ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let sidecar = SidecarManager::new_unmanaged_for_test("http://127.0.0.1:1");
+        let api = ApiClient::new(sidecar.endpoint());
+        let rt = tokio::runtime::Handle::current();
+        let dir = std::env::temp_dir().join(format!("tuka-replay-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("isolated replay directory");
+        let updater = UpdateManager::new(rt.clone(), dir.clone(), crate::updater::UpdateSettings {
+            auto_check: false,
+            auto_download: false,
+            skipped_version: None,
+        });
+        let mut app = Self::build_workspace(
+            rt, sidecar, api, updater, (Default::default(), dir.join("settings.json")), window, cx,
+        );
+        if std::env::var_os("TUKA_BENCH_NEUTRAL").is_some() {
+            app.focus_handle.focus(window, cx);
+        }
+        // The offline workspace never persists preferences.
+        let _ = std::fs::remove_dir(dir);
+        app.sidebar_visible = false;
+        app.inspector_visible = false;
+        app.current_vm = vm;
+        app.timeline_scroll = scroll;
+        app.macos_permissions = Default::default();
+        app.session_loading = false;
+        app.models_loading = false;
+        app
+    }
+
+    #[cfg(feature = "timeline-bench")]
+    pub(crate) fn replay_image_bytes(&self, cx: &App) -> usize {
+        self.session_image_cache.read(cx).total_decoded_bytes()
+    }
+
+    #[cfg(feature = "timeline-bench")]
+    pub(crate) fn replay_composer_focused(&self, window: &Window, cx: &App) -> bool {
+        self.composer_input.focus_handle(cx).is_focused(window)
+    }
+
+    #[cfg(feature = "timeline-bench")]
+    pub(crate) fn replay_edit(&self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_input.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
+        cx.notify();
+    }
+
+    #[cfg(feature = "timeline-bench")]
+    pub(crate) fn replay_list(&self) -> Option<&gpui::ListState> {
+        self.timeline_plan_cache.rows.state.as_ref()
+    }
+
+    #[cfg(feature = "timeline-bench")]
+    pub(crate) fn replay_change(&mut self, change: impl FnOnce(&mut SessionViewModel)) {
+        let old = self.current_vm.session_id.clone();
+        change(&mut self.current_vm);
+        if self.current_vm.session_id != old {
+            self.follow_output = true;
+            self.timeline_scroll.scroll_to_bottom();
+        }
     }
 
     fn notify_if_visible(&mut self, cx: &mut Context<Self>) {
@@ -1049,6 +1130,12 @@ impl TukaApp {
     }
 
     fn copy_with_feedback(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        #[cfg(feature = "timeline-bench")]
+        if super::chat_view::bench::COPY_SINK.with_borrow_mut(|sink| {
+            sink.as_mut().map(|items| items.push(text.clone())).is_some()
+        }) {
+            return;
+        }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied_seq = self.copied_seq.wrapping_add(1);
         let seq = self.copied_seq;
@@ -4034,6 +4121,8 @@ impl TukaApp {
         self.expanded_tools.clear();
         self.work = Default::default();
         self.activity_overrides.clear();
+        self.timeline_plan_cache = Default::default();
+        self.follow_output = true;
         self.active_page = ActivePage::Chat;
         self.current_vm = SessionViewModel::default();
         self.chat_models.restore(None);
@@ -4182,6 +4271,8 @@ impl TukaApp {
                         this.selected_model = detail.session.model.clone();
                         this.selected_project = detail.session.project_id.clone();
                         this.pending_read = Some(detail.session.updated_at);
+                        // A replay may replace a VM with another at the same revision.
+                        this.timeline_plan_cache.invalidate_replay();
                         this.current_vm = vm;
                         for item in &detail.early_tool_results {
                             this.current_vm.apply_early_tool_result(
@@ -4285,8 +4376,16 @@ impl TukaApp {
         .detach();
     }
 
-    // GPUI stores the scrolled distance as a negative offset. Leave a small
-    // tolerance so minor layout shifts don't break live following.
+    fn select_timeline(&self, window: &mut Window, cx: &mut App) {
+        let plan = &self.timeline_plan_cache;
+        plan.rows.selection.select_all(
+            plan.copy_range(&self.current_vm, 0..usize::MAX, &self.expanded_thinking, &self.expanded_tools),
+            window,
+            cx,
+        );
+    }
+
+    // Allow for minor layout shifts in the legacy scroll handle.
     fn near_timeline_end(&self) -> bool {
         self.timeline_scroll.max_offset().y + self.timeline_scroll.offset().y <= px(2.)
     }
@@ -11508,31 +11607,122 @@ impl TukaApp {
             },
         )
     }
-    fn render_chat_workspace(
-        &mut self,
+    fn run_notice_element(&self, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        let theme = cx.theme();
+        self.run_notices
+            .get(&self.current_vm.session_id)
+            .map(|(message, stopped)| {
+                h_flex()
+                    .id("run-termination")
+                    .role(if *stopped { Role::Status } else { Role::Alert })
+                    .mx_auto()
+                    .max_w(px(732.))
+                    .w_full()
+                    .mb_4()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(if *stopped {
+                        theme.warning.opacity(0.12)
+                    } else {
+                        theme.danger.opacity(0.12)
+                    })
+                    .child(div().flex_1().min_w_0().text_sm().child(message.clone()))
+                    .when_some(
+                        self.chat_models
+                            .switch_back
+                            .get(&self.current_vm.session_id)
+                            .cloned(),
+                        |row, choice| {
+                            row.child(
+                                Button::new("restore-previous-model")
+                                    .secondary()
+                                    .xsmall()
+                                    .label(format!("切回 {}", choice.id))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.chat_models.select(choice.clone());
+                                        this.run_notices.remove(&this.current_vm.session_id);
+                                        this.chat_models
+                                            .switch_back
+                                            .remove(&this.current_vm.session_id);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("new-chat-after-switch")
+                                    .secondary()
+                                    .xsmall()
+                                    .label("新建对话")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let provider = this.selected_model.clone();
+                                        let model = this.chat_models.selection.clone();
+                                        this.start_new_chat(cx);
+                                        if this.current_vm.session_id.is_empty() {
+                                            this.selected_model = provider;
+                                            this.chat_models.restore(model);
+                                        }
+                                    })),
+                            )
+                        },
+                    )
+                    .children(
+                        (!self
+                            .chat_models
+                            .switch_back
+                            .contains_key(&self.current_vm.session_id)
+                            && self.current_vm.turns.iter().any(|turn| turn.is_user()))
+                        .then(|| {
+                            Button::new("retry-run-notice")
+                                .secondary()
+                                .xsmall()
+                                .label("重试")
+                                .disabled(self.current_vm.running || self.session_loading)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.retry_turn(this.current_vm.turns.len(), cx)
+                                }))
+                        }),
+                    )
+                    .into_any_element()
+            })
+    }
+
+    // The callback bundle includes subagent summaries. Keep it in window state:
+    // storing it on TukaApp would form a strong reference cycle with its listeners.
+    fn workspace_callbacks(
+        &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let artifacts = self.current_vm.work_artifacts();
-        let latest_plan = artifacts.latest_plan();
-        let placeholder = if self.work.plan_mode {
-            "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
-        } else {
-            "输入任务指令，粘贴图片、代码或报错信息…"
-        };
-        if self
-            .composer_input
-            .read(cx)
-            .presentation()
-            .placeholder()
-            .as_ref()
-            != placeholder
-        {
-            self.composer_input.update(cx, |state, cx| {
-                state.set_placeholder(placeholder, window, cx)
-            });
+    ) -> Rc<ChatTimelineCallbacks> {
+        if !virtual_enabled() {
+            return self.timeline_callbacks(cx);
         }
-        let theme = cx.theme();
+        struct Cached {
+            dirty: Rc<std::cell::Cell<bool>>,
+            _observer: Subscription,
+            value: Rc<ChatTimelineCallbacks>,
+        }
+        let owner = cx.entity();
+        window.with_global_id("timeline-callbacks".into(), |id, window| {
+            window.with_element_state(id, |last: Option<Cached>, _| {
+                let mut cached = last.unwrap_or_else(|| {
+                    let dirty = Rc::new(std::cell::Cell::new(false));
+                    let flag = dirty.clone();
+                    Cached {
+                        dirty,
+                        _observer: App::observe(cx, &owner, move |_, _| flag.set(true)),
+                        value: self.timeline_callbacks(cx),
+                    }
+                });
+                if cached.dirty.replace(false) {
+                    cached.value = self.timeline_callbacks(cx);
+                }
+                (cached.value.clone(), cached)
+            })
+        })
+    }
+
+    fn timeline_callbacks(&self, cx: &Context<Self>) -> Rc<ChatTimelineCallbacks> {
         let entity = cx.entity().clone();
         let e1 = entity.clone();
         let e2 = entity.clone();
@@ -11549,7 +11739,7 @@ impl TukaApp {
             .filter(|(sid, _, _)| self.inspector_visible && sid == &self.current_vm.session_id)
             .map(|(_, inv, call)| (inv.clone(), call.clone()));
         let copy_entity = entity.clone();
-        let callbacks = ChatTimelineCallbacks {
+        Rc::new(ChatTimelineCallbacks {
             on_work_action: self.work_handler(cx),
             latest_steps: latest_agent_steps(
                 &self.agent_steps,
@@ -11619,6 +11809,7 @@ impl TukaApp {
                     if !this.expanded_thinking.remove(&key) {
                         this.expanded_thinking.insert(key);
                     }
+                    this.timeline_plan_cache.invalidate_disclosures();
                     cx.notify();
                 });
             }),
@@ -11626,10 +11817,14 @@ impl TukaApp {
                 e2.update(cx, |this, cx| {
                     if key.starts_with("todos:") {
                         this.follow_output = false;
+                        if let Some(state) = &this.timeline_plan_cache.rows.state {
+                            state.pause_following_tail();
+                        }
                     }
                     if !this.expanded_tools.remove(&key) {
                         this.expanded_tools.insert(key);
                     }
+                    this.timeline_plan_cache.invalidate_disclosures();
                     cx.notify();
                 });
             }),
@@ -11643,6 +11838,7 @@ impl TukaApp {
                             current_expanded,
                             is_tail_range,
                         );
+                        this.timeline_plan_cache.invalidate_disclosures();
                         cx.notify();
                     });
                 })
@@ -11758,29 +11954,12 @@ impl TukaApp {
                 });
             }),
             on_preview_image: Self::work_preview(cx),
-        };
+        })
+    }
 
-        let primary_root = self
-            .workspace_context
-            .roots
-            .first()
-            .cloned()
-            .unwrap_or_default();
-        let empty_ctx = ChatEmptyStateContext {
-            primary_root: primary_root.clone(),
-            has_models: !self.models.is_empty(),
-            models_loading: self.models_loading,
-            show_browser_bridge_hint: !self.browser_bridge_status_unavailable
-                && self.browser_bridge_connected == Some(false)
-                && !self.preferences.browser_bridge_hint_dismissed,
-        };
-
-        let is_home = self.current_vm.turns.is_empty()
-            && !self.current_vm.running
-            && !self.session_loading
-            && !(self.diff_fullscreen && !self.selected_diff_path.is_empty());
-
-        let touched_count = self.current_vm.touched_files().len();
+    fn chat_header(&mut self, cx: &Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let touched_count = self.timeline_plan_cache.touched_count(&self.current_vm);
         let active_proj_name = self.active_project_name();
         let chat_title = if self.current_vm.title.is_empty() {
             "新对话".to_string()
@@ -11894,6 +12073,30 @@ impl TukaApp {
             );
         }
 
+        h_flex()
+            .id("chat-header")
+            .role(Role::Region)
+            .aria_label("任务标题栏")
+            .h(px(46.))
+            .flex_shrink_0()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .px_5()
+            .border_b_1()
+            .border_color(theme.border.opacity(0.65))
+            .child(header_left)
+            .child(header_right)
+            .into_any_element()
+    }
+
+    fn render_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let primary_root = self.workspace_context.roots.first().cloned().unwrap_or_default();
+        let theme = cx.theme();
         let provider_locked = !self.current_vm.session_id.is_empty();
         let effective_model = if provider_locked {
             self.current_vm.model.as_str()
@@ -12489,37 +12692,6 @@ impl TukaApp {
             );
         }
 
-        let mut root = v_flex()
-            .id("chat-main")
-            .accessibility_id("tuka.chat.main")
-            .role(Role::Main)
-            .aria_label("任务工作区")
-            .flex_1()
-            .h_full()
-            .min_h_0()
-            .min_w_0()
-            .bg(theme.background);
-
-        // Minimal Header (omitted on Home so the floating white sheet matches Antigravity's open canvas)
-        if !is_home {
-            root = root.child(
-                h_flex()
-                    .id("chat-header")
-                    .role(Role::Region)
-                    .aria_label("任务标题栏")
-                    .h(px(46.))
-                    .flex_shrink_0()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .px_5()
-                    .border_b_1()
-                    .border_color(theme.border.opacity(0.65))
-                    .child(header_left)
-                    .child(header_right),
-            );
-        }
-
         // Unified crisp floating white Composer with an integrated subtle top context bar
         let composer_focused = self.composer_input.focus_handle(cx).is_focused(window);
         let focused_border = crate::ui::theme::focused_card_border(self.is_dark);
@@ -12753,22 +12925,78 @@ impl TukaApp {
             })
             .child(inner_card);
 
-        let mut composer = Some(composer_box);
-        let mut inline_artifacts: HashMap<_, _> = artifacts
-            .documents
-            .iter()
-            .map(|doc| {
-                (
-                    doc.key.clone(),
-                    self.render_inline_work_document(
-                        doc,
-                        &callbacks.on_work_action,
-                        latest_plan.is_some_and(|p| p.key == doc.key),
-                        cx,
-                    ),
-                )
-            })
-            .collect();
+        composer_box.into_any_element()
+    }
+
+    fn render_chat_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let placeholder = if self.work.plan_mode {
+            "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
+        } else {
+            "输入任务指令，粘贴图片、代码或报错信息…"
+        };
+        if self
+            .composer_input
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .as_ref()
+            != placeholder
+        {
+            self.composer_input.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+        }
+        let is_home = self.current_vm.turns.is_empty()
+            && !self.current_vm.running
+            && !self.session_loading
+            && !(self.diff_fullscreen && !self.selected_diff_path.is_empty());
+
+        let mut composer = Some(if is_home || !virtual_enabled() {
+            self.render_composer(window, cx)
+        } else {
+            self.chat_pane(ChatPane::Composer, window, cx)
+        });
+        let callbacks = self.workspace_callbacks(window, cx);
+        let header = (!is_home).then(|| self.chat_pane(ChatPane::Header, window, cx));
+        let artifacts = if self.work.plan_mode || !virtual_enabled() {
+            self.current_vm.work_artifacts()
+        } else {
+            Default::default()
+        };
+        let latest_plan = artifacts.latest_plan();
+        let theme = cx.theme();
+        let entity = cx.entity();
+        let primary_root = self
+            .workspace_context
+            .roots
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let empty_ctx = ChatEmptyStateContext {
+            primary_root: primary_root.clone(),
+            has_models: !self.models.is_empty(),
+            models_loading: self.models_loading,
+            show_browser_bridge_hint: !self.browser_bridge_status_unavailable
+                && self.browser_bridge_connected == Some(false)
+                && !self.preferences.browser_bridge_hint_dismissed,
+        };
+
+        let mut root = v_flex()
+            .id("chat-main")
+            .accessibility_id("tuka.chat.main")
+            .role(Role::Main)
+            .aria_label("任务工作区")
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .min_w_0()
+            .bg(theme.background)
+            .children(header);
+
         let run_notice = self.run_notices.get(&self.current_vm.session_id);
 
         if self.diff_fullscreen && !self.selected_diff_path.is_empty() {
@@ -12907,199 +13135,247 @@ impl TukaApp {
                     ))),
             );
         } else {
+            let select_owner = cx.weak_entity();
+            let mut scroll_area = div()
+                .id("chat-timeline-scroll")
+                .accessibility_id("tuka.chat.timeline")
+                .role(Role::Log)
+                .aria_label("任务对话与执行记录")
+                .size_full();
+            let virtual_state = if virtual_enabled() {
+                let state = self.timeline_plan_cache.prepare_list(
+                    &self.current_vm,
+                    callbacks.running,
+                    run_notice.is_some(),
+                    &self.activity_overrides,
+                    window,
+                );
+                if self.follow_output && !state.is_following_tail() {
+                    state.set_follow_mode(gpui::FollowMode::Tail);
+                }
+                let weak = cx.weak_entity();
+                let mut following = self.follow_output;
+                state.set_scroll_handler(move |event, _, cx| {
+                    if following != event.is_following_tail {
+                        following = event.is_following_tail;
+                        let _ = weak.update(cx, |app, cx| {
+                            if app.follow_output != following {
+                                app.follow_output = following;
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                let parent = cx.weak_entity();
+                let callbacks = callbacks.clone();
+                let model = parent.clone();
+                let view = ChatTimelineView::element(
+                    state.clone(),
+                    self.timeline_plan_cache.rows.selection.clone(),
+                    Rc::new(move |range, cx| {
+                        let Some(entity) = model.upgrade() else {
+                            return String::new();
+                        };
+                        let app = entity.read(cx);
+                        app.timeline_plan_cache
+                            .copy_range(&app.current_vm, range, &app.expanded_thinking, &app.expanded_tools)
+                    }),
+                    window,
+                    cx,
+                    move |i, cx| {
+                        let Some(owner) = parent.upgrade() else {
+                            return div().into_any_element();
+                        };
+                        let app = owner.read(cx);
+                        let plan = &app.timeline_plan_cache;
+                        if plan.is_notice(i) {
+                            return owner.update(cx, |app, cx| {
+                                app.run_notice_element(cx)
+                                    .unwrap_or_else(|| div().into_any_element())
+                            });
+                        }
+                        let mut cards = HashMap::new();
+                        if let Some(key) = plan.artifact_key(i) {
+                            let docs = app.current_vm.work_artifacts();
+                            if let Some(doc) = docs.documents.iter().find(|d| d.key == key) {
+                                cards.insert(
+                                    key.to_string(),
+                                    Self::render_inline_work_document(
+                                        doc,
+                                        &callbacks.on_work_action,
+                                        docs.latest_plan().is_some_and(|p| p.key == key),
+                                        cx,
+                                    ),
+                                );
+                            }
+                        }
+                        plan.render_row(
+                            i,
+                            &app.current_vm,
+                            &app.api,
+                            &empty_ctx,
+                            &app.expanded_thinking,
+                            &app.expanded_tools,
+                            &app.activity_overrides,
+                            &callbacks,
+                            &mut cards,
+                            cx,
+                        )
+                    },
+                );
+                scroll_area = scroll_area.child(
+                    gpui::image_cache(self.session_image_cache.clone())
+                        .size_full()
+                        .child(view),
+                );
+                if !self.follow_output {
+                    let list = state.clone();
+                    let owner = cx.weak_entity();
+                    scroll_area = scroll_area.child(
+                        gpui::canvas(
+                            move |_, _, cx| {
+                                if list.is_following_tail() {
+                                    cx.defer(move |cx| {
+                                        let _ = owner.update(cx, |app, cx| {
+                                            if !app.follow_output && list.is_following_tail() {
+                                                app.follow_output = true;
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute(),
+                    );
+                }
+                Some(state)
+            } else {
+                let mut inline_artifacts: HashMap<_, _> = artifacts
+                    .documents
+                    .iter()
+                    .map(|doc| {
+                        (
+                            doc.key.clone(),
+                            Self::render_inline_work_document(
+                                doc,
+                                &callbacks.on_work_action,
+                                latest_plan.is_some_and(|p| p.key == doc.key),
+                                cx,
+                            ),
+                        )
+                    })
+                    .collect();
+
+                scroll_area = scroll_area
+                    .track_scroll(&self.timeline_scroll)
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                        let delta = event.delta.pixel_delta(px(20.));
+                        if delta.y.abs() < delta.x.abs() || delta.y == px(0.) {
+                            return;
+                        }
+                        if this.follow_output
+                            && delta.y > px(0.)
+                            && this.timeline_scroll.max_offset().y > px(0.)
+                        {
+                            this.follow_output = false;
+                            cx.notify();
+                        } else if delta.y < px(0.) && !this.follow_output {
+                            let view = cx.entity();
+                            window.on_next_frame(move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    if !this.follow_output && this.near_timeline_end() {
+                                        this.follow_output = true;
+                                        cx.notify();
+                                    }
+                                })
+                            });
+                        }
+                    }))
+                    .child(
+                        v_flex()
+                            .child(
+                                gpui::image_cache(self.session_image_cache.clone())
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(render_chat_timeline(
+                                        &self.current_vm,
+                                        &mut self.timeline_plan_cache,
+                                        &self.api,
+                                        &empty_ctx,
+                                        &self.expanded_thinking,
+                                        &self.expanded_tools,
+                                        &self.activity_overrides,
+                                        &callbacks,
+                                        &mut inline_artifacts,
+                                        cx,
+                                    )),
+                            )
+                            .children(self.run_notice_element(cx)),
+                    );
+                None
+            };
+            let scrollbar = TimelineScrollbar {
+                list: virtual_state,
+                handle: self.timeline_scroll.clone(),
+                used: self.timeline_scrollbar_used.clone(),
+            };
+            let scrollbar = window.with_global_id("chat-scrollbar-layer".into(), |id, window| {
+                window.with_element_state(id, |prior: Option<Entity<TimelineScrollbar>>, _| {
+                    let layer = if let Some(layer) = prior {
+                        layer.update(cx, |current, _| *current = scrollbar);
+                        layer
+                    } else {
+                        cx.new(|_| scrollbar)
+                    };
+                    (layer.clone(), layer)
+                })
+            });
+            let theme = cx.theme();
             root = root.child(
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .id("chat-timeline-scroll")
-                            .accessibility_id("tuka.chat.timeline")
-                            .role(Role::Log)
-                            .aria_label("任务对话与执行记录")
-                            .size_full()
-                            .track_scroll(&self.timeline_scroll)
-                            .overflow_y_scroll()
-                            .restrict_scroll_to_axis()
-                            .on_scroll(cx.listener(
-                                |this, event: &gpui::ScrollEvent, window, cx| {
-                                    let delta = event.delta.pixel_delta(px(20.));
-                                    if delta.y.abs() < delta.x.abs() || delta.y == px(0.) {
-                                        return;
+                    .child(scroll_area.context_menu(move |menu, window, cx| {
+                        let select_owner = select_owner.clone();
+                        let selected = TextSelection::selected_text(window, cx);
+                        let copy_text = selected;
+                        let has_selection = !copy_text.is_empty();
+                        menu.item(
+                            PopupMenuItem::new("复制选中内容")
+                                .icon(IconName::Copy)
+                                .disabled(!has_selection)
+                                .on_click(move |_, _, cx| {
+                                    if !copy_text.is_empty() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
                                     }
-                                    if delta.y > px(0.)
-                                        && this.timeline_scroll.max_offset().y > px(0.)
-                                    {
-                                        this.follow_output = false;
-                                        cx.notify();
-                                    } else if delta.y < px(0.) && !this.follow_output {
-                                        let view = cx.entity();
-                                        window.on_next_frame(move |_, cx| {
-                                            view.update(cx, |this, cx| {
-                                                if !this.follow_output && this.near_timeline_end() {
-                                                    this.follow_output = true;
-                                                    cx.notify();
-                                                }
-                                            })
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(
-                                v_flex()
-                                    .child(
-                                        gpui::image_cache(self.session_image_cache.clone())
-                                            .w_full()
-                                            .min_w_0()
-                                            .child(render_chat_timeline(
-                                                &self.current_vm,
-                                                &mut self.timeline_plan_cache,
-                                                &self.api,
-                                                &empty_ctx,
-                                                &self.expanded_thinking,
-                                                &self.expanded_tools,
-                                                &self.activity_overrides,
-                                                &callbacks,
-                                                &mut inline_artifacts,
-                                                cx,
-                                            )),
-                                    )
-                                    .children(run_notice.map(|(message, stopped)| {
-                                        h_flex()
-                                            .id("run-termination")
-                                            .role(if *stopped { Role::Status } else { Role::Alert })
-                                            .mx_auto()
-                                            .max_w(px(732.))
-                                            .w_full()
-                                            .mb_4()
-                                            .px_3()
-                                            .py_2()
-                                            .gap_2()
-                                            .rounded_md()
-                                            .bg(if *stopped {
-                                                theme.warning.opacity(0.12)
-                                            } else {
-                                                theme.danger.opacity(0.12)
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_sm()
-                                                    .child(message.clone()),
-                                            )
-                                            .when_some(
-                                                self.chat_models
-                                                    .switch_back
-                                                    .get(&self.current_vm.session_id)
-                                                    .cloned(),
-                                                |row, choice| {
-                                                    row.child(
-                                                        Button::new("restore-previous-model")
-                                                            .secondary()
-                                                            .xsmall()
-                                                            .label(format!("切回 {}", choice.id))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.chat_models
-                                                                        .select(choice.clone());
-                                                                    this.run_notices.remove(
-                                                                        &this.current_vm.session_id,
-                                                                    );
-                                                                    this.chat_models
-                                                                        .switch_back
-                                                                        .remove(
-                                                                            &this
-                                                                                .current_vm
-                                                                                .session_id,
-                                                                        );
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new("new-chat-after-switch")
-                                                            .secondary()
-                                                            .xsmall()
-                                                            .label("新建对话")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    let provider = this.selected_model.clone();
-                                                                    let model = this.chat_models.selection.clone();
-                                                                    this.start_new_chat(cx);
-                                                                    if this.current_vm.session_id.is_empty() {
-                                                                        this.selected_model = provider;
-                                                                        this.chat_models.restore(model);
-                                                                    }
-                                                                },
-                                                            )),
-                                                    )
-                                                },
-                                            )
-                                            .children(
-                                                (!self
-                                                    .chat_models
-                                                    .switch_back
-                                                    .contains_key(&self.current_vm.session_id)
-                                                    && self
-                                                        .current_vm
-                                                        .turns
-                                                        .iter()
-                                                        .any(|turn| turn.is_user()))
-                                                .then(|| {
-                                                    Button::new("retry-run-notice")
-                                                        .secondary()
-                                                        .xsmall()
-                                                        .label("重试")
-                                                        .disabled(
-                                                            self.current_vm.running
-                                                                || self.session_loading,
-                                                        )
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.retry_turn(
-                                                                this.current_vm.turns.len(),
-                                                                cx,
-                                                            )
-                                                        }))
-                                                }),
-                                            )
-                                    })),
-                            )
-                            .context_menu(|menu, window, cx| {
-                                let selected = TextSelection::selected_text(window, cx);
-                                let copy_text = selected;
-                                let has_selection = !copy_text.is_empty();
-                                menu.item(
-                                    PopupMenuItem::new("复制选中内容")
-                                        .icon(IconName::Copy)
-                                        .disabled(!has_selection)
-                                        .on_click(move |_, _, cx| {
-                                            if !copy_text.is_empty() {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_text.clone(),
-                                                ));
-                                            }
-                                        }),
-                                )
-                                .item(PopupMenuItem::new("全选").on_click(|_, window, cx| {
-                                    TextSelection::select_all(window, cx)
-                                }))
-                                .item(
-                                    PopupMenuItem::new("清除选区")
-                                        .icon(IconName::X)
-                                        .disabled(!has_selection)
-                                        .on_click(|_, window, cx| {
-                                            TextSelection::clear(window, cx);
-                                        }),
-                                )
-                            }),
-                    )
-                    .vertical_scrollbar(&TimelineScrollbar {
-                        handle: self.timeline_scroll.clone(),
-                        used: self.timeline_scrollbar_used.clone(),
-                    })
+                                }),
+                        )
+                        .item(PopupMenuItem::new("全选").on_click(move |_, window, cx| {
+                            if virtual_enabled() {
+                                let _ = select_owner
+                                    .update(cx, |app, cx| app.select_timeline(window, cx));
+                            } else {
+                                TextSelection::select_all(window, cx)
+                            }
+                        }))
+                        .item(
+                            PopupMenuItem::new("清除选区")
+                                .icon(IconName::X)
+                                .disabled(!has_selection)
+                                .on_click(|_, window, cx| {
+                                    TextSelection::clear(window, cx);
+                                }),
+                        )
+                    }))
+                    .child(scrollbar)
                     .child(
                         div()
                             .absolute()
@@ -13141,6 +13417,7 @@ impl TukaApp {
             );
         }
 
+        let theme = cx.theme();
         // Live execution activity indicator
         let status_banner = resolve_chat_status_banner(
             self.session_loading,
@@ -13598,7 +13875,7 @@ impl TukaApp {
             {
                 workspace_row = workspace_row.child(self.render_subagent_detail_panel(tc, sid, cx));
             } else {
-                workspace_row = workspace_row.child(self.render_workspace_inspector(cx));
+                workspace_row = workspace_row.child(self.chat_pane(ChatPane::Inspector, window, cx));
             }
         }
         workspace_row
@@ -17568,23 +17845,54 @@ pub(crate) fn copy_button_lazy(
 
 #[derive(Clone)]
 struct TimelineScrollbar {
+    list: Option<gpui::ListState>,
     handle: ScrollHandle,
     used: Rc<std::cell::Cell<bool>>,
 }
 
+// GPUI targets scrollbar animation frames at the current view. Keep that
+// view separate from the model owner and its timeline invalidation observer.
+impl Render for TimelineScrollbar {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().absolute().inset_0().vertical_scrollbar(self)
+    }
+}
+
 impl gpui_component::scroll::ScrollbarHandle for TimelineScrollbar {
     fn viewport_bounds(&self) -> gpui::Bounds<gpui::Pixels> {
-        self.handle.bounds()
+        self.list
+            .as_ref()
+            .map_or_else(|| self.handle.bounds(), gpui::ListState::viewport_bounds)
     }
     fn offset(&self) -> gpui::Point<gpui::Pixels> {
-        self.handle.offset()
+        self.list.as_ref().map_or_else(
+            || self.handle.offset(),
+            gpui::ListState::scroll_px_offset_for_scrollbar,
+        )
     }
     fn content_size(&self) -> gpui::Size<gpui::Pixels> {
+        if let Some(list) = &self.list {
+            return gpui_component::scroll::ScrollbarHandle::content_size(list);
+        }
         gpui_component::scroll::ScrollbarHandle::content_size(&self.handle)
     }
     fn set_offset(&self, offset: gpui::Point<gpui::Pixels>) {
         self.used.set(true);
-        self.handle.set_offset(offset);
+        if let Some(list) = &self.list {
+            list.set_offset_from_scrollbar(offset)
+        } else {
+            self.handle.set_offset(offset)
+        }
+    }
+    fn start_drag(&self) {
+        if let Some(list) = &self.list {
+            list.scrollbar_drag_started();
+        }
+    }
+    fn end_drag(&self) {
+        if let Some(list) = &self.list {
+            list.scrollbar_drag_ended();
+        }
     }
 }
 
@@ -17620,6 +17928,115 @@ fn escape_action(
     .unwrap_or(EscapeAction::None)
 }
 
+/// Keep sibling redraws local. use_keyed_state would notify the parent on child updates.
+#[derive(Clone, Copy)]
+enum ChatPane {
+    Header,
+    Navigation,
+    Sidebar,
+    Inspector,
+    Composer,
+}
+
+impl ChatPane {
+    fn render(self, app: &mut TukaApp, window: &mut Window, cx: &mut Context<TukaApp>) -> gpui::AnyElement {
+        match self {
+            Self::Header => app.chat_header(cx),
+            Self::Composer => app.render_composer(window, cx),
+            Self::Navigation => app.render_top_chrome(window, cx).into_any_element(),
+            Self::Sidebar => app.render_sidebar(cx).into_any_element(),
+            Self::Inspector => app.render_workspace_inspector(cx).into_any_element(),
+        }
+    }
+}
+
+struct ChatPaneView {
+    owner: gpui::WeakEntity<TukaApp>,
+    pane: ChatPane,
+    measured: Option<(gpui::Size<gpui::Pixels>, gpui::Pixels, gpui::Pixels)>,
+    _watch: Subscription,
+    _input: Option<Subscription>,
+}
+
+impl ChatPaneView {
+    fn invalidate(&mut self, cx: &mut Context<Self>) {
+        self.measured = None;
+        cx.notify();
+    }
+}
+
+impl Render for ChatPaneView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(owner) = self.owner.upgrade() else {
+            return div().into_any_element();
+        };
+        owner.update(cx, |app, cx| self.pane.render(app, window, cx))
+    }
+}
+
+impl TukaApp {
+    fn chat_pane(
+        &mut self,
+        pane: ChatPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if !virtual_enabled() || self.active_page != ActivePage::Chat {
+            return pane.render(self, window, cx);
+        }
+        let (sidebar, inspector, _) = self.pane_widths();
+        let style = gpui::StyleRefinement::default().flex_shrink_0();
+        let (key, style) = match pane {
+            ChatPane::Header => ("chat-header-view", style.w_full().h(px(46.))),
+            ChatPane::Composer => ("composer-view", style.w_full()),
+            ChatPane::Navigation => ("chat-chrome", style.w_full().h(px(42.))),
+            ChatPane::Sidebar => ("chat-sidebar", style.w(px(sidebar)).h_full()),
+            ChatPane::Inspector => ("chat-inspector", style.w(px(inspector)).h_full()),
+        };
+        let owner = cx.entity();
+        window.with_global_id(key.into(), |id, window| {
+            window.with_element_state(id, |prior: Option<Entity<ChatPaneView>>, window| {
+                let composer = matches!(pane, ChatPane::Composer);
+                let view = prior.unwrap_or_else(|| {
+                    cx.new(|cx: &mut Context<ChatPaneView>| ChatPaneView {
+                        owner: owner.downgrade(),
+                        pane,
+                        measured: None,
+                        _watch: cx.observe(&owner, |pane, _, cx| pane.invalidate(cx)),
+                        _input: composer.then(|| {
+                            cx.observe(&self.composer_input, |pane, _, cx| pane.invalidate(cx))
+                        }),
+                    })
+                });
+                // Cache policy is independent of AX. Only the auto-height composer
+                // needs an initial layout after edits, font or viewport changes.
+                let element = if !composer {
+                    view.clone().cached(style).into_any_element()
+                } else {
+                    let viewport = window.viewport_size();
+                    let rem = window.rem_size();
+                    let child = if let Some((size, font, h)) = view.read(cx).measured
+                        && viewport == size && rem == font
+                    {
+                        view.clone().cached(style.h(h)).into_any_element()
+                    } else {
+                        view.clone().into_any_element()
+                    };
+                    let handle = view.downgrade();
+                    div().w_full().child(child).on_children_prepainted(move |bounds, _, cx| {
+                        if let Some(bounds) = bounds.first() {
+                            let _ = handle.update(cx, |pane, _| {
+                                pane.measured = Some((viewport, rem, bounds.size.height));
+                            });
+                        }
+                    }).into_any_element()
+                };
+                (element, view)
+            })
+        })
+    }
+}
+
 impl Focusable for TukaApp {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -17630,7 +18047,19 @@ impl Render for TukaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         begin_render_frame();
         if self.timeline_scrollbar_used.replace(false) {
-            self.follow_output = self.near_timeline_end();
+            self.follow_output = self.timeline_plan_cache.rows.state.as_ref().map_or_else(
+                || self.near_timeline_end(),
+                gpui::ListState::is_following_tail,
+            );
+        } else if !self.follow_output
+            && self
+                .timeline_plan_cache
+                .rows
+                .state
+                .as_ref()
+                .is_some_and(gpui::ListState::is_following_tail)
+        {
+            self.follow_output = true;
         }
         self.last_viewport_width = window.viewport_size().width.into();
         // Protect narrow/half-screen windows from crushing the central chat pane
@@ -17868,7 +18297,11 @@ impl Render for TukaApp {
             ActivePage::Projects => self.render_project_editor(cx).into_any_element(),
         });
 
-        if self.active_page == ActivePage::Chat && !self.diff_fullscreen && self.follow_output {
+        if !virtual_enabled()
+            && self.active_page == ActivePage::Chat
+            && !self.diff_fullscreen
+            && self.follow_output
+        {
             // ScrollHandle applies this request in prepaint against the new content bounds.
             self.timeline_scroll.scroll_to_bottom();
         }
@@ -17881,7 +18314,7 @@ impl Render for TukaApp {
             .pr_2()
             .pb_2();
         if self.sidebar_visible {
-            main_area = main_area.child(self.render_sidebar(cx));
+            main_area = main_area.child(self.chat_pane(ChatPane::Sidebar, window, cx));
         } else {
             main_area = main_area.pl_2();
         }
@@ -17950,6 +18383,19 @@ impl Render for TukaApp {
                 this.handle_escape(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if virtual_enabled()
+                    && this.active_page == ActivePage::Chat
+                    && this.focus_handle.is_focused(window)
+                    && !window.has_active_dialog(cx)
+                    && !this.diff_fullscreen
+                    && this.image_viewer.is_none()
+                    && event.keystroke.key == "a"
+                    && event.keystroke.modifiers.secondary(cx)
+                {
+                    this.select_timeline(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.active_page == ActivePage::Chat
                     && this.image_viewer.is_none()
                     && !this.diff_fullscreen
@@ -17968,7 +18414,7 @@ impl Render for TukaApp {
                     }
                 }
             }))
-            .child(self.render_top_chrome(window, cx))
+            .child(self.chat_pane(ChatPane::Navigation, window, cx))
             .when(self.global_reconnecting, |shell| {
                 shell.child(
                     h_flex()

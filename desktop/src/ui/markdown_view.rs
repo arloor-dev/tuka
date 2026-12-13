@@ -382,6 +382,49 @@ struct BlockContext<'a> {
     on_preview_image: Option<&'a OnPreviewImage>,
 }
 
+#[derive(Clone)]
+pub(crate) struct BlockSlice {
+    pub index: usize,
+    pub code_range: Option<Range<usize>>,
+    pub scroll: ScrollHandle,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_block(
+    turn: &str,
+    doc: &IncrementalMarkdownDoc,
+    index: usize,
+    slice: Option<BlockSlice>,
+    workspace_root: &str,
+    api: &ApiClient,
+    preview: &OnPreviewImage,
+    cx: &App,
+) -> AnyElement {
+    let (block, id, open) = if let Some(block) = doc.committed_blocks().get(index) {
+        (block, format!("{turn}:c:{index}"), false)
+    } else {
+        let i = index - doc.committed_blocks().len();
+        (
+            &doc.tail_blocks()[i],
+            format!("{turn}:t:{i}"),
+            doc.has_open_fence() && i + 1 == doc.tail_blocks().len(),
+        )
+    };
+    render_piece(
+        id.into(),
+        block,
+        BlockContext {
+            workspace_root,
+            api,
+            compact: false,
+            on_preview_image: Some(preview),
+        },
+        open,
+        slice,
+        cx,
+    )
+}
+
 fn render_block(
     id: SharedString,
     block: &MdBlock,
@@ -389,6 +432,21 @@ fn render_block(
     open_fence: bool,
     cx: &App,
 ) -> AnyElement {
+    render_piece(id, block, context, open_fence, None, cx)
+}
+fn render_piece(
+    id: SharedString,
+    block: &MdBlock,
+    context: BlockContext<'_>,
+    open_fence: bool,
+    slice: Option<BlockSlice>,
+    cx: &App,
+) -> AnyElement {
+    #[cfg(feature = "timeline-bench")]
+    {
+        use super::chat_view::bench::BLOCKS;
+        BLOCKS.set(BLOCKS.get() + 1);
+    }
     let BlockContext {
         workspace_root,
         api,
@@ -502,6 +560,8 @@ fn render_block(
             tokens,
             source_hash,
         } => CodeBlockCard {
+            order: crate::ui::selectable_text::DeferredOrder::reserve(),
+            slice,
             id,
             language: language.clone(),
             code: code.clone(),
@@ -571,6 +631,7 @@ fn render_block(
             rows,
             col_weights,
         } => render_native_table(
+            slice,
             id,
             headers,
             alignments,
@@ -751,6 +812,7 @@ pub(crate) fn format_table_as_markdown(
 /// Renders a standard GFM pipe table as a native GPUI grid table component.
 #[allow(clippy::too_many_arguments)]
 fn render_native_table(
+    slice: Option<BlockSlice>,
     id: SharedString,
     headers: &Arc<[Vec<InlineSpan>]>,
     alignments: &Arc<[CellAlign]>,
@@ -763,13 +825,11 @@ fn render_native_table(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let raw_col_count = headers
-        .len()
-        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
-    let col_count = raw_col_count.max(1);
+    // The parser already computed the widest row for the whole table.
+    let col_count = col_weights.len();
     let has_header = !headers.is_empty();
     let total_rows = rows.len() + usize::from(has_header);
-    let has_copy = raw_col_count > 0;
+    let has_copy = has_header || !rows.is_empty();
     let copy_id = SharedString::from(format!("{id}:copy"));
     let copy_inset = if compact { px(4.) } else { px(6.) };
     let copy_reserved_right = if compact { px(34.) } else { px(40.) };
@@ -810,7 +870,8 @@ fn render_native_table(
         .w_full()
         .min_w(min_table_width);
 
-    if has_header {
+    let start = slice.as_ref().map_or(0, |s| s.index * 20);
+    if has_header && start == 0 {
         let mut header_row = h_flex()
             .id(named_id(format!("{id}:thead")))
             .role(Role::Row)
@@ -866,7 +927,12 @@ fn render_native_table(
     }
 
     let row_count = rows.len();
-    for (row_idx, row) in rows.iter().enumerate() {
+    for (row_idx, row) in rows
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(if slice.is_some() { 20 } else { row_count })
+    {
         let aria_row = row_idx + 1 + usize::from(has_header);
         let is_last = row_idx + 1 == row_count;
         let mut r = h_flex()
@@ -938,11 +1004,12 @@ fn render_native_table(
         .bg(theme.background)
         .overflow_hidden()
         .child(HorizontalViewport {
+            shared: slice.map(|s| s.scroll),
             id: id.clone(),
             content: table.into_any_element(),
         });
 
-    if has_copy {
+    if has_copy && start == 0 {
         let headers_for_copy = headers.clone();
         let alignments_for_copy = alignments.clone();
         let rows_for_copy = rows.clone();
@@ -985,6 +1052,8 @@ fn render_native_table(
 
 #[derive(IntoElement)]
 struct CodeBlockCard {
+    order: crate::ui::selectable_text::DeferredOrder,
+    slice: Option<BlockSlice>,
     id: SharedString,
     language: String,
     code: SharedString,
@@ -1006,6 +1075,24 @@ impl RenderOnce for CodeBlockCard {
             source_hash,
             ..
         } = self;
+        let full_code = code.clone();
+        let continued = self.slice.as_ref().is_some_and(|s| s.index > 0);
+        let (code, tokens) =
+            if let Some(range) = self.slice.as_ref().and_then(|s| s.code_range.as_ref()) {
+                let (start, end) = (range.start, range.end);
+                let lo = tokens.partition_point(|(range, _)| range.end <= start);
+                let highlights = tokens[lo..]
+                    .iter()
+                    .take_while(|(range, _)| range.start < end)
+                    .map(|(r, k)| (r.start.saturating_sub(start)..r.end.min(end) - start, *k))
+                    .collect::<Vec<_>>();
+                (
+                    SharedString::from(code[start..end].to_owned()),
+                    Arc::from(highlights),
+                )
+            } else {
+                (code, tokens)
+            };
         let lang_lower = language.trim().to_ascii_lowercase();
         let lang_label = if lang_lower == "mermaid" {
             "mermaid".to_owned()
@@ -1030,12 +1117,14 @@ impl RenderOnce for CodeBlockCard {
             .and_then(|diagram| diagram.compile_error.clone());
         let show_source = mode.as_ref().is_some_and(|mode| *mode.read(cx));
         let show_diagram = diagram.is_some() && !show_source && compile_error.is_none();
-        let preview_item = diagram.filter(|_| show_diagram).map(|preview| ImagePreviewItem {
-            key: format!("{id}:mermaid"),
-            source: gpui::ImageSource::Resource(preview.resource),
-            title: "Mermaid 图表".into(),
-            open_target: None,
-        });
+        let preview_item = diagram
+            .filter(|_| show_diagram)
+            .map(|preview| ImagePreviewItem {
+                key: format!("{id}:mermaid"),
+                source: gpui::ImageSource::Resource(preview.resource),
+                title: "Mermaid 图表".into(),
+                open_target: None,
+            });
         let mut actions = h_flex().items_center().gap_1();
         if let Some(mode) = mode.filter(|_| compile_error.is_none()) {
             actions = actions.child(
@@ -1101,63 +1190,66 @@ impl RenderOnce for CodeBlockCard {
         let copy_id = SharedString::from(format!("{id}:copy"));
         let body_id = SharedString::from(format!("{id}:body"));
 
-        let code_body = if let Some(item) = preview_item {
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .p_3()
-                .bg(theme.background)
-                .child(render_image_frame(
-                    item,
-                    "Mermaid 图表".into(),
-                    "Mermaid 图表加载失败".into(),
-                    px(560.),
-                    false,
-                    self.on_preview_image.as_ref(),
-                    cx,
-                ))
-                .into_any_element()
-        } else if is_diff {
-            render_unified_diff_view(body_id, code.as_ref(), None, cx)
-        } else {
-            let code_sel_id = format!("{body_id}:sel");
-            let highlights = tokens.iter().map(|(range, kind)| {
-                let color = match kind {
-                    CodeTokenKind::Comment => theme.muted_foreground,
-                    CodeTokenKind::String => theme.success,
-                    CodeTokenKind::Keyword => theme.link,
-                    CodeTokenKind::Number => theme.warning,
-                };
-                (
-                    range.clone(),
-                    HighlightStyle {
-                        color: Some(color),
-                        ..Default::default()
-                    },
-                )
-            });
-            HorizontalViewport {
-                id: body_id.clone(),
-                content: div()
-                    .id(named_id(body_id))
-                    .role(Role::Label)
-                    .aria_label(code.clone())
-                    .px_3p5()
-                    .py_2p5()
-                    .text_size(typography::CODE)
-                    .line_height(typography::CODE_LINE_HEIGHT)
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(theme.foreground)
-                    .whitespace_nowrap()
-                    .child(
-                        SelectableRichText::new(named_id(code_sel_id), code.clone())
-                            .with_highlights(highlights),
+        let code_sel_id = format!("{body_id}:sel");
+        let code_body = self.order.render(|| {
+            if let Some(item) = preview_item {
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .p_3()
+                    .bg(theme.background)
+                    .child(render_image_frame(
+                        item,
+                        "Mermaid 图表".into(),
+                        "Mermaid 图表加载失败".into(),
+                        px(560.),
+                        false,
+                        self.on_preview_image.as_ref(),
+                        cx,
+                    ))
+                    .into_any_element()
+            } else if is_diff {
+                render_unified_diff_view(body_id, code.as_ref(), None, cx)
+            } else {
+                let highlights = tokens.iter().map(|(range, kind)| {
+                    let color = match kind {
+                        CodeTokenKind::Comment => theme.muted_foreground,
+                        CodeTokenKind::String => theme.success,
+                        CodeTokenKind::Keyword => theme.link,
+                        CodeTokenKind::Number => theme.warning,
+                    };
+                    (
+                        range.clone(),
+                        HighlightStyle {
+                            color: Some(color),
+                            ..Default::default()
+                        },
                     )
-                    .into_any_element(),
+                });
+                HorizontalViewport {
+                    shared: self.slice.map(|s| s.scroll),
+                    id: body_id.clone(),
+                    content: div()
+                        .id(named_id(body_id))
+                        .role(Role::Label)
+                        .aria_label(code.clone())
+                        .px_3p5()
+                        .py_2p5()
+                        .text_size(typography::CODE)
+                        .line_height(typography::CODE_LINE_HEIGHT)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child(
+                            SelectableRichText::new(named_id(code_sel_id), code.clone())
+                                .with_highlights(highlights),
+                        )
+                        .into_any_element(),
+                }
+                .into_any_element()
             }
-            .into_any_element()
-        };
+        });
 
         let code_header_text = if line_count > 1 {
             format!("{lang_label} · {line_count} 行")
@@ -1176,7 +1268,7 @@ impl RenderOnce for CodeBlockCard {
             .border_color(card_border)
             .bg(theme.muted.opacity(0.75))
             .overflow_hidden()
-            .child(
+            .children((!continued).then(|| {
                 h_flex()
                     .justify_between()
                     .items_center()
@@ -1217,15 +1309,15 @@ impl RenderOnce for CodeBlockCard {
                         actions.child(
                             copy_button(
                                 copy_id,
-                                code.clone(),
+                                full_code,
                                 &format!("复制 {lang_label} 代码"),
                                 Some("复制"),
                                 cx,
                             )
                             .accessibility_id(format!("tuka.md.{id}.copy")),
                         ),
-                    ),
-            )
+                    )
+            }))
             .children(compile_error.map(|error| {
                 div()
                     .id(named_id(format!("{id}:mermaid-error")))
@@ -1243,6 +1335,7 @@ impl RenderOnce for CodeBlockCard {
 
 #[derive(IntoElement)]
 struct HorizontalViewport {
+    shared: Option<ScrollHandle>,
     id: SharedString,
     content: AnyElement,
 }
@@ -1250,10 +1343,12 @@ struct HorizontalViewport {
 impl RenderOnce for HorizontalViewport {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = named_id(format!("{}:viewport", self.id));
-        let scroll = window
-            .use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new())
-            .read(cx)
-            .clone();
+        let scroll = self.shared.unwrap_or_else(|| {
+            window
+                .use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone()
+        });
 
         // The component's overflow_x_scrollbar also maps vertical wheel input to X.
         div()
