@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AgentConversationTimeline, buildToolExecutionIndex, type AgentEvent } from "./agent-view";
+import { ComposerMenu } from "./ComposerMenu";
 import { approvalCommand, parseWorkCommand, workCards } from "./work-panel";
 
 const ticket = "12345678-1234-1234-1234-123456789012";
@@ -136,4 +137,23 @@ test("work commands hide their ticket and preserve multiline notes", () => {
   assert.match(html, /已批准实施方案，开始执行/);
   assert.match(html, /执行附注/);
   assert.ok(!html.includes(ticket));
+});
+
+test("composer keeps one closed trigger, separate multi-select pickers and no plan badge", () => {
+  const html = renderToStaticMarkup(createElement(ComposerMenu, {
+    images: true, files: true, plan: true, reading: false,
+    attachmentDisabled: true, planDisabled: false,
+    onOpen() {}, onSelect() {}, onTogglePlan() {},
+  }));
+  assert.equal(html.match(/<button /g)?.length, 1);
+  assert.match(html, /type="button"/);
+  assert.match(html, /aria-expanded="false"/);
+  assert.doesNotMatch(html, /<button[^>]*disabled|>Auto<|>Plan<|>计划模式</);
+  const inputs = html.match(/<input[^>]+>/g) ?? [];
+  assert.equal(inputs.length, 2);
+  assert.ok(inputs.every(input => input.includes("multiple") && input.includes("hidden")));
+  assert.match(inputs[0], /image\/png/);
+  assert.doesNotMatch(inputs[0], /\.pdf/);
+  assert.match(inputs[1], /\.pdf/);
+  assert.doesNotMatch(inputs[1], /image\//);
 });

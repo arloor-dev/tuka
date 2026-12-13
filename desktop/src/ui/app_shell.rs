@@ -238,6 +238,7 @@ pub struct TukaApp {
 
     // Catalog & Chat state
     models: Vec<String>,
+    attachment_support: HashMap<String, (bool, bool)>,
     models_loading: bool,
     models_error: Option<String>,
     default_model: String,
@@ -646,6 +647,7 @@ impl TukaApp {
             nav_index: 0,
             nav_suppress_record: false,
             models: Vec::new(),
+            attachment_support: HashMap::new(),
             models_loading: true,
             models_error: None,
             default_model: String::new(),
@@ -1623,6 +1625,9 @@ impl TukaApp {
                             .filter_map(|model| Some((model.name.clone(), model.chat_model.clone()?)))
                             .collect();
                         this.sync_chat_catalogs(cx);
+                        this.attachment_support = resp.models.iter()
+                            .map(|m| (m.name.clone(), (m.supports_images, m.supports_files)))
+                            .collect();
                         this.models = resp.models.into_iter().map(|model| model.name).collect();
                         let next_default = if this.models.contains(&resp.default_model) {
                             resp.default_model
@@ -4490,7 +4495,8 @@ impl TukaApp {
     }
 
     fn submit_current_message(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session_loading
+        if self.work.exiting
+            || self.session_loading
             || self
                 .pending_questions
                 .contains_key(&self.current_vm.session_id)
@@ -5849,15 +5855,108 @@ impl TukaApp {
         .detach();
     }
 
-    fn pick_attachment(&mut self, cx: &mut Context<Self>) {
+    fn composer_menu(&self, model: &str, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let app = cx.weak_entity();
+        let (images, files) = self
+            .attachment_support
+            .get(model)
+            .copied()
+            .unwrap_or((true, true));
+        let key = self.current_composer_key();
+        Button::new(gpui::SharedString::from(format!("attach-file-btn:{key}")))
+            .accessibility_id("tuka.chat.composer.attach")
+            .accessibility_label("添加附件与切换模式")
+            .secondary()
+            .small()
+            .rounded_full()
+            .icon(Icon::new(IconName::Plus).small())
+            .tooltip("添加附件与切换模式")
+            .dropdown_menu_with_anchor(gpui::Anchor::BottomLeft, move |mut menu, _, cx| {
+                let Some(entity) = app.upgrade() else {
+                    return menu;
+                };
+                let this = entity.read(cx);
+                let plan = this.current_vm.reviewing_plan()
+                    || this.composer_input.read(cx).value().starts_with("/plan ");
+                let locked = this.current_vm.running || this.session_loading || this.work.exiting;
+                menu = menu.check_side(Side::Right);
+                for (show, label, icon, images_only) in [
+                    (images, "图片", IconName::Image, true),
+                    (files, "文件", IconName::File, false),
+                ] {
+                    if !show {
+                        continue;
+                    }
+                    let app = app.clone();
+                    let key = key.clone();
+                    menu = menu.item(PopupMenuItem::new(label).icon(icon).on_click(
+                        move |_, _, cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                if this.current_composer_key() == key {
+                                    this.pick_attachment(images_only, cx);
+                                }
+                            });
+                        },
+                    ));
+                }
+                if images || files {
+                    menu = menu.separator();
+                }
+                let app = app.clone();
+                let key = key.clone();
+                menu.item(
+                    PopupMenuItem::new("计划模式")
+                        .icon(IconName::FilePen)
+                        .checked(plan)
+                        .disabled(locked)
+                        .on_click(move |_, window, cx| {
+                            let _ = app.update(cx, |this, cx| {
+                                if this.current_composer_key() != key
+                                    || this.current_vm.running
+                                    || this.session_loading
+                                    || this.work.exiting
+                                {
+                                    return;
+                                }
+                                if this.current_vm.reviewing_plan() {
+                                    this.exit_plan(window, cx);
+                                } else {
+                                    let value = this.composer_input.read(cx).value();
+                                    let next = plan_body(&value)
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| format!("/plan {value}"));
+                                    this.set_plan_draft(next, window, cx);
+                                }
+                            });
+                        }),
+                )
+            })
+    }
+
+    fn set_plan_draft(&mut self, next: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_input.update(cx, |s, cx| {
+            let end = next.len();
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+    }
+
+    fn pick_attachment(&mut self, images_only: bool, cx: &mut Context<Self>) {
         let rt = self.rt.clone();
         let target = self.current_composer_key();
         cx.spawn(async move |this, cx| {
             let paths = rt
-                .spawn_blocking(|| {
-                    rfd::FileDialog::new()
-                        .set_title("选择本地图片或文档")
-                        .pick_files()
+                .spawn_blocking(move || {
+                    let dialog = rfd::FileDialog::new();
+                    if images_only {
+                        dialog
+                            .set_title("选择图片")
+                            .add_filter("图片", &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff"])
+                            .pick_files()
+                    } else {
+                        dialog.set_title("选择文件").pick_files()
+                    }
                 })
                 .await
                 .ok()
@@ -11471,7 +11570,6 @@ impl TukaApp {
                 state.set_placeholder(placeholder, window, cx)
             });
         }
-        let plan_prefix = self.composer_input.read(cx).value().starts_with("/plan ");
         let theme = cx.theme();
         let entity = cx.entity().clone();
         let e1 = entity.clone();
@@ -12482,7 +12580,8 @@ impl TukaApp {
             inner_card = inner_card.child(attachments_bar);
         }
 
-        let send_disabled = self.models.is_empty()
+        let send_disabled = self.work.exiting
+            || self.models.is_empty()
             || self.models_loading
             || self.models_error.is_some()
             || self.session_loading
@@ -12647,54 +12746,7 @@ impl TukaApp {
                             .items_center()
                             .gap_1p5()
                             .flex_wrap()
-                            .child(
-                                Button::new("attach-file-btn")
-                                    .accessibility_id("tuka.chat.composer.attach")
-                                    .accessibility_label("添加图片或文件附件")
-                                    .secondary()
-                                    .small()
-                                    .rounded_full()
-                                    .icon(
-                                        Icon::new(IconName::Plus)
-                                            .small()
-                                            .text_color(theme.foreground.opacity(0.75)),
-                                    )
-                                    .tooltip("添加图片或文件附件")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.pick_attachment(cx)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("work-mode")
-                                    .small()
-                                    .secondary()
-                                    .disabled(self.current_vm.running || self.session_loading)
-                                    .label(if plan_prefix || reviewing_plan {
-                                        "Plan"
-                                    } else {
-                                        "Auto"
-                                    })
-                                    .tooltip("切换自动执行 / 先制定方案")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.current_vm.reviewing_plan() {
-                                            this.exit_plan(cx);
-                                            return;
-                                        }
-                                        let value = this.composer_input.read(cx).value();
-                                        let draft = value.strip_prefix("/plan ");
-                                        let next = draft
-                                            .map(str::to_owned)
-                                            .unwrap_or_else(|| format!("/plan {value}"));
-                                        this.composer_input.update(cx, |s, cx| {
-                                            let end = next.len();
-                                            s.set_value(next, window, cx);
-                                            s.focus(window, cx);
-                                            if draft.is_none() {
-                                                s.set_selected_range(end..end, cx);
-                                            }
-                                        });
-                                    })),
-                            )
+                            .child(self.composer_menu(effective_model, cx))
                             .when_some(provider_selector, |row, el| row.child(el))
                             .children(chat_selectors)
                             .when_some(openai_account_switcher, |row, el| row.child(el)),
@@ -18267,6 +18319,16 @@ fn open_in_file_manager_label() -> &'static str {
     }
 }
 
+fn plan_body(value: &str) -> Option<&str> {
+    let draft = value.strip_prefix("/plan ")?;
+    Some(
+        draft
+            .strip_prefix("@artifact:")
+            .and_then(|s| s.split_once(' '))
+            .map_or(draft, |(_, body)| body),
+    )
+}
+
 fn populate_session_popup_menu(
     menu: PopupMenu,
     app: gpui::WeakEntity<TukaApp>,
@@ -18753,6 +18815,14 @@ fn run_finished_error(payload: &serde_json::Value) -> (bool, Option<ErrorView>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_draft_keeps_body_and_only_strips_leading_commands() {
+        assert_eq!(plan_body("普通 /plan 内容"), None);
+        assert_eq!(plan_body("/plan "), Some(""));
+        assert_eq!(plan_body("/plan 中文\n正文"), Some("中文\n正文"));
+        assert_eq!(plan_body("/plan @artifact:abc:2 修订"), Some("修订"));
+    }
 
     #[test]
     fn run_finished_distinguishes_errors_from_normal_and_legacy_events() {

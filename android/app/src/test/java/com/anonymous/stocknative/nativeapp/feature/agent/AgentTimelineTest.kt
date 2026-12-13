@@ -16,6 +16,13 @@ import org.junit.Test
 
 class AgentTimelineTest {
     @Test
+    fun planPrefixRemovalPreservesDraft() {
+        assertEquals("", stripPlanPrefix("/plan "))
+        assertEquals("原文 /plan ", stripPlanPrefix("原文 /plan "))
+        assertEquals("中文\n草稿", stripPlanPrefix("/plan @artifact:abc:2 中文\n草稿"))
+    }
+
+    @Test
     fun planReviewOnlyShowsActionOnLatestUnansweredRevision() {
         val ticket = "/approve 12345678-1234-1234-1234-123456789012"
         val events = (1..2).map { revision ->

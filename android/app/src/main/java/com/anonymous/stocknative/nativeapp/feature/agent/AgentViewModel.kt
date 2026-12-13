@@ -2077,17 +2077,20 @@ class AgentViewModel(
     private var rollbackInProgress = false
     private var rollbackSessionId: String? = null
 
-    fun exitPlan(ticket: String, onError: () -> Unit) {
+    fun exitPlan(ticket: String, onResult: (Result<Unit>) -> Unit) {
         val current = _uiState.value
-        val id = current.activeSessionId ?: return
-        if (current.running) return
+        val id = current.activeSessionId
+        if (id == null || current.running || rollbackInProgress) {
+            onResult(Result.failure(IllegalStateException("当前会话不可切换模式")))
+            return
+        }
         viewModelScope.launch {
-            runCatching { agentRepository.exitPlan(id, ticket) }.onSuccess { detail ->
-                val now = _uiState.value
-                if (now.activeTarget == current.activeTarget && now.activeSessionId == id && !now.running) {
-                    applySessionDetail(id, detail)
-                }
-            }.onFailure { onError() }
+            val result = runCatching { agentRepository.exitPlan(id, ticket) }
+            val now = _uiState.value
+            if (now.activeTarget != current.activeTarget || now.activeSessionId != id) return@launch
+            onResult(result.map { detail ->
+                if (!now.running) applySessionDetail(id, detail)
+            })
         }
     }
 

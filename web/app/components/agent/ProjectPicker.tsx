@@ -18,7 +18,6 @@ export function AgentProjectPicker({
   fallbackName = "",
   locked,
   offline = false,
-  variant = "compact",
   onSelect,
 }: {
   projects: TukaProject[];
@@ -26,7 +25,6 @@ export function AgentProjectPicker({
   fallbackName?: string;
   locked: boolean;
   offline?: boolean;
-  variant?: "compact" | "hero";
   onSelect: (projectId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -89,17 +87,15 @@ export function AgentProjectPicker({
   return (
     <div
       ref={rootRef}
-      className={`agent-project-picker is-${variant} ${
+      className={`agent-project-picker is-hero ${
         locked ? "is-locked" : ""
       } ${open ? "is-open" : ""}`}
     >
-      {variant === "hero" && (
-        <div className="agent-project-hero-copy">
-          <span className="agent-project-kicker">项目工作区</span>
-          <strong>在哪个项目里开始？</strong>
-          <p>对话会绑定到所选项目的代码目录，开始后不能再切换。</p>
-        </div>
-      )}
+      <div className="agent-project-hero-copy">
+        <span className="agent-project-kicker">项目工作区</span>
+        <strong>在哪个项目里开始？</strong>
+        <p>对话会绑定到所选项目的代码目录，开始后不能再切换。</p>
+      </div>
       <button
         type="button"
         className="agent-project-trigger"
@@ -137,7 +133,7 @@ export function AgentProjectPicker({
         </span>
         <span className="agent-project-copy">
           <span className="agent-project-name">{label}</span>
-          {variant === "hero" && hint ? (
+          {hint ? (
             <span className="agent-project-hint">{hint}</span>
           ) : null}
         </span>

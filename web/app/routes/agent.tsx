@@ -1,4 +1,4 @@
-import { approvalCommand, parseWorkCommand, WorkPanel, workCards, type WorkCard } from "~/components/agent/work-panel";
+import { approvalCommand, parseWorkCommand, workCards, type WorkCard } from "~/components/agent/work-panel";
 import {
   isValidElement,
   memo,
@@ -56,7 +56,6 @@ import {
   MinusIcon,
   PaperClipIcon,
   PencilSquareIcon,
-  PhotoIcon,
   PlusIcon,
   ShareIcon,
   SparklesIcon,
@@ -76,6 +75,7 @@ import { AskUserCard } from "~/components/agent/AskUserCard";
 import { SubagentDetailSidebar } from "~/components/agent/SubagentDetailSidebar";
 import { TukaAssetImage } from "~/components/agent/TukaAssetImage";
 import { TukaTargetManagerModal } from "~/components/agent/TukaTargetManagerModal";
+import { ComposerMenu } from "~/components/agent/ComposerMenu";
 import { AgentProjectPicker } from "~/components/agent/ProjectPicker";
 import {
   recordSubagentProgressStep,
@@ -84,7 +84,6 @@ import {
   type SubagentStep,
 } from "~/components/agent/subagent-utils";
 import {
-  DOCUMENT_ACCEPT,
   DOCUMENT_FORMAT_LABEL,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS_PER_TURN,
@@ -153,13 +152,6 @@ const MAX_SESSION_ID_LENGTH = 200;
 // and non-partial/control events flush immediately with 0 ms delay.
 const STREAM_UI_FLUSH_INTERVAL_MS = 50;
 const MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024;
-const IMAGE_MIME_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/gif",
-]);
-const IMAGE_ACCEPT = Array.from(IMAGE_MIME_TYPES).join(",");
 
 export async function loader({ request, params }: LoaderFunctionArgs) {
   const sessionId = params.sessionId?.trim();
@@ -444,6 +436,7 @@ export default function AgentPage() {
   const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [switchingMode, setSwitchingMode] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelLockedNoticeId, setModelLockedNoticeId] = useState(0);
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
@@ -506,7 +499,6 @@ export default function AgentPage() {
   const sessionListElementRef = useRef<HTMLDivElement | null>(null);
   const messageListRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const imageUploadInFlightRef = useRef(false);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const followOutputRef = useRef(true);
@@ -3617,6 +3609,7 @@ export default function AgentPage() {
         (!message && images.length === 0 && files.length === 0) ||
         readingImages ||
         readingFiles ||
+        switchingMode ||
         conversationLoading
       ) {
         return;
@@ -3732,6 +3725,7 @@ export default function AgentPage() {
       pendingImages,
       readingFiles,
       readingImages,
+      switchingMode,
       startMessage,
       updateConversationView,
     ]
@@ -3740,7 +3734,17 @@ export default function AgentPage() {
   const reviewingPlan = planModeRequested;
   const latestPlan = cards.find(card => card.kind === "implementation_plan");
   const pendingPlan = reviewingPlan && latestPlan?.status === "pending" ? latestPlan : undefined;
-  const [switchingMode, setSwitchingMode] = useState(false);
+  const stripPlan = (value: string) => value.replace(/^\/plan (?:@artifact:\S+ )?/, "");
+  const setPlanDraft = (next: string) => {
+    setInput(next);
+    const field = textareaRef.current;
+    field?.focus();
+    requestAnimationFrame(() => {
+      if (field?.value === next && document.activeElement === field) {
+        field.setSelectionRange(next.length, next.length);
+      }
+    });
+  };
   const exitPlan = async () => {
     const id = activeSessionId;
     if (!id || switchingMode) return;
@@ -3754,6 +3758,10 @@ export default function AgentPage() {
       if (!response.ok) throw new Error(await responseError(response));
       const detail = extractSessionDetail(await response.json());
       if (!runsRef.current.has(key)) updateConversationView(key, current => ({ ...current, events: detail.events }));
+      if (activeTargetRef.current.id === activeTarget.id && activeSessionIdRef.current === id &&
+          input.startsWith("/plan ") && textareaRef.current?.value === input) {
+        setPlanDraft(stripPlan(input));
+      }
     } catch (error) {
       updateConversationView(key, current => ({ ...current, error: error instanceof Error ? error.message : "切换失败，请升级服务端" }));
     } finally { setSwitchingMode(false); }
@@ -3769,7 +3777,7 @@ export default function AgentPage() {
     comment: (card: WorkCard, quote?: string) => {
       setInput(draft => {
         const prefix = card !== pendingPlan && card.artifactId ? `/plan @artifact:${card.artifactId}:${card.revision} ` : "";
-        return prefix + (quote ? `关于「${quote}」，请修改：` : "") + draft.replace(/^\/plan (?:@artifact:\S+ )?/, "");
+        return prefix + (quote ? `关于「${quote}」，请修改：` : "") + stripPlan(draft);
       });
       textareaRef.current?.focus();
     },
@@ -4785,7 +4793,6 @@ export default function AgentPage() {
                   offline={
                     targetStatus === "offline" || targetStatus === "auth_error"
                   }
-                  variant="hero"
                   onSelect={applySelectedProject}
                 />
               </section>
@@ -4846,9 +4853,6 @@ export default function AgentPage() {
               textareaRef.current?.focus();
             }}
           >
-            {cards.length > 0 && (
-              <WorkPanel key={activeSessionId} cards={cards} review={review} />
-            )}
             {pendingQuestion &&
               pendingQuestion.sessionId === activeSessionId && (
                 <AskUserCard
@@ -5053,45 +5057,27 @@ export default function AgentPage() {
                 </ol>
               </div>
             )}
-            {(activeSessionId || events.length > 0) && (
-              <div className="agent-composer-context">
-                <AgentProjectPicker
-                  projects={projects}
-                  selectedProjectId={composerProjectId}
-                  fallbackName={
-                    composerProjectId === selectedProjectId
-                      ? selectedProjectName
-                      : ""
-                  }
-                  locked={!projectEditable}
-                  offline={
-                    targetStatus === "offline" || targetStatus === "auth_error"
-                  }
-                  variant="compact"
-                  onSelect={applySelectedProject}
-                />
-              </div>
-            )}
             <form
               className="agent-composer"
               aria-busy={conversationLoading}
               onSubmit={handleSubmit}
             >
-              <button type="button" className="agent-plan-toggle" title="切换自动执行 / 先制定方案"
-                disabled={running || switchingMode || conversationLoading || rollingBack}
-                aria-pressed={reviewingPlan || input.startsWith("/plan ")}
-                onClick={() => {
-                  if (reviewingPlan && !input.startsWith("/plan ")) { void exitPlan(); return; }
-                  const next = input.startsWith("/plan ") ? input.replace(/^\/plan (?:@artifact:\S+ )?/, "") : `/plan ${input}`;
-                  setInput(next);
-                  textareaRef.current?.focus();
-                  requestAnimationFrame(() => {
-                    const field = textareaRef.current;
-                    if (field?.value !== next) return;
-                    field.focus({ preventScroll: true });
-                    field.setSelectionRange(next.length, next.length);
-                  });
-                }}>{reviewingPlan || input.startsWith("/plan ") ? "Plan" : "Auto"}</button>
+              <ComposerMenu
+                key={`${activeTarget.id}:${activeSessionId}`}
+                images={checkModelSupportsImages(composerModel)}
+                files={checkModelSupportsFiles(composerModel)}
+                attachmentDisabled={pendingImages.length + pendingFiles.length >= MAX_ATTACHMENTS_PER_TURN ||
+                  readingImages || readingFiles || conversationLoading}
+                planDisabled={running || switchingMode || conversationLoading || rollingBack}
+                plan={reviewingPlan || input.startsWith("/plan ")}
+                reading={readingImages || readingFiles}
+                onSelect={handleAttachmentSelection}
+                onOpen={() => setModelMenuOpen(false)}
+                onTogglePlan={() => {
+                  if (reviewingPlan) { void exitPlan(); return; }
+                  setPlanDraft(input.startsWith("/plan ") ? stripPlan(input) : `/plan ${input}`);
+                }}
+              />
               <textarea
                 ref={textareaRef}
                 value={input}
@@ -5114,43 +5100,6 @@ export default function AgentPage() {
                     : "输入消息"
                 }
               />
-              <input
-                ref={attachmentInputRef}
-                className="agent-file-input"
-                type="file"
-                accept={
-                  checkModelSupportsFiles(composerModel)
-                    ? `${IMAGE_ACCEPT},${DOCUMENT_ACCEPT}`
-                    : IMAGE_ACCEPT
-                }
-                multiple
-                onChange={handleAttachmentSelection}
-                tabIndex={-1}
-                aria-hidden="true"
-              />
-              {checkModelSupportsImages(composerModel) && (
-                <button
-                  type="button"
-                  className="agent-attach-button"
-                  onClick={() => attachmentInputRef.current?.click()}
-                  disabled={
-                    pendingImages.length + pendingFiles.length >=
-                      MAX_ATTACHMENTS_PER_TURN ||
-                    readingImages ||
-                    readingFiles ||
-                    conversationLoading
-                  }
-                  aria-label={checkModelSupportsFiles(composerModel) ? "添加附件" : "添加图片"}
-                  title={checkModelSupportsFiles(composerModel) ? "添加附件" : "添加图片"}
-                  data-testid="agent-attach"
-                >
-                  {readingImages || readingFiles ? (
-                    <ArrowPathIcon className="is-spinning" />
-                  ) : (
-                    <ArrowUpTrayIcon />
-                  )}
-                </button>
-              )}
               <div
                 ref={modelMenuRef}
                 className={`agent-model-select ${
@@ -5252,6 +5201,7 @@ export default function AgentPage() {
                       pendingFiles.length === 0) ||
                     readingImages ||
                     readingFiles ||
+                    switchingMode ||
                     conversationLoading
                   }
                   aria-label="发送消息"

@@ -189,26 +189,20 @@ function WorkReader({ card, review, close }: { card: WorkCard; review?: ReviewAc
   </dialog>;
 }
 
-export function WorkDocument({ card, review, shortcut = false }: {
-  card: WorkCard; review?: ReviewActions; shortcut?: boolean;
+export function WorkDocument({ card, review }: {
+  card: WorkCard; review?: ReviewActions;
 }) {
   const [open, setOpen] = useState(false);
   const task = card.kind === "todos";
   return <>
-    <button type="button" aria-haspopup="dialog" className={shortcut ? "agent-work" : "agent-work-document"}
+    <button type="button" aria-haspopup="dialog" className="agent-work-document"
       data-status={card.status} onClick={() => setOpen(true)}>
       {!task && <DocumentTextIcon aria-hidden="true" />}
-      <strong>{shortcut && !task ? `审阅 v${card.revision} · ${card.title}` : card.heading}</strong>
-      {!shortcut && !task && <span className="agent-work-badge" data-status={card.status}>v{card.revision} · {statusLabels[card.status]}</span>}
+      <strong>{card.heading}</strong>
+      {!task && <span className="agent-work-badge" data-status={card.status}>v{card.revision} · {statusLabels[card.status]}</span>}
       <span aria-hidden="true">›</span>
-      {!shortcut && card.summary && <span className="agent-work-summary">{card.summary}</span>}
+      {card.summary && <span className="agent-work-summary">{card.summary}</span>}
     </button>
     {open && <WorkReader card={card} review={review} close={() => setOpen(false)} />}
   </>;
-}
-
-export function WorkPanel({ cards, review }: { cards: WorkCard[]; review: ReviewActions }) {
-  const todos = cards.find(card => card.kind === "todos");
-  const card = review.pending ?? (todos?.active && todos.workId === cards[0]?.workId ? todos : undefined);
-  return card ? <WorkDocument key={card.key} card={card} review={review} shortcut /> : null;
 }

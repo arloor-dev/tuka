@@ -6,6 +6,7 @@ use gpui_base::FocusTrapElement as _;
 
 #[derive(Default)]
 pub(super) struct WorkPanel {
+    pub(super) exiting: bool,
     todos_open: Option<String>,
     reader: Option<Reader>,
 }
@@ -35,7 +36,10 @@ pub(crate) enum WorkAction {
 pub(crate) type OnWorkAction = Rc<dyn Fn(WorkAction, &str, &mut Window, &mut App)>;
 
 impl TukaApp {
-    pub(super) fn exit_plan(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn exit_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.work.exiting = true;
+        let draft = self.composer_input.read(cx).value();
+        cx.notify();
         let sid = self.current_vm.session_id.clone();
         let id = sid.clone();
         let api = self.api.clone();
@@ -49,12 +53,14 @@ impl TukaApp {
         let task = self
             .rt
             .spawn(async move { api.change_work_mode(&id, "auto", &ticket).await });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if this.current_vm.session_id != sid {
                     return;
                 }
+                this.work.exiting = false;
+                cx.notify();
                 match result {
                     Ok(Ok(detail)) => {
                         if let Some(event) = detail
@@ -64,7 +70,11 @@ impl TukaApp {
                             .find(|e| e.parts.iter().any(|p| p.part_type == "work_mode"))
                         {
                             this.current_vm.apply_event(event);
-                            cx.notify();
+                            if let Some(body) = plan_body(&draft)
+                                && this.composer_input.read(cx).value() == draft
+                            {
+                                this.set_plan_draft(body.to_owned(), window, cx);
+                            }
                         }
                     }
                     _ => this.set_banner("切换模式失败，请刷新会话或升级服务端", true, cx),
@@ -76,6 +86,7 @@ impl TukaApp {
     fn can_review_work(&self) -> bool {
         let sid = &self.current_vm.session_id;
         !sid.is_empty()
+            && !self.work.exiting
             && !self.session_loading
             && !self.current_vm.running
             && !self.running_sessions.contains(sid)

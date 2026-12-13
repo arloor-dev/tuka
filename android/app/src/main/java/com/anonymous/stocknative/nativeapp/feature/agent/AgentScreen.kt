@@ -93,7 +93,14 @@ import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PhotoCamera
-import androidx.compose.material.icons.outlined.FileUpload
+import androidx.compose.material.icons.outlined.Lightbulb
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.material.pullrefresh.PullRefreshIndicator
 import androidx.compose.material.pullrefresh.pullRefresh
 import androidx.compose.material.pullrefresh.rememberPullRefreshState
@@ -1146,7 +1153,7 @@ private fun SessionSourceBadge(label: String) {
 
 @OptIn(ExperimentalComposeUiApi::class, ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
-private fun AgentChatContent(
+internal fun AgentChatContent(
     uiState: AgentUiState,
     authenticating: Boolean,
     onLogin: suspend (String, String) -> Unit,
@@ -1157,7 +1164,7 @@ private fun AgentChatContent(
     onConsumePendingPrompt: () -> Unit,
     onSend: (String) -> Boolean,
     onStop: () -> Unit,
-    onExitPlan: (String, () -> Unit) -> Unit,
+    onExitPlan: (String, (Result<Unit>) -> Unit) -> Unit,
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -1218,7 +1225,7 @@ private fun AgentChatContent(
     }
 
     var composerFocused by remember { mutableStateOf(false) }
-    var attachMenuExpanded by remember { mutableStateOf(false) }
+    var exitingPlan by remember(uiState.activeTarget.id, conversationKey) { mutableStateOf(false) }
     var followOutput by remember { mutableStateOf(true) }
     var userHasDraggedList by remember { mutableStateOf(false) }
     var restoredConversationKey by remember { mutableStateOf<String?>(null) }
@@ -1238,10 +1245,8 @@ private fun AgentChatContent(
     val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
     val documents = remember(cards) { cards.associateBy { it.location } }
     val pendingPlan = cards.firstOrNull { it.kind == "implementation_plan" }?.takeIf { it.status == WorkStatus.Pending }
-    val latestTodos = cards.firstOrNull { it.kind == "todos" }
-        ?.takeIf { it.active && it.workId == cards.firstOrNull()?.workId }
     var readerKey by remember(conversationKey) { mutableStateOf<String?>(null) }
-    var focusAfterReader by remember(conversationKey) { mutableStateOf(false) }
+    var focusComposer by remember(conversationKey) { mutableStateOf(false) }
     val usedAttachmentSlots = uiState.pendingImages.size + uiState.pendingFiles.size + uiState.imageUploadsInProgress
     val reviewEnabled = !uiState.running && usedAttachmentSlots == 0 && uiState.pendingQuestion == null &&
         !uiState.conversationLoading && !uiState.targetOfflineOrAuthError
@@ -1254,18 +1259,18 @@ private fun AgentChatContent(
     }
     val revisePlan: (WorkCard) -> Unit = { card ->
         if (card != pendingPlan && card.artifactId.isNotEmpty()) {
-            val draft = inputState.text.toString().replaceFirst(Regex("^/plan (?:@artifact:[^ ]+ )?"), "")
+            val draft = stripPlanPrefix(inputState.text.toString())
             inputState.setTextAndPlaceCursorAtEnd("/plan @artifact:${card.artifactId}:${card.revision} $draft")
         }
         readerKey = null
-        focusAfterReader = true
+        focusComposer = true
     }
-    LaunchedEffect(readerKey, focusAfterReader) {
-        if (readerKey == null && focusAfterReader) {
+    LaunchedEffect(readerKey, focusComposer) {
+        if (readerKey == null && focusComposer) {
             withFrameNanos { }
             composerFocus.requestFocus()
             keyboardController?.show()
-            focusAfterReader = false
+            focusComposer = false
         }
     }
     val timelineItems = remember(uiState.events, toolExecutions, uiState.running) {
@@ -1868,7 +1873,7 @@ private fun AgentChatContent(
             )
         }
         if (!blockingForLogin) {
-        val canSend = (input.isNotBlank() || uiState.pendingImages.isNotEmpty() || uiState.pendingFiles.isNotEmpty()) &&
+        val canSend = !exitingPlan && (input.isNotBlank() || uiState.pendingImages.isNotEmpty() || uiState.pendingFiles.isNotEmpty()) &&
             !uiState.conversationLoading &&
             uiState.imageUploadsInProgress == 0 &&
             !uiState.targetOfflineOrAuthError
@@ -1882,34 +1887,12 @@ private fun AgentChatContent(
                 else if (event.isUser) parseWorkCommand(event.text)?.let { it.kind == WorkCommandKind.Plan } else null
             } == true
         }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            val plan = reviewing || input.startsWith("/plan ")
-            TextButton(enabled = !uiState.running && !uiState.conversationLoading, onClick = {
-                if (reviewing && !input.startsWith("/plan ")) {
-                    onExitPlan(pendingPlan?.ticket.orEmpty()) {
-                        Toast.makeText(context, "切换模式失败，请刷新会话或升级服务端", Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    val next = if (plan) input.toString().replaceFirst(Regex("^/plan (?:@artifact:[^ ]+ )?"), "") else "/plan $input"
-                    inputState.setTextAndPlaceCursorAtEnd(next)
-                    composerFocus.requestFocus()
-                    keyboardController?.show()
-                }
-            }) { Text(if (plan) "Plan" else "Auto") }
-            val shortcut = pendingPlan?.takeIf { reviewing } ?: latestTodos
-            if (shortcut != null) {
-                TextButton(modifier = Modifier.weight(1f, fill = false), onClick = { readerKey = shortcut.key }) {
-                    val label = if (shortcut.kind == "todos") shortcut.heading else "审阅 v${shortcut.revision} · ${shortcut.title}"
-                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
-        }
         val selectedWork = cards.firstOrNull { it.key == readerKey }
         if (selectedWork != null) key(selectedWork.key) {
             WorkReader(
                 card = selectedWork,
                 canReview = reviewing && selectedWork == pendingPlan,
-                enabled = reviewEnabled && !rollbackBusy && !input.startsWith("/plan "),
+                enabled = reviewEnabled && !exitingPlan && !rollbackBusy && !input.startsWith("/plan "),
                 draft = input.toString().trim(),
                 close = { readerKey = null },
                 approve = { approvePlan(selectedWork) },
@@ -1953,27 +1936,39 @@ private fun AgentChatContent(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (supportsImages) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .testTag("agent.attach")
-                        .clickable(enabled = attachEnabled) {
-                            keyboardController?.hide()
-                            focusManager.clearFocus()
-                            attachMenuExpanded = true
+            key(uiState.activeTarget.id, conversationKey) {
+                ComposerMenu(
+                    showImages = supportsImages,
+                    showFiles = supportsFiles,
+                    attachEnabled = attachEnabled,
+                    plan = reviewing || input.startsWith("/plan "),
+                    planEnabled = !uiState.running && !uiState.conversationLoading && !rollbackBusy &&
+                        !exitingPlan && !(reviewing && uiState.targetOfflineOrAuthError),
+                    onCamera = onAttachCamera,
+                    onPhotos = onAttachImage,
+                    onFiles = onAttachFile,
+                    onTogglePlan = {
+                        val draft = inputState.text.toString()
+                        if (reviewing) {
+                            exitingPlan = true
+                            onExitPlan(pendingPlan?.ticket.orEmpty()) { result ->
+                                exitingPlan = false
+                                result.onSuccess {
+                                    if (draft.startsWith("/plan ") && inputState.text.toString() == draft) {
+                                        inputState.setTextAndPlaceCursorAtEnd(stripPlanPrefix(draft))
+                                        focusComposer = true
+                                    }
+                                }.onFailure {
+                                    Toast.makeText(context, "切换模式失败，请刷新会话或升级服务端", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        } else {
+                            val next = if (draft.startsWith("/plan ")) stripPlanPrefix(draft) else "/plan $draft"
+                            inputState.setTextAndPlaceCursorAtEnd(next)
+                            focusComposer = true
                         }
-                        .alpha(if (attachEnabled) 1f else 0.38f),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.FileUpload,
-                        contentDescription = "添加附件",
-                        tint = Primary,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
+                    },
+                )
             }
             BasicTextField(
                 state = inputState,
@@ -2082,34 +2077,6 @@ private fun AgentChatContent(
                 )
             }
         }
-            if (attachMenuExpanded && supportsImages) {
-                Popup(
-                    alignment = Alignment.BottomStart,
-                    onDismissRequest = { attachMenuExpanded = false },
-                    properties = PopupProperties(
-                        focusable = true,
-                        dismissOnBackPress = true,
-                        dismissOnClickOutside = true,
-                        clippingEnabled = false,
-                    ),
-                ) {
-                    AgentAttachMenu(
-                        showFiles = supportsFiles,
-                        onCamera = {
-                            attachMenuExpanded = false
-                            onAttachCamera()
-                        },
-                        onPhotos = {
-                            attachMenuExpanded = false
-                            onAttachImage()
-                        },
-                        onFiles = {
-                            attachMenuExpanded = false
-                            onAttachFile()
-                        },
-                    )
-                }
-            }
         }
         }
     }
@@ -2308,87 +2275,108 @@ private fun QueuedMessagesPanel(
     }
 }
 
+internal fun stripPlanPrefix(text: String) = text.replaceFirst(Regex("^/plan (?:@artifact:\\S+ )?"), "")
+
+private object AboveComposer : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ) = IntOffset(
+        anchorBounds.left.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
+        (anchorBounds.top - popupContentSize.height).coerceAtLeast(0),
+    )
+}
+
 @Composable
-private fun AgentAttachMenu(
+private fun ComposerMenu(
+    showImages: Boolean,
     showFiles: Boolean,
+    attachEnabled: Boolean,
+    plan: Boolean,
+    planEnabled: Boolean,
     onCamera: () -> Unit,
     onPhotos: () -> Unit,
     onFiles: () -> Unit,
+    onTogglePlan: () -> Unit,
 ) {
-    Column(
-        modifier = Modifier
-            .wrapContentWidth()
-            .padding(bottom = 4.dp)
-            .shadow(
-                elevation = 14.dp,
-                shape = RoundedCornerShape(22.dp),
-                ambientColor = Color(0x3D000000),
-                spotColor = Color(0x3D000000),
-            )
-            .clip(RoundedCornerShape(22.dp))
-            .background(Card)
-            .border(1.dp, Border, RoundedCornerShape(22.dp))
-            .padding(vertical = 8.dp, horizontal = 6.dp),
-    ) {
-        AgentAttachMenuItem(
-            icon = Icons.Outlined.PhotoCamera,
-            label = "相机",
-            testTag = "agent.attach-camera",
-            onClick = onCamera,
-        )
-        AgentAttachMenuItem(
-            icon = Icons.Outlined.Image,
-            label = "照片",
-            testTag = "agent.attach-image",
-            onClick = onPhotos,
-        )
-        if (showFiles) {
-            AgentAttachMenuItem(
-                icon = Icons.Outlined.AttachFile,
-                label = "文件",
-                testTag = "agent.attach-file",
-                onClick = onFiles,
-            )
+    var expanded by remember { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+    Box {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.size(40.dp).clip(CircleShape).background(CardVariant)
+                .testTag("agent.attach").clickable {
+                    keyboard?.hide()
+                    focus.clearFocus()
+                    expanded = !expanded
+                },
+        ) {
+            Icon(Icons.Default.Add, "添加附件与切换模式", tint = TextPrimary, modifier = Modifier.size(22.dp))
+        }
+        if (expanded) {
+            Popup(
+                popupPositionProvider = AboveComposer,
+                onDismissRequest = { expanded = false },
+                properties = PopupProperties(focusable = true),
+            ) {
+                Column(
+                    modifier = Modifier.padding(bottom = 12.dp).width(188.dp)
+                        .heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.55f).dp)
+                        .shadow(10.dp, RoundedCornerShape(18.dp))
+                        .background(Card)
+                        .border(1.dp, Border, RoundedCornerShape(18.dp))
+                        .verticalScroll(rememberScrollState()).padding(6.dp),
+                ) {
+                    if (showImages) {
+                        ComposerMenuItem(Icons.Outlined.PhotoCamera, "相机", "agent.attach-camera", attachEnabled) {
+                            expanded = false
+                            onCamera()
+                        }
+                        ComposerMenuItem(Icons.Outlined.Image, "照片", "agent.attach-image", attachEnabled) {
+                            expanded = false
+                            onPhotos()
+                        }
+                    }
+                    if (showFiles) {
+                        ComposerMenuItem(Icons.Outlined.AttachFile, "文件", "agent.attach-file", attachEnabled) {
+                            expanded = false
+                            onFiles()
+                        }
+                    }
+                    if (showImages || showFiles) HorizontalDivider(Modifier.padding(6.dp), color = Border)
+                    ComposerMenuItem(Icons.Outlined.Lightbulb, "计划模式", "agent.plan", planEnabled, plan) {
+                        expanded = false
+                        onTogglePlan()
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun AgentAttachMenuItem(
+private fun ComposerMenuItem(
     icon: ImageVector,
     label: String,
     testTag: String,
+    enabled: Boolean,
+    checked: Boolean? = null,
     onClick: () -> Unit,
 ) {
     Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(18.dp))
-            .testTag(testTag)
-            .clickable(onClick = onClick)
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+            .testTag(testTag).semantics { if (checked != null) selected = checked }
+            .alpha(if (enabled) 1f else 0.38f).clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .background(CardVariant),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = TextPrimary,
-                modifier = Modifier.size(18.dp),
-            )
-        }
-        Text(
-            text = label,
-            color = TextPrimary,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Medium,
-        )
+        Icon(icon, null, tint = TextPrimary, modifier = Modifier.size(20.dp))
+        Text(label, modifier = Modifier.weight(1f), color = TextPrimary, fontSize = 15.sp)
+        if (checked == true) Icon(Icons.Default.Check, null, tint = Primary, modifier = Modifier.size(18.dp))
     }
 }
 

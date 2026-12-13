@@ -1,6 +1,7 @@
 package com.anonymous.stocknative.nativeapp.feature.agent
 
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
+import com.anonymous.stocknative.nativeapp.core.agent.AgentModelInfo
 import com.anonymous.stocknative.nativeapp.core.agent.DEFAULT_PROJECT_NAME
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +9,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentModelUiStateTest {
+    @Test
+    fun attachmentMenuUsesCatalogBeforeProviderDefaults() {
+        val state = AgentUiState(modelInfos = listOf(
+            AgentModelInfo("openai", supportsImages = false, supportsFiles = false),
+        ))
+        assertFalse(state.supportsImages("openai"))
+        assertFalse(state.supportsFiles("openai"))
+        assertTrue(state.supportsImages("deepseek"))
+        assertFalse(state.supportsFiles("deepseek"))
+        assertTrue(state.supportsFiles("gemini"))
+    }
+
     @Test
     fun `selector stays hidden until model settings are initialized`() {
         val state = AgentUiState(modelSettingsLoading = true)
