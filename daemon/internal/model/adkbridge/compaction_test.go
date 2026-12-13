@@ -430,7 +430,7 @@ func TestWorkerSnapshotDoesNotInheritParentOrMutateSharedSummary(t *testing.T) {
 	ctx, threshold := child.BindWorker(outer, 8192, 450000)
 	limit = 128000
 	_, next := child.BindWorker(outer, 8192, 450000)
-	if threshold != 226713 || next != 111513 || summary.SummaryLimit(ctx, 8192) != 251904 || summary.SummaryLimit(outer, 8192) != 491808 {
+	if threshold != 230400 || next != 115200 || summary.SummaryLimit(ctx, 8192) != 256000 || summary.SummaryLimit(outer, 8192) != 500000 {
 		t.Fatalf("invalid snapshots: %d %d", threshold, next)
 	}
 	for c, want := range map[context.Context]string{outer: "parent", ctx: "worker"} {
@@ -441,12 +441,12 @@ func TestWorkerSnapshotDoesNotInheritParentOrMutateSharedSummary(t *testing.T) {
 	}
 }
 
-func TestCatalogBudgetRestrictsWireOutput(t *testing.T) {
+func TestCatalogBudgetRestrictsWireOutputWithoutShrinkingInputWindow(t *testing.T) {
 	backend := &recordingBackend{events: []tukemodel.StreamEvent{{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}}}
 	b := &Bridge{Backend: backend, DefaultModel: "test", CompactionRatio: .9, CompactionThreshold: 900000, InputLimitOverride: 150000}
 	limits := tukemodel.TokenLimits{Input: 160000, Context: 180000, Output: 32768}
-	if got := b.CompactionThresholdFor(limits, 65536); got != 132508 {
-		t.Fatal(got)
+	if got := b.CompactionThresholdFor(limits); got != 135000 {
+		t.Fatalf("got threshold %d, want 135000", got)
 	}
 	req := &adkmodel.LLMRequest{Config: &genai.GenerateContentConfig{MaxOutputTokens: 65536}, Contents: []*genai.Content{genai.NewContentFromText("test", genai.RoleUser)}}
 	for _, err := range b.GenerateContent(b.WithTurnBudget(t.Context(), TurnBudget{Limits: limits}), req, false) {
@@ -457,9 +457,12 @@ func TestCatalogBudgetRestrictsWireOutput(t *testing.T) {
 	if backend.request.MaxOutputTokens != 32768 || req.Config.MaxOutputTokens != 65536 {
 		t.Fatal("output not clamped on wire or shared request mutated")
 	}
-	b.OmitOutputLimit = true
-	if got := b.CompactionThresholdFor(limits, 65536); got != 135000 {
-		t.Fatal(got)
+
+	// A shared context window must not subtract default max_output_tokens (e.g. Grok 256k context with 128k max output).
+	shared := &Bridge{Backend: backend, DefaultModel: "grok-4.7-build-fast", CompactionRatio: .9, CompactionThreshold: 450000}
+	grokBudget := shared.resolve(tukemodel.TokenLimits{Context: 256000}, 128000, shared.CompactionThreshold)
+	if grokBudget.MaxInput != 256000 || grokBudget.MaxOutput != 128000 || grokBudget.Threshold != 230400 {
+		t.Fatalf("unexpected shared window budget: %+v", grokBudget)
 	}
 }
 

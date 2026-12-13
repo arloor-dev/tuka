@@ -189,7 +189,7 @@ func TestRuntimeCatalogAccountIsolationAndFailureBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := ModelRuntime{
-		MainLLM: &adkbridge.Bridge{Backend: backend, DefaultModel: "gpt-test", CompactionThreshold: 243000, CompactionRatio: 0.9, OmitOutputLimit: true},
+		MainLLM: &adkbridge.Bridge{Backend: backend, DefaultModel: "gpt-test", CompactionThreshold: 243000, CompactionRatio: 0.9},
 		CatalogProfile: func() CatalogProfile {
 			id := account.Load().(string)
 			return OAuthCatalogProfile(openaioauth.Status{ActiveAccountID: id, PlanUsageGranted: id != "", AccountSelection: selection.Load()})
@@ -214,7 +214,7 @@ func TestRuntimeCatalogAccountIsolationAndFailureBackoff(t *testing.T) {
 	} {
 		account.Store(tc.account)
 		limits := catalogs.RuntimeLimits(t.Context(), runtime, "gpt-test")
-		got := runtime.MainLLM.CompactionThresholdFor(limits, 16000)
+		got := runtime.MainLLM.CompactionThresholdFor(limits)
 		if limits.Context != tc.window || got != tc.threshold || calls.Load() != tc.calls {
 			t.Fatalf("%q: got window=%d threshold=%d calls=%d; want window=%d threshold=%d calls=%d",
 				tc.account, limits.Context, got, calls.Load(), tc.window, tc.threshold, tc.calls)
@@ -306,7 +306,7 @@ func TestBuiltinLimitsMatchOnlyKnownEndpoints(t *testing.T) {
 		p := NewCatalogProfile(tc.provider, "fixture", tc.base, "", "", "")
 		c := modelCatalog{Models: []catalogOption{{ID: tc.id}}}
 		picked := c.forPicker(p)
-		if got := picked.tokenLimits(tc.id).InputBudget(0); got != tc.input || c.tokenLimits(tc.id).HasInputBudget() {
+		if got := picked.tokenLimits(tc.id).InputBudget(); got != tc.input || c.tokenLimits(tc.id).HasInputBudget() {
 			t.Errorf("%+v: got %d or modified source", tc, got)
 		}
 	}

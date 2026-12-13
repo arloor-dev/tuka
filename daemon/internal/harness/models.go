@@ -218,15 +218,14 @@ func buildModelStack(
 	mainLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: mainThinking, HostedTools: modelCfg.HostedTools,
-		InputLimitOverride: modelCfg.InputLimitOverride, OmitOutputLimit: modelCfg.OpenAIOAuth,
-		CompactionRatio: effectiveTriggerRatio(modelCfg.TriggerRatio),
+		InputLimitOverride: modelCfg.InputLimitOverride,
+		CompactionRatio:    effectiveTriggerRatio(modelCfg.TriggerRatio),
 	}
 	compactionLLM := &adkbridge.Bridge{
 		Backend: backend, DefaultModel: modelName, Observer: observer, Enricher: enricher,
 		Thinking: mainThinking, RequestTimeout: defaultCompactionTimeout,
 	}
 	compactionLLM.ContextEstimator = &contextusage.Estimator{}
-	compactionLLM.OmitOutputLimit = mainLLM.OmitOutputLimit
 	compactionLLM.InputLimitOverride = mainLLM.InputLimitOverride
 	mainLLM.Summary = compactionLLM
 	mainLLM.Logger = logger
@@ -260,7 +259,6 @@ func buildModelStack(
 	subagentLLM.Role = "worker"
 	subagentLLM.CompactionRatio = mainLLM.CompactionRatio
 	subagentLLM.InputLimitOverride = mainLLM.InputLimitOverride
-	subagentLLM.OmitOutputLimit = mainLLM.OmitOutputLimit
 	compactionCfg, err := nativeCompactionConfig(modelCfg, compactionLLM, logger)
 	if err != nil {
 		return configuredModelStack{}, err

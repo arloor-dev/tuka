@@ -742,7 +742,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 						return stack.LLM.WithTurnBudget(ctx, adkbridge.TurnBudget{Limits: limits})
 					},
 					Summarizer:         stack.Compaction.Summarizer,
-					HardThreshold:      stack.LLM.CompactionThresholdFor(limits, int64(stack.MaxOutputTokens)),
+					HardThreshold:      stack.LLM.CompactionThresholdFor(limits),
 					EventRetentionSize: idleRetention,
 					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
 						if choice.ID != "" {

@@ -61,7 +61,6 @@ type Bridge struct {
 	FallbackInput           int64
 	Logger                  *slog.Logger
 	Role                    string
-	OmitOutputLimit         bool
 	ResolveLimits           func(context.Context, string) tukemodel.TokenLimits
 	Summary                 *Bridge
 	Steering                *hitl.SteerBroker
@@ -185,7 +184,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 			}
 			budgetBefore = estimate.BudgetUsed()
 			if budget != nil && budget.AcceptSwitch != nil {
-				previousLimit := b.inputBudget(budget.PreviousLimits, canonical.MaxOutputTokens)
+				previousLimit := b.inputBudget(budget.PreviousLimits)
 				if budget.Limits.HasInputBudget() && (!budget.PreviousLimits.HasInputBudget() || currentLimit < previousLimit) &&
 					int64(estimate.PromptTokens()) > currentLimit {
 					if b.Logger != nil {
@@ -1106,21 +1105,21 @@ func (b *Bridge) BindWorker(ctx context.Context, output int32, fallback int) (co
 	return ctx, effective.Threshold
 }
 
-func (b *Bridge) SummaryLimit(ctx context.Context, output int64) int64 {
+func (b *Bridge) SummaryLimit(ctx context.Context, _ int64) int64 {
 	if budget, _ := ctx.Value(turnBudgetKey{b}).(*TurnBudget); budget != nil && budget.Limits.HasInputBudget() {
-		return b.inputBudget(budget.Limits, output)
+		return b.inputBudget(budget.Limits)
 	}
 	return -1
 }
 
 func (b *Bridge) resolve(l tukemodel.TokenLimits, output int64, fallback int) tukemodel.ModelBudget {
-	return l.Budget(output, b.InputLimitOverride, b.OmitOutputLimit, b.CompactionRatio, fallback)
+	return l.Budget(output, b.InputLimitOverride, b.CompactionRatio, fallback)
 }
-func (b *Bridge) inputBudget(l tukemodel.TokenLimits, output int64) int64 {
-	return b.resolve(l, output, b.CompactionThreshold).MaxInput
+func (b *Bridge) inputBudget(l tukemodel.TokenLimits) int64 {
+	return b.resolve(l, 0, b.CompactionThreshold).MaxInput
 }
-func (b *Bridge) CompactionThresholdFor(l tukemodel.TokenLimits, output int64) int {
-	return b.resolve(l, output, b.CompactionThreshold).Threshold
+func (b *Bridge) CompactionThresholdFor(l tukemodel.TokenLimits) int {
+	return b.resolve(l, 0, b.CompactionThreshold).Threshold
 }
 
 // WithTurnModel scopes a choice to this bridge and run. Auxiliary models share
@@ -1375,7 +1374,7 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 			if arguments == nil {
 				arguments = map[string]any{}
 			}
-			raw, err := json.Marshal(arguments)
+			raw, err := marshalCanonicalJSON(arguments)
 			if err != nil {
 				return nil, fmt.Errorf("marshal function call %q arguments: %w", part.FunctionCall.ID, err)
 			}
@@ -1387,7 +1386,7 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 			if response == nil {
 				response = map[string]any{}
 			}
-			raw, err := json.Marshal(response)
+			raw, err := marshalCanonicalJSON(response)
 			if err != nil {
 				return nil, fmt.Errorf("marshal function response %q: %w", part.FunctionResponse.ID, err)
 			}
@@ -1455,6 +1454,41 @@ func contentToMessages(content *genai.Content, fallbackRole string) ([]tukemodel
 		return append([]tukemodel.Message{message}, toolMessages...), nil
 	}
 	return append(toolMessages, message), nil
+}
+
+func marshalCanonicalJSON(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil || !needsCanonicalJSON(v) {
+		return raw, err
+	}
+	var normalized any
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return nil, err
+	}
+	return json.Marshal(normalized)
+}
+
+func needsCanonicalJSON(v any) bool {
+	switch value := v.(type) {
+	case nil, bool, string, float64:
+		return false
+	case map[string]any:
+		for _, item := range value {
+			if needsCanonicalJSON(item) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, item := range value {
+			if needsCanonicalJSON(item) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 func hasUnsupportedPartData(part *genai.Part) bool {

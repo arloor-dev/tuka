@@ -88,17 +88,14 @@ type TokenLimits struct {
 func (l TokenLimits) HasInputBudget() bool { return l.Input > 0 || l.Context > 0 }
 
 // InputBudget returns zero when the catalog does not establish an input limit.
-// An independent input limit doesn't need an output reservation.
-func (l TokenLimits) InputBudget(output int64) int64 {
-	if l.Output > 0 {
-		output = min(output, l.Output)
+// Compaction ratio reserves output headroom; configured max_output_tokens is
+// not subtracted from a shared context window.
+func (l TokenLimits) InputBudget() int64 {
+	if l.Context > 0 && l.Input > 0 {
+		return min(l.Context, l.Input)
 	}
 	if l.Context > 0 {
-		shared := max(0, l.Context-max(0, output))
-		if l.Input > 0 {
-			return min(shared, l.Input)
-		}
-		return shared
+		return l.Context
 	}
 	return max(0, l.Input)
 }
@@ -110,13 +107,11 @@ type ModelBudget struct {
 	Threshold int
 }
 
-func (l TokenLimits) Budget(output, override int64, omitOutput bool, ratio float64, fallback int) ModelBudget {
-	if omitOutput {
-		output = 0
-	} else if l.Output > 0 {
+func (l TokenLimits) Budget(output, override int64, ratio float64, fallback int) ModelBudget {
+	if l.Output > 0 {
 		output = min(output, l.Output)
 	}
-	input := l.InputBudget(output)
+	input := l.InputBudget()
 	if override > 0 {
 		if !l.HasInputBudget() {
 			input = override

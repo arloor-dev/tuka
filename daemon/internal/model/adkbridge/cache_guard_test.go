@@ -2,6 +2,7 @@ package adkbridge
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	tukemodel "github.com/arloor/tuka/daemon/internal/model"
+	"google.golang.org/adk/v2/memory"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
@@ -295,5 +297,106 @@ func TestBridgeCacheAnomaliesReachObserverAndProtectBaseline(t *testing.T) {
 	if logged := logs.String(); !strings.Contains(logged, "prompt_cache_anomaly") || strings.Contains(logged, secret) ||
 		strings.Contains(logged, "explicit-cache-key") || strings.Contains(fmt.Sprint(anomalies), secret) {
 		t.Fatal("expected cache warnings and diagnostics with no prompt text or raw key in logs")
+	}
+}
+
+func TestCanonicalToolJSONPreservesCachePrefixAcrossReload(t *testing.T) {
+	// Simulates ADK load_memory returning []memory.Entry structs in-memory during
+	// invocation 1, then SQLite reloading the same event as map[string]any on invocation 2.
+	inMemoryResp := &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				ID:   "call-1",
+				Name: "load_memory",
+				Response: map[string]any{
+					"memories": []memory.Entry{{
+						ID:        "notes/release.md",
+						Content:   genai.NewContentFromText("release guide", genai.RoleUser),
+						Author:    "tuka_general_agent",
+						Timestamp: time.Date(2026, 12, 11, 6, 28, 13, 0, time.UTC),
+						CustomMetadata: map[string]any{
+							"revision": "rev-1",
+							"path":     "notes/release.md",
+						},
+					}},
+				},
+			},
+		}},
+	}
+
+	persisted, err := json.Marshal(inMemoryResp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reloadedResp genai.Content
+	if err := json.Unmarshal(persisted, &reloadedResp); err != nil {
+		t.Fatal(err)
+	}
+
+	callContent := &genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{{
+			FunctionCall: &genai.FunctionCall{
+				ID:   "call-1",
+				Name: "load_memory",
+				Args: map[string]any{"query": "release"},
+			},
+		}},
+	}
+	firstReq := &adkmodel.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			SystemInstruction: genai.NewContentFromText("system", genai.RoleUser),
+		},
+		Contents: []*genai.Content{
+			genai.NewContentFromText("initial question", genai.RoleUser),
+			callContent,
+			inMemoryResp,
+		},
+	}
+	secondReq := &adkmodel.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			SystemInstruction: genai.NewContentFromText("system", genai.RoleUser),
+		},
+		Contents: []*genai.Content{
+			genai.NewContentFromText("initial question", genai.RoleUser),
+			callContent,
+			&reloadedResp,
+			genai.NewContentFromText("follow-up after reload", genai.RoleUser),
+		},
+	}
+
+	var anomalies []PromptCacheAnomaly
+	backend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventResponseStart},
+		{Type: tukemodel.EventUsage, Usage: &contracts.TokenUsage{InputTokens: 5000, CacheReadTokens: 4000}},
+		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	}}
+	bridge := &Bridge{
+		Backend:        backend,
+		DefaultModel:   "fixture-model",
+		OnCacheAnomaly: func(a PromptCacheAnomaly) { anomalies = append(anomalies, a) },
+	}
+	ctx := WithPromptCacheKey(t.Context(), "reload-cache-key")
+
+	for _, err := range bridge.GenerateContent(ctx, firstReq, false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstToolMsg := backend.request.Messages[3].Content
+
+	for _, err := range bridge.GenerateContent(ctx, secondReq, false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	secondToolMsg := backend.request.Messages[3].Content
+
+	if firstToolMsg != secondToolMsg {
+		t.Fatalf("tool response JSON drifted across SQLite reload:\nin-memory: %s\nreloaded:  %s", firstToolMsg, secondToolMsg)
+	}
+	if len(anomalies) != 0 {
+		t.Fatalf("expected no cache anomalies after SQLite reload, got %+v", anomalies)
 	}
 }

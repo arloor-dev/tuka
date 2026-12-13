@@ -168,7 +168,7 @@ func TestWorkerCompaction(t *testing.T) {
 			base.TokenThreshold = 90000
 			bridge := &adkbridge.Bridge{DefaultModel: "worker-test", CompactionRatio: 0.8, ResolveLimits: func(context.Context, string) tukemodel.TokenLimits { return tukemodel.TokenLimits{Context: 150} }}
 			ctx = opts.BindWorker(ctx, llmagent.Config{Model: bridge, GenerateContentConfig: &genai.GenerateContentConfig{MaxOutputTokens: 25}})
-			if base.TokenThreshold != 90000 || opts.Config.TokenThreshold != 100 {
+			if base.TokenThreshold != 90000 || opts.Config.TokenThreshold != 120 {
 				t.Fatal("worker threshold not isolated")
 			}
 			r, err := NewWithOptions(llmagent.Config{
@@ -223,7 +223,7 @@ func TestWorkerCompaction(t *testing.T) {
 			}
 			start, end := notifications[0], notifications[1]
 			if start.AttemptID == "" || start.AttemptID != end.AttemptID || start.Status != contracts.CompactionStatusCompacting ||
-				start.BudgetBefore != 128 || start.Threshold != 100 || start.EventCount != 2 {
+				start.BudgetBefore != 128 || start.Threshold != 120 || start.EventCount != 2 {
 				t.Fatalf("compaction notifications: %+v", notifications)
 			}
 			if tc.fail {
