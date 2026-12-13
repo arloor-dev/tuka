@@ -139,7 +139,7 @@ impl ParsedArgs {
         {
             return Err(CtlError::new(
                 "invalid_argument",
-                "已移除 --mode/--background/--activate，控制器自动路由并由宿主通过 TUKA_COMPUTER_ALLOW_FOCUS 控制焦点策略。",
+                "已移除 --mode/--background/--activate，控制器自动路由。",
             ));
         }
         let mut opts = ActionOptions::default();
@@ -203,10 +203,10 @@ ACTION FLAGS:
   --annotate / --grid                 Overlay @eN boxes or 100px coordinate grid
   --allow-sensitive                   Allow operating blocked system/password apps
 
-ROUTING & HOST FOCUS POLICY
+ROUTING
   Routing is automatic (no --mode flag). Plain clicks try L1 UIA press or L1.5 UIA hit-testing, then L2 background PostMessageW.
   Right/double clicks, scrolling, plain keys, and typing use L2 background messages.
-  Modifier key combos use temporary activation when permitted by host env TUKA_COMPUTER_ALLOW_FOCUS (default true).
+  Modifier key combos use temporary activation and restore previous focus afterward.
 
 WINDOW VISIBILITY
   Snapshot and screenshot are read-only and can target hidden, minimized, offscreen, or other-desktop windows.
@@ -555,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_rejects_removed_mode_flags_and_parses_host_allow_focus() {
+    fn cli_rejects_removed_mode_flags() {
         let parse = |args: &[&str]| {
             ParsedArgs::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
         };
@@ -571,10 +571,6 @@ mod tests {
                 "invalid_argument"
             );
         }
-        assert!(crate::models::parse_allow_focus(None));
-        assert!(crate::models::parse_allow_focus(Some("true")));
-        assert!(!crate::models::parse_allow_focus(Some("false")));
-        assert!(!crate::models::parse_allow_focus(Some("0")));
     }
 
     #[test]

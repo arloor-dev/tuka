@@ -170,6 +170,27 @@ public enum EventInjector {
         return nil
     }
 
+    /// Fallback for macOS 14+ cooperative activation, where NSRunningApplication.activate
+    /// from a background CLI helper may be silently ignored by the window server.
+    static func activateViaSystemEvents(pid: Int32) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = [
+            "-e",
+            "tell application \"System Events\" to set frontmost of first process whose unix id is \(pid) to true",
+        ]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do { try proc.run() } catch { return }
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+        while proc.isRunning && ProcessInfo.processInfo.systemUptime < deadline { usleep(10_000) }
+        if proc.isRunning {
+            proc.terminate()
+            usleep(20_000)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        }
+    }
+
 }
 
 extension EventInjector {

@@ -79,12 +79,6 @@ pub fn show(
             "show 需要 --window、--app、--title 或 --pid。",
         ));
     }
-    if !crate::models::host_allow_focus() {
-        return Err(CtlError::new(
-            "background_requires_activation",
-            "宿主策略禁止切换前台焦点。",
-        ));
-    }
 
     let (mut win, tray_focus) = match resolve_window(selector) {
         Ok(win) => (win, None),

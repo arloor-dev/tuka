@@ -440,7 +440,6 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if cfg.Tools.ComputerAgent {
 		app.computerCtl = computeragent.NewManager(computeragent.ManagerConfig{
 			ControlBin: cfg.Tools.Computer.ControlBin,
-			AllowFocus: cfg.Tools.Computer.AllowFocus,
 			Logger:     logger,
 		})
 		if bin, detectErr := app.computerCtl.ResolveBinary(); detectErr == nil {

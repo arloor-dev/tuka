@@ -180,23 +180,8 @@ impl WindowSelector {
     }
 }
 
-pub fn host_allow_focus() -> bool {
-    parse_allow_focus(std::env::var("TUKA_COMPUTER_ALLOW_FOCUS").ok().as_deref())
-}
-
-pub fn parse_allow_focus(raw: Option<&str>) -> bool {
-    let Some(val) = raw.map(|s| s.trim().to_ascii_lowercase()) else {
-        return true;
-    };
-    if val.is_empty() {
-        return true;
-    }
-    !matches!(val.as_str(), "0" | "false" | "no" | "off")
-}
-
 #[derive(Debug, Clone)]
 pub struct ActionOptions {
-    pub allow_focus: bool,
     pub restore_focus: bool,
     pub wait_ms: u64,
     pub screenshot_out: Option<String>,
@@ -208,7 +193,6 @@ pub struct ActionOptions {
 impl Default for ActionOptions {
     fn default() -> Self {
         Self {
-            allow_focus: host_allow_focus(),
             restore_focus: true,
             wait_ms: 150,
             screenshot_out: None,

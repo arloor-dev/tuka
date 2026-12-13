@@ -25,7 +25,7 @@ Call the `computer_agent` tool with a clear task description and completion crit
 
 ## Background-first automatic routing
 
-The native controller routes each action automatically (no `--mode` flags are exposed to the subagent); whether temporary foreground activation is permitted is controlled by host policy (`TUKA_COMPUTER_ALLOW_FOCUS`, default `true`):
+The native controller routes each action automatically (no `--mode` flags are exposed to the subagent):
 
 1. **L1 Semantic Background (`snapshot` + `@eN`)**: Uses Windows UI Automation (`Invoke` / `Toggle` / `Select` / `ExpandCollapse` / `SetValue`) or macOS `AXUIElement` even when the window is occluded.
 2. **L2 Window/Process Event**: Uses `PostMessageW` (Windows) or PID-routed `CGEvent` (macOS) for eligible clicks, scrolling, and background input when semantic controls cannot act.
@@ -46,10 +46,10 @@ Both `mac-ctl` and `win-ctl` return compact text for agents, with window IDs sho
 
 ## Spaces / Virtual Desktops and read-only tasks
 
-- On macOS, read hidden, minimized, offscreen and other-Space windows directly with `snapshot` / `screenshot` without `show` or switching Spaces.
+- On macOS, read hidden, minimized, offscreen and other-Space windows directly with `snapshot` / `screenshot`; use `show --app <name>` when a tray/menu-bar app has no open window or when an invisible window needs to be woken up.
 - On Windows, read occluded windows on the current desktop and `[other-desktop]` windows directly with `snapshot` / `screenshot` without switching desktops. A `[minimized]` window reports Win32 minimized bounds. If inspection returns empty or stub output, use `show` before retrying.
 - After `show_failed`, `window_other_space` or `window_other_desktop`, use the snapshot directly when it already contains nodes. Avoid repeated `show` calls.
 - Try both Chinese and English identifiers with `--query`: e.g. 香港 and URL/Header values such as `hongkong` or `account`. A Chinese-only `matched=0` is not evidence of absence.
-- macOS marks other-Space windows with `[other-space]` and reports `window_other_space` for blocked input. Its detection uses an offscreen window with normal bounds while the foreground window fills an active display. Windows uses `[other-desktop]` and `window_other_desktop` for windows on another virtual desktop. Occluded windows on the current Space or desktop remain on-screen.
-- macOS: Snapshot the explicit window before each write. Routing is automatic: AX first, then eligible PID clicks/scrolls (or direct foreground click if the target window is already focused), and temporary foreground activation last when permitted by host policy (`TUKA_COMPUTER_ALLOW_FOCUS`). Explicit right or double clicks can also use PID. Never substitute double for single. Verify ordinary AXPress and PID clicks via the resulting UI; do not replay uncertain actions. Hidden and minimized windows are not automatically restored.
+- macOS detects other-Space windows (both full-screen and regular Desktop Spaces) and marks them with `[other-space]`. Windows uses `[other-desktop]` and `window_other_desktop` for windows on another virtual desktop. Occluded windows on the current Space or desktop remain on-screen.
+- macOS: Snapshot the explicit window before using `@eN`. Routing is automatic: verified background AX and eligible PID scrolling first, falling back to foreground activation (including recovering hidden, minimized, or other-Space windows) when needed. Within a subagent run, focus stays on the target window across steps (keeping popovers/menus open) and is automatically restored to the user's previous foreground app when the run ends. Verify results via UI state.
 - Windows only: use `show --window <WID> --no-restore-focus` if necessary and return `previousPid` via `restore-focus --pid` (`win_show` / `win_restore_focus`).

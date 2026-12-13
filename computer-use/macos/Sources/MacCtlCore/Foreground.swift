@@ -10,11 +10,20 @@ extension BackgroundTarget {
         return CGPoint(x: b.x + point.x, y: b.y + point.y)
     }
 
+    func liveAbsolute(_ point: CGPoint) throws -> CGPoint {
+        let live = try checkForeground()
+        let b = live.bounds
+        guard point.x >= 0, point.x < b.w, point.y >= 0, point.y < b.h else {
+            throw MacCtlError("invalid_argument", "坐标必须在目标窗口内。")
+        }
+        return CGPoint(x: b.x + point.x, y: b.y + point.y)
+    }
+
     func checkPoint(_ point: CGPoint) throws {
-        try checkForeground()
+        let live = try checkForeground()
         // Reject if another on-screen window covers this exact screen point.
         let covering = EventInjector.coveringWindows(
-            target: window,
+            target: live,
             onScreenWindows: WindowManager.listWindows(includeOffScreen: false)
         )
         if covering.contains(where: { w in
@@ -95,23 +104,30 @@ extension BackgroundTarget {
 extension Engine {
     static func foreground(_ target: BackgroundTarget, action: String, options: ActionOptions,
                            perform: () async throws -> Void) async throws -> ActionResult {
-        guard BackgroundPolicy.canActivate(isTargetFocused: target.isAlreadyFocused, allowFocus: options.allowFocus, axOnly: target.axOnly) else {
-            throw BackgroundPolicy.denied
-        }
         var changed = false
         let restored: Bool
+        let previousPid: Int32?
         do {
             try await target.activate(changed: &changed)
             try await perform()
             try await Task.sleep(nanoseconds: 80_000_000)
-            restored = changed && target.restore()
+            if options.restoreFocus {
+                restored = changed && target.restore()
+                previousPid = (changed && !restored && target.front != target.window.pid) ? target.front : nil
+            } else {
+                restored = false
+                previousPid = (changed && target.front != target.window.pid) ? target.front : nil
+            }
         } catch {
             if changed { _ = target.restore() }
             throw error
         }
         let shot = try await postActionWaitAndCapture(window: target.window, options: options)
+        let detail = options.restoreFocus
+            ? "dispatched; verify effect; focus restored=\(restored)"
+            : "dispatched; verify effect"
         return ActionResult(ok: true, action: action, mode: .activated, window: target.window,
-                            detail: "dispatched; verify effect; focus restored=\(restored)", restoredFocus: restored, screenshotPath: shot)
+                            detail: detail, restoredFocus: restored, screenshotPath: shot, previousPid: previousPid)
     }
 
     public static func keyboard(selector: WindowSelector, value: String, key: Bool, options: ActionOptions) async throws -> ActionResult {

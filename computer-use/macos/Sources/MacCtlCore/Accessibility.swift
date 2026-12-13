@@ -300,22 +300,13 @@ public enum Accessibility {
     }
 
     // nil means no write was attempted; errors after AXPress must never trigger a second click.
-    static func clickIfSupported(element: AXUIElement, target: BackgroundTarget, allowUnverifiedPress: Bool = false) async throws -> String? {
+    static func clickIfSupported(element: AXUIElement, target: BackgroundTarget) async throws -> String? {
         do {
             try await performVerifiedClick(element: element, target: target)
             return "AX state verified"
         } catch let error as MacCtlError where error == BackgroundPolicy.unsupported {
-            // Fall through to unverified AXPress only when foreground click is disallowed.
+            return nil
         }
-        let role = stringAttr(element, kAXRoleAttribute) ?? ""
-        if allowUnverifiedPress && role == kAXButtonRole && !target.axOnly && actionNames(element).contains(kAXPressAction) {
-            try target.check()
-            guard AXUIElementPerformAction(element, kAXPressAction as CFString) == .success else {
-                throw BackgroundPolicy.unknown
-            }
-            return "AXPress dispatched; verify effect"
-        }
-        return nil
     }
 
     private static func performVerifiedClick(element: AXUIElement, target: BackgroundTarget) async throws {
@@ -419,6 +410,29 @@ public enum Accessibility {
         throw BackgroundPolicy.unknown
     }
 
+    static func pressShowStatusItem(pid: Int32) {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), "AXExtrasMenuBar" as CFString, &value) == .success,
+              let value else { return }
+        let bar = value as! AXUIElement
+        for item in childElements(bar) {
+            guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { continue }
+            usleep(40_000)
+            func reveal(_ node: AXUIElement, depth: Int) -> Bool {
+                guard depth < 5 else { return false }
+                let title = (stringAttr(node, kAXTitleAttribute) ?? "").lowercased()
+                if !["quit", "exit", "退出", "关闭"].contains(where: title.contains),
+                   ["show", "open", "显示", "打开"].contains(where: title.contains),
+                   boolAttr(node, kAXEnabledAttribute) != false,
+                   AXUIElementPerformAction(node, kAXPressAction as CFString) == .success { return true }
+                return childElements(node).contains { reveal($0, depth: depth + 1) }
+            }
+            if reveal(item, depth: 0) { return }
+            // Dismiss an unrecognized menu without sending Escape to the user's foreground app.
+            for child in childElements(item) { _ = AXUIElementPerformAction(child, "AXCancel" as CFString) }
+        }
+    }
+
     public static func findAXWindow(appEl: AXUIElement, target: WindowInfo, requireMatchingFrame: Bool = false) -> AXUIElement? {
         var value: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &value)
@@ -427,7 +441,7 @@ public enum Accessibility {
         }
         // AXWindows may be empty across Spaces, while the focused window
         // belongs to a different panel. Accept only the exact main window.
-        if target.isOtherSpace {
+        if target.isOtherSpace || !target.isOnScreen {
             var main: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &main) == .success,
                let main, CFGetTypeID(main) == AXUIElementGetTypeID() {

@@ -93,9 +93,9 @@ import Testing
 
     let listResp = await McpServer.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
     let tools = (listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
-    #expect(tools?.count == 9)
+    #expect(tools?.count == 11)
     for name in ["mac_show", "mac_restore_focus"] {
-        #expect(tools?.contains { $0["name"] as? String == name } == false)
+        #expect(tools?.contains { $0["name"] as? String == name } == true)
     }
 
     let docResp = await McpServer.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mac_doctor","arguments":{}}}"#)
@@ -326,7 +326,7 @@ import Testing
     #expect(formatted.contains("ad-hoc"))
 }
 
-@Test func modeFlagsRejectedAndHostFocusPolicyParsed() throws {
+@Test func modeFlagsRejected() throws {
     for args in [
         ["--mode", "auto"],
         ["--mode=background"],
@@ -340,15 +340,6 @@ import Testing
         #expect(throws: MacCtlError.self) { try BackgroundPolicy.validate(args) }
     }
     try BackgroundPolicy.validate(["--window", "1", "--right"])
-    #expect(BackgroundPolicy.hostAllowFocus(env: [:]))
-    #expect(BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "true"]))
-    #expect(BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "1"]))
-    #expect(!BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "false"]))
-    #expect(!BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "0"]))
-    #expect(!BackgroundPolicy.hostAllowFocus(env: ["TUKA_COMPUTER_ALLOW_FOCUS": "off"]))
-    #expect(!BackgroundPolicy.approved("test", action: "click", grants: ""))
-    #expect(!BackgroundPolicy.approved("test", action: "key", grants: "test:key"))
-    #expect(BackgroundPolicy.approved("test", action: "fill", grants: "test:fill,test:click"))
 }
 
 @Test func windowExclusionFiltersCursorNoiseAndOffscreenChromeStrips() {
@@ -435,7 +426,7 @@ import Testing
 }
 
 @Test func mcpStrictPolicyPrecedesAnyWindowInteraction() async {
-    for fields in [#""mode":"auto""#, #""mode":"background""#, #""mode":"activate""#, #""activate":true"#, #""background":true"#, #""restoreFocus":false"#, #""allowSensitive":true"#] {
+    for fields in [#""mode":"auto""#, #""mode":"background""#, #""mode":"activate""#, #""activate":true"#, #""background":true"#, #""allowSensitive":true"#] {
         let request = #"{"id":1,"method":"tools/call","params":{"name":"mac_click","arguments":{\#(fields)}}}"#
         let result = await McpServer.handleLine(request)?["result"] as? [String: Any]
         let content = result?["content"] as? [[String: Any]]

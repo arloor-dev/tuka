@@ -6,7 +6,7 @@ import CoreFoundation
 public enum McpServer {
     public static let instructions = """
     Background first with automatic routing. Read snapshot/screenshot directly across Spaces. Use the latest windowId and snapshot.
-    Routing prefers AX, then eligible PID clicks and scrolling, with temporary activation last when permitted by host policy (TUKA_COMPUTER_ALLOW_FOCUS). Never retry uncertain results. Check visible rows after scroll.
+    Routing prefers verified background AX and eligible PID scrolling, falling back to temporary foreground activation (with visibility recovery and focus restoration) when needed. Verify effects after each action.
     """
 
     public static func runStdioLoop() async {
@@ -87,7 +87,9 @@ public enum McpServer {
         }
 
         func writeProperties(_ extra: [String: Any]) -> [String: Any] {
-            merge(extra).filter { $0.key != "app" && $0.key != "title" }
+            var merged = merge(extra).filter { $0.key != "app" && $0.key != "title" }
+            merged["restoreFocus"] = ["type": "boolean", "default": true, "description": "Whether to return focus to the previous foreground app after foreground activation."]
+            return merged
         }
 
         return [
@@ -137,14 +139,39 @@ public enum McpServer {
                 ],
             ],
             [
-                "name": "mac_key", "description": "Send key chord in a verified window (uses foreground when permitted by host policy).",
+                "name": "mac_key", "description": "Send key chord in a verified window.",
                 "inputSchema": ["type": "object", "required": ["windowId", "key"],
                     "properties": writeProperties(["key": ["type": "string"]])],
             ],
             [
-                "name": "mac_type", "description": "Type text in a verified window (uses foreground when permitted by host policy).",
+                "name": "mac_type", "description": "Type text in a verified window.",
                 "inputSchema": ["type": "object", "required": ["windowId", "text"],
                     "properties": writeProperties(["text": ["type": "string"]])],
+            ],
+            [
+                "name": "mac_show",
+                "description": "Reveal a hidden, minimized, offscreen, other-Space, or tray/windowless application window. Pass restoreFocus=false to keep focus for multi-step operations and call mac_restore_focus with previousPid afterward.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "windowId": ["type": "integer", "description": "Explicit CGWindowID."],
+                        "app": ["type": "string", "description": "Application name or bundle ID substring."],
+                        "title": ["type": "string", "description": "Window title substring."],
+                        "pid": ["type": "integer", "description": "Target process PID."],
+                        "restoreFocus": ["type": "boolean", "default": true, "description": "Whether to return focus to the previous foreground app immediately."],
+                    ],
+                ],
+            ],
+            [
+                "name": "mac_restore_focus",
+                "description": "Return foreground focus to a previously recorded process PID.",
+                "inputSchema": [
+                    "type": "object",
+                    "required": ["pid"],
+                    "properties": [
+                        "pid": ["type": "integer", "minimum": 1, "description": "Previous foreground process PID."],
+                    ],
+                ],
             ],
             [
                 "name": "mac_click",
@@ -162,7 +189,7 @@ public enum McpServer {
             ],
             [
                 "name": "mac_fill",
-                "description": "Fill text into an @eN input field via AXSetValue first, then temporary activation if necessary and permitted by host policy.",
+                "description": "Fill text into an @eN input field via AXSetValue first, then temporary activation if necessary.",
                 "inputSchema": [
                     "type": "object",
                     "required": ["windowId", "ref", "text"],
@@ -193,12 +220,16 @@ public enum McpServer {
     private static func dispatchTool(id: Any, name: String, args: [String: Any], paused: Bool) async -> [String: Any] {
         do {
             if paused && ["mac_click", "mac_scroll", "mac_fill", "mac_key", "mac_type"].contains(name) { throw BackgroundPolicy.changed }
-            if ["mac_show", "mac_restore_focus"].contains(name) ||
-                args.keys.contains(where: { ["mode", "restorefocus", "activate", "background", "allowsensitive"].contains($0.lowercased()) }) {
+            if args.keys.contains(where: { ["mode", "activate", "background", "allowsensitive"].contains($0.lowercased()) }) {
                 throw BackgroundPolicy.denied
             }
             if let value = args["windowId"], !(value is UInt32) || CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() {
                 throw MacCtlError("invalid_argument", "Invalid windowId")
+            }
+            if let value = args["restoreFocus"] {
+                guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                    throw MacCtlError("invalid_argument", "Invalid restoreFocus")
+                }
             }
             if ["mac_click", "mac_fill", "mac_scroll", "mac_key", "mac_type"].contains(name) {
                 for key in ["rx", "ry", "rightButton", "doubleClick"] {
@@ -211,7 +242,7 @@ public enum McpServer {
                 let actionKeys: Set<String> = name == "mac_scroll" ? ["rx", "ry", "direction", "amount"] :
                     (name == "mac_fill" ? ["ref", "text"] : name == "mac_click" ? ["ref", "rx", "ry", "rightButton", "doubleClick"] :
                      [name == "mac_key" ? "key" : "text"])
-                guard Set(args.keys).isSubset(of: actionKeys.union(["windowId", "pid"])) else {
+                guard Set(args.keys).isSubset(of: actionKeys.union(["windowId", "pid", "restoreFocus"])) else {
                     throw MacCtlError("invalid_argument", "Unsupported action option")
                 }
             }
@@ -222,9 +253,29 @@ public enum McpServer {
                 pid: (args["pid"] as? NSNumber)?.int32Value
             )
             let allowSensitive = false
-            let opts = ActionOptions(allowFocus: BackgroundPolicy.hostAllowFocus())
+            let restoreFocus = (args["restoreFocus"] as? Bool) ?? true
+            let opts = ActionOptions(restoreFocus: restoreFocus)
 
             switch name {
+            case "mac_show":
+                let res = try await Engine.show(
+                    selector: selector,
+                    restoreFocus: restoreFocus,
+                    allowSensitive: allowSensitive
+                )
+                return toolTextResult(id: id, text: OutputFormatter.formatAction(res))
+
+            case "mac_restore_focus":
+                guard let raw = args["pid"],
+                      let num = raw as? NSNumber,
+                      CFGetTypeID(num) != CFBooleanGetTypeID(),
+                      num.doubleValue.rounded() == num.doubleValue,
+                      num.int64Value > 0, num.int64Value <= Int64(Int32.max) else {
+                    throw MacCtlError("invalid_argument", "Invalid pid")
+                }
+                let res = try await Engine.restoreFocus(pid: Int32(num.int64Value))
+                return toolTextResult(id: id, text: res)
+
             case "mac_doctor":
                 let res = Engine.doctor()
                 return toolTextResult(id: id, text: OutputFormatter.formatDoctor(res))

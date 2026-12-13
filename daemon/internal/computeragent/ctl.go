@@ -29,38 +29,12 @@ const (
 	maxCLITimeout     = 180 * time.Second
 	maxCLIOutputBytes = 64 << 10
 	maxCLIArgs        = 64
-	allowFocusEnv     = "TUKA_COMPUTER_ALLOW_FOCUS"
 )
-
-type allowFocusContextKey struct{}
-
-func withAllowFocus(ctx context.Context, allow bool) context.Context {
-	return context.WithValue(ctx, allowFocusContextKey{}, allow)
-}
-
-func allowFocusFromContext(ctx context.Context) (bool, bool) {
-	v, ok := ctx.Value(allowFocusContextKey{}).(bool)
-	return v, ok
-}
-
-// ParseAllowFocus parses the host TUKA_COMPUTER_ALLOW_FOCUS flag (default true).
-func ParseAllowFocus(raw string) bool {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "0", "false", "no", "off":
-		return false
-	default:
-		return true
-	}
-}
 
 // ManagerConfig configures native computer-use binary discovery and execution.
 type ManagerConfig struct {
 	// ControlBin overrides auto-discovery for win-ctl.exe / mac-ctl when non-empty.
 	ControlBin string
-	// AllowFocus controls whether the native controller may switch focus to a
-	// non-frontmost window when background paths are unavailable. Defaults to
-	// TUKA_COMPUTER_ALLOW_FOCUS (true when unset).
-	AllowFocus *bool
 	Logger     *slog.Logger
 
 	// Test hooks (nil in production).
@@ -170,13 +144,6 @@ func (m *Manager) startOverlay(ctx context.Context, bin string) (overlayHandle, 
 // Platform returns the configured target operating system ("windows", "darwin", ...).
 func (m *Manager) Platform() string {
 	return m.cfg.goos
-}
-
-func (m *Manager) allowFocus() bool {
-	if m != nil && m.cfg.AllowFocus != nil {
-		return *m.cfg.AllowFocus
-	}
-	return ParseAllowFocus(os.Getenv(allowFocusEnv))
 }
 
 func (m *Manager) binaryName() (string, error) {
@@ -329,7 +296,7 @@ func strictMacCommand(args []string) (bool, error) {
 	write := false
 	switch args[0] {
 	case "windows", "list-windows", "snapshot", "screenshot", "capture", "doctor":
-	case "click", "fill", "scroll", "key", "type":
+	case "click", "fill", "scroll", "key", "type", "show", "restore-focus":
 		write = true
 	default:
 		return false, denied
@@ -341,6 +308,10 @@ func strictMacCommand(args []string) (bool, error) {
 		switch arg {
 		case "--right", "--double":
 			if args[0] != "click" {
+				return false, denied
+			}
+		case "--no-restore-focus":
+			if !write || args[0] == "restore-focus" {
 				return false, denied
 			}
 		case "--window", "-w", "--pid", "--app", "-a", "--title", "-t", "--out", "-o", "--query", "-q", "--max-nodes", "--max-depth", "--on-screen", "--interactive", "--no-text", "--diff", "--bounds", "--with-bounds", "--grid", "--annotate", "--retina", "--wait", "--wait-ms", "--screenshot", "--direction", "--amount":
@@ -382,7 +353,6 @@ func (m *Manager) executeCLI(
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmdCtx = withAllowFocus(cmdCtx, m.allowFocus())
 
 	if write {
 		cap, probeErr := m.cfg.runCLICommandFn(cmdCtx, bin, []string{"capabilities"})
@@ -526,7 +496,7 @@ func validateSubagentCLIArgs(args []string) ([]string, error) {
 			return nil, &tools.ToolError{
 				Code:      tools.ErrorPermissionDenied,
 				Operation: "computer_ctl",
-				Detail:    "mode flags (--mode/--background/--activate) are not exposed; routing is automatic and focus policy is host-controlled",
+				Detail:    "mode flags (--mode/--background/--activate) are not exposed; routing is automatic",
 			}
 		}
 	}
@@ -626,28 +596,15 @@ func defaultRunCLICommand(ctx context.Context, bin string, args []string) (cliEx
 	cmd := exec.CommandContext(ctx, bin, args...)
 	configureCLICommand(cmd)
 	addr := overlayAddrFromContext(ctx)
-	allowFocus, hasAllowFocus := allowFocusFromContext(ctx)
-	if addr != "" || hasAllowFocus {
-		env := make([]string, 0, len(os.Environ())+2)
+	if addr != "" {
+		env := make([]string, 0, len(os.Environ())+1)
 		for _, entry := range os.Environ() {
-			if hasAllowFocus && strings.HasPrefix(entry, allowFocusEnv+"=") {
-				continue
-			}
-			if addr != "" && strings.HasPrefix(entry, overlayAddrEnv+"=") {
+			if strings.HasPrefix(entry, overlayAddrEnv+"=") {
 				continue
 			}
 			env = append(env, entry)
 		}
-		if hasAllowFocus {
-			if allowFocus {
-				env = append(env, allowFocusEnv+"=true")
-			} else {
-				env = append(env, allowFocusEnv+"=false")
-			}
-		}
-		if addr != "" {
-			env = append(env, overlayAddrEnv+"="+addr)
-		}
+		env = append(env, overlayAddrEnv+"="+addr)
 		cmd.Env = env
 	}
 	stdout := &boundedBuffer{limit: maxCLIOutputBytes}

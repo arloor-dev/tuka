@@ -77,9 +77,9 @@ $tukad = Join-Path $env:LOCALAPPDATA 'Programs/Tuka/tukad.exe'
 
 [macOS 控制器架构](background-automation.md) 说明实际路由与历史实验的差异。
 
-macOS 自动路由：每次写前指定 `--window` 重新 `snapshot`，子代理侧不暴露 `--mode` 参数。单击优先 `@eN` 或坐标匹配的 AX 控件（含普通按钮）；无 AX 路径时若目标窗口已在前台直接点击，否则尝试一次 PID 单击；必要时按宿主策略临时激活（可能切 Space，尽力恢复焦点）。明确请求的双击、右键和无原生滚动条的滚动可走 PID。禁止用双击替代单击。`pid_event`、无状态 `AXPress` 仅表示派发，须回读结果；效果不明禁止重发。隐藏、最小化不自动恢复。
+macOS 自动路由：使用 `@eN` 前先指定 `--window` 执行最新 `snapshot`，子代理侧自动选路无需传 `--mode`。写入优先走可验证后台 AX（状态控件、行选择、可写输入框、原生滚动条）与可见/跨 Space 后台滚动；其余点击、键盘输入及隐藏/最小化/离屏窗口自动恢复可见并临时切前台执行。对于仅驻留菜单栏/托盘的无窗应用，支持 `show --app <名>` 通过状态栏项、`kAEReopenApplication` 和 `openApplication` 唤出主窗口。在一次 `computer_agent` 子代理任务期间，daemon 会自动保持目标窗口前台（防止弹出菜单失焦关闭或跨 Space 来回闪烁），任务结束或中断时自动调用 `restore-focus` 归还用户原前台应用。`pid_event`、无状态 `AXPress` 仅表示派发，需通过回读业务结果确认效果。
 
-宿主环境 `TUKA_COMPUTER_ALLOW_FOCUS` 控制是否允许切换前台焦点（默认 `true`；设为 `false` / `0` 时禁止把非前台窗口切到前台，目标窗口已在前台时不受影响）。`TUKA_MAC_AX_GRANTS` 是逗号分隔的精确 `bundleID:action` 列表（`click`、`fill`、`scroll`），未设置时普通应用默认开放；显式设置（包括空串）则仅允许匹配的后台 AX 操作，禁用 PID 和前台，空串只读。旧 helper 未返回 `background-first-v5` 时 daemon 只允许读取。每次写入前校验窗口 ID、进程启动时间、几何、前台及 Space；监测不保证发现采样间的短暂变化。应用仍可能自行激活。`background_effect_unverified` 或 `background_isolation_changed` 后停止写入。虚拟副屏仅为测试原型，不在运行时创建。
+旧 helper 未返回 `background-first-v5` 时 daemon 只允许读取。每次写入前校验窗口 ID、进程启动时间、几何、前台及 Space；`background_effect_unverified` 或 `background_isolation_changed` 后停止写入。虚拟副屏仅为测试原型，不在运行时创建。
 
 Windows 同样零 mode 自动路由，保留 UIA、PostMessageW、宿主许可下的短时激活及焦点恢复和操作提示层。两平台均可取消当前运行。
 

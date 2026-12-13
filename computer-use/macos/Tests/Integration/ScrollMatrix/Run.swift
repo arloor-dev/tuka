@@ -37,7 +37,6 @@ private func offset(_ file: URL) async throws -> (Double, Double) {
         let bounds = CGDisplayBounds(d)
         let proc = Process()
         var env = ProcessInfo.processInfo.environment
-        env.removeValue(forKey: "TUKA_MAC_AX_GRANTS")
         env["CLICK_MATRIX"] = clicking ? "1" : "0"
         env["STATE"] = state.path
         env["DISPLAY_ID"] = String(d)
@@ -142,7 +141,7 @@ private func offset(_ file: URL) async throws -> (Double, Double) {
                     status = try await Engine.click(selector: sel, ref: node.ref).detail
                 } else { status = "no switch ref" }
             } else if route != "PID" {
-                do { status = try await Engine.scroll(selector: sel, rx: x, ry: y, input: input).detail }
+                do { status = try await Engine.scrollAXOnly(selector: sel, rx: x, ry: y, input: input).detail }
                 catch let e as MacCtlError {
                     if e.code != "background_action_unsupported" {
                         rows.append(["status": e.code, "nodes": snap.nodeCount, "before": before.0])

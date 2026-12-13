@@ -26,7 +26,7 @@ func TestRestoreFocusArgsAndCrossSpacePrompt(t *testing.T) {
 			t.Fatalf("must reject %s", flag)
 		}
 	}
-	for _, required := range []string{"禁止连打 show", "直接读树", "[other-desktop]", "window_other_desktop", "show --window <WID> --no-restore-focus", "previousPid", "restore-focus --pid", "自动归还"} {
+	for _, required := range []string{"直接读树", "[other-desktop]", "window_other_desktop", "show --window <WID> --no-restore-focus", "previousPid", "restore-focus --pid"} {
 		if !strings.Contains(computerSubagentInstruction, required) || strings.Contains(macInstruction, required) {
 			t.Errorf("expected Windows-only instruction %q", required)
 		}
@@ -35,19 +35,19 @@ func TestRestoreFocusArgsAndCrossSpacePrompt(t *testing.T) {
 
 func TestPlatformPromptContracts(t *testing.T) {
 	for _, prompt := range []string{macInstruction, computerSubagentInstruction} {
-		for _, required := range []string{"只读任务优先直接 snapshot / screenshot", "hongkong", "account", "--diff", "crop_screenshot", "--retina", "不泄露凭据"} {
+		for _, required := range []string{"只读任务优先直接 snapshot / screenshot", "hongkong", "account", "--diff", "crop_screenshot", "--retina", "保护凭据", "自动归还"} {
 			if !strings.Contains(prompt, required) {
 				t.Errorf("missing shared instruction %q", required)
 			}
 		}
 	}
-	for _, required := range []string{"[other-space]", "禁止 show / restore-focus", "使用 @eN 前需有最新 snapshot", "隔离变化"} {
+	for _, required := range []string{"[other-space]", "自动恢复窗口或临时切前台", "show --app", "使用 @eN 前先执行最新 snapshot", "隔离变化"} {
 		if !strings.Contains(macInstruction, required) || strings.Contains(computerSubagentInstruction, required) {
 			t.Errorf("expected macOS-only instruction %q", required)
 		}
 	}
 	for _, prompt := range []string{macInstruction, computerSubagentInstruction} {
-		for _, forbidden := range []string{"--mode background", "--mode activate", "--mode auto", "绝不抢焦点", "严禁激活", "只读不写"} {
+		for _, forbidden := range []string{"--mode background", "--mode activate", "--mode auto", "绝不抢焦点", "严禁激活", "只读不写", "不恢复窗口", "禁止"} {
 			if strings.Contains(prompt, forbidden) {
 				t.Errorf("prompt must not contain %q", forbidden)
 			}
@@ -85,6 +85,9 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			mgr := NewManager(ManagerConfig{goos: platform, ControlBin: bin, runCLICommandFn: func(cmdCtx context.Context, gotBin string, args []string) (cliExecResult, error) {
 				if gotBin != bin {
 					t.Errorf("controller path = %q, want %q", gotBin, bin)
+				}
+				if args[0] == "capabilities" {
+					return cliExecResult{Stdout: "background-first-v5"}, nil
 				}
 				if args[0] == "restore-focus" {
 					if len(args) != 3 || args[1] != "--pid" {
@@ -148,12 +151,6 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			case "multiple", "cancelled", "timeout":
 				commands = append(commands, []any{"click", "--window", "7", "10", "10", "--no-restore-focus"})
 			}
-			if !windows {
-				// Even misleading previousPid output must never start a focus lease.
-				for i := range commands {
-					commands[i] = []any{"snapshot", "--window", "7"}
-				}
-			}
 			m := &scriptedModel{}
 			for _, args := range commands {
 				m.responses = append(m.responses, &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
@@ -199,7 +196,7 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 					t.Errorf("unexpected run status: partial=%v stop_reason=%q, want stop_reason=%q", out.Partial, out.StopReason, wantStopReason)
 				}
 			}
-			if windows && name == "cleanup_failed" {
+			if name == "cleanup_failed" {
 				want := "焦点自动归还失败；请执行 " + cliName + " restore-focus --pid 42。"
 				if !strings.Contains(out.Summary, want) {
 					t.Errorf("summary = %q, want it to contain %q", out.Summary, want)
@@ -222,9 +219,6 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 				want = []string{"42", "42"}
 			}
 			if name == "snapshot_text" || name == "forged_title" {
-				want = nil
-			}
-			if !windows {
 				want = nil
 			}
 			if !reflect.DeepEqual(restored, want) {
@@ -269,7 +263,7 @@ func TestParseActionPreviousPIDRequiresTrailingMetadata(t *testing.T) {
 
 func TestMacPromptVerifiesClicksWithoutModes(t *testing.T) {
 	for _, required := range []string{"click @eN", "click x y", "AXPress", "pid_event",
-		"禁止用双击替代单击", "cannotComplete", "禁止盲目重试", "宿主策略"} {
+		"按需单选", "cannotComplete", "只读核对", "自动恢复窗口或临时切前台"} {
 		if !strings.Contains(macInstruction, required) {
 			t.Errorf("missing macOS click guidance %q", required)
 		}
@@ -289,10 +283,10 @@ func TestStrictMacCommands(t *testing.T) {
 		t.Fatal("overlay enabled")
 	}
 	for _, args := range [][]string{
-		{"mac-ctl", "show"},
-		{"restore-focus"},
+		{"mac-ctl", "overlay"},
+		{"snapshot", "--window", "1", "--no-restore-focus"},
+		{"restore-focus", "--pid", "42", "--no-restore-focus"},
 		{"key", "--allow-sensitive"},
-		{"type", "--no-restore-focus"},
 		{"click", "--activate"},
 		{"click", "--background"},
 		{"click", "--mode", "auto"},
@@ -316,11 +310,28 @@ func TestStrictMacCommands(t *testing.T) {
 	}
 }
 
-func TestSubagentZeroModesAndHostFocusPolicy(t *testing.T) {
-	for _, args := range [][]string{{"key", "--window", "1", "cmd+a"}, {"type", "--window", "1", "text"}, {"scroll", "--window", "1", "10", "20", "--direction", "down"}, {"click", "--window", "1", "--right", "10", "20"}} {
+func TestSubagentZeroModes(t *testing.T) {
+	for _, args := range [][]string{
+		{"key", "--window", "1", "cmd+a"},
+		{"type", "--window", "1", "text"},
+		{"scroll", "--window", "1", "10", "20", "--direction", "down"},
+		{"click", "--window", "1", "--right", "10", "20"},
+		{"click", "--no-restore-focus", "--window", "1", "10", "20"},
+		{"show", "--app", "Tuka", "--no-restore-focus"},
+		{"restore-focus", "--pid", "42"},
+	} {
 		if write, err := strictMacCommand(args); !write || err != nil {
 			t.Errorf("%v: %v", args, err)
 		}
+	}
+	if got := withMacFocusLeaseArg([]string{"click", "--window", "407", "459", "465"}); !reflect.DeepEqual(got, []string{"click", "--no-restore-focus", "--window", "407", "459", "465"}) {
+		t.Errorf("withMacFocusLeaseArg(click) = %v", got)
+	}
+	if got := withMacFocusLeaseArg([]string{"snapshot", "--window", "407"}); !reflect.DeepEqual(got, []string{"snapshot", "--window", "407"}) {
+		t.Errorf("withMacFocusLeaseArg(snapshot) = %v", got)
+	}
+	if got := withMacFocusLeaseArg([]string{"restore-focus", "--pid", "42"}); !reflect.DeepEqual(got, []string{"restore-focus", "--pid", "42"}) {
+		t.Errorf("withMacFocusLeaseArg(restore-focus) = %v", got)
 	}
 	for _, args := range [][]string{
 		{"click", "--window", "1", "@e1", "--mode", "auto"},
@@ -332,14 +343,9 @@ func TestSubagentZeroModesAndHostFocusPolicy(t *testing.T) {
 			t.Errorf("validateSubagentCLIArgs must reject mode flags: %v", args)
 		}
 	}
-	allowFalse := false
-	var sawAllowFocus bool
-	var sawValue bool
 	m := NewManager(ManagerConfig{
-		goos:       "darwin",
-		AllowFocus: &allowFalse,
-		runCLICommandFn: func(ctx context.Context, _ string, args []string) (cliExecResult, error) {
-			sawValue, sawAllowFocus = allowFocusFromContext(ctx)
+		goos: "darwin",
+		runCLICommandFn: func(_ context.Context, _ string, args []string) (cliExecResult, error) {
 			if args[0] == "capabilities" {
 				return cliExecResult{Stdout: "background-first-v5"}, nil
 			}
@@ -348,8 +354,5 @@ func TestSubagentZeroModesAndHostFocusPolicy(t *testing.T) {
 	})
 	if _, err := m.executeCLI(context.Background(), "mac-ctl", SubagentCLIInput{Args: []string{"click", "--window", "1", "@e1"}}, "", 1); err != nil {
 		t.Fatalf("executeCLI: %v", err)
-	}
-	if !sawAllowFocus || sawValue {
-		t.Fatalf("allowFocusFromContext = (%v, %v), want (false, true)", sawValue, sawAllowFocus)
 	}
 }

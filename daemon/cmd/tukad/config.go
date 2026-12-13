@@ -364,7 +364,6 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			ComputerAgent: !headless,
 			Computer: harness.ComputerToolsConfig{
 				ControlBin: getenv("TUKA_COMPUTER_CTL_BIN"),
-				AllowFocus: parseOptionalBool(getenv("TUKA_COMPUTER_ALLOW_FOCUS")),
 			},
 			SkillsDir: builtinSkillsDir,
 		},
@@ -421,17 +420,4 @@ func positiveOrDefault32(v, fallback int32) int32 {
 		return v
 	}
 	return fallback
-}
-
-func parseOptionalBool(raw string) *bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
-	v := true
-	switch strings.ToLower(trimmed) {
-	case "0", "false", "no", "off":
-		v = false
-	}
-	return &v
 }

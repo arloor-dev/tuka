@@ -18,9 +18,6 @@ private struct Invocation {
         process.arguments = args
         process.standardOutput = log
         process.standardError = log
-        var env = ProcessInfo.processInfo.environment
-        env["TUKA_MAC_AX_GRANTS"] = "dev.arloor.strict-fixture:click,dev.arloor.strict-fixture:fill,dev.arloor.strict-fixture:scroll"
-        process.environment = env
         began = uptime()
         try process.run()
     }

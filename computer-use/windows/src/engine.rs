@@ -153,16 +153,6 @@ pub fn require_visible(win: &WindowInfo) -> CtlResult<()> {
     Ok(())
 }
 
-fn ensure_focus_allowed(win: &WindowInfo, opts: &ActionOptions) -> CtlResult<()> {
-    if opts.allow_focus || win.is_frontmost {
-        return Ok(());
-    }
-    Err(CtlError::new(
-        "background_requires_activation",
-        "宿主策略禁止切换前台焦点。",
-    ))
-}
-
 fn prepare_input(
     selector: &WindowSelector,
     opts: &ActionOptions,
@@ -367,7 +357,6 @@ pub fn key(
 
     // Modifier combos typically rely on GetKeyState and need real keyboard input.
     if ks.has_modifiers() {
-        ensure_focus_allowed(&win, opts)?;
         return activated_action(win, "key", detail, opts, focus, |_| {
             event_injector::send_key_hid(&ks)
         });

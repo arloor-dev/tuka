@@ -84,7 +84,7 @@ struct CLIParser {
 
     func actionOptions() -> ActionOptions {
         return ActionOptions(
-            allowFocus: BackgroundPolicy.hostAllowFocus(),
+            restoreFocus: !has("--no-restore-focus"),
             waitMs: int("--wait-ms", "--wait") ?? 150,
             screenshotOut: string("--screenshot"),
             annotateScreenshot: has("--annotate"),
@@ -100,16 +100,18 @@ func printUsage() {
     USAGE:
       mac-ctl doctor
       mac-ctl windows [--app <name>] [--title <substr>] [--pid <pid>] [--on-screen]
+      mac-ctl show --window <id> | --app <name> | --pid <pid> [--no-restore-focus]
+      mac-ctl restore-focus --pid <pid>
       mac-ctl snapshot --window <id> | --app <name> [--max-nodes N] [--max-depth N] [--interactive|--no-text] [--bounds] [--query <substr>] [--diff]
       mac-ctl screenshot --window <id> | --app <name> -o <path.png> [--annotate] [--grid] [--retina]
       mac-ctl capabilities | mcp
-      mac-ctl click --window <id> <@eN | rx ry> [--right] [--double]
-      mac-ctl key --window <id> <chord>
-      mac-ctl type --window <id> <text>
-      mac-ctl fill --window <id> <@eN> <text>
-      mac-ctl scroll --window <id> <rx> <ry> --direction up|down|left|right [--amount N]
+      mac-ctl click --window <id> <@eN | rx ry> [--right] [--double] [--no-restore-focus]
+      mac-ctl key --window <id> <chord> [--no-restore-focus]
+      mac-ctl type --window <id> <text> [--no-restore-focus]
+      mac-ctl fill --window <id> <@eN> <text> [--no-restore-focus]
+      mac-ctl scroll --window <id> <rx> <ry> --direction up|down|left|right [--amount N] [--no-restore-focus]
 
-    Snapshot first. Routing is automatic (AX first, then eligible PID clicks/scrolls, temporary activation last when allowed by host TUKA_COMPUTER_ALLOW_FOCUS). Verify effects; never replay uncertain clicks.
+    Snapshot first before @eN actions. Routing is automatic (verified AX and eligible PID scrolling first, temporary foreground activation with visibility recovery and focus restoration when needed). Verify effects via UI state.
     Scroll 120 requests 10% via AX or 120 pixels via events.
     """
     print(usage)
@@ -148,7 +150,21 @@ struct MacCtlMain {
             try BackgroundPolicy.validate(args)
             switch subcommand {
             case "capabilities": print("background-first-v5")
-            case "show", "restore-focus", "overlay": throw BackgroundPolicy.denied
+            case "overlay": throw BackgroundPolicy.denied
+            case "show":
+                let res = try await Engine.show(
+                    selector: parsed.selector(),
+                    restoreFocus: !parsed.has("--no-restore-focus"),
+                    allowSensitive: false
+                )
+                print(OutputFormatter.formatAction(res))
+
+            case "restore-focus":
+                guard let pidStr = parsed.string("--pid"), let pid = Int32(pidStr), pid > 0 else {
+                    throw MacCtlError("invalid_argument", "用法：mac-ctl restore-focus --pid <pid>")
+                }
+                let res = try await Engine.restoreFocus(pid: pid)
+                print(res)
             case "doctor":
                 let res = Engine.doctor()
                 print(OutputFormatter.formatDoctor(res))

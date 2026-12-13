@@ -8,6 +8,7 @@ public enum BackgroundPolicy {
     static let unknown = MacCtlError("background_effect_unverified", "可能已经生效，只读核对，不要重复执行。")
     static let changed = MacCtlError("background_isolation_changed", "前台或窗口状态变化，停止写入，不恢复焦点。")
     static let unsupported = MacCtlError("background_action_unsupported", "此目标没有已验证的后台操作路径。")
+    static let activationFailed = MacCtlError("activation_failed", "未能将目标窗口切至前台，未发送输入。")
 
     // LaunchServices can omit launchDate for executables started via Process.
     // Use the same kernel identity at capture, resolution and every mutation check.
@@ -20,17 +21,8 @@ public enum BackgroundPolicy {
         return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
     }
 
-    public static func hostAllowFocus(env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
-        guard let raw = env["TUKA_COMPUTER_ALLOW_FOCUS"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased(),
-              !raw.isEmpty
-        else { return true }
-        return !["0", "false", "no", "off"].contains(raw)
-    }
-
-    static func canActivate(isTargetFocused: Bool, allowFocus: Bool, axOnly: Bool) -> Bool {
-        !axOnly && (isTargetFocused || allowFocus)
+    static func canTryBackgroundPath(_ window: WindowInfo) -> Bool {
+        !window.isHidden && !window.isMinimized && (window.isOnScreen || window.isOtherSpace)
     }
 
     public static func validate(_ args: [String]) throws {
@@ -40,7 +32,7 @@ public enum BackgroundPolicy {
             if raw == "--" { break }
             let pair = raw.lowercased().split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             switch pair.first {
-            case "--mode", "--background", "--activate", "--no-restore-focus", "--restore-focus", "--allow-sensitive":
+            case "--mode", "--background", "--activate", "--restore-focus", "--allow-sensitive":
                 throw denied
             case "--pid":
                 let value = pair.count == 2 ? String(pair[1]) : (i + 1 < args.count ? args[i + 1] : "")
@@ -53,11 +45,24 @@ public enum BackgroundPolicy {
             }
         }
     }
-
-    // Host-only exact bundle:action pairs. No wildcards, foreground or PID input grants.
-    static func approved(_ bundle: String, action: String, grants: String) -> Bool {
-        !bundle.isEmpty && ["click", "fill", "scroll"].contains(action)
-            && grants.split(separator: ",").contains(Substring("\(bundle):\(action)"))
+    static func activateApplication(_ app: NSRunningApplication, pid: Int32) -> Bool {
+        let appEl = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        _ = app.activate(options: [.activateAllWindows])
+        for _ in 0..<15 {
+            if EventInjector.currentFrontmostApplication()?.processIdentifier == pid {
+                return true
+            }
+            usleep(20_000)
+        }
+        EventInjector.activateViaSystemEvents(pid: pid)
+        for _ in 0..<25 {
+            if EventInjector.currentFrontmostApplication()?.processIdentifier == pid {
+                return true
+            }
+            usleep(20_000)
+        }
+        return EventInjector.currentFrontmostApplication()?.processIdentifier == pid
     }
 }
 
@@ -67,7 +72,6 @@ struct BackgroundTarget {
     let snapshot: SnapshotResult?
     let processStartMicros: UInt64
     let front: Int32
-    let axOnly: Bool
     let focused: AXUIElement?
     private let spaces: [UInt64]
     private let covers: [UInt32]
@@ -103,17 +107,7 @@ struct BackgroundTarget {
     }
 
     private static func activeSpaces() -> [UInt64]? {
-        let handle = UnsafeMutableRawPointer(bitPattern: -2)
-        guard let symbol = dlsym(handle, "SLSCopyManagedDisplaySpaces"),
-              let conn = dlsym(handle, "SLSMainConnectionID") else { return nil }
-        let copy = unsafeBitCast(symbol, to: (@convention(c) (Int32) -> Unmanaged<CFArray>?).self)
-        let id = unsafeBitCast(conn, to: (@convention(c) () -> Int32).self)()
-        guard let displays = copy(id)?.takeRetainedValue() as? [[String: Any]], !displays.isEmpty else { return nil }
-        let ids = displays.compactMap { display -> UInt64? in
-            let space = display["Current Space"] as? [String: Any]
-            return (space?["id64"] ?? space?["ManagedSpaceID"]) as? UInt64
-        }
-        return ids.count == displays.count ? ids : nil
+        WindowManager.activeSpaceIDs()
     }
 
     init(_ selector: WindowSelector, options: ActionOptions, action: String, requireSnapshot: Bool = false) throws {
@@ -123,7 +117,6 @@ struct BackgroundTarget {
         try Permissions.requireAccessibility()
         let win = try WindowManager.resolveWindow(selector)
         try Safety.checkAllowed(win, allowSensitive: false)
-        if !win.isOtherSpace || win.isHidden || win.isMinimized { try Engine.requireVisible(win) }
         func ambiguous(_ reason: String) -> MacCtlError {
             MacCtlError("background_target_ambiguous", "目标或前台状态无法确认（\(reason)），请重新读取窗口和快照。")
         }
@@ -133,15 +126,13 @@ struct BackgroundTarget {
               Self.sameBundle(app.bundleIdentifier, win.bundleId)
         else { throw ambiguous("bundle") }
         guard let liveStart = BackgroundPolicy.processStartMicros(win.pid) else { throw ambiguous("process_start_unavailable") }
-        let grants = ProcessInfo.processInfo.environment["TUKA_MAC_AX_GRANTS"]
-        let isAxOnly = grants != nil
         let loadedSnap = Accessibility.loadSnapshot(windowId: win.windowId)
         let validSnap: SnapshotResult?
         if let snap = loadedSnap,
            Self.sameWindowIdentity(snap.window, win),
            snap.processStartMicros == liveStart {
             validSnap = snap
-        } else if requireSnapshot || isAxOnly {
+        } else if requireSnapshot {
             if loadedSnap == nil { throw ambiguous("snapshot_missing") }
             if let snap = loadedSnap, !Self.sameWindowIdentity(snap.window, win) { throw ambiguous("window_changed") }
             if loadedSnap?.processStartMicros == nil { throw ambiguous("snapshot_identity_missing") }
@@ -153,11 +144,6 @@ struct BackgroundTarget {
         else { throw ambiguous("front_pid") }
         let focus = Self.focusedWindow(pid)
         guard let active = Self.activeSpaces() else { throw ambiguous("active_spaces") }
-        axOnly = isAxOnly
-        if let grants {
-            guard selector.windowId != nil, pid != win.pid,
-                  BackgroundPolicy.approved(win.bundleId, action: action, grants: grants) else { throw BackgroundPolicy.denied }
-        }
         window = win
         snapshot = validSnap
         processStartMicros = liveStart
@@ -175,8 +161,12 @@ struct BackgroundTarget {
     }
 
     var isAlreadyFocused: Bool {
-        guard front == window.pid, let focused else { return false }
+        guard front == window.pid, window.isOnScreen, !window.isHidden, !window.isMinimized, let focused else { return false }
         return Accessibility.windowID(focused) == window.windowId
+    }
+
+    var canTryBackgroundPath: Bool {
+        BackgroundPolicy.canTryBackgroundPath(window)
     }
 
     func check() throws {
@@ -195,61 +185,110 @@ struct BackgroundTarget {
 }
 
 extension BackgroundTarget {
-    func checkForeground() throws {
+    @discardableResult
+    func checkForeground() throws -> WindowInfo {
         try Task.checkCancellation()
         try Permissions.requireUnlockedSession()
         guard EventInjector.currentFrontmostApplication()?.processIdentifier == window.pid,
               let focus = Self.focusedWindow(window.pid), Accessibility.windowID(focus) == window.windowId,
               BackgroundPolicy.processStartMicros(window.pid) == processStartMicros,
               let live = try? WindowManager.resolveWindow(WindowSelector(windowId: window.windowId)),
-              live.pid == window.pid, live.bundleId == window.bundleId, live.bounds == window.bounds,
+              live.pid == window.pid, live.bundleId == window.bundleId,
+              abs(live.bounds.w - window.bounds.w) <= 1, abs(live.bounds.h - window.bounds.h) <= 1,
               live.isOnScreen, !live.isHidden, !live.isMinimized else { throw BackgroundPolicy.changed }
+        return live
+    }
+
+    private static func requestFrontmost(app: NSRunningApplication, pid: Int32) {
+        let appEl = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        _ = app.activate(options: [.activateAllWindows])
+    }
+
+    private func waitForFrontmost(targetPid: Int32, allowedPreviousPid: Int32, steps: Int) async throws -> Bool {
+        for _ in 0..<steps {
+            try Task.checkCancellation()
+            let active = EventInjector.currentFrontmostApplication()?.processIdentifier
+            if active == targetPid { return true }
+            if let active, active != allowedPreviousPid { throw BackgroundPolicy.changed }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        return EventInjector.currentFrontmostApplication()?.processIdentifier == targetPid
     }
 
     func activate(changed: inout Bool) async throws {
         try check()
-        guard let app = NSRunningApplication(processIdentifier: window.pid),
-              let root = Accessibility.findAXWindow(appEl: AXUIElementCreateApplication(window.pid), target: window),
-              Accessibility.windowID(root) == window.windowId else { throw BackgroundPolicy.ambiguous }
-        if front != window.pid {
-            guard app.activate(options: []) else { throw BackgroundPolicy.denied }
+        guard let app = NSRunningApplication(processIdentifier: window.pid) else {
+            throw BackgroundPolicy.ambiguous
+        }
+        let appEl = AXUIElementCreateApplication(window.pid)
+        if app.isHidden || window.isHidden {
             changed = true
+            app.unhide()
+            _ = AXUIElementSetAttributeValue(appEl, kAXHiddenAttribute as CFString, kCFBooleanFalse)
         }
-        for _ in 0..<40 {
-            let active = EventInjector.currentFrontmostApplication()?.processIdentifier
-            if active == window.pid {
-                if Self.focusedWindow(window.pid) != root {
-                    changed = true
-                    _ = AXUIElementPerformAction(root, kAXRaiseAction as CFString)
-                }
-                break
+        var root: AXUIElement?
+        if let found = Accessibility.findAXWindow(appEl: appEl, target: window),
+           Accessibility.windowID(found) == window.windowId {
+            root = found
+        }
+        if let r = root {
+            if window.isMinimized {
+                changed = true
+                _ = AXUIElementSetAttributeValue(r, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
             }
-            if let active, active != front { throw BackgroundPolicy.changed }
-            try await Task.sleep(nanoseconds: 25_000_000)
+            if !window.isOnScreen || front == window.pid {
+                _ = AXUIElementSetAttributeValue(r, kAXMainAttribute as CFString, kCFBooleanTrue)
+                _ = AXUIElementPerformAction(r, kAXRaiseAction as CFString)
+            }
         }
-        for _ in 0..<40 {
+        let needsActivation = front != window.pid || !window.isOnScreen || window.isHidden || window.isMinimized
+        if needsActivation {
+            changed = true
+            Self.requestFrontmost(app: app, pid: window.pid)
+            var isFront = try await waitForFrontmost(targetPid: window.pid, allowedPreviousPid: front, steps: 16)
+            if !isFront {
+                EventInjector.activateViaSystemEvents(pid: window.pid)
+                isFront = try await waitForFrontmost(targetPid: window.pid, allowedPreviousPid: front, steps: 24)
+            }
+            guard isFront else { throw BackgroundPolicy.activationFailed }
+        }
+        if root == nil, let found = Accessibility.findAXWindow(appEl: appEl, target: window),
+           Accessibility.windowID(found) == window.windowId {
+            root = found
+        }
+        guard let targetRoot = root else { throw BackgroundPolicy.ambiguous }
+        if window.isMinimized {
+            _ = AXUIElementSetAttributeValue(targetRoot, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        if !Self.sameElement(Self.focusedWindow(window.pid), targetRoot) {
+            changed = true
+            _ = AXUIElementSetAttributeValue(targetRoot, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(targetRoot, kAXRaiseAction as CFString)
+        }
+        for _ in 0..<60 {
             if (try? checkForeground()) != nil { return }
+            let active = EventInjector.currentFrontmostApplication()?.processIdentifier
+            if let active, active != window.pid, active != front { throw BackgroundPolicy.changed }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        throw BackgroundPolicy.changed
+        throw BackgroundPolicy.activationFailed
     }
 
     func restore() -> Bool {
         guard (try? Permissions.requireUnlockedSession()) != nil,
               let original = NSRunningApplication(processIdentifier: front),
-              EventInjector.currentFrontmostApplication()?.processIdentifier == window.pid,
-              let current = Self.focusedWindow(window.pid), Accessibility.windowID(current) == window.windowId,
-              !Self.sameElement(current, focused) else { return false }
-        if front != window.pid && !original.activate(options: []) { return false }
-        for _ in 0..<30 {
-            if EventInjector.currentFrontmostApplication()?.processIdentifier == front {
-                if let focused, !Self.sameElement(Self.focusedWindow(front), focused) {
-                    _ = AXUIElementPerformAction(focused, kAXRaiseAction as CFString)
-                }
-                return Self.sameElement(Self.focusedWindow(front), focused)
-            }
-            usleep(20_000)
+              EventInjector.currentFrontmostApplication()?.processIdentifier == window.pid else { return false }
+        if front == window.pid {
+            guard let focused, let current = Self.focusedWindow(window.pid),
+                  !Self.sameElement(current, focused) else { return false }
+            _ = AXUIElementPerformAction(focused, kAXRaiseAction as CFString)
+            return Self.sameElement(Self.focusedWindow(front), focused)
         }
-        return false
+        guard BackgroundPolicy.activateApplication(original, pid: front) else { return false }
+        if let focused, !Self.sameElement(Self.focusedWindow(front), focused) {
+            _ = AXUIElementPerformAction(focused, kAXRaiseAction as CFString)
+        }
+        return focused == nil || Self.sameElement(Self.focusedWindow(front), focused)
     }
 }

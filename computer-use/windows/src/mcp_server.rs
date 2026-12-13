@@ -29,7 +29,7 @@ pub fn run_stdio_loop() {
 
 const SERVER_INSTRUCTIONS: &str = "Background-first Windows desktop controller with automatic routing. Tool results use compact text.\n\
 1. Use `win_snapshot` to inspect UI Automation `@eN` controls before calling `win_click` or `win_fill` by ref. Use `interactiveOnly` or `query` to narrow the output, `withBounds` for logical coordinates, and `diff` to compare with the cached snapshot.\n\
-2. Routing is automatic (no `mode` parameter). Plain clicks try L1 UIA press by ref or L1.5 UIA hit-testing by coordinates, then fall back to L2 `PostMessageW`. Scrolling and typing default to L2. Focus switching is controlled by host policy (`TUKA_COMPUTER_ALLOW_FOCUS`).\n\
+2. Routing is automatic (no `mode` parameter). Plain clicks try L1 UIA press by ref or L1.5 UIA hit-testing by coordinates, then fall back to L2 `PostMessageW`. Scrolling and typing default to L2; modifier key combos use temporary activation and restore focus afterward.\n\
 3. Snapshot and screenshot are read-only and can target hidden, minimized, offscreen, and other-desktop windows without changing focus. Use `win_show` before input to hidden, tray, minimized, or same-desktop offscreen windows.\n\
 4. For an other-desktop interaction, call `win_show` with `restoreFocus: false`, keep `previousPid`, and pass it to `win_restore_focus` after the interaction. Run focus-changing calls serially.";
 

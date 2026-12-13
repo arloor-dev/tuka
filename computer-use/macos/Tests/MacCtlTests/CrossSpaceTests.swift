@@ -37,6 +37,24 @@ import Testing
     #expect(!WindowManager.isFullScreen(bounds: RectDTO(x: 0, y: 25, w: 1920, h: 1055), displays: displays))
 }
 
+@Test func otherSpaceDetectsRegularDesktopSpacesViaSpaceIDs() {
+    let displays = [RectDTO(x: 0, y: 0, w: 1920, h: 1080)]
+    let normal = WindowInfo(windowId: 407, pid: 7414, appName: "tuka", bundleId: "", title: "Tuka",
+        bounds: RectDTO(x: 280, y: 76, w: 1360, h: 861), isOnScreen: false, isFrontmost: false)
+    // Regular Desktop Space 2 while window lives on Space 1 (frontIsFullScreen == false).
+    #expect(WindowManager.isOtherSpace(window: normal, frontIsFullScreen: false, displays: displays, windowSpaces: [1], activeSpaces: [2]))
+    // Window on an active Space is not other-space.
+    #expect(!WindowManager.isOtherSpace(window: normal, frontIsFullScreen: false, displays: displays, windowSpaces: [2], activeSpaces: [2]))
+    // Withdrawn / orderOut window has no Space assignment.
+    #expect(!WindowManager.isOtherSpace(window: normal, frontIsFullScreen: true, displays: displays, windowSpaces: [], activeSpaces: [2]))
+    var hidden = normal
+    hidden.isHidden = true
+    #expect(!WindowManager.isOtherSpace(window: hidden, frontIsFullScreen: false, displays: displays, windowSpaces: [1], activeSpaces: [2]))
+    var minimized = normal
+    minimized.isMinimized = true
+    #expect(!WindowManager.isOtherSpace(window: minimized, frontIsFullScreen: false, displays: displays, windowSpaces: [1], activeSpaces: [2]))
+}
+
 @Test func fullScreenDetectionUsesUnfilteredFrontPidLayerZeroWindows() {
     let displays = [RectDTO(x: 0, y: 0, w: 1920, h: 1080)]
     let front: [String: Any] = [kCGWindowOwnerPID as String: Int32(10), kCGWindowOwnerName as String: "Antigravity",
@@ -104,13 +122,13 @@ import Testing
     #expect(!OutputFormatter.formatAction(result).contains("previousPid="))
 }
 
-@Test func mcpRestoreFocusAlwaysDenied() async {
+@Test func mcpRestoreFocusValidatesPidArgument() async {
     for pid in ["true", "false", "0", "-1", "1.5", "2147483648", "null", "\"42\""] {
         let response = await McpServer.handleLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"mac_restore_focus\",\"arguments\":{\"pid\":\(pid)}}}")
         let result = response?["result"] as? [String: Any]
         let text = ((result?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
         #expect(result?["isError"] as? Bool == true)
-        #expect(text.contains("[background_requires_activation]"))
+        #expect(text.contains("[invalid_argument]"))
     }
 }
 

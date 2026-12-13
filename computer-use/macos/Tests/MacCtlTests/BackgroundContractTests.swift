@@ -122,11 +122,21 @@ import Testing
     #expect(BackgroundPolicy.processStartMicros(-1) == nil)
 }
 
-@Test func activationPolicyAllowsFocusedWindowEvenWhenHostDisablesFocusSwitching() {
-    #expect(BackgroundPolicy.canActivate(isTargetFocused: false, allowFocus: true, axOnly: false))
-    #expect(!BackgroundPolicy.canActivate(isTargetFocused: false, allowFocus: false, axOnly: false))
-    #expect(BackgroundPolicy.canActivate(isTargetFocused: true, allowFocus: false, axOnly: false))
-    #expect(!BackgroundPolicy.canActivate(isTargetFocused: true, allowFocus: true, axOnly: true))
+@Test func backgroundPathEligibilityExcludesHiddenMinimizedAndOffscreen() {
+    var window = WindowInfo(
+        windowId: 407, pid: 7414, appName: "tuka", bundleId: "", title: "Tuka",
+        bounds: RectDTO(x: 280, y: 76, w: 1360, h: 861), isOnScreen: true, isFrontmost: false
+    )
+    #expect(BackgroundPolicy.canTryBackgroundPath(window))
+    window.isOnScreen = false
+    #expect(!BackgroundPolicy.canTryBackgroundPath(window))
+    window.isOtherSpace = true
+    #expect(BackgroundPolicy.canTryBackgroundPath(window))
+    window.isMinimized = true
+    #expect(!BackgroundPolicy.canTryBackgroundPath(window))
+    window.isMinimized = false
+    window.isHidden = true
+    #expect(!BackgroundPolicy.canTryBackgroundPath(window))
 }
 
 @Test func windowIdentityAllowsUnbundledBinariesAndTitleOrFrontmostChanges() {

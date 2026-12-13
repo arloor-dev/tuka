@@ -87,9 +87,6 @@ def run_case(folder, mode, kind, route, display, shared=None):
     folder.mkdir()
     profile = folder / 'profile'
     profile.mkdir()
-    grants = BUNDLES[kind] + ':scroll'
-    if route == 'switch':
-        grants += ',' + BUNDLES[kind] + ':click'
     guard = shared
     with (folder / 'log').open('w') as stream:
         target = None
@@ -97,8 +94,7 @@ def run_case(folder, mode, kind, route, display, shared=None):
             if mode in ("windows", "panes", "physical", "stress"):
                 guard = launch_guard(folder, mode)
             target = sp.Popen([ROOT / 'runner', '--confirmed-gui', kind, route, mode, str(display), folder],
-                          stdout=stream, stderr=sp.STDOUT, start_new_session=True,
-                          env={**os.environ, 'TUKA_MAC_AX_GRANTS': grants})
+                          stdout=stream, stderr=sp.STDOUT, start_new_session=True)
             deadline = time.monotonic() + 6
             while not (folder / 'ready').exists():
                 require(target.poll() is None and time.monotonic() < deadline, 'fixture failed: ' + str(folder))

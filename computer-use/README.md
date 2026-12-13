@@ -42,7 +42,7 @@ Designed for **Antigravity**, **Tuka**, **Codex**, **Claude Code**, and any loca
 
 ## macOS automatic routing
 
-Snapshot the explicit window before each write. Routing is automatic with zero `--mode` flags: AX first, then eligible PID clicks and scrolling (or direct foreground click when the target window is already focused), and temporary foreground activation last when permitted by host policy (`TUKA_COMPUTER_ALLOW_FOCUS`, default `true`). A coordinate single click first resolves a unique AX branch. Explicit right or double clicks can also use PID. Never substitute double for single. Verify ordinary AXPress and PID clicks via the resulting UI; never replay uncertain actions. Setting `TUKA_MAC_AX_GRANTS` restricts writes to listed AX `bundleID:action` pairs (empty means read-only).
+Snapshot the explicit window before using `@eN`. Routing is automatic with zero `--mode` flags: verified background AX and eligible PID scrolling first, falling back to temporary foreground activation (with visibility recovery and focus restoration) when needed. Verify results via the resulting UI.
 
 ## Requirements
 
@@ -85,7 +85,7 @@ MAC_CTL="/Applications/Tuka.app/Contents/Helpers/mac-ctl"
 "$MAC_CTL" screenshot --window <WID> -o /tmp/win.png --annotate
 "$MAC_CTL" screenshot --window <WID> -o /tmp/win.png --grid
 
-# Click & fill (automatic routing; host controls focus via TUKA_COMPUTER_ALLOW_FOCUS)
+# Click & fill (automatic routing)
 "$MAC_CTL" click --window <WID> @e6 --wait-ms 200 --screenshot /tmp/after.png
 "$MAC_CTL" fill --window <WID> @e3 "hello world"
 

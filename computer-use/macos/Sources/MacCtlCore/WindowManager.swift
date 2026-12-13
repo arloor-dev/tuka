@@ -71,10 +71,47 @@ public enum WindowManager {
         return nil
     }
 
-    static func isOtherSpace(window: WindowInfo, frontIsFullScreen: Bool, displays: [RectDTO]) -> Bool {
+    static func activeSpaceIDs() -> [UInt64]? {
+        let handle = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let symbol = dlsym(handle, "SLSCopyManagedDisplaySpaces"),
+              let conn = dlsym(handle, "SLSMainConnectionID") else { return nil }
+        let copy = unsafeBitCast(symbol, to: (@convention(c) (Int32) -> Unmanaged<CFArray>?).self)
+        let id = unsafeBitCast(conn, to: (@convention(c) () -> Int32).self)()
+        guard let displays = copy(id)?.takeRetainedValue() as? [[String: Any]], !displays.isEmpty else { return nil }
+        let ids = displays.compactMap { display -> UInt64? in
+            let space = display["Current Space"] as? [String: Any]
+            return (space?["id64"] ?? space?["ManagedSpaceID"]) as? UInt64
+        }
+        return ids.count == displays.count ? ids : nil
+    }
+
+    static func windowSpaceIDs(for windowId: UInt32) -> [UInt64]? {
+        let handle = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let symbol = dlsym(handle, "SLSCopySpacesForWindows"),
+              let conn = dlsym(handle, "SLSMainConnectionID") else { return nil }
+        let copy = unsafeBitCast(symbol, to: (@convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?).self)
+        let id = unsafeBitCast(conn, to: (@convention(c) () -> Int32).self)()
+        let windows = [NSNumber(value: windowId)] as CFArray
+        // Mask 0x7 covers user, fullscreen, and system spaces.
+        guard let spaces = copy(id, 0x7, windows)?.takeRetainedValue() as? [NSNumber] else { return nil }
+        return spaces.map(\.uint64Value)
+    }
+
+    static func isOtherSpace(
+        window: WindowInfo,
+        frontIsFullScreen: Bool,
+        displays: [RectDTO],
+        windowSpaces: [UInt64]? = nil,
+        activeSpaces: [UInt64]? = nil
+    ) -> Bool {
         let b = window.bounds
-        guard frontIsFullScreen, !window.isOnScreen, !window.isHidden, !window.isMinimized,
+        guard !window.isOnScreen, !window.isHidden, !window.isMinimized,
               b.x.isFinite, b.y.isFinite, b.w.isFinite, b.h.isFinite, b.w >= 60, b.h >= 40 else { return false }
+        if let windowSpaces, let activeSpaces, !activeSpaces.isEmpty {
+            guard !windowSpaces.isEmpty else { return false }
+            return Set(windowSpaces).isDisjoint(with: activeSpaces)
+        }
+        guard frontIsFullScreen else { return false }
         return displays.contains { d in
             b.x < d.x + d.w && b.x + b.w > d.x && b.y < d.y + d.h && b.y + b.h > d.y
         }
@@ -154,6 +191,7 @@ public enum WindowManager {
 
         let frontPid = EventInjector.currentFrontmostApplication()?.processIdentifier ?? -1
         let displays = activeDisplayBounds()
+        let activeSpaces = activeSpaceIDs()
         let frontIsFullScreen = frontHasFullScreenWindow(rawList: rawList, frontPid: frontPid, displays: displays)
         var appBundleCache: [Int32: (name: String, bundleId: String)] = [:]
 
@@ -247,7 +285,16 @@ public enum WindowManager {
                     }
                 }
             }
-            info.isOtherSpace = isOtherSpace(window: info, frontIsFullScreen: frontIsFullScreen, displays: displays)
+            let windowSpaces = (!onScreen && !info.isHidden && !info.isMinimized && activeSpaces != nil)
+                ? windowSpaceIDs(for: wid)
+                : nil
+            info.isOtherSpace = isOtherSpace(
+                window: info,
+                frontIsFullScreen: frontIsFullScreen,
+                displays: displays,
+                windowSpaces: windowSpaces,
+                activeSpaces: activeSpaces
+            )
             results.append(info)
         }
 
