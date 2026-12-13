@@ -31,12 +31,13 @@ impl<T> Future for AbortOnDrop<T> {
 /// Bridges GPUI's `HttpClient` trait onto `reqwest` running on Tuka's Tokio runtime.
 ///
 /// Loopback requests (such as `tukad`'s `/api/chat/media/...` and
-/// `/api/chat/image_proxy`) always bypass system HTTP proxies so local proxy/MITM
-/// tools cannot hijack or break image loading.
+/// `/api/chat/image_proxy`) always bypass HTTP proxies so local proxy/MITM
+/// tools cannot hijack or break image loading. External requests refresh the proxy before
+/// selecting a connection pool, off the GPUI thread.
 pub struct ReqwestHttpClient {
     rt: tokio::runtime::Handle,
     loopback_client: reqwest::Client,
-    default_client: reqwest::Client,
+    default_client: std::sync::Arc<crate::system_proxy::DynamicClient>,
     user_agent: HeaderValue,
 }
 
@@ -47,32 +48,26 @@ impl ReqwestHttpClient {
             .timeout(DEFAULT_TIMEOUT)
             .build()
             .expect("build loopback reqwest client");
-        let default_client = reqwest::Client::builder()
-            .timeout(DEFAULT_TIMEOUT)
-            .build()
-            .expect("build default reqwest client");
         Self {
             rt,
             loopback_client,
-            default_client,
+            default_client: Default::default(),
             user_agent: HeaderValue::from_static("TukaDesktop/0.1"),
         }
     }
 }
 
-fn is_loopback_uri(uri: &str) -> bool {
+pub(crate) fn is_loopback_uri(uri: &str) -> bool {
     let Ok(parsed) = Url::parse(uri) else {
         return false;
     };
-    match parsed.host_str() {
-        Some(host) => {
-            host.eq_ignore_ascii_case("localhost")
-                || host == "127.0.0.1"
-                || host == "::1"
-                || host == "[::1]"
-        }
-        None => false,
-    }
+    parsed.host_str().is_some_and(|host| {
+        host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
 }
 
 impl HttpClient for ReqwestHttpClient {
@@ -91,11 +86,8 @@ impl HttpClient for ReqwestHttpClient {
         let rt = self.rt.clone();
         let uri = req.uri().to_string();
         let loopback = is_loopback_uri(&uri);
-        let base_client = if loopback {
-            self.loopback_client.clone()
-        } else {
-            self.default_client.clone()
-        };
+        let local = self.loopback_client.clone();
+        let external = self.default_client.clone();
         let redirect_policy = req.extensions().get::<RedirectPolicy>().cloned();
         let timeout = req.extensions().get::<RequestTimeout>().map(|t| t.0);
 
@@ -107,26 +99,28 @@ impl HttpClient for ReqwestHttpClient {
                 .context("read GPUI HTTP request body")?;
 
             let join = AbortOnDrop(rt.spawn(async move {
-                let client = match redirect_policy {
-                    Some(RedirectPolicy::NoFollow) => {
-                        let mut b = reqwest::Client::builder()
-                            .redirect(reqwest::redirect::Policy::none())
-                            .timeout(timeout.unwrap_or(DEFAULT_TIMEOUT));
-                        if loopback {
-                            b = b.no_proxy();
-                        }
-                        b.build().context("build no-redirect reqwest client")?
-                    }
+                let policy = match redirect_policy {
+                    Some(RedirectPolicy::NoFollow) => Some(reqwest::redirect::Policy::none()),
                     Some(RedirectPolicy::FollowLimit(limit)) => {
-                        let mut b = reqwest::Client::builder()
-                            .redirect(reqwest::redirect::Policy::limited(limit as usize))
-                            .timeout(timeout.unwrap_or(DEFAULT_TIMEOUT));
-                        if loopback {
-                            b = b.no_proxy();
-                        }
-                        b.build().context("build limited-redirect reqwest client")?
+                        Some(reqwest::redirect::Policy::limited(limit as usize))
                     }
-                    _ => base_client,
+                    _ => None,
+                };
+                let client = if let Some(policy) = policy {
+                    // A redirect override must not pollute the default pool.
+                    crate::system_proxy::DynamicClient::default()
+                        .get(&uri, || {
+                            reqwest::Client::builder()
+                                .redirect(policy)
+                                .timeout(DEFAULT_TIMEOUT)
+                        })
+                        .await?
+                } else if loopback {
+                    local
+                } else {
+                    external
+                        .get(&uri, || reqwest::Client::builder().timeout(DEFAULT_TIMEOUT))
+                        .await?
                 };
 
                 let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())

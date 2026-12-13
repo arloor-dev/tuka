@@ -8,6 +8,7 @@ mod macos_permissions;
 mod markdown;
 mod sidecar;
 mod state;
+mod system_proxy;
 mod tray;
 mod ui;
 mod updater;

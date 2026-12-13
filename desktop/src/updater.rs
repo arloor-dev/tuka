@@ -261,8 +261,8 @@ struct UpdaterInner {
     platform: PlatformKind,
     install_target: InstallTarget,
     updates_dir: PathBuf,
-    api_client: reqwest::Client,
-    download_client: reqwest::Client,
+    api_client: crate::system_proxy::DynamicClient,
+    download_client: crate::system_proxy::DynamicClient,
     state: Mutex<UpdaterState>,
     tx: watch::Sender<UpdateSnapshot>,
     rx: watch::Receiver<UpdateSnapshot>,
@@ -310,27 +310,6 @@ impl UpdateManager {
         let previous_install_error = consume_previous_install_error(&updates_dir);
         cleanup_obsolete_cached_updates(&updates_dir, &current_version);
 
-        let user_agent = format!("TukaDesktop/{current_version}");
-        let is_local_api = releases_api_url.starts_with("http://127.0.0.1:")
-            || releases_api_url.starts_with("http://localhost:");
-        let mut api_builder = reqwest::Client::builder()
-            .user_agent(user_agent.clone())
-            .timeout(API_TIMEOUT);
-        let mut download_builder = reqwest::Client::builder()
-            .user_agent(user_agent)
-            .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-            .timeout(DOWNLOAD_TIMEOUT);
-        if is_local_api {
-            api_builder = api_builder.no_proxy();
-            download_builder = download_builder.no_proxy();
-        }
-        let api_client = api_builder
-            .build()
-            .expect("build updater API reqwest client");
-        let download_client = download_builder
-            .build()
-            .expect("build updater download reqwest client");
-
         let initial_snapshot = UpdateSnapshot {
             current_version: current_version.to_string(),
             can_auto_install: install_target.can_auto_install(),
@@ -353,8 +332,8 @@ impl UpdateManager {
                 platform,
                 install_target,
                 updates_dir,
-                api_client,
-                download_client,
+                api_client: Default::default(),
+                download_client: Default::default(),
                 state: Mutex::new(UpdaterState {
                     settings: initial_settings,
                     etag_page1: None,
@@ -687,6 +666,13 @@ impl UpdateManager {
         let mut resp = self
             .inner
             .download_client
+            .get(&release.asset_url, || {
+                reqwest::Client::builder()
+                    .user_agent(format!("TukaDesktop/{}", self.inner.current_version))
+                    .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
+                    .timeout(DOWNLOAD_TIMEOUT)
+            })
+            .await?
             .get(&release.asset_url)
             .send()
             .await
@@ -770,7 +756,7 @@ impl UpdateManager {
     async fn resolve_expected_sha256(&self, release: &UpdateReleaseInfo) -> Result<String> {
         let from_sums = if let Some(sums_url) = release.sha256sums_url.as_deref() {
             validate_download_url(sums_url, &self.inner.releases_api_url)?;
-            match self.inner.api_client.get(sums_url).send().await {
+            match self.api_request(sums_url).await?.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let body = resp.text().await.unwrap_or_default();
                     parse_sha256sums(&body, &release.asset_name)
@@ -809,6 +795,19 @@ impl UpdateManager {
         }
     }
 
+    async fn api_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        let client = self
+            .inner
+            .api_client
+            .get(url, || {
+                reqwest::Client::builder()
+                    .user_agent(format!("TukaDesktop/{}", self.inner.current_version))
+                    .timeout(API_TIMEOUT)
+            })
+            .await?;
+        Ok(client.get(url))
+    }
+
     async fn fetch_latest_platform_release(&self) -> Result<Option<UpdateReleaseInfo>> {
         if self.inner.platform == PlatformKind::Unsupported {
             return Ok(None);
@@ -818,9 +817,8 @@ impl UpdateManager {
         for page in 1..=MAX_RELEASE_PAGES {
             let url = build_releases_page_url(&self.inner.releases_api_url, page);
             let mut req = self
-                .inner
-                .api_client
-                .get(&url)
+                .api_request(&url)
+                .await?
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28");
 
@@ -844,9 +842,8 @@ impl UpdateManager {
                 // Cache missing despite ETag; clear ETag and retry once without If-None-Match.
                 self.inner.state.lock().unwrap().etag_page1 = None;
                 let retry = self
-                    .inner
-                    .api_client
-                    .get(&url)
+                    .api_request(&url)
+                    .await?
                     .header("Accept", "application/vnd.github+json")
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .send()
