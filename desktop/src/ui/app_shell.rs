@@ -4183,6 +4183,12 @@ impl TukaApp {
         self.reload_session(session_id, Some(load_started_at), cx);
     }
 
+    pub(super) fn apply_session_replay(&mut self, vm: SessionViewModel) {
+        // A replay may replace a VM with another at the same revision.
+        self.timeline_plan_cache.invalidate_replay();
+        self.current_vm = vm;
+    }
+
     fn reload_session(
         &mut self,
         session_id: String,
@@ -4272,9 +4278,7 @@ impl TukaApp {
                         this.selected_model = detail.session.model.clone();
                         this.selected_project = detail.session.project_id.clone();
                         this.pending_read = Some(detail.session.updated_at);
-                        // A replay may replace a VM with another at the same revision.
-                        this.timeline_plan_cache.invalidate_replay();
-                        this.current_vm = vm;
+                        this.apply_session_replay(vm);
                         for item in &detail.early_tool_results {
                             this.current_vm.apply_early_tool_result(
                                 &item.invocation_id,

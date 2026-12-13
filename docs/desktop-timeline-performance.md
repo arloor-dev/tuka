@@ -26,7 +26,7 @@ python3 ../scripts/bench-timeline.py --workspace --events-stdin --scenes S10 --m
 
 ## 实现与边界
 
-- `chat_view/timeline.rs` 复用 `TimelinePlanCache` 的 part 顺序，将消息、展开的请求、正文块、回复尾部及产物映射到稳定行。行按会话隔离，键包含 turn key、分段、类型、块和分片位置。变更时对齐共同前后缀，中间区间用 `splice` 更新。流式 revision 会更新行描述，只重测变动行。普通滚动不会重新扫描全文。
+- `chat_view/timeline.rs` 复用 `TimelinePlanCache` 的 part 顺序，将消息、展开的请求、正文块、回复尾部及产物映射到稳定行。行按会话隔离，正文优先用 `invocationId`、`responseId`、可见正文段序号、块和分片位置定位，不依赖预览转为最终事件时会变化的 `DisplayTurn.key`。变更时对齐共同前后缀，中间区间用 `splice` 更新。流式 revision 会更新行描述，只重测变动行。普通滚动不会重新扫描全文。
 - `ChatTimelineView` 复用 GPUI 0.3.16 的 `ListState`。初始高度提示为 96 px，缓冲取窗口高度的 75%，限制在 400 至 1200 px。宽度改变由 GPUI 清空旧测量值，重新填充缺失的提示。字号或缩放变化触发重测。图片沿用会话级 ImageCache，加载完成通知视图，进入视口时按实际尺寸布局。没有调用 `measure_all()`。
 - 末尾由 `FollowMode::Tail` 跟随。向上阅读时保留行与行内像素偏移。展开或折叠时保留未变化后缀的选区句柄与位置，回滚时删除失效句柄。滚动条拖动交给 ListState 冻结估算。切换会话时丢弃旧列表和选区，新会话从末尾打开。
 - `markdown_view.rs` 复用已解析块和高亮数据。超过 100 行的代码每 50 行分片，超过 40 行的表格每 20 行分片。横向滚动句柄、列权重和整块复制源共享。Mermaid 图保留为一个整体。单个超长段落、列表、引用和展开的单次工具请求仍可能在一行内占用较多布局时间。
@@ -119,6 +119,7 @@ python3 ../scripts/bench-timeline.py --workspace --events-stdin --scenes S10 --m
 - [x] 独立 GPUI 窗口模拟拖选，跨过 200 个未持续挂载的标题，检查每个标题只出现一次。再检查全选的 300 个标题、清空选区和恢复末尾跟随。
 - [x] 完整工作台短回放覆盖 S3、S8 和 S9，两条路径均能响应滚轮。
 - [x] 完整工作台分发滚轮事件，检查暂停跟随、流式追加保留历史行和偏移。模拟点击「回到最新」，检查再次追加时跟随末尾。
+- [x] macOS 工作台回放（未激活 AX）：在正在生成的 100 段正文里上翻，依次应用最终事件、结束运行、回载同一会话。检查页脚出现、回载行高增大时，阅读行、行内像素偏移和窗口纵坐标均不变；未上翻时全程贴底。
 - [x] 通过滚动条接口拖至顶部和中段，检查拖动状态、目标行及结束状态。
 - [x] 输入框从空白增至五行后清空，核对时间线可用高度缩小后恢复。
 - [x] 窗口从 980×951 缩至 720×760 后还原，检查重新布局及末尾位置。切换长短会话再返回，检查列表长度与跟随状态。
@@ -160,6 +161,7 @@ python3 ../scripts/bench-timeline.py --workspace --events-stdin --scenes S10 --m
 ```sh
 python3 ../scripts/bench-timeline.py --workspace --scenes S3 S5 S6 S7 S8 --repeat 1
 python3 ../scripts/bench-timeline.py --workspace --ax --scenes S3 S5 --repeat 1
+TUKA_BENCH_WORKSPACE=1 TUKA_BENCH_VERIFY=1 TUKA_BENCH_SCENE=S6 TUKA_TIMELINE_RENDERER=virtual target/release/tuka --timeline-bench
 TUKA_BENCH_WORKSPACE=1 TUKA_BENCH_VERIFY=1 TUKA_BENCH_AX=1 TUKA_BENCH_SCENE=S6 TUKA_TIMELINE_RENDERER=virtual target/release/tuka --timeline-bench
 ```
 

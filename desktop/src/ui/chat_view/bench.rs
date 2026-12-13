@@ -761,11 +761,96 @@ async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity
                         "PASS: wheel, stream anchor, scrollbar, jump, tail, composer, resize, sessions. AX={}",
                         window.is_a11y_active()
                     );
-                    cx.quit();
                 }
             }
             window.refresh();
         }).unwrap();
+    }
+    verify_final_anchor(cx, view).await;
+    cx.update(|_, cx| cx.quit()).unwrap();
+}
+
+// Let normal model notifications drive layout, including the cached view.
+// A forced window.refresh() here would hide missing invalidations.
+async fn verify_final_anchor(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
+    let executor = cx.background_executor().clone();
+    let text: String = (0..100)
+        .map(|i| format!("正在生成的正文 {i}\n\n"))
+        .collect();
+    let answer: EventView = serde_json::from_value(json!({
+        "id":"answer","invocationId":"run","responseId":"response","author":"assistant",
+        "parts":[{"type":"text","text":text}],"usage":{"totalTokens":42}
+    }))
+    .unwrap();
+    let mut preview = answer.clone();
+    preview.partial = true;
+    preview.usage = None;
+    // Grow the rows on reload so proportional and absolute offsets differ.
+    let mut stored = answer.clone();
+    stored.parts[0].text = text.replace("\n\n", "  \n补充行\n\n");
+    for follow in [true, false] {
+        let session = format!("final-{follow}");
+        let mut reading = None;
+        let mut row_height = px(0.);
+        for stage in 0..=5 {
+            executor.timer(Duration::from_millis(200)).await;
+            cx.update(|window, cx| {
+                let list = view.read(cx).list(cx).unwrap().clone();
+                if stage >= 2 {
+                    // Header, 100 paragraphs and, only after final, a footer.
+                    assert_eq!(list.item_count(), 101 + usize::from(stage >= 3));
+                    assert_eq!(list.is_following_tail(), follow, "stage {stage}");
+                    if follow {
+                        assert_eq!(list.is_scrolled_to_end(), Some(true));
+                    } else {
+                        let top = list.logical_scroll_top();
+                        let bounds = list.bounds_for_item(top.item_ix).unwrap();
+                        let y = bounds.top();
+                        let expected = reading.get_or_insert((top, y));
+                        assert_eq!((top, y), *expected, "reading position at stage {stage}");
+                        if stage == 5 {
+                            assert!(bounds.size.height > row_height, "stale row after replay");
+                        }
+                        row_height = bounds.size.height;
+                    }
+                }
+                match stage {
+                    0 => view.update(cx, |v, cx| {
+                        v.change(cx, |vm| {
+                            *vm = SessionViewModel::default();
+                            vm.session_id.clone_from(&session);
+                            vm.running = true;
+                            vm.apply_event(&preview);
+                        })
+                    }),
+                    1 if !follow => {
+                        window.dispatch_event(
+                            PlatformInput::Scroll(ScrollEvent {
+                                position: list.viewport_bounds().center(),
+                                delta: ScrollDelta::Pixels(point(px(0.), px(500.))),
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                    }
+                    2 => view.update(cx, |v, cx| v.change(cx, |vm| vm.apply_event(&answer))),
+                    3 => view.update(cx, |v, cx| v.change(cx, |vm| vm.running = false)),
+                    4 => {
+                        let mut snapshot = SessionViewModel::default();
+                        snapshot.session_id.clone_from(&session);
+                        snapshot.apply_event(&stored);
+                        let workspace = view.read(cx).workspace.clone().unwrap();
+                        workspace.update(cx, |app, cx| {
+                            app.apply_session_replay(snapshot);
+                            cx.notify();
+                        });
+                    }
+                    _ => {}
+                }
+            })
+            .unwrap();
+        }
+        println!("PASS: final, done, session replay; follow={follow}, reading={reading:?}");
     }
 }
 

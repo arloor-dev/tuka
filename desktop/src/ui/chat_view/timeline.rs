@@ -160,6 +160,8 @@ fn build_rows(
     overrides: &HashMap<String, bool>,
 ) -> Vec<TimelineRow> {
     let mut rows = Vec::new();
+    let mut last_body_turn = None;
+    let mut body_index = 0;
     for (i, item) in plan.items.iter().enumerate() {
         if matches!(item, TimelineItem::ReplyUsageFooter(_))
             && i > 0
@@ -172,15 +174,37 @@ fn build_rows(
         }
         let (t, segment) = identity(item);
         let turn = &vm.turns[t];
+        // The VM replaces partial:<response> with event:<id> in place. A
+        // different row key would make ListState splice away the entire reply,
+        // including the user's scroll anchor inside it.
         let turn_key: Rc<str> = match item {
             TimelineItem::Artifact { key, .. } => Rc::from(format!("{}:{key}", turn.key)),
+            _ if !turn.response_id.is_empty() && !turn.is_user() => Rc::from(format!(
+                "response:{}:{}",
+                turn.invocation_id, turn.response_id
+            )),
+            _ if turn.partial && !turn.event_id.is_empty() => {
+                Rc::from(format!("event:{}", turn.event_id))
+            }
             _ => Rc::from(turn.key.as_str()),
+        };
+        // Thinking/tool segments can differ in the stored snapshot. Number
+        // visible text segments independently; render via the actual seg_idx.
+        let key_segment = if matches!(item, TimelineItem::AssistantBody { .. }) {
+            if last_body_turn.replace(t) == Some(t) {
+                body_index += 1;
+            } else {
+                body_index = 0;
+            }
+            body_index
+        } else {
+            segment
         };
         let mut add = |part, slice, version| {
             rows.push(TimelineRow {
                 key: TimelineRowKey {
                     turn: turn_key.clone(),
-                    segment,
+                    segment: key_segment,
                     kind: std::mem::discriminant(item),
                     part,
                 },
@@ -398,14 +422,19 @@ impl TimelinePlanCache {
                 }
                 let end = next.len();
                 for (idx, row) in next.iter_mut().enumerate() {
-                    let prev = if idx < prefix {
-                        &old[idx]
+                    let prev_idx = if idx < prefix {
+                        idx
                     } else if idx >= end - suffix {
-                        &old[old.len() - (end - idx)]
+                        old.len() - (end - idx)
                     } else {
                         continue;
                     };
-                    if row.version != prev.version {
+                    let prev = &old[prev_idx];
+                    // The bottom padding moves from the last block to the
+                    // footer even when the committed block itself is unchanged.
+                    if row.version != prev.version
+                        || (idx + 1 == end) != (prev_idx + 1 == old.len())
+                    {
                         state.remeasure_items(idx..idx + 1);
                         #[cfg(feature = "timeline-bench")]
                         super::bench::INVALIDATED.set(super::bench::INVALIDATED.get() + 1);
@@ -438,7 +467,9 @@ impl TimelinePlanCache {
         self.rows.revision = None;
         self.rows.selection = Default::default();
         if let Some(state) = &self.rows.state {
-            state.remeasure();
+            // A session reload is not a zoom: keep the absolute pixel offset
+            // in the anchored row rather than scaling it with the new height.
+            state.remeasure_items(0..state.item_count());
         }
     }
     pub fn invalidate_disclosures(&mut self) {
@@ -766,6 +797,82 @@ mod tests {
     }
     fn sync(plan: &mut TimelinePlanCache, vm: &SessionViewModel) -> ListState {
         plan.update_rows(vm, false, false, &Default::default(), px(800.))
+    }
+
+    #[test]
+    fn final_and_replay_keep_the_block_being_read_in_the_current_response() {
+        let text = (0..80).map(|i| format!("正文 {i}\n\n")).collect::<String>();
+        let mut preview = json!({
+            "id":"delta","invocationId":"i","responseId":"r","author":"assistant",
+            "partial":true,"parts":[{"type":"text","text":text}]
+        });
+        let mut vm = model(json!([preview]));
+        let mut plan = TimelinePlanCache::default();
+        let state = plan.update_rows(&vm, true, false, &Default::default(), px(800.));
+        let anchor = gpui::ListOffset {
+            item_ix: 32,
+            offset_in_item: px(7.5),
+        };
+        state.scroll_to(anchor);
+        let check = |plan: &TimelinePlanCache, vm: &SessionViewModel| {
+            let top = state.logical_scroll_top();
+            assert_eq!(
+                plan.selection_text(vm, top.item_ix..top.item_ix + 1),
+                "正文 31"
+            );
+            assert_eq!(top.offset_in_item, anchor.offset_in_item);
+            assert!(!state.is_following_tail());
+        };
+        check(&plan, &vm);
+
+        preview["partial"] = json!(false);
+        preview["id"] = json!("final");
+        preview["parts"][0]["text"] = json!(format!("{text}最终补充"));
+        preview["usage"] = json!({"totalTokens":42});
+        vm.apply_event(&serde_json::from_value(preview.clone()).unwrap());
+        plan.update_rows(&vm, true, false, &Default::default(), px(800.));
+        check(&plan, &vm);
+        sync(&mut plan, &vm);
+        check(&plan, &vm);
+
+        plan.invalidate_replay();
+        let replay = model(json!([preview]));
+        sync(&mut plan, &replay);
+        check(&plan, &replay);
+        assert!(
+            plan.selection_text(&replay, 0..usize::MAX)
+                .ends_with("最终补充")
+        );
+    }
+
+    #[test]
+    fn final_keeps_the_right_text_segment_when_thinking_is_omitted() {
+        let mut event = json!({
+            "id":"e","invocationId":"i","responseId":"r","author":"assistant",
+            "partial":true,"parts":[
+                {"type":"thinking","text":"分析"},
+                {"type":"text","text":"前文"},
+                {"type":"tool_call","name":"Read","callId":"c"},
+                {"type":"text","text":"后文\n\n正在阅读\n\n末段"}
+            ]
+        });
+        let mut vm = model(json!([event]));
+        let mut plan = TimelinePlanCache::default();
+        let state = sync(&mut plan, &vm);
+        state.scroll_to(gpui::ListOffset {
+            item_ix: state.item_count() - 2,
+            offset_in_item: px(9.),
+        });
+        event["partial"] = json!(false);
+        event["parts"].as_array_mut().unwrap().remove(0);
+        vm.apply_event(&serde_json::from_value(event).unwrap());
+        sync(&mut plan, &vm);
+        let top = state.logical_scroll_top();
+        assert_eq!(
+            plan.selection_text(&vm, top.item_ix..top.item_ix + 1),
+            "正在阅读"
+        );
+        assert_eq!(top.offset_in_item, px(9.));
     }
 
     #[test]
