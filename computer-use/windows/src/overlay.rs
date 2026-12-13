@@ -485,12 +485,12 @@ unsafe extern "system" fn overlay_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_TIMER => {
-            if let Ok(guard) = STATE_CELL.lock() {
-                if let Some(ptr) = *guard {
-                    let state = unsafe { &mut *(ptr as *mut OverlayState) };
-                    if hwnd == state.cursor_hwnd {
-                        state.tick();
-                    }
+            if let Ok(guard) = STATE_CELL.lock()
+                && let Some(ptr) = *guard
+            {
+                let state = unsafe { &mut *(ptr as *mut OverlayState) };
+                if hwnd == state.cursor_hwnd {
+                    state.tick();
                 }
             }
             LRESULT(0)
@@ -562,18 +562,18 @@ impl OverlayState {
                     self.dirty = true;
                 }
             }
-        } else if let VisualMode::Cursor = self.mode {
-            if let Some(hide_at) = self.cursor_hide_at {
-                if now >= hide_at {
-                    self.mode = VisualMode::Hidden;
-                    self.hide_cursor_window();
-                } else if hide_at.saturating_duration_since(now) < Duration::from_millis(400) {
-                    self.dirty = true;
-                } else if let Some(fade_at) = self.cursor_fade_start {
-                    if now >= fade_at {
-                        self.dirty = true;
-                    }
-                }
+        } else if let VisualMode::Cursor = self.mode
+            && let Some(hide_at) = self.cursor_hide_at
+        {
+            if now >= hide_at {
+                self.mode = VisualMode::Hidden;
+                self.hide_cursor_window();
+            } else if hide_at.saturating_duration_since(now) < Duration::from_millis(400) {
+                self.dirty = true;
+            } else if let Some(fade_at) = self.cursor_fade_start
+                && now >= fade_at
+            {
+                self.dirty = true;
             }
         }
 
@@ -757,10 +757,10 @@ impl OverlayState {
             let rem = hide_at.saturating_duration_since(now).as_secs_f32();
             if rem < 0.35 {
                 opacity = (rem / 0.35).clamp(0.0, 1.0);
-            } else if let Some(fade_at) = self.cursor_fade_start {
-                if now >= fade_at {
-                    opacity = 0.62;
-                }
+            } else if let Some(fade_at) = self.cursor_fade_start
+                && now >= fade_at
+            {
+                opacity = 0.62;
             }
         }
 
@@ -807,10 +807,7 @@ impl OverlayState {
         let pill_h = (24.0 * s).round();
         let pill_w = ((text_w as f32) + 30.0 * s).clamp(64.0 * s, (win_w as f32) - pill_x - 4.0);
         buf.draw_rounded_rect(
-            pill_x,
-            pill_y,
-            pill_w,
-            pill_h,
+            [pill_x, pill_y, pill_w, pill_h],
             pill_h * 0.5,
             [15, 23, 42],
             0.90 * opacity,
@@ -880,10 +877,7 @@ impl OverlayState {
 
         let mut buf = PixelCanvas::new(win_w as usize, win_h as usize);
         buf.draw_rounded_rect(
-            pad as f32,
-            pad as f32,
-            badge_w as f32,
-            badge_h as f32,
+            [pad as f32, pad as f32, badge_w as f32, badge_h as f32],
             (badge_h as f32) * 0.5,
             [15, 23, 42],
             0.92 * opacity,
@@ -935,10 +929,7 @@ impl OverlayState {
         }
         let mut buf = PixelCanvas::new(win_w as usize, win_h as usize);
         buf.draw_rounded_rect(
-            pad as f32,
-            pad as f32,
-            rw as f32,
-            rh as f32,
+            [pad as f32, pad as f32, rw as f32, rh as f32],
             6.0 * s,
             [99, 102, 241],
             0.12 * alpha,
@@ -1070,61 +1061,63 @@ fn present_layered_surface(
             std::ptr::copy_nonoverlapping(canvas.data.as_ptr(), bits as *mut u8, byte_len);
 
             // Render crisp label text using GDI onto an auxiliary mask pass so alpha stays clean.
-            if let Some((label, mut rc, font_px, text_opacity)) = text_overlay {
-                if !label.is_empty() && text_opacity > 0.02 {
-                    // Snapshot pre-text pixels inside text rect so we can compute per-pixel text coverage.
-                    let x0 = rc.left.clamp(0, w);
-                    let y0 = rc.top.clamp(0, h);
-                    let x1 = rc.right.clamp(0, w);
-                    let y1 = rc.bottom.clamp(0, h);
-                    let slice = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
-                    let mut saved = Vec::new();
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            let idx = ((y * w + x) * 4) as usize;
-                            saved.push([slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]]);
-                            slice[idx] = 0;
-                            slice[idx + 1] = 0;
-                            slice[idx + 2] = 0;
-                            slice[idx + 3] = 0;
-                        }
+            if let Some((label, mut rc, font_px, text_opacity)) = text_overlay
+                && !label.is_empty()
+                && text_opacity > 0.02
+            {
+                // Snapshot pre-text pixels inside text rect so we can compute per-pixel text coverage.
+                let x0 = rc.left.clamp(0, w);
+                let y0 = rc.top.clamp(0, h);
+                let x1 = rc.right.clamp(0, w);
+                let y1 = rc.bottom.clamp(0, h);
+                let slice = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
+                let mut saved = Vec::new();
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = ((y * w + x) * 4) as usize;
+                        saved.push([slice[idx], slice[idx + 1], slice[idx + 2], slice[idx + 3]]);
+                        slice[idx] = 0;
+                        slice[idx + 1] = 0;
+                        slice[idx + 2] = 0;
+                        slice[idx + 3] = 0;
                     }
+                }
 
-                    let font = create_ui_font(font_px);
-                    let old_font = SelectObject(hdc_mem, HGDIOBJ(font.0));
-                    let _ = SetBkMode(hdc_mem, TRANSPARENT);
-                    let _ = SetTextColor(hdc_mem, COLORREF(0x00FFFFFF));
-                    let mut wide: Vec<u16> = label.encode_utf16().collect();
-                    let _ = DrawTextW(
-                        hdc_mem,
-                        &mut wide,
-                        &mut rc,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    let _ = SelectObject(hdc_mem, old_font);
-                    let _ = DeleteObject(HGDIOBJ(font.0));
+                let font = create_ui_font(font_px);
+                let old_font = SelectObject(hdc_mem, HGDIOBJ(font.0));
+                let _ = SetBkMode(hdc_mem, TRANSPARENT);
+                let _ = SetTextColor(hdc_mem, COLORREF(0x00FFFFFF));
+                let mut wide: Vec<u16> = label.encode_utf16().collect();
+                let _ = DrawTextW(
+                    hdc_mem,
+                    &mut wide,
+                    &mut rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let _ = SelectObject(hdc_mem, old_font);
+                let _ = DeleteObject(HGDIOBJ(font.0));
 
-                    // Composite white glyph coverage over saved premultiplied background pixels.
-                    let mut si = 0usize;
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            let idx = ((y * w + x) * 4) as usize;
-                            let cov = ((slice[idx] as u32 + slice[idx + 1] as u32 + slice[idx + 2] as u32)
-                                as f32)
-                                / (3.0 * 255.0);
-                            let bg = saved[si];
-                            si += 1;
-                            let sa = (cov * text_opacity).clamp(0.0, 1.0);
-                            let inv = 1.0 - sa;
-                            let out_b = (250.0 * sa + (bg[0] as f32) * inv).clamp(0.0, 255.0) as u8;
-                            let out_g = (250.0 * sa + (bg[1] as f32) * inv).clamp(0.0, 255.0) as u8;
-                            let out_r = (250.0 * sa + (bg[2] as f32) * inv).clamp(0.0, 255.0) as u8;
-                            let out_a = (255.0 * sa + (bg[3] as f32) * inv).clamp(0.0, 255.0) as u8;
-                            slice[idx] = out_b;
-                            slice[idx + 1] = out_g;
-                            slice[idx + 2] = out_r;
-                            slice[idx + 3] = out_a;
-                        }
+                // Composite white glyph coverage over saved premultiplied background pixels.
+                let mut si = 0usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = ((y * w + x) * 4) as usize;
+                        let cov = ((slice[idx] as u32
+                            + slice[idx + 1] as u32
+                            + slice[idx + 2] as u32) as f32)
+                            / (3.0 * 255.0);
+                        let bg = saved[si];
+                        si += 1;
+                        let sa = (cov * text_opacity).clamp(0.0, 1.0);
+                        let inv = 1.0 - sa;
+                        let out_b = (250.0 * sa + (bg[0] as f32) * inv).clamp(0.0, 255.0) as u8;
+                        let out_g = (250.0 * sa + (bg[1] as f32) * inv).clamp(0.0, 255.0) as u8;
+                        let out_r = (250.0 * sa + (bg[2] as f32) * inv).clamp(0.0, 255.0) as u8;
+                        let out_a = (255.0 * sa + (bg[3] as f32) * inv).clamp(0.0, 255.0) as u8;
+                        slice[idx] = out_b;
+                        slice[idx + 1] = out_g;
+                        slice[idx + 2] = out_r;
+                        slice[idx + 3] = out_a;
                     }
                 }
             }
@@ -1264,10 +1257,7 @@ impl PixelCanvas {
 
     fn draw_rounded_rect(
         &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        [x, y, w, h]: [f32; 4],
         radius: f32,
         fill_rgb: [u8; 3],
         fill_alpha: f32,
@@ -1417,8 +1407,14 @@ mod tests {
     fn pixel_canvas_renders_pointer_and_pill_with_nonzero_alpha() {
         let mut canvas = PixelCanvas::new(120, 80);
         canvas.draw_pointer(20.0, 20.0, 1.0, 1.0);
-        canvas.draw_rounded_rect(36.0, 38.0, 60.0, 22.0, 11.0, [15, 23, 42], 0.9, None);
-        let non_zero_alpha = canvas.data.chunks_exact(4).filter(|px| px[3] > 0).count();
+        canvas.draw_rounded_rect([36.0, 38.0, 60.0, 22.0], 11.0, [15, 23, 42], 0.9, None);
+        let non_zero_alpha = canvas
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
         assert!(non_zero_alpha > 200);
     }
 }

@@ -43,7 +43,7 @@ func TestFlashIsTheOnlyModel(t *testing.T) {
 	requests := make(chan wireRequest, 3)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/models" {
-			fmt.Fprint(w, `{"data":[{"id":"deepseek-pro"},{"id":"deepseek-flash","context_window":1048576,"max_output_tokens":393216,"effort":{"supported_levels":["high","max"],"default_level":"high"}}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"deepseek-pro"},{"id":"deepseek-flash","context_window":1048576,"max_output_tokens":393216,"effort":{"supported_levels":["high","max"],"default_level":"high"}}]}`)
 			return
 		}
 		var wire wireRequest

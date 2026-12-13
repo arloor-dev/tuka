@@ -29,11 +29,11 @@ func Probe(ctx context.Context, executable string, deniedDirectories []string) (
 		if message == "" {
 			message = err.Error()
 		}
-		return 0, fmt.Errorf("Landlock probe failed: %s", message)
+		return 0, fmt.Errorf("landlock probe failed: %s", message)
 	}
 	abi, err := strconv.Atoi(strings.TrimSpace(string(output)))
 	if err != nil || abi < minimumDatabaseProtectionABI {
-		return abi, fmt.Errorf("Landlock ABI %d is below required ABI %d", abi, minimumDatabaseProtectionABI)
+		return abi, fmt.Errorf("landlock ABI %d is below required ABI %d", abi, minimumDatabaseProtectionABI)
 	}
 	return abi, nil
 }
@@ -79,7 +79,7 @@ func parseDeniedArguments(arguments []string) ([]string, error) {
 	denied := make([]string, 0, len(arguments)/2)
 	for len(arguments) > 0 {
 		if arguments[0] != "--deny-dir" || len(arguments) < 2 || strings.TrimSpace(arguments[1]) == "" {
-			return nil, fmt.Errorf("Landlock probe expects --deny-dir path pairs")
+			return nil, fmt.Errorf("landlock probe expects --deny-dir path pairs")
 		}
 		denied = append(denied, arguments[1])
 		arguments = arguments[2:]

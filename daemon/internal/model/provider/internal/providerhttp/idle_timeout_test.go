@@ -23,7 +23,7 @@ func TestIdleContextExtendsDeadlineOnReads(t *testing.T) {
 			t.Fatalf("initial deadline = %v, %v", deadline, ok)
 		}
 		body := WrapActivityReadCloser(io.NopCloser(strings.NewReader("ab")), touch)
-		defer body.Close()
+		defer func() { _ = body.Close() }()
 		for range 2 {
 			time.Sleep(750 * time.Millisecond)
 			if _, err := body.Read(make([]byte, 1)); err != nil {
@@ -102,7 +102,7 @@ func TestIdleTimeoutDisabled(t *testing.T) {
 	touch()
 	stop()
 	body := io.NopCloser(strings.NewReader("body"))
-	defer body.Close()
+	defer func() { _ = body.Close() }()
 	if ctx != parent || WrapActivityReadCloser(body, nil) != body || WrapActivityReadCloser(nil, touch) != nil {
 		t.Fatal("disabled timeout or activity wrapper changed its input")
 	}

@@ -22,6 +22,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+type OnToggleZoom = Rc<dyn Fn(Point<Pixels>, Bounds<Pixels>, Size<Pixels>, &mut App)>;
+type OnWheelZoom = Rc<dyn Fn(f32, Point<Pixels>, Bounds<Pixels>, Size<Pixels>, &mut App)>;
+type OnDragMove = Rc<dyn Fn(Point<Pixels>, Size<Pixels>, Size<Pixels>, &mut App) -> bool>;
+
 pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 5.0;
 const ZOOM_STEP_FACTOR: f32 = 1.25;
@@ -78,8 +82,8 @@ pub struct ImagePreviewItem {
 /// or thumbnail to preview it in the lightbox.
 #[derive(Clone)]
 pub struct OnPreviewImage {
-    on_open: Rc<dyn Fn(String, ImagePreviewItem, &mut App)>,
-    on_prewarm: Rc<dyn Fn(ImageSource, &mut App)>,
+    on_open: crate::ui::AppCallback2<String, ImagePreviewItem>,
+    on_prewarm: crate::ui::AppCallback<ImageSource>,
 }
 
 impl OnPreviewImage {
@@ -427,12 +431,13 @@ fn percent_decode_path(raw: &str) -> String {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                decoded.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         decoded.push(bytes[i]);
         i += 1;
@@ -609,22 +614,21 @@ fn collect_inline_images(
     out: &mut Vec<ImagePreviewItem>,
 ) {
     for (idx, span) in spans.iter().enumerate() {
-        if let InlineSpan::Image { alt, url } = span {
-            if let Some((source, open_target)) =
+        if let InlineSpan::Image { alt, url } = span
+            && let Some((source, open_target)) =
                 resolve_markdown_image_source(url, workspace_root, api)
-            {
-                let title = if alt.trim().is_empty() {
-                    url.rsplit('/').next().unwrap_or(url).to_string()
-                } else {
-                    alt.clone()
-                };
-                out.push(ImagePreviewItem {
-                    key: format!("{block_id}:img:{idx}"),
-                    source,
-                    title,
-                    open_target,
-                });
-            }
+        {
+            let title = if alt.trim().is_empty() {
+                url.rsplit('/').next().unwrap_or(url).to_string()
+            } else {
+                alt.clone()
+            };
+            out.push(ImagePreviewItem {
+                key: format!("{block_id}:img:{idx}"),
+                source,
+                title,
+                open_target,
+            });
         }
     }
 }
@@ -739,6 +743,7 @@ pub fn collect_subagent_images_with_steps(
 }
 
 /// Builds gallery items for a subagent's summary markdown images and screenshot paths.
+#[cfg(test)]
 pub fn collect_subagent_images(
     prefix: &str,
     summary_doc: Option<&IncrementalMarkdownDoc>,
@@ -751,20 +756,25 @@ pub fn collect_subagent_images(
 
 /// Callbacks wired from the root app to drive lightbox interactions.
 pub struct ImageViewerCallbacks {
-    pub on_transfer: Rc<dyn Fn(ImagePreviewItem, bool, &mut App)>,
-    pub on_close: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_prev: Rc<dyn Fn(&mut App)>,
-    pub on_next: Rc<dyn Fn(&mut App)>,
-    pub on_select: Rc<dyn Fn(usize, &mut App)>,
-    pub on_zoom_in: Rc<dyn Fn(Bounds<Pixels>, Size<Pixels>, &mut App)>,
-    pub on_zoom_out: Rc<dyn Fn(Bounds<Pixels>, Size<Pixels>, &mut App)>,
-    pub on_reset: Rc<dyn Fn(&mut App)>,
-    pub on_toggle_zoom: Rc<dyn Fn(Point<Pixels>, Bounds<Pixels>, Size<Pixels>, &mut App)>,
-    pub on_wheel_zoom: Rc<dyn Fn(f32, Point<Pixels>, Bounds<Pixels>, Size<Pixels>, &mut App)>,
-    pub on_drag_start: Rc<dyn Fn(Point<Pixels>, &mut App)>,
-    pub on_drag_move: Rc<dyn Fn(Point<Pixels>, Size<Pixels>, Size<Pixels>, &mut App) -> bool>,
+    pub on_transfer: crate::ui::AppCallback2<ImagePreviewItem, bool>,
+    pub on_close: crate::ui::WindowAction,
+    pub on_prev: crate::ui::AppAction,
+    pub on_next: crate::ui::AppAction,
+    pub on_select: crate::ui::AppCallback<usize>,
+    pub on_zoom_in: crate::ui::AppCallback2<Bounds<Pixels>, Size<Pixels>>,
+    pub on_zoom_out: crate::ui::AppCallback2<Bounds<Pixels>, Size<Pixels>>,
+    pub on_reset: crate::ui::AppAction,
+    pub on_toggle_zoom: OnToggleZoom,
+    pub on_wheel_zoom: OnWheelZoom,
+    pub on_drag_start: crate::ui::AppCallback<Point<Pixels>>,
+    pub on_drag_move: OnDragMove,
     pub on_drag_end: Rc<dyn Fn(&mut App) -> bool>,
-    pub on_open_external: Rc<dyn Fn(String, &mut App)>,
+    pub on_open_external: crate::ui::AppCallback<String>,
+}
+
+pub struct ViewerCaches<'a> {
+    pub full: &'a Entity<TukaImageCache>,
+    pub thumbnails: &'a Entity<TukaImageCache>,
 }
 
 /// Renders the full-window image lightbox overlay with zoom, drag-to-pan,
@@ -773,12 +783,15 @@ pub fn render_image_viewer_overlay(
     viewer: &ImageViewerState,
     focus_handle: &FocusHandle,
     feedback: Option<&str>,
-    viewer_cache: &Entity<TukaImageCache>,
-    thumb_cache: &Entity<TukaImageCache>,
+    caches: ViewerCaches<'_>,
     callbacks: ImageViewerCallbacks,
     window: &Window,
     cx: &App,
 ) -> AnyElement {
+    let ViewerCaches {
+        full: viewer_cache,
+        thumbnails: thumb_cache,
+    } = caches;
     let Some(current) = viewer.current() else {
         return div().into_any_element();
     };

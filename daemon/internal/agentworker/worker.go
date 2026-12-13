@@ -169,17 +169,17 @@ func (r *Runner) Run(ctx context.Context, userID, sessionID string, content *gen
 		}
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
-			stdin.Close()
+			_ = stdin.Close()
 			yield(nil, err)
 			return
 		}
 		cmd.Stderr = os.Stderr
 		if err = cmd.Start(); err != nil {
-			stdin.Close()
+			_ = stdin.Close()
 			yield(nil, err)
 			return
 		}
-		defer func() { cancel(); stdin.Close(); _ = cmd.Wait() }()
+		defer func() { cancel(); _ = stdin.Close(); _ = cmd.Wait() }()
 		if r.onPID != nil {
 			r.onPID(cmd.Process.Pid)
 		}

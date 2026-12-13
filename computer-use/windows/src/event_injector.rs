@@ -460,13 +460,14 @@ pub fn with_temporary_activation(
     let target = hwnd_from_id(window.window_id);
     let already_activated = cross_desktop_focus.is_some();
     let focus = cross_desktop_focus.unwrap_or_else(|| FocusReturn::capture(window.pid));
-    if !already_activated && unsafe { GetForegroundWindow() } != target {
-        if is_visible_window_of_pid(target, window.pid) {
-            bring_window_to_front(target, window.pid);
-            if wait_for_foreground(target, Duration::from_millis(300)) {
-                // Allow the target to process its activation before injecting input.
-                thread::sleep(Duration::from_millis(120));
-            }
+    if !already_activated
+        && unsafe { GetForegroundWindow() } != target
+        && is_visible_window_of_pid(target, window.pid)
+    {
+        bring_window_to_front(target, window.pid);
+        if wait_for_foreground(target, Duration::from_millis(300)) {
+            // Allow the target to process its activation before injecting input.
+            thread::sleep(Duration::from_millis(120));
         }
     }
     require_foreground(window)?;

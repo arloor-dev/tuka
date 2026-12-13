@@ -20,7 +20,7 @@ func TestRollbackEndpointOwnershipBusyAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	server, _ := testServer(t, func(c *Config) { c.Sessions = services.Sessions })
 	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
 	if err != nil {
@@ -74,7 +74,7 @@ func TestRollbackCancelsActiveRunAndWaitsForCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	_, err = services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "chat"})
 	if err != nil {
 		t.Fatal(err)

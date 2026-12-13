@@ -1283,14 +1283,14 @@ impl Run {
             ("2b hidden to tray", "hide_to_tray", "window_hidden"),
             ("2d offscreen", "move_offscreen", "window_offscreen"),
         ] {
-            if transition == "move_offscreen" {
-                if let Err(error) = self.tray_only(desktop) {
-                    self.check(
-                        "2c zero-window tray scenario completed",
-                        false,
-                        error.to_string(),
-                    );
-                }
+            if transition == "move_offscreen"
+                && let Err(error) = self.tray_only(desktop)
+            {
+                self.check(
+                    "2c zero-window tray scenario completed",
+                    false,
+                    error.to_string(),
+                );
             }
             desktop.reset()?;
             let _ = desktop.focus_anchor()?;

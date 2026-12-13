@@ -31,7 +31,7 @@ func Decode(ctx context.Context, body io.ReadCloser, maxEventBytes int) iter.Seq
 			yield(Event{}, fmt.Errorf("decode sse: nil body"))
 			return
 		}
-		defer body.Close()
+		defer func() { _ = body.Close() }()
 		if maxEventBytes <= 0 {
 			maxEventBytes = 2 << 20
 		}

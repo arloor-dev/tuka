@@ -17,7 +17,7 @@ func TestNavigationFilteringAndPinnedPagination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	_, err = db.Exec(`PRAGMA foreign_keys=ON;CREATE TABLE sessions(app_name TEXT,user_id TEXT,id TEXT,state TEXT,update_time TIMESTAMP,PRIMARY KEY(app_name,user_id,id));CREATE TABLE events(app_name TEXT,user_id TEXT,session_id TEXT);`)
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +90,7 @@ func TestPinnedFilteringPaginationAndExplicitUnread(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err = db.Exec(`PRAGMA foreign_keys=ON;CREATE TABLE sessions(app_name TEXT,user_id TEXT,id TEXT,state TEXT,update_time TIMESTAMP,PRIMARY KEY(app_name,user_id,id));CREATE TABLE events(app_name TEXT,user_id TEXT,session_id TEXT);`); err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestMigrateCreatesActivityIndexUsedForOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	plan := ""
 	for rows.Next() {
 		var id, parent, unused int
@@ -483,7 +483,7 @@ func TestProjectFilterAppliesBeforePagination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.Exec(`CREATE TABLE sessions (app_name TEXT,user_id TEXT,id TEXT,state TEXT,update_time TIMESTAMP); CREATE TABLE events (app_name TEXT,user_id TEXT,session_id TEXT);`); err != nil {
 		t.Fatal(err)
 	}

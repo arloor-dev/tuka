@@ -286,47 +286,47 @@ fn snapshot_once(
                 && description.is_none()
                 && value.is_none()
                 && actions.is_empty();
-            let is_interactive = (is_interactive_role || !actions.is_empty()) && !is_empty_container_item;
-            let is_useful_text = include_static_text
-                && is_text_role
-                && (title.is_some() || value.is_some());
+            let is_interactive =
+                (is_interactive_role || !actions.is_empty()) && !is_empty_container_item;
+            let is_useful_text =
+                include_static_text && is_text_role && (title.is_some() || value.is_some());
 
-            if is_interactive || is_useful_text {
-                if let Some(frame) = element_relative_frame(el, win_phys_x, win_phys_y, scale) {
-                    let intersects = (frame.x + frame.w) > -4.0
-                        && frame.x < (window.bounds.w + 4.0)
-                        && (frame.y + frame.h) > -4.0
-                        && frame.y < (window.bounds.h + 4.0);
-                    if intersects {
-                        let enabled =
-                            unsafe { el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true) };
-                        let focused = unsafe {
-                            el.CurrentHasKeyboardFocus()
-                                .map(|b| b.as_bool())
-                                .unwrap_or(false)
-                        };
-                        let subrole = unsafe {
-                            el.CurrentLocalizedControlType()
-                                .ok()
-                                .and_then(|s| clean_text(&s.to_string()))
-                        };
-                        let idx = nodes.len() + 1;
-                        nodes.push(AxNode {
-                            node_ref: format!("@e{idx}"),
-                            role: role.to_string(),
-                            subrole,
-                            title,
-                            description,
-                            value,
-                            enabled,
-                            focused,
-                            actions,
-                            frame,
-                            ax_path: path.clone(),
-                            depth: semantic_depth,
-                        });
-                        emitted = true;
-                    }
+            if (is_interactive || is_useful_text)
+                && let Some(frame) = element_relative_frame(el, win_phys_x, win_phys_y, scale)
+            {
+                let intersects = (frame.x + frame.w) > -4.0
+                    && frame.x < (window.bounds.w + 4.0)
+                    && (frame.y + frame.h) > -4.0
+                    && frame.y < (window.bounds.h + 4.0);
+                if intersects {
+                    let enabled =
+                        unsafe { el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true) };
+                    let focused = unsafe {
+                        el.CurrentHasKeyboardFocus()
+                            .map(|b| b.as_bool())
+                            .unwrap_or(false)
+                    };
+                    let subrole = unsafe {
+                        el.CurrentLocalizedControlType()
+                            .ok()
+                            .and_then(|s| clean_text(&s.to_string()))
+                    };
+                    let idx = nodes.len() + 1;
+                    nodes.push(AxNode {
+                        node_ref: format!("@e{idx}"),
+                        role: role.to_string(),
+                        subrole,
+                        title,
+                        description,
+                        value,
+                        enabled,
+                        focused,
+                        actions,
+                        frame,
+                        ax_path: path.clone(),
+                        depth: semantic_depth,
+                    });
+                    emitted = true;
                 }
             }
         }

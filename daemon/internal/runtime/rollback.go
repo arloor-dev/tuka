@@ -195,7 +195,7 @@ func (s *serializedSessionService) Rollback(ctx context.Context, app, user, id, 
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	for _, e := range events[cut:] {
 		if _, err = tx.ExecContext(ctx, "DELETE FROM events WHERE app_name=? AND user_id=? AND session_id=? AND id=?", app, user, id, e.ID); err != nil {
 			return err

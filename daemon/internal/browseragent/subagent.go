@@ -812,9 +812,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input BrowserAgentInput) (o
 				Detail:    fmt.Sprintf("browser subagent error (%s): %s", event.ErrorCode, event.ErrorMessage),
 			}
 		}
-		if !event.Partial && event.LLMResponse.Content != nil {
-			lastContent = event.LLMResponse.Content
-			if text := extractFinalText(event.LLMResponse.Content); text != "" {
+		if !event.Partial && event.Content != nil {
+			lastContent = event.Content
+			if text := extractFinalText(event.Content); text != "" {
 				lastAssistantText = text
 			}
 		}
@@ -1091,14 +1091,6 @@ func (s *subagentService) probeViewportAndPage(
 	return parseProbedPageSnapshot(out.Stdout, coordinateMapped)
 }
 
-func parseViewportMeta(raw string, coordinateMapped bool) *subagentvision.ViewportMeta {
-	probed := parseProbedPageSnapshot(raw, coordinateMapped)
-	if probed == nil {
-		return nil
-	}
-	return probed.Viewport
-}
-
 func parseProbedPageSnapshot(raw string, coordinateMapped bool) *probedPageSnapshot {
 	trimmed := stripAgentBrowserBoundaries(raw)
 	if trimmed == "" {
@@ -1309,8 +1301,8 @@ func (s *subagentService) finalizeInterruptedSummary(
 			s.logger.Debug("browser subagent finalize summary failed", "error", runErr)
 			return ""
 		}
-		if event != nil && !event.Partial && event.LLMResponse.Content != nil {
-			lastContent = event.LLMResponse.Content
+		if event != nil && !event.Partial && event.Content != nil {
+			lastContent = event.Content
 		}
 	}
 	return extractFinalText(lastContent)

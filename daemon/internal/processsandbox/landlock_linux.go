@@ -53,7 +53,7 @@ func restrictLandlock(deniedDirectories, allowedDirectories []string) (int, erro
 		return 0, err
 	}
 	if abi < minimumDatabaseProtectionABI {
-		return abi, fmt.Errorf("Landlock ABI %d is below required ABI %d", abi, minimumDatabaseProtectionABI)
+		return abi, fmt.Errorf("landlock ABI %d is below required ABI %d", abi, minimumDatabaseProtectionABI)
 	}
 	denied, err := canonicalDeniedDirectories(deniedDirectories)
 	if err != nil {
@@ -64,7 +64,7 @@ func restrictLandlock(deniedDirectories, allowedDirectories []string) (int, erro
 	if err != nil {
 		return abi, err
 	}
-	defer unix.Close(ruleset)
+	defer func() { _ = unix.Close(ruleset) }()
 	if err := addAllowedHierarchy(ruleset, string(filepath.Separator), denied, rights); err != nil {
 		return abi, err
 	}
@@ -288,7 +288,7 @@ func addPathRule(ruleset int, path string, requestedRights, supportedRights uint
 	if err != nil {
 		return err
 	}
-	defer unix.Close(pathFD)
+	defer func() { _ = unix.Close(pathFD) }()
 	attribute := unix.LandlockPathBeneathAttr{
 		Allowed_access: rights,
 		Parent_fd:      int32(pathFD),

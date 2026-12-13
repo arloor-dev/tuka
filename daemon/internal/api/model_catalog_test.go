@@ -34,10 +34,10 @@ func TestLocalModelCatalog(t *testing.T) {
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "Bearer saved-key" {
-			http.Error(w, "sensitive-upstream-error", 401)
+			http.Error(w, "sensitive-upstream-error", http.StatusUnauthorized)
 			return
 		}
-		fmt.Fprint(w, `{"data":[{"id":"gpt-5.4"},{"id":"text-embedding-3"},{"id":"gpt-5.4"},{"id":"custom","supported_reasoning_levels":["none","minimal","high"]}]}`)
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-5.4"},{"id":"text-embedding-3"},{"id":"gpt-5.4"},{"id":"custom","supported_reasoning_levels":["none","minimal","high"]}]}`)
 	}))
 	defer upstream.Close()
 	if err := localsettings.SaveFile(srv.cfg.Settings.ConfigPath(), localsettings.FileConfig{OpenAI: localsettings.ProviderConfig{APIKey: "saved-key", BaseURL: upstream.URL + "/v1/"}}); err != nil {
@@ -81,9 +81,9 @@ func TestCatalogCacheIsolationAndOfflineRefresh(t *testing.T) {
 		}
 		switch r.Header.Get("Authorization") {
 		case "Bearer saved-key":
-			fmt.Fprint(w, `{"data":[{"id":"saved-model","context_window":500000}],"private":"not-for-disk"}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"saved-model","context_window":500000}],"private":"not-for-disk"}`)
 		case "Bearer draft-key":
-			fmt.Fprint(w, `{"data":[{"id":"draft-model"},{"id":"saved-model","context_window":80000}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"draft-model"},{"id":"saved-model","context_window":80000}]}`)
 		default:
 			w.WriteHeader(401)
 		}
@@ -160,19 +160,19 @@ func TestRuntimeCatalogAccountIsolationAndFailureBackoff(t *testing.T) {
 		calls.Add(1)
 		switch r.Header.Get("Authorization") {
 		case "Bearer acct-a":
-			fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":500000}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":500000}]}`)
 		case "Bearer acct-b":
 			http.Error(w, "catalog unavailable", http.StatusServiceUnavailable)
 		case "Bearer acct-c":
 			account.Store("acct-d") // Switch while the upstream response is in flight.
-			fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":300000}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":300000}]}`)
 		case "Bearer acct-d":
-			fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":272000}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":272000}]}`)
 		case "Bearer acct-e":
 			if selection.CompareAndSwap(0, 2) { // A → B → A; active account ID alone did not change.
-				fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":123000}]}`)
+				_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":123000}]}`)
 			} else {
-				fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":272000}]}`)
+				_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-test","context_window":272000}]}`)
 			}
 		default:
 			http.Error(w, "unexpected credential", http.StatusUnauthorized)
@@ -269,7 +269,7 @@ func TestRuntimeCatalogConcurrentColdStart(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		<-gate
-		fmt.Fprint(w, `{"data":[{"id":"gpt-window","context_window":256000,"aliases":["gpt-alias"]}]}`)
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-window","context_window":256000,"aliases":["gpt-alias"]}]}`)
 	}))
 	defer upstream.Close()
 	backend, err := openairesponses.New(openairesponses.Config{BaseURL: upstream.URL, APIKey: func(context.Context) (string, error) { return "fixture", nil }})
@@ -342,9 +342,9 @@ func TestDiscoverModelsDraftEndpointAndSanitizedErrors(t *testing.T) {
 		}
 		switch code := status.Load(); code {
 		case 0:
-			fmt.Fprint(w, `{"data":[{"id":"gpt-6-fixture"}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-6-fixture"}]}`)
 		case 200:
-			fmt.Fprint(w, `{"data":[{"id":"text-embedding-fixture"}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"text-embedding-fixture"}]}`)
 		default:
 			http.Error(w, "private-response fixture-draft", int(code))
 		}

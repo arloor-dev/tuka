@@ -72,6 +72,7 @@ pub fn acquire_for_data_dir(data_dir: &Path) -> Result<InstanceLockOutcome> {
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false) // Only replace the PID after acquiring the lock.
         .open(&lock_path)
         .with_context(|| format!("open instance lock {}", lock_path.display()))?;
 

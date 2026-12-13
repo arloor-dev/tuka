@@ -284,7 +284,7 @@ func (s *FetchService) Fetch(ctx context.Context, input WebFetchInput) (WebFetch
 		}
 		if isRedirectStatus(resp.StatusCode) {
 			location := strings.TrimSpace(resp.Header.Get("Location"))
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if location == "" {
 				return WebFetchOutput{}, toolError(ErrorRedirect, "web_fetch", "redirect response omitted Location", nil)
 			}
@@ -308,16 +308,16 @@ func (s *FetchService) Fetch(ctx context.Context, input WebFetchInput) (WebFetch
 			continue
 		}
 		if err := fetchStatusError(resp.StatusCode); err != nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			return WebFetchOutput{}, err
 		}
 
 		decoded, mediaType, err := s.readAndDecode(resp)
 		if err != nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			return WebFetchOutput{}, err
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		var document *html.Node
 		if isHTMLMediaType(mediaType) {
 			document, err = html.Parse(bytes.NewReader(decoded))

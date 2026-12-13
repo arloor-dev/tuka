@@ -22,7 +22,7 @@ func TestMemoryAPIManagementAndIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { memories.Close() })
+		t.Cleanup(func() { _ = memories.Close() })
 		cfg.Memories = memories
 	})
 	content := "---\nname: 语言偏好\nsummary: 使用中文\ncategory: preference\nscope: global\n---\n请使用中文回答。\n"
@@ -134,7 +134,7 @@ func TestMemoryCatalogPaginationAPI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { memories.Close() })
+		t.Cleanup(func() { _ = memories.Close() })
 		cfg.Memories = memories
 	})
 	ctx := context.Background()

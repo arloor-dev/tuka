@@ -217,7 +217,7 @@ func TestRunSSERewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	agentStarted := make(chan struct{}, 1)
 	releaseAgent := make(chan struct{})
@@ -287,7 +287,7 @@ func TestRunSSERewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	framesCh := make(chan sseFrame, 16)
 	readDone := make(chan error, 1)

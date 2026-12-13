@@ -18,14 +18,14 @@ type Store struct {
 
 func New(db *sql.DB) (*Store, error) {
 	if db == nil {
-		return nil, fmt.Errorf("Feishu session selection database is required")
+		return nil, fmt.Errorf("feishu session selection database is required")
 	}
 	return &Store{db: db}, nil
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
 	if db == nil {
-		return fmt.Errorf("Feishu session selection database is required")
+		return fmt.Errorf("feishu session selection database is required")
 	}
 	_, err := db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS `+tableName+` (

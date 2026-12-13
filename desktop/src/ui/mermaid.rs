@@ -531,7 +531,7 @@ mod tests {
             let bgra = rendered.as_bytes(0).unwrap();
             let first = &bgra[0..4];
             assert!(
-                bgra.chunks_exact(4).any(|px| px != first),
+                bgra.as_chunks::<4>().0.iter().any(|px| px != first),
                 "{name}: expected non-uniform rendered pixels"
             );
         }

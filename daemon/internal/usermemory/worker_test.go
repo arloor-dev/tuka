@@ -525,7 +525,7 @@ func TestWorkerExtractsIdleSessionWithUnrelatedActivity(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m := &extractionModel{}
 				s, _ := newFixture(t, m)
-				defer s.Close()
+				defer func() { _ = s.Close() }()
 				u, _ := queueEvidence(t, s, "busy", "busy-turn", "另一个会话的证据")
 				_, source := queueEvidence(t, s, "idle", "idle-turn", "我喝咖啡不加糖")
 				u.state.SessionLastActivity["idle"] = time.Now().Add(-2 * time.Minute)
@@ -627,7 +627,7 @@ func TestWorkerWakesAfterCompletingBatchWithConcurrentEnqueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := &extractionModel{entered: make(chan struct{}, 2), release: make(chan struct{})}
 		s, _ := newFixture(t, m)
-		defer s.Close()
+		defer func() { _ = s.Close() }()
 		u, _ := queueEvidence(t, s, "first", "first-turn", "我喝咖啡不加糖")
 		queueEvidence(t, s, "following", "following-turn", "我喝茶不加糖")
 		for _, id := range []string{"first", "following"} {
@@ -668,7 +668,7 @@ func TestWorkerTrivialDeferralWaitsForEligibleSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := &extractionModel{}
 		s, _ := newFixture(t, m)
-		defer s.Close()
+		defer func() { _ = s.Close() }()
 		u, _ := queueEvidence(t, s, "small", "small-turn", "好的")
 		queueEvidence(t, s, "empty", "empty-turn", "   ")
 		queueEvidence(t, s, "busy", "busy-turn", "我喝咖啡不加糖")

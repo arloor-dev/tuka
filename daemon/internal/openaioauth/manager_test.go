@@ -85,7 +85,7 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 				"kid": m.kid,
 				"use": "sig",
 				"alg": "RS256",
-				"n":   base64.RawURLEncoding.EncodeToString(m.key.PublicKey.N.Bytes()),
+				"n":   base64.RawURLEncoding.EncodeToString(m.key.N.Bytes()),
 				"e":   base64.RawURLEncoding.EncodeToString(eBytes),
 			}},
 		})
@@ -99,7 +99,6 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 		m.tokenRequests = append(m.tokenRequests, r.Form)
 		grant := r.Form.Get("grant_type")
 		nextScope := m.nextScope
-		refreshErr := m.nextRefreshError
 		earliest := m.earliestRefreshAt
 		delay := m.refreshDelay
 		onRefresh := m.onRefresh
@@ -121,7 +120,7 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 				time.Sleep(delay)
 			}
 			m.mu.Lock()
-			refreshErr = m.nextRefreshError
+			refreshErr := m.nextRefreshError
 			m.mu.Unlock()
 			n := m.refreshCounter.Add(1)
 			if refreshErr != "" {
@@ -175,10 +174,6 @@ func newMockOIDCServer(t *testing.T) *mockOIDCServer {
 	m.server = httptest.NewServer(mux)
 	t.Cleanup(m.server.Close)
 	return m
-}
-
-func (m *mockOIDCServer) signIDToken(t *testing.T, iss, aud, nonce, email, name, planType string) string {
-	return m.signIDTokenWithAccount(t, iss, aud, nonce, "user_123", "", email, name, planType)
 }
 
 func (m *mockOIDCServer) signIDTokenWithAccount(t *testing.T, iss, aud, nonce, sub, chatgptAcctID, email, name, planType string) string {
@@ -267,7 +262,7 @@ func TestDynamicRegistrationAndReauthReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET callback: %v", err)
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("callback status = %d, want 200", resp.StatusCode)
 	}
@@ -564,7 +559,7 @@ func TestMultiAccountLoginSwitchReauthAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("callback 1: %v", err)
 	}
-	cb1.Body.Close()
+	_ = cb1.Body.Close()
 
 	st1 := mgr.Status()
 	if len(st1.Accounts) != 1 || st1.Email != "alice@example.com" || st1.ActiveAccountID == "" {
@@ -599,7 +594,7 @@ func TestMultiAccountLoginSwitchReauthAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("callback 2: %v", err)
 	}
-	cb2.Body.Close()
+	_ = cb2.Body.Close()
 
 	st2 := mgr.Status()
 	if len(st2.Accounts) != 2 || st2.Email != "bob@example.com" {
@@ -638,7 +633,7 @@ func TestMultiAccountLoginSwitchReauthAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("callback 3: %v", err)
 	}
-	cb3.Body.Close()
+	_ = cb3.Body.Close()
 	if len(mgr.Status().Accounts) != 3 {
 		t.Fatalf("expected 3 accounts (two workspaces for alice + bob), got %+v", mgr.Status().Accounts)
 	}
@@ -690,7 +685,7 @@ func TestMultiAccountLoginSwitchReauthAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("callback reauth bob: %v", err)
 	}
-	cbRe.Body.Close()
+	_ = cbRe.Body.Close()
 	if len(mgr.Status().Accounts) != 3 || mgr.Status().ActiveAccountID != bobID {
 		t.Fatalf("reauth should deduplicate and activate bob: %+v", mgr.Status())
 	}

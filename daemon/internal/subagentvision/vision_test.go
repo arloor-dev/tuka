@@ -13,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 )
 
@@ -224,6 +226,8 @@ func TestFallbackModelStripsVisionAndDisablesQueueOnUnsupportedCapability(t *tes
 	}
 }
 
+func (imageContext) ToolConfirmation() *toolconfirmation.ToolConfirmation { return nil }
+
 func TestCropToolMapsViewportCoordinatesAndBlocksOutsideDir(t *testing.T) {
 	dir := t.TempDir()
 	shotPath := writeTestPNG(t, dir, "shot-1.png", 2000, 1000)
@@ -248,25 +252,28 @@ func TestCropToolMapsViewportCoordinatesAndBlocksOutsideDir(t *testing.T) {
 		t.Fatalf("NewCropTool: %v", err)
 	}
 
-	runnerTool, ok := cropTool.(interface {
-		Run(ctx interface{}, args any) (map[string]any, error)
+	runner, ok := cropTool.(interface {
+		Run(agent.Context, any) (map[string]any, error)
 	})
-	_ = runnerTool
-	_ = ok
-
-	// Test path boundary helper directly and invoke via functiontool interface.
-	if _, err := resolveScreenshotInDir(outsidePath, dir); err == nil {
+	if !ok {
+		t.Fatal("crop tool is not runnable")
+	}
+	ctx := imageContext{base: t.Context()}
+	args := map[string]any{"path": outsidePath, "x": 10, "y": 20, "width": 100, "height": 50}
+	if _, err := runner.Run(ctx, args); err == nil || len(saved) != 0 {
 		t.Fatal("expected outside screenshot path to be rejected")
 	}
-	if resolved, err := resolveScreenshotInDir(shotPath, dir); err != nil || resolved == "" {
-		t.Fatalf("expected valid screenshot path inside dir, got %q err=%v", resolved, err)
+	args["path"] = shotPath
+	result, err := runner.Run(ctx, args)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Execute via prepared crop to verify end-to-end crop persistence when invoked by ADK.
-	type adkRunnable interface {
-		Run(ctx interface{}, args any) (map[string]any, error)
+	if len(saved) != 1 || result["crop_path"] != saved[0] || result["coordinate_space"] != "CSS viewport px" {
+		t.Fatalf("unexpected crop: %v, saved: %v", result, saved)
 	}
-	_ = saved
+	if w, h, err := ImageDimensions(saved[0]); err != nil || w != 200 || h != 100 {
+		t.Fatalf("crop dimensions = %dx%d, want 200x100: %v", w, h, err)
+	}
 }
 
 func TestPendingQueueViewportLookupResolvesSymlinks(t *testing.T) {

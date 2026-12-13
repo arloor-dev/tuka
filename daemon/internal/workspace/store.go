@@ -135,7 +135,7 @@ func (s *Store) List(ctx context.Context, user string) ([]Project, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	result := []Project{}
 	for rows.Next() {
 		var p Project

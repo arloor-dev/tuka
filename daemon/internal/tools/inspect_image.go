@@ -246,7 +246,7 @@ func (s *FileService) ReadLocalImage(ctx context.Context, path string, runDirs [
 	if err != nil {
 		return nil, "", filesystemToolError(operation, "file could not be opened", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil {
 		return nil, "", filesystemToolError(operation, "file is unavailable", err)

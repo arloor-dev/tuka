@@ -341,7 +341,7 @@ func (p *Plugin) patchInteractiveCard(
 	card string,
 ) error {
 	if event == nil {
-		return fmt.Errorf("Feishu card action event is required")
+		return fmt.Errorf("feishu card action event is required")
 	}
 	if token := strings.TrimSpace(event.Token); token != "" {
 		if err := p.updateInteractiveCard(ctx, token, card); err == nil {
@@ -355,15 +355,15 @@ func (p *Plugin) patchInteractiveCard(
 	}
 	messageID := strings.TrimSpace(event.MessageID)
 	if messageID == "" {
-		return fmt.Errorf("Feishu card message ID is required")
+		return fmt.Errorf("feishu card message ID is required")
 	}
 	if p.patchCard != nil {
 		return p.patchCard(ctx, messageID, card)
 	}
 	if p.apiClient == nil {
-		return fmt.Errorf("Feishu API client is not configured")
+		return fmt.Errorf("feishu API client is not configured")
 	}
-	resp, err := p.apiClient.Im.V1.Message.Patch(ctx,
+	resp, err := p.apiClient.Im.Message.Patch(ctx,
 		larkim.NewPatchMessageReqBuilder().
 			MessageId(messageID).
 			Body(larkim.NewPatchMessageReqBodyBuilder().Content(card).Build()).
@@ -386,7 +386,7 @@ func (p *Plugin) updateInteractiveCard(ctx context.Context, token, card string) 
 		return p.updateCard(ctx, token, card)
 	}
 	if p.apiClient == nil {
-		return fmt.Errorf("Feishu API client is not configured")
+		return fmt.Errorf("feishu API client is not configured")
 	}
 	var document any
 	if err := json.Unmarshal([]byte(card), &document); err != nil {

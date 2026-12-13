@@ -156,7 +156,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("create temp dir: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	snapshotDB := filepath.Join(tmpDir, "tuka-snapshot.db")
 	if err := snapshotSQLite(ctx, srcDB, snapshotDB); err != nil {
@@ -167,7 +167,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("open snapshot session service: %w", err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	if opts.list {
 		if strings.TrimSpace(opts.sessionID) != "" {
@@ -239,7 +239,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	fmt.Fprintf(stderr, "Session %s: %d events in slice (slice_mode=%s, cutoff=%q, prompt=%s), running %d model(s)...\n",
+	_, _ = fmt.Fprintf(stderr, "Session %s: %d events in slice (slice_mode=%s, cutoff=%q, prompt=%s), running %d model(s)...\n",
 		opts.sessionID, len(sliced.Events), opts.sliceMode, sliced.CutoffEventID, promptKind, len(modelCfgs))
 
 	results := make([]evalResult, len(modelCfgs))
@@ -259,7 +259,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			if sumErr != nil {
 				res.Error = sumErr.Error()
 				results[idx] = res
-				fmt.Fprintf(stderr, "  [%s/%s] setup error: %v\n", res.ID, res.Model, sumErr)
+				_, _ = fmt.Fprintf(stderr, "  [%s/%s] setup error: %v\n", res.ID, res.Model, sumErr)
 				return
 			}
 			start := time.Now()
@@ -275,13 +275,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			if runErr != nil {
 				res.Error = runErr.Error()
 				results[idx] = res
-				fmt.Fprintf(stderr, "  [%s/%s] failed in %dms: %v\n", res.ID, res.Model, res.DurationMs, runErr)
+				_, _ = fmt.Fprintf(stderr, "  [%s/%s] failed in %dms: %v\n", res.ID, res.Model, res.DurationMs, runErr)
 				return
 			}
 			res.SummaryText = extractContentText(sumRes.Content)
 			res.SummaryChars = len([]rune(res.SummaryText))
 			results[idx] = res
-			fmt.Fprintf(stderr, "  [%s/%s] ok in %dms (prompt=%d out=%d thought=%d chars=%d)\n",
+			_, _ = fmt.Fprintf(stderr, "  [%s/%s] ok in %dms (prompt=%d out=%d thought=%d chars=%d)\n",
 				res.ID, res.Model, res.DurationMs, res.PromptTokens, res.OutputTokens, res.ThoughtTokens, res.SummaryChars)
 		}(i, mc)
 	}
@@ -309,7 +309,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := os.WriteFile(opts.outJSON, append(data, '\n'), 0o600); err != nil {
 			return fmt.Errorf("write json report: %w", err)
 		}
-		fmt.Fprintf(stderr, "Wrote JSON report to %s\n", opts.outJSON)
+		_, _ = fmt.Fprintf(stderr, "Wrote JSON report to %s\n", opts.outJSON)
 	}
 
 	md := renderMarkdownReport(report)
@@ -317,7 +317,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		if err := os.WriteFile(opts.outMarkdown, []byte(md), 0o600); err != nil {
 			return fmt.Errorf("write markdown report: %w", err)
 		}
-		fmt.Fprintf(stderr, "Wrote Markdown report to %s\n", opts.outMarkdown)
+		_, _ = fmt.Fprintf(stderr, "Wrote Markdown report to %s\n", opts.outMarkdown)
 		return nil
 	}
 	_, err = io.WriteString(stdout, md)
@@ -352,7 +352,7 @@ func snapshotSQLite(ctx context.Context, srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.ExecContext(ctx, "VACUUM INTO ?", absDst); err != nil {
 		return err
 	}
@@ -364,7 +364,7 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
@@ -396,7 +396,7 @@ func listRecentSessions(ctx context.Context, db *sql.DB, opts cliOptions, w io.W
 	if err != nil {
 		return fmt.Errorf("query sessions: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	type sessionRow struct {
 		sid         string
@@ -415,13 +415,19 @@ func listRecentSessions(ctx context.Context, db *sql.DB, opts cliOptions, w io.W
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	rows.Close()
+	if err := rows.Close(); err != nil {
+		return err
+	}
 
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "SESSION_ID\tEVENTS\tCOMPACTIONS\tLAST_ACTIVITY\tFIRST_USER_MESSAGE")
+	if _, err := fmt.Fprintln(tw, "SESSION_ID\tEVENTS\tCOMPACTIONS\tLAST_ACTIVITY\tFIRST_USER_MESSAGE"); err != nil {
+		return err
+	}
 	for _, r := range sessions {
 		preview := firstUserMessagePreview(ctx, db, opts.appName, opts.userID, r.sid)
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%s\n", r.sid, r.total, r.compactions, r.lastTS, preview)
+		if _, err := fmt.Fprintf(tw, "%s\t%d\t%d\t%s\t%s\n", r.sid, r.total, r.compactions, r.lastTS, preview); err != nil {
+			return err
+		}
 	}
 	return tw.Flush()
 }
@@ -436,7 +442,7 @@ func firstUserMessagePreview(ctx context.Context, db *sql.DB, appName, userID, s
 	if err != nil {
 		return ""
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
@@ -470,27 +476,31 @@ func listSessionCompactions(ctx context.Context, sessions session.Service, opts 
 		return fmt.Errorf("load session %q: %w", opts.sessionID, err)
 	}
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "COMPACTION_INDEX\tEVENT_POS\tEVENT_ID\tTIMESTAMP\tCOVERED_END\tSUMMARY_CHARS")
+	if _, err := fmt.Fprintln(tw, "COMPACTION_INDEX\tEVENT_POS\tEVENT_ID\tTIMESTAMP\tCOVERED_END\tSUMMARY_CHARS"); err != nil {
+		return err
+	}
 	pos := 0
 	compIdx := 0
 	for ev := range resp.Session.Events().All() {
 		if ev != nil && ev.Actions.Compaction != nil {
 			compIdx++
 			summary := extractContentText(ev.Actions.Compaction.CompactedContent)
-			fmt.Fprintf(tw, "%d\t%d\t%s\t%s\t%s\t%d\n",
+			if _, err := fmt.Fprintf(tw, "%d\t%d\t%s\t%s\t%s\t%d\n",
 				compIdx,
 				pos,
 				ev.ID,
 				ev.Timestamp.Format(time.RFC3339),
 				ev.Actions.Compaction.EndTimestamp.Format(time.RFC3339),
 				len([]rune(summary)),
-			)
+			); err != nil {
+				return err
+			}
 		}
 		pos++
 	}
 	if compIdx == 0 {
-		fmt.Fprintf(w, "Session %s has %d events and 0 compaction events.\n", opts.sessionID, pos)
-		return nil
+		_, err := fmt.Fprintf(w, "Session %s has %d events and 0 compaction events.\n", opts.sessionID, pos)
+		return err
 	}
 	return tw.Flush()
 }

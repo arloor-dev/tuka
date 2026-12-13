@@ -18,7 +18,7 @@ func TestSessionCatalogPaginatesSearchesAndHidesEmptyFeishuSessions(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	for id, title := range map[string]string{
 		"session-1": "芯片研究",
@@ -133,7 +133,7 @@ func TestMetadataEventPreservesConversationActivityTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	createdAt := time.Date(2026, 8, 29, 12, 0, 0, 123_000_000, time.UTC)
 	created, err := services.Sessions.Create(
@@ -199,7 +199,7 @@ func TestCompactionEventPreservesConversationActivityTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	createdAt := time.Date(2026, 8, 29, 12, 0, 0, 123_000_000, time.UTC)
 	created, err := services.Sessions.Create(
@@ -265,7 +265,7 @@ func TestPersistentSessionServicePersistsTranscriptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	created, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
 		AppName: "tuke", UserID: "owner", SessionID: "session-transcriptions",
@@ -305,7 +305,7 @@ func TestPersistentSessionServiceReportsErrNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	_, err = services.Sessions.Get(context.Background(), &session.GetRequest{
 		AppName: "tuke", UserID: "owner", SessionID: "does-not-exist",
@@ -350,7 +350,7 @@ func TestPersistentServicesRestoreActivityIndexAfterMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer restarted.Close()
+	defer func() { _ = restarted.Close() }()
 	var count int
 	if err := restarted.db.QueryRow(
 		`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?`,
@@ -393,7 +393,7 @@ func TestPersistentServicesRestoreFeishuSessionSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer restarted.Close()
+	defer func() { _ = restarted.Close() }()
 	sessionID, ok, err := restarted.FeishuSelections.Get(
 		context.Background(), "topic:chat-1:thread-1", "owner-1",
 	)

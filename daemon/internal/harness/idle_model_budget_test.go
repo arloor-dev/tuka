@@ -54,7 +54,7 @@ func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, ret
 		switch r.URL.Path {
 		case "/v1/models":
 			catalogCalls.Add(1)
-			fmt.Fprint(w, `{"data":[{"id":"gpt-large","context_window":100000},{"id":"gpt-small","context_window":15000}]}`)
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"gpt-large","context_window":100000},{"id":"gpt-small","context_window":15000}]}`)
 		case "/v1/responses":
 			var req struct {
 				Model string
@@ -76,8 +76,8 @@ func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, ret
 			}
 			body := fmt.Sprintf(`{"id":"resp-test","model":%q,"status":"completed","output":[{"type":"message","id":"msg-test","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Short response."}]}]}`, req.Model)
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-test\",\"delta\":\"Short response.\"}\n\n")
-			fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":"+body+"}\n\n")
+			_, _ = fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-test\",\"delta\":\"Short response.\"}\n\n")
+			_, _ = fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":"+body+"}\n\n")
 		default:
 			t.Errorf("unexpected provider path: %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -98,7 +98,7 @@ func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, ret
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
 		AppName: "tuka", UserID: "local", SessionID: "chat",
 		State: map[string]any{"modelProvider": "openai"},

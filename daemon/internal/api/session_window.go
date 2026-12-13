@@ -330,9 +330,10 @@ func nudgeWindowStartForToolPairs(events []EventView, start, end int) int {
 					continue
 				}
 				key := toolCallKey(ev.InvocationID, part.CallID)
-				if part.Type == "tool_call" {
+				switch part.Type {
+				case "tool_call":
 					calls[key] = struct{}{}
-				} else if part.Type == "tool_result" {
+				case "tool_result":
 					if _, ok := calls[key]; !ok {
 						unmatched[key] = struct{}{}
 					}

@@ -84,7 +84,7 @@ func fetchDiscovery(ctx context.Context, client *http.Client, issuer string) (di
 	if err != nil {
 		return fallback, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return fallback, fmt.Errorf("discovery returned status %d", resp.StatusCode)
 	}
@@ -160,7 +160,7 @@ func fetchJWKS(ctx context.Context, client *http.Client, jwksURI string) (map[st
 	if err != nil {
 		return nil, nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, fmt.Errorf("jwks returned status %d", resp.StatusCode)
 	}

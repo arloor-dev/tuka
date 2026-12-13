@@ -320,18 +320,15 @@ fn render_markdown_doc_styled(
         .gap(if compact { px(6.5) } else { px(10.5) })
         .w_full()
         .min_w_0();
+    let context = BlockContext {
+        workspace_root,
+        api,
+        compact,
+        on_preview_image,
+    };
     for (idx, block) in doc.committed_blocks().iter().enumerate() {
         let block_id = SharedString::from(format!("{turn_key}:c:{idx}"));
-        container = container.child(render_block(
-            block_id,
-            block,
-            workspace_root,
-            api,
-            compact,
-            on_preview_image,
-            false,
-            cx,
-        ));
+        container = container.child(render_block(block_id, block, context, false, cx));
     }
     let tail = doc.tail_blocks();
     let open_fence = doc.has_open_fence();
@@ -340,10 +337,7 @@ fn render_markdown_doc_styled(
         container = container.child(render_block(
             block_id,
             block,
-            workspace_root,
-            api,
-            compact,
-            on_preview_image,
+            context,
             open_fence && idx + 1 == tail.len(),
             cx,
         ));
@@ -380,16 +374,27 @@ pub(crate) fn inline_spans_plain_text(spans: &[InlineSpan]) -> String {
     out
 }
 
+#[derive(Clone, Copy)]
+struct BlockContext<'a> {
+    workspace_root: &'a str,
+    api: &'a ApiClient,
+    compact: bool,
+    on_preview_image: Option<&'a OnPreviewImage>,
+}
+
 fn render_block(
     id: SharedString,
     block: &MdBlock,
-    workspace_root: &str,
-    api: &ApiClient,
-    compact: bool,
-    on_preview_image: Option<&OnPreviewImage>,
+    context: BlockContext<'_>,
     open_fence: bool,
     cx: &App,
 ) -> AnyElement {
+    let BlockContext {
+        workspace_root,
+        api,
+        compact,
+        on_preview_image,
+    } = context;
     let theme = cx.theme();
     let body_size = if compact {
         typography::COMPACT_BODY
@@ -484,10 +489,7 @@ fn render_block(
                 render_block(
                     format!("{id}:quote:{index}").into(),
                     block,
-                    workspace_root,
-                    api,
-                    compact,
-                    on_preview_image,
+                    context,
                     open_fence && index + 1 == blocks.len(),
                     cx,
                 )
@@ -553,10 +555,7 @@ fn render_block(
                                 render_block(
                                     format!("{item_id}:{index}").into(),
                                     block,
-                                    workspace_root,
-                                    api,
-                                    compact,
-                                    on_preview_image,
+                                    context,
                                     open_fence && i + 1 == items.len() && index + 1 == item.len(),
                                     cx,
                                 )
@@ -1286,8 +1285,10 @@ fn aligned_cell(align: CellAlign) -> gpui::Div {
 const WORKSPACE_URL_CACHE_MAX: usize = 512;
 const WORKSPACE_URL_MISS_TTL: Duration = Duration::from_secs(3);
 
+type WorkspaceFileUrlCache = HashMap<(String, String), (Option<Url>, Instant)>;
+
 thread_local! {
-    static WORKSPACE_FILE_URL_CACHE: RefCell<HashMap<(String, String), (Option<Url>, Instant)>> =
+    static WORKSPACE_FILE_URL_CACHE: RefCell<WorkspaceFileUrlCache> =
         RefCell::new(HashMap::new());
 }
 
@@ -1512,8 +1513,7 @@ fn render_inline_text_segment(
 }
 
 fn render_inline_image(
-    block_id: &str,
-    idx: usize,
+    img_key: String,
     alt: &str,
     url: &str,
     workspace_root: &str,
@@ -1524,7 +1524,6 @@ fn render_inline_image(
     let shown = if alt.is_empty() { url } else { alt }.to_string();
     let resolved = resolve_markdown_image_source(url, workspace_root, api);
     let fallback = format!("图片加载失败：{shown}");
-    let img_key = format!("{block_id}:img:{idx}");
 
     match resolved {
         Some((source, open_target)) => render_image_frame(
@@ -1687,8 +1686,7 @@ fn render_inline_spans(
                 ));
             }
             stack = stack.child(render_inline_image(
-                block_id,
-                idx,
+                format!("{block_id}:img:{idx}"),
                 alt,
                 url,
                 workspace_root,

@@ -23,7 +23,7 @@ func loadBuiltinSkillsFiltered(ctx context.Context, skillsDir string, required [
 	if err != nil {
 		return nil, nil, fmt.Errorf("preload skills from %q: %w", skillsDir, err)
 	}
-	var effective skill.Source = preloaded
+	effective := preloaded
 	if len(excluded) > 0 {
 		excludeSet := make(map[string]struct{}, len(excluded))
 		for _, name := range excluded {

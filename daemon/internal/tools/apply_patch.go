@@ -292,7 +292,7 @@ func readPatchFile(path, action string) ([]byte, os.FileMode, error) {
 	if err != nil {
 		return nil, 0, filesystemToolError(operation, detail+": "+patchOSDetail(err), err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(file, maxPatchFileBytes+1))
 	if err != nil {
 		return nil, 0, filesystemToolError(operation, detail+": "+patchOSDetail(err), err)
@@ -363,17 +363,17 @@ func (s *FileService) writePatchFile(root string, file preparedPatchFile, change
 		exists := err == nil
 		if exists {
 			if !info.Mode().IsRegular() {
-				return fmt.Errorf("Failed to write file %s: target is not a regular file", path)
+				return fmt.Errorf("failed to write file %s: target is not a regular file", path)
 			}
 			mode = info.Mode().Perm()
 		} else if !mkdir || !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("Failed to write file %s: %w", path, err)
+			return fmt.Errorf("failed to write file %s: %w", path, err)
 		} else if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return fmt.Errorf("Failed to create parent directories for %s: %w", path, err)
+			return fmt.Errorf("failed to create parent directories for %s: %w", path, err)
 		}
 		s.forgetAllReads(path)
 		if err := atomicWriteFile(path, []byte(file.content), mode, exists); err != nil {
-			return fmt.Errorf("Failed to write file %s: %w", path, err)
+			return fmt.Errorf("failed to write file %s: %w", path, err)
 		}
 		changed[patchPathKey(path)] = true
 		return nil
@@ -415,9 +415,9 @@ func (s *FileService) writePatchFile(root string, file preparedPatchFile, change
 		}
 		if err != nil {
 			if file.Action == "move" {
-				return patchChange{Action: "add", Path: file.MoveTo}, fmt.Errorf("Failed to remove original %s: %w", file.source.path, err)
+				return patchChange{Action: "add", Path: file.MoveTo}, fmt.Errorf("failed to remove original %s: %w", file.source.path, err)
 			}
-			return patchChange{}, fmt.Errorf("Failed to delete file %s: %w", file.source.path, err)
+			return patchChange{}, fmt.Errorf("failed to delete file %s: %w", file.source.path, err)
 		}
 	}
 	return file.patchChange, nil

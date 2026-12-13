@@ -154,7 +154,9 @@ func TestConcurrentInspectionOrderIsolationAndLifetime(t *testing.T) {
 	if len(b.Inject(ctx, imageRequest("three"), nil)) != 2 {
 		t.Fatal("second batch missing")
 	}
-	b.AfterAgent(ctx)
+	if _, err := b.AfterAgent(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if len(b.pending) != 0 {
 		t.Fatal("run cleanup")
 	}

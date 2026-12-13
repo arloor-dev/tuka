@@ -776,7 +776,6 @@ func scanFirstValidJSONObject(raw string) string {
 					if json.Valid([]byte(candidate)) {
 						return candidate
 					}
-					break
 				}
 			}
 			if depth == 0 {

@@ -303,16 +303,15 @@ fn resolve_default_fonts(
         // to Microsoft YaHei.
         let system_has_harmony =
             pick_installed_font(WINDOWS_HARMONY_CANDIDATES, system_fonts).is_some();
-        if !system_has_harmony {
-            if let Some(bundled_harmony) =
+        if !system_has_harmony
+            && let Some(bundled_harmony) =
                 pick_installed_font(WINDOWS_HARMONY_CANDIDATES, all_fonts)
-            {
-                return (
-                    Some(bundled_harmony),
-                    mono,
-                    pick_installed_fallbacks(WINDOWS_SYSTEM_CJK_FALLBACK_CANDIDATES, system_fonts),
-                );
-            }
+        {
+            return (
+                Some(bundled_harmony),
+                mono,
+                pick_installed_fallbacks(WINDOWS_SYSTEM_CJK_FALLBACK_CANDIDATES, system_fonts),
+            );
         }
         return (
             pick_installed_font(WINDOWS_UI_FONT_CANDIDATES, all_fonts),
@@ -673,15 +672,17 @@ mod tests {
         assert_eq!(typography::scaled_mono_base(100), px(14.));
         assert_eq!(typography::BODY, rems(1.));
         assert_eq!(typography::USER_BUBBLE, typography::BODY);
-        assert!(typography::COMPOSER.0 >= 15. / 16.);
-        assert!(typography::META.0 >= 12. / 16.);
-        assert!(typography::HEADING_1.0 > typography::HEADING_2.0);
-        assert!(typography::HEADING_2.0 > typography::HEADING_3.0);
-        assert!(typography::HEADING_3.0 > typography::BODY.0);
-        assert!(typography::BODY.0 > typography::SIDEBAR_ITEM.0);
-        assert!(typography::SIDEBAR_ITEM.0 >= typography::COMPACT_BODY.0);
-        assert!(typography::COMPACT_BODY.0 > typography::META.0);
-        assert!(typography::CODE.0 > typography::META.0);
+        const {
+            assert!(typography::COMPOSER.0 >= 15. / 16.);
+            assert!(typography::META.0 >= 12. / 16.);
+            assert!(typography::HEADING_1.0 > typography::HEADING_2.0);
+            assert!(typography::HEADING_2.0 > typography::HEADING_3.0);
+            assert!(typography::HEADING_3.0 > typography::BODY.0);
+            assert!(typography::BODY.0 > typography::SIDEBAR_ITEM.0);
+            assert!(typography::SIDEBAR_ITEM.0 >= typography::COMPACT_BODY.0);
+            assert!(typography::COMPACT_BODY.0 > typography::META.0);
+            assert!(typography::CODE.0 > typography::META.0);
+        }
     }
 
     #[test]

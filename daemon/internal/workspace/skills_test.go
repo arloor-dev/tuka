@@ -66,7 +66,7 @@ func TestLocalSkillSourceLoadsFullBodyAndResources(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, err := io.ReadAll(rc)
-		rc.Close()
+		_ = rc.Close()
 		if err != nil || string(data) != want {
 			t.Fatalf("%s = %q, %v", rel, data, err)
 		}
@@ -131,7 +131,7 @@ func TestLocalSkillSourceSymlinksAndDeniedPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rc.Close()
+	_ = rc.Close()
 	if _, err := src.LoadResource(ctx, "linked", "references/escape.txt"); !errors.Is(err, skill.ErrInvalidResourcePath) {
 		t.Fatalf("escaped symlink: %v", err)
 	}

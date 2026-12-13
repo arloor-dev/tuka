@@ -353,18 +353,16 @@ fn press_tray_icon_for_app(
     })();
     if let Some(hwnd) = opened_overflow
         && overflow_window() == Some(hwnd)
-    {
-        if !tray
+        && (!tray
             .toggle
             .as_ref()
             .is_some_and(TrayButton::invoke_or_click)
             || poll(Duration::from_millis(100), || {
                 (overflow_window() != Some(hwnd)).then_some(())
             })
-            .is_none()
-        {
-            dismiss_overflow(hwnd);
-        }
+            .is_none())
+    {
+        dismiss_overflow(hwnd);
     }
     let foreground = unsafe { GetForegroundWindow() };
     let mut restored = false;

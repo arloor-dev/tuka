@@ -51,7 +51,7 @@ func (s *FetchService) FetchImage(ctx context.Context, rawURL string) ([]byte, s
 		}
 		if isRedirectStatus(resp.StatusCode) {
 			location := strings.TrimSpace(resp.Header.Get("Location"))
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if location == "" {
 				return nil, "", toolError(ErrorRedirect, "web_fetch", "redirect response omitted Location", nil)
 			}
@@ -73,11 +73,11 @@ func (s *FetchService) FetchImage(ctx context.Context, rawURL string) ([]byte, s
 			continue
 		}
 		if err := fetchStatusError(resp.StatusCode); err != nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			return nil, "", err
 		}
 		body, err := s.readBody(resp)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if err != nil {
 			return nil, "", err
 		}

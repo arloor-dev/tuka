@@ -13,6 +13,8 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
+type PressedLink = Rc<RefCell<Option<(Point<Pixels>, String)>>>;
+
 thread_local! {
     static FRAME_SELECTION_ORDER: Cell<u64> = const { Cell::new(0) };
 }
@@ -139,14 +141,14 @@ struct OwnedRichSelection {
     last_text: SharedString,
     projected_copy: Rc<RefCell<String>>,
     full_clean_text: Rc<RefCell<String>>,
-    pressed_link: Rc<RefCell<Option<(Point<Pixels>, String)>>>,
+    pressed_link: PressedLink,
     _refresh: Subscription,
 }
 
 pub struct SelectableRichLayoutState {
     handle: TextSelectionHandle,
     projected_copy: Rc<RefCell<String>>,
-    pressed_link: Rc<RefCell<Option<(Point<Pixels>, String)>>>,
+    pressed_link: PressedLink,
 }
 
 fn selection_quad_bounds(
@@ -236,10 +238,10 @@ impl Element for SelectableRichText {
                             if handle_for_copy.has_local_selection(cx) {
                                 return full_for_copy.borrow().clone();
                             }
-                            if let Some(snapshot) = handle_for_copy.snapshot(cx) {
-                                if snapshot.coverage() == TextSelectionCoverage::Full {
-                                    return full_for_copy.borrow().clone();
-                                }
+                            if let Some(snapshot) = handle_for_copy.snapshot(cx)
+                                && snapshot.coverage() == TextSelectionCoverage::Full
+                            {
+                                return full_for_copy.borrow().clone();
                             }
                             projected_for_copy.borrow().clone()
                         },

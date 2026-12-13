@@ -402,7 +402,7 @@ func TestAskUserDismissAndCancelOverAPI(t *testing.T) {
 			sseDone <- "ERR:" + err.Error()
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		var buf bytes.Buffer
 		_, _ = buf.ReadFrom(resp.Body)
 		sseDone <- buf.String()

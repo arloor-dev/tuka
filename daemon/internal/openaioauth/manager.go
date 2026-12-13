@@ -1587,7 +1587,7 @@ func (m *Manager) exchangeToken(ctx context.Context, endpoint string, form url.V
 	if err != nil {
 		return tokenResponse{}, oauthErrorResponse{}, 0, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTokenRespBytes))
 	if err != nil {
 		return tokenResponse{}, oauthErrorResponse{}, resp.StatusCode, err
@@ -1627,7 +1627,7 @@ func (m *Manager) revokeToken(ctx context.Context, endpoint, clientID, token str
 			lastErr = err
 		} else {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				return nil
 			}

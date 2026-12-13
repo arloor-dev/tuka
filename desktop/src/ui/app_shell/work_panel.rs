@@ -809,7 +809,7 @@ pub(crate) fn progress_event(
     key: &str,
     t: TodoSnapshot<'_>,
     expanded: bool,
-    toggle: Rc<dyn Fn(String, &mut App)>,
+    toggle: crate::ui::AppCallback<String>,
     cx: &App,
 ) -> gpui::AnyElement {
     let label = progress_label(t);

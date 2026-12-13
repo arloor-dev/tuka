@@ -144,8 +144,8 @@ func runUnixShellProbe(parentCtx context.Context, shellPath string, args []strin
 		return nil, false
 	}
 
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
 
 	select {
 	case <-done:
@@ -159,6 +159,8 @@ func runUnixShellProbe(parentCtx context.Context, shellPath string, args []strin
 		select {
 		case <-done:
 		case <-time.After(250 * time.Millisecond):
+			// Wait may still be copying output into stdout.
+			return nil, false
 		}
 		return ParseFramedEnv(stdout.Bytes())
 	}

@@ -313,6 +313,7 @@ pub struct DisplayTurn {
     pub author: String,
     pub mode: Option<String>,
     pub partial: bool,
+    #[cfg(test)]
     pub timestamp: String,
     /// Plain text for user turns (user bubbles are rendered as selectable text, not Markdown).
     pub user_text: String,
@@ -337,6 +338,7 @@ impl DisplayTurn {
             author: event.author.clone(),
             mode: event.mode.clone(),
             partial: event.partial,
+            #[cfg(test)]
             timestamp: event.timestamp.clone(),
             user_text: String::new(),
             images: Vec::new(),
@@ -478,6 +480,7 @@ impl SessionViewModel {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    #[cfg(test)]
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
@@ -629,6 +632,7 @@ impl SessionViewModel {
     }
 
     /// Counts total tool invocations across the session.
+    #[cfg(test)]
     pub fn tool_call_count(&self) -> usize {
         self.turns.iter().map(|t| t.tool_calls.len()).sum()
     }
@@ -642,10 +646,10 @@ impl SessionViewModel {
             if turn.is_user() {
                 break;
             }
-            if let Some(comp) = &turn.compaction {
-                if comp.status == "compacting" {
-                    return "正在压缩上下文…".into();
-                }
+            if let Some(comp) = &turn.compaction
+                && comp.status == "compacting"
+            {
+                return "正在压缩上下文…".into();
             }
             if let Some(tc) = turn.tool_calls.iter().rev().find(|c| !c.completed) {
                 if tc.name == "ask_user" {
@@ -813,18 +817,19 @@ impl SessionViewModel {
             return;
         }
         let resp_key = response_identity(event);
-        if let Some(&idx) = self.partial_by_response.get(&resp_key) {
-            if idx < self.turns.len() && self.turns[idx].partial {
-                let turn = &mut self.turns[idx];
-                apply_parts_incremental(turn, &event.parts);
-                if event.usage.is_some() {
-                    turn.usage = event.usage.clone();
-                }
-                if event.error.is_some() {
-                    turn.error = event.error.clone();
-                }
-                return;
+        if let Some(&idx) = self.partial_by_response.get(&resp_key)
+            && idx < self.turns.len()
+            && self.turns[idx].partial
+        {
+            let turn = &mut self.turns[idx];
+            apply_parts_incremental(turn, &event.parts);
+            if event.usage.is_some() {
+                turn.usage = event.usage.clone();
             }
+            if event.error.is_some() {
+                turn.error = event.error.clone();
+            }
+            return;
         }
         let mut turn = DisplayTurn::new(event, format!("partial:{resp_key}"));
         apply_parts_incremental(&mut turn, &event.parts);
@@ -940,18 +945,19 @@ impl SessionViewModel {
             .collect();
 
         // Replace matching partial preview in place if present.
-        if let Some(prev_idx) = self.partial_by_response.remove(&resp_key) {
-            if prev_idx < self.turns.len() && self.turns[prev_idx].partial {
-                // Preserve hosted tool completion indicators and their streamed
-                // position relative to prose when canonical omits them.
-                reconcile_hosted_tool_segments(&mut canonical, &self.turns[prev_idx]);
-                self.turns[prev_idx] = canonical;
-                self.register_turn_tools(prev_idx);
-                if !tool_results_inline.is_empty() {
-                    self.apply_tool_results(&event.invocation_id, &tool_results_inline);
-                }
-                return;
+        if let Some(prev_idx) = self.partial_by_response.remove(&resp_key)
+            && prev_idx < self.turns.len()
+            && self.turns[prev_idx].partial
+        {
+            // Preserve hosted tool completion indicators and their streamed
+            // position relative to prose when canonical omits them.
+            reconcile_hosted_tool_segments(&mut canonical, &self.turns[prev_idx]);
+            self.turns[prev_idx] = canonical;
+            self.register_turn_tools(prev_idx);
+            if !tool_results_inline.is_empty() {
+                self.apply_tool_results(&event.invocation_id, &tool_results_inline);
             }
+            return;
         }
 
         let has_visible = canonical.has_thinking()
@@ -989,20 +995,19 @@ impl SessionViewModel {
         }
         if !invocation_id.is_empty() {
             let key = (invocation_id.to_string(), call_id.to_string());
-            if let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key) {
-                if let Some(turn) = self.turns.get_mut(turn_idx) {
-                    if let Some(tool) = turn.tool_calls.get_mut(tool_idx) {
-                        if !tool.completed {
-                            if result.is_some() {
-                                tool.result = result;
-                            }
-                            tool.completed = true;
-                            self.bump_revision();
-                            return true;
-                        }
-                        return false;
+            if let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key)
+                && let Some(turn) = self.turns.get_mut(turn_idx)
+                && let Some(tool) = turn.tool_calls.get_mut(tool_idx)
+            {
+                if !tool.completed {
+                    if result.is_some() {
+                        tool.result = result;
                     }
+                    tool.completed = true;
+                    self.bump_revision();
+                    return true;
                 }
+                return false;
             }
         }
         for turn in self.turns.iter_mut().rev() {
@@ -1030,11 +1035,11 @@ impl SessionViewModel {
             }
             let key = (invocation_id.to_string(), part.call_id.clone());
             if let Some(&(turn_idx, tool_idx)) = self.tool_index.get(&key) {
-                if let Some(turn) = self.turns.get_mut(turn_idx) {
-                    if let Some(tool) = turn.tool_calls.get_mut(tool_idx) {
-                        tool.result = part.result.clone();
-                        tool.completed = true;
-                    }
+                if let Some(turn) = self.turns.get_mut(turn_idx)
+                    && let Some(tool) = turn.tool_calls.get_mut(tool_idx)
+                {
+                    tool.result = part.result.clone();
+                    tool.completed = true;
                 }
             } else {
                 // Fallback scan by call_id if invocation_id was omitted in a fixture.
@@ -2299,8 +2304,10 @@ mod tests {
 
     #[test]
     fn live_compaction_replaces_in_place_and_updates_active_status() {
-        let mut vm = SessionViewModel::default();
-        vm.running = true;
+        let mut vm = SessionViewModel {
+            running: true,
+            ..Default::default()
+        };
         vm.apply_event(&make_event(
             "compaction:inv1:1",
             "compaction:inv1:1",

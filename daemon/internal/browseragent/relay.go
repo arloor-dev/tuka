@@ -587,7 +587,7 @@ func (r *CDPRelay) BeginTakeover() func() {
 	if r == nil {
 		return func() {}
 	}
-	_ = r.lockStateWrite(nil)
+	_ = r.lockStateWrite(context.Background())
 	r.mu.Lock()
 	r.takeoverCount++
 	becameActive := r.takeoverCount == 1
@@ -603,7 +603,7 @@ func (r *CDPRelay) BeginTakeover() func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			_ = r.lockStateWrite(nil)
+			_ = r.lockStateWrite(context.Background())
 			r.mu.Lock()
 			if r.takeoverCount > 0 {
 				r.takeoverCount--
@@ -1203,7 +1203,7 @@ func (r *CDPRelay) handleExtensionWS(w http.ResponseWriter, req *http.Request) {
 						supportsActionNotes = true
 					}
 				}
-				_ = r.lockStateWrite(nil)
+				_ = r.lockStateWrite(context.Background())
 				r.mu.Lock()
 				var syncTakeoverActive *bool
 				var syncTabGroup *TabGroupSpec

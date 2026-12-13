@@ -14,7 +14,7 @@ func loadSystemProxyPlatform() httpproxy.Config {
 	if err != nil {
 		return httpproxy.Config{}
 	}
-	defer k.Close()
+	defer func() { _ = k.Close() }()
 
 	enabled, _, err := k.GetIntegerValue("ProxyEnable")
 	if err != nil || enabled == 0 {

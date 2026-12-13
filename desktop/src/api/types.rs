@@ -412,7 +412,7 @@ pub struct RunSSERequest {
 #[derive(Debug, Clone)]
 pub enum RunStreamMessage {
     Session(SessionSSEEvent),
-    Event(EventView),
+    Event(Box<EventView>),
     Done,
     Error(ErrorView),
 }

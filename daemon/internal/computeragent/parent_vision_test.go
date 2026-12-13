@@ -171,8 +171,8 @@ func TestComputerSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 		if runErr != nil {
 			t.Fatalf("parentRunner.Run: %v", runErr)
 		}
-		if ev != nil && ev.LLMResponse.Content != nil {
-			for _, p := range ev.LLMResponse.Content.Parts {
+		if ev != nil && ev.Content != nil {
+			for _, p := range ev.Content.Parts {
 				if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
 					raw, _ := json.Marshal(p.FunctionResponse.Response)
 					_ = json.Unmarshal(raw, &toolOutput)

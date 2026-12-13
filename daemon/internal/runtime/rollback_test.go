@@ -104,7 +104,7 @@ func TestBeginRollbackReservesSessionAndTimesOutWithoutTruncation(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	svc := services.Sessions.(*serializedSessionService)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -148,7 +148,7 @@ func TestRollbackHistoryStateAndAtomicity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	svc := services.Sessions.(*serializedSessionService)
 	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "alice", SessionID: "chat", State: map[string]any{"modelProvider": "openai", "title": "title", "starred": true}})
 	if err != nil {

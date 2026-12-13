@@ -431,7 +431,7 @@ fn spawn_tray_hint_dialog(cx: &mut gpui::App) {
             .set_description(description)
             .show()
             .await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             if cx.has_global::<MainWindowHost>() {
                 cx.update_global::<MainWindowHost, _>(|host, _| {
                     host.showing_tray_hint = false;
@@ -584,8 +584,7 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
                 sidecar.clone(),
                 api.clone(),
                 updater.clone(),
-                preferences.clone(),
-                preferences_path.clone(),
+                (preferences.clone(), preferences_path.clone()),
                 window,
                 cx,
             )
@@ -623,7 +622,7 @@ fn open_main_window(start_hidden: bool, activate_after_open: bool, cx: &mut gpui
 
     cx.spawn(async move |cx| {
         let result = open_task.await;
-        let _ = cx.update(|cx| match result {
+        cx.update(|cx| match result {
             Ok(main_window) => {
                 let entity = app_entity.borrow_mut().take();
                 let mut open_updates = false;
@@ -1112,7 +1111,7 @@ fn main() {
                     }
                     _ => "检查更新…".to_string(),
                 };
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     if let Some(tray) = cx.try_global::<TrayHandle>() {
                         tray.set_update_label(&label);
                     }
@@ -1193,18 +1192,18 @@ fn main() {
             while let Ok(cmd) = tray_rx.recv().await {
                 match cmd {
                     TrayCommand::ShowWindow => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             open_or_activate_main_window(cx);
                         });
                     }
                     #[cfg(target_os = "macos")]
                     TrayCommand::ReopenIfParked => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             reopen_main_window_if_parked(cx);
                         });
                     }
                     TrayCommand::ToggleAutostart => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let target_enabled = !autostart::is_enabled();
                             let app_entity = cx
                                 .try_global::<MainWindowHost>()
@@ -1228,12 +1227,12 @@ fn main() {
                         });
                     }
                     TrayCommand::CheckUpdates => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             open_updates_window(cx);
                         });
                     }
                     TrayCommand::QuitApp => {
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let existing = cx
                                 .try_global::<MainWindowHost>()
                                 .map(|host| (host.main_window, host.app_entity.clone()));

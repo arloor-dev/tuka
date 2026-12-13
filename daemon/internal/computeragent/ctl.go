@@ -196,14 +196,15 @@ func (m *Manager) ResolveBinary() (string, error) {
 	}
 
 	if wd, wdErr := m.cfg.workingDir(); wdErr == nil && strings.TrimSpace(wd) != "" {
-		if m.cfg.goos == "windows" {
+		switch m.cfg.goos {
+		case "windows":
 			candidates = append(candidates,
 				filepath.Join(wd, "computer-use", "windows", "target", "release", binName),
 				filepath.Join(wd, "..", "computer-use", "windows", "target", "release", binName),
 				filepath.Join(wd, "computer-use", "bin", binName),
 				filepath.Join(wd, "..", "computer-use", "bin", binName),
 			)
-		} else if m.cfg.goos == "darwin" {
+		case "darwin":
 			candidates = append(candidates,
 				filepath.Join(wd, "computer-use", "macos", ".build", "release", binName),
 				filepath.Join(wd, "..", "computer-use", "macos", ".build", "release", binName),
@@ -214,12 +215,13 @@ func (m *Manager) ResolveBinary() (string, error) {
 	}
 
 	if home, homeErr := m.cfg.homeDir(); homeErr == nil && strings.TrimSpace(home) != "" {
-		if m.cfg.goos == "windows" {
+		switch m.cfg.goos {
+		case "windows":
 			candidates = append(candidates,
 				filepath.Join(home, ".tuka", "skills", "win-computer-use", "bin", binName),
 				filepath.Join(home, ".agents", "skills", "win-computer-use", "bin", binName),
 			)
-		} else if m.cfg.goos == "darwin" {
+		case "darwin":
 			candidates = append(candidates,
 				filepath.Join(home, ".tuka", "skills", "mac-computer-use", "bin", binName),
 				filepath.Join(home, ".agents", "skills", "mac-computer-use", "bin", binName),

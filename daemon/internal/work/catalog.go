@@ -108,7 +108,7 @@ func (f Files) migrate(sid string, ev *session.Event, call string, raw map[strin
 	if err != nil {
 		return entry{}, false
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	v, err := stageBody(root, id.String(), r.Revision, d, key.String(), ev.Timestamp.UTC())
 	if err != nil || f.commit(v) != nil {
 		return entry{}, false
@@ -306,7 +306,7 @@ func (t *turn) readVersion(v version) (ReadResult, error) {
 	key := v.ID + ":" + strconv.Itoa(v.Revision)
 	body, ok := t.memBodies[key]
 	if !ok {
-		return ReadResult{}, unavailable
+		return ReadResult{}, errArtifactUnavailable
 	}
 	return ReadResult{
 		ID:       v.ID,
@@ -333,11 +333,11 @@ func (t *turn) lookup(req ReadRequest) (ReadResult, error) {
 		return t.files.read(v)
 	}
 	if req.Path != "" || req.ID == "" {
-		return ReadResult{}, unavailable
+		return ReadResult{}, errArtifactUnavailable
 	}
 	e := t.docs.find(req.ID, req.Revision)
 	if e == nil {
-		return ReadResult{}, unavailable
+		return ReadResult{}, errArtifactUnavailable
 	}
 	return t.readVersion(e.version)
 }
@@ -345,7 +345,7 @@ func (t *turn) lookup(req ReadRequest) (ReadResult, error) {
 // RestoreCopy publishes only bytes matching an already committed session version.
 func (f Files) RestoreCopy(stored session.Session, id, file, body string) (string, error) {
 	if !f.allowPath || body == "" || len(body) > 65536 {
-		return "", unavailable
+		return "", errArtifactUnavailable
 	}
 	for _, e := range f.Catalog(stored) {
 		if e.ID != id || e.File != file {
@@ -359,7 +359,7 @@ func (f Files) RestoreCopy(stored session.Session, id, file, body string) (strin
 			original = "# " + e.Title + "\n\n" + body
 		}
 		if digest([]byte(original)) != e.Hash {
-			return "", unavailable
+			return "", errArtifactUnavailable
 		}
 		v, err := f.stage(id, e.Revision, Document{
 			Type:    e.Type,
@@ -369,9 +369,9 @@ func (f Files) RestoreCopy(stored session.Session, id, file, body string) (strin
 			Source:  id + "/" + file,
 		})
 		if err != nil || v.Hash != e.Hash || f.commit(v) != nil {
-			return "", unavailable
+			return "", errArtifactUnavailable
 		}
 		return filepath.Join(f.root, id, v.File), nil
 	}
-	return "", unavailable
+	return "", errArtifactUnavailable
 }

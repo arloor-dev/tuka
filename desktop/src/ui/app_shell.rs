@@ -27,8 +27,8 @@ use crate::ui::image_cache::{
 };
 use crate::ui::image_viewer::{
     ImageGallerySource, ImagePreviewItem, ImageViewerCallbacks, ImageViewerState, OnPreviewImage,
-    collect_conversation_images, collect_subagent_images_with_steps, render_image_viewer_overlay,
-    subagent_step_shot_key,
+    ViewerCaches, collect_conversation_images, collect_subagent_images_with_steps,
+    render_image_viewer_overlay, subagent_step_shot_key,
 };
 use crate::ui::markdown_view::{render_compact_markdown_doc, render_unified_diff_view};
 use crate::ui::memory_view::{
@@ -405,8 +405,7 @@ impl TukaApp {
         sidecar: SidecarManager,
         api: ApiClient,
         updater: UpdateManager,
-        preferences: DesktopPreferences,
-        preferences_path: PathBuf,
+        (preferences, preferences_path): (DesktopPreferences, PathBuf),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -436,13 +435,12 @@ impl TukaApp {
             window,
             |this, _, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => {
+                InputEvent::PressEnter { .. }
                     if this.active_page == ActivePage::Projects
                         && !this.project_saving
-                        && !this.project_roots.is_empty()
-                    {
-                        this.save_project(cx);
-                    }
+                        && !this.project_roots.is_empty() =>
+                {
+                    this.save_project(cx);
                 }
                 _ => {}
             },
@@ -462,10 +460,10 @@ impl TukaApp {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 cx.notify();
-                if let InputEvent::PressEnter { shift, secondary } = event {
-                    if !shift {
-                        this.submit_current_message(*secondary, window, cx);
-                    }
+                if let InputEvent::PressEnter { shift, secondary } = event
+                    && !shift
+                {
+                    this.submit_current_message(*secondary, window, cx);
                 }
             },
         ));
@@ -2538,8 +2536,7 @@ impl TukaApp {
                             }
                             if let (Some(sid), Some(call_id)) =
                                 (field("sessionId"), field("callId"))
-                            {
-                                if this.current_vm.session_id == sid {
+                                && this.current_vm.session_id == sid {
                                     let inv = field("invocationId").unwrap_or("");
                                     if this.current_vm
                                         .apply_early_tool_result(inv, call_id, result.cloned())
@@ -2547,7 +2544,6 @@ impl TukaApp {
                                         changed = true;
                                     }
                                 }
-                            }
                         }
                         "feishu_status" => {
                             let state = evt
@@ -2757,8 +2753,8 @@ impl TukaApp {
                             changed = true;
                         }
                         "run_steered" => {
-                            if let Some(raw_s) = evt.payload.get("steer") {
-                                if let Ok(steer) =
+                            if let Some(raw_s) = evt.payload.get("steer")
+                                && let Ok(steer) =
                                     serde_json::from_value::<SteerMessage>(raw_s.clone())
                                 {
                                     let sid = steer.session_id.clone();
@@ -2768,7 +2764,6 @@ impl TukaApp {
                                         changed = true;
                                     }
                                 }
-                            }
                         }
                         "run_steer_delivered" => {
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
@@ -2800,8 +2795,8 @@ impl TukaApp {
                             }
                         }
                         "user_question_requested" => {
-                            if let Some(raw_q) = evt.payload.get("question") {
-                                if let Ok(pq) =
+                            if let Some(raw_q) = evt.payload.get("question")
+                                && let Ok(pq) =
                                     serde_json::from_value::<PendingQuestion>(raw_q.clone())
                                 {
                                     let sid = pq.session_id.clone();
@@ -2825,7 +2820,6 @@ impl TukaApp {
                                         );
                                     }
                                 }
-                            }
                         }
                         "user_question_resolved" => {
                             let sid = evt
@@ -3380,10 +3374,12 @@ impl TukaApp {
             id_prefix,
             &self.macos_permissions,
             self.permission_restart_highlighted,
-            Self::open_macos_permission_settings,
-            Self::refresh_macos_permissions,
-            Self::reset_macos_permissions,
-            Self::relaunch_macos_app,
+            PermissionActions {
+                on_open_settings: Self::open_macos_permission_settings,
+                on_refresh: Self::refresh_macos_permissions,
+                on_reset: Self::reset_macos_permissions,
+                on_relaunch: Self::relaunch_macos_app,
+            },
             cx,
         )
     }
@@ -4759,12 +4755,13 @@ impl TukaApp {
                         RunStreamMessage::Done => done = true,
                         RunStreamMessage::Error(err) => {
                             failed = true;
-                            if accepted && err.code == "model_switch_context_exceeded" {
-                                if let Some(mut req) = restore.take() {
-                                    req.chat_model = None;
-                                    this.message_queue.push(req);
-                                    this.running_sessions.remove(&sid);
-                                }
+                            if accepted
+                                && err.code == "model_switch_context_exceeded"
+                                && let Some(mut req) = restore.take()
+                            {
+                                req.chat_model = None;
+                                this.message_queue.push(req);
+                                this.running_sessions.remove(&sid);
                             }
                             waiting |= err.code == "queue_wait" || err.code == "session_busy";
                             if !waiting {
@@ -5322,24 +5319,24 @@ impl TukaApp {
                         let detail = rt
                             .spawn(async move { api_check.get_session(&sid_check, None).await })
                             .await;
-                        if let Ok(Ok(detail)) = detail {
-                            if !detail.running {
-                                let _ = this.update(cx, |this, cx| {
-                                    if this.view_epoch == epoch
-                                        && this.current_vm.session_id == sid
-                                        && this.current_vm.running
-                                    {
-                                        this.current_vm.running = false;
-                                        this.running_sessions.remove(&sid);
-                                        this.cancelling_sessions.remove(&sid);
-                                        this.pending_steers.remove(&sid);
-                                        this.reload_session(sid.clone(), None, cx);
-                                        this.run_notices
-                                            .insert(sid.clone(), ("任务已停止".into(), true));
-                                        cx.notify();
-                                    }
-                                });
-                            }
+                        if let Ok(Ok(detail)) = detail
+                            && !detail.running
+                        {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.view_epoch == epoch
+                                    && this.current_vm.session_id == sid
+                                    && this.current_vm.running
+                                {
+                                    this.current_vm.running = false;
+                                    this.running_sessions.remove(&sid);
+                                    this.cancelling_sessions.remove(&sid);
+                                    this.pending_steers.remove(&sid);
+                                    this.reload_session(sid.clone(), None, cx);
+                                    this.run_notices
+                                        .insert(sid.clone(), ("任务已停止".into(), true));
+                                    cx.notify();
+                                }
+                            });
                         }
                     }
                 }
@@ -5544,12 +5541,13 @@ impl TukaApp {
         let Some(pending) = self.pending_questions.get(&self.current_vm.session_id) else {
             return;
         };
-        if let Some(draft) = self.question_drafts.get_mut(&pending.request_id) {
-            if !draft.submitting && idx < pending.questions.len() {
-                draft.active_index = idx;
-                self.active_question_focus = None;
-                cx.notify();
-            }
+        if let Some(draft) = self.question_drafts.get_mut(&pending.request_id)
+            && !draft.submitting
+            && idx < pending.questions.len()
+        {
+            draft.active_index = idx;
+            self.active_question_focus = None;
+            cx.notify();
         }
     }
 
@@ -8973,10 +8971,7 @@ impl TukaApp {
                     .rounded(px(9.))
                     .bg(cx.theme().accent.opacity(if is_dark { 0.55 } else { 0.65 }))
                     .child(self.render_inspector_tab_btn(
-                        "itab-changes",
-                        "changes",
                         InspectorTab::Changes,
-                        IconName::FileDiff,
                         if dirty_count > 0 {
                             format!("Git ({dirty_count})")
                         } else {
@@ -8990,19 +8985,13 @@ impl TukaApp {
                         cx,
                     ))
                     .child(self.render_inspector_tab_btn(
-                        "itab-context",
-                        "context",
                         InspectorTab::Context,
-                        IconName::Layers,
                         "上下文".into(),
                         "工作区上下文".into(),
                         cx,
                     ))
                     .child(self.render_inspector_tab_btn(
-                        "itab-touched",
-                        "touched",
                         InspectorTab::Touched,
-                        IconName::FilePen,
                         if touched.is_empty() {
                             "文件".into()
                         } else {
@@ -9078,14 +9067,16 @@ impl TukaApp {
 
     fn render_inspector_tab_btn(
         &self,
-        id: &'static str,
-        key: &'static str,
         tab: InspectorTab,
-        icon: IconName,
         label: String,
         aria_label: String,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let (id, key, icon) = match tab {
+            InspectorTab::Changes => ("itab-changes", "changes", IconName::FileDiff),
+            InspectorTab::Context => ("itab-context", "context", IconName::Layers),
+            InspectorTab::Touched => ("itab-touched", "touched", IconName::FilePen),
+        };
         let active = self.inspector_tab == tab;
         let is_dark = self.is_dark;
         let active_bg = cx.theme().popover;
@@ -13457,48 +13448,48 @@ impl TukaApp {
         }
 
         // Human-in-the-Loop pending question panel docked above composer
-        if let Some(pending_q) = self.pending_questions.get(&self.current_vm.session_id) {
-            if let Some(draft) = self.question_drafts.get(&pending_q.request_id) {
-                let q_ent1 = entity.clone();
-                let q_ent2 = entity.clone();
-                let q_ent3 = entity.clone();
-                let q_ent4 = entity.clone();
-                let q_enter = entity.clone();
-                let q_callbacks = QuestionPanelCallbacks {
-                    on_select_tab: Rc::new(move |idx, cx| {
-                        q_ent1.update(cx, |this, cx| this.select_question_tab(idx, cx));
-                    }),
-                    on_toggle_option: Rc::new(move |qid, label, cx| {
-                        q_ent2.update(cx, |this, cx| this.toggle_question_option(qid, label, cx));
-                    }),
-                    on_submit: Rc::new(move |cx| {
-                        q_ent3.update(cx, |this, cx| this.submit_current_question(cx));
-                    }),
-                    on_dismiss: Rc::new(move |cx| {
-                        q_ent4.update(cx, |this, cx| this.dismiss_current_question(cx));
-                    }),
-                };
-                root = root.child(
-                    div()
-                        .w_full()
-                        .max_w(px(780.))
-                        .mx_auto()
-                        .px_6()
-                        .pt_2()
-                        .pb_1()
-                        .child(render_question_panel(
-                            pending_q,
-                            draft,
-                            self.is_dark,
-                            &q_callbacks,
-                            &self.question_focus,
-                            move |submit, cx| {
-                                q_enter.update(cx, |this, cx| this.advance_question(submit, cx))
-                            },
-                            cx,
-                        )),
-                );
-            }
+        if let Some(pending_q) = self.pending_questions.get(&self.current_vm.session_id)
+            && let Some(draft) = self.question_drafts.get(&pending_q.request_id)
+        {
+            let q_ent1 = entity.clone();
+            let q_ent2 = entity.clone();
+            let q_ent3 = entity.clone();
+            let q_ent4 = entity.clone();
+            let q_enter = entity.clone();
+            let q_callbacks = QuestionPanelCallbacks {
+                on_select_tab: Rc::new(move |idx, cx| {
+                    q_ent1.update(cx, |this, cx| this.select_question_tab(idx, cx));
+                }),
+                on_toggle_option: Rc::new(move |qid, label, cx| {
+                    q_ent2.update(cx, |this, cx| this.toggle_question_option(qid, label, cx));
+                }),
+                on_submit: Rc::new(move |cx| {
+                    q_ent3.update(cx, |this, cx| this.submit_current_question(cx));
+                }),
+                on_dismiss: Rc::new(move |cx| {
+                    q_ent4.update(cx, |this, cx| this.dismiss_current_question(cx));
+                }),
+            };
+            root = root.child(
+                div()
+                    .w_full()
+                    .max_w(px(780.))
+                    .mx_auto()
+                    .px_6()
+                    .pt_2()
+                    .pb_1()
+                    .child(render_question_panel(
+                        pending_q,
+                        draft,
+                        self.is_dark,
+                        &q_callbacks,
+                        &self.question_focus,
+                        move |submit, cx| {
+                            q_enter.update(cx, |this, cx| this.advance_question(submit, cx))
+                        },
+                        cx,
+                    )),
+            );
         }
 
         if self
@@ -16018,7 +16009,7 @@ impl TukaApp {
         self.memory_workspace.conflict_notice = None;
         self.memory_workspace.doc = MemoryDocState::Editing {
             target: MemoryEditTarget::Existing {
-                entry,
+                entry: Box::new(entry),
                 revision,
                 saved: form.clone(),
             },
@@ -16049,7 +16040,7 @@ impl TukaApp {
                 let doc = IncrementalMarkdownDoc::from_complete(&saved.body);
                 self.memory_workspace.category_draft = saved.category.clone();
                 MemoryDocState::Viewing {
-                    entry,
+                    entry: *entry,
                     revision,
                     form: saved,
                     doc,
@@ -16488,9 +16479,11 @@ impl TukaApp {
                 let data_dir = self.api.endpoint().data_dir;
                 render_browser_panel(
                     &data_dir,
-                    self.browser_bridge_connected,
-                    self.browser_bridge_status_unavailable,
-                    self.browser_guide_expanded,
+                    BrowserPanelState {
+                        bridge_connected: self.browser_bridge_connected,
+                        bridge_status_unavailable: self.browser_bridge_status_unavailable,
+                        guide_expanded: self.browser_guide_expanded,
+                    },
                     cx,
                     |this, dir, _, _| this.open_in_finder(dir),
                     |this, text, label, _, cx| {
@@ -18142,8 +18135,10 @@ impl Render for TukaApp {
                 viewer,
                 &self.image_viewer_focus,
                 self.image_feedback.as_deref(),
-                &self.viewer_image_cache,
-                thumb_cache,
+                ViewerCaches {
+                    full: &self.viewer_image_cache,
+                    thumbnails: thumb_cache,
+                },
                 viewer_callbacks,
                 window,
                 cx,
@@ -19277,14 +19272,14 @@ mod tests {
 
     #[test]
     fn only_partial_stream_events_are_coalesced() {
-        let partial = RunStreamMessage::Event(EventView {
+        let partial = RunStreamMessage::Event(Box::new(EventView {
             partial: true,
             ..Default::default()
-        });
-        let canonical = RunStreamMessage::Event(EventView {
+        }));
+        let canonical = RunStreamMessage::Event(Box::new(EventView {
             partial: false,
             ..Default::default()
-        });
+        }));
         let session = RunStreamMessage::Session(SessionSSEEvent {
             session_id: "s1".into(),
             title: String::new(),

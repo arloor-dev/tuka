@@ -142,7 +142,7 @@ func TestCardKitStreamUploadsLocalImageAndKeepsTextOnFailure(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
 				case "/open-apis/auth/v3/tenant_access_token/internal":
-					fmt.Fprint(w, "{\"code\":0,\"tenant_access_token\":\"test\",\"expire\":7200}")
+					_, _ = fmt.Fprint(w, "{\"code\":0,\"tenant_access_token\":\"test\",\"expire\":7200}")
 				case "/open-apis/im/v1/images":
 					image, _, err := r.FormFile("image")
 					if err != nil {
@@ -150,25 +150,25 @@ func TestCardKitStreamUploadsLocalImageAndKeepsTextOnFailure(t *testing.T) {
 						http.Error(w, "missing image", http.StatusBadRequest)
 						return
 					}
-					defer r.MultipartForm.RemoveAll()
-					defer image.Close()
+					defer func() { _ = r.MultipartForm.RemoveAll() }()
+					defer func() { _ = image.Close() }()
 					if data, err := io.ReadAll(image); err != nil || string(data) != "png" || r.FormValue("image_type") != "message" {
 						t.Errorf("upload payload = %q, %v", data, err)
 					}
-					fmt.Fprint(w, tc.uploadResponse)
+					_, _ = fmt.Fprint(w, tc.uploadResponse)
 				case "/open-apis/cardkit/v1/cards/card/elements/stream_md/content":
 					var body struct{ Content string }
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 						t.Error(err)
 					}
 					if strings.Contains(body.Content, "wechat login") {
-						fmt.Fprint(w, "{\"code\":200570,\"msg\":\"card contains invalid image keys\"}")
+						_, _ = fmt.Fprint(w, "{\"code\":200570,\"msg\":\"card contains invalid image keys\"}")
 						return
 					}
 					updates <- body.Content
-					fmt.Fprint(w, "{\"code\":0}")
+					_, _ = fmt.Fprint(w, "{\"code\":0}")
 				case "/open-apis/cardkit/v1/cards/card/settings":
-					fmt.Fprint(w, "{\"code\":0}")
+					_, _ = fmt.Fprint(w, "{\"code\":0}")
 				default:
 					http.NotFound(w, r)
 				}

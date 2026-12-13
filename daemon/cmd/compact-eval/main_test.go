@@ -110,7 +110,7 @@ func TestSnapshotSQLiteWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'hello');`); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestSnapshotSQLiteWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer snapDB.Close()
+	defer func() { _ = snapDB.Close() }()
 	var name string
 	if err := snapDB.QueryRow(`SELECT name FROM items WHERE id = 1`).Scan(&name); err != nil || name != "hello" {
 		t.Fatalf("snapshot query = %q, err=%v; want hello", name, err)

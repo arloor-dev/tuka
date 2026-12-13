@@ -52,7 +52,7 @@ type larkImageUploader struct {
 }
 
 func (u larkImageUploader) UploadImage(ctx context.Context, data []byte) (string, error) {
-	resp, err := u.client.Im.V1.Image.Create(ctx,
+	resp, err := u.client.Im.Image.Create(ctx,
 		larkim.NewCreateImageReqBuilder().
 			Body(larkim.NewCreateImageReqBodyBuilder().
 				ImageType(larkim.CreateImageImageTypeMessage).

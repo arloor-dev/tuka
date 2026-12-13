@@ -38,7 +38,7 @@ func TestAuxiliaryThinkingNegotiation(t *testing.T) {
 				efforts = append(efforts, effort)
 				if (effort == "none" && tc.code != "") || tc.rejectLow {
 					w.WriteHeader(400)
-					json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": tc.code, "param": tc.param, "message": tc.message}})
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": tc.code, "param": tc.param, "message": tc.message}})
 					return
 				}
 				if _, ok := wire["temperature"]; ok && effort != "none" {

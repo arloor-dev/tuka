@@ -42,7 +42,7 @@ func parsePatch(text string) ([]patchFile, error) {
 			lines = lines[1 : len(lines)-1]
 		}
 	}
-	if strings.TrimSpace(lines[0]) != patchBegin && !(len(lines) == 1 && lines[0] == "") {
+	if strings.TrimSpace(lines[0]) != patchBegin && (len(lines) != 1 || lines[0] != "") {
 		return nil, fmt.Errorf("invalid patch: The first line of the patch must be '%s'", patchBegin)
 	}
 	if strings.TrimSpace(lines[len(lines)-1]) != patchEnd {
@@ -253,7 +253,7 @@ func applyPatchChunks(original, path string, chunks []patchChunk) (string, error
 				return "", err
 			}
 			if anchor < 0 {
-				return "", fmt.Errorf("Failed to find context '%s' in %s", chunk.anchor, path)
+				return "", fmt.Errorf("failed to find context '%s' in %s", chunk.anchor, path)
 			}
 			cursor = anchor + 1
 		}
@@ -274,7 +274,7 @@ func applyPatchChunks(original, path string, chunks []patchChunk) (string, error
 			return "", err
 		}
 		if match < 0 {
-			return "", fmt.Errorf("Failed to find expected lines in %s:\n%s", path, strings.Join(chunk.before, "\n"))
+			return "", fmt.Errorf("failed to find expected lines in %s:\n%s", path, strings.Join(chunk.before, "\n"))
 		}
 		oldStart, newStart := 0, 0
 		for _, pair := range chunk.context {

@@ -121,7 +121,7 @@ func TestStartupKeepsUnchangedMemoryFilesAndClosePersistsFastState(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	u, _ = s.user("alice")
 	for i, name := range files {
 		after, err := u.root.Stat(name)
@@ -152,7 +152,7 @@ func TestStartupDoesNotRewriteLegacyStateWithoutQueuedJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	u, err = reopened.user("alice")
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +200,7 @@ func TestStartupAndNotesIgnoreOSMetadataFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startup failed with OS metadata files present: %v", err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 
 	notes, err := reopened.List(ctx, "alice")
 	if err != nil {

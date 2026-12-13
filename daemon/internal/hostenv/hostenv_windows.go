@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows/registry"
@@ -19,6 +20,7 @@ const (
 )
 
 var (
+	windowsLiveMu      sync.Mutex
 	windowsLiveEnabled bool
 	windowsLastRefresh time.Time
 	windowsCachedEnv   []string
@@ -111,7 +113,7 @@ func readRegistryEnvKey(root registry.Key, subkey string) map[string]string {
 	if err != nil {
 		return nil
 	}
-	defer k.Close()
+	defer func() { _ = k.Close() }()
 
 	names, err := k.ReadValueNames(0)
 	if err != nil || len(names) == 0 {

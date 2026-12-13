@@ -268,7 +268,7 @@ func TestProjectsPersistValidateAndIsolateOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	store, err = workspace.NewStore(ctx, db, []string{denied})
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +288,7 @@ func TestProjectSaveDerivesNameFromPrimaryRootWhenOmitted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	store, err := workspace.NewStore(ctx, db, nil)
 	if err != nil {
 		t.Fatal(err)

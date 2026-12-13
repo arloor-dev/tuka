@@ -22,10 +22,9 @@ const (
 )
 
 var (
-	stateMu       sync.RWMutex
-	started       bool
-	readyCh       chan struct{}
-	windowsLiveMu sync.Mutex
+	stateMu sync.RWMutex
+	started bool
+	readyCh chan struct{}
 )
 
 // HandlePrintEnv handles `tukad --print-host-env` and writes the framed

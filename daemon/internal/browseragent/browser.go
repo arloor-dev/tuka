@@ -1670,7 +1670,7 @@ func copyOptionalFile(src, dst string, budget *int64, logger *slog.Logger) {
 		}
 		return
 	}
-	defer in.Close()
+	defer func() { _ = in.Close() }()
 
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return

@@ -1175,7 +1175,7 @@ func validateConfig(cfg Config) error {
 		}
 	}
 	if (cfg.Feishu.AppID == "") != (cfg.Feishu.AppSecret == "") {
-		return fmt.Errorf("Feishu app id and app secret must be configured together")
+		return fmt.Errorf("feishu app id and app secret must be configured together")
 	}
 	return nil
 }

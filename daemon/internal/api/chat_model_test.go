@@ -29,7 +29,7 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/models" {
 			catalogCalls.Add(1)
-			fmt.Fprint(w, `{"models":[{"slug":"gpt-5.4","context_window":8000},{"slug":"gpt-6.2","context_length":1000},{"slug":"gpt-tiny","context_window":200,"max_context_window":8000}]}`)
+			_, _ = fmt.Fprint(w, `{"models":[{"slug":"gpt-5.4","context_window":8000},{"slug":"gpt-6.2","context_length":1000},{"slug":"gpt-tiny","context_window":200,"max_context_window":8000}]}`)
 			return
 		}
 		var wire struct {
@@ -80,7 +80,7 @@ func TestChatModelSwitchEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	sessions := services.Sessions
 	run, err := runner.New(runner.Config{AppName: "tuke", Agent: root, SessionService: sessions})
 	if err != nil {

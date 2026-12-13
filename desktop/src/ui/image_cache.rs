@@ -1084,7 +1084,7 @@ fn spawn_cache_entry(
             for tx in waiters {
                 let _ = tx.send(());
             }
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 for view in views {
                     cx.notify(view);
                 }
@@ -1435,7 +1435,7 @@ fn decode_webp_frames(
 
 #[inline]
 fn rgba_to_bgra_in_place(buf: &mut image::RgbaImage) {
-    for pixel in buf.chunks_exact_mut(4) {
+    for pixel in buf.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
 }

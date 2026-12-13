@@ -16,3 +16,12 @@ pub mod settings_view;
 pub mod sidebar_model;
 pub mod spinner;
 pub mod theme;
+
+use gpui::{App, Window};
+use std::rc::Rc;
+
+type AppAction = Rc<dyn Fn(&mut App)>;
+type AppCallback<T> = Rc<dyn Fn(T, &mut App)>;
+type AppCallback2<T, U> = Rc<dyn Fn(T, U, &mut App)>;
+type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
+type WindowCallback<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;

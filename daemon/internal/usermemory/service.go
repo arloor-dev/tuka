@@ -219,7 +219,7 @@ func New(cfg Config) (*Service, error) {
 	ok := false
 	defer func() {
 		if !ok {
-			s.Close()
+			_ = s.Close()
 		}
 	}()
 	s.metrics, err = newMetrics()
@@ -451,7 +451,7 @@ func atomicWriteFile(r *os.Root, name string, data []byte, durable bool) error {
 	if err != nil {
 		return err
 	}
-	defer r.Remove(tmp)
+	defer func() { _ = r.Remove(tmp) }()
 	_, err = f.Write(data)
 	if err == nil && durable {
 		err = f.Sync()

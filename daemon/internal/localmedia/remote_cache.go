@@ -308,7 +308,7 @@ func (c *RemoteImageCache) LookupDimensions(ctx context.Context, urls []string) 
 		if err != nil {
 			return
 		}
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var hash string
 			var dim ImageDimension

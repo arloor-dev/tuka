@@ -93,7 +93,7 @@ func TestLandlockDeniesProtectedDirectoryAndAllowsSibling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer protectedFile.Close()
+	defer func() { _ = protectedFile.Close() }()
 
 	command := exec.Command(os.Args[0], "-test.run=^TestLandlockDeniesProtectedDirectoryAndAllowsSibling$")
 	// Enter the protected directory before applying Landlock to verify that an

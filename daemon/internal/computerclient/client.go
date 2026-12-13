@@ -37,9 +37,9 @@ func Publish(dataDir, addr, token string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	if _, err = f.Write(data); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	if err = f.Close(); err != nil {
@@ -124,7 +124,7 @@ func (c *Client) Do(ctx context.Context, method, path string, input, output any)
 	if err != nil {
 		return fmt.Errorf("daemon request failed: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		return err

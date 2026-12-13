@@ -597,9 +597,9 @@ func TestFetchPublicPortPaginationAndRefresh(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		if version.Load() == 0 {
-			fmt.Fprint(w, "甲乙丙丁戊")
+			_, _ = fmt.Fprint(w, "甲乙丙丁戊")
 		} else {
-			fmt.Fprint(w, "一二三四五")
+			_, _ = fmt.Fprint(w, "一二三四五")
 		}
 	}))
 	defer server.Close()
@@ -669,7 +669,7 @@ func TestFetchExpandedBudgetRedirectsAndMedia(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", media+"; charset=utf-8")
-				fmt.Fprint(w, strings.Repeat("x", 3<<20))
+				_, _ = fmt.Fprint(w, strings.Repeat("x", 3<<20))
 			}))
 			defer server.Close()
 			dial := &dialRecorder{target: server.Listener.Addr().String()}

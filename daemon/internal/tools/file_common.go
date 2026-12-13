@@ -313,7 +313,7 @@ func canonicalProspectivePath(path string) (string, error) {
 }
 
 func expandHomePath(path string) (string, error) {
-	if path != "~" && !strings.HasPrefix(path, "~/") && !(runtime.GOOS == "windows" && strings.HasPrefix(path, `~\`)) {
+	if path != "~" && !strings.HasPrefix(path, "~/") && (runtime.GOOS != "windows" || !strings.HasPrefix(path, `~\`)) {
 		return path, nil
 	}
 	home, err := os.UserHomeDir()

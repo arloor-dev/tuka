@@ -36,7 +36,7 @@ func TestInspectImageOnWireWithoutAutomation(t *testing.T) {
 		if err := png.Encode(f, image.NewRGBA(image.Rect(0, 0, i, 1))); err != nil {
 			t.Fatal(err)
 		}
-		f.Close()
+		_ = f.Close()
 	}
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +66,7 @@ func TestInspectImageOnWireWithoutAutomation(t *testing.T) {
 			t.Error("temporary image escaped its request")
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_%d\",\"model\":\"gpt-test\",\"status\":\"completed\",\"output\":%s}}\n\n", n, out)
+		_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_%d\",\"model\":\"gpt-test\",\"status\":\"completed\",\"output\":%s}}\n\n", n, out)
 	}))
 	defer server.Close()
 	var a agent.Agent

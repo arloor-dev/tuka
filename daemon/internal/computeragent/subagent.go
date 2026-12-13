@@ -730,9 +730,9 @@ func (s *subagentService) Run(toolCtx agent.Context, input ComputerAgentInput) (
 				Detail:    fmt.Sprintf("computer subagent error (%s): %s", event.ErrorCode, event.ErrorMessage),
 			}
 		}
-		if !event.Partial && event.LLMResponse.Content != nil {
-			lastContent = event.LLMResponse.Content
-			if text := extractFinalText(event.LLMResponse.Content); text != "" {
+		if !event.Partial && event.Content != nil {
+			lastContent = event.Content
+			if text := extractFinalText(event.Content); text != "" {
 				lastAssistantText = text
 			}
 		}
@@ -1155,8 +1155,8 @@ func (s *subagentService) finalizeInterruptedSummary(
 			s.logger.Debug("computer subagent finalize summary failed", "error", runErr)
 			return ""
 		}
-		if event != nil && !event.Partial && event.LLMResponse.Content != nil {
-			lastContent = event.LLMResponse.Content
+		if event != nil && !event.Partial && event.Content != nil {
+			lastContent = event.Content
 		}
 	}
 	return extractFinalText(lastContent)

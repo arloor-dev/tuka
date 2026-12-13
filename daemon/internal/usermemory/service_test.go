@@ -94,12 +94,12 @@ func newFixture(t *testing.T, m model.LLM) (*Service, *tukeruntime.Services) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { services.Close() })
+	t.Cleanup(func() { _ = services.Close() })
 	s, err := New(Config{Directory: filepath.Join(dir, "memory"), AppName: "tuke", AgentName: "assistant", Sessions: services.Sessions, Model: m})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 	return s, &services
 }
 
@@ -168,7 +168,7 @@ func TestFilesPersistenceIsolationAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if !s.enabledAt.Equal(enabled) {
 		t.Fatal("activation time changed after restart")
 	}
@@ -567,12 +567,12 @@ func TestAutomaticLearningRetryAndNoBackfill(t *testing.T) {
 	}
 	cfg := s.cfg
 	enabled := s.enabledAt
-	s.Close()
+	_ = s.Close()
 	s, err = New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	u, _ = s.user("alice")
 	s.process(ctx, u)
 	if len(u.state.Jobs) != 0 {

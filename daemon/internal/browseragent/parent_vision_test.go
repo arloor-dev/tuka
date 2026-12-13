@@ -237,8 +237,8 @@ func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 		if runErr != nil {
 			t.Fatalf("turn 1 error: %v", runErr)
 		}
-		if ev != nil && ev.LLMResponse.Content != nil {
-			for _, p := range ev.LLMResponse.Content.Parts {
+		if ev != nil && ev.Content != nil {
+			for _, p := range ev.Content.Parts {
 				if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
 					raw, _ := json.Marshal(p.FunctionResponse.Response)
 					_ = json.Unmarshal(raw, &toolOutput)
@@ -279,10 +279,10 @@ func TestBrowserSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 		t.Fatalf("session Get: %v", err)
 	}
 	for ev := range gotSess.Session.Events().All() {
-		if ev == nil || ev.LLMResponse.Content == nil {
+		if ev == nil || ev.Content == nil {
 			continue
 		}
-		for _, p := range ev.LLMResponse.Content.Parts {
+		for _, p := range ev.Content.Parts {
 			if p != nil && p.InlineData != nil {
 				t.Fatalf("persisted parent event unexpectedly contains inline image data: event=%s", ev.ID)
 			}

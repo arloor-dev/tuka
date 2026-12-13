@@ -1,3 +1,4 @@
+use crate::ui::spinner::Spinner;
 use crate::api::types::{PendingQuestion, QuestionAnswer, QuestionItem};
 use crate::ui::a11y::{a11y_heading, is_activation_key, named_id};
 use gpui::{
@@ -7,11 +8,11 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement as _;
-use crate::ui::spinner::Spinner;
-use gpui_component::{ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme, Disableable as _, Icon, Sizable as _, StyledExt, h_flex, v_flex,
+};
 use gpui_kit_assets::IconName;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 /// Interactive client-side draft state for one active `PendingQuestion`.
 pub struct QuestionDraft {
@@ -91,10 +92,10 @@ impl QuestionDraft {
 }
 
 pub struct QuestionPanelCallbacks {
-    pub on_select_tab: Rc<dyn Fn(usize, &mut App)>,
-    pub on_toggle_option: Rc<dyn Fn(String, String, &mut App)>,
-    pub on_submit: Rc<dyn Fn(&mut App)>,
-    pub on_dismiss: Rc<dyn Fn(&mut App)>,
+    pub on_select_tab: crate::ui::AppCallback<usize>,
+    pub on_toggle_option: crate::ui::AppCallback2<String, String>,
+    pub on_submit: crate::ui::AppAction,
+    pub on_dismiss: crate::ui::AppAction,
 }
 
 pub fn render_question_panel(

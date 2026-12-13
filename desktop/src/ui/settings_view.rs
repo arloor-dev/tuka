@@ -3817,11 +3817,19 @@ fn render_guide_step(
         .into_any_element()
 }
 
+pub struct BrowserPanelState {
+    pub bridge_connected: Option<bool>,
+    pub bridge_status_unavailable: bool,
+    pub guide_expanded: bool,
+}
+
 pub fn render_browser_panel<T: 'static>(
     data_dir: &str,
-    bridge_connected: Option<bool>,
-    bridge_status_unavailable: bool,
-    guide_expanded: bool,
+    BrowserPanelState {
+        bridge_connected,
+        bridge_status_unavailable,
+        guide_expanded,
+    }: BrowserPanelState,
     cx: &mut Context<T>,
     on_open_dir: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static + Clone,
     on_copy_text: impl Fn(&mut T, String, String, &mut Window, &mut Context<T>) + 'static + Clone,
@@ -4112,46 +4120,24 @@ pub(crate) fn format_openai_plan_label(raw: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{SettingsTab, format_openai_plan_label};
-    use std::collections::HashSet;
-
-    #[test]
-    fn settings_tabs_have_unique_a11y_keys_and_labels() {
-        let tabs = SettingsTab::all();
-        let keys: HashSet<&str> = tabs.iter().map(|t| t.key()).collect();
-        let labels: HashSet<&str> = tabs.iter().map(|t| t.label()).collect();
-        assert_eq!(keys.len(), tabs.len());
-        assert_eq!(labels.len(), tabs.len());
-        assert!(keys.iter().all(|k| !k.is_empty()));
-        assert!(labels.iter().all(|l| !l.is_empty()));
-        assert!(tabs.contains(&SettingsTab::Browser));
-    }
-
-    #[test]
-    fn format_openai_plan_label_normalizes_known_tiers() {
-        assert_eq!(format_openai_plan_label("pro"), "Pro");
-        assert_eq!(format_openai_plan_label("plus"), "Plus");
-        assert_eq!(format_openai_plan_label("business"), "Business");
-        assert_eq!(format_openai_plan_label("custom"), "Custom");
-        assert_eq!(format_openai_plan_label("  "), "");
-    }
+pub struct PermissionActions<T: 'static> {
+    pub on_open_settings:
+        fn(&mut T, crate::macos_permissions::PermissionPane, &mut Window, &mut Context<T>),
+    pub on_refresh: fn(&mut T, &mut Context<T>),
+    pub on_reset: fn(&mut T, &mut Context<T>),
+    pub on_relaunch: fn(&mut T, &mut Window, &mut Context<T>),
 }
 
 pub fn render_macos_permissions_content<T: 'static>(
     id_prefix: &'static str,
     status: &crate::macos_permissions::MacOsPermissionStatus,
     highlight_restart: bool,
-    on_open_settings: fn(
-        &mut T,
-        crate::macos_permissions::PermissionPane,
-        &mut Window,
-        &mut Context<T>,
-    ),
-    on_refresh: fn(&mut T, &mut Context<T>),
-    on_reset: fn(&mut T, &mut Context<T>),
-    on_relaunch: fn(&mut T, &mut Window, &mut Context<T>),
+    PermissionActions {
+        on_open_settings,
+        on_refresh,
+        on_reset,
+        on_relaunch,
+    }: PermissionActions<T>,
     cx: &Context<T>,
 ) -> impl IntoElement + use<T> {
     use crate::macos_permissions::PermissionPane;
@@ -4246,4 +4232,31 @@ pub fn render_macos_permissions_content<T: 'static>(
                     .on_click(cx.listener(move |this, _, window, cx| on_relaunch(this, window, cx))),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SettingsTab, format_openai_plan_label};
+    use std::collections::HashSet;
+
+    #[test]
+    fn settings_tabs_have_unique_a11y_keys_and_labels() {
+        let tabs = SettingsTab::all();
+        let keys: HashSet<&str> = tabs.iter().map(|t| t.key()).collect();
+        let labels: HashSet<&str> = tabs.iter().map(|t| t.label()).collect();
+        assert_eq!(keys.len(), tabs.len());
+        assert_eq!(labels.len(), tabs.len());
+        assert!(keys.iter().all(|k| !k.is_empty()));
+        assert!(labels.iter().all(|l| !l.is_empty()));
+        assert!(tabs.contains(&SettingsTab::Browser));
+    }
+
+    #[test]
+    fn format_openai_plan_label_normalizes_known_tiers() {
+        assert_eq!(format_openai_plan_label("pro"), "Pro");
+        assert_eq!(format_openai_plan_label("plus"), "Plus");
+        assert_eq!(format_openai_plan_label("business"), "Business");
+        assert_eq!(format_openai_plan_label("custom"), "Custom");
+        assert_eq!(format_openai_plan_label("  "), "");
+    }
 }

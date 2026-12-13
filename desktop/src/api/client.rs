@@ -190,10 +190,10 @@ impl ApiClient {
         }
         let text = text?;
         if !status.is_success() {
-            if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
-                if !err.message.is_empty() {
-                    return Err(anyhow!("{}", err.message));
-                }
+            if let Ok(err) = serde_json::from_str::<ErrorView>(&text)
+                && !err.message.is_empty()
+            {
+                return Err(anyhow!("{}", err.message));
             }
             return Err(anyhow!("HTTP {status}: {text}"));
         }
@@ -425,10 +425,10 @@ impl ApiClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
-                if !err.message.is_empty() {
-                    return Err(anyhow!("{}", err.message));
-                }
+            if let Ok(err) = serde_json::from_str::<ErrorView>(&text)
+                && !err.message.is_empty()
+            {
+                return Err(anyhow!("{}", err.message));
             }
             return Err(anyhow!("answer question failed ({status}): {text}"));
         }
@@ -497,18 +497,17 @@ impl ApiClient {
             .await?;
         let status = resp.status();
         let text = resp.text().await.context("read steer_run response")?;
-        if status == reqwest::StatusCode::CONFLICT {
-            if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
-                if err.code == "not_running" {
-                    return Ok(SteerRunOutcome::NotRunning);
-                }
-            }
+        if status == reqwest::StatusCode::CONFLICT
+            && let Ok(err) = serde_json::from_str::<ErrorView>(&text)
+            && err.code == "not_running"
+        {
+            return Ok(SteerRunOutcome::NotRunning);
         }
         if !status.is_success() {
-            if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
-                if !err.message.is_empty() {
-                    return Err(anyhow!("{}", err.message));
-                }
+            if let Ok(err) = serde_json::from_str::<ErrorView>(&text)
+                && !err.message.is_empty()
+            {
+                return Err(anyhow!("{}", err.message));
             }
             return Err(anyhow!("steer run failed ({status}): {text}"));
         }
@@ -731,10 +730,10 @@ impl ApiClient {
                 }
                 if line.is_empty() {
                     if !current_data.is_empty() {
-                        if let Ok(evt) = serde_json::from_str::<GlobalEvent>(&current_data) {
-                            if tx.send(evt).await.is_err() {
-                                return Ok(());
-                            }
+                        if let Ok(evt) = serde_json::from_str::<GlobalEvent>(&current_data)
+                            && tx.send(evt).await.is_err()
+                        {
+                            return Ok(());
                         }
                         current_data.clear();
                     }
@@ -1083,7 +1082,7 @@ async fn dispatch_run_sse(
         }
         "event" => {
             if let Ok(ev) = serde_json::from_str::<EventView>(data) {
-                let _ = tx.send(RunStreamMessage::Event(ev)).await;
+                let _ = tx.send(RunStreamMessage::Event(Box::new(ev))).await;
             }
         }
         "done" => {
@@ -1275,23 +1274,23 @@ mod tests {
                     break;
                 }
                 raw.extend_from_slice(&buf[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let headers = String::from_utf8_lossy(&raw[..pos]);
-                        for line in headers.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.eq_ignore_ascii_case("content-length") {
-                                    content_length = v.trim().parse().unwrap_or(0);
-                                }
-                            }
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
                         }
                     }
                 }
-                if let Some(end) = header_end {
-                    if raw.len() >= end + content_length {
-                        break;
-                    }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_length
+                {
+                    break;
                 }
             }
 

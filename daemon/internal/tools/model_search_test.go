@@ -30,11 +30,11 @@ func TestModelSearchResponsesRoundTrip(t *testing.T) {
 		requests = append(requests, request)
 		if mode == "failure" {
 			w.WriteHeader(401)
-			fmt.Fprint(w, `{"error":{"message":"private-secret"}}`)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"private-secret"}}`)
 			return
 		}
 		if mode == "broken" {
-			fmt.Fprint(w, "data: {}\n\n")
+			_, _ = fmt.Fprint(w, "data: {}\n\n")
 			return
 		}
 		response := map[string]any{
@@ -56,10 +56,10 @@ func TestModelSearchResponsesRoundTrip(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if mode != "empty" {
 			delta, _ := json.Marshal(map[string]any{"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 2, "content_index": 0, "delta": "News [[1]](https://example.com)"})
-			fmt.Fprintf(w, "event: response.output_text.delta\ndata: %s\n\n", delta)
+			_, _ = fmt.Fprintf(w, "event: response.output_text.delta\ndata: %s\n\n", delta)
 		}
 		data, _ := json.Marshal(map[string]any{"type": "response.completed", "response": response})
-		fmt.Fprintf(w, "event: response.completed\ndata: %s\n\n", data)
+		_, _ = fmt.Fprintf(w, "event: response.completed\ndata: %s\n\n", data)
 	}))
 	defer server.Close()
 	backend, err := grok.New(grok.Config{BaseURL: server.URL, HTTPClient: server.Client(), APIKey: func(context.Context) (string, error) { return "fixture", nil }})
@@ -81,7 +81,7 @@ func TestModelSearchResponsesRoundTrip(t *testing.T) {
 				http.NotFound(w, r)
 				return
 			}
-			fmt.Fprint(w, "original page details")
+			_, _ = fmt.Fprint(w, "original page details")
 		}))
 		defer page.Close()
 		dial := &dialRecorder{target: page.Listener.Addr().String()}

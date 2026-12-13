@@ -119,7 +119,7 @@ func TestWorkerCompaction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer store.Close()
+			defer func() { _ = store.Close() }()
 			var order []string
 			sessions := compactionTestSessions{Service: store.Sessions, order: &order}
 			get := &session.GetRequest{AppName: "worker_compaction", UserID: "u", SessionID: "s"}

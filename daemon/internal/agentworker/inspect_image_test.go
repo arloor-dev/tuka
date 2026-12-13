@@ -73,7 +73,7 @@ func TestInspectImageWorkerAndLocal(t *testing.T) {
 		if err := png.Encode(f, image.NewRGBA(image.Rect(0, 0, w, 1))); err != nil {
 			t.Fatal(err)
 		}
-		f.Close()
+		_ = f.Close()
 	}
 	exe, _ := os.Executable()
 	for _, bin := range []string{"", exe} {

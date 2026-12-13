@@ -379,13 +379,6 @@ func thumbCandidateFormats(mimeType string) []thumbFormatSpec {
 	}
 }
 
-func thumbFormat(mimeType string) (ext, outMIME string) {
-	if strings.EqualFold(strings.TrimSpace(mimeType), "image/png") {
-		return "png", "image/png"
-	}
-	return "jpg", "image/jpeg"
-}
-
 func thumbFormatForBytes(mimeType string, raw []byte) (ext, outMIME string) {
 	if strings.EqualFold(strings.TrimSpace(mimeType), "image/png") {
 		return "png", "image/png"

@@ -339,10 +339,10 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 		if runErr != nil {
 			t.Fatalf("runner.Run error: %v", runErr)
 		}
-		if ev == nil || ev.LLMResponse.Content == nil {
+		if ev == nil || ev.Content == nil {
 			continue
 		}
-		for _, part := range ev.LLMResponse.Content.Parts {
+		for _, part := range ev.Content.Parts {
 			if part != nil && part.FunctionResponse != nil && part.FunctionResponse.Name == ToolName {
 				raw, _ := json.Marshal(part.FunctionResponse.Response)
 				_ = json.Unmarshal(raw, &toolOutput)
@@ -377,7 +377,7 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	child, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: SubagentName, UserID: "u1", SessionID: toolOutput.RunID})
 	if err != nil {
 		t.Fatal(err)
@@ -944,10 +944,10 @@ func TestComputerSubagentRetinaCropMapsLogicalCoordsWindowsAndMacOS(t *testing.T
 				if runErr != nil {
 					t.Fatalf("runner.Run: %v", runErr)
 				}
-				if ev == nil || ev.LLMResponse.Content == nil {
+				if ev == nil || ev.Content == nil {
 					continue
 				}
-				for _, p := range ev.LLMResponse.Content.Parts {
+				for _, p := range ev.Content.Parts {
 					if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
 						raw, _ := json.Marshal(p.FunctionResponse.Response)
 						_ = json.Unmarshal(raw, &toolOutput)

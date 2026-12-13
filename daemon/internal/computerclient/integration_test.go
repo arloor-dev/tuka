@@ -86,7 +86,7 @@ func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	executable, _ := os.Executable()
 	controls := controlrun.New()
 	llm := &desktopModel{entered: make(chan struct{}, 1)}
@@ -125,7 +125,7 @@ func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode != tc.status {
 			t.Fatalf("request %s: status %d, want %d", tc.body, resp.StatusCode, tc.status)
 		}
@@ -152,8 +152,8 @@ func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
 	}
 
 	serverPipe, clientPipe := net.Pipe()
-	defer serverPipe.Close()
-	defer clientPipe.Close()
+	defer func() { _ = serverPipe.Close() }()
+	defer func() { _ = clientPipe.Close() }()
 	transportServer := &mcp.IOTransport{Reader: serverPipe, Writer: serverPipe}
 	transportClient := &mcp.IOTransport{Reader: clientPipe, Writer: clientPipe}
 	serverDone := make(chan error, 1)
@@ -162,7 +162,7 @@ func TestCLIAndMCPUsePersistentWorkerAndCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer mcpClient.Close()
+	defer func() { _ = mcpClient.Close() }()
 	tools, err := mcpClient.ListTools(ctx, nil)
 	if err != nil || len(tools.Tools) != 2 || tools.Tools[0].Name != "computer_agent" || tools.Tools[1].Name != "computer_status" {
 		t.Fatalf("tools/list: %+v %v", tools, err)
@@ -263,12 +263,12 @@ func TestEndpointDiscoveryAndPartialMCPResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ss.Close()
+	defer func() { _ = ss.Close() }()
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(context.Background(), b, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer cs.Close()
+	defer func() { _ = cs.Close() }()
 	result, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "computer_agent", Arguments: map[string]any{"task": "test"}})
 	if err != nil || !result.IsError {
 		t.Fatalf("partial reported as success: %+v %v", result, err)

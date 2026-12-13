@@ -1043,10 +1043,10 @@ fn select_best_update(
 
 fn parse_platform_release_version(tag: &str, platform: PlatformKind) -> Option<Version> {
     let trimmed = tag.trim();
-    if let Some(prefix) = platform.tag_prefix_lowercase() {
-        if let Some(version) = parse_legacy_prefixed_version(trimmed, prefix) {
-            return Some(version);
-        }
+    if let Some(prefix) = platform.tag_prefix_lowercase()
+        && let Some(version) = parse_legacy_prefixed_version(trimmed, prefix)
+    {
+        return Some(version);
     }
     parse_semver_metadata_version(trimmed, platform.release_build_metadata()?)
 }
@@ -2330,14 +2330,15 @@ mod tests {
 
     #[test]
     fn detects_dev_vs_installed_targets_on_windows_and_macos() {
-        let dev_win = PathBuf::from(r"C:\Users\dev\tuka\desktop\target\debug\tuka.exe");
-        let target_dev =
-            detect_install_target_from_exe(&dev_win, PlatformKind::WindowsX64, false);
+        // Build native path components so the Windows branch is exercised on Unix too.
+        let dev_win: PathBuf = ["desktop", "target", "debug", "tuka.exe"].iter().collect();
+        let target_dev = detect_install_target_from_exe(&dev_win, PlatformKind::WindowsX64, false);
         assert!(!target_dev.can_auto_install());
 
-        let prod_win = PathBuf::from(r"C:\Users\alice\AppData\Local\Programs\Tuka\tuka.exe");
-        let target_prod =
-            detect_install_target_from_exe(&prod_win, PlatformKind::WindowsX64, false);
+        let prod_win: PathBuf = ["AppData", "Local", "Programs", "Tuka", "tuka.exe"]
+            .iter()
+            .collect();
+        let target_prod = detect_install_target_from_exe(&prod_win, PlatformKind::WindowsX64, false);
         assert!(target_prod.can_auto_install());
 
         let temp = unique_temp_dir("tuka-mac-bundle");

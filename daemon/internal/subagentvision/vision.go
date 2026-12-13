@@ -225,7 +225,7 @@ func ImageDimensions(path string) (int, int, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	cfg, _, err := image.DecodeConfig(f)
 	if err != nil {
 		return 0, 0, err
@@ -716,7 +716,7 @@ func NewCropTool(screenshotDir string, queue *PendingQueue, onSaved func(path st
 		var pixelRect image.Rectangle
 		var logicalMeta *CropMeta
 		outSpace := "pixels"
-		outX, outY, outW, outH := input.X, input.Y, input.Width, input.Height
+		var outX, outY, outW, outH int
 
 		if useViewport {
 			scaleX := float64(origW) / float64(vp.Width)

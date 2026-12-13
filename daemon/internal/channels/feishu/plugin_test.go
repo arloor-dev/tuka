@@ -705,7 +705,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	const owner = "demo@arloor.com"
 	var calls int
@@ -898,7 +898,7 @@ func TestModelSwitchReusesCurrentEmptySessionAcrossProviders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	const owner = "demo@arloor.com"
 	var calls int
@@ -1017,7 +1017,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 
 	const owner = "demo@arloor.com"
 	items := []struct {
@@ -1345,7 +1345,7 @@ func TestCurrentSessionRepairsInvalidSelectionAndKeepsScopesIsolated(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	plugin := &Plugin{cfg: Config{
 		AppName: "tuke", Sessions: services.Sessions,
 		SessionCatalog: services.Catalog, SessionSelections: services.FeishuSelections,

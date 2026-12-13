@@ -24,7 +24,7 @@ func TestFileBackedArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	tools, err := NewToolset()
 	if err != nil {
 		t.Fatal(err)

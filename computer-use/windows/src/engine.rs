@@ -81,30 +81,6 @@ fn read_windows_version() -> String {
     "Windows".to_string()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::read_windows_version;
-
-    #[test]
-    fn windows_version_is_clean_ascii() {
-        let version = read_windows_version();
-        assert!(
-            version.is_ascii() && !version.contains('\u{fffd}'),
-            "{version:?}"
-        );
-        let components: Vec<_> = version
-            .strip_prefix("Windows ")
-            .unwrap()
-            .split('.')
-            .collect();
-        assert_eq!(components.len(), 3, "{version}");
-        assert!(
-            components.iter().all(|part| part.parse::<u32>().is_ok()),
-            "{version}"
-        );
-    }
-}
-
 pub fn list_windows(
     app: Option<&str>,
     title: Option<&str>,
@@ -422,4 +398,28 @@ fn post_action_wait_and_capture(
     };
     let shot = screen_capture::capture_window(win, out_path, false, &nodes, opts.grid_screenshot)?;
     Ok(Some(shot.path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_windows_version;
+
+    #[test]
+    fn windows_version_is_clean_ascii() {
+        let version = read_windows_version();
+        assert!(
+            version.is_ascii() && !version.contains('\u{fffd}'),
+            "{version:?}"
+        );
+        let components: Vec<_> = version
+            .strip_prefix("Windows ")
+            .unwrap()
+            .split('.')
+            .collect();
+        assert_eq!(components.len(), 3, "{version}");
+        assert!(
+            components.iter().all(|part| part.parse::<u32>().is_ok()),
+            "{version}"
+        );
+    }
 }

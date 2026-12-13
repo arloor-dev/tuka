@@ -77,12 +77,10 @@ impl ParsedArgs {
                     i += 1;
                     continue;
                 }
-                if VALUE_FLAGS.contains(&tok.as_str()) {
-                    if i + 1 < args.len() {
-                        values.insert(tok.clone(), args[i + 1].clone());
-                        i += 2;
-                        continue;
-                    }
+                if VALUE_FLAGS.contains(&tok.as_str()) && i + 1 < args.len() {
+                    values.insert(tok.clone(), args[i + 1].clone());
+                    i += 2;
+                    continue;
                 }
                 bools.insert(tok.clone());
                 i += 1;

@@ -388,12 +388,12 @@ pub fn resolve_daemon_binary() -> Result<PathBuf> {
     }
     let bin_name = format!("tukad{}", std::env::consts::EXE_SUFFIX);
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join(&bin_name));
-            candidates.push(dir.join("../../daemon").join(&bin_name));
-            candidates.push(dir.join("../../../daemon").join(&bin_name));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(&bin_name));
+        candidates.push(dir.join("../../daemon").join(&bin_name));
+        candidates.push(dir.join("../../../daemon").join(&bin_name));
     }
     candidates.push(PathBuf::from("./daemon").join(&bin_name));
     candidates.push(PathBuf::from("../daemon").join(&bin_name));

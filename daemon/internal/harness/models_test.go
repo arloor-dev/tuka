@@ -76,7 +76,7 @@ func TestGeminiSubagentReplaysToolSignatures(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				fmt.Fprintf(w, "data: {\"responseId\":\"step-%d\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[%s]},\"finishReason\":\"STOP\"}]}\n\n", len(req.Contents), parts)
+				_, _ = fmt.Fprintf(w, "data: {\"responseId\":\"step-%d\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[%s]},\"finishReason\":\"STOP\"}]}\n\n", len(req.Contents), parts)
 			}))
 			defer server.Close()
 
@@ -255,7 +255,7 @@ func TestMemoryModelDoesNotRetryHTTPFailures(t *testing.T) {
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"model\":\"gpt-test\",\"output\":[]}}\n\n")
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"model\":\"gpt-test\",\"output\":[]}}\n\n")
 			}))
 			defer server.Close()
 			stack, err := buildModelStack(t.Context(), ModelConfig{
@@ -300,7 +300,7 @@ func TestOpenAILocalCompactionOnWire(t *testing.T) {
 					t.Errorf("unexpected context_management: %s", policy)
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
-				fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"model\":\"gpt-test\",\"output\":[]}}\n\n")
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"model\":\"gpt-test\",\"output\":[]}}\n\n")
 			}))
 			defer server.Close()
 			stack, err := buildModelStack(t.Context(), ModelConfig{
@@ -347,7 +347,7 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.Transport = modelTestTransport(func(r *http.Request) (*http.Response, error) {
-		defer r.Body.Close()
+		defer func() { _ = r.Body.Close() }()
 		w := httptest.NewRecorder()
 		var req struct {
 			Contents []*genai.Content `json:"contents"`
@@ -374,7 +374,7 @@ func TestGeminiCompactionAndConversationDeadlines(t *testing.T) {
 			t.Errorf("Gemini X-Server-Timeout = %d, err = %v, want about %d seconds", timeout, err, want)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Done\"}]},\"finishReason\":\"STOP\"}]}\n\n")
 		return w.Result(), nil
 	})
 	stack, err := buildModelStack(t.Context(), ModelConfig{

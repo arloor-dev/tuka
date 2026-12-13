@@ -767,15 +767,15 @@ func TestDiscoveryUsesSelectedGeminiAPI(t *testing.T) {
 					t.Errorf("studio path %q", r.URL.Path)
 				}
 				if r.URL.Query().Get("pageToken") == "" {
-					fmt.Fprint(w, `{"models":[{"name":"models/gemini-embedding-001"}],"nextPageToken":"more"}`)
+					_, _ = fmt.Fprint(w, `{"models":[{"name":"models/gemini-embedding-001"}],"nextPageToken":"more"}`)
 					return
 				}
-				fmt.Fprint(w, `{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"],"thinking":true,"inputTokenLimit":1048576,"outputTokenLimit":65536}]}`)
+				_, _ = fmt.Fprint(w, `{"models":[{"name":"models/gemini-4-hydrogen","supportedGenerationMethods":["generateContent"],"thinking":true,"inputTokenLimit":1048576,"outputTokenLimit":65536}]}`)
 			} else {
 				if !strings.HasSuffix(r.URL.Path, "/publishers/google/models") {
 					t.Errorf("vertex path %q", r.URL.Path)
 				}
-				fmt.Fprint(w, `{"publisherModels":[{"name":"publishers/google/models/gemini-4-hydrogen"}]}`)
+				_, _ = fmt.Fprint(w, `{"publisherModels":[{"name":"publishers/google/models/gemini-4-hydrogen"}]}`)
 			}
 		}))
 		b, err := New(Config{UseDeveloperAPI: studio, BaseURL: server.URL, HTTPClient: server.Client(), APIKey: func(context.Context) (string, error) { return "fixture", nil }})

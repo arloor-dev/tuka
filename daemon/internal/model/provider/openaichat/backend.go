@@ -118,7 +118,7 @@ func (b *Backend) DiscoverModels(ctx context.Context) ([]tukemodel.ModelDescript
 		}
 		return fallback(contracts.E(contracts.ErrUnavailable, "model discovery request failed", err))
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, errorBodyBytes+1))
 		code, retryable := classifyProviderStatus(response.StatusCode)
@@ -376,7 +376,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		defer response.Body.Close()
+		defer func() { _ = response.Body.Close() }()
 		raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
 		stop()
 		code, retryable := classifyProviderStatus(response.StatusCode)
@@ -390,7 +390,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 	if contentType := response.Header.Get("Content-Type"); contentType != "" {
 		mediaType, _, parseErr := mime.ParseMediaType(contentType)
 		if parseErr != nil || mediaType != "text/event-stream" {
-			response.Body.Close()
+			_ = response.Body.Close()
 			stop()
 			return nil, contracts.E(contracts.ErrProviderProtocol, "provider did not return an event stream", parseErr)
 		}

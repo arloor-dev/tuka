@@ -95,7 +95,7 @@ pub fn tokenize_code_block(code: &str, language: &str) -> Arc<[(Range<usize>, Co
             CodeTokenKind::Comment
         } else if matches!(ch, '"' | '\'' | '`') {
             let mut escape = false;
-            while let Some((_, next)) = chars.next() {
+            for (_, next) in chars.by_ref() {
                 if !escape && next == ch {
                     break;
                 }
@@ -203,7 +203,7 @@ pub fn estimate_table_column_weights(
             })
             .sum()
     };
-    for col in 0..col_count {
+    for (col, weight) in weights.iter_mut().enumerate() {
         let mut score = headers.get(col).map(|h| display_len(h)).unwrap_or(4);
         for row in rows.iter().take(12) {
             if let Some(cell) = row.get(col) {
@@ -213,7 +213,7 @@ pub fn estimate_table_column_weights(
         // Softly compress the ratio into [0.85, 2.8] so short labels stay readable
         // while wide columns get ~2.5x–3x space and wrap cleanly.
         let normalized = ((score as f32).sqrt() / 2.6).clamp(0.85, 2.8);
-        weights[col] = normalized;
+        *weight = normalized;
     }
     Arc::from(weights)
 }
@@ -307,6 +307,7 @@ impl IncrementalMarkdownDoc {
         fence.is_some()
     }
 
+    #[cfg(test)]
     pub fn all_blocks(&self) -> impl Iterator<Item = &MdBlock> {
         self.committed.iter().chain(self.tail.iter())
     }
@@ -580,14 +581,14 @@ fn wrap_spaced_image_destination(raw_inner: &str) -> Option<String> {
 
 fn split_optional_title(trimmed: &str) -> (&str, &str) {
     for quote in ['"', '\''] {
-        if let Some(without_end) = trimmed.strip_suffix(quote) {
-            if let Some(open_idx) = without_end.rfind(quote) {
-                let before = &trimmed[..open_idx];
-                if before.ends_with(char::is_whitespace) && !before.trim().is_empty() {
-                    let dest = before.trim_end();
-                    let suffix = &trimmed[dest.len()..];
-                    return (dest, suffix);
-                }
+        if let Some(without_end) = trimmed.strip_suffix(quote)
+            && let Some(open_idx) = without_end.rfind(quote)
+        {
+            let before = &trimmed[..open_idx];
+            if before.ends_with(char::is_whitespace) && !before.trim().is_empty() {
+                let dest = before.trim_end();
+                let suffix = &trimmed[dest.len()..];
+                return (dest, suffix);
             }
         }
     }

@@ -375,10 +375,8 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		}
 
 		var content responseContentAccumulator
-		var responseID string
 		var stableResponseID string
 		var responseModel string
-		var finish genai.FinishReason
 		var initialInputTokens, contextWindowTokens int64
 		started := false
 		partialEmitted := false
@@ -398,9 +396,8 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					return
 				}
 				started = true
-				responseID = event.ResponseID
 				if stableResponseID == "" {
-					stableResponseID = responseID
+					stableResponseID = event.ResponseID
 				}
 				responseModel = event.Model
 				if responseModel != "" {
@@ -509,9 +506,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 				}
 				resetMetadata[contracts.StreamResetMetadataKey] = true
 				content = responseContentAccumulator{}
-				responseID = ""
 				responseModel = ""
-				finish = ""
 				usage = contracts.TokenUsage{}
 				usageSeen = false
 				initialInputTokens, contextWindowTokens = 0, 0
@@ -529,12 +524,9 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					yield(nil, contracts.E(contracts.ErrProviderProtocol, "response_done omitted finish reason", nil))
 					return
 				}
-				finish = mapFinish(event.Finish.Reason)
-				if event.ResponseID != "" {
-					responseID = event.ResponseID
-					if stableResponseID == "" {
-						stableResponseID = responseID
-					}
+				finish := mapFinish(event.Finish.Reason)
+				if stableResponseID == "" {
+					stableResponseID = event.ResponseID
 				}
 				if event.Model != "" {
 					responseModel = event.Model
@@ -1226,7 +1218,7 @@ func toRequest(request *model.LLMRequest, defaultModel string, thinking tukemode
 				if function.Name == "" {
 					return tukemodel.Request{}, contracts.E(contracts.ErrInvalidArgument, "tool function name is required", nil)
 				}
-				var schema any = function.ParametersJsonSchema
+				schema := function.ParametersJsonSchema
 				if schema == nil {
 					schema = function.Parameters
 				}

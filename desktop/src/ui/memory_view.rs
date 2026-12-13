@@ -88,7 +88,7 @@ pub enum MemoryEditTarget {
         previous_path: Option<String>,
     },
     Existing {
-        entry: MemoryEntryView,
+        entry: Box<MemoryEntryView>,
         revision: String,
         saved: MemoryForm,
     },
@@ -348,7 +348,7 @@ impl MemoryWorkspaceState {
                 target: MemoryEditTarget::Existing { entry, .. },
                 ..
             } if entry.path == updated.path => {
-                *entry = updated.clone();
+                **entry = updated.clone();
             }
             _ => {}
         }
@@ -495,6 +495,7 @@ fn parse_memory_content_with_flags(content: &str) -> (MemoryForm, bool, bool) {
     (form, has_category, has_scope)
 }
 
+#[cfg(test)]
 pub fn parse_memory_content(content: &str) -> MemoryForm {
     parse_memory_content_with_flags(content).0
 }
@@ -687,6 +688,7 @@ pub fn sort_and_filter_memory_indices(
     visible
 }
 
+#[cfg(test)]
 pub fn sort_and_filter_memories<'a>(
     entries: &'a [MemoryEntryView],
     category_filter: &str,
@@ -803,27 +805,30 @@ pub struct MemoryPanelProps<'a> {
     pub format_relative_time: fn(&str) -> String,
 }
 
+type MemoryAction<T> = Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>;
+type MemoryCallback<T, V> = Rc<dyn Fn(&mut T, V, &mut Window, &mut Context<T>)>;
+
 pub struct MemoryPanelCallbacks<T: 'static> {
-    pub on_toggle_enabled: Rc<dyn Fn(&mut T, bool, &mut Window, &mut Context<T>)>,
-    pub on_save_idle: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_refresh: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_open_memory_dir: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
-    pub on_select_entry: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
-    pub on_step_selection: Rc<dyn Fn(&mut T, isize, &mut Window, &mut Context<T>)>,
-    pub on_retry_load: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
-    pub on_filter_category: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
-    pub on_reset_filters: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_create: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_start_edit: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_cancel_edit: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_toggle_edit_preview: Rc<dyn Fn(&mut T, bool, &mut Window, &mut Context<T>)>,
-    pub on_set_category: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
-    pub on_save: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_reload_conflict: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_delete: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_copy_current_body: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_copy_current_path: Rc<dyn Fn(&mut T, &mut Window, &mut Context<T>)>,
-    pub on_open_source_session: Rc<dyn Fn(&mut T, String, &mut Window, &mut Context<T>)>,
+    pub on_toggle_enabled: MemoryCallback<T, bool>,
+    pub on_save_idle: MemoryAction<T>,
+    pub on_refresh: MemoryAction<T>,
+    pub on_open_memory_dir: MemoryCallback<T, String>,
+    pub on_select_entry: MemoryCallback<T, String>,
+    pub on_step_selection: MemoryCallback<T, isize>,
+    pub on_retry_load: MemoryCallback<T, String>,
+    pub on_filter_category: MemoryCallback<T, String>,
+    pub on_reset_filters: MemoryAction<T>,
+    pub on_create: MemoryAction<T>,
+    pub on_start_edit: MemoryAction<T>,
+    pub on_cancel_edit: MemoryAction<T>,
+    pub on_toggle_edit_preview: MemoryCallback<T, bool>,
+    pub on_set_category: MemoryCallback<T, String>,
+    pub on_save: MemoryAction<T>,
+    pub on_reload_conflict: MemoryAction<T>,
+    pub on_delete: MemoryAction<T>,
+    pub on_copy_current_body: MemoryAction<T>,
+    pub on_copy_current_path: MemoryAction<T>,
+    pub on_open_source_session: MemoryCallback<T, String>,
 }
 
 pub fn render_memory_panel<T: 'static>(
@@ -2426,102 +2431,98 @@ fn render_editing_detail<T: 'static>(
             preview_scope.as_str()
         };
 
-        return root
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("memory-draft-preview-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&props.workspace.preview_scroll)
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .max_w(px(760.))
-                                    .mx_auto()
-                                    .px_8()
-                                    .py_6()
-                                    .gap_4()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(render_meta_chip(cat_label, cat_accent, is_dark))
-                                            .child(render_meta_chip_capped(
-                                                scope_label,
-                                                muted,
-                                                is_dark,
-                                                Some(px(200.)),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(22.))
-                                            .font_semibold()
-                                            .child(if preview_name.is_empty() {
-                                                "未命名记忆".to_string()
-                                            } else {
-                                                preview_name
-                                            }),
-                                    )
-                                    .when(!preview_summary.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .w_full()
-                                                .gap_1()
-                                                .px_3p5()
-                                                .py_2p5()
-                                                .rounded_lg()
-                                                .bg(callout_bg)
-                                                .border_1()
-                                                .border_color(callout_border)
-                                                .child(
-                                                    div()
-                                                        .text_size(typography::META)
-                                                        .font_medium()
-                                                        .text_color(quiet)
-                                                        .child("摘要（AI 优先检索）"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(typography::CARD_BODY)
-                                                        .child(preview_summary),
-                                                ),
-                                        )
-                                    })
-                                    .child(div().w_full().h(px(1.)).bg(border.opacity(0.6)))
-                                    .child(if body_empty {
-                                        div()
-                                            .py_4()
-                                            .text_sm()
-                                            .text_color(muted)
-                                            .child("尚未填写正文内容。")
-                                            .into_any_element()
+        root.child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("memory-draft-preview-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&props.workspace.preview_scroll)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(760.))
+                                .mx_auto()
+                                .px_8()
+                                .py_6()
+                                .gap_4()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(render_meta_chip(cat_label, cat_accent, is_dark))
+                                        .child(render_meta_chip_capped(
+                                            scope_label,
+                                            muted,
+                                            is_dark,
+                                            Some(px(200.)),
+                                        )),
+                                )
+                                .child(div().text_size(px(22.)).font_semibold().child(
+                                    if preview_name.is_empty() {
+                                        "未命名记忆".to_string()
                                     } else {
-                                        gpui::image_cache(props.image_cache.clone())
+                                        preview_name
+                                    },
+                                ))
+                                .when(!preview_summary.is_empty(), |col| {
+                                    col.child(
+                                        v_flex()
                                             .w_full()
-                                            .min_w_0()
-                                            .child(render_markdown_doc(
-                                                "memory-draft-preview",
-                                                preview_doc,
-                                                props.workspace_root,
-                                                props.api,
-                                                props.on_preview_image.as_ref(),
-                                                cx,
-                                            ))
-                                            .into_any_element()
-                                    }),
-                            ),
-                    )
-                    .vertical_scrollbar(&props.workspace.preview_scroll),
-            )
-            .into_any_element();
+                                            .gap_1()
+                                            .px_3p5()
+                                            .py_2p5()
+                                            .rounded_lg()
+                                            .bg(callout_bg)
+                                            .border_1()
+                                            .border_color(callout_border)
+                                            .child(
+                                                div()
+                                                    .text_size(typography::META)
+                                                    .font_medium()
+                                                    .text_color(quiet)
+                                                    .child("摘要（AI 优先检索）"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(typography::CARD_BODY)
+                                                    .child(preview_summary),
+                                            ),
+                                    )
+                                })
+                                .child(div().w_full().h(px(1.)).bg(border.opacity(0.6)))
+                                .child(if body_empty {
+                                    div()
+                                        .py_4()
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .child("尚未填写正文内容。")
+                                        .into_any_element()
+                                } else {
+                                    gpui::image_cache(props.image_cache.clone())
+                                        .w_full()
+                                        .min_w_0()
+                                        .child(render_markdown_doc(
+                                            "memory-draft-preview",
+                                            preview_doc,
+                                            props.workspace_root,
+                                            props.api,
+                                            props.on_preview_image.as_ref(),
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+                .vertical_scrollbar(&props.workspace.preview_scroll),
+        )
+        .into_any_element()
     } else {
         let shell_bg = crate::ui::theme::composer_shell_bg(is_dark);
         let card_bg = crate::ui::theme::composer_card_bg(is_dark);
@@ -2572,7 +2573,7 @@ fn render_editing_detail<T: 'static>(
 
         let scope_reset_input = props.inputs.memory_scope.clone();
 
-        return root
+        root
             .child(
                 v_flex()
                     .id("memory-editor-form")
@@ -2848,7 +2849,7 @@ fn render_editing_detail<T: 'static>(
                             ),
                     ),
             )
-            .into_any_element();
+            .into_any_element()
     }
 }
 

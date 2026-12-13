@@ -258,7 +258,7 @@ func (s *Store) List(ctx context.Context, query Query) (Page, error) {
 	if err != nil {
 		return Page{}, fmt.Errorf("query session page: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	items := make([]Item, 0, query.Limit+1)
 	for rows.Next() {
@@ -329,7 +329,7 @@ func (s *Store) ListIdleCandidates(ctx context.Context, appName string, minActiv
 	if err != nil {
 		return nil, fmt.Errorf("query idle compaction candidates: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	candidates := make([]IdleCandidate, 0, min(limit, 32))
 	for rows.Next() {
 		var item IdleCandidate

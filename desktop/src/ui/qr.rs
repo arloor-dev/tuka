@@ -257,7 +257,7 @@ pub fn encode_qr(text: &str) -> Option<QrMatrix> {
     // 4. Pick the mask with the lowest penalty score.
     let mut best_modules = Vec::new();
     let mut best_penalty = usize::MAX;
-    for mask in 0..8usize {
+    for (mask, &format_info) in FORMAT_INFO_L.iter().enumerate() {
         let mut candidate = base.clone();
         for y in 0..size {
             for x in 0..size {
@@ -266,7 +266,7 @@ pub fn encode_qr(text: &str) -> Option<QrMatrix> {
                 }
             }
         }
-        write_format_info(&mut candidate, size, FORMAT_INFO_L[mask]);
+        write_format_info(&mut candidate, size, format_info);
         let score = penalty_score(&candidate, size);
         if score < best_penalty {
             best_penalty = score;
@@ -299,7 +299,7 @@ fn place_finder(modules: &mut [bool], is_func: &mut [bool], size: usize, ox: usi
             if x < 0 || y < 0 || x >= size as i32 || y >= size as i32 {
                 continue;
             }
-            let dark = if dx < 0 || dx > 6 || dy < 0 || dy > 6 {
+            let dark = if !(0..=6).contains(&dx) || !(0..=6).contains(&dy) {
                 false
             } else {
                 let d = (dx - 3).abs().max((dy - 3).abs());
@@ -347,14 +347,14 @@ fn write_format_info(modules: &mut [bool], size: usize, bits: u16) {
 
 fn mask_condition(mask: usize, x: usize, y: usize) -> bool {
     match mask {
-        0 => (x + y) % 2 == 0,
-        1 => y % 2 == 0,
-        2 => x % 3 == 0,
-        3 => (x + y) % 3 == 0,
-        4 => ((y / 2) + (x / 3)) % 2 == 0,
+        0 => (x + y).is_multiple_of(2),
+        1 => y.is_multiple_of(2),
+        2 => x.is_multiple_of(3),
+        3 => (x + y).is_multiple_of(3),
+        4 => ((y / 2) + (x / 3)).is_multiple_of(2),
         5 => ((x * y) % 2) + ((x * y) % 3) == 0,
-        6 => (((x * y) % 2) + ((x * y) % 3)) % 2 == 0,
-        _ => (((x + y) % 2) + ((x * y) % 3)) % 2 == 0,
+        6 => (((x * y) % 2) + ((x * y) % 3)).is_multiple_of(2),
+        _ => (((x + y) % 2) + ((x * y) % 3)).is_multiple_of(2),
     }
 }
 

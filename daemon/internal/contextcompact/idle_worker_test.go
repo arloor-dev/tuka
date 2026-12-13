@@ -84,7 +84,7 @@ func TestIdleCompactionRestoresToolCallThoughtSignature(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "u", SessionID: "s"})
 	if err != nil {
 		t.Fatal(err)
@@ -434,7 +434,7 @@ func TestIdleWorkerFindsEligibleCandidates(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer services.Close()
+			defer func() { _ = services.Close() }()
 
 			now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 			idleAt := now.Add(-tc.candidateAge)
@@ -511,7 +511,7 @@ func TestIdleWorkerApplyCancelsOldScanAndDiscardsItsAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
 		AppName: "tuka", UserID: "local", SessionID: "newly-eligible",

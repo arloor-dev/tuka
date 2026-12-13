@@ -346,7 +346,7 @@ func (s *SearchService) searchOnce(ctx context.Context, body []byte, limit int) 
 	if err != nil {
 		return SearchOutput{}, 0, contextToolError("web_search", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		httpErr := searchHTTPError(resp.StatusCode)

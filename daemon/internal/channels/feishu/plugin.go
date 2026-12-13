@@ -195,7 +195,7 @@ type larkImageDownloader struct {
 }
 
 func (d larkImageDownloader) DownloadImage(ctx context.Context, messageID, fileKey string) ([]byte, error) {
-	resp, err := d.client.Im.V1.MessageResource.Get(ctx,
+	resp, err := d.client.Im.MessageResource.Get(ctx,
 		larkim.NewGetMessageResourceReqBuilder().
 			MessageId(messageID).
 			FileKey(fileKey).
@@ -278,7 +278,7 @@ func New(cfg Config) (*Plugin, error) {
 	cfg.AppSecret = strings.TrimSpace(cfg.AppSecret)
 	cfg.AppName = strings.TrimSpace(cfg.AppName)
 	if cfg.AppID == "" || cfg.AppSecret == "" {
-		return nil, fmt.Errorf("Feishu app ID and app secret are required")
+		return nil, fmt.Errorf("feishu app ID and app secret are required")
 	}
 	if cfg.AppName == "" || cfg.Sessions == nil {
 		return nil, fmt.Errorf("app name and session service are required")
@@ -470,7 +470,7 @@ func cloneStringAnyMap(source map[string]any) map[string]any {
 // WebSocket. Call it in a process-supervised goroutine.
 func (p *Plugin) Start(ctx context.Context) error {
 	if p == nil || p.channel == nil {
-		return fmt.Errorf("Feishu plugin is not configured")
+		return fmt.Errorf("feishu plugin is not configured")
 	}
 	p.setStatus("connecting", "")
 	err := p.channel.Start(ctx)
@@ -848,9 +848,10 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 		return err
 	}
 	prompt := content
-	if scope.kind == conversationGroup {
+	switch scope.kind {
+	case conversationGroup:
 		prompt = fmt.Sprintf("飞书群聊成员 %s 说：\n\n%s", hashedMemberID(message.UserID), content)
-	} else if scope.kind == conversationTopic {
+	case conversationTopic:
 		prompt = fmt.Sprintf("飞书群话题成员 %s 说：\n\n%s", hashedMemberID(message.UserID), content)
 	}
 	var options []runner.RunOption
@@ -1634,7 +1635,7 @@ func (p *Plugin) modelRuntime(modelName string) (ModelRuntime, error) {
 	modelName = strings.ToLower(strings.TrimSpace(modelName))
 	runtime, ok := p.cfg.Runtimes[modelName]
 	if !ok || runtime.Runner == nil {
-		return ModelRuntime{}, fmt.Errorf("Feishu conversation model %q is not configured", modelName)
+		return ModelRuntime{}, fmt.Errorf("feishu conversation model %q is not configured", modelName)
 	}
 	return runtime, nil
 }

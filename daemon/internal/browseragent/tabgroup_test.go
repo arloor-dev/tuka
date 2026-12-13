@@ -137,7 +137,7 @@ func TestCDPRelayNamedTabGroupPrepareSyncAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial modern ext: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	ctxSynced := make(chan TabGroupSpec, 4)
 	var wsWriteMu sync.Mutex
@@ -274,7 +274,7 @@ func TestSubagentIntentTabGroupSwitchingWithRealAgentBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	var wsWriteMu sync.Mutex
 	writeJSON := func(v any) {

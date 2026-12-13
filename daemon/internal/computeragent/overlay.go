@@ -279,7 +279,7 @@ func (s *overlaySession) KeepStatus(ctx context.Context, app string) {
 	payload, _ := json.Marshal(map[string]any{"action": "status", "app": app, "label": "Agent 操作中", "background": true})
 	_, _ = conn.Write(payload)
 	go func() {
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {

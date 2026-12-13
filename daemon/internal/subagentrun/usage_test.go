@@ -12,7 +12,7 @@ func TestRunRecordUsageMatchesMainAgentCacheEstimation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer run.Close()
+	defer func() { _ = run.Close() }()
 
 	var snapshots []UsageSummary
 	run.SetOnUsage(func(u UsageSummary) {
@@ -28,7 +28,7 @@ func TestRunRecordUsageMatchesMainAgentCacheEstimation(t *testing.T) {
 			TotalTokenCount:         50_200,
 		},
 		map[string]any{
-			contracts.HostedToolStatusesMetadataKey: []map[string]any{{"name": "web_search", "status": "completed"}},
+			contracts.HostedToolStatusesMetadataKey:   []map[string]any{{"name": "web_search", "status": "completed"}},
 			contracts.EstimatedInputTokensMetadataKey: int64(5_000),
 		},
 	)

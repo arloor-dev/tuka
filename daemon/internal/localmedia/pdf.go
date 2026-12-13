@@ -28,7 +28,7 @@ func (s *Store) PDFPages(ctx context.Context, ref string) int {
 	if err != nil {
 		return 0
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	if obj.MIMEType != "application/pdf" {
 		return 0
 	}

@@ -204,7 +204,7 @@ func TestInspectImageReadsDurableSubagentScreenshotsWithoutOpeningAppData(t *tes
 
 func TestInspectImageFetchesPixels(t *testing.T) {
 	data := testPNGBytes(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(data) }))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(data) }))
 	defer server.Close()
 	fake := &imageCapture{}
 	s, _ := newInspectService(t, fake)

@@ -384,7 +384,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 		}
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
-			response.Body.Close()
+			_ = response.Body.Close()
 			if response.StatusCode == http.StatusUnauthorized && !authRetried && b.cfg.OnAuthRejected != nil {
 				authRetried = true
 				touch()
@@ -438,7 +438,7 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			mediaType, _, parseErr := mime.ParseMediaType(contentType)
 			if parseErr != nil || mediaType != "text/event-stream" {
 				raw, _ := io.ReadAll(io.LimitReader(response.Body, errorBodyBytes+1))
-				response.Body.Close()
+				_ = response.Body.Close()
 				stop()
 				b.cfg.Logger.ErrorContext(requestCtx, provider+" did not return an event stream",
 					"status", response.StatusCode,
@@ -671,7 +671,7 @@ func (b *Backend) toWireRequestContext(ctx context.Context, req tukemodel.Reques
 	}
 	temperatureAllowed := true
 	omitOff := b.profile.OmitReasoningWhenOff && !strings.HasPrefix(req.Model, "grok-4.3")
-	if req.Thinking.Level != "" && req.Thinking.Level != tukemodel.ThinkingAuto && !(req.Thinking.Level == tukemodel.ThinkingOff && omitOff) {
+	if req.Thinking.Level != "" && req.Thinking.Level != tukemodel.ThinkingAuto && (req.Thinking.Level != tukemodel.ThinkingOff || !omitOff) {
 		effort, err := tukemodel.MapThinking(b.profile.ThinkingProvider, req.Thinking.Level, req.AllowDowngrade)
 		if err != nil {
 			return responses.ResponseNewParams{}, err
@@ -945,7 +945,7 @@ func (b *Backend) downloadInputFile(ctx context.Context, rawURL string) ([]byte,
 	if err != nil {
 		return nil, contracts.E(contracts.ErrUnavailable, "download OpenAI file input", err)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
 		return nil, contracts.E(contracts.ErrUnavailable, fmt.Sprintf("download OpenAI file input: status %d", response.StatusCode), nil)
 	}

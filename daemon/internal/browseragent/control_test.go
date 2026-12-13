@@ -36,7 +36,7 @@ func TestControlRevocationWaitsForAckAndRejectsReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ext.Close()
+	defer func() { _ = ext.Close() }()
 	if err := ext.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestControlRevocationWaitsForAckAndRejectsReconnect(t *testing.T) {
 	}
 	c, resp, err := dialer.Dial(relay.CDPWebSocketURL(), nil)
 	if c != nil {
-		c.Close()
+		_ = c.Close()
 	}
 	if err == nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("reconnected while revoked: %v", err)
@@ -112,7 +112,7 @@ func TestControlRevocationWaitsForAckAndRejectsReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	// A stale notice cannot revoke a newly granted control lease.
 	if err := ext.WriteJSON(map[string]any{"type": "human_takeover", "id": "stale"}); err != nil {
@@ -194,7 +194,7 @@ func TestBrowserPageHandoverReturnsToParentConversation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ext.Close()
+	defer func() { _ = ext.Close() }()
 	if err := ext.WriteJSON(map[string]any{"type": "hello", "browser": "edge", "capabilities": []string{
 		"control_leases", "takeover_state", "named_tab_groups",
 	}}); err != nil {

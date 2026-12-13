@@ -30,7 +30,7 @@ func TestComputerInterruptedSessionSurvivesRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer services.Close()
+			defer func() { _ = services.Close() }()
 			bin := filepath.Join(t.TempDir(), "win-ctl.exe")
 			if err := os.WriteFile(bin, []byte("stub"), 0o600); err != nil {
 				t.Fatal(err)
@@ -90,7 +90,7 @@ func TestComputerInterruptedSessionSurvivesRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer reopened.Close()
+			defer func() { _ = reopened.Close() }()
 			children, err := reopened.Sessions.List(context.Background(), &session.ListRequest{AppName: SubagentName, UserID: "user"})
 			if err != nil {
 				t.Fatal(err)

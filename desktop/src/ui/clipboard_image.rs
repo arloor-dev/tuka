@@ -164,19 +164,17 @@ fn read_macos_pasteboard_image_fallback(existing_text: Option<&str>) -> Option<P
 
     // Catch modern macOS apps that copy an image file via public.file-url
     // without also setting the deprecated NSFilenamesPboardType.
-    if let Some(file_url_str) = pasteboard.stringForType(unsafe { NSPasteboardTypeFileURL }) {
-        if let Some(url) = NSURL::URLWithString(&file_url_str) {
-            if url.isFileURL() {
-                if let Some(path_str) = url.path() {
-                    let path = PathBuf::from(path_str.to_string());
-                    if path.is_file()
-                        && is_supported_image_extension(&path)
-                        && text_matches_file_basename(existing_text, &path)
-                    {
-                        return Some(PastedImagePayload::Files(vec![path]));
-                    }
-                }
-            }
+    if let Some(file_url_str) = pasteboard.stringForType(unsafe { NSPasteboardTypeFileURL })
+        && let Some(url) = NSURL::URLWithString(&file_url_str)
+        && url.isFileURL()
+        && let Some(path_str) = url.path()
+    {
+        let path = PathBuf::from(path_str.to_string());
+        if path.is_file()
+            && is_supported_image_extension(&path)
+            && text_matches_file_basename(existing_text, &path)
+        {
+            return Some(PastedImagePayload::Files(vec![path]));
         }
     }
 

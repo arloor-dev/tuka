@@ -112,7 +112,7 @@ func (s *localSkillSource) LoadInstructions(ctx context.Context, name string) (s
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(file)
 	if err != nil {
 		return "", err
@@ -181,7 +181,9 @@ func (s *localSkillSource) ListResources(ctx context.Context, name, subpath stri
 			if err != nil {
 				return err
 			}
-			file.Close()
+			if err := file.Close(); err != nil {
+				return err
+			}
 			result = append(result, rel)
 			return nil
 		})

@@ -16,7 +16,6 @@ use crate::ui::markdown_view::{
 use crate::ui::selectable_text::selectable_text;
 use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
-use gpui::Window;
 use gpui::{
     AnyElement, App, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Role,
     SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, div, img, px, rems,
@@ -30,6 +29,8 @@ use gpui_kit_assets::IconName;
 use reqwest::Url;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+
+type OnToggleActivity = Rc<dyn Fn(String, bool, bool, &mut App)>;
 
 pub struct ChatEmptyStateContext {
     pub primary_root: String,
@@ -112,20 +113,20 @@ pub struct ChatTimelineCallbacks {
     pub selected_agent: Option<(String, String)>,
     pub running: bool,
     pub copied_key: Option<String>,
-    pub on_copy_text: Rc<dyn Fn(String, String, &mut App)>,
-    pub on_open_agent: Rc<dyn Fn(String, String, &mut App)>,
-    pub on_toggle_thinking: Rc<dyn Fn(String, &mut App)>,
-    pub on_toggle_tool: Rc<dyn Fn(String, &mut App)>,
-    pub on_toggle_activity: Rc<dyn Fn(String, bool, bool, &mut App)>,
-    pub on_rollback: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_copy_text: crate::ui::AppCallback2<String, String>,
+    pub on_open_agent: crate::ui::AppCallback2<String, String>,
+    pub on_toggle_thinking: crate::ui::AppCallback<String>,
+    pub on_toggle_tool: crate::ui::AppCallback<String>,
+    pub on_toggle_activity: OnToggleActivity,
+    pub on_rollback: crate::ui::WindowCallback<String>,
     pub expanded_tools: HashSet<String>,
-    pub on_retry: Rc<dyn Fn(usize, &mut App)>,
+    pub on_retry: crate::ui::AppCallback<usize>,
     pub pending_call_id: Option<String>,
-    pub on_focus_question: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_open_settings: Rc<dyn Fn(&mut App)>,
-    pub on_open_browser_guide: Rc<dyn Fn(&mut App)>,
-    pub on_dismiss_browser_hint: Rc<dyn Fn(&mut App)>,
-    pub on_inspect_file: Rc<dyn Fn(String, &mut App)>,
+    pub on_focus_question: crate::ui::WindowAction,
+    pub on_open_settings: crate::ui::AppAction,
+    pub on_open_browser_guide: crate::ui::AppAction,
+    pub on_dismiss_browser_hint: crate::ui::AppAction,
+    pub on_inspect_file: crate::ui::AppCallback<String>,
     pub on_preview_image: OnPreviewImage,
 }
 
@@ -150,7 +151,7 @@ fn format_exact_tokens(tokens: i64) -> String {
         out.push('-');
     }
     for (idx, ch) in digits.chars().enumerate() {
-        if idx > 0 && (digits.len() - idx) % 3 == 0 {
+        if idx > 0 && (digits.len() - idx).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -164,20 +165,20 @@ pub fn format_short_url(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Ok(parsed) = Url::parse(trimmed) {
-        if let Some(host) = parsed.host_str() {
-            let host = host.strip_prefix("www.").unwrap_or(host);
-            let path = parsed.path().trim_end_matches('/');
-            if path.is_empty() || path == "/" {
-                return host.to_string();
-            }
-            let combined = format!("{host}{path}");
-            if combined.chars().count() > 48 {
-                let prefix: String = combined.chars().take(46).collect();
-                return format!("{prefix}…");
-            }
-            return combined;
+    if let Ok(parsed) = Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        let host = host.strip_prefix("www.").unwrap_or(host);
+        let path = parsed.path().trim_end_matches('/');
+        if path.is_empty() || path == "/" {
+            return host.to_string();
         }
+        let combined = format!("{host}{path}");
+        if combined.chars().count() > 48 {
+            let prefix: String = combined.chars().take(46).collect();
+            return format!("{prefix}…");
+        }
+        return combined;
     }
     if trimmed.chars().count() > 48 {
         let prefix: String = trimmed.chars().take(46).collect();
@@ -210,10 +211,10 @@ pub fn clean_shell_preview(cmd: &str) -> String {
             }
         }
         // Also strip generic "[Console]::OutputEncoding=...;" prefix variants
-        if s.starts_with("[Console]::OutputEncoding=") || s.starts_with("$OutputEncoding=") {
-            if let Some(idx) = s.find(';') {
-                s = s[idx + 1..].trim_start();
-            }
+        if (s.starts_with("[Console]::OutputEncoding=") || s.starts_with("$OutputEncoding="))
+            && let Some(idx) = s.find(';')
+        {
+            s = s[idx + 1..].trim_start();
         }
         if s == before {
             break;
@@ -1064,8 +1065,8 @@ pub fn render_chat_timeline(
                     &vm.session_id,
                     segments,
                     &vm.turns,
-                    &request_numbers,
-                    &activity_continuations,
+                    request_numbers,
+                    activity_continuations,
                     in_tail_assistant_turn,
                     is_tail_range,
                     workspace_root,
@@ -2305,11 +2306,11 @@ fn render_turn(
     }
 
     // 5. Error banner
-    if show_error {
-        if let Some(err) = &turn.error {
-            let retry = callbacks.on_retry.clone();
-            let err_msg = format!("错误 [{}]: {}", err.code, err.message);
-            card = card.child(
+    if show_error && let Some(err) = &turn.error {
+        let retry = callbacks.on_retry.clone();
+        let err_msg = format!("错误 [{}]: {}", err.code, err.message);
+        card =
+            card.child(
                 h_flex()
                     .id(named_id(format!("{turn_id}:error")))
                     .role(Role::Alert)
@@ -2339,7 +2340,6 @@ fn render_turn(
                             .on_click(move |_, _, cx| retry(turn_idx, cx))
                     })),
             );
-        }
     }
 
     // 6. Footer: response-level actions on the left, unified usage summary on the right
@@ -3814,15 +3814,12 @@ fn tool_result_has_error(tc: &ToolCallItem) -> bool {
     if res.get("error").is_some() {
         return true;
     }
-    if let Some(code) = res.get("exit_code").and_then(|v| v.as_i64()) {
-        if code != 0 {
-            return true;
-        }
-    }
-    if res.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+    if let Some(code) = res.get("exit_code").and_then(|v| v.as_i64())
+        && code != 0
+    {
         return true;
     }
-    false
+    res.get("timed_out").and_then(|v| v.as_bool()) == Some(true)
 }
 
 fn arg_str<'a>(tc: &'a ToolCallItem, key: &str) -> &'a str {
@@ -4047,27 +4044,25 @@ fn render_file_diff_card(
         );
     }
 
-    if is_err {
-        if let Some(res) = &tc.result {
-            let err_msg = extract_error_message(res);
-            card = card.child(
-                div()
-                    .id(named_id(format!("err:{a11y_key}")))
-                    .role(Role::Alert)
-                    .aria_label(err_msg.clone())
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(theme.border.opacity(0.7))
-                    .bg(theme.danger.opacity(0.08))
-                    .text_xs()
-                    .text_color(theme.danger)
-                    .child(selectable_text(
-                        named_id(format!("err:{a11y_key}:sel")),
-                        err_msg,
-                    )),
-            );
-        }
+    if is_err && let Some(res) = &tc.result {
+        let err_msg = extract_error_message(res);
+        card = card.child(
+            div()
+                .id(named_id(format!("err:{a11y_key}")))
+                .role(Role::Alert)
+                .aria_label(err_msg.clone())
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(theme.border.opacity(0.7))
+                .bg(theme.danger.opacity(0.08))
+                .text_xs()
+                .text_color(theme.danger)
+                .child(selectable_text(
+                    named_id(format!("err:{a11y_key}:sel")),
+                    err_msg,
+                )),
+        );
     }
 
     card.into_any_element()
@@ -4943,17 +4938,17 @@ fn render_ask_user_tool_card(
             let mut parts = Vec::new();
             if let Some(sel) = a.get("selected").and_then(|v| v.as_array()) {
                 for s in sel {
-                    if let Some(t) = s.as_str() {
-                        if !t.trim().is_empty() {
-                            parts.push(t.trim().to_string());
-                        }
+                    if let Some(t) = s.as_str()
+                        && !t.trim().is_empty()
+                    {
+                        parts.push(t.trim().to_string());
                     }
                 }
             }
-            if let Some(custom) = a.get("custom_text").and_then(|v| v.as_str()) {
-                if !custom.trim().is_empty() {
-                    parts.push(custom.trim().to_string());
-                }
+            if let Some(custom) = a.get("custom_text").and_then(|v| v.as_str())
+                && !custom.trim().is_empty()
+            {
+                parts.push(custom.trim().to_string());
             }
             parts.join(" · ")
         })
@@ -5222,33 +5217,33 @@ fn render_ask_user_tool_card(
                 let mut ans_row = h_flex().items_center().gap_1p5().flex_wrap().pl_2();
                 if let Some(sel) = ans.get("selected").and_then(|v| v.as_array()) {
                     for s in sel {
-                        if let Some(label) = s.as_str() {
-                            if !label.trim().is_empty() {
-                                ans_row = ans_row.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_md()
-                                        .bg(theme.primary.opacity(0.10))
-                                        .border_1()
-                                        .border_color(theme.primary.opacity(0.28))
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child(label.trim().to_string()),
-                                );
-                            }
+                        if let Some(label) = s.as_str()
+                            && !label.trim().is_empty()
+                        {
+                            ans_row = ans_row.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(theme.primary.opacity(0.10))
+                                    .border_1()
+                                    .border_color(theme.primary.opacity(0.28))
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(label.trim().to_string()),
+                            );
                         }
                     }
                 }
-                if let Some(custom) = ans.get("custom_text").and_then(|v| v.as_str()) {
-                    if !custom.trim().is_empty() {
-                        ans_row = ans_row.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(custom.trim().to_string()),
-                        );
-                    }
+                if let Some(custom) = ans.get("custom_text").and_then(|v| v.as_str())
+                    && !custom.trim().is_empty()
+                {
+                    ans_row = ans_row.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(custom.trim().to_string()),
+                    );
                 }
                 q_block = q_block.child(ans_row);
             }

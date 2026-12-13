@@ -69,7 +69,7 @@ func TestOAuthApplyPatchRunsAndReplaysInBoundWorkspace(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			fmt.Fprintf(w, "data: %s\n\n", data)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 		}
 		switch requests.Add(1) {
 		case 1:

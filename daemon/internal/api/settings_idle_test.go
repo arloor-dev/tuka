@@ -94,7 +94,7 @@ func TestUpdateSettingsAppliesMemoryIdleDelayLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer memory.Close()
+	defer func() { _ = memory.Close() }()
 	apiKey := strings.Repeat("x", 32)
 	srv, err := NewServer(Config{
 		AppName: "tuka", Sessions: sessions, Memories: memory, InternalAPIKey: apiKey,

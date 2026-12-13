@@ -125,22 +125,6 @@ func testPNG(t *testing.T, width, height int) []byte {
 	return encoded.Bytes()
 }
 
-func imageMetadataHandler(t *testing.T, data []byte, width, height int) http.Handler {
-	t.Helper()
-	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.Method != http.MethodHead {
-			t.Errorf("media metadata request method = %s, want HEAD", request.Method)
-		}
-		writer.Header().Set("Content-Type", "image/png")
-		writer.Header().Set("Content-Length", fmt.Sprint(len(data)))
-		if width > 0 && height > 0 {
-			writer.Header().Set("X-Media-Width", fmt.Sprint(width))
-			writer.Header().Set("X-Media-Height", fmt.Sprint(height))
-		}
-		writer.WriteHeader(http.StatusOK)
-	})
-}
-
 func TestInternalAPIAuthentication(t *testing.T) {
 	server, _ := testServer(t)
 
@@ -273,7 +257,7 @@ func TestSessionNavigationRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	server, _ := testServer(t, func(cfg *Config) { cfg.Sessions = services.Sessions; cfg.SessionCatalog = services.Catalog })
 	_, err = services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "task"})
 	if err != nil {
@@ -1615,7 +1599,7 @@ func TestSessionDetailLogsSQLitePoolWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	if _, err := services.Sessions.Create(ctx, &session.CreateRequest{
 		AppName: "tuke", UserID: "owner", SessionID: "timed-session",
 	}); err != nil {
@@ -1630,7 +1614,7 @@ func TestSessionDetailLogsSQLitePoolWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	waitCount := services.DB().Stats().WaitCount
 	request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/chat/sessions/timed-session", nil)
 	setTestIdentity(request, "owner")
@@ -2138,7 +2122,7 @@ func TestSharedChannelRunStatusAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer services.Close()
+	defer func() { _ = services.Close() }()
 	server, _ := testServer(t)
 	server.cfg.Sessions = services.Sessions
 	_, err = services.Sessions.Create(context.Background(), &session.CreateRequest{

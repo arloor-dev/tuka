@@ -161,7 +161,7 @@ func TestCDPRelayEndToEndWithRealAgentBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	if err := extWS.WriteJSON(map[string]any{
 		"type":      "hello",
@@ -280,13 +280,13 @@ func TestCDPRelayExtensionTakeoverClosesActiveCDPClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial ext1: %v", err)
 	}
-	defer ext1.Close()
+	defer func() { _ = ext1.Close() }()
 
 	cdpWS, _, err := dialer.Dial(relay.CDPWebSocketURL(), nil)
 	if err != nil {
 		t.Fatalf("dial cdp: %v", err)
 	}
-	defer cdpWS.Close()
+	defer func() { _ = cdpWS.Close() }()
 
 	cdpClosed := make(chan error, 1)
 	go func() {
@@ -301,7 +301,7 @@ func TestCDPRelayExtensionTakeoverClosesActiveCDPClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial ext2: %v", err)
 	}
-	defer ext2.Close()
+	defer func() { _ = ext2.Close() }()
 
 	select {
 	case readErr := <-cdpClosed:
@@ -331,7 +331,7 @@ func TestCDPRelayPingExtensionDetectsResponsiveAndHungWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	if err := extWS.WriteJSON(map[string]any{
 		"type":         "hello",
@@ -403,7 +403,7 @@ func TestCDPRelayStatelessProbeDoesNotEmitClientDisconnected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	var disconnectCount atomic.Int32
 	gotDisconnect := make(chan struct{}, 4)
@@ -480,7 +480,7 @@ func TestCDPRelayWaitConnectedAndReadTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial silent ext: %v", err)
 	}
-	defer silentWS.Close()
+	defer func() { _ = silentWS.Close() }()
 
 	// Dial may return before the relay has registered the upgraded connection.
 	connectedCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -517,7 +517,7 @@ func TestCDPRelayWaitConnectedAndReadTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial fresh ext: %v", err)
 	}
-	defer freshWS.Close()
+	defer func() { _ = freshWS.Close() }()
 
 	if ok := <-waitDone; !ok {
 		t.Fatal("expected WaitConnected to return true after extension reconnected")
@@ -567,7 +567,7 @@ func TestCDPRelayAutoRecoversWedgedAgentBrowserAfterTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	var wsWriteMu sync.Mutex
 	writeJSON := func(v any) {
@@ -722,7 +722,7 @@ func TestCDPRelayTakeoverStateSyncAndRefCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	events := make(chan bool, 8)
 	go func() {
@@ -970,7 +970,7 @@ func TestCDPRelayActionNotePushAndReconnectSync(t *testing.T) {
 	_ = extWS.Close()
 
 	extWS2 := dial()
-	defer extWS2.Close()
+	defer func() { _ = extWS2.Close() }()
 	notes2 := make(chan string, 4)
 	ready2 := make(chan struct{}, 1)
 	go func() {
@@ -1115,7 +1115,7 @@ func TestCDPRelayActionNotePushAndReconnectSync(t *testing.T) {
 	}
 
 	leaseWS := dial()
-	defer leaseWS.Close()
+	defer func() { _ = leaseWS.Close() }()
 	waitConnCtx, waitConnCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	if !relay.WaitConnected(waitConnCtx) {
 		waitConnCancel()
@@ -1410,7 +1410,7 @@ func TestCDPRelayCDPForwardSerializedWithLeaseGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	extFrames := make(chan string, 16)
 	go func() {
@@ -1444,7 +1444,7 @@ func TestCDPRelayCDPForwardSerializedWithLeaseGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial cdp: %v", err)
 	}
-	defer cdpWS.Close()
+	defer func() { _ = cdpWS.Close() }()
 
 	// Hold ext.writeSem so both the CDP forwarder and SetControl(true) serialize
 	// through the extension write slot, proving a pre-checked CDP frame cannot
@@ -1538,7 +1538,7 @@ func TestRelayConnWriteTextContextInterruptsStalledWrite(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		// Intentionally do not read so TCP backpressure stalls client writes.
 		<-serverDone
 	}))
@@ -1589,7 +1589,7 @@ func TestCDPRelayRevokeDropsExtensionWhenWriterStalled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	extClosed := make(chan struct{})
 	leaseCh := make(chan string, 2)
@@ -1681,7 +1681,7 @@ func TestCDPRelayRevokeDropsExtensionOnPreHelloTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	extClosed := make(chan struct{})
 	go func() {
@@ -1731,7 +1731,7 @@ func TestCDPRelayRetiredCDPClientRejectedAfterReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	extFrames := make(chan string, 16)
 	go func() {
@@ -1770,7 +1770,7 @@ func TestCDPRelayRetiredCDPClientRejectedAfterReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial cdp1: %v", err)
 	}
-	defer cdp1.Close()
+	defer func() { _ = cdp1.Close() }()
 
 	relay.mu.RLock()
 	ext := relay.extConn
@@ -1788,7 +1788,7 @@ func TestCDPRelayRetiredCDPClientRejectedAfterReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial replacement CDP client: %v", err)
 	}
-	defer cdp2.Close()
+	defer func() { _ = cdp2.Close() }()
 	_ = cdp1.SetReadDeadline(time.Now().Add(time.Second))
 	_, _, readErr := cdp1.ReadMessage()
 	if readErr == nil || errors.Is(readErr, os.ErrDeadlineExceeded) {
@@ -1829,7 +1829,7 @@ func TestCDPRelayDelayedProbeReplyDoesNotCrossToReplacementClient(t *testing.T) 
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	type extReq struct {
 		ID     int64  `json:"id"`
@@ -1884,7 +1884,7 @@ func TestCDPRelayDelayedProbeReplyDoesNotCrossToReplacementClient(t *testing.T) 
 	if err != nil {
 		t.Fatalf("dial client2: %v", err)
 	}
-	defer client2.Close()
+	defer func() { _ = client2.Close() }()
 	if err := client2.WriteJSON(map[string]any{"id": 1, "method": "Target.getTargets"}); err != nil {
 		t.Fatalf("write client2 req: %v", err)
 	}

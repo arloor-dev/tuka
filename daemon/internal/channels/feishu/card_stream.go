@@ -140,10 +140,10 @@ type cardMessageTarget struct {
 
 func startCardKitStream(ctx context.Context, client *lark.Client, target cardMessageTarget, images *cardImageResolver) (*cardKitStream, error) {
 	if client == nil {
-		return nil, fmt.Errorf("Feishu API client is required")
+		return nil, fmt.Errorf("feishu API client is required")
 	}
 	if target.replyMessageID == "" && target.chatID == "" && target.openID == "" {
-		return nil, fmt.Errorf("Feishu message target is required")
+		return nil, fmt.Errorf("feishu message target is required")
 	}
 	elements := make([]map[string]any, 0, 2)
 	if title := strings.TrimSpace(target.title); title != "" {
@@ -198,7 +198,7 @@ func startCardKitStream(ctx context.Context, client *lark.Client, target cardMes
 		return nil, fmt.Errorf("encode streaming card reference: %w", err)
 	}
 	if target.replyMessageID != "" {
-		replyResp, err := client.Im.V1.Message.Reply(ctx,
+		replyResp, err := client.Im.Message.Reply(ctx,
 			larkim.NewReplyMessageReqBuilder().
 				MessageId(target.replyMessageID).
 				Body(larkim.NewReplyMessageReqBodyBuilder().
@@ -224,7 +224,7 @@ func startCardKitStream(ctx context.Context, client *lark.Client, target cardMes
 			receiveIDType = larkim.CreateMessageV1ReceiveIDTypeOpenId
 			receiveID = target.openID
 		}
-		createMessageResp, err := client.Im.V1.Message.Create(ctx,
+		createMessageResp, err := client.Im.Message.Create(ctx,
 			larkim.NewCreateMessageReqBuilder().
 				ReceiveIdType(receiveIDType).
 				Body(larkim.NewCreateMessageReqBodyBuilder().

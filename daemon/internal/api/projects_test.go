@@ -27,7 +27,7 @@ func TestProjectRunSnapshotAndOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	store, err := workspace.NewStore(ctx, db, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +146,7 @@ func TestNewSessionWorkspaceAvailableImmediatelyOnSessionSSEEvent(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	store, err := workspace.NewStore(ctx, db, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -209,7 +209,7 @@ func TestNewSessionWorkspaceAvailableImmediatelyOnSessionSSEEvent(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("run_sse status = %d", resp.StatusCode)
 	}
@@ -245,7 +245,7 @@ func TestNewSessionWorkspaceAvailableImmediatelyOnSessionSSEEvent(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer wsResp.Body.Close()
+	defer func() { _ = wsResp.Body.Close() }()
 	if wsResp.StatusCode != http.StatusOK {
 		t.Fatalf("workspace lookup immediately after session SSE event returned %d, want 200", wsResp.StatusCode)
 	}

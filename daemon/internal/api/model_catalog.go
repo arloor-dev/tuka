@@ -393,7 +393,7 @@ func saveCatalog(path string, entry cachedCatalog) {
 	if err != nil {
 		return
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	err = json.NewEncoder(f).Encode(entry)
 	if closeErr := f.Close(); err == nil && closeErr == nil {
 		_ = os.Rename(f.Name(), path)

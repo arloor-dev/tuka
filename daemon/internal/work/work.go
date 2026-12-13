@@ -304,7 +304,7 @@ func writeArtifact(ctx agent.Context, doc Document) (artifactReceipt, error) {
 		}
 	} else {
 		if doc.Source != "" {
-			return artifactReceipt{}, unavailable
+			return artifactReceipt{}, errArtifactUnavailable
 		}
 		v = version{
 			ID:       id,

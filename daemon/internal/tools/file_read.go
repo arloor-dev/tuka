@@ -98,7 +98,7 @@ func (s *FileService) Read(ctx context.Context, input ReadInput) (ReadOutput, er
 	if err != nil {
 		return ReadOutput{}, filesystemToolError(operation, "file could not be opened", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	header := make([]byte, 512)
 	headerSize, readErr := io.ReadFull(file, header)
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {

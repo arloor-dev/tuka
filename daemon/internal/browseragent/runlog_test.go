@@ -19,7 +19,7 @@ func readRunLog(t *testing.T, path string) []subagentrun.Event {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	decoder := json.NewDecoder(f)
 	var events []subagentrun.Event
 	for {
@@ -43,12 +43,12 @@ func TestRunLogScreenshotsSurviveReuseAndExplicitPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Close()
+	defer func() { _ = first.Close() }()
 	second, err := subagentrun.New(root, "alice", "../../session")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer second.Close()
+	defer func() { _ = second.Close() }()
 	if first.ID == second.ID || !strings.HasPrefix(first.Path, root+string(os.PathSeparator)) {
 		t.Fatal("run IDs must be unique and contained in the log root")
 	}
@@ -97,7 +97,7 @@ func TestRunLogRecordsFailuresAndBoundsSensitiveOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer run.Close()
+	defer func() { _ = run.Close() }()
 	m := NewManager(ManagerConfig{runCLICommandFn: func(_ context.Context, _ string, _ []string, _ string, _ []string) (cliExecResult, error) {
 		return cliExecResult{ExitCode: 1, TimedOut: true, Stdout: "SECRET-CANARY", Stderr: "SECRET-CANARY"}, errors.New("SECRET-CANARY")
 	}})

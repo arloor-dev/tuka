@@ -321,12 +321,12 @@ impl App {
             )?
         };
         self.main.set(hwnd);
-        if self.options.role == "target" {
-            if let Err(error) = self.create_controls(hwnd) {
-                let _ = unsafe { DestroyWindow(hwnd) };
-                self.main.set(HWND::default());
-                return Err(error);
-            }
+        if self.options.role == "target"
+            && let Err(error) = self.create_controls(hwnd)
+        {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            self.main.set(HWND::default());
+            return Err(error);
         }
         Ok(hwnd)
     }

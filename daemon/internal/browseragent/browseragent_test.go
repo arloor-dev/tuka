@@ -245,7 +245,7 @@ func TestStageUserProfileCopiesAuthAndSkipsCachesAndLocks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stageUserProfile: %v", err)
 	}
-	defer os.RemoveAll(staged)
+	defer func() { _ = os.RemoveAll(staged) }()
 
 	for _, want := range []string{
 		"Local State",
@@ -597,7 +597,7 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	children, err := reopened.Sessions.List(context.Background(), &session.ListRequest{AppName: SubagentName, UserID: "local"})
 	if err != nil {
 		t.Fatal(err)
@@ -1248,7 +1248,7 @@ func TestRealAgentBrowserAttachedWebSocketOnlyReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 	wsPath := "/devtools/browser/mock-edge-m144"
 
@@ -1354,7 +1354,7 @@ func serveMockWebSocketOnlyCDP(ln net.Listener, wsOpens *atomic.Int32) {
 }
 
 func handleMockCDPConn(conn net.Conn, wsOpens *atomic.Int32) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	br := bufio.NewReader(conn)
 	var lines []string
 	for {
@@ -1826,9 +1826,8 @@ func TestFormatStepRecordRedactsSensitiveValues(t *testing.T) {
 }
 
 type steeringSubagentModel struct {
-	calls           int
-	seenContents    []string
-	onStep1Finished func()
+	calls        int
+	seenContents []string
 }
 
 func (m *steeringSubagentModel) Name() string { return "steering-subagent-model" }
@@ -2116,7 +2115,7 @@ func TestBrowserSubagentStopsImmediatelyOnCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	child, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: SubagentName, UserID: "alice", SessionID: end.RunID})
 	if err != nil {
 		t.Fatal(err)
@@ -2429,10 +2428,10 @@ func testSubagentEphemeralVisionWorkflow(t *testing.T, limit int, compact bool) 
 		if runErr != nil {
 			t.Fatalf("parentRunner.Run: %v", runErr)
 		}
-		if ev == nil || ev.LLMResponse.Content == nil {
+		if ev == nil || ev.Content == nil {
 			continue
 		}
-		for _, p := range ev.LLMResponse.Content.Parts {
+		for _, p := range ev.Content.Parts {
 			if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == ToolName {
 				raw, _ := json.Marshal(p.FunctionResponse.Response)
 				_ = json.Unmarshal(raw, &toolOutput)
@@ -2872,7 +2871,7 @@ func TestBrowserSubagentSummaryPreservesActionAndPushesRelayNote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial /extension: %v", err)
 	}
-	defer extWS.Close()
+	defer func() { _ = extWS.Close() }()
 
 	notesCh := make(chan string, 8)
 	helloDone := make(chan struct{}, 1)

@@ -30,7 +30,7 @@ impl RgbaImage {
         self.data[idx + 3] = 255;
     }
 
-    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: u8, g: u8, b: u8, alpha: f32) {
+    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, [r, g, b]: [u8; 3], alpha: f32) {
         for yy in y..(y + h) {
             for xx in x..(x + w) {
                 self.blend_pixel(xx, yy, r, g, b, alpha);
@@ -40,27 +40,27 @@ impl RgbaImage {
 
     fn stroke_rect(
         &mut self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
+        [x, y, w, h]: [i32; 4],
         thickness: i32,
-        r: u8,
-        g: u8,
-        b: u8,
+        rgb: [u8; 3],
         alpha: f32,
     ) {
-        self.fill_rect(x, y, w, thickness, r, g, b, alpha);
-        self.fill_rect(x, y + h - thickness, w, thickness, r, g, b, alpha);
-        self.fill_rect(x, y + thickness, thickness, (h - 2 * thickness).max(0), r, g, b, alpha);
+        self.fill_rect(x, y, w, thickness, rgb, alpha);
+        self.fill_rect(x, y + h - thickness, w, thickness, rgb, alpha);
+        self.fill_rect(
+            x,
+            y + thickness,
+            thickness,
+            (h - 2 * thickness).max(0),
+            rgb,
+            alpha,
+        );
         self.fill_rect(
             x + w - thickness,
             y + thickness,
             thickness,
             (h - 2 * thickness).max(0),
-            r,
-            g,
-            b,
+            rgb,
             alpha,
         );
     }
@@ -202,10 +202,10 @@ pub fn capture_window(
     }
 
     let path = Path::new(out_path);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
     }
     write_png(path, &img)?;
 
@@ -319,7 +319,7 @@ unsafe fn read_dib_rgba(
     }
 
     // Convert BGRA -> RGBA (opaque alpha)
-    for chunk in bgra.chunks_exact_mut(4) {
+    for chunk in bgra.as_chunks_mut::<4>().0 {
         chunk.swap(0, 2);
         chunk[3] = 255;
     }
@@ -347,20 +347,20 @@ fn render_overlay(img: &mut RgbaImage, window: &WindowInfo, nodes: &[AxNode], dr
         let mut x = 100.0;
         while x < window.bounds.w {
             let px = (x * scale_x).round() as i32;
-            img.fill_rect(px, 0, 1, img.height as i32, 51, 191, 255, 0.28);
+            img.fill_rect(px, 0, 1, img.height as i32, [51, 191, 255], 0.28);
             let label = format!("{}", x as i32);
             let pill_w = (label.len() as i32 * 6 + 6).max(26);
-            img.fill_rect(px + 2, 2, pill_w, 13, 13, 25, 46, 0.78);
+            img.fill_rect(px + 2, 2, pill_w, 13, [13, 25, 46], 0.78);
             img.draw_text(px + 5, 5, &label, 51, 220, 255);
             x += 100.0;
         }
         let mut y = 100.0;
         while y < window.bounds.h {
             let py = (y * scale_y).round() as i32;
-            img.fill_rect(0, py, img.width as i32, 1, 51, 191, 255, 0.28);
+            img.fill_rect(0, py, img.width as i32, 1, [51, 191, 255], 0.28);
             let label = format!("{}", y as i32);
             let pill_w = (label.len() as i32 * 6 + 6).max(26);
-            img.fill_rect(2, py + 2, pill_w, 13, 13, 25, 46, 0.78);
+            img.fill_rect(2, py + 2, pill_w, 13, [13, 25, 46], 0.78);
             img.draw_text(5, py + 5, &label, 51, 220, 255);
             y += 100.0;
         }
@@ -381,14 +381,14 @@ fn render_overlay(img: &mut RgbaImage, window: &WindowInfo, nodes: &[AxNode], dr
         let rw = (node.frame.w * scale_x).round().max(4.0) as i32;
         let rh = (node.frame.h * scale_y).round().max(4.0) as i32;
 
-        img.stroke_rect(rx, ry, rw, rh, 2, r, g, b, 0.92);
+        img.stroke_rect([rx, ry, rw, rh], 2, [r, g, b], 0.92);
 
         let label = &node.node_ref;
         let pill_w = label.len() as i32 * 6 + 6;
         let pill_h = 13;
         let pill_x = rx.clamp(2, (img.width as i32 - pill_w - 2).max(2));
         let pill_y = (ry - pill_h).clamp(2, (img.height as i32 - pill_h - 2).max(2));
-        img.fill_rect(pill_x, pill_y, pill_w, pill_h, r, g, b, 0.92);
+        img.fill_rect(pill_x, pill_y, pill_w, pill_h, [r, g, b], 0.92);
         img.draw_text(pill_x + 3, pill_y + 3, label, 255, 255, 255);
     }
 }

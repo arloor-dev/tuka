@@ -42,13 +42,13 @@ type version struct {
 	Source   string    `json:"source,omitempty"`
 }
 
-var unavailable = errors.New("Artifact 文件不可用，请核对目标和版本")
+var errArtifactUnavailable = errors.New("工作产物文件不可用，请核对目标和版本")
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
 
 func (f Files) open(id string, create bool) (*os.Root, error) {
 	if f.root == "" || !filepath.IsAbs(f.root) || uuid.Validate(id) != nil || len(id) != 36 {
-		return nil, unavailable
+		return nil, errArtifactUnavailable
 	}
 	if create {
 		if err := os.MkdirAll(f.root, 0700); err != nil {
@@ -57,16 +57,16 @@ func (f Files) open(id string, create bool) (*os.Root, error) {
 	}
 	root, err := os.OpenRoot(f.root)
 	if err != nil {
-		return nil, unavailable
+		return nil, errArtifactUnavailable
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	if create {
 		if err := root.Mkdir(id, 0700); err != nil && !os.IsExist(err) {
 			return nil, err
 		}
 	}
 	if st, err := root.Lstat(id); err != nil || !st.IsDir() {
-		return nil, unavailable
+		return nil, errArtifactUnavailable
 	}
 	return root.OpenRoot(id)
 }
@@ -78,7 +78,7 @@ func publish(root *os.Root, name string, b []byte) error {
 	if err != nil {
 		return err
 	}
-	defer root.Remove(tmp)
+	defer func() { _ = root.Remove(tmp) }()
 	if _, err = file.Write(b); err == nil {
 		err = file.Sync()
 	}
@@ -100,7 +100,7 @@ func (f Files) stage(id string, rev int, doc Document) (version, error) {
 	if err != nil {
 		return version{}, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	return stageBody(root, id, rev, doc, uuid.NewString(), time.Now().UTC())
 }
 
@@ -137,24 +137,24 @@ func stageBody(root *os.Root, id string, rev int, doc Document, key string, crea
 
 func readFile(root *os.Root, name string, limit int64) ([]byte, error) {
 	if filepath.Base(name) != name || strings.ContainsAny(name, `/\:`) {
-		return nil, unavailable
+		return nil, errArtifactUnavailable
 	}
 	st, err := root.Lstat(name)
 	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
-		return nil, unavailable
+		return nil, errArtifactUnavailable
 	}
 	file, err := root.Open(name)
 	if err != nil {
-		return nil, unavailable
+		return nil, errArtifactUnavailable
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	current, err := file.Stat()
 	if err != nil || !os.SameFile(st, current) {
-		return nil, unavailable
+		return nil, errArtifactUnavailable
 	}
 	b, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil || int64(len(b)) > limit || !utf8.Valid(b) {
-		return nil, unavailable
+		return nil, errArtifactUnavailable
 	}
 	return b, nil
 }
@@ -165,16 +165,16 @@ func (f Files) commit(v version) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	if filepath.Base(v.File) != v.File || !strings.HasSuffix(v.File, ".md") {
-		return unavailable
+		return errArtifactUnavailable
 	}
 	if st, err := root.Lstat(v.File + ".json"); err == nil && st.Mode().IsRegular() {
 		return nil
 	}
 	b, err := readFile(root, v.File, 66560)
 	if err != nil || digest(b) != v.Hash {
-		return unavailable
+		return errArtifactUnavailable
 	}
 	meta, err := json.Marshal(v)
 	if err != nil {
@@ -185,18 +185,18 @@ func (f Files) commit(v version) error {
 
 func (f Files) resolve(path string) (version, error) {
 	if !f.allowPath || !filepath.IsAbs(path) || path != filepath.Clean(path) || filepath.Dir(filepath.Dir(path)) != f.root || !strings.HasSuffix(path, ".md") {
-		return version{}, unavailable
+		return version{}, errArtifactUnavailable
 	}
 	id, name := filepath.Base(filepath.Dir(path)), filepath.Base(path)
 	root, err := f.open(id, false)
 	if err != nil {
 		return version{}, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	b, err := readFile(root, name+".json", 32768)
 	var v version
 	if err != nil || json.Unmarshal(b, &v) != nil || v.File != name || v.ID != id {
-		return version{}, unavailable
+		return version{}, errArtifactUnavailable
 	}
 	return v, nil
 }
@@ -206,7 +206,7 @@ func (f Files) read(v version) (ReadResult, error) {
 	if err != nil {
 		return ReadResult{}, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	b, err := readFile(root, v.File, 66560)
 	if err != nil {
 		return ReadResult{}, err
@@ -214,7 +214,7 @@ func (f Files) read(v version) (ReadResult, error) {
 	changed := digest(b) != v.Hash
 	if !changed {
 		if v.Header < 0 || v.Header > len(b) {
-			return ReadResult{}, unavailable
+			return ReadResult{}, errArtifactUnavailable
 		}
 		b = b[v.Header:]
 	}
