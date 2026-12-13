@@ -690,7 +690,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			Model: mainModel, Tools: providerTools, Toolsets: skillToolsets,
 			MaxOutputTokens:      stack.MaxOutputTokens,
 			BeforeModelCallbacks: beforeModelCallbacks,
-			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{work.BeforeTool, workspaceLoader.BeforeTool},
+			BeforeToolCallbacks:  []llmagent.BeforeToolCallback{workspaceLoader.BeforeTool},
 			AfterToolCallbacks:   []llmagent.AfterToolCallback{afterMainToolPublish},
 			OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{webtools.RecoverToolError},
 		}

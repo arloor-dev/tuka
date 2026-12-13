@@ -472,6 +472,7 @@ data class AgentEvent(
     val responseId: String? = null,
     val invocationId: String? = null,
     val author: String = "assistant",
+    val mode: String? = null,
     val partial: Boolean = false,
     val reset: Boolean = false,
     val timestamp: String? = null,

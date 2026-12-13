@@ -2,7 +2,7 @@
 
 ## 1. 选择压缩机制
 
-默认使用传统压缩（`legacy`）。实验性 Cache-Safe Fork（`cache_safe_fork`）默认关闭。两者共用 ADK 选窗、持久化和回放流程。前台默认在估算输入达到预算的 90% 时触发，`context.triggerRatio` 可调整阈值。
+默认启用实验性 Cache-Safe Fork（`cache_safe_fork`），也可关闭并回退到传统压缩（`legacy`）。两者共用 ADK 选窗、持久化和回放流程。前台默认在估算输入达到预算的 90% 时触发，`context.triggerRatio` 可调整阈值。
 
 | 模式 | 前台和子代理默认尾留 | 闲时尾留 | 摘要输入与输出 |
 | --- | ---: | ---: | --- |
@@ -13,7 +13,7 @@
 
 在桌面端「设置 → 模型与密钥 → 上下文策略」切换「同上下文全量压缩（Cache-Safe Fork）」。保存后自动重启本地引擎，有任务运行时会先请求确认。闲时自动压缩有独立开关，可实时启停。
 
-也可在 `config.json` 的 `context` 对象中设置 `"cacheSafeForkEnabled": true`，重启后生效。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先于文件和桌面设置，按 Go 的 `strconv.ParseBool` 解析。设为 `false` 可强制使用传统模式，未设置或无效时沿用文件值。日志字段 `compaction_mode` 和前台 OTel 属性 `tuka.compaction.mode` 可用于核对实际模式。
+也可在 `config.json` 的 `context` 对象中显式设置 `"cacheSafeForkEnabled": false` 关闭（缺省视为 `true`），重启后生效。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先于文件和桌面设置，按 Go 的 `strconv.ParseBool` 解析。设为 `false` 可强制使用传统模式，未设置或无效时沿用文件值（文件未设置时默认启用）。日志字段 `compaction_mode` 和前台 OTel 属性 `tuka.compaction.mode` 可用于核对实际模式。
 
 ### 传统压缩怎样保留历史
 
@@ -192,7 +192,7 @@ const (
 
 仓库内置离线评估命令行工具 `daemon/cmd/compact-eval`，用于基于本地真实历史会话横向对比不同模型或不同提示词的压缩效果。工具通过 SQLite `VACUUM INTO` 自动创建临时只读快照并复制临时 `openai-oauth.json`，**不会修改线上数据库或凭据**。
 
-评估默认使用 `--mode legacy`。实验模式接受 `--mode cache-safe-fork` 和 `--mode cache_safe_fork`。Markdown 和 JSON 报告记录规范化的模式名。`--slice-mode` 单独控制历史切片，`--subagent` 选择对应模式的子代理模板。使用 `--prompt-file` 时，传统模板必须包含 `{conversation_history}`。
+评估默认使用 `--mode cache-safe-fork`（也接受 `cache_safe_fork`），传统模式使用 `--mode legacy`。Markdown 和 JSON 报告记录规范化的模式名。`--slice-mode` 单独控制历史切片，`--subagent` 选择对应模式的子代理模板。使用 `--prompt-file` 时，传统模板必须包含 `{conversation_history}`。
 
 评估会调用选定模型，可能产生费用。实验模式从会话事件重建多轮内容，无法重现实时请求的完整缓存状态。在 `daemon/` 目录运行以下示例。
 

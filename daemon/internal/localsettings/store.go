@@ -130,12 +130,18 @@ type TelemetryConfig struct {
 
 // ContextConfig configures ADK tail-retention and background idle context compaction.
 type ContextConfig struct {
-	CacheSafeForkEnabled    bool    `json:"cacheSafeForkEnabled,omitempty"`
+	CacheSafeForkEnabled    *bool   `json:"cacheSafeForkEnabled,omitempty"`
 	TriggerRatio            float64 `json:"triggerRatio,omitempty"`
 	EventRetentionSize      int     `json:"eventRetentionSize,omitempty"`
 	IdleCompactionEnabled   bool    `json:"idleCompactionEnabled,omitempty"`
 	IdleCompactionMinutes   int     `json:"idleCompactionMinutes,omitempty"`
 	IdleCompactionMinTokens int     `json:"idleCompactionMinTokens,omitempty"`
+}
+
+// UseCacheSafeFork reports whether experimental Cache-Safe Fork compaction is
+// enabled, defaulting to true when unset in config.json.
+func (c ContextConfig) UseCacheSafeFork() bool {
+	return c.CacheSafeForkEnabled == nil || *c.CacheSafeForkEnabled
 }
 
 const (
@@ -519,6 +525,8 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	studio.ThinkingLevels = gemini.ThinkingLevels(cmp.Or(studio.Model, studio.DefaultModel))
 	deepSeek.ThinkingLevels = openairesponses.DeepSeekProfile().ThinkingLevels
 	contextView := cfg.Context
+	cacheSafeFork := contextView.UseCacheSafeFork()
+	contextView.CacheSafeForkEnabled = &cacheSafeFork
 	contextView.IdleCompactionMinutes = NormalizeIdleCompactionMinutes(contextView.IdleCompactionMinutes)
 	contextView.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(contextView.IdleCompactionMinTokens)
 	memoryView := cfg.Memory
@@ -798,8 +806,9 @@ func applyContextUpdate(dst *ContextConfig, patch ContextUpdateRequest) (restart
 		dst.TriggerRatio = *patch.TriggerRatio
 		restartRequired = true
 	}
-	if patch.CacheSafeForkEnabled != nil && *patch.CacheSafeForkEnabled != dst.CacheSafeForkEnabled {
-		dst.CacheSafeForkEnabled = *patch.CacheSafeForkEnabled
+	if patch.CacheSafeForkEnabled != nil && *patch.CacheSafeForkEnabled != dst.UseCacheSafeFork() {
+		enabled := *patch.CacheSafeForkEnabled
+		dst.CacheSafeForkEnabled = &enabled
 		restartRequired = true
 	}
 	if patch.EventRetentionSize != nil && *patch.EventRetentionSize != dst.EventRetentionSize {

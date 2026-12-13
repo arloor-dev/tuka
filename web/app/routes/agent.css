@@ -4945,6 +4945,62 @@
   overflow: hidden; white-space: normal; overflow-wrap: anywhere;
 }
 .agent-work-summary { flex-basis: 100%; font-size: .9rem; opacity: .8; }
+.agent-todo-card {
+  --todo-warning: #a14d08;
+  margin-block: .45rem;
+  border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+  background: color-mix(in srgb, currentColor 3%, transparent);
+  border-radius: .85rem;
+}
+.agent-todo-card > button {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  width: 100%;
+  padding: .7rem .9rem;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.agent-todo-card > button:hover { background: color-mix(in srgb, currentColor 5%, transparent); }
+.agent-todo-card > button:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.agent-todo-card > button[aria-expanded=true] {
+  border-radius: .85rem .85rem 0 0;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 9%, transparent);
+}
+.agent-todo-card > button > strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.agent-todo-card > button > svg { flex: none; width: 1.15rem; height: 1.15rem; }
+.agent-todo-card[data-state=blocked] > button { color: var(--todo-warning); }
+.agent-todo-card[data-state=finished] > button { color: var(--agent-muted, #687189); }
+.agent-todo-card ul {
+  list-style: none;
+  margin: 0;
+  padding: .35rem .9rem .7rem;
+  max-height: min(40vh, 22rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.agent-todo-card li {
+  display: flex; gap: .65rem; padding-block: .25rem;
+  font-size: .9rem; line-height: 1.55; overflow-wrap: anywhere;
+}
+.agent-todo-card li > :first-child { width: 2.25rem; text-align: center; flex: none; }
+.agent-todo-card li > div { min-width: 0; }
+.agent-todo-card li[data-status=in_progress] { font-weight: 600; color: var(--agent-purple-dark, #5745d6); }
+.agent-todo-card li[data-status=blocked] { color: var(--todo-warning); }
+.agent-todo-card li:is([data-status=completed], [data-status=cancelled]) { color: var(--agent-muted, #687189); }
+.agent-todo-reason { display: block; font-size: .8rem; font-weight: 400; }
 .agent-reader {
   position: fixed; inset: 0; margin: auto; padding: 0; border: none;
   background: Canvas; color: CanvasText; width: min(920px, 94vw); max-width: 100vw;

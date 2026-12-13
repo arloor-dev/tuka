@@ -115,7 +115,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs.IntVar(&opts.listLimit, "limit", 20, "Maximum number of sessions to show with --list")
 	fs.StringVar(&opts.beforeEventID, "before-event", "", "Slice events strictly before this event ID")
 	fs.IntVar(&opts.compactionIndex, "compaction-index", 0, "1-based compaction event index in the session to use as cutoff and baseline")
-	fs.StringVar(&mode, "mode", "legacy", "Compaction mode: legacy or experimental cache-safe-fork (cache_safe_fork)")
+	fs.StringVar(&mode, "mode", "cache-safe-fork", "Compaction mode: experimental cache-safe-fork (default, cache_safe_fork) or legacy")
 	fs.StringVar(&opts.sliceMode, "slice-mode", "effective", "Event slice mode before cutoff: effective (apply earlier compactions) or raw")
 	fs.IntVar(&opts.maxEvents, "max-events", 0, "Optional cap on number of events kept in the slice (simulates mid-turn compaction)")
 	fs.StringVar(&opts.models, "models", "", "Comma-separated provider IDs to run (default: all configured in config.json, e.g. openai,gemini,grok,deepseek)")

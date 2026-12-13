@@ -8,7 +8,7 @@ import type { ComponentPropsWithoutRef, ReactNode, WheelEvent as ReactWheelEvent
 import { createPortal } from "react-dom";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { parseWorkCommand, WorkDocument, workCards, type ReviewActions, type WorkCard } from "./work-panel";
+import { isSuccessfulTodosExecution, parseWorkCommand, WorkDocument, workCards, type ReviewActions, type WorkCard } from "./work-panel";
 import {
   ArrowDownIcon,
   ArrowPathIcon,
@@ -374,6 +374,7 @@ export interface AgentEvent {
   responseId?: string;
   invocationId?: string;
   author: string;
+  mode?: string;
   partial: boolean;
   reset?: boolean;
   timestamp?: string | number;
@@ -464,6 +465,7 @@ export interface ConversationView {
 export interface QueuedMessage {
   id: string;
   message: string;
+  mode?: "plan";
   images: PendingImage[];
   files: PendingFile[];
   model: AgentModel;
@@ -803,6 +805,7 @@ export function normalizeEvent(value: unknown, fallbackId: string): AgentEvent |
     responseId: firstString(record, ["responseId", "response_id"]),
     invocationId: firstString(record, ["invocationId", "invocation_id"]),
     author,
+    ...(firstString(record, ["mode"]) ? { mode: firstString(record, ["mode"]) } : {}),
     partial: record.partial === true,
     reset: record.reset === true,
     timestamp:
@@ -3608,7 +3611,10 @@ export const EventMessage = memo(function EventMessage({
   );
 
   const rawText = eventText(event).trim();
-  const workCommand = isUserEvent(event) ? parseWorkCommand(rawText) : null;
+  const parsedWorkCommand = isUserEvent(event) ? parseWorkCommand(rawText) : null;
+  const workCommand = parsedWorkCommand ?? (isUserEvent(event) && event.mode === "plan"
+    ? { kind: "plan" as const, label: "Plan", body: rawText }
+    : null);
   const copyableText = workCommand ? [workCommand.label, workCommand.body].filter(Boolean).join("\n") : rawText;
 
   const handleCopy = async () => {
@@ -4508,6 +4514,8 @@ const AssistantBodySegmentView = memo(function AssistantBodySegmentView({
 });
 
 const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
+  expandedTodos,
+  onToggleTodo,
   block,
   onImageOpen,
   subagentSteps,
@@ -4518,6 +4526,8 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
   documents,
   review,
 }: {
+  expandedTodos: ReadonlySet<string>;
+  onToggleTodo: (group: string) => void;
   documents: Map<string, WorkCard>;
   review?: ReviewActions;
   block: Extract<TimelineBlock, { kind: "assistant" }>;
@@ -4552,7 +4562,10 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
               const document = location && documents.get(toolPartLocationKey(location));
               return document ? [{ step, document }] : [];
             });
-            const regular = segment.steps.filter((step) => !inline.some((entry) => entry.step === step));
+            const regular = segment.steps.filter((step) =>
+              !inline.some((entry) => entry.step === step) &&
+              !(step.kind === "tool_call" && isSuccessfulTodosExecution(step.execution)),
+            );
             return (
               <Fragment key={segment.key}>
                 {regular.length > 0 && <ActivitySegmentView
@@ -4564,7 +4577,13 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
                   selectedSubagent={selectedSubagent}
                   onOpenSubagent={onOpenSubagent}
                 />}
-                {inline.map(({ document }) => <WorkDocument key={document.key} card={document} review={review} />)}
+                {inline.map(({ document }) => <WorkDocument
+                  key={document.kind === "todos" ? document.group : document.key}
+                  card={document}
+                  review={review}
+                  todoExpanded={expandedTodos.has(document.group)}
+                  onToggleTodo={() => onToggleTodo(document.group)}
+                />)}
               </Fragment>
             );
           }
@@ -4653,6 +4672,26 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
   onOpenSubagent?: (execution: ToolExecution) => void;
   showTyping?: boolean;
 }) {
+  // A newer revision can move the card to another timeline segment.
+  const [expandedTodos, setExpandedTodos] = useState<ReadonlySet<string>>(() => new Set());
+  const firstEventId = events.length === 0 ? "" : (!events[0].local && events[0].id ? events[0].id : null);
+  const lastConversationIdRef = useRef<string>("");
+  useEffect(() => {
+    if (firstEventId === null) return;
+    const previous = lastConversationIdRef.current;
+    lastConversationIdRef.current = firstEventId;
+    if (firstEventId === "" || (previous !== "" && previous !== firstEventId)) {
+      setExpandedTodos(current => (current.size === 0 ? current : new Set()));
+    }
+  }, [firstEventId]);
+  const onToggleTodo = useCallback((group: string) => {
+    setExpandedTodos(previous => {
+      const next = new Set(previous);
+      if (next.has(group)) next.delete(group);
+      else next.add(group);
+      return next;
+    });
+  }, []);
   const blocks = useMemo(
     () => buildAgentTimeline(events, toolExecutions, sessionRunning),
     [events, toolExecutions, sessionRunning]
@@ -4696,6 +4735,8 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
           <AssistantTimelineBlockView
             key={block.key}
             block={block}
+            expandedTodos={expandedTodos}
+            onToggleTodo={onToggleTodo}
             documents={documents}
             review={review}
             onImageOpen={(images, initialIndex) =>

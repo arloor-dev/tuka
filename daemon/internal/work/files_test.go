@@ -16,7 +16,7 @@ import (
 	"google.golang.org/genai"
 )
 
-func TestFileBackedReview(t *testing.T) {
+func TestFileBackedArtifacts(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "测试 data")
 	f := NewFiles(root, "main", "owner", true)
 	ctx := t.Context()
@@ -29,7 +29,12 @@ func TestFileBackedReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := llmagent.New(llmagent.Config{Name: "main", Model: &planModel{}, Toolsets: []tool.Toolset{tools}, BeforeModelCallbacks: []llmagent.BeforeModelCallback{BeforeModel}, BeforeToolCallbacks: []llmagent.BeforeToolCallback{BeforeTool}})
+	a, err := llmagent.New(llmagent.Config{
+		Name:                 "main",
+		Model:                &scriptModel{},
+		Toolsets:             []tool.Toolset{tools},
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{BeforeModel},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,11 +42,8 @@ func TestFileBackedReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, delta, err := f.Begin(ctx, nil, "/plan test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for ev, err := range r.Run(run, "owner", "a", genai.NewContentFromText("/plan test", genai.RoleUser), agent.RunConfig{}, runner.WithStateDelta(delta)) {
+	run := f.Begin(ctx, nil, true)
+	for ev, err := range r.Run(run, "owner", "a", genai.NewContentFromText("design test", genai.RoleUser), agent.RunConfig{}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,87 +51,47 @@ func TestFileBackedReview(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	get := func() session.Session {
-		res, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "main", UserID: "owner", SessionID: "a"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return res.Session
+	res, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "main", UserID: "owner", SessionID: "a"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	stored := get()
+	stored := res.Session
 	c := f.Catalog(stored)
 	if len(c) != 2 || c[0].ID != c[1].ID || c[0].File == c[1].File || c[1].Revision != 2 {
-		t.Fatalf("bad catalog: %d", len(c))
+		t.Fatalf("bad catalog: %+v", c)
 	}
 	path := filepath.Join(f.root, c[0].ID, c[0].File)
 	other := turn{files: f}
 	ref, err := other.lookup(ReadRequest{Path: path})
-	if err != nil || ref.Title != "test" || ref.Approved || ref.ReviewRequired || ref.Content != strings.Repeat("文", 5000) {
-		t.Fatal("bad cross session read", err)
+	if err != nil || ref.Title != "test" || ref.Modified || ref.Content != strings.Repeat("文", 5000) {
+		t.Fatalf("bad cross session read: %+v err=%v", ref, err)
 	}
 	for _, forbidden := range []Files{NewFiles(root, "main", "owner", false), NewFiles(root, "main", "other", true)} {
 		if _, err = forbidden.resolve(path); err == nil {
 			t.Fatal("path exposed")
 		}
 	}
-	d, err := f.ChangeMode(stored, "auto", c[1].Ticket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := session.NewEvent(ctx, "mode")
-	e.Author = "system"
-	e.Actions.StateDelta = d
-	if err = services.Sessions.AppendEvent(ctx, stored, e); err != nil {
-		t.Fatal(err)
-	}
-	stored = get()
-	next, _, err := f.Begin(ctx, stored, "hello")
-	if err != nil || current(next).keep || current(next).current.Review || current(next).current.Approved {
-		t.Fatal("exit", err)
-	}
-	if _, _, err = f.Begin(ctx, stored, "/approve "+c[0].Ticket); err == nil {
-		t.Fatal("stale approval")
-	}
-	approved, _, err := f.Begin(ctx, stored, "/approve "+c[1].Ticket)
-	if err != nil || !current(approved).current.Approved {
-		t.Fatal("approve", err)
-	}
-	focus, delta, err := f.Begin(ctx, stored, "/plan @artifact:"+c[0].ID+":1 revise")
-	if err != nil || current(focus).current.Plan.Title != "test" {
-		t.Fatal("revision focus", err)
-	}
-	edit := session.NewEvent(ctx, "edit")
-	edit.Author = "user"
-	edit.Actions.StateDelta = delta
-	edit.Content = genai.NewContentFromText("/plan @artifact:"+c[0].ID+":1 revise", genai.RoleUser)
-	if err = services.Sessions.AppendEvent(ctx, stored, edit); err != nil {
-		t.Fatal(err)
-	}
-	stored = get()
-	approved, _, err = f.Begin(ctx, stored, "/approve "+c[1].Ticket)
-	if err != nil || current(approved).current.Plan.Title != "revised" {
-		t.Fatal("approval followed draft instead of ticket", err)
-	}
+
+	// Externally modifying the file marks externally_modified but still allows reading and restore copy.
 	path2 := filepath.Join(f.root, c[1].ID, c[1].File)
 	if err = os.WriteFile(path2, []byte("changed"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = f.Begin(ctx, stored, "/approve "+c[1].Ticket); err == nil {
-		t.Fatal("approved modified version")
-	}
 	if r, err := other.lookup(ReadRequest{Path: path2}); err != nil || !r.Modified {
-		t.Fatal("modified file not marked", err)
+		t.Fatalf("modified file not marked: %+v err=%v", r, err)
 	}
 	if _, err = f.RestoreCopy(stored, c[1].ID, c[1].File, "forged"); err == nil {
 		t.Fatal("forged recovery")
 	}
-	copyPath, err := f.RestoreCopy(stored, c[1].ID, c[1].File, strings.Repeat("文", 5000))
+	copyPath, err := f.RestoreCopy(stored, c[1].ID, c[1].File, strings.Repeat("改", 100))
 	if err != nil || copyPath == path2 {
-		t.Fatal("restore", err)
+		t.Fatalf("restore failed: %q err=%v", copyPath, err)
 	}
-	if ref, err := other.lookup(ReadRequest{Path: copyPath}); err != nil || ref.Approved || ref.ReviewRequired || ref.Modified {
-		t.Fatal("invalid reference", err)
+	if ref, err := other.lookup(ReadRequest{Path: copyPath}); err != nil || ref.Modified {
+		t.Fatalf("invalid restored reference: %+v err=%v", ref, err)
 	}
+
+	// Deleting session keeps published artifact files readable.
 	if err = services.Sessions.Delete(ctx, &session.DeleteRequest{AppName: "main", UserID: "owner", SessionID: "a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -137,9 +99,10 @@ func TestFileBackedReview(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
 func TestPublication(t *testing.T) {
 	f := NewFiles(t.TempDir(), "app", "u", true)
-	v, err := f.stage("work", "", 1, Document{Type: "implementation_plan", Title: "title", Content: "# title\nbody"})
+	v, err := f.stage("", 1, Document{Type: "implementation_plan", Title: "title", Content: "# title\nbody"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,16 +117,85 @@ func TestPublication(t *testing.T) {
 	if !json.Valid(meta) || strings.Contains(string(meta), "ticket") {
 		t.Fatal("bad metadata")
 	}
-	r, err := f.read(v, false)
-	if err != nil || r.Content != "# title\nbody" {
+	r, err := f.read(v)
+	if err != nil || r.Content != "# title\nbody" || r.Modified {
 		t.Fatal(err)
 	}
 	if err = os.Rename(path, path+".bak"); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.Symlink(path+".bak", path); err == nil {
-		if _, err = f.read(v, false); err == nil {
+		if _, err = f.read(v); err == nil {
 			t.Fatal("symlink")
 		}
+	}
+}
+
+func TestLegacyActiveWorkArtifactMigration(t *testing.T) {
+	ctx := t.Context()
+	f := NewFiles(t.TempDir(), "main", "owner", true)
+	svc := session.InMemoryService()
+	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "main", UserID: "owner", SessionID: "legacy-s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callEv := session.NewEvent(ctx, "inv-1")
+	callEv.ID = "ev-call"
+	callEv.Author = "assistant"
+	callEv.Content = &genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{{
+			FunctionCall: &genai.FunctionCall{
+				ID:   "c1",
+				Name: "write_artifact",
+				Args: map[string]any{"type": "implementation_plan", "title": "Legacy Plan", "content": "# Legacy\nBody"},
+			},
+		}},
+	}
+	if err = svc.AppendEvent(ctx, created.Session, callEv); err != nil {
+		t.Fatal(err)
+	}
+	stateJSON, _ := json.Marshal(map[string]any{
+		"work_id":       "legacy-work",
+		"plan_revision": 1,
+		"plan":          map[string]any{"type": "implementation_plan", "title": "Legacy Plan", "content": "# Legacy\nBody"},
+	})
+	resEv := session.NewEvent(ctx, "inv-1")
+	resEv.ID = "ev-res"
+	resEv.Author = "assistant"
+	resEv.Actions.StateDelta = map[string]any{legacyStateKey: string(stateJSON)}
+	resEv.Content = &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				ID:       "c1",
+				Name:     "write_artifact",
+				Response: map[string]any{"work_id": "legacy-work", "revision": 1, "approval": "/approve 11111111-2222-4333-8444-555555555555"},
+			},
+		}},
+	}
+	if err = svc.AppendEvent(ctx, created.Session, resEv); err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.Get(ctx, &session.GetRequest{AppName: "main", UserID: "owner", SessionID: "legacy-s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat := f.Catalog(res.Session)
+	if len(cat) != 1 || cat[0].Title != "Legacy Plan" || cat[0].Revision != 1 {
+		t.Fatalf("expected legacy artifact migrated into catalog, got %+v", cat)
+	}
+	projected := cat.ProjectLegacy(f, "ev-res", "c1", map[string]any{
+		"work_id":  "legacy-work",
+		"revision": 1,
+		"approval": "/approve 11111111-2222-4333-8444-555555555555",
+	})
+	if projected["artifact_id"] != cat[0].ID || projected["file_path"] == nil || projected["approval"] != nil {
+		t.Fatalf("unexpected legacy projection: %+v", projected)
+	}
+	readCtx := f.Begin(ctx, res.Session, false)
+	readRes, err := readArtifact(requestContext{turn: current(readCtx)}, ReadRequest{})
+	if err != nil || readRes.ID != cat[0].ID || readRes.Content != "# Legacy\nBody" {
+		t.Fatalf("expected read_artifact() to find migrated legacy plan: %+v err=%v", readRes, err)
 	}
 }

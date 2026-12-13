@@ -137,6 +137,7 @@ mod tests {
         RunSSERequest {
             session_id: Some(sid.into()),
             project_id: None,
+            mode: None,
             model: None,
             chat_model: None,
             message: message.into(),

@@ -6,14 +6,12 @@ use gpui_base::FocusTrapElement as _;
 
 #[derive(Default)]
 pub(super) struct WorkPanel {
-    pub(super) exiting: bool,
-    todos_open: Option<String>,
+    pub(super) plan_mode: bool,
     reader: Option<Reader>,
 }
 
 struct Reader {
     key: String,
-    ticket: Option<String>,
     focus: FocusHandle,
     previous: Option<FocusHandle>,
     note_open: bool,
@@ -22,7 +20,8 @@ struct Reader {
 
 #[derive(Clone, Copy)]
 pub(crate) enum WorkAction {
-    Approve,
+    Execute,
+    ExitPlan,
     CopyPath,
     Reveal,
     Restore,
@@ -36,57 +35,9 @@ pub(crate) enum WorkAction {
 pub(crate) type OnWorkAction = Rc<dyn Fn(WorkAction, &str, &mut Window, &mut App)>;
 
 impl TukaApp {
-    pub(super) fn exit_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.work.exiting = true;
-        let draft = self.composer_input.read(cx).value();
-        cx.notify();
-        let sid = self.current_vm.session_id.clone();
-        let id = sid.clone();
-        let api = self.api.clone();
-        let ticket = self
-            .current_vm
-            .work_artifacts()
-            .pending()
-            .and_then(|doc| doc.ticket)
-            .unwrap_or_default()
-            .to_owned();
-        let task = self
-            .rt
-            .spawn(async move { api.change_work_mode(&id, "auto", &ticket).await });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.current_vm.session_id != sid {
-                    return;
-                }
-                this.work.exiting = false;
-                cx.notify();
-                match result {
-                    Ok(Ok(detail)) => {
-                        if let Some(event) = detail
-                            .events
-                            .iter()
-                            .rev()
-                            .find(|e| e.parts.iter().any(|p| p.part_type == "work_mode"))
-                        {
-                            this.current_vm.apply_event(event);
-                            if let Some(body) = plan_body(&draft)
-                                && this.composer_input.read(cx).value() == draft
-                            {
-                                this.set_plan_draft(body.to_owned(), window, cx);
-                            }
-                        }
-                    }
-                    _ => this.set_banner("切换模式失败，请刷新会话或升级服务端", true, cx),
-                }
-            });
-        })
-        .detach();
-    }
-    fn can_review_work(&self) -> bool {
+    fn can_execute_plan(&self) -> bool {
         let sid = &self.current_vm.session_id;
         !sid.is_empty()
-            && !self.work.exiting
             && !self.session_loading
             && !self.current_vm.running
             && !self.running_sessions.contains(sid)
@@ -104,9 +55,15 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, WorkAction::ExitPlan) {
+            self.work.plan_mode = false;
+            cx.notify();
+            return;
+        }
         let artifacts = self.current_vm.work_artifacts();
         let doc = artifacts.documents.iter().find(|doc| doc.key == key);
         match action {
+            WorkAction::ExitPlan => unreachable!(),
             WorkAction::Read => {
                 let Some(doc) = doc else { return };
                 let focus = cx.focus_handle();
@@ -117,10 +74,8 @@ impl TukaApp {
                     .and_then(|r| r.previous)
                     .or_else(|| window.focused(cx));
                 focus.focus(window, cx);
-                self.work.todos_open = None;
                 self.work.reader = Some(Reader {
                     key: key.to_owned(),
-                    ticket: doc.ticket.map(str::to_owned),
                     focus,
                     previous,
                     note_open: false,
@@ -153,7 +108,7 @@ impl TukaApp {
                     let _ = this.update(cx, |this, cx| match result {
                         Ok(Ok(path)) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(path));
-                            this.set_banner("已恢复独立副本并复制路径，原审批不变", false, cx);
+                            this.set_banner("已恢复独立副本并复制路径", false, cx);
                         }
                         _ => this.set_banner("恢复失败，请刷新会话并核对历史正文", true, cx),
                     });
@@ -177,56 +132,66 @@ impl TukaApp {
                 cx.write_to_clipboard(ClipboardItem::new_string(doc.markdown.to_owned()));
                 self.set_banner("已复制 Markdown", false, cx);
             }
-            WorkAction::Revise | WorkAction::Approve => {
+            WorkAction::Revise | WorkAction::Execute => {
                 let Some(doc) = doc.filter(|doc| doc.is_plan()) else {
                     return;
                 };
-                let current = self.current_vm.reviewing_plan()
-                    && artifacts.pending().is_some_and(|p| p.key == key);
+                let title = doc.title.to_owned();
+                let revision = doc.revision;
+                let artifact_id = doc.artifact_id.map(str::to_owned);
+                let is_latest = artifacts.latest_plan().is_some_and(|p| p.key == key);
                 if matches!(action, WorkAction::Revise) {
-                    if !current && let Some(id) = doc.artifact_id {
-                        let value = self.composer_input.read(cx).value();
-                        let draft = value.strip_prefix("/plan ").unwrap_or(&value);
-                        let draft = draft
-                            .strip_prefix("@artifact:")
-                            .and_then(|s| s.split_once(' '))
-                            .map_or(draft, |(_, text)| text);
-                        let next = format!("/plan @artifact:{id}:{} {draft}", doc.revision);
-                        self.composer_input
-                            .update(cx, |s, cx| s.set_value(next, window, cx));
+                    self.work.plan_mode = true;
+                    if !is_latest {
+                        let draft = self.composer_input.read(cx).value();
+                        if draft.trim().is_empty() {
+                            let prefix = match artifact_id.as_deref() {
+                                Some(id) if !id.is_empty() => format!(
+                                    "基于实施方案《{title}》(v{revision}, artifact_id: {id})修订："
+                                ),
+                                _ => format!("基于实施方案《{title}》(v{revision})修订："),
+                            };
+                            let end = prefix.len();
+                            self.composer_input.update(cx, |s, cx| {
+                                s.set_value(prefix, window, cx);
+                                s.set_selected_range(end..end, cx);
+                            });
+                        }
                     }
                     self.work.reader = None;
                     self.follow_output = true;
                     self.timeline_scroll.scroll_to_bottom();
                     self.composer_input.focus_handle(cx).focus(window, cx);
                 } else {
-                    if !current
-                        || !self.can_review_work()
-                        || !self.work.reader.as_ref().is_some_and(|r| {
-                            r.key == key
-                                && r.ticket.as_deref() == doc.ticket
-                                && r.markdown.raw_text() == doc.markdown
-                        })
+                    if !self.can_execute_plan()
+                        || !self
+                            .work
+                            .reader
+                            .as_ref()
+                            .is_some_and(|r| r.key == key && r.markdown.raw_text() == doc.markdown)
                     {
                         return;
                     }
-                    let Some(ticket) = doc.ticket else { return };
-                    if doc.status != ArtifactStatus::Pending {
-                        return;
-                    }
+                    let target_ref = match artifact_id.as_deref() {
+                        Some(id) if !id.is_empty() => {
+                            format!("按实施方案《{title}》(v{revision}, artifact_id: {id})开始执行。")
+                        }
+                        _ => format!("按实施方案《{title}》(v{revision})开始执行。"),
+                    };
                     let (message, has_note) = {
                         let draft = self.composer_input.read(cx).value();
                         let note = draft.trim();
                         if note.is_empty() {
-                            (format!("/approve {ticket}"), false)
+                            (target_ref, false)
                         } else {
-                            (format!("/approve {ticket} {note}"), true)
+                            (format!("{target_ref}\n\n补充说明：{note}"), true)
                         }
                     };
                     if has_note {
                         self.composer_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
                     }
+                    self.work.plan_mode = false;
                     self.close_work_overlay(window, cx);
                     self.dispatch_message_with_attachments(message, Vec::new(), Vec::new(), cx);
                 }
@@ -250,11 +215,8 @@ fn artifact_status_badge(
     theme: &gpui_component::Theme,
 ) -> (&'static str, gpui::Hsla) {
     match status {
-        ArtifactStatus::Pending => ("待审阅", theme.primary),
-        ArtifactStatus::Approved => ("已批准", theme.success),
-        ArtifactStatus::Kept => ("已保留", theme.muted_foreground),
         ArtifactStatus::Historical => ("历史版本", theme.muted_foreground),
-        ArtifactStatus::Current => ("当前版本", theme.muted_foreground),
+        ArtifactStatus::Current => ("当前版本", theme.primary),
     }
 }
 
@@ -287,7 +249,7 @@ impl TukaApp {
                 .previous
                 .unwrap_or_else(|| self.focus_handle.clone())
                 .focus(window, cx);
-        } else if self.work.todos_open.take().is_none() {
+        } else {
             return false;
         }
         cx.notify();
@@ -393,18 +355,17 @@ impl TukaApp {
 
     pub(super) fn work_strip(
         &self,
-        pending: Option<&WorkDocument<'_>>,
-        todos: Option<TodoSnapshot<'_>>,
+        latest_plan: Option<&WorkDocument<'_>>,
         action: &OnWorkAction,
-        window: &Window,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let todos =
-            todos.filter(|t| !t.finished() || self.work.todos_open.as_deref() == Some(t.work_id));
-        if pending.is_none() && todos.is_none() {
+        if !self.work.plan_mode {
             return None;
         }
-        let theme = cx.theme();
+        let label = match latest_plan {
+            Some(doc) => format!("Plan 模式 · {}", doc.title),
+            None => "Plan 模式 · 仅调研与编写方案，不做实际变更".to_owned(),
+        };
         let mut strip = h_flex()
             .id("work-strip")
             .relative()
@@ -414,160 +375,57 @@ impl TukaApp {
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(theme.secondary.opacity(0.5));
-        if let Some(doc) = pending {
-            strip = strip
-                .accessibility_id("tuka.chat.plan_review")
-                .role(Role::Region)
-                .aria_label("待审方案")
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_medium()
-                        .child(format!("待审 · {}", doc.title)),
-                )
-                .child(
-                    work_button(
-                        "review",
-                        &doc.key,
-                        "read",
-                        "审阅方案",
-                        WorkAction::Read,
-                        action,
-                    )
-                    .primary(),
-                );
-        }
-        if let Some(t) = todos {
-            let open = self.work.todos_open.as_deref() == Some(t.work_id);
-            let id = t.work_id.to_owned();
-            let (done, total) = todo_progress(t.items);
-            let label = format!("{done}/{total}");
-            let task = if let Some(blocked) = t.items.iter().find(|i| i["status"] == "blocked") {
-                format!("阻塞 · {}", blocked["reason"].as_str().unwrap_or_default())
-            } else {
-                current_task(t).unwrap_or("任务清单").to_owned()
-            };
-            strip = strip.child(
-                Button::new("work-todos-toggle")
-                    .accessibility_id("tuka.chat.todos.toggle")
-                    .accessibility_label(format!("任务清单 {label} {task}"))
-                    .aria_expanded(open)
-                    .small()
-                    .ghost()
-                    .when(pending.is_none(), |b| b.flex_1().min_w_0())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_semibold()
-                                    .text_color(theme.primary)
-                                    .child(label),
-                            )
-                            .when(pending.is_none(), |row| {
-                                row.child(div().flex_1().min_w_0().truncate().child(task))
-                            })
-                            .child(
-                                Icon::new(if open {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronUp
-                                })
-                                .small(),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.work.todos_open = (!open).then(|| id.clone());
-                        cx.notify();
-                    })),
+            .bg(cx.theme().secondary.opacity(0.5))
+            .accessibility_id("tuka.chat.plan_review")
+            .role(Role::Region)
+            .aria_label("计划模式")
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_medium()
+                    .child(label),
             );
-            if open {
-                let max_h = (window.viewport_size().height * 0.4).min(px(360.));
-                // The popover is positioned outside its trigger's layout bounds.
-                let bounds = Rc::new(std::cell::Cell::new(gpui::Bounds::default()));
-                let measured = bounds.clone();
-                strip = strip
-                    .child(
-                        v_flex()
-                            .id("work-progress-popover")
-                            .role(Role::Region)
-                            .aria_label("任务清单")
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom(px(38.))
-                            .max_h(max_h)
-                            .occlude()
-                            .bg(theme.popover)
-                            .border_1()
-                            .border_color(theme.border)
-                            .rounded_lg()
-                            .shadow_lg()
-                            .p_3()
-                            .gap_2()
-                            .child(
-                                gpui::canvas(move |rect, _, _| measured.set(rect), |_, _, _, _| {})
-                                    .absolute()
-                                    .inset_0()
-                                    .size_full(),
-                            )
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .child(div().text_sm().font_semibold().child("任务清单"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("已完成 {done} / {total}")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .min_h_0()
-                                    .child(render_todos(t.items, cx))
-                                    .overflow_y_scrollbar()
-                                    .id("work-progress-scroll"),
-                            ),
-                    )
-                    .on_mouse_down_out(cx.listener(
-                        move |this, event: &gpui::MouseDownEvent, _, cx| {
-                            if bounds.get().contains(&event.position) {
-                                return;
-                            }
-                            this.work.todos_open = None;
-                            cx.notify();
-                        },
-                    ));
-            }
+        if let Some(doc) = latest_plan {
+            strip = strip.child(
+                work_button(
+                    "review",
+                    &doc.key,
+                    "read",
+                    "审阅方案",
+                    WorkAction::Read,
+                    action,
+                )
+                .primary(),
+            );
         }
+        strip = strip.child(
+            work_button(
+                "review",
+                "plan",
+                "exit",
+                "退出 Plan",
+                WorkAction::ExitPlan,
+                action,
+            )
+            .ghost(),
+        );
         Some(strip.into_any_element())
     }
 
     pub(super) fn sync_work_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.work.reader.is_none() && self.work.todos_open.is_none() {
+        if self.work.reader.is_none() {
             return;
         }
         let work = self.current_vm.work_artifacts();
-        if self.work.todos_open.as_deref() != work.todos.map(|t| t.work_id)
-            || self.active_page != ActivePage::Chat
-        {
-            self.work.todos_open = None;
-        }
         if self.work.reader.as_ref().is_some_and(|r| {
             self.active_page != ActivePage::Chat
-                || !work.documents.iter().any(|d| {
-                    d.key == r.key
-                        && d.ticket == r.ticket.as_deref()
-                        && d.markdown == r.markdown.raw_text()
-                })
+                || !work
+                    .documents
+                    .iter()
+                    .any(|d| d.key == r.key && d.markdown == r.markdown.raw_text())
         }) {
             self.work.reader = None;
             if self.active_page == ActivePage::Chat {
@@ -586,9 +444,6 @@ impl TukaApp {
         let doc = artifacts.documents.iter().find(|d| d.key == reader.key)?;
         let action = self.work_handler(cx);
         let theme = cx.theme();
-        let pending = artifacts
-            .pending()
-            .filter(|_| self.current_vm.reviewing_plan());
         let mut panel = v_flex()
             .w_full()
             .max_w(px(1040.))
@@ -694,10 +549,10 @@ impl TukaApp {
                 .overflow_y_scrollbar()
                 .id(named_id(format!("reader-body:{}", doc.key))),
         );
-        if pending.is_some_and(|p| p.key == doc.key && p.ticket == reader.ticket.as_deref()) {
+        if doc.is_plan() {
             let draft = self.composer_input.read(cx).value();
             let note = draft.trim();
-            let disabled = !self.can_review_work();
+            let disabled = !self.can_execute_plan();
             let mut footer = v_flex()
                 .flex_shrink_0()
                 .border_t_1()
@@ -716,7 +571,7 @@ impl TukaApp {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .child(format!("批准将附上草稿：{note}")),
+                                    .child(format!("执行将附上草稿：{note}")),
                             )
                             .child(
                                 work_button(
@@ -745,12 +600,12 @@ impl TukaApp {
                     });
             }
             if !self.pending_attachments.is_empty() {
-                footer = footer.child("附件不会随审批发送，将留在输入框中。");
+                footer = footer.child("附件不会随本次快捷执行发送，将留在输入框中。");
             }
             let hint = if self.current_vm.running
                 || self.running_sessions.contains(&self.current_vm.session_id)
             {
-                "本轮结束后可批准"
+                "本轮结束后可执行"
             } else if self.uploading_attachments > 0 {
                 "等待附件上传完成"
             } else if self
@@ -761,7 +616,7 @@ impl TukaApp {
             } else if disabled {
                 "等待会话和模型就绪"
             } else {
-                "发送修改意见只会修订方案，不会执行"
+                "点击执行将切回 Auto 模式并发送自然语言确认"
             };
             panel = panel.child(
                 footer.child(
@@ -792,32 +647,18 @@ impl TukaApp {
                             work_button(
                                 "reader",
                                 &doc.key,
-                                "approve",
+                                "execute",
                                 if note.is_empty() {
-                                    "批准并执行"
+                                    "按此方案执行"
                                 } else {
-                                    "附注并批准"
+                                    "附注并执行"
                                 },
-                                WorkAction::Approve,
+                                WorkAction::Execute,
                                 &action,
                             )
                             .primary()
                             .disabled(disabled),
                         ),
-                ),
-            );
-        } else if let Some(latest) = pending.filter(|p| doc.is_plan() && p.work_id == doc.work_id) {
-            panel = panel.child(
-                h_flex().p_3().justify_end().child(
-                    work_button(
-                        "reader",
-                        &latest.key,
-                        "latest",
-                        "查看最新方案",
-                        WorkAction::Read,
-                        &action,
-                    )
-                    .secondary(),
                 ),
             );
         }
@@ -902,10 +743,7 @@ fn more_menu(scope: &str, doc: &WorkDocument<'_>, action: &OnWorkAction) -> impl
     let action = action.clone();
     let reveal = doc.file_path.is_some();
     let restore = doc.unavailable && doc.artifact_id.is_some() && doc.file.is_some();
-    let revise = doc.is_plan()
-        && doc.artifact_id.is_some()
-        && !doc.unavailable
-        && doc.status != ArtifactStatus::Pending;
+    let revise = doc.is_plan() && !doc.unavailable;
     Button::new(named_id(format!("{scope}:{key}:more")))
         .ghost()
         .small()
@@ -933,17 +771,15 @@ fn more_menu(scope: &str, doc: &WorkDocument<'_>, action: &OnWorkAction) -> impl
 }
 
 fn current_task(t: TodoSnapshot<'_>) -> Option<&str> {
-    ["in_progress", "blocked", "pending"]
-        .into_iter()
-        .find_map(|status| {
-            t.items
-                .iter()
-                .find(|i| i["status"] == status)?
-                .get("content")?
-                .as_str()
-        })
+    t.items
+        .iter()
+        .find(|i| i["status"] == "in_progress")
+        .or_else(|| t.items.iter().find(|i| i["status"] == "pending"))?
+        .get("content")?
+        .as_str()
 }
-fn progress_label(t: TodoSnapshot<'_>, previous: Option<TodoSnapshot<'_>>) -> String {
+
+fn progress_label(t: TodoSnapshot<'_>) -> String {
     let (done, total) = todo_progress(t.items);
     if t.finished() {
         return if done == total {
@@ -952,99 +788,98 @@ fn progress_label(t: TodoSnapshot<'_>, previous: Option<TodoSnapshot<'_>>) -> St
             format!("已结束 · {done} 完成 · {} 取消", total - done)
         };
     }
+    let mut label = format!("任务清单 {done}/{total}");
     if let Some(item) = t.items.iter().find(|i| i["status"] == "blocked") {
-        return format!(
-            "阻塞 · {}：{}",
-            item["content"].as_str().unwrap_or_default(),
-            item["reason"].as_str().unwrap_or_default()
-        );
-    }
-    let current = current_task(t).unwrap_or_default();
-    if let Some(prev) = previous {
-        if let Some(item) = t.items.iter().find(|i| {
-            i["status"] == "completed"
-                && i["id"].is_string()
-                && prev
-                    .items
-                    .iter()
-                    .any(|p| p["id"] == i["id"] && p["status"] != "completed")
-        }) {
-            return format!(
-                "✓ {} · {done}/{total}  →  {current}",
-                item["content"].as_str().unwrap_or_default()
-            );
+        label.push_str(" · 阻塞");
+        let content = item["content"].as_str().unwrap_or_default().trim();
+        if !content.is_empty() {
+            label.push_str(&format!(" · {content}"));
         }
-        format!("进度 {done}/{total} · {current}")
-    } else {
-        format!("已规划 {total} 项 · {current}")
+        let reason = item["reason"].as_str().unwrap_or_default().trim();
+        if !reason.is_empty() {
+            label.push_str(&format!("：{reason}"));
+        }
+    } else if let Some(current) = current_task(t).map(str::trim).filter(|s| !s.is_empty()) {
+        label.push_str(&format!(" · {current}"));
     }
+    label
 }
 
 pub(crate) fn progress_event(
     key: &str,
-    calls: &[ToolCallItem],
-    prior: Option<TodoSnapshot<'_>>,
+    t: TodoSnapshot<'_>,
     expanded: bool,
     toggle: Rc<dyn Fn(String, &mut App)>,
     cx: &App,
 ) -> gpui::AnyElement {
-    let Some(t) = calls.last().and_then(TodoSnapshot::from_call) else {
-        return div().into_any_element();
-    };
-    let label = progress_label(t, prior);
-    let key = key.to_owned();
+    let label = progress_label(t);
+    let theme = cx.theme();
+    let finished = t.finished();
     let blocked = t.items.iter().any(|i| i["status"] == "blocked");
     let color = if blocked {
-        cx.theme().warning
+        theme.warning
+    } else if finished {
+        theme.muted_foreground
     } else {
-        cx.theme().muted_foreground
+        theme.foreground.opacity(0.88)
     };
-    let mut row = v_flex().w_full().min_w_0().gap_1().child(
-        Button::new(named_id(key.clone()))
-            .ghost()
-            .small()
-            .w_full()
-            .aria_expanded(expanded)
-            .accessibility_label(label.clone())
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .text_color(color)
-                    .child(
-                        Icon::new(if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .small(),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(calls.len() > 1, |r| {
-                        r.child(div().text_xs().child(format!("{} 次更新", calls.len())))
-                    }),
-            )
-            .on_click(move |_, _, cx| toggle(key.clone(), cx)),
-    );
-    if expanded {
-        for snapshot in calls.iter().rev().filter_map(TodoSnapshot::from_call) {
-            row = row.child(
-                v_flex()
-                    .pl_5()
-                    .py_1()
-                    .gap_1p5()
-                    .when(calls.len() > 1, |r| {
-                        r.child(
-                            div()
-                                .text_xs()
-                                .text_color(color)
-                                .child(format!("第 {} 次更新", snapshot.revision)),
+    let toggle_key = key.to_owned();
+    let mut row = v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.65))
+        .bg(cx.theme().muted.opacity(0.35))
+        .p_1()
+        .child(
+            Button::new(named_id(key.to_owned()))
+                .accessibility_id(format!("tuka.chat.{key}"))
+                .ghost()
+                .small()
+                .w_full()
+                .aria_expanded(expanded)
+                .accessibility_label(label.clone())
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .text_color(color)
+                        .child(
+                            Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .small(),
                         )
-                    })
-                    .child(render_todos(snapshot.items, cx)),
-            );
-        }
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(!finished, |text| text.font_medium())
+                                .child(label),
+                        ),
+                )
+                .on_click(move |_, _, cx| toggle(toggle_key.clone(), cx)),
+        );
+    if expanded {
+        row = row.child(
+            div()
+                .id(named_id(format!("{key}:list")))
+                .w_full()
+                .max_h(px(340.))
+                .restrict_scroll_to_axis()
+                .border_t_1()
+                .border_color(theme.border.opacity(0.45))
+                .px_3()
+                .py_2()
+                .child(render_todos(t.items, cx))
+                .overflow_y_scrollbar(),
+        );
     }
     row.into_any_element()
 }
@@ -1076,8 +911,8 @@ fn render_todos(items: &[serde_json::Value], cx: &App) -> impl IntoElement {
                         .children(
                             item["reason"]
                                 .as_str()
-                                .filter(|s| !s.is_empty())
-                                .map(|s| div().text_xs().child(s.to_owned())),
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| div().font_normal().text_xs().child(s.to_owned())),
                         ),
                 ),
         );
@@ -1091,32 +926,37 @@ mod tests {
 
     #[test]
     fn progress_distinguishes_blocked_cancelled_and_done() {
+        fn snapshot(items: &[serde_json::Value]) -> TodoSnapshot<'_> {
+            TodoSnapshot { work_id: None, items }
+        }
         let mut items = [
             json!({"id":"a","status":"completed","content":"Read"}),
             json!({"id":"b","status":"blocked","content":"Run","reason":"缺少输入"}),
+            json!({"id":"c","status":"in_progress","content":"Verify"}),
         ];
-        let t = TodoSnapshot {
-            work_id: "w",
-            revision: 2,
-            items: &items,
-        };
-        assert!(!t.finished());
-        assert_eq!(progress_label(t, None), "阻塞 · Run：缺少输入");
+        assert!(!snapshot(&items).finished());
+        assert_eq!(
+            progress_label(snapshot(&items)),
+            "任务清单 1/3 · 阻塞 · Run：缺少输入"
+        );
+        items[1]["reason"] = json!("");
+        assert_eq!(
+            progress_label(snapshot(&items)),
+            "任务清单 1/3 · 阻塞 · Run"
+        );
+        items[1]["status"] = json!("pending");
+        assert_eq!(progress_label(snapshot(&items)), "任务清单 1/3 · Verify");
+        assert_eq!(progress_label(snapshot(&items[..2])), "任务清单 1/2 · Run");
+        items[1]["content"] = json!(" ");
+        assert_eq!(progress_label(snapshot(&items[..2])), "任务清单 1/2");
         items[1]["status"] = json!("cancelled");
-        let t = TodoSnapshot {
-            work_id: "w",
-            revision: 3,
-            items: &items,
-        };
-        assert!(t.finished());
-        assert_eq!(progress_label(t, None), "已结束 · 1 完成 · 1 取消");
+        assert!(snapshot(&items[..2]).finished());
+        assert_eq!(
+            progress_label(snapshot(&items[..2])),
+            "已结束 · 1 完成 · 1 取消"
+        );
         items[1]["status"] = json!("completed");
-        let t = TodoSnapshot {
-            work_id: "w",
-            revision: 4,
-            items: &items,
-        };
-        assert_eq!(progress_label(t, None), "✓ 2 项已完成");
+        assert_eq!(progress_label(snapshot(&items[..2])), "✓ 2 项已完成");
     }
 
     #[test]
@@ -1128,7 +968,7 @@ mod tests {
             args: Some(
                 json!({"type":"implementation_plan","title":"示例","summary":"摘要","content":"# 示例\n```rs\nlet x=1;\n```\n|x|y|\n\n正文"}),
             ),
-            result: Some(json!({"work_id":"w","revision":1})),
+            result: Some(json!({"artifact_id":"a","revision":1})),
             completed: true,
             patch_files: vec![],
         };

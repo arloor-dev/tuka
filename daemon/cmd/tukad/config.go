@@ -60,7 +60,7 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 	if triggerRatio <= 0 || triggerRatio > 0.95 {
 		triggerRatio = 0 // Let the compaction mode choose its own default.
 	}
-	fork := fileCfg.Context.CacheSafeForkEnabled
+	fork := fileCfg.Context.UseCacheSafeFork()
 	if parsed, err := strconv.ParseBool(strings.TrimSpace(getenv("TUKA_COMPACTION_CACHE_SAFE_FORK"))); err == nil {
 		fork = parsed
 	}

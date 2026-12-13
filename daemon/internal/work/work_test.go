@@ -4,93 +4,47 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
-	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/arloor/tuka/daemon/internal/contracts"
-	tukemodel "github.com/arloor/tuka/daemon/internal/model"
-	"github.com/arloor/tuka/daemon/internal/model/adkbridge"
-	"github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
-	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
 )
 
-func TestTodos(t *testing.T) {
-	s := snapshot{}
+func TestValidateTodos(t *testing.T) {
 	item := Todo{ID: "a", Content: "test", Status: "pending"}
-	if err := s.update(List{Todos: []Todo{item}}); err != nil {
-		t.Fatal(err)
+	if completed, err := validateTodos([]Todo{item}); err != nil || completed != 0 {
+		t.Fatalf("unexpected result: completed=%d err=%v", completed, err)
 	}
-	for _, bad := range [][]Todo{nil, {item, item}, {{ID: "b", Content: "missing a", Status: "completed"}}, {{ID: "a", Content: "test", Status: "blocked"}}, {{ID: "a", Content: "test", Status: "unknown"}}} {
-		if s.update(List{Todos: bad}) == nil {
-			t.Errorf("accepted %v", bad)
+	for _, bad := range [][]Todo{
+		nil,
+		{item, item},
+		{{ID: "a", Content: "test", Status: "blocked"}},
+		{{ID: "a", Content: "test", Status: "cancelled"}},
+		{{ID: "a", Content: "test", Status: "unknown"}},
+		{{ID: "a", Content: "one", Status: "in_progress"}, {ID: "b", Content: "two", Status: "in_progress"}},
+	} {
+		if _, err := validateTodos(bad); err == nil {
+			t.Errorf("accepted invalid todos %v", bad)
 		}
 	}
-	id := s.ID
-	item.Status = "completed"
-	if err := s.update(List{Todos: []Todo{item}}); err != nil || s.ID != id || s.TodoRev != 2 {
-		t.Fatal(s, err)
-	}
-	if err := s.update(List{NewWork: true, Todos: []Todo{item}}); err != nil || s.ID == id || s.TodoRev != 1 {
-		t.Fatal(s, err)
+	// Stateless full replacement: replacing with completely new IDs is allowed.
+	if completed, err := validateTodos([]Todo{{ID: "b", Content: "new task", Status: "completed"}}); err != nil || completed != 1 {
+		t.Fatalf("expected full replacement to succeed: completed=%d err=%v", completed, err)
 	}
 }
 
-const planExcerptLimit = 2400
-
-type planModel struct{ calls int }
-
-func (*planModel) Name() string { return "test" }
-func (m *planModel) GenerateContent(_ context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
-	return func(yield func(*model.LLMResponse, error) bool) {
-		m.calls++
-		if m.calls == 2 {
-			yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
-				{FunctionCall: &genai.FunctionCall{ID: "read", Name: "read_artifact"}},
-				{FunctionCall: &genai.FunctionCall{ID: "todos", Name: "update_todos", Args: map[string]any{"todos": []any{map[string]any{"id": "1", "status": "in_progress", "content": "verify"}}}}},
-			}}}, nil)
-			return
-		}
-		if m.calls == 3 {
-			yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
-				{FunctionCall: &genai.FunctionCall{ID: "read-again", Name: "read_artifact", Args: map[string]any{"type": "implementation_plan"}}},
-				{FunctionCall: &genai.FunctionCall{ID: "revise", Name: "write_artifact", Args: map[string]any{"title": "revised", "type": "implementation_plan", "content": strings.Repeat("文", 5000)}}},
-			}}}, nil)
-			return
-		}
-		if m.calls > 3 {
-			yield(&model.LLMResponse{Content: genai.NewContentFromText("done", genai.RoleModel), TurnComplete: true}, nil)
-			return
-		}
-		yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
-			{FunctionCall: &genai.FunctionCall{ID: "plan", Name: "write_artifact", Args: map[string]any{"title": "test", "type": "implementation_plan", "content": strings.Repeat("文", 5000)}}},
-			{FunctionCall: &genai.FunctionCall{ID: "write", Name: "Write", Args: map[string]any{"content": "blocked", "title": "write", "type": "write"}}},
-		}}}, nil)
+func TestIsPlanMessage(t *testing.T) {
+	if !IsPlanMessage("/plan design auth") || !IsPlanMessage("  /plan") {
+		t.Fatal("expected /plan prefix to match")
 	}
-}
-
-func TestPlanPermissions(t *testing.T) {
-	ctx, _, err := Begin(t.Context(), nil, "/plan hello")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"shell", "Edit", "Write", "apply_patch", "browser_agent", "computer_agent", "memory_write", "web_search", "web_fetch", "mcp_unknown", "unknown", "Read", "Grep", "Glob", "write_artifact", "update_todos", "read_artifact"} {
-		if !current(ctx).allowed(name) {
-			t.Errorf("plan mode must not block %s", name)
-		}
-	}
-	if _, _, err = Begin(t.Context(), nil, "/approve guessed"); err == nil {
-		t.Fatal("accepted approval without plan")
-	}
-	if _, _, err = Begin(t.Context(), nil, "/keep"); err == nil {
-		t.Fatal("accepted keep without review")
+	if IsPlanMessage("/planning something") || IsPlanMessage("hello /plan") || IsPlanMessage("") {
+		t.Fatal("unexpected /plan match")
 	}
 }
 
@@ -105,6 +59,7 @@ func (c requestContext) Value(key any) any {
 	}
 	return nil
 }
+
 func requestTailText(req *model.LLMRequest) string {
 	if req == nil || len(req.Contents) == 0 {
 		return ""
@@ -122,465 +77,181 @@ func requestTailText(req *model.LLMRequest) string {
 	return b.String()
 }
 
-func TestRestoreAfterCompaction(t *testing.T) {
-	ctx := requestContext{turn: &turn{current: snapshot{ID: "a", Ticket: "secret-ticket", Plan: &Document{Content: strings.Repeat("文", 5000), Summary: "constraint"}, Todos: []Todo{{ID: "1", Status: "blocked", Reason: "not connected"}}}}}
-	ctx.turn.current.Review = true
-	originalUser := genai.NewContentFromText("continue", genai.RoleUser)
-	req := &model.LLMRequest{
-		Contents: []*genai.Content{originalUser},
-		Config: &genai.GenerateContentConfig{Tools: []*genai.Tool{{
-			FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "Write"}, {Name: "read_artifact"}},
-		}}},
+func TestPromptCachePrefixStability(t *testing.T) {
+	makeTools := func() []*genai.Tool {
+		return []*genai.Tool{
+			{FunctionDeclarations: []*genai.FunctionDeclaration{
+				{Name: "Read", Description: "Read a file"},
+				{Name: "Write", Description: "Write a file"},
+			}},
+			{FunctionDeclarations: []*genai.FunctionDeclaration{
+				{Name: "write_artifact", Description: "Save artifact"},
+				{Name: "update_todos", Description: "Replace todos"},
+				{Name: "read_artifact", Description: "Read artifact"},
+			}},
+		}
 	}
-	if _, err := BeforeModel(ctx, req); err != nil {
-		t.Fatal(err)
+	runReq := func(planMode bool, docs catalog, todos []Todo, trailingToolResp bool) (*model.LLMRequest, []*genai.Content) {
+		ctx := requestContext{turn: &turn{planMode: planMode, docs: docs, todos: todos}}
+		historyUser := genai.NewContentFromText("first question", genai.RoleUser)
+		historyModel := genai.NewContentFromText("first answer", genai.RoleModel)
+		tail := genai.NewContentFromText("continue", genai.RoleUser)
+		if trailingToolResp {
+			tail = &genai.Content{
+				Role: genai.RoleUser,
+				Parts: []*genai.Part{{
+					FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "Read", Response: map[string]any{"ok": true}},
+				}},
+			}
+		}
+		originals := []*genai.Content{historyUser, historyModel, tail}
+		req := &model.LLMRequest{
+			Contents: append([]*genai.Content(nil), originals...),
+			Config: &genai.GenerateContentConfig{
+				SystemInstruction: genai.NewContentFromText("workspace AGENTS.md rules", genai.RoleUser),
+				Tools:             makeTools(),
+			},
+		}
+		if _, err := BeforeModel(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		return req, originals
 	}
-	if got := req.Config.SystemInstruction.Parts[0].Text; got != workPrompt {
-		t.Fatalf("SystemInstruction must stay static workPrompt, got %q", got)
-	}
-	if len(originalUser.Parts) != 1 {
+
+	autoReq, autoOrig := runReq(false, nil, nil, false)
+	planReq, planOrig := runReq(true, catalog{{version: version{ID: "doc-1", Revision: 2, Title: "Auth Plan"}}}, []Todo{{ID: "1", Content: "step", Status: "blocked", Reason: "waiting"}}, false)
+	toolRespReq, toolRespOrig := runReq(true, nil, nil, true)
+
+	// Originals must never be mutated in place.
+	if len(autoOrig[2].Parts) != 1 || len(planOrig[2].Parts) != 1 || len(toolRespOrig[2].Parts) != 1 {
 		t.Fatal("BeforeModel mutated caller's original Content slice in place")
 	}
-	tail := requestTailText(req)
-	if !strings.Contains(tail, "constraint") || !strings.Contains(tail, "not connected") || !strings.Contains(tail, strings.Repeat("文", planExcerptLimit)+"…") ||
-		!strings.Contains(tail, "请调用 read_artifact 读取全文") {
-		t.Fatalf("missing or oversized work snapshot in request tail: %q", tail)
+	// Earlier historical messages must be identical byte-for-byte.
+	autoHist, _ := json.Marshal(autoReq.Contents[:2])
+	planHist, _ := json.Marshal(planReq.Contents[:2])
+	if string(autoHist) != string(planHist) {
+		t.Fatalf("historical contents differed:\nauto=%s\nplan=%s", autoHist, planHist)
 	}
-	if strings.Contains(tail, "secret-ticket") {
-		t.Fatalf("work snapshot leaked approval ticket: %q", tail)
+	// Full serialized SystemInstruction and Tools must be 100% identical across Auto and Plan.
+	autoSys, _ := json.Marshal(autoReq.Config.SystemInstruction)
+	planSys, _ := json.Marshal(planReq.Config.SystemInstruction)
+	toolSys, _ := json.Marshal(toolRespReq.Config.SystemInstruction)
+	if string(autoSys) != string(planSys) || string(autoSys) != string(toolSys) {
+		t.Fatalf("SystemInstruction differed across modes:\nauto=%s\nplan=%s", autoSys, planSys)
 	}
-	declarations := req.Config.Tools[0].FunctionDeclarations
-	if len(declarations) != 2 || declarations[0].Name != "Write" || declarations[1].Name != "read_artifact" {
-		t.Fatal(declarations)
+	autoTools, _ := json.Marshal(autoReq.Config.Tools)
+	planTools, _ := json.Marshal(planReq.Config.Tools)
+	toolRespTools, _ := json.Marshal(toolRespReq.Config.Tools)
+	if string(autoTools) != string(planTools) || string(autoTools) != string(toolRespTools) {
+		t.Fatalf("Tools differed across modes:\nauto=%s\nplan=%s\ntoolResp=%s", autoTools, planTools, toolRespTools)
 	}
-	for _, req := range []ReadRequest{{}, {Type: " implementation_plan "}} {
-		result, err := readArtifact(ctx, req)
-		if err != nil || result.Type != "implementation_plan" || result.Content != ctx.turn.current.Plan.Content ||
-			result.Summary != "constraint" || result.WorkID != "a" || !result.ReviewRequired || result.Approved {
-			t.Fatal("missing or incomplete plan", err)
-		}
+	if strings.Contains(requestTailText(autoReq), planModePrompt) {
+		t.Fatal("Auto turn must not include planModePrompt")
+	}
+	planTail := requestTailText(planReq)
+	if !strings.Contains(planTail, planModePrompt) || !strings.Contains(planTail, "doc-1 v2 \"Auth Plan\"") || !strings.Contains(planTail, "waiting") {
+		t.Fatalf("unexpected plan tail: %q", planTail)
+	}
+	if !strings.Contains(requestTailText(toolRespReq), planModePrompt) {
+		t.Fatal("trailing function_response turn missing planModePrompt")
 	}
 }
 
-func TestReviewAcrossSQLiteRestart(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "work.db")
-	services, err := runtime.NewPersistentServices(ctx, path)
-	if err != nil {
+func TestSingleUpdateTodosPerModelResponse(t *testing.T) {
+	ctx := requestContext{turn: &turn{memBodies: map[string]string{}}}
+	if _, err := updateTodos(ctx, List{Todos: []Todo{{ID: "1", Content: "first", Status: "in_progress"}}}); err != nil {
 		t.Fatal(err)
 	}
-	tools, err := NewToolset()
-	if err != nil {
+	if _, err := updateTodos(ctx, List{Todos: []Todo{{ID: "1", Content: "second", Status: "completed"}}}); err == nil {
+		t.Fatal("expected second update_todos in same model response to be rejected")
+	}
+	// After next BeforeModel, update_todos is allowed again.
+	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("next", genai.RoleUser)}}
+	if _, err := BeforeModel(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	called := false
-	write, err := functiontool.New(functiontool.Config{Name: "Write", Description: "write"}, func(agent.Context, Document) (receipt, error) { called = true; return receipt{}, nil })
-	if err != nil {
-		t.Fatal(err)
+	if _, err := updateTodos(ctx, List{Todos: []Todo{{ID: "1", Content: "second", Status: "completed"}}}); err != nil {
+		t.Fatalf("expected update_todos after BeforeModel to succeed: %v", err)
 	}
-	a, err := llmagent.New(llmagent.Config{Name: "main", Model: &planModel{}, Tools: []tool.Tool{write}, Toolsets: []tool.Toolset{tools}, BeforeToolCallbacks: []llmagent.BeforeToolCallback{BeforeTool}, BeforeModelCallbacks: []llmagent.BeforeModelCallback{BeforeModel}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err := runner.New(runner.Config{AppName: "main", Agent: a, SessionService: services.Sessions, AutoCreateSession: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	run, delta, err := Begin(ctx, nil, "/plan test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	reads := 0
-	for e, err := range r.Run(run, "u", "s", genai.NewContentFromText("/plan test", genai.RoleUser), agent.RunConfig{}, runner.WithStateDelta(delta)) {
-		if err != nil {
-			t.Fatal(err)
-		}
-		if e.Content != nil {
-			for _, p := range e.Content.Parts {
-				if f := p.FunctionResponse; f != nil {
-					switch f.Name {
-					case "write_artifact":
-						if f.Response["approval"] == nil {
-							t.Fatal(f.Response)
-						}
-					case "read_artifact":
-						if f.Response["content"] != strings.Repeat("文", 5000) {
-							t.Fatal("model did not receive the complete plan", f.Response["error"])
-						}
-						reads++
+}
+
+type scriptModel struct {
+	calls int
+	docID string
+}
+
+func (*scriptModel) Name() string { return "test" }
+func (m *scriptModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		m.calls++
+		// Capture artifact_id returned by first write_artifact so call 3 can revise it in place.
+		for _, c := range req.Contents {
+			if c == nil {
+				continue
+			}
+			for _, p := range c.Parts {
+				if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == "write_artifact" {
+					if id, ok := p.FunctionResponse.Response["artifact_id"].(string); ok && id != "" {
+						m.docID = id
 					}
 				}
 			}
 		}
-	}
-	if reads != 2 {
-		t.Fatalf("expected two successful reads during Plan mode, got %d", reads)
-	}
-	if !called {
-		t.Fatal("Plan mode should not hard-block tools")
-	}
-	if err := services.Close(); err != nil {
-		t.Fatal(err)
-	}
-	services, err = runtime.NewPersistentServices(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := services.Sessions.Get(ctx, &session.GetRequest{AppName: "main", UserID: "u", SessionID: "s"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := NewFiles(t.TempDir(), "main", "u", true)
-	legacy := files.Catalog(res.Session)
-	if len(legacy) != 2 || legacy[1].Ticket == "" || legacy[1].File != files.Catalog(res.Session)[1].File {
-		t.Fatal("legacy migration not idempotent", len(legacy))
-	}
-	resumed, _, err := Begin(ctx, res.Session, "continue")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := current(resumed).current
-	if !s.Review || s.Plan == nil || s.PlanRev != 2 || s.Plan.Title != "revised" || s.Plan.Content != strings.Repeat("文", 5000) || s.Ticket == "" {
-		t.Fatalf("snapshot lost %+v", s)
-	}
-	if result, err := readArtifact(requestContext{turn: current(resumed)}, ReadRequest{}); err != nil ||
-		result.Content != s.Plan.Content || !result.ReviewRequired || result.Approved {
-		t.Fatal("read after review restart", err)
-	}
-	if len(s.Todos) != 1 || s.Todos[0].Content != "verify" || s.TodoRev != 1 {
-		t.Fatal("lost task list", s)
-	}
-	kept, _, err := Begin(ctx, res.Session, "/keep")
-	if err != nil || current(kept).allowed("Write") || current(kept).current.ID != "" {
-		t.Fatal("keep must archive without execution", err)
-	}
-	if _, _, err = Begin(ctx, res.Session, "/keep "+s.Ticket); err != nil {
-		t.Fatalf("keep with ticket: %v", err)
-	}
-	approved, _, err := Begin(ctx, res.Session, "/approve "+s.Ticket+" 顺便补上单元测试")
-	if err != nil || current(approved).keep || !current(approved).current.Approved {
-		t.Fatal(err)
-	}
-	oldTicket := s.Ticket
-	if _, err = s.write(Document{Type: "implementation_plan", Title: "changed", Content: s.Plan.Content + " revised"}); err != nil || s.Ticket == oldTicket {
-		t.Fatal("revision did not invalidate ticket", err)
-	}
-	revised, err := json.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	event := session.NewEvent(ctx, "revise")
-	event.Author = "main"
-	event.Actions.StateDelta = map[string]any{stateKey: string(revised)}
-	if err = services.Sessions.AppendEvent(ctx, res.Session, event); err != nil {
-		t.Fatal(err)
-	}
-	res, err = services.Sessions.Get(ctx, &session.GetRequest{AppName: "main", UserID: "u", SessionID: "s"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err = Begin(ctx, res.Session, "/approve "+oldTicket+" 补充说明"); err == nil {
-		t.Fatal("expired approval with a note was accepted")
-	}
-	_, approvalDelta, err := Begin(ctx, res.Session, "/approve "+s.Ticket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	event = session.NewEvent(ctx, "approve")
-	event.Author = "main"
-	event.Actions.StateDelta = approvalDelta
-	if err = services.Sessions.AppendEvent(ctx, res.Session, event); err != nil {
-		t.Fatal(err)
-	}
-	if err = services.Close(); err != nil {
-		t.Fatal(err)
-	}
-	restarted, err := runtime.NewPersistentServices(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer restarted.Close()
-	res, err = restarted.Sessions.Get(ctx, &session.GetRequest{AppName: "main", UserID: "u", SessionID: "s"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resumed, _, err = Begin(ctx, res.Session, "continue execution")
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := readArtifact(requestContext{turn: current(resumed)}, ReadRequest{Type: "implementation_plan"})
-	if err != nil || result.Content != strings.Repeat("文", 5000)+" revised" || result.Revision != 3 || !result.Approved || result.ReviewRequired {
-		t.Fatal("approved plan did not survive restart", result, err)
-	}
-}
-
-func TestReviewPromptInvitesCardReview(t *testing.T) {
-	ctx := requestContext{turn: &turn{current: snapshot{ID: "plan-work", Review: true, Ticket: "private-ticket"}}}
-	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("/plan check", genai.RoleUser)}}
-	if _, err := BeforeModel(ctx, req); err != nil {
-		t.Fatal(err)
-	}
-	sys := req.Config.SystemInstruction.Parts[0].Text
-	if sys != workPrompt {
-		t.Fatalf("review mode must keep static SystemInstruction, got %q", sys)
-	}
-	tail := requestTailText(req)
-	for _, forbidden := range []string{"/approve", "/keep", "private-ticket", "file://"} {
-		if strings.Contains(sys, forbidden) || strings.Contains(tail, forbidden) {
-			t.Fatalf("review prompt exposes %q", forbidden)
-		}
-	}
-	for _, want := range []string{
-		"邀请用户审阅方案卡片",
-		"不要对工作区文件、系统环境或外部状态做任何实际变更",
-		"实施方案质量标准",
-		"背景与现状/根因",
-		"目标与约束",
-		"详细改动设计",
-		"验证与回归清单",
-	} {
-		if !strings.Contains(tail, want) {
-			t.Fatalf("review tail context missing %q", want)
+		switch m.calls {
+		case 1:
+			yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+				{FunctionCall: &genai.FunctionCall{ID: "plan-1", Name: "write_artifact", Args: map[string]any{"title": "test", "type": "implementation_plan", "content": strings.Repeat("文", 5000)}}},
+				{FunctionCall: &genai.FunctionCall{ID: "todos-1", Name: "update_todos", Args: map[string]any{"todos": []any{map[string]any{"id": "1", "status": "in_progress", "content": "verify"}}}}},
+			}}}, nil)
+		case 2:
+			yield(&model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+				{FunctionCall: &genai.FunctionCall{ID: "read-1", Name: "read_artifact"}},
+				{FunctionCall: &genai.FunctionCall{ID: "plan-2", Name: "write_artifact", Args: map[string]any{"id": m.docID, "title": "revised", "type": "implementation_plan", "content": strings.Repeat("改", 100)}}},
+			}}}, nil)
+		default:
+			yield(&model.LLMResponse{Content: genai.NewContentFromText("done", genai.RoleModel), TurnComplete: true}, nil)
 		}
 	}
 }
 
-func TestWalkthroughRejectedAndApprovedPlanStopsInjectingWhenIdle(t *testing.T) {
-	s := snapshot{}
-	if _, err := s.write(Document{Type: "walkthrough", Title: "Report", Content: "body", NewWork: true}); err == nil {
-		t.Fatal("walkthrough document type must be rejected")
-	}
-
-	// Legacy SQLite state containing walkthrough fields must still unmarshal cleanly.
-	var restored snapshot
-	if err := json.Unmarshal([]byte(`{"work_id":"legacy","approved":true,"plan":{"type":"implementation_plan","title":"Plan","content":"steps"},"plan_revision":1,"walkthrough":{"type":"walkthrough","title":"Old","content":"old"},"walkthrough_revision":1}`), &restored); err != nil {
-		t.Fatalf("legacy snapshot unmarshal failed: %v", err)
-	}
-
-	// Approved follow-up without open todos no longer injects the plan snapshot every turn.
-	idleFollowUp := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("next", genai.RoleUser)}}
-	if _, err := BeforeModel(requestContext{turn: &turn{current: restored}}, idleFollowUp); err != nil {
-		t.Fatal(err)
-	}
-	if tail := requestTailText(idleFollowUp); tail != "next" {
-		t.Fatalf("approved follow-up without open todos should not inject plan snapshot, got %q", tail)
-	}
-
-	// With open todos still active, the work snapshot continues to be injected.
-	restored.Todos = []Todo{{ID: "1", Content: "finish", Status: "in_progress"}}
-	activeFollowUp := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("next", genai.RoleUser)}}
-	if _, err := BeforeModel(requestContext{turn: &turn{current: restored}}, activeFollowUp); err != nil {
-		t.Fatal(err)
-	}
-	if tail := requestTailText(activeFollowUp); !strings.Contains(tail, "以下工作快照仅作参考数据") || !strings.Contains(tail, `"plan_revision":1`) {
-		t.Fatalf("approved follow-up with open todos should inject plan snapshot, got %q", tail)
-	}
-}
-
-func TestReadArtifactErrors(t *testing.T) {
-	for _, tc := range []struct {
-		turn *turn
-		kind string
-		want string
-	}{
-		{nil, "", "work artifacts require an interactive chat"},
-		{&turn{}, "", "当前会话没有实施方案"},
-		{&turn{}, "walkthrough", "unsupported artifact type"},
-		{&turn{}, "todos", "unsupported artifact type"},
-	} {
-		if _, err := readArtifact(requestContext{turn: tc.turn}, ReadRequest{Type: tc.kind}); err == nil || err.Error() != tc.want {
-			t.Errorf("reading %q: got %v, want %q", tc.kind, err, tc.want)
-		}
-	}
-}
-
-func TestBeforeModelStaticPromptAndToolStability(t *testing.T) {
-	makeTools := func() []*genai.Tool {
-		return []*genai.Tool{
-			{FunctionDeclarations: []*genai.FunctionDeclaration{
-				{Name: "Write"},
-				{Name: "update_todos"},
-				{Name: "write_artifact"},
-				{Name: "read_artifact"},
-			}},
-			{GoogleSearch: &genai.GoogleSearch{}},
-		}
-	}
-
-	// Idle Auto mode uses the single static restraint prompt, adds no tail context, and never mutates Tools.
-	idleReq := &model.LLMRequest{
-		Contents: []*genai.Content{genai.NewContentFromText("hello", genai.RoleUser)},
-		Config:   &genai.GenerateContentConfig{Tools: makeTools()},
-	}
-	if _, err := BeforeModel(requestContext{turn: &turn{}}, idleReq); err != nil {
-		t.Fatal(err)
-	}
-	if got := idleReq.Config.SystemInstruction.Parts[0].Text; got != workPrompt {
-		t.Fatalf("idle auto mode prompt = %q, want %q", got, workPrompt)
-	}
-	if got := requestTailText(idleReq); got != "hello" {
-		t.Fatalf("idle auto mode should not append tail context, got %q", got)
-	}
-	if len(idleReq.Config.Tools) != 2 || len(idleReq.Config.Tools[0].FunctionDeclarations) != 4 || idleReq.Config.Tools[1].GoogleSearch == nil {
-		t.Fatalf("auto mode should keep Tools stable for prompt caching: %+v", idleReq.Config.Tools)
-	}
-
-	// Active Auto mode with changing todos keeps SystemInstruction and Tools 100% static;
-	// only the ephemeral tail carries the latest snapshot.
-	toolTurn := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
-		{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "update_todos", Response: map[string]any{"revision": 1}}},
-	}}
-	activeCtx := requestContext{turn: &turn{current: snapshot{
-		ID:    "active",
-		Todos: []Todo{{ID: "1", Content: "step", Status: "in_progress"}},
-	}}}
-	activeReq := &model.LLMRequest{
-		Contents: []*genai.Content{genai.NewContentFromText("earlier turn", genai.RoleUser), toolTurn},
-		Config:   &genai.GenerateContentConfig{Tools: makeTools()},
-	}
-	if _, err := BeforeModel(activeCtx, activeReq); err != nil {
-		t.Fatal(err)
-	}
-	if got := activeReq.Config.SystemInstruction.Parts[0].Text; got != workPrompt {
-		t.Fatalf("active auto mode must keep SystemInstruction static, got %q", got)
-	}
-	if got := activeReq.Contents[0].Parts[0].Text; got != "earlier turn" {
-		t.Fatalf("earlier turn mutated: %q", got)
-	}
-	if len(toolTurn.Parts) != 1 {
-		t.Fatal("original tool response content mutated in place")
-	}
-	if tail := requestTailText(activeReq); !strings.Contains(tail, "以下工作快照仅作参考数据") || !strings.Contains(tail, `"id":"1"`) {
-		t.Fatalf("active auto mode missing snapshot in tail: %q", tail)
-	}
-	if len(activeReq.Config.Tools) != 2 || len(activeReq.Config.Tools[0].FunctionDeclarations) != 4 {
-		t.Fatalf("active auto mode should keep Tools stable: %+v", activeReq.Config.Tools)
-	}
-
-	// /approve (Turn N) and follow-up (Turn N+1) share the exact same static SystemInstruction and Tools.
-	approvedTurnN := &model.LLMRequest{
-		Contents: []*genai.Content{genai.NewContentFromText("/approve ticket", genai.RoleUser)},
-		Config:   &genai.GenerateContentConfig{Tools: makeTools()},
-	}
-	if _, err := BeforeModel(requestContext{turn: &turn{justApproved: true, current: snapshot{ID: "work-1", Approved: true}}}, approvedTurnN); err != nil {
-		t.Fatal(err)
-	}
-	approvedTurnNext := &model.LLMRequest{
-		Contents: []*genai.Content{genai.NewContentFromText("run tests too", genai.RoleUser)},
-		Config:   &genai.GenerateContentConfig{Tools: makeTools()},
-	}
-	if _, err := BeforeModel(requestContext{turn: &turn{current: snapshot{ID: "work-1", Approved: true}}}, approvedTurnNext); err != nil {
-		t.Fatal(err)
-	}
-	if approvedTurnN.Config.SystemInstruction.Parts[0].Text != workPrompt || approvedTurnNext.Config.SystemInstruction.Parts[0].Text != workPrompt {
-		t.Fatal("approve transition mutated SystemInstruction")
-	}
-	if !strings.Contains(requestTailText(approvedTurnN), "用户已批准当前方案") {
-		t.Fatal("approve turn missing approval note in tail")
-	}
-	if strings.Contains(requestTailText(approvedTurnNext), "用户已批准当前方案") {
-		t.Fatal("follow-up turn should not repeat one-shot approval note")
-	}
-
-	// Plan mode and /keep keep static SystemInstruction while moving mode instructions to tail without changing Tools.
-	planCtx := requestContext{turn: &turn{current: snapshot{ID: "plan", Review: true}}}
-	planReq := &model.LLMRequest{
-		Contents: []*genai.Content{genai.NewContentFromText("/plan design", genai.RoleUser)},
-		Config:   &genai.GenerateContentConfig{Tools: makeTools()},
-	}
-	if _, err := BeforeModel(planCtx, planReq); err != nil {
-		t.Fatal(err)
-	}
-	if got := planReq.Config.SystemInstruction.Parts[0].Text; got != workPrompt {
-		t.Fatalf("plan mode mutated SystemInstruction: %q", got)
-	}
-	if !strings.Contains(requestTailText(planReq), "当前 Plan 模式") {
-		t.Fatalf("plan mode missing tail instructions: %q", requestTailText(planReq))
-	}
-	if len(planReq.Config.Tools) != 2 || planReq.Config.Tools[1].GoogleSearch == nil {
-		t.Fatalf("plan must preserve tool groups: %+v", planReq.Config.Tools)
-	}
-	var names []string
-	for _, d := range planReq.Config.Tools[0].FunctionDeclarations {
-		names = append(names, d.Name)
-	}
-	if strings.Join(names, ",") != "Write,update_todos,write_artifact,read_artifact" {
-		t.Fatalf("unexpected plan declarations: %v", names)
-	}
-
-	keepReq := &model.LLMRequest{
-		Contents: []*genai.Content{genai.NewContentFromText("/keep", genai.RoleUser)},
-		Config:   &genai.GenerateContentConfig{Tools: makeTools()},
-	}
-	if _, err := BeforeModel(requestContext{turn: &turn{keep: true}}, keepReq); err != nil {
-		t.Fatal(err)
-	}
-	if got := keepReq.Config.SystemInstruction.Parts[0].Text; got != workPrompt {
-		t.Fatalf("keep mode mutated SystemInstruction: %q", got)
-	}
-	if !strings.Contains(requestTailText(keepReq), "仅告知用户方案已保留") {
-		t.Fatalf("keep mode missing tail instructions: %q", requestTailText(keepReq))
-	}
-	if len(keepReq.Config.Tools) != 2 || len(keepReq.Config.Tools[0].FunctionDeclarations) != 4 {
-		t.Fatalf("keep mode must preserve declarations: %+v", keepReq.Config.Tools)
-	}
-}
-
-type cacheScopeBackend struct{ tukemodel.LLMBackend }
-
-func (cacheScopeBackend) Stream(context.Context, tukemodel.Request) (tukemodel.EventStream, error) {
-	return func(yield func(tukemodel.StreamEvent, error) bool) {
-		if yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseStart}, nil) {
-			yield(tukemodel.StreamEvent{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}}, nil)
-		}
-	}, nil
-}
-
-func TestBeginPromptCacheToolScope(t *testing.T) {
-	raw, err := json.Marshal(snapshot{ID: "work", Review: true, Ticket: "ticket", Plan: &Document{Content: "plan"}})
+func TestWriteReadArtifactAndIndependentTodos(t *testing.T) {
+	ctx := t.Context()
+	svc := session.InMemoryService()
+	tools, err := NewToolset()
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := session.InMemoryService().Create(t.Context(), &session.CreateRequest{
-		AppName: "work", UserID: "user", SessionID: "session", State: map[string]any{stateKey: string(raw)},
+	m := &scriptModel{}
+	a, err := llmagent.New(llmagent.Config{
+		Name:                 "main",
+		Model:                m,
+		Toolsets:             []tool.Toolset{tools},
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{BeforeModel},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		command string
-		stored  session.Session
-		scope   string
-	}{
-		{"/plan investigate", nil, ""},
-		{"continue reviewing", created.Session, ""},
-		{"", created.Session, ""},
-		{"/approve ticket", created.Session, ""},
-		{"/keep ticket", created.Session, ""},
-	} {
-		t.Run(tc.command, func(t *testing.T) {
-			ctx, _, err := Begin(t.Context(), tc.stored, tc.command)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var anomalies []adkbridge.PromptCacheAnomaly
-			bridge := &adkbridge.Bridge{
-				Backend: cacheScopeBackend{}, DefaultModel: "fixture-model",
-				OnCacheAnomaly: func(a adkbridge.PromptCacheAnomaly) { anomalies = append(anomalies, a) },
-			}
-			request := &model.LLMRequest{Contents: []*genai.Content{
-				genai.NewContentFromText("question", genai.RoleUser),
-				genai.NewContentFromText("answer", genai.RoleModel),
-				genai.NewContentFromText("follow up", genai.RoleUser),
-			}}
-			for _, err := range bridge.GenerateContent(ctx, request, false) {
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			if len(anomalies) != 1 || anomalies[0].Code != contracts.CacheAnomalyMissingKey || anomalies[0].ToolScope != tc.scope {
-				t.Fatalf("expected cache scope %q, got %+v", tc.scope, anomalies)
-			}
-		})
+	r, err := runner.New(runner.Config{AppName: "main", Agent: a, SessionService: svc, AutoCreateSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx := Begin(ctx, nil, true)
+	for _, err := range r.Run(runCtx, "owner", "s1", genai.NewContentFromText("design it", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored, err := svc.Get(ctx, &session.GetRequest{AppName: "main", UserID: "owner", SessionID: "s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reload in a second turn (stateless auto turn): latest open todos are recovered from history.
+	nextCtx := Begin(ctx, stored.Session, false)
+	nt := current(nextCtx)
+	if nt.planMode {
+		t.Fatal("next auto turn must not stay in plan mode")
+	}
+	if len(nt.todos) != 1 || nt.todos[0].ID != "1" || nt.todos[0].Status != "in_progress" {
+		t.Fatalf("expected latest todos recovered from history, got %+v", nt.todos)
 	}
 }

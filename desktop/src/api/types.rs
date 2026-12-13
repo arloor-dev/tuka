@@ -337,6 +337,8 @@ pub struct EventView {
     #[serde(default)]
     pub author: String,
     #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
     pub partial: bool,
     #[serde(default)]
     pub reset: bool,
@@ -395,6 +397,8 @@ pub struct RunSSERequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -553,10 +557,14 @@ impl Default for MemorySettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) const fn default_cache_safe_fork_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextSettings {
-    #[serde(default)]
+    #[serde(default = "default_cache_safe_fork_enabled")]
     pub cache_safe_fork_enabled: bool,
     #[serde(default)]
     pub trigger_ratio: f64,
@@ -568,6 +576,19 @@ pub struct ContextSettings {
     pub idle_compaction_minutes: i32,
     #[serde(default)]
     pub idle_compaction_min_tokens: i32,
+}
+
+impl Default for ContextSettings {
+    fn default() -> Self {
+        Self {
+            cache_safe_fork_enabled: default_cache_safe_fork_enabled(),
+            trigger_ratio: 0.0,
+            event_retention_size: 0,
+            idle_compaction_enabled: false,
+            idle_compaction_minutes: 0,
+            idle_compaction_min_tokens: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1181,8 +1202,12 @@ mod tests {
         )
         .unwrap();
         assert!(settings.context.cache_safe_fork_enabled);
-        let legacy: super::ContextSettings = serde_json::from_str("{}").unwrap();
-        assert!(!legacy.cache_safe_fork_enabled);
+        let defaulted: super::ContextSettings = serde_json::from_str("{}").unwrap();
+        assert!(defaulted.cache_safe_fork_enabled);
+        assert!(super::ContextSettings::default().cache_safe_fork_enabled);
+        let disabled: super::ContextSettings =
+            serde_json::from_str(r#"{"cacheSafeForkEnabled":false}"#).unwrap();
+        assert!(!disabled.cache_safe_fork_enabled);
         assert!(settings.context.idle_compaction_enabled);
         assert_eq!(settings.context.idle_compaction_minutes, 25);
         assert_eq!(settings.context.idle_compaction_min_tokens, 60_000);

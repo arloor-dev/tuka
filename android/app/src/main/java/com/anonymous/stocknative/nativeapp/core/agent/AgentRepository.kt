@@ -588,22 +588,6 @@ class AgentRepository(
         Unit
     }
 
-    suspend fun exitPlan(sessionId: String, ticket: String): SessionDetailResponse =
-        withContext(Dispatchers.IO) {
-            val target = requireTarget()
-            val payload = buildJsonObject { put("mode", "auto"); put("ticket", ticket) }.toString()
-            val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
-                .addPathSegment(sessionId)
-                .addPathSegment("work-mode")
-                .build()
-            val request = Request.Builder()
-                .url(url)
-                .withTukaAuth(target)
-                .patch(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            json.decodeFromString<SessionDetailResponse>(execute(request))
-        }
-
     suspend fun rollbackSession(sessionId: String, eventId: String): SessionDetailResponse =
         withContext(Dispatchers.IO) {
             val target = requireTarget()
@@ -711,6 +695,7 @@ class AgentRepository(
     fun streamMessage(
         sessionId: String?,
         message: String,
+        mode: String? = null,
         model: String? = null,
         projectId: String? = null,
         images: List<AgentImageInput> = emptyList(),
@@ -725,6 +710,7 @@ class AgentRepository(
         val payload = buildJsonObject {
             sessionId?.let { put("sessionId", it) }
             put("message", message)
+            mode?.takeIf { it.isNotBlank() }?.let { put("mode", it) }
             model?.let { put("model", it) }
             projectId?.takeIf { it.isNotBlank() && sessionId == null }?.let { put("projectId", it) }
             if (images.isNotEmpty()) {

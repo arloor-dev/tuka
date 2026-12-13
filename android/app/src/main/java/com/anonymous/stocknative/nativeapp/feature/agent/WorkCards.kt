@@ -1,54 +1,57 @@
 package com.anonymous.stocknative.nativeapp.feature.agent
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 
-internal enum class WorkCommandKind { Plan, Approve, Keep }
+internal enum class WorkCommandKind { Plan }
 
-internal data class WorkCommand(val kind: WorkCommandKind, val label: String, val body: String, val ticket: String? = null)
+internal data class WorkCommand(val kind: WorkCommandKind, val label: String, val body: String)
 
-private val workCommandPattern = Regex("""^(/plan|/approve|/keep)(?:\s+([\s\S]+))?$""")
-private val workTicketPattern = Regex(
-    """^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\s+([\s\S]+))?$""",
-    RegexOption.IGNORE_CASE,
-)
+private val workCommandPattern = Regex("""^(/plan)(?:\s+([\s\S]+))?$""")
 
 internal fun parseWorkCommand(text: String): WorkCommand? {
-    val (command, rest) = workCommandPattern.matchEntire(text.trim())?.destructured ?: return null
-    val ticket = workTicketPattern.matchEntire(rest)
-    return when {
-        command == "/plan" -> WorkCommand(WorkCommandKind.Plan, "Plan", rest.ifBlank { "进入 Plan 模式" })
-        command == "/approve" && ticket != null ->
-            WorkCommand(WorkCommandKind.Approve, "✓ 已批准实施方案，开始执行", ticket.groupValues[2], ticket.groupValues[1])
-        command == "/keep" && (rest.isEmpty() || ticket?.groupValues?.get(2) == "") ->
-            WorkCommand(WorkCommandKind.Keep, "已仅保留实施方案，退出计划模式", "", ticket?.groupValues?.get(1))
-        else -> null
-    }
-}
-
-internal fun approvalCommand(ticket: String, draft: String): String {
-    val note = draft.trim()
-    return if (note.isEmpty()) "/approve $ticket" else "/approve $ticket $note"
+    val (_, rest) = workCommandPattern.matchEntire(text.trim())?.destructured ?: return null
+    return WorkCommand(WorkCommandKind.Plan, "Plan", rest.ifBlank { "进入 Plan 模式" })
 }
 
 internal enum class WorkStatus(val label: String) {
-    Pending("待审阅"), Approved("已批准"), Kept("已保留"), Historical("历史版本"), Current("当前版本"),
+    Historical("历史版本"), Current("当前版本"),
 }
+
+internal data class WorkTodoItem(val id: String, val content: String, val status: String, val reason: String)
+
+internal enum class WorkTodoState { Active, Blocked, Finished }
 
 internal data class WorkCard(
     val key: String,
@@ -59,128 +62,136 @@ internal data class WorkCard(
     val revision: Int,
     val markdown: String,
     val status: WorkStatus,
-    val ticket: String? = null,
     val artifactId: String = "",
     val path: String = "",
     val unavailable: Boolean = false,
     val source: String = "",
     val summary: String = "",
-    val active: Boolean = false,
     val workId: String,
+    val todos: List<WorkTodoItem> = emptyList(),
+    val todoState: WorkTodoState = WorkTodoState.Active,
 ) {
-    val approval: String? get() = ticket?.takeIf { status == WorkStatus.Pending }?.let { approvalCommand(it, "") }
+    val active: Boolean get() = kind == "todos" && todoState != WorkTodoState.Finished
 }
 
 private fun JsonObject.field(name: String) = (get(name) as? JsonPrimitive)?.content.orEmpty()
 
+internal fun isSuccessfulTodosExecution(execution: ToolExecution): Boolean {
+    val call = execution.call ?: return false
+    if (call.name != "update_todos") return false
+    val todos = (call.args as? JsonObject)?.get("todos") as? JsonArray ?: return false
+    val saved = execution.result?.result as? JsonObject ?: return false
+    if (todos.isEmpty() || saved["error"]?.let { it != JsonNull } == true) return false
+    val workId = saved["work_id"] as? JsonPrimitive
+    val revision = saved["revision"] as? JsonPrimitive
+    val count = saved["count"] as? JsonPrimitive
+    val completed = saved["completed"] as? JsonPrimitive
+    val active = saved["active"] as? JsonPrimitive
+    return (workId?.isString == true && workId.content.isNotBlank() &&
+        revision?.isString == false && revision.intOrNull != null) ||
+        (count?.isString == false && count.intOrNull == todos.size &&
+            completed?.isString == false && completed.intOrNull != null &&
+            active?.isString == false && active.booleanOrNull != null)
+}
+
 internal fun workCards(events: List<AgentEvent>, index: ToolExecutionIndex): List<WorkCard> {
     val seen = mutableSetOf<String>()
-    val planTickets = mutableMapOf<Int, String>()
-    for (execution in index.byCallLocation.values) {
-        val call = execution.call ?: continue
-        if (call.name != "write_artifact" || (call.args as? JsonObject)?.field("type") != "implementation_plan") continue
-        val location = execution.resultLocation ?: continue
-        val saved = execution.result?.result as? JsonObject ?: continue
-        if (saved.field("work_id").isBlank() || (saved["revision"] as? JsonPrimitive)?.intOrNull == null) continue
-        val approval = parseWorkCommand(saved.field("approval"))
-        if (approval?.kind == WorkCommandKind.Approve && approval.body.isEmpty() && approval.ticket != null) {
-            planTickets[location.eventIndex] = approval.ticket
-        }
-    }
-    var reviewing = false
-    var pendingTicket: String? = null
-    var lastKeep = -1
-    val commands = events.mapIndexedNotNull { eventIndex, event ->
-        planTickets[eventIndex]?.let {
-            reviewing = true
-            pendingTicket = it
-        }
-        val command = (when {
-            event.isUser -> parseWorkCommand(event.text)
-            event.author == "system" && event.parts.any { it.type == "work_mode" && it.status == "auto" } ->
-                WorkCommand(WorkCommandKind.Keep, "", "")
-            else -> null
-        }) ?: return@mapIndexedNotNull null
-        when (command.kind) {
-            WorkCommandKind.Plan -> reviewing = true
-            WorkCommandKind.Approve -> {
-                if (command.ticket != pendingTicket) return@mapIndexedNotNull null
-                reviewing = false
-            }
-            WorkCommandKind.Keep -> {
-                if (!reviewing || (command.ticket != null && command.ticket != pendingTicket)) return@mapIndexedNotNull null
-                reviewing = false
-                if (event.isUser) lastKeep = eventIndex
-            }
-        }
-        pendingTicket = null
-        eventIndex to command
+    var replyStart = 0
+    val replyStarts = IntArray(events.size)
+    events.forEachIndexed { eventIndex, event ->
+        if (event.isUser) replyStart = eventIndex + 1
+        replyStarts[eventIndex] = replyStart
     }
     return index.byCallLocation.values.toList().asReversed().mapNotNull { execution ->
         val location = execution.callLocation ?: return@mapNotNull null
         val call = execution.call ?: return@mapNotNull null
         val args = call.args as? JsonObject ?: return@mapNotNull null
         val saved = execution.result?.result as? JsonObject ?: return@mapNotNull null
-        val id = saved.field("work_id").ifBlank { return@mapNotNull null }
-        val revision = (saved["revision"] as? JsonPrimitive)?.intOrNull ?: return@mapNotNull null
+        if (saved["error"]?.let { it != JsonNull } == true) return@mapNotNull null
         if (call.name == "update_todos") {
-            if ((execution.resultLocation ?: location).eventIndex < lastKeep) return@mapNotNull null
-            val todos = (args["todos"] as? JsonArray)?.filterIsInstance<JsonObject>() ?: return@mapNotNull null
+            if (!isSuccessfulTodosExecution(execution)) return@mapNotNull null
+            val todos = (args["todos"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().map {
+                val reason = (it["reason"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                WorkTodoItem(it.field("id"), it.field("content"), it.field("status"), reason)
+            }
+            if (todos.isEmpty()) return@mapNotNull null
+            val revision = (saved["revision"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+            val savedId = (saved["work_id"] as? JsonPrimitive)?.takeIf { it.isString && revision != null }
+                ?.content?.takeIf { it.isNotBlank() }
+            val id = savedId ?: "reply-${replyStarts.getOrElse(location.eventIndex) { 0 }}"
             if (!seen.add("$id:todos")) return@mapNotNull null
-            val done = todos.count { it.field("status") == "completed" }
-            val current = todos.firstOrNull { it.field("status") == "in_progress" }
-                ?: todos.firstOrNull { it.field("status") == "blocked" }
-            val active = when (current?.field("status")) {
-                "blocked" -> "阻塞 · ${current.field("content")}"
-                else -> current?.field("content").orEmpty()
+            val done = todos.count { it.status == "completed" }
+            val total = todos.size
+            val blocked = todos.firstOrNull { it.status == "blocked" }
+            val state = when {
+                todos.all { it.status == "completed" || it.status == "cancelled" } -> WorkTodoState.Finished
+                blocked != null -> WorkTodoState.Blocked
+                else -> WorkTodoState.Active
             }
-            val heading = "任务清单 $done/${todos.size}" + if (active.isBlank()) "" else " · $active"
-            val body = todos.joinToString("\n\n") {
-                val mark = when (it.field("status")) {
-                    "completed" -> "✓"
-                    "in_progress" -> "◉"
-                    "blocked" -> "阻塞"
-                    "cancelled" -> "取消"
-                    else -> "○"
+            val progress = "任务清单 $done/$total"
+            val heading = when {
+                state == WorkTodoState.Finished -> if (done == total) "✓ $done 项已完成"
+                    else "已结束 · $done 完成 · ${total - done} 取消"
+                blocked != null -> {
+                    val content = blocked.content.trim()
+                    val reason = blocked.reason.trim()
+                    buildString {
+                        append("$progress · 阻塞")
+                        if (content.isNotEmpty()) append(" · $content")
+                        if (reason.isNotEmpty()) append("：$reason")
+                    }
                 }
-                val reason = it.field("reason")
-                "$mark  ${it.field("content")}" + if (reason.isBlank()) "" else " · $reason"
+                else -> {
+                    val current = todos.firstOrNull { it.status == "in_progress" }
+                        ?: todos.firstOrNull { it.status == "pending" }
+                    val content = current?.content.orEmpty().trim()
+                    if (content.isEmpty()) progress else "$progress · $content"
+                }
             }
-            return@mapNotNull WorkCard("$id:todos:$revision", location, "todos", heading, heading, revision, body, WorkStatus.Current,
-                active = todos.any { it.field("status") != "completed" && it.field("status") != "cancelled" },
+            val version = if (savedId != null) "$revision" else "${location.eventIndex}:${location.partIndex}"
+            return@mapNotNull WorkCard(
+                key = "$id:todos:$version",
+                location = location,
+                kind = "todos",
+                title = heading,
+                heading = heading,
+                revision = revision ?: 0,
+                markdown = "",
+                status = WorkStatus.Current,
                 workId = id,
+                todos = todos,
+                todoState = state,
             )
         }
         if (call.name != "write_artifact") return@mapNotNull null
-        val kind = args.field("type")
+        val revision = (saved["revision"] as? JsonPrimitive)?.intOrNull ?: return@mapNotNull null
+        val kind = saved.field("type").trim().ifBlank { args.field("type").trim() }.ifBlank { "implementation_plan" }
         val label = when (kind) {
             "walkthrough" -> "完工说明"
             "implementation_plan" -> "实施方案"
             else -> return@mapNotNull null
         }
         val title = args.field("title")
-        val ticket = parseWorkCommand(saved.field("approval"))
-            ?.takeIf { kind == "implementation_plan" && it.kind == WorkCommandKind.Approve && it.body.isEmpty() }
-            ?.ticket
         val artifactId = saved.field("artifact_id")
+        val id = artifactId.ifBlank { saved.field("work_id") }.ifBlank { call.callId.orEmpty().ifBlank { "${location.eventIndex}:${location.partIndex}" } }
         val latest = seen.add(artifactId.ifBlank { kind })
-        val close = if (latest && ticket != null) commands.firstOrNull { (eventIndex, command) ->
-            eventIndex > (execution.resultLocation ?: location).eventIndex &&
-                (command.kind == WorkCommandKind.Plan || command.ticket == ticket ||
-                    (command.kind == WorkCommandKind.Keep && command.ticket == null))
-        }?.second else null
-        val status = when {
-            !latest -> WorkStatus.Historical
-            artifactId.isNotBlank() && ticket != null && events.drop((execution.resultLocation ?: location).eventIndex + 1).any {
-                it.isUser && parseWorkCommand(it.text)?.let { cmd -> cmd.kind == WorkCommandKind.Approve && cmd.ticket == ticket } == true
-            } -> WorkStatus.Approved
-            close?.kind == WorkCommandKind.Plan -> WorkStatus.Historical
-            close?.kind == WorkCommandKind.Approve -> WorkStatus.Approved
-            close?.kind == WorkCommandKind.Keep -> WorkStatus.Kept
-            ticket != null -> WorkStatus.Pending
-            else -> WorkStatus.Current
-        }
-        WorkCard("$id:$kind:$revision", location, kind, title, "$label · $title", revision, args.field("content"), status, ticket, artifactId, saved.field("file_path"), saved.field("file_unavailable") == "true", saved.field("source"), args.field("summary"), workId = id)
+        val status = if (latest) WorkStatus.Current else WorkStatus.Historical
+        WorkCard(
+            key = "$id:$kind:$revision",
+            location = location,
+            kind = kind,
+            title = title,
+            heading = "$label · $title",
+            revision = revision,
+            markdown = args.field("content"),
+            status = status,
+            artifactId = artifactId,
+            path = saved.field("file_path"),
+            unavailable = saved.field("file_unavailable") == "true",
+            source = saved.field("source"),
+            summary = args.field("summary"),
+            workId = id,
+        )
     }
 }
 
@@ -198,24 +209,81 @@ internal fun WorkBadge(label: String, emphasized: Boolean = false) {
 }
 
 @Composable
-internal fun WorkDocument(card: WorkCard, onOpen: () -> Unit) {
+internal fun WorkDocument(card: WorkCard, expanded: Boolean, onOpen: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val background = colors.surfaceVariant.copy(alpha = 0.55f)
+    if (card.kind == "todos") {
+        val warning = if (colors.surface.luminance() < 0.5f) Color(0xFFF59E0B) else Color(0xFFB45309)
+        val headingColor = when (card.todoState) {
+            WorkTodoState.Active -> colors.onSurface
+            WorkTodoState.Blocked -> warning
+            WorkTodoState.Finished -> colors.onSurfaceVariant
+        }
+        Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = background) {
+            Column {
+                Row(
+                    Modifier.fillMaxWidth()
+                        .testTag("agent.todos.${card.workId}")
+                        .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+                        .clickable(role = Role.Button, onClick = onOpen)
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(card.heading, Modifier.weight(1f), color = headingColor, style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Icon(
+                        imageVector = if (expanded) Icons.Default.KeyboardArrowDown else Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = headingColor,
+                    )
+                }
+                AnimatedVisibility(visible = expanded) {
+                    Column {
+                        HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.5f))
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            card.todos.forEach { todo ->
+                                val (mark, color) = when (todo.status) {
+                                    "in_progress" -> "◉" to colors.primary
+                                    "blocked" -> "阻塞" to warning
+                                    "completed" -> "✓" to colors.onSurfaceVariant
+                                    "cancelled" -> "取消" to colors.onSurfaceVariant
+                                    else -> "○" to colors.onSurface
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Box(Modifier.width(34.dp), contentAlignment = Alignment.Center) {
+                                        Text(mark, color = color, style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                    Column(Modifier.weight(1f)) {
+                                        Text(todo.content, color = color, style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (todo.status == "in_progress") FontWeight.SemiBold else null)
+                                        if (todo.reason.isNotBlank()) {
+                                            Text(todo.reason, color = color, style = MaterialTheme.typography.bodySmall)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     Surface(
         onClick = onOpen,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        color = background,
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(card.heading, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Text("  ›", style = MaterialTheme.typography.titleLarge)
             }
-            if (card.kind != "todos") {
-                if (card.summary.isNotBlank()) Text(card.summary, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodyMedium)
-                WorkBadge("v${card.revision} · ${card.status.label}", card.status == WorkStatus.Pending)
-            }
+            if (card.summary.isNotBlank()) Text(card.summary, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium)
+            WorkBadge("v${card.revision} · ${card.status.label}", card.status == WorkStatus.Current)
         }
     }
 }
@@ -223,11 +291,10 @@ internal fun WorkDocument(card: WorkCard, onOpen: () -> Unit) {
 @Composable
 internal fun WorkReader(
     card: WorkCard,
-    canReview: Boolean,
     enabled: Boolean,
     draft: String,
     close: () -> Unit,
-    approve: () -> Unit,
+    execute: () -> Unit,
     revise: () -> Unit,
     body: @Composable () -> Unit,
 ) {
@@ -241,8 +308,8 @@ internal fun WorkReader(
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth().height(height)) {
             Column(Modifier.safeDrawingPadding()) {
-                Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                    Text(if (card.kind == "todos") "任务清单" else "v${card.revision} · ${card.status.label}",
+                Row(Modifier.fillMaxWidth().padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("v${card.revision} · ${card.status.label}",
                         Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = close) { Text("关闭") }
                 }
@@ -252,7 +319,7 @@ internal fun WorkReader(
                     Text(card.heading, style = MaterialTheme.typography.titleLarge)
                     if (card.source.isNotBlank()) WorkBadge("已导入")
                     if (card.unavailable) Text("文件不可用")
-                    if (card.kind == "todos") Text(card.markdown) else body()
+                    body()
                     if (card.path.isNotBlank()) {
                         val context = androidx.compose.ui.platform.LocalContext.current
                         TextButton(onClick = {
@@ -262,16 +329,14 @@ internal fun WorkReader(
                         }) { Text("复制服务端路径") }
                     }
                 }
-                if (canReview) {
+                if (card.kind == "implementation_plan") {
                     HorizontalDivider()
                     if (draft.isNotBlank()) Text("执行附注：$draft", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                         style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
                         TextButton(onClick = revise) { Text("提出修改") }
-                        Button(enabled = enabled, onClick = approve) { Text(if (draft.isBlank()) "批准并执行" else "附注并批准") }
+                        Button(enabled = enabled, onClick = execute) { Text(if (draft.isBlank()) "按此方案执行" else "附注并执行") }
                     }
-                } else if (card.kind == "implementation_plan" && card.artifactId.isNotBlank() && !card.unavailable) {
-                    TextButton(onClick = revise, modifier = Modifier.fillMaxWidth()) { Text("基于此版修订") }
                 }
             }
         }

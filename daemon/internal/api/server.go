@@ -37,6 +37,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
+	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -604,7 +605,6 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /api/browser/tasks", server.browserTask)
 	mux.HandleFunc("GET /api/chat/control-runs", server.controlRuns)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/artifacts/restore", server.restoreArtifact)
-	mux.HandleFunc("PATCH /api/chat/sessions/{sessionID}/work-mode", server.changeWorkMode)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/rollback", server.rollbackSession)
 	mux.HandleFunc("GET /api/chat/image_proxy", server.proxyImage)
 	mux.HandleFunc("GET /api/chat/feishu/status", server.getFeishuStatus)
@@ -1488,6 +1488,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		SessionID string     `json:"sessionId"`
 		ProjectID string     `json:"projectId"`
 		Message   string     `json:"message"`
+		Mode      string     `json:"mode,omitempty"`
 		Model     string     `json:"model,omitempty"`
 		ChatModel *ChatModel `json:"chatModel,omitempty"`
 		Images    []struct {
@@ -1507,6 +1508,12 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		return
 	}
 	message := strings.TrimSpace(input.Message)
+	mode := strings.TrimSpace(input.Mode)
+	if mode != "" && mode != "auto" && mode != "plan" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "无效工作模式")
+		return
+	}
+	planMode := mode == "plan" || work.IsPlanMessage(message)
 	if (message == "" && len(input.Images) == 0 && len(input.Files) == 0) || len(message) > maxMessageBytes ||
 		len(input.Images) > maxImagesPerTurn || len(input.Files) > maxFilesPerTurn || len(input.Images)+len(input.Files) > maxAttachmentsTurn {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "消息不能为空且不能超过 64 KiB")
@@ -1574,38 +1581,6 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 		existingSession = stored
-	}
-	if fields := strings.Fields(message); len(fields) > 0 && fields[0] == "/keep" {
-		if isNew || len(fields) > 2 || len(input.Images)+len(input.Files) > 0 {
-			writeError(w, 400, "invalid_work_command", "无效的退出请求")
-			return
-		}
-		ticket := ""
-		if len(fields) == 2 {
-			ticket = fields[1]
-		}
-		delta, err := s.workFiles(request.Context(), userID).ChangeMode(existingSession, "auto", ticket)
-		if err != nil {
-			writeError(w, 409, "invalid_work_command", err.Error())
-			return
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			writeError(w, 500, "stream_error", "无法发送事件")
-			return
-		}
-		view, err := s.persistMode(request.Context(), existingSession, "auto", delta)
-		if err != nil {
-			s.internalError(w, "exit plan", err)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		stream := &sseStreamWriter{w: w, flusher: flusher, timeout: s.cfg.SSEWriteTimeout}
-		defer stream.close()
-		_ = stream.writeEvent("session", map[string]any{"sessionId": sessionID})
-		_ = stream.writeEvent("event", view)
-		_ = stream.writeFinalEvent("done", map[string]any{"sessionId": sessionID, "status": "completed"})
-		return
 	}
 	projectID := strings.TrimSpace(input.ProjectID)
 	roots := []string{s.cfg.WorkspaceDir}
@@ -1807,11 +1782,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	if existingSession != nil {
 		title = sessionSummary(existingSession).Title
 	}
-	runContext, workDelta, workErr := s.workFiles(request.Context(), userID).Begin(runContext, existingSession, message)
-	if workErr != nil {
-		writeError(w, 400, "invalid_work_command", workErr.Error())
-		return
-	}
+	runContext = s.workFiles(request.Context(), userID).Begin(runContext, existingSession, planMode)
 	initialState := map[string]any{
 		sessionTitleKey: title, sessionModelKey: selectedModel,
 		workspace.ProjectKey: projectID, workspace.RootsKey: roots,
@@ -1878,11 +1849,15 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	llm := modelRuntime.MainLLM
 	projection := s.projector()
 	var rejection adkbridge.SwitchRejection
-	if len(workDelta) > 0 {
-		options = append(options, runner.WithStateDelta(workDelta))
+	var turnDelta map[string]any
+	if planMode {
+		turnDelta = map[string]any{work.TurnModeKey: "plan"}
+	}
+	if len(turnDelta) > 0 {
+		options = append(options, runner.WithStateDelta(turnDelta))
 	}
 	if isNew && !precreated {
-		maps.Copy(initialState, workDelta)
+		maps.Copy(initialState, turnDelta)
 		options = append(options, runner.WithStateDelta(initialState))
 	}
 	if llm != nil && llm.ContextEstimator != nil {
@@ -1897,7 +1872,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		budget := adkbridge.TurnBudget{Limits: catalog.limitsFor(modelRuntime, target), PreviousModel: old, PreviousLimits: catalog.limitsFor(modelRuntime, old), Rejection: &rejection}
 		if !isNew && (choice != previous || last != target) {
 			delta := choice.stateDelta()
-			maps.Copy(delta, workDelta)
+			maps.Copy(delta, turnDelta)
 			delta[sessionModelKey] = selectedModel
 			delta["lastChatModel"] = target
 			if budget.Limits.HasInputBudget() && old != target {
@@ -1910,6 +1885,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 						return err
 					}
 					view := projection.project(ev)
+					projectWork(s.workFiles(request.Context(), userID), ev, &view)
 					s.runs.appendEvent(userID, sessionID, view)
 					if !stream.isGone() {
 						_ = stream.writeEvent("event", view)
@@ -1923,7 +1899,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		runContext = llm.WithTurnBudget(runContext, budget)
 	} else if !isNew && choice != previous {
 		delta := choice.stateDelta()
-		maps.Copy(delta, workDelta)
+		maps.Copy(delta, turnDelta)
 		options = append(options, runner.WithStateDelta(delta))
 	}
 	content := genai.NewContentFromText(message, genai.RoleUser)

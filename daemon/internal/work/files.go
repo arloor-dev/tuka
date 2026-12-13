@@ -31,7 +31,6 @@ func NewFiles(dataDir, app, user string, allowPath bool) Files {
 
 type version struct {
 	ID       string    `json:"artifact_id"`
-	WorkID   string    `json:"work_id"`
 	Revision int       `json:"revision"`
 	Type     string    `json:"type"`
 	Title    string    `json:"title"`
@@ -46,6 +45,7 @@ type version struct {
 var unavailable = errors.New("Artifact 文件不可用，请核对目标和版本")
 
 func digest(b []byte) string { return fmt.Sprintf("%x", sha256.Sum256(b)) }
+
 func (f Files) open(id string, create bool) (*os.Root, error) {
 	if f.root == "" || !filepath.IsAbs(f.root) || uuid.Validate(id) != nil || len(id) != 36 {
 		return nil, unavailable
@@ -91,7 +91,8 @@ func publish(root *os.Root, name string, b []byte) error {
 	}
 	return root.Link(tmp, name)
 }
-func (f Files) stage(workID, id string, rev int, doc Document) (version, error) {
+
+func (f Files) stage(id string, rev int, doc Document) (version, error) {
 	if id == "" {
 		id = uuid.NewString()
 	}
@@ -100,15 +101,27 @@ func (f Files) stage(workID, id string, rev int, doc Document) (version, error) 
 		return version{}, err
 	}
 	defer root.Close()
-	return stageBody(root, workID, id, rev, doc, uuid.NewString(), time.Now().UTC())
+	return stageBody(root, id, rev, doc, uuid.NewString(), time.Now().UTC())
 }
-func stageBody(root *os.Root, workID, id string, rev int, doc Document, key string, created time.Time) (version, error) {
+
+func stageBody(root *os.Root, id string, rev int, doc Document, key string, created time.Time) (version, error) {
 	header := "# " + doc.Title + "\n\n"
 	if strings.TrimSpace(strings.SplitN(doc.Content, "\n", 2)[0]) == "# "+doc.Title {
 		header = ""
 	}
 	body := []byte(header + doc.Content)
-	v := version{ID: id, WorkID: workID, Revision: rev, Type: doc.Type, Title: doc.Title, Summary: doc.Summary, Source: doc.Source, Created: created, Header: len(header), Hash: digest(body), File: fmt.Sprintf("%s-v%04d-%s.md", doc.Type, rev, key)}
+	v := version{
+		ID:       id,
+		Revision: rev,
+		Type:     doc.Type,
+		Title:    doc.Title,
+		Summary:  doc.Summary,
+		Source:   doc.Source,
+		Created:  created,
+		Header:   len(header),
+		Hash:     digest(body),
+		File:     fmt.Sprintf("%s-v%04d-%s.md", doc.Type, rev, key),
+	}
 	if _, err := root.Lstat(v.File + ".json"); err == nil {
 		return v, nil
 	}
@@ -121,6 +134,7 @@ func stageBody(root *os.Root, workID, id string, rev int, doc Document, key stri
 	}
 	return v, err
 }
+
 func readFile(root *os.Root, name string, limit int64) ([]byte, error) {
 	if filepath.Base(name) != name || strings.ContainsAny(name, `/\:`) {
 		return nil, unavailable
@@ -145,7 +159,7 @@ func readFile(root *os.Root, name string, limit int64) ([]byte, error) {
 	return b, nil
 }
 
-// A sidecar is a publication marker, written only for a persisted event. It contains no approval.
+// A sidecar is a publication marker, written only for a persisted event.
 func (f Files) commit(v version) error {
 	root, err := f.open(v.ID, false)
 	if err != nil {
@@ -168,6 +182,7 @@ func (f Files) commit(v version) error {
 	}
 	return publish(root, v.File+".json", meta)
 }
+
 func (f Files) resolve(path string) (version, error) {
 	if !f.allowPath || !filepath.IsAbs(path) || path != filepath.Clean(path) || filepath.Dir(filepath.Dir(path)) != f.root || !strings.HasSuffix(path, ".md") {
 		return version{}, unavailable
@@ -185,7 +200,8 @@ func (f Files) resolve(path string) (version, error) {
 	}
 	return v, nil
 }
-func (f Files) read(v version, reference bool) (ReadResult, error) {
+
+func (f Files) read(v version) (ReadResult, error) {
 	root, err := f.open(v.ID, false)
 	if err != nil {
 		return ReadResult{}, err
@@ -196,14 +212,19 @@ func (f Files) read(v version, reference bool) (ReadResult, error) {
 		return ReadResult{}, err
 	}
 	changed := digest(b) != v.Hash
-	if changed && !reference {
-		return ReadResult{}, errors.New("Artifact 文件已修改，不能按原版本批准，请重新审阅")
-	}
 	if !changed {
 		if v.Header < 0 || v.Header > len(b) {
 			return ReadResult{}, unavailable
 		}
 		b = b[v.Header:]
 	}
-	return ReadResult{ID: v.ID, WorkID: v.WorkID, Type: v.Type, Revision: v.Revision, Title: v.Title, Summary: v.Summary, Content: string(b), Modified: changed}, nil
+	return ReadResult{
+		ID:       v.ID,
+		Type:     v.Type,
+		Revision: v.Revision,
+		Title:    v.Title,
+		Summary:  v.Summary,
+		Content:  string(b),
+		Modified: changed,
+	}, nil
 }

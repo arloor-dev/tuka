@@ -1902,7 +1902,7 @@ pub fn render_models_panel<T: 'static>(
             render_section_card_with_header(
                 "models.cache-safe-fork-compaction",
                 "同上下文全量压缩（Cache-Safe Fork）",
-                "默认采用传统压缩，将对话转录为文本后独立生成摘要，前台默认保留最近 10 条事件，闲时最多保留 4 条。实验性模式复用主请求前缀与工具声明以提高 Prompt Cache 命中率，默认全量重写，尾留 0 条。",
+                "默认启用实验性模式，复用主请求前缀与工具声明以提高 Prompt Cache 命中率，默认全量重写，尾留 0 条。关闭后回退到传统压缩（将对话转录为文本后独立生成摘要，前台默认保留最近 10 条事件，闲时最多保留 4 条）。",
                 None,
                 Some(render_config_badge(
                     cache_safe_fork_compaction_enabled,

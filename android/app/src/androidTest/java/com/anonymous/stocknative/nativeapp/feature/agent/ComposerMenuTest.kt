@@ -1,10 +1,13 @@
 package com.anonymous.stocknative.nativeapp.feature.agent
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
 import com.anonymous.stocknative.nativeapp.ui.StockNativeTheme
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
@@ -18,14 +21,16 @@ class ComposerMenuTest {
     private val input get() = rule.onNodeWithTag("agent.input")
     private var picked = ""
 
-    private fun show(state: AgentUiState) {
+    private fun show(state: AgentUiState) = show { state }
+
+    private fun show(state: () -> AgentUiState) {
         rule.setContent {
             StockNativeTheme {
                 AgentChatContent(
-                    uiState = state, authenticating = false, onLogin = { _, _ -> },
+                    uiState = state(), authenticating = false, onLogin = { _, _ -> },
                     onOpenDrawer = {}, onOpenTargetManager = {}, onRetryConnection = {},
-                    onNewChat = {}, onConsumePendingPrompt = {}, onSend = { error("unexpected send") },
-                    onStop = {}, onExitPlan = { _, done -> done(Result.success(Unit)) },
+                    onNewChat = {}, onConsumePendingPrompt = {}, onSend = { _, _ -> error("unexpected send") },
+                    onStop = {},
                     onRollback = { _, _ -> }, onDismissError = {}, onSelectModel = {}, onSelectProject = {},
                     onAttachImage = { picked = "image" }, onPasteImages = {},
                     onAttachFile = { picked = "file" }, onAttachCamera = { picked = "camera" },
@@ -51,7 +56,7 @@ class ComposerMenuTest {
         plus.performClick()
         plan.assertIsNotSelected().performClick()
         rule.waitForIdle()
-        input.assertIsFocused().assertTextContains("/plan 草稿")
+        input.assertIsFocused().assertTextContains("草稿")
         input.performTextInput("续")
         plus.performClick()
         plan.assertIsSelected().performClick()
@@ -66,12 +71,86 @@ class ComposerMenuTest {
         plan.assertIsEnabled().performClick()
         rule.waitForIdle()
         input.performTextInput("需求")
-        input.assertTextContains("/plan 需求")
+        input.assertTextContains("需求")
     }
 
-    @Test fun pendingPlanOpensOnlyFromInlineCard() {
+    @Test fun todosToggleInsideConversation() {
         val events = listOf(
-            AgentEvent(author = "user", parts = listOf(AgentPart(type = "text", text = "/plan 测试"))),
+            AgentEvent(author = "user", parts = listOf(AgentPart(type = "text", text = "验证清单"))),
+            todoUpdate(1, WorkTodoItem("a", "验证新步骤", "pending", "")),
+        )
+        show(AgentUiState(activeSessionId = "test", events = events))
+        val card = rule.onNodeWithTag("agent.todos.work")
+        val detail = rule.onNodeWithText("验证新步骤")
+        detail.assertDoesNotExist()
+        card.assertIsDisplayed().performClick()
+        detail.assertIsDisplayed().performTouchInput { click() }
+        card.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开"))
+        detail.assertIsDisplayed()
+        rule.onNode(isDialog()).assertDoesNotExist()
+        input.assertIsDisplayed()
+        card.performClick()
+        card.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起"))
+        detail.assertDoesNotExist()
+    }
+
+    @Test fun todoUpdatesKeepDetailsOpenAndHideSuccessfulActivity() {
+        val completed = WorkTodoItem("a", "准备输入", "completed", "")
+        val active = WorkTodoItem("b", "运行验证", "in_progress", "")
+        val blocked = WorkTodoItem("c", "构建产物", "blocked", "缺少输入文件")
+        val first = todoUpdate(1, completed, active, blocked, workId = null)
+        val state = mutableStateOf(AgentUiState(activeSessionId = "test", events = listOf(first)))
+        show { state.value }
+
+        val card = rule.onNodeWithTag("agent.todos.reply-0")
+        card.assertTextContains("任务清单 1/3 · 阻塞 · 构建产物：缺少输入文件").performClick()
+        rule.onNodeWithText("构建产物").assertIsDisplayed()
+        rule.onNodeWithText("缺少输入文件").assertIsDisplayed()
+
+        val finished = todoUpdate(2, completed, active.copy(status = "completed"),
+            blocked.copy(status = "cancelled", reason = "本轮跳过"), workId = null)
+        val checkpoint = AgentEvent(id = "checkpoint", invocationId = "turn",
+            parts = listOf(AgentPart(type = "text", text = "继续验证")))
+        rule.runOnIdle {
+            state.value = state.value.copy(events = listOf(first, checkpoint, finished))
+        }
+        card.assertTextContains("已结束 · 2 完成 · 1 取消")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开"))
+        rule.onNodeWithText("取消").assertIsDisplayed()
+        rule.onNodeWithText("本轮跳过").assertIsDisplayed()
+        rule.onNodeWithText("更新任务清单", substring = true).assertDoesNotExist()
+        rule.onNodeWithContentDescription("展开执行过程").assertDoesNotExist()
+    }
+
+    private fun todoUpdate(revision: Int, vararg todos: WorkTodoItem, workId: String? = "work"): AgentEvent {
+        val callId = "todo-$revision"
+        return AgentEvent(id = callId, invocationId = "turn", parts = listOf(
+            AgentPart(type = "tool_call", name = "update_todos", callId = callId, args = buildJsonObject {
+                put("todos", JsonArray(todos.map { todo ->
+                    buildJsonObject {
+                        put("id", todo.id)
+                        put("content", todo.content)
+                        put("status", todo.status)
+                        put("reason", todo.reason)
+                    }
+                }))
+            }),
+            AgentPart(type = "tool_result", name = "update_todos", callId = callId, result = buildJsonObject {
+                if (workId != null) {
+                    put("work_id", workId)
+                    put("revision", revision)
+                } else {
+                    put("count", todos.size)
+                    put("completed", todos.count { it.status == "completed" })
+                    put("active", todos.any { it.status != "completed" && it.status != "cancelled" })
+                }
+            }),
+        ))
+    }
+
+    @Test fun planCardOpensAndAllowsReviseOrExecute() {
+        val events = listOf(
+            AgentEvent(author = "user", parts = listOf(AgentPart(type = "text", text = "设计方案"))),
             AgentEvent(invocationId = "turn", parts = listOf(
                 AgentPart(type = "tool_call", name = "write_artifact", callId = "1", args = buildJsonObject {
                     put("type", "implementation_plan")
@@ -79,16 +158,15 @@ class ComposerMenuTest {
                     put("content", "正文")
                 }),
                 AgentPart(type = "tool_result", name = "write_artifact", callId = "1", result = buildJsonObject {
-                    put("work_id", "work")
+                    put("artifact_id", "doc-1")
                     put("revision", 1)
-                    put("approval", "/approve 12345678-1234-1234-1234-123456789012")
                 }),
             )),
         )
         show(AgentUiState(activeSessionId = "test", events = events))
         rule.onNodeWithText("审阅 v1", substring = true).assertDoesNotExist()
         rule.onNodeWithText("实施方案 · 测试方案").performClick()
-        rule.onNodeWithText("批准并执行").assertIsEnabled()
+        rule.onNodeWithText("按此方案执行").assertIsEnabled()
         rule.onNodeWithText("提出修改").performClick()
         rule.waitForIdle()
         input.assertIsFocused()

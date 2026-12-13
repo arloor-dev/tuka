@@ -1,41 +1,35 @@
 package api
 
 import (
-	"google.golang.org/adk/v2/session"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"google.golang.org/adk/v2/session"
 )
 
-func TestWorkModeWithoutModel(t *testing.T) {
+func TestRunSSEModeValidationAndRemovedWorkModeRoute(t *testing.T) {
 	svc := session.InMemoryService()
 	server, _ := testServer(t, func(cfg *Config) { cfg.Sessions = svc })
 	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "task"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"plan", "auto", "plan"} {
-		req := httptest.NewRequest("PATCH", "/api/chat/sessions/task/work-mode", strings.NewReader(`{"mode":"`+mode+`"}`))
-		setTestIdentity(req, "owner")
-		rec := httptest.NewRecorder()
-		server.ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"status":"`+mode+`"`) {
-			t.Fatal(rec.Code, rec.Body.String())
-		}
-	}
-	req := httptest.NewRequest("POST", "/api/chat/run_sse", strings.NewReader(`{"sessionId":"task","message":"/keep"}`))
+
+	// PATCH /work-mode endpoint is removed.
+	req := httptest.NewRequest("PATCH", "/api/chat/sessions/task/work-mode", strings.NewReader(`{"mode":"plan"}`))
 	setTestIdentity(req, "owner")
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"status":"auto"`) {
-		t.Fatal(rec.Code, rec.Body.String())
+	if rec.Code != 404 && rec.Code != 405 {
+		t.Fatalf("expected removed work-mode route to return 404/405, got %d %s", rec.Code, rec.Body.String())
 	}
-	result, err := svc.Get(t.Context(), &session.GetRequest{AppName: "tuke", UserID: "owner", SessionID: "task"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for ev := range result.Session.Events().All() {
-		if ev.Author != "system" || ev.Content != nil {
-			t.Fatal("unexpected model/user turn")
-		}
+
+	// Invalid mode on run_sse is rejected with 400.
+	req = httptest.NewRequest("POST", "/api/chat/run_sse", strings.NewReader(`{"sessionId":"task","message":"hello","mode":"bogus"}`))
+	setTestIdentity(req, "owner")
+	rec = httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 for invalid mode, got %d %s", rec.Code, rec.Body.String())
 	}
 }

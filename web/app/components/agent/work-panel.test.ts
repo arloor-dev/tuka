@@ -4,15 +4,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AgentConversationTimeline, buildToolExecutionIndex, type AgentEvent } from "./agent-view";
 import { ComposerMenu } from "./ComposerMenu";
-import { approvalCommand, parseWorkCommand, workCards } from "./work-panel";
+import { isSuccessfulTodosExecution, parseWorkCommand, WorkDocument, workCards } from "./work-panel";
 
-const ticket = "12345678-1234-1234-1234-123456789012";
-
-test("work history keeps plan revisions and only the last successful list per task", () => {
+test("work history keeps plan revisions and only the last successful list per reply/work", () => {
   const events: AgentEvent[] = [];
   function add(
     name: string,
-    work_id: string,
+    artifact_id: string,
     revision: number,
     failed = false,
   ) {
@@ -42,101 +40,126 @@ test("work history keeps plan revisions and only the last successful list per ta
           callId,
           result: failed
             ? { error: "failed" }
-            : {
-                work_id,
-                file_path: `/测试 files/v${revision}.md`,
-                revision,
-                approval: name === "write_artifact" ? approvalCommand(ticket, "") : "",
-              },
+            : name === "write_artifact"
+              ? {
+                  artifact_id,
+                  file_path: `/测试 files/v${revision}.md`,
+                  revision,
+                }
+              : { count: 1, completed: 1, active: false },
         },
       ],
     });
   }
-  add("update_todos", "a", 1);
-  add("write_artifact", "b", 1);
-  add("write_artifact", "b", 2);
-  add("update_todos", "b", 1);
-  add("update_todos", "b", 2);
-  add("update_todos", "b", 3, true);
-  const cards = workCards(buildToolExecutionIndex(events), events);
-  assert.deepEqual(
-    cards.map((c) => c.key),
-    [
-      "b:todos:2",
-      "b:implementation_plan:2",
-      "b:implementation_plan:1",
-      "a:todos:1",
-    ],
-  );
-  assert.equal(cards[1].approval, approvalCommand(ticket, ""));
-  assert.equal(cards[2].latest, false);
-  assert.deepEqual(cards.slice(1, 3).map(c => c.path), ["/测试 files/v2.md", "/测试 files/v1.md"]);
-  assert.equal(cards[1].status, "pending");
+  add("write_artifact", "doc-b", 1);
+  add("write_artifact", "doc-b", 2);
+  add("update_todos", "", 1);
+  add("update_todos", "", 2);
+  add("update_todos", "", 3, true);
+  const index = buildToolExecutionIndex(events);
+  const cards = workCards(index, events);
+  assert.deepEqual([...index.byCallLocation.values()].map(isSuccessfulTodosExecution), [
+    false, false, true, true, false,
+  ]);
+  assert.equal(cards.length, 3);
+  assert.equal(cards[0].kind, "todos");
+  assert.equal(cards[1].key, "doc-b:implementation_plan:2");
+  assert.equal(cards[2].key, "doc-b:implementation_plan:1");
+  assert.equal(cards[1].status, "current");
   assert.equal(cards[2].status, "history");
+  assert.deepEqual(cards.slice(1, 3).map(c => c.path), ["/测试 files/v2.md", "/测试 files/v1.md"]);
+
   const html = renderToStaticMarkup(createElement(AgentConversationTimeline, {
-    events, toolExecutions: buildToolExecutionIndex(events), lastUserIndex: -1,
+    events, toolExecutions: index, lastUserIndex: -1,
     onImageOpen: () => {},
   }));
   assert.match(html, /agent-work-document/);
-  assert.match(html, /待审阅/);
+  assert.equal(html.match(/class="agent-todo-card"/g)?.length, 1);
+  assert.match(html, /agent-todo-card" data-state="finished"><button[^>]*aria-expanded="false"/);
+  assert.match(html, /当前版本/);
   assert.match(html, /历史版本/);
-  assert.doesNotMatch(html, /<h1|批准并执行|服务端路径|与上一版对照/);
-  assert.match(html, /任务清单 1\/1/);
-  assert.equal(cards[0].active, false);
-  const exited: AgentEvent[] = [...events, {
-    id: "mode", author: "system", partial: false, parts: [{ type: "work_mode", status: "auto" }],
-  }];
-  const afterExit = workCards(buildToolExecutionIndex(exited), exited);
-  assert.equal(afterExit[1].status, "kept");
-  assert.equal(afterExit[1].approval, "");
-  assert.doesNotMatch(html, /write_artifact|12345678-1234-1234-1234-123456789012/);
-  function replayCommand(text: string) {
-    const withCommand: AgentEvent[] = [...events, {
-      id: "7", author: "user", partial: false, parts: [{ type: "text", text }],
-    }];
-    return workCards(buildToolExecutionIndex(withCommand), withCommand);
-  }
-  const afterCommand = (text: string) => replayCommand(text).find((card) => card.kind === "implementation_plan")!;
-  for (const command of ["/keep", `/keep ${ticket}`]) {
-    const kept = replayCommand(command);
-    assert.equal(kept.some((card) => card.kind === "todos"), false);
-    assert.equal(kept[0].status, "kept");
-    assert.equal(kept[0].content, "# 正文");
-  }
-  const staleKeep = replayCommand("/keep aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
-  assert.equal(staleKeep[0].kind, "todos");
-  assert.equal(staleKeep[1].status, "pending");
-  assert.equal(afterCommand(approvalCommand(ticket, "执行附注")).status, "approved");
-  assert.equal(afterCommand(`/keep ${ticket}`).status, "kept");
-  assert.equal(afterCommand("/keep").approval, "");
-  assert.equal(afterCommand("/plan 新需求").status, "history");
-  assert.equal(afterCommand("/approve aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").status, "pending");
-});
+  assert.doesNotMatch(html, /<h1|按此方案执行|服务端路径|与上一版对照/);
+  assert.match(html, /✓ 1 项已完成/);
+  assert.equal((html.match(/更新任务清单/g) ?? []).length, 1);
+  assert.match(html, /class="agent-activity-title">更新任务清单 1 次<\/span>/);
 
-test("work commands hide their ticket and preserve multiline notes", () => {
-  assert.equal(approvalCommand(ticket, "  "), `/approve ${ticket}`);
-  const approved = parseWorkCommand(approvalCommand(ticket, "  附注\n第二行  "));
-  assert.equal(approved?.body, "附注\n第二行");
-  assert.equal(approved?.label, "✓ 已批准实施方案，开始执行");
-  const kept = parseWorkCommand(`/keep ${ticket}`);
-  assert.equal(kept?.body, "");
-  assert.equal(kept?.label, "已仅保留实施方案，退出计划模式");
-  assert.equal(parseWorkCommand("/keep")?.kind, "keep");
-  assert.equal(parseWorkCommand("/plan 新需求")?.body, "新需求");
-  assert.equal(parseWorkCommand("/plan")?.body, "进入 Plan 模式");
-  assert.equal(parseWorkCommand("/approve invalid"), null);
-  assert.equal(parseWorkCommand(`/keep ${ticket} extra`), null);
-  const events: AgentEvent[] = [{
-    id: "note", author: "user", partial: false,
-    parts: [{ type: "text", text: approvalCommand(ticket, "执行附注") }],
-  }];
-  const html = renderToStaticMarkup(createElement(AgentConversationTimeline, {
-    events, toolExecutions: buildToolExecutionIndex(events), lastUserIndex: 0,
+  const successfulEvents = events.slice(0, -1);
+  const successfulHtml = renderToStaticMarkup(createElement(AgentConversationTimeline, {
+    events: successfulEvents, toolExecutions: buildToolExecutionIndex(successfulEvents), lastUserIndex: -1,
     onImageOpen: () => {},
   }));
-  assert.match(html, /已批准实施方案，开始执行/);
-  assert.match(html, /执行附注/);
-  assert.ok(!html.includes(ticket));
+  assert.doesNotMatch(successfulHtml, /agent-activity-summary|更新任务清单/);
+});
+
+test("todo revisions share a stable group and show status-specific headings and SVG disclosure", () => {
+  const completed = { id: "1", status: "completed", content: "准备" };
+  const active = { id: "2", status: "in_progress", content: "验证" };
+  const blocked = { id: "3", status: "blocked", content: "构建", reason: "缺少输入" };
+  const pending = { id: "4", status: "pending", content: "发布" };
+  const cases = [
+    { todos: [completed, active, blocked], state: "blocked", heading: "任务清单 1/3 · 阻塞 · 构建：缺少输入" },
+    { todos: [completed, { ...blocked, reason: "" }], state: "blocked", heading: "任务清单 1/2 · 阻塞 · 构建" },
+    { todos: [completed, pending, active], state: "active", heading: "任务清单 1/3 · 验证" },
+    { todos: [completed, pending], state: "active", heading: "任务清单 1/2 · 发布" },
+    { todos: [{ ...active, content: " " }, pending], state: "active", heading: "任务清单 0/2" },
+    { todos: [completed], state: "finished", heading: "✓ 1 项已完成" },
+    { todos: [completed, { ...blocked, status: "cancelled" }], state: "finished", heading: "已结束 · 1 完成 · 1 取消" },
+  ];
+  const events: AgentEvent[] = [];
+  function add(todos: { status: string }[], receipt?: object) {
+    const callId = String(events.length + 1);
+    const done = todos.filter(t => t.status === "completed").length;
+    const isActive = todos.some(t => t.status !== "completed" && t.status !== "cancelled");
+    events.push({
+      id: callId, invocationId: "inv", author: "assistant", partial: false,
+      parts: [
+        { type: "tool_call", name: "update_todos", callId, args: { todos } },
+        { type: "tool_result", name: "update_todos", callId, result: receipt ?? { count: todos.length, completed: done, active: isActive } },
+      ],
+    });
+  }
+  let group: string | undefined;
+  const versions = new Set<string>();
+  for (const [index, { todos, state, heading }] of cases.entries()) {
+    add(todos);
+    const [card] = workCards(buildToolExecutionIndex(events), events);
+    group ??= card.group;
+    assert.equal(card.group, group);
+    assert.ok(!versions.has(card.key));
+    versions.add(card.key);
+    assert.equal(card.heading, heading);
+    assert.equal(card.todoState, state);
+    if (index === 0) {
+      const render = (todoExpanded: boolean) => renderToStaticMarkup(createElement(WorkDocument, {
+        card, todoExpanded, onToggleTodo() {},
+      }));
+      const closed = render(false);
+      const opened = render(true);
+      const svg = /<svg\b[^>]*aria-hidden="true"[\s\S]*?<\/svg>/;
+      assert.match(closed, svg);
+      assert.match(opened, svg);
+      assert.notEqual(closed.match(svg)?.[0], opened.match(svg)?.[0]);
+      assert.doesNotMatch(closed, /<ul>/);
+      assert.match(opened, /<span>构建<\/span><span class="agent-todo-reason">缺少输入<\/span>/);
+      assert.match(opened, /data-state="blocked"/);
+    }
+  }
+  add([]);
+  const index = buildToolExecutionIndex(events);
+  assert.equal(isSuccessfulTodosExecution([...index.byCallLocation.values()].at(-1)!), false);
+  add([active], { work_id: "legacy", revision: 1 });
+  add([completed], { work_id: "legacy", revision: 2 });
+  const legacy = workCards(buildToolExecutionIndex(events), events).filter(card => card.group === "legacy:todos");
+  assert.equal(legacy.length, 1);
+  assert.equal(legacy[0].key, "legacy:todos:2");
+  assert.equal(legacy[0].heading, "✓ 1 项已完成");
+});
+
+test("work command only parses /plan prefix", () => {
+  assert.equal(parseWorkCommand("/plan 新需求")?.body, "新需求");
+  assert.equal(parseWorkCommand("/plan")?.body, "进入 Plan 模式");
+  assert.equal(parseWorkCommand("/approve 12345678-1234-1234-1234-123456789012"), null);
+  assert.equal(parseWorkCommand("/keep"), null);
 });
 
 test("composer keeps one closed trigger, separate multi-select pickers and no plan badge", () => {

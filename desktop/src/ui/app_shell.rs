@@ -2681,14 +2681,6 @@ impl TukaApp {
                             this.refresh_sessions_if_visible(cx);
                             changed = true;
                         }
-                        "work_mode_changed" => {
-                            if evt.payload["sessionId"].as_str() == Some(this.current_vm.session_id.as_str())
-                                && let Ok(event) = serde_json::from_value(evt.payload["event"].clone())
-                            {
-                                this.current_vm.apply_event(&event);
-                                changed = true;
-                            }
-                        }
                         "session_title_updated" => {
                             if let (Some(sid), Some(title)) = (
                                 evt.payload.get("sessionId").and_then(|v| v.as_str()),
@@ -4495,8 +4487,7 @@ impl TukaApp {
     }
 
     fn submit_current_message(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.work.exiting
-            || self.session_loading
+        if self.session_loading
             || self
                 .pending_questions
                 .contains_key(&self.current_vm.session_id)
@@ -4528,6 +4519,7 @@ impl TukaApp {
             let mut request = RunSSERequest {
                 session_id: Some(sid.clone()),
                 project_id: None,
+                mode: self.work.plan_mode.then(|| "plan".to_owned()),
                 model: None,
                 chat_model: self.chat_models.queued_selection(&self.selected_model),
                 message,
@@ -4587,8 +4579,13 @@ impl TukaApp {
         if let Some(choice) = request.chat_model {
             self.chat_models.select(choice);
         }
+        let draft = self.composer_input.read(cx).value().to_string();
+        let request_is_plan = request.mode.as_deref() == Some("plan")
+            || WorkCommand::parse(&request.message).is_some();
+        let draft_is_plan = !draft.trim().is_empty()
+            && (self.work.plan_mode || WorkCommand::parse(&draft).is_some());
+        self.work.plan_mode = request_is_plan || draft_is_plan;
         if !request.message.is_empty() {
-            let draft = self.composer_input.read(cx).value().to_string();
             let text = if draft.is_empty() {
                 request.message
             } else {
@@ -4624,6 +4621,15 @@ impl TukaApp {
         let Some(request) = self.message_queue.begin(&sid, id) else {
             return;
         };
+        if request.mode.as_deref() == Some("plan") || WorkCommand::parse(&request.message).is_some() {
+            self.message_queue.retry(&sid, id);
+            self.set_banner(
+                "Plan 模式消息不能作为实时引导；此消息会在当前任务结束后发送",
+                false,
+                cx,
+            );
+            return;
+        }
         if !request.images.is_empty() || !request.files.is_empty() {
             self.message_queue.retry(&sid, id);
             self.set_banner(
@@ -4849,6 +4855,7 @@ impl TukaApp {
             },
             session_id: session_id_opt,
             message,
+            mode: self.work.plan_mode.then(|| "plan".to_owned()),
             model: model_opt,
             chat_model: self.chat_models.selection.clone(),
             images,
@@ -4900,6 +4907,10 @@ impl TukaApp {
         let request = RunSSERequest {
             project_id: None,
             session_id: Some(sid),
+            mode: turn
+                .mode
+                .clone()
+                .or_else(|| WorkCommand::parse(&turn.user_text).map(|_| "plan".to_owned())),
             model: None,
             chat_model: self.chat_models.selection.clone(),
             message: turn.user_text.clone(),
@@ -5073,13 +5084,6 @@ impl TukaApp {
                             && let Some(sid) = req.session_id.clone()
                         {
                             req.chat_model = None;
-                            match WorkCommand::parse(&req.message) {
-                                Some(WorkCommand::Approve { note, .. }) => {
-                                    req.message = note.to_owned()
-                                }
-                                Some(WorkCommand::Keep(_)) => req.message.clear(),
-                                _ => {}
-                            }
                             this.message_queue.pause(&sid);
                             this.running_sessions.remove(&sid);
                             this.chat_models.rejected.insert(sid.clone(), req);
@@ -5158,25 +5162,13 @@ impl TukaApp {
                                 this.current_vm.running = false;
                                 let sid = this.current_vm.session_id.clone();
                                 let was_cancelled = err.code == "cancelled";
-                                let stale_plan = err.code == "invalid_work_command";
-                                if (stale_plan || err.code == "sidecar_unavailable")
-                                    && let Some(req) = restore.as_ref()
-                                    && let Some(WorkCommand::Approve { note, .. }) =
-                                        WorkCommand::parse(&req.message)
-                                    && !note.is_empty()
-                                {
-                                    this.pending_composer_insert = Some(note.to_owned());
-                                }
                                 this.running_sessions.remove(&sid);
                                 this.cancelling_sessions.remove(&sid);
                                 this.pending_steers.remove(&sid);
                                 if let Some(old) = this.pending_questions.remove(&sid) {
                                     this.question_drafts.remove(&old.request_id);
                                 }
-                                if (was_cancelled || stale_plan)
-                                    && !sid.is_empty()
-                                    && !this.session_loading
-                                {
+                                if was_cancelled && !sid.is_empty() && !this.session_loading {
                                     this.reload_session(sid, None, cx);
                                 }
                                 this.run_notices.insert(
@@ -5876,9 +5868,8 @@ impl TukaApp {
                     return menu;
                 };
                 let this = entity.read(cx);
-                let plan = this.current_vm.reviewing_plan()
-                    || this.composer_input.read(cx).value().starts_with("/plan ");
-                let locked = this.current_vm.running || this.session_loading || this.work.exiting;
+                let plan = this.work.plan_mode;
+                let locked = this.session_loading;
                 menu = menu.check_side(Side::Right);
                 for (show, label, icon, images_only) in [
                     (images, "图片", IconName::Image, true),
@@ -5911,35 +5902,16 @@ impl TukaApp {
                         .disabled(locked)
                         .on_click(move |_, window, cx| {
                             let _ = app.update(cx, |this, cx| {
-                                if this.current_composer_key() != key
-                                    || this.current_vm.running
-                                    || this.session_loading
-                                    || this.work.exiting
-                                {
+                                if this.current_composer_key() != key || this.session_loading {
                                     return;
                                 }
-                                if this.current_vm.reviewing_plan() {
-                                    this.exit_plan(window, cx);
-                                } else {
-                                    let value = this.composer_input.read(cx).value();
-                                    let next = plan_body(&value)
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| format!("/plan {value}"));
-                                    this.set_plan_draft(next, window, cx);
-                                }
+                                this.work.plan_mode = !this.work.plan_mode;
+                                this.composer_input.focus_handle(cx).focus(window, cx);
+                                cx.notify();
                             });
                         }),
                 )
             })
-    }
-
-    fn set_plan_draft(&mut self, next: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer_input.update(cx, |s, cx| {
-            let end = next.len();
-            s.set_value(next, window, cx);
-            s.focus(window, cx);
-            s.set_selected_range(end..end, cx);
-        });
     }
 
     fn pick_attachment(&mut self, images_only: bool, cx: &mut Context<Self>) {
@@ -11551,10 +11523,9 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let artifacts = self.current_vm.work_artifacts();
-        let reviewing_plan = self.current_vm.reviewing_plan();
-        let pending_plan = artifacts.pending().filter(|_| reviewing_plan);
-        let placeholder = if pending_plan.is_some() {
-            "发送修改意见以修订方案，或打开「审阅方案」批准执行…"
+        let latest_plan = artifacts.latest_plan();
+        let placeholder = if self.work.plan_mode {
+            "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
         } else {
             "输入任务指令，粘贴图片、代码或报错信息…"
         };
@@ -12580,8 +12551,7 @@ impl TukaApp {
             inner_card = inner_card.child(attachments_bar);
         }
 
-        let send_disabled = self.work.exiting
-            || self.models.is_empty()
+        let send_disabled = self.models.is_empty()
             || self.models_loading
             || self.models_error.is_some()
             || self.session_loading
@@ -12722,8 +12692,8 @@ impl TukaApp {
                         .accessibility_id("tuka.chat.composer.input")
                         .appearance(false)
                         .text_size(typography::COMPOSER)
-                        .aria_label(if pending_plan.is_some() {
-                            "方案修改意见"
+                        .aria_label(if self.work.plan_mode {
+                            "计划模式输入"
                         } else {
                             "任务指令"
                         })
@@ -12802,7 +12772,7 @@ impl TukaApp {
                     self.render_inline_work_document(
                         doc,
                         &callbacks.on_work_action,
-                        pending_plan.is_some_and(|p| p.key == doc.key),
+                        latest_plan.is_some_and(|p| p.key == doc.key),
                         cx,
                     ),
                 )
@@ -13581,10 +13551,8 @@ impl TukaApp {
                             .w_full()
                             .gap_2()
                             .children(self.work_strip(
-                                pending_plan,
-                                artifacts.todos,
+                                latest_plan,
                                 &callbacks.on_work_action,
-                                window,
                                 cx,
                             ))
                             .child(composer),
@@ -18319,16 +18287,6 @@ fn open_in_file_manager_label() -> &'static str {
     }
 }
 
-fn plan_body(value: &str) -> Option<&str> {
-    let draft = value.strip_prefix("/plan ")?;
-    Some(
-        draft
-            .strip_prefix("@artifact:")
-            .and_then(|s| s.split_once(' '))
-            .map_or(draft, |(_, body)| body),
-    )
-}
-
 fn populate_session_popup_menu(
     menu: PopupMenu,
     app: gpui::WeakEntity<TukaApp>,
@@ -18815,14 +18773,6 @@ fn run_finished_error(payload: &serde_json::Value) -> (bool, Option<ErrorView>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plan_draft_keeps_body_and_only_strips_leading_commands() {
-        assert_eq!(plan_body("普通 /plan 内容"), None);
-        assert_eq!(plan_body("/plan "), Some(""));
-        assert_eq!(plan_body("/plan 中文\n正文"), Some("中文\n正文"));
-        assert_eq!(plan_body("/plan @artifact:abc:2 修订"), Some("修订"));
-    }
 
     #[test]
     fn run_finished_distinguishes_errors_from_normal_and_legacy_events() {

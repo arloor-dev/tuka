@@ -89,6 +89,7 @@ type EventView struct {
 	ResponseID   string      `json:"responseId,omitempty"`
 	InvocationID string      `json:"invocationId,omitempty"`
 	Author       string      `json:"author"`
+	Mode         string      `json:"mode,omitempty"`
 	Partial      bool        `json:"partial,omitempty"`
 	Reset        bool        `json:"reset,omitempty"`
 	Timestamp    string      `json:"timestamp"`

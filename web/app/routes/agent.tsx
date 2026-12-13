@@ -1,4 +1,4 @@
-import { approvalCommand, parseWorkCommand, workCards, type WorkCard } from "~/components/agent/work-panel";
+import { parseWorkCommand, workCards, type WorkCard } from "~/components/agent/work-panel";
 import {
   isValidElement,
   memo,
@@ -436,7 +436,7 @@ export default function AgentPage() {
   const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(
     () => new Set()
   );
-  const [switchingMode, setSwitchingMode] = useState(false);
+  const [planMode, setPlanMode] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [modelLockedNoticeId, setModelLockedNoticeId] = useState(0);
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
@@ -1567,6 +1567,7 @@ export default function AgentPage() {
       activeConversationKeyRef.current = draftKey;
       activeSessionIdRef.current = null;
       setActiveSessionId(null);
+      setPlanMode(false);
       setSessions([]);
       setSessionsHasMore(false);
       setSessionsLoadingMore(false);
@@ -1889,14 +1890,6 @@ export default function AgentPage() {
                     return next;
                   });
                 }
-              } else if (event.type === "work_mode_changed") {
-                const rec = asRecord(event.payload);
-                const sid = firstString(rec, ["sessionId"]);
-                const mode = normalizeEvent(rec?.event, makeLocalId());
-                if (sid && mode && sid === activeSessionIdRef.current) {
-                  updateConversationView(sessionKey(sid), current => current.events.some(e => e.id === mode.id)
-                    ? current : { ...current, events: [...current.events, mode] });
-                }
               } else if (event.type === "session_title_updated") {
                 const rec = asRecord(event.payload);
                 const sid = firstString(rec, ["sessionId", "session_id"]);
@@ -2181,18 +2174,6 @@ export default function AgentPage() {
   const filteredSessions = sessions;
 
   const lastUserIndex = useMemo(() => lastUserEventIndex(events), [events]);
-  const planModeRequested = useMemo(() => {
-    for (let i = events.length - 1; i >= 0; i--) {
-      const event = events[i];
-      const mode = event.author === "system" && event.parts.find(p => p.type === "work_mode");
-      if (mode) return mode.status === "plan";
-      if (event.author !== "user") continue;
-      const text = event.parts.find(p => p.type === "text")?.text?.trim() ?? "";
-      const command = parseWorkCommand(text);
-      if (command) return command.kind === "plan";
-    }
-    return false;
-  }, [events]);
   const currentEarlyResults = activeSessionId ? earlyToolResultsBySession.get(activeSessionId) : undefined;
   const toolExecutions = useMemo(
     () => buildToolExecutionIndex(events, currentEarlyResults),
@@ -2660,6 +2641,7 @@ export default function AgentPage() {
     activeConversationKeyRef.current = key;
     activeSessionIdRef.current = null;
     setActiveSessionId(null);
+    setPlanMode(false);
     updatePendingQuestion(null);
     setQuestionError(null);
     applyActiveView(view);
@@ -2739,7 +2721,9 @@ export default function AgentPage() {
         imageDimensions: detail.imageDimensions,
       }));
       if (activeSessionIdRef.current === id) {
-        setInput(event.parts.filter(p => p.type === "text").map(p => p.text || "").join(""));
+        const restoredText = event.parts.filter(p => p.type === "text").map(p => p.text || "").join("");
+        setInput(restoredText);
+        setPlanMode(event.mode === "plan" || parseWorkCommand(restoredText) !== null);
         const attachments = event.parts.filter(p => p.url).map(p => ({
           id: makeLocalId(), name: p.name || "附件", mimeType: p.mimeType || "application/octet-stream", url: p.url!, size: 0,
           type: p.type,
@@ -2787,6 +2771,7 @@ export default function AgentPage() {
       setQuestionError(null);
       pendingExternalRunSessionIdRef.current = null;
       setActiveSessionId(sessionId);
+      setPlanMode(false);
       const cached =
         conversationViewsRef.current.get(key) || emptyConversationView();
       conversationViewsRef.current.set(key, cached);
@@ -3256,7 +3241,7 @@ export default function AgentPage() {
 
   const startMessage = useCallback(
     async (initialKey: string, queuedMessage: QueuedMessage) => {
-      const { message, images, files, model } = queuedMessage;
+      const { message, mode, images, files, model } = queuedMessage;
       const initialSessionId = sessionIdFromKey(initialKey);
       const initialView =
         conversationViewsRef.current.get(initialKey) || emptyConversationView();
@@ -3287,6 +3272,7 @@ export default function AgentPage() {
       const requestPayload = {
         ...(initialSessionId ? { sessionId: initialSessionId } : {}),
         ...(!initialSessionId ? { model } : {}),
+        ...(mode ? { mode } : {}),
         message,
         ...(images.length > 0
           ? {
@@ -3338,6 +3324,7 @@ export default function AgentPage() {
       const optimisticEvent: AgentEvent = {
         id: makeLocalId(),
         author: "user",
+        ...(mode ? { mode } : {}),
         partial: false,
         timestamp: Date.now(),
         parts: optimisticParts,
@@ -3597,7 +3584,7 @@ export default function AgentPage() {
   }, [cancelQueuedMessageEdit, editingQueuedMessageId, queuedMessages]);
 
   const sendMessage = useCallback(
-    (rawMessage: string, preserveDraft = false) => {
+    (rawMessage: string, preserveDraft = false, modeOverride?: "auto" | "plan") => {
       const message = rawMessage.trim();
       if (rollbackBusyRef.current) return;
       const images = pendingImages;
@@ -3609,7 +3596,6 @@ export default function AgentPage() {
         (!message && images.length === 0 && files.length === 0) ||
         readingImages ||
         readingFiles ||
-        switchingMode ||
         conversationLoading
       ) {
         return;
@@ -3626,9 +3612,16 @@ export default function AgentPage() {
         return;
       }
 
+      const mode: "plan" | undefined =
+        modeOverride === "auto"
+          ? undefined
+          : modeOverride === "plan" || planMode
+            ? "plan"
+            : undefined;
       const queuedMessage: QueuedMessage = {
         id: makeLocalId(),
         message,
+        ...(mode ? { mode } : {}),
         images,
         files,
         model: composerModel,
@@ -3643,6 +3636,7 @@ export default function AgentPage() {
                 ? { projectId: selectedProjectIdRef.current }
                 : {}),
             }),
+        ...(mode ? { mode } : {}),
         message,
         ...(images.length > 0
           ? {
@@ -3679,6 +3673,8 @@ export default function AgentPage() {
         if (
           sessionId &&
           message &&
+          mode !== "plan" &&
+          parseWorkCommand(message) === null &&
           images.length === 0 &&
           files.length === 0 &&
           (pendingQuestionRef.current?.sessionId === sessionId ||
@@ -3723,61 +3719,38 @@ export default function AgentPage() {
       earlyToolResultsBySession,
       pendingFiles,
       pendingImages,
+      planMode,
       readingFiles,
       readingImages,
-      switchingMode,
       startMessage,
       updateConversationView,
     ]
   );
   const cards = useMemo(() => workCards(toolExecutions, events), [toolExecutions, events]);
-  const reviewingPlan = planModeRequested;
   const latestPlan = cards.find(card => card.kind === "implementation_plan");
-  const pendingPlan = reviewingPlan && latestPlan?.status === "pending" ? latestPlan : undefined;
-  const stripPlan = (value: string) => value.replace(/^\/plan (?:@artifact:\S+ )?/, "");
-  const setPlanDraft = (next: string) => {
-    setInput(next);
-    const field = textareaRef.current;
-    field?.focus();
-    requestAnimationFrame(() => {
-      if (field?.value === next && document.activeElement === field) {
-        field.setSelectionRange(next.length, next.length);
-      }
-    });
-  };
-  const exitPlan = async () => {
-    const id = activeSessionId;
-    if (!id || switchingMode) return;
-    const key = sessionKey(id);
-    setSwitchingMode(true);
-    try {
-      const response = await tukaFetch(activeTargetRef.current, `sessions/${encodeURIComponent(id)}/work-mode`, {
-        method: "PATCH", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode: "auto", ticket: pendingPlan?.ticket }),
-      });
-      if (!response.ok) throw new Error(await responseError(response));
-      const detail = extractSessionDetail(await response.json());
-      if (!runsRef.current.has(key)) updateConversationView(key, current => ({ ...current, events: detail.events }));
-      if (activeTargetRef.current.id === activeTarget.id && activeSessionIdRef.current === id &&
-          input.startsWith("/plan ") && textareaRef.current?.value === input) {
-        setPlanDraft(stripPlan(input));
-      }
-    } catch (error) {
-      updateConversationView(key, current => ({ ...current, error: error instanceof Error ? error.message : "切换失败，请升级服务端" }));
-    } finally { setSwitchingMode(false); }
-  };
   const review = {
-    disabled: switchingMode || input.startsWith("/plan ") || running || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length ||
+    disabled: running || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length ||
       readingImages || readingFiles || conversationLoading || rollingBack,
     draft: input.trim(),
-    pending: pendingPlan,
-    approve: (card: WorkCard) => {
-      if (card === pendingPlan && card.ticket && !review.disabled) sendMessage(approvalCommand(card.ticket, input));
+    execute: (card: WorkCard) => {
+      if (review.disabled) return;
+      const note = input.trim();
+      const target = card.artifactId
+        ? `按实施方案《${card.title}》(v${card.revision}, artifact_id: ${card.artifactId})开始执行。`
+        : `按实施方案《${card.title}》(v${card.revision})开始执行。`;
+      const text = note ? `${target}\n\n补充说明：${note}` : target;
+      setPlanMode(false);
+      sendMessage(text, false, "auto");
     },
     comment: (card: WorkCard, quote?: string) => {
+      setPlanMode(true);
       setInput(draft => {
-        const prefix = card !== pendingPlan && card.artifactId ? `/plan @artifact:${card.artifactId}:${card.revision} ` : "";
-        return prefix + (quote ? `关于「${quote}」，请修改：` : "") + stripPlan(draft);
+        const prefix = card !== latestPlan
+          ? (card.artifactId
+              ? `基于实施方案《${card.title}》(v${card.revision}, artifact_id: ${card.artifactId})修订：`
+              : `基于实施方案《${card.title}》(v${card.revision})修订：`)
+          : "";
+        return prefix + (quote ? `关于「${quote}」，请修改：` : "") + draft;
       });
       textareaRef.current?.focus();
     },
@@ -5068,14 +5041,14 @@ export default function AgentPage() {
                 files={checkModelSupportsFiles(composerModel)}
                 attachmentDisabled={pendingImages.length + pendingFiles.length >= MAX_ATTACHMENTS_PER_TURN ||
                   readingImages || readingFiles || conversationLoading}
-                planDisabled={running || switchingMode || conversationLoading || rollingBack}
-                plan={reviewingPlan || input.startsWith("/plan ")}
+                planDisabled={conversationLoading || rollingBack}
+                plan={planMode}
                 reading={readingImages || readingFiles}
                 onSelect={handleAttachmentSelection}
                 onOpen={() => setModelMenuOpen(false)}
                 onTogglePlan={() => {
-                  if (reviewingPlan) { void exitPlan(); return; }
-                  setPlanDraft(input.startsWith("/plan ") ? stripPlan(input) : `/plan ${input}`);
+                  setPlanMode(current => !current);
+                  textareaRef.current?.focus();
                 }}
               />
               <textarea
@@ -5092,7 +5065,7 @@ export default function AgentPage() {
                 autoFocus
                 aria-label="消息"
                 placeholder={
-                  pendingPlan ? "输入修改意见，或打开方案审阅并批准…" :
+                  planMode ? "Plan 模式：描述需求或修改意见，仅调研并编写方案…" :
                   checkModelSupportsImages(composerModel)
                     ? !checkModelSupportsFiles(composerModel)
                       ? "输入消息，或添加图片"
@@ -5201,7 +5174,6 @@ export default function AgentPage() {
                       pendingFiles.length === 0) ||
                     readingImages ||
                     readingFiles ||
-                    switchingMode ||
                     conversationLoading
                   }
                   aria-label="发送消息"

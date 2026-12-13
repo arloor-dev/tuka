@@ -484,13 +484,21 @@ func TestProviderThinkingSettingsReachMainModels(t *testing.T) {
 
 func TestCompactionModeFileAndEnv(t *testing.T) {
 	dir := t.TempDir()
+	boolPtr := func(v bool) *bool { return &v }
 	for _, tc := range []struct {
-		file      bool
+		file      *bool
 		env       string
 		retention int
 		want      contextcompact.Mode
 	}{
-		{false, "", 0, contextcompact.ModeLegacy}, {true, "", -1, contextcompact.ModeCacheSafeFork}, {true, "false", 8, contextcompact.ModeLegacy}, {false, "1", 5, contextcompact.ModeCacheSafeFork}, {true, "bad", 0, contextcompact.ModeCacheSafeFork},
+		{nil, "", 0, contextcompact.ModeCacheSafeFork},
+		{nil, "false", 0, contextcompact.ModeLegacy},
+		{nil, "bad", 0, contextcompact.ModeCacheSafeFork},
+		{boolPtr(false), "", 0, contextcompact.ModeLegacy},
+		{boolPtr(true), "", -1, contextcompact.ModeCacheSafeFork},
+		{boolPtr(true), "false", 8, contextcompact.ModeLegacy},
+		{boolPtr(false), "1", 5, contextcompact.ModeCacheSafeFork},
+		{boolPtr(false), "bad", 0, contextcompact.ModeLegacy},
 	} {
 		env := map[string]string{"TUKA_COMPACTION_CACHE_SAFE_FORK": tc.env, "OPENAI_API_KEY": "fixture", "DEEPSEEK_API_KEY": "fixture", "GROK_API_KEY": "fixture", "VERTEX_API_KEY": "fixture"}
 		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{Context: localsettings.ContextConfig{CacheSafeForkEnabled: tc.file, EventRetentionSize: tc.retention}}); err != nil {

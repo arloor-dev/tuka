@@ -7,32 +7,15 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, PartialEq, Eq)]
 pub enum WorkCommand<'a> {
     Plan(&'a str),
-    Approve { ticket: &'a str, note: &'a str },
-    Keep(Option<&'a str>),
 }
 
 impl<'a> WorkCommand<'a> {
     pub fn parse(text: &'a str) -> Option<Self> {
-        fn split_word(text: &str) -> (&str, &str) {
-            let text = text.trim();
-            let end = text.find(char::is_whitespace).unwrap_or(text.len());
-            (&text[..end], text[end..].trim_start())
-        }
-
-        let (command, rest) = split_word(text);
-        let (ticket, note) = split_word(rest);
-        let valid_ticket = || {
-            ticket.len() == 36
-                && ticket.bytes().enumerate().all(|(i, byte)| match i {
-                    8 | 13 | 18 | 23 => byte == b'-',
-                    _ => byte.is_ascii_hexdigit(),
-                })
-        };
+        let text = text.trim();
+        let end = text.find(char::is_whitespace).unwrap_or(text.len());
+        let (command, rest) = (&text[..end], text[end..].trim_start());
         match command {
             "/plan" => Some(Self::Plan(rest)),
-            "/approve" if valid_ticket() => Some(Self::Approve { ticket, note }),
-            "/keep" if rest.is_empty() => Some(Self::Keep(None)),
-            "/keep" if note.is_empty() && valid_ticket() => Some(Self::Keep(Some(ticket))),
             _ => None,
         }
     }
@@ -40,15 +23,11 @@ impl<'a> WorkCommand<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactStatus {
-    Pending,
-    Approved,
-    Kept,
     Historical,
     Current,
 }
 
 pub struct WorkDocument<'a> {
-    pub work_id: &'a str,
     pub summary: Option<&'a str>,
     pub file_path: Option<&'a str>,
     pub file: Option<&'a str>,
@@ -60,7 +39,6 @@ pub struct WorkDocument<'a> {
     pub title: &'a str,
     pub markdown: &'a str,
     pub revision: u64,
-    pub ticket: Option<&'a str>,
     pub status: ArtifactStatus,
 }
 
@@ -71,30 +49,34 @@ impl<'a> WorkDocument<'a> {
         }
         let args = call.args.as_ref()?;
         let result = call.result.as_ref()?;
-        let kind = args["type"].as_str()?;
+        if result.get("error").is_some_and(|e| !e.is_null()) {
+            return None;
+        }
+        let kind = result["type"]
+            .as_str()
+            .or_else(|| args["type"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("implementation_plan");
         if !matches!(kind, "implementation_plan" | "walkthrough") {
             return None;
         }
-        let id = result["work_id"].as_str()?;
+        let artifact_id = result["artifact_id"].as_str();
+        let id = artifact_id
+            .or_else(|| result["work_id"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&call.call_id);
         let revision = result["revision"].as_u64()?;
-        let ticket = match WorkCommand::parse(result["approval"].as_str().unwrap_or("")) {
-            Some(WorkCommand::Approve { ticket, note: "" }) if kind == "implementation_plan" => {
-                Some(ticket)
-            }
-            _ => None,
-        };
         Some(Self {
-            work_id: id,
             summary: args["summary"].as_str(),
             file_path: result["file_path"].as_str(),
             file: result["file"].as_str(),
-            artifact_id: result["artifact_id"].as_str(),
+            artifact_id,
             source: result["source"].as_str(),
             unavailable: result["file_unavailable"].as_bool().unwrap_or(false),
             key: format!("{id}:{kind}:{revision}"),
             kind,
             revision,
-            ticket,
             title: args["title"].as_str()?,
             markdown: args["content"].as_str()?,
             status: ArtifactStatus::Current,
@@ -108,8 +90,7 @@ impl<'a> WorkDocument<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct TodoSnapshot<'a> {
-    pub work_id: &'a str,
-    pub revision: u64,
+    pub work_id: Option<&'a str>,
     pub items: &'a [Value],
 }
 
@@ -123,11 +104,19 @@ impl<'a> TodoSnapshot<'a> {
         if items.is_empty() || result.get("error").is_some_and(|e| !e.is_null()) {
             return None;
         }
-        Some(Self {
-            work_id: result["work_id"].as_str()?,
-            revision: result["revision"].as_u64()?,
-            items,
-        })
+        let work_id = if let Some(work_id) = result["work_id"].as_str().filter(|id| !id.is_empty())
+            && result["revision"].as_u64().is_some()
+        {
+            Some(work_id)
+        } else if result["count"].as_u64() == Some(items.len() as u64)
+            && result["completed"].as_u64().is_some()
+            && result["active"].is_boolean()
+        {
+            None
+        } else {
+            return None;
+        };
+        Some(Self { work_id, items })
     }
 
     pub fn finished(self) -> bool {
@@ -148,10 +137,8 @@ pub struct WorkArtifacts<'a> {
 }
 
 impl<'a> WorkArtifacts<'a> {
-    pub fn pending(&self) -> Option<&WorkDocument<'a>> {
-        self.documents
-            .iter()
-            .find(|doc| doc.status == ArtifactStatus::Pending)
+    pub fn latest_plan(&self) -> Option<&WorkDocument<'a>> {
+        self.documents.iter().find(|doc| doc.is_plan())
     }
 }
 
@@ -324,6 +311,7 @@ pub struct DisplayTurn {
     pub response_id: String,
     pub invocation_id: String,
     pub author: String,
+    pub mode: Option<String>,
     pub partial: bool,
     pub timestamp: String,
     /// Plain text for user turns (user bubbles are rendered as selectable text, not Markdown).
@@ -347,6 +335,7 @@ impl DisplayTurn {
             response_id: event.response_id.clone(),
             invocation_id: event.invocation_id.clone(),
             author: event.author.clone(),
+            mode: event.mode.clone(),
             partial: event.partial,
             timestamp: event.timestamp.clone(),
             user_text: String::new(),
@@ -472,7 +461,6 @@ pub struct SessionViewModel {
     pub workspace_roots: Vec<String>,
     pub turns: Vec<DisplayTurn>,
     seen_event_ids: HashSet<String>,
-    work_mode: Option<bool>,
     /// Maps `(invocation_id, call_id)` -> `(turn_index, tool_index)` for pairing tool results.
     tool_index: HashMap<(String, String), (usize, usize)>,
     /// Maps `response_id` -> index in `turns` of the active partial preview.
@@ -605,86 +593,23 @@ impl SessionViewModel {
         total
     }
 
-    /// Replay the mode indicator. Authorization always belongs to the daemon.
-    pub fn reviewing_plan(&self) -> bool {
-        if let Some(mode) = self.work_mode {
-            return mode;
-        }
-        self.turns
-            .iter()
-            .rev()
-            .filter(|turn| turn.is_user())
-            .find_map(|turn| match turn.user_text.split_whitespace().next() {
-                Some("/plan") => Some(true),
-                Some("/approve" | "/keep") => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false)
-    }
-
     pub fn work_artifacts(&self) -> WorkArtifacts<'_> {
         use ArtifactStatus::*;
         let mut artifacts = WorkArtifacts::default();
         let mut by_id = HashMap::new();
         let mut latest_plan: Option<usize> = None;
         let mut latest_walkthrough: Option<usize> = None;
-        let mut pending: Option<usize> = None;
-        let mut reviewing = false;
         for turn in &self.turns {
-            if turn.is_user() {
-                if let Some(WorkCommand::Approve { ticket, .. }) =
-                    WorkCommand::parse(&turn.user_text)
-                    && let Some(doc) = artifacts.documents.iter_mut().find(|d| {
-                        d.artifact_id.is_some() && d.ticket == Some(ticket) && d.status == Pending
-                    })
-                {
-                    doc.status = Approved;
-                }
-                let pending_ticket = pending.and_then(|index| artifacts.documents[index].ticket);
-                let status = match WorkCommand::parse(&turn.user_text) {
-                    Some(WorkCommand::Plan(_)) => {
-                        reviewing = true;
-                        Some(Historical)
-                    }
-                    Some(WorkCommand::Approve { ticket, .. }) if pending_ticket == Some(ticket) => {
-                        reviewing = false;
-                        Some(Approved)
-                    }
-                    Some(WorkCommand::Keep(ticket))
-                        if reviewing && (ticket.is_none() || pending_ticket == ticket) =>
-                    {
-                        reviewing = false;
-                        artifacts.todos = None;
-                        Some(Kept)
-                    }
-                    _ => None,
-                };
-                if let Some(status) = status
-                    && let Some(index) = pending.take()
-                {
-                    if status != Historical || artifacts.documents[index].artifact_id.is_none() {
-                        artifacts.documents[index].status = status;
-                    }
-                }
-            }
             for call in &turn.tool_calls {
                 if let Some(snapshot) = TodoSnapshot::from_call(call) {
                     artifacts.todos = Some(snapshot);
                     continue;
                 }
-                let Some(mut doc) = WorkDocument::from_call(call) else {
+                let Some(doc) = WorkDocument::from_call(call) else {
                     continue;
                 };
-                if artifacts.todos.is_some_and(|t| t.work_id != doc.work_id) {
-                    artifacts.todos = None;
-                }
                 let index = artifacts.documents.len();
                 let latest = if doc.is_plan() {
-                    pending = doc.ticket.map(|_| index);
-                    if pending.is_some() {
-                        reviewing = true;
-                        doc.status = Pending;
-                    }
                     &mut latest_plan
                 } else {
                     &mut latest_walkthrough
@@ -798,21 +723,6 @@ impl SessionViewModel {
             }
         }
 
-        if event.author == "system"
-            && let Some(mode) = event.parts.iter().find(|p| p.part_type == "work_mode")
-        {
-            self.work_mode = Some(mode.status == "plan");
-            self.bump_revision();
-            return;
-        }
-        if event.author == "user"
-            && event
-                .parts
-                .iter()
-                .any(|p| p.part_type == "text" && WorkCommand::parse(&p.text).is_some())
-        {
-            self.work_mode = None;
-        }
         // Stream retry reset: remove ONLY the partial preview with the same responseId.
         if event.reset && event.partial {
             if !event.response_id.is_empty() {
@@ -1384,6 +1294,7 @@ mod tests {
             response_id: resp_id.into(),
             invocation_id: inv_id.into(),
             author: author.into(),
+            mode: None,
             partial,
             reset,
             timestamp: "2026-12-03T00:00:00Z".into(),
@@ -1613,17 +1524,12 @@ mod tests {
     }
 
     #[test]
-    fn work_artifacts_replay_versions_reviews_and_latest_todo_snapshot() {
-        let first = "11111111-2222-4333-8444-555555555555";
-        let second = "11111111-2222-4333-8444-666666666666";
+    fn work_artifacts_track_document_versions_and_independent_latest_todos() {
         let mut vm = SessionViewModel::new("artifacts");
-        let doc = |rev, kind, ticket: Option<&str>| {
-            let id = format!("{kind}-{rev}");
+        let doc = |artifact_id: &str, rev: u64, kind: &str| {
+            let id = format!("{artifact_id}-{kind}-{rev}");
             let args = json!({"type":kind,"title":"Title","content":"# Full Markdown"});
-            let mut result = json!({"work_id":"w","revision":rev,"file_path":format!("/测试 files/v{rev}.md")});
-            if let Some(ticket) = ticket {
-                result["approval"] = json!(format!("/approve {ticket}"));
-            }
+            let result = json!({"artifact_id":artifact_id,"revision":rev,"file_path":format!("/测试 files/v{rev}.md")});
             make_event(
                 &id,
                 &id,
@@ -1649,36 +1555,18 @@ mod tests {
                 ],
             )
         };
-        let user = |id: &str, text: &str| {
-            make_event(id, id, id, "user", false, false, vec![text_part(text)])
-        };
-        vm.apply_event(&user("start", "/plan task"));
-        vm.apply_event(&doc(1, "implementation_plan", Some(first)));
-        assert_eq!(vm.work_artifacts().pending().unwrap().ticket, Some(first));
-
-        assert_eq!(vm.work_artifacts().pending().unwrap().file_path, Some("/测试 files/v1.md"));
-        let mut exited = SessionViewModel::new("exit");
-        exited.apply_event(&user("start", "/plan task"));
-        exited.apply_event(&make_event("mode", "mode", "mode", "system", false, false,
-            vec![EventPart { part_type: "work_mode".into(), status: "auto".into(), ..text_part("") }]));
-        assert!(!exited.reviewing_plan());
-        vm.apply_event(&user("feedback", "Revise the verification steps"));
-        assert!(vm.work_artifacts().pending().is_some());
-        vm.apply_event(&doc(2, "implementation_plan", Some(second)));
-        vm.apply_event(&user("stale", &format!("/approve {first} stale")));
+        vm.apply_event(&doc("doc-1", 1, "implementation_plan"));
+        assert_eq!(
+            vm.work_artifacts().latest_plan().unwrap().file_path,
+            Some("/测试 files/v1.md")
+        );
+        vm.apply_event(&doc("doc-1", 2, "implementation_plan"));
         let artifacts = vm.work_artifacts();
-        assert_eq!(artifacts.pending().unwrap().revision, 2);
+        assert_eq!(artifacts.latest_plan().unwrap().revision, 2);
+        assert_eq!(artifacts.documents[0].status, ArtifactStatus::Current);
         assert_eq!(artifacts.documents[1].status, ArtifactStatus::Historical);
 
-        let mut restarted = vm.clone();
-        restarted.apply_event(&user("restart", "/plan another request"));
-        assert!(restarted.work_artifacts().pending().is_none());
-        assert_eq!(
-            restarted.work_artifacts().documents[0].status,
-            ArtifactStatus::Historical
-        );
-
-        for (id, revision, status) in [("t1", 1, "pending"), ("t2", 2, "completed")] {
+        for (id, status) in [("t1", "pending"), ("t2", "completed")] {
             vm.apply_event(&make_event(
                 id,
                 id,
@@ -1691,37 +1579,24 @@ mod tests {
                         part_type: "tool_call".into(),
                         name: "update_todos".into(),
                         call_id: id.into(),
-                        args: Some(json!({"todos":[{"content":"Test","status":status}]})),
+                        args: Some(json!({"todos":[{"id":"1","content":"Test","status":status}]})),
                         ..text_part("")
                     },
                     EventPart {
                         part_type: "tool_result".into(),
                         name: "update_todos".into(),
                         call_id: id.into(),
-                        result: Some(json!({"work_id":"w","revision":revision})),
+                        result: Some(json!({"count":1,"completed":if status=="completed" {1} else {0},"active":status!="completed"})),
                         ..text_part("")
                     },
                 ],
             ));
         }
-        let mut stale_keep = vm.clone();
-        stale_keep.apply_event(&user("keep", &format!("/keep {first}")));
-        assert!(stale_keep.work_artifacts().todos.is_some());
-        assert!(stale_keep.work_artifacts().pending().is_some());
-
-        for command in ["/keep".to_string(), format!("/keep {second}")] {
-            let mut kept = vm.clone();
-            kept.apply_event(&user("keep", &command));
-            let artifacts = kept.work_artifacts();
-            assert!(artifacts.pending().is_none());
-            assert!(artifacts.todos.is_none());
-            assert_eq!(artifacts.documents[0].status, ArtifactStatus::Kept);
-        }
-
-        vm.apply_event(&user("approve", &format!("/approve {second} add tests")));
-        vm.apply_event(&doc(1, "walkthrough", None));
+        // Writing another plan document does not clear independent todos.
+        vm.apply_event(&doc("doc-2", 1, "implementation_plan"));
         let artifacts = vm.work_artifacts();
-        assert!(artifacts.pending().is_none());
+        assert_eq!(todo_progress(artifacts.todos.unwrap().items), (1, 1));
+        assert!(artifacts.todos.unwrap().finished());
         assert_eq!(
             artifacts
                 .documents
@@ -1730,41 +1605,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ArtifactStatus::Current,
-                ArtifactStatus::Approved,
+                ArtifactStatus::Current,
                 ArtifactStatus::Historical
             ]
         );
-        assert_eq!(todo_progress(artifacts.todos.unwrap().items), (1, 1));
-        assert!(artifacts.todos.unwrap().finished());
-        let mut next = doc(3, "implementation_plan", None);
-        next.parts[1].result.as_mut().unwrap()["work_id"] = json!("next");
-        vm.apply_event(&next);
-        assert!(vm.work_artifacts().todos.is_none());
     }
 
     #[test]
-    fn plan_review_follows_user_commands_only() {
-        let mut vm = SessionViewModel::new("review");
-        for (id, author, text, expected) in [
-            ("a", "user", "/plan task", true),
-            ("b", "assistant", "/approve ticket", true),
-            ("c", "user", "change the plan", true),
-            ("d", "user", "/keep ticket", false),
-            ("e", "user", "/planet", false),
-            ("f", "user", "/plan", true),
-            ("g", "user", "/approve current", false),
-        ] {
-            vm.apply_event(&make_event(
-                id,
-                id,
-                id,
-                author,
-                false,
-                false,
-                vec![text_part(text)],
-            ));
-            assert_eq!(vm.reviewing_plan(), expected, "{text}");
-        }
+    fn work_command_only_parses_plan_prefix() {
+        assert_eq!(WorkCommand::parse("/plan task"), Some(WorkCommand::Plan("task")));
+        assert_eq!(WorkCommand::parse("/plan"), Some(WorkCommand::Plan("")));
+        assert_eq!(WorkCommand::parse("/planet"), None);
+        assert_eq!(
+            WorkCommand::parse("/approve 11111111-2222-4333-8444-555555555555"),
+            None
+        );
+        assert_eq!(WorkCommand::parse("/keep"), None);
     }
 
     #[test]

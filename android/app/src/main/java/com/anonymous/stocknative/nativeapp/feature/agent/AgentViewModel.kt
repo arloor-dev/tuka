@@ -94,6 +94,8 @@ data class AgentUiState(
     val sidebarError: String? = null,
     /** null 表示正在撰写新对话（默认状态）。 */
     val activeSessionId: String? = null,
+    /** 仅在显式切换会话或新建对话时递增（草稿首次落库不递增），用于复位 Plan 开关。 */
+    val conversationEpoch: Long = 0L,
     val events: List<AgentEvent> = emptyList(),
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     val conversationLoading: Boolean = false,
@@ -202,6 +204,7 @@ internal data class ConversationView(
 data class QueuedAgentMessage(
     val localId: String,
     val text: String,
+    val mode: String? = null,
     val images: List<PendingAgentImage>,
     val files: List<PendingAgentFile>,
     val model: String,
@@ -944,15 +947,6 @@ class AgentViewModel(
                                     }
                                 }
                             }
-                            "work_mode_changed" -> {
-                                val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull ?: return@collect
-                                val element = payloadObj["event"] ?: return@collect
-                                val event = runCatching { json.decodeFromJsonElement<AgentEvent>(element) }.getOrNull() ?: return@collect
-                                _uiState.update { state ->
-                                    if (sid != state.activeSessionId || state.events.any { it.id == event.id }) state
-                                    else state.copy(events = state.events + event)
-                                }
-                            }
                             "session_title_updated" -> {
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 val title = payloadObj?.get("title")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -1511,7 +1505,7 @@ class AgentViewModel(
             _uiState.update { it.copy(sessionQuery = "") }
         }
 
-        _uiState.update { it.copy(selectedModel = it.defaultModel) }
+        _uiState.update { it.copy(selectedModel = it.defaultModel, conversationEpoch = it.conversationEpoch + 1) }
     }
 
     /** 从其他页面带入提问草稿并切换到新对话，供用户确认或切换模型后发送。 */
@@ -1536,6 +1530,7 @@ class AgentViewModel(
         val key = sessionKey(sessionId)
         val hasLiveState = sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
         activateConversation(key, sessionId, loading = !hasLiveState)
+        _uiState.update { it.copy(conversationEpoch = it.conversationEpoch + 1) }
         current.sessions.firstOrNull { it.id == sessionId }?.let { session ->
             val projectId = session.projectId.orEmpty()
             val projectName = current.projects.firstOrNull { it.id == projectId }?.name.orEmpty()
@@ -1696,7 +1691,7 @@ class AgentViewModel(
         _uiState.update { it.copy(pendingFiles = emptyList(), imageUploadError = null) }
     }
 
-    fun send(rawText: String): Boolean {
+    fun send(rawText: String, mode: String? = null): Boolean {
         if (rollbackInProgress) return false
         val message = rawText.trim()
         val state = _uiState.value
@@ -1722,6 +1717,7 @@ class AgentViewModel(
         val queuedMessage = QueuedAgentMessage(
             localId = "queue-${++localEventSeq}",
             text = message,
+            mode = mode?.takeIf { it == "plan" },
             images = images,
             files = files,
             model = selectedModel,
@@ -1822,6 +1818,7 @@ class AgentViewModel(
         val optimisticEvent = AgentEvent(
             id = newLocalId(),
             author = "user",
+            mode = queuedMessage.mode,
             partial = false,
             parts = imageParts + fileParts + textParts,
             local = true,
@@ -1865,6 +1862,7 @@ class AgentViewModel(
                 agentRepository.streamMessage(
                     sessionId = sessionId,
                     message = message,
+                    mode = queuedMessage.mode,
                     model = selectedModel.takeIf { sessionId == null },
                     projectId = _uiState.value.selectedProjectId.takeIf { sessionId == null && it.isNotBlank() },
                     images = imageInputs,
@@ -2076,23 +2074,6 @@ class AgentViewModel(
 
     private var rollbackInProgress = false
     private var rollbackSessionId: String? = null
-
-    fun exitPlan(ticket: String, onResult: (Result<Unit>) -> Unit) {
-        val current = _uiState.value
-        val id = current.activeSessionId
-        if (id == null || current.running || rollbackInProgress) {
-            onResult(Result.failure(IllegalStateException("当前会话不可切换模式")))
-            return
-        }
-        viewModelScope.launch {
-            val result = runCatching { agentRepository.exitPlan(id, ticket) }
-            val now = _uiState.value
-            if (now.activeTarget != current.activeTarget || now.activeSessionId != id) return@launch
-            onResult(result.map { detail ->
-                if (!now.running) applySessionDetail(id, detail)
-            })
-        }
-    }
 
     fun rollbackTurn(event: AgentEvent, onResult: (Result<Unit>) -> Unit) {
         val state = _uiState.value

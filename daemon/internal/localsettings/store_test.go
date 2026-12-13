@@ -386,13 +386,17 @@ func TestCacheSafeForkUpdateRequiresRestartOnlyOnChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ enabled, restart bool }{{false, false}, {true, true}, {true, false}, {false, true}} {
+	initial, err := store.Public(ctx, dir, "fixture")
+	if err != nil || initial.Context.CacheSafeForkEnabled == nil || !*initial.Context.CacheSafeForkEnabled {
+		t.Fatalf("expected default cacheSafeForkEnabled=true, got context=%+v err=%v", initial.Context, err)
+	}
+	for _, tc := range []struct{ enabled, restart bool }{{true, false}, {false, true}, {false, false}, {true, true}} {
 		restart, err := store.Update(ctx, UpdateRequest{Context: &ContextUpdateRequest{CacheSafeForkEnabled: &tc.enabled}})
 		if err != nil || restart != tc.restart {
 			t.Fatalf("enabled=%v restart=%v err=%v", tc.enabled, restart, err)
 		}
 		view, err := store.Public(ctx, dir, "fixture")
-		if err != nil || view.Context.CacheSafeForkEnabled != tc.enabled {
+		if err != nil || view.Context.CacheSafeForkEnabled == nil || *view.Context.CacheSafeForkEnabled != tc.enabled || view.Context.UseCacheSafeFork() != tc.enabled {
 			t.Fatalf("context=%+v err=%v", view.Context, err)
 		}
 	}

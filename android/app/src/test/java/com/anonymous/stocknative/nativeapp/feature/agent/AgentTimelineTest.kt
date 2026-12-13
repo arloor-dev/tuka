@@ -16,80 +16,53 @@ import org.junit.Test
 
 class AgentTimelineTest {
     @Test
-    fun planPrefixRemovalPreservesDraft() {
-        assertEquals("", stripPlanPrefix("/plan "))
-        assertEquals("原文 /plan ", stripPlanPrefix("原文 /plan "))
-        assertEquals("中文\n草稿", stripPlanPrefix("/plan @artifact:abc:2 中文\n草稿"))
-    }
-
-    @Test
-    fun planReviewOnlyShowsActionOnLatestUnansweredRevision() {
-        val ticket = "/approve 12345678-1234-1234-1234-123456789012"
+    fun workCardsTrackPlanVersionsAndIndependentTodos() {
         val events = (1..2).map { revision ->
             AgentEvent(invocationId = "turn", parts = listOf(
                 AgentPart(type = "tool_call", name = "write_artifact", callId = "$revision", args = buildJsonObject {
                     put("type", JsonPrimitive("implementation_plan"))
+                    put("title", JsonPrimitive("Plan"))
                     put("content", JsonPrimitive("plan $revision"))
                 }),
                 AgentPart(type = "tool_result", name = "write_artifact", callId = "$revision", result = buildJsonObject {
-                    put("work_id", JsonPrimitive("work"))
+                    put("artifact_id", JsonPrimitive("doc-1"))
                     put("file_path", JsonPrimitive("/测试 files/v$revision.md"))
                     put("revision", JsonPrimitive(revision))
-                    put("approval", JsonPrimitive(ticket))
                 }),
             ))
         }
         val cards = workCards(events, buildToolExecutionIndex(events))
         assertEquals(listOf("/测试 files/v2.md", "/测试 files/v1.md"), cards.map { it.path })
         assertEquals(listOf("plan 2", "plan 1"), cards.map { it.markdown })
-        assertEquals(listOf(ticket, null), cards.map { it.approval })
-        assertEquals(listOf(WorkStatus.Pending, WorkStatus.Historical), cards.map { it.status })
+        assertEquals(listOf(WorkStatus.Current, WorkStatus.Historical), cards.map { it.status })
 
         fun checklist(status: String) = AgentEvent(invocationId = "turn", parts = listOf(
             AgentPart(type = "tool_call", name = "update_todos", callId = "todos", args = buildJsonObject {
                 put("todos", buildJsonArray {
                     add(buildJsonObject {
+                        put("id", JsonPrimitive("1"))
                         put("content", JsonPrimitive("验证"))
                         put("status", JsonPrimitive(status))
                     })
                 })
             }),
             AgentPart(type = "tool_result", name = "update_todos", callId = "todos", result = buildJsonObject {
-                put("work_id", JsonPrimitive("work"))
-                put("revision", JsonPrimitive(1))
+                put("count", JsonPrimitive(1))
+                put("completed", JsonPrimitive(if (status == "completed") 1 else 0))
+                put("active", JsonPrimitive(status != "completed" && status != "cancelled"))
             }),
         ))
         for (status in listOf("completed", "cancelled", "blocked")) {
             val history = listOf(checklist(status))
             val card = workCards(history, buildToolExecutionIndex(history)).single()
             assertEquals(status == "blocked", card.active)
-            assertEquals(status == "completed", card.heading.contains("1/1"))
+            assertEquals(status == "completed", card.heading.contains("✓ 1 项已完成"))
         }
-        val todos = checklist("pending")
-        val exited = events + todos + AgentEvent(author = "system", parts = listOf(AgentPart(type = "work_mode", status = "auto")))
-        val afterExit = workCards(exited, buildToolExecutionIndex(exited))
-        assertTrue(afterExit.first().active)
-        assertEquals(WorkStatus.Kept, afterExit[1].status)
-        assertNull(afterExit[1].approval)
-        fun replayCommand(text: String): List<WorkCard> {
-            val updated = events + todos + AgentEvent(author = "user", parts = listOf(AgentPart(type = "text", text = text)))
-            return workCards(updated, buildToolExecutionIndex(updated))
-        }
-        fun afterCommand(text: String): WorkCard = replayCommand(text).first { it.kind == "implementation_plan" }
-        for (command in listOf("/keep", ticket.replace("/approve", "/keep"))) {
-            val kept = replayCommand(command)
-            assertFalse(kept.any { it.kind == "todos" })
-            assertEquals(WorkStatus.Kept, kept.first().status)
-            assertEquals("plan 2", kept.first().markdown)
-        }
-        val staleKeep = replayCommand("/keep aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-        assertEquals("todos", staleKeep.first().kind)
-        assertEquals(WorkStatus.Pending, staleKeep[1].status)
-        assertEquals(WorkStatus.Approved, afterCommand("$ticket 执行附注").status)
-        assertEquals(WorkStatus.Kept, afterCommand(ticket.replace("/approve", "/keep")).status)
-        assertNull(afterCommand("/keep").approval)
-        assertEquals(WorkStatus.Historical, afterCommand("/plan 新需求").status)
-        assertEquals(WorkStatus.Pending, afterCommand("/approve aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").status)
+        val combined = events + checklist("pending")
+        val combinedCards = workCards(combined, buildToolExecutionIndex(combined))
+        assertEquals("todos", combinedCards.first().kind)
+        assertTrue(combinedCards.first().active)
+        assertEquals(WorkStatus.Current, combinedCards[1].status)
     }
 
     @Test
@@ -109,20 +82,11 @@ class AgentTimelineTest {
     }
 
     @Test
-    fun workCommandsHideTicketsAndPreserveNotes() {
-        val ticket = "12345678-1234-1234-1234-123456789012"
-        assertEquals("/approve $ticket", approvalCommand(ticket, "  "))
-        val approval = parseWorkCommand(approvalCommand(ticket, "  附注\n第二行  "))
-        assertEquals("附注\n第二行", approval?.body)
-        assertEquals("✓ 已批准实施方案，开始执行", approval?.label)
-        val keep = parseWorkCommand("/keep $ticket")
-        assertEquals("", keep?.body)
-        assertEquals("已仅保留实施方案，退出计划模式", keep?.label)
-        assertEquals(WorkCommandKind.Keep, parseWorkCommand("/keep")?.kind)
+    fun workCommandOnlyParsesPlanPrefix() {
         assertEquals("新需求", parseWorkCommand("/plan 新需求")?.body)
         assertEquals("进入 Plan 模式", parseWorkCommand("/plan")?.body)
-        assertNull(parseWorkCommand("/approve invalid"))
-        assertNull(parseWorkCommand("/keep $ticket extra"))
+        assertNull(parseWorkCommand("/approve 12345678-1234-1234-1234-123456789012"))
+        assertNull(parseWorkCommand("/keep"))
     }
 
     @Test

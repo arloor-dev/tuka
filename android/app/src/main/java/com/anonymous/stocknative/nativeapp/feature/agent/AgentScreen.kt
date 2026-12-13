@@ -537,7 +537,6 @@ fun AgentScreen(
         onSend = viewModel::send,
         onStop = viewModel::stopGeneration,
         onRollback = viewModel::rollbackTurn,
-        onExitPlan = viewModel::exitPlan,
         onDismissError = viewModel::dismissStreamError,
         onSelectModel = viewModel::selectModel,
         onSelectProject = viewModel::selectProject,
@@ -1162,9 +1161,8 @@ internal fun AgentChatContent(
     onRetryConnection: () -> Unit,
     onNewChat: () -> Unit,
     onConsumePendingPrompt: () -> Unit,
-    onSend: (String) -> Boolean,
+    onSend: (String, String?) -> Boolean,
     onStop: () -> Unit,
-    onExitPlan: (String, (Result<Unit>) -> Unit) -> Unit,
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -1202,6 +1200,7 @@ internal fun AgentChatContent(
             onConsumePendingPrompt()
         }
     }
+    var planMode by remember(uiState.activeTarget.id, uiState.conversationEpoch) { mutableStateOf(false) }
     var rollbackTarget by remember(conversationKey) { mutableStateOf<AgentEvent?>(null) }
     var rollbackBusy by remember { mutableStateOf(false) }
     var rollbackError by remember { mutableStateOf<String?>(null) }
@@ -1215,7 +1214,11 @@ internal fun AgentChatContent(
                     rollbackBusy = true
                     onRollback(target) { result ->
                         rollbackBusy = false
-                        result.onSuccess { inputState.setTextAndPlaceCursorAtEnd(target.text); rollbackTarget = null }
+                        result.onSuccess {
+                            inputState.setTextAndPlaceCursorAtEnd(target.text)
+                            planMode = target.mode == "plan" || parseWorkCommand(target.text) != null
+                            rollbackTarget = null
+                        }
                             .onFailure { rollbackError = it.message ?: "回滚失败" }
                     }
                 }) { Text(if (rollbackBusy) "正在停止并回滚…" else "回滚并编辑") }
@@ -1225,7 +1228,6 @@ internal fun AgentChatContent(
     }
 
     var composerFocused by remember { mutableStateOf(false) }
-    var exitingPlan by remember(uiState.activeTarget.id, conversationKey) { mutableStateOf(false) }
     var followOutput by remember { mutableStateOf(true) }
     var userHasDraggedList by remember { mutableStateOf(false) }
     var restoredConversationKey by remember { mutableStateOf<String?>(null) }
@@ -1244,23 +1246,37 @@ internal fun AgentChatContent(
     }
     val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
     val documents = remember(cards) { cards.associateBy { it.location } }
-    val pendingPlan = cards.firstOrNull { it.kind == "implementation_plan" }?.takeIf { it.status == WorkStatus.Pending }
+    val latestPlan = remember(cards) { cards.firstOrNull { it.kind == "implementation_plan" } }
     var readerKey by remember(conversationKey) { mutableStateOf<String?>(null) }
     var focusComposer by remember(conversationKey) { mutableStateOf(false) }
     val usedAttachmentSlots = uiState.pendingImages.size + uiState.pendingFiles.size + uiState.imageUploadsInProgress
     val reviewEnabled = !uiState.running && usedAttachmentSlots == 0 && uiState.pendingQuestion == null &&
         !uiState.conversationLoading && !uiState.targetOfflineOrAuthError
-    val approvePlan: (WorkCard) -> Unit = { card ->
-        val ticket = card.ticket
-        if (reviewEnabled && card == pendingPlan && ticket != null && onSend(approvalCommand(ticket, inputState.text.toString()))) {
-            inputState.clearText()
-            readerKey = null
+    val executePlan: (WorkCard) -> Unit = { card ->
+        if (reviewEnabled) {
+            val note = inputState.text.toString().trim()
+            val targetRef = if (card.artifactId.isNotEmpty()) {
+                "按实施方案《${card.title}》(v${card.revision}, artifact_id: ${card.artifactId})开始执行。"
+            } else {
+                "按实施方案《${card.title}》(v${card.revision})开始执行。"
+            }
+            val text = if (note.isEmpty()) targetRef else "$targetRef\n\n补充说明：$note"
+            if (onSend(text, null)) {
+                planMode = false
+                inputState.clearText()
+                readerKey = null
+            }
         }
     }
     val revisePlan: (WorkCard) -> Unit = { card ->
-        if (card != pendingPlan && card.artifactId.isNotEmpty()) {
-            val draft = stripPlanPrefix(inputState.text.toString())
-            inputState.setTextAndPlaceCursorAtEnd("/plan @artifact:${card.artifactId}:${card.revision} $draft")
+        planMode = true
+        if (card != latestPlan && inputState.text.isBlank()) {
+            val prefix = if (card.artifactId.isNotEmpty()) {
+                "基于实施方案《${card.title}》(v${card.revision}, artifact_id: ${card.artifactId})修订："
+            } else {
+                "基于实施方案《${card.title}》(v${card.revision})修订："
+            }
+            inputState.setTextAndPlaceCursorAtEnd(prefix)
         }
         readerKey = null
         focusComposer = true
@@ -1658,11 +1674,13 @@ internal fun AgentChatContent(
                                             (step as? ActivityStep.ToolCall)?.execution?.callLocation?.let(documents::get)
                                         }
                                         val regular = item.steps.filter { step ->
-                                            (step as? ActivityStep.ToolCall)?.execution?.callLocation?.let(documents::get) == null
+                                            val execution = (step as? ActivityStep.ToolCall)?.execution
+                                            execution == null || (execution.callLocation?.let(documents::get) == null &&
+                                                !isSuccessfulTodosExecution(execution))
                                         }
                                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                             if (regular.isNotEmpty()) ActivityGroupItem(
-                                                item = if (inline.isEmpty()) item else item.copy(steps = regular),
+                                                item = if (regular.size == item.steps.size) item else item.copy(steps = regular),
                                                 sessionId = uiState.activeSessionId,
                                                 subagentSteps = uiState.subagentSteps,
                                                 sessionRunning = uiState.running,
@@ -1679,8 +1697,13 @@ internal fun AgentChatContent(
                                                 },
                                             )
                                             inline.forEach { card ->
-                                                key(card.key) {
-                                                    WorkDocument(card) { readerKey = card.key }
+                                                val section = "todos:${card.workId}"
+                                                key(if (card.kind == "todos") section else card.key) {
+                                                    val expanded = expandedSections[section] == true
+                                                    WorkDocument(card, expanded) {
+                                                        if (card.kind == "todos") expandedSections[section] = !expanded
+                                                        else readerKey = card.key
+                                                    }
                                                 }
                                             }
                                             if (regular.isEmpty()) {
@@ -1873,7 +1896,7 @@ internal fun AgentChatContent(
             )
         }
         if (!blockingForLogin) {
-        val canSend = !exitingPlan && (input.isNotBlank() || uiState.pendingImages.isNotEmpty() || uiState.pendingFiles.isNotEmpty()) &&
+        val canSend = (input.isNotBlank() || uiState.pendingImages.isNotEmpty() || uiState.pendingFiles.isNotEmpty()) &&
             !uiState.conversationLoading &&
             uiState.imageUploadsInProgress == 0 &&
             !uiState.targetOfflineOrAuthError
@@ -1881,21 +1904,14 @@ internal fun AgentChatContent(
         val attachEnabled = usedAttachmentSlots < MAX_AGENT_ATTACHMENTS &&
             !uiState.conversationLoading &&
             !uiState.targetOfflineOrAuthError
-        val reviewing = remember(uiState.events) {
-            uiState.events.asReversed().firstNotNullOfOrNull { event ->
-                if (event.author == "system") event.parts.firstOrNull { it.type == "work_mode" }?.let { it.status == "plan" }
-                else if (event.isUser) parseWorkCommand(event.text)?.let { it.kind == WorkCommandKind.Plan } else null
-            } == true
-        }
         val selectedWork = cards.firstOrNull { it.key == readerKey }
         if (selectedWork != null) key(selectedWork.key) {
             WorkReader(
                 card = selectedWork,
-                canReview = reviewing && selectedWork == pendingPlan,
-                enabled = reviewEnabled && !exitingPlan && !rollbackBusy && !input.startsWith("/plan "),
+                enabled = reviewEnabled && !rollbackBusy,
                 draft = input.toString().trim(),
                 close = { readerKey = null },
-                approve = { approvePlan(selectedWork) },
+                execute = { executePlan(selectedWork) },
                 revise = { revisePlan(selectedWork) },
             ) {
                 MarkdownText(selectedWork.markdown, markdownRenderer, uiState.activeTarget, uiState.activeSessionId)
@@ -1941,32 +1957,14 @@ internal fun AgentChatContent(
                     showImages = supportsImages,
                     showFiles = supportsFiles,
                     attachEnabled = attachEnabled,
-                    plan = reviewing || input.startsWith("/plan "),
-                    planEnabled = !uiState.running && !uiState.conversationLoading && !rollbackBusy &&
-                        !exitingPlan && !(reviewing && uiState.targetOfflineOrAuthError),
+                    plan = planMode,
+                    planEnabled = !uiState.conversationLoading && !rollbackBusy,
                     onCamera = onAttachCamera,
                     onPhotos = onAttachImage,
                     onFiles = onAttachFile,
                     onTogglePlan = {
-                        val draft = inputState.text.toString()
-                        if (reviewing) {
-                            exitingPlan = true
-                            onExitPlan(pendingPlan?.ticket.orEmpty()) { result ->
-                                exitingPlan = false
-                                result.onSuccess {
-                                    if (draft.startsWith("/plan ") && inputState.text.toString() == draft) {
-                                        inputState.setTextAndPlaceCursorAtEnd(stripPlanPrefix(draft))
-                                        focusComposer = true
-                                    }
-                                }.onFailure {
-                                    Toast.makeText(context, "切换模式失败，请刷新会话或升级服务端", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        } else {
-                            val next = if (draft.startsWith("/plan ")) stripPlanPrefix(draft) else "/plan $draft"
-                            inputState.setTextAndPlaceCursorAtEnd(next)
-                            focusComposer = true
-                        }
+                        planMode = !planMode
+                        focusComposer = true
                     },
                 )
             }
@@ -2001,7 +1999,7 @@ internal fun AgentChatContent(
                         if (input.isEmpty()) {
                             Text(
                                 text = when {
-                                    reviewing && pendingPlan != null -> "输入修改意见，或打开方案审阅并批准…"
+                                    planMode -> "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
                                     supportsFiles -> "输入消息，或添加附件"
                                     supportsImages -> "输入消息，或添加图片"
                                     else -> "输入消息"
@@ -2061,7 +2059,7 @@ internal fun AgentChatContent(
                     .testTag("agent.send")
                     .clickable(enabled = canSend) {
                         followOutput = true
-                        if (onSend(inputState.text.toString())) {
+                        if (onSend(inputState.text.toString(), if (planMode) "plan" else null)) {
                             inputState.clearText()
                             // 发送后收起键盘,避免遮挡刚到达的回复。
                             keyboardController?.hide()
@@ -2275,7 +2273,6 @@ private fun QueuedMessagesPanel(
     }
 }
 
-internal fun stripPlanPrefix(text: String) = text.replaceFirst(Regex("^/plan (?:@artifact:\\S+ )?"), "")
 
 private object AboveComposer : PopupPositionProvider {
     override fun calculatePosition(
@@ -3030,7 +3027,9 @@ private fun UserEventMessage(
     onImageOpen: (List<ViewerImage>, Int) -> Unit,
     onFileOpen: (url: String, name: String, mimeType: String) -> Unit,
 ) {
-    val workCommand = remember(event.text) { parseWorkCommand(event.text) }
+    val workCommand = remember(event.text, event.mode) {
+        parseWorkCommand(event.text) ?: if (event.mode == "plan") WorkCommand(WorkCommandKind.Plan, "Plan", event.text) else null
+    }
     val body = workCommand?.body ?: event.text
     val userImages = event.parts.filter { it.isImage }.mapNotNull { part ->
         val source = part.url ?: part.data?.let { "data:${part.mimeType ?: "image/png"};base64,$it" }
