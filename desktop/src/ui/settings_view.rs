@@ -523,11 +523,11 @@ pub const DEEPSEEK_WEB_SEARCH_PROVIDERS: [&str; 3] = ["grok", "openai", "gemini"
 pub fn normalize_deepseek_web_search_mode(mode: &str) -> &'static str {
     if mode
         .trim()
-        .eq_ignore_ascii_case(DEEPSEEK_WEB_SEARCH_MODE_NATIVE)
+        .eq_ignore_ascii_case(DEEPSEEK_WEB_SEARCH_MODE_HOSTED)
     {
-        DEEPSEEK_WEB_SEARCH_MODE_NATIVE
-    } else {
         DEEPSEEK_WEB_SEARCH_MODE_HOSTED
+    } else {
+        DEEPSEEK_WEB_SEARCH_MODE_NATIVE
     }
 }
 
@@ -5000,6 +5000,10 @@ mod tests {
     fn deepseek_web_search_mode_and_priority_normalize_and_reorder() {
         assert_eq!(
             normalize_deepseek_web_search_mode(""),
+            DEEPSEEK_WEB_SEARCH_MODE_NATIVE
+        );
+        assert_eq!(
+            normalize_deepseek_web_search_mode("HOSTED_MODEL"),
             DEEPSEEK_WEB_SEARCH_MODE_HOSTED
         );
         assert_eq!(

@@ -33,6 +33,11 @@ use std::rc::Rc;
 
 type OnToggleActivity = Rc<dyn Fn(String, bool, bool, &mut App)>;
 
+/// Shared horizontal bounds for timeline content and the controls below it.
+pub(super) fn chat_content_column() -> gpui::Div {
+    div().w_full().max_w(px(780.)).mx_auto().px_6()
+}
+
 pub struct ChatEmptyStateContext {
     pub primary_root: String,
     pub has_models: bool,
@@ -1257,16 +1262,13 @@ pub fn render_chat_timeline(
     inline_artifacts: &mut HashMap<String, AnyElement>,
     cx: &App,
 ) -> AnyElement {
-    let list = v_flex()
+    let list = chat_content_column()
+        .v_flex()
         .id("chat-turns-list")
         .accessibility_id("tuka.chat.turns")
         .role(Role::List)
         .aria_label("任务消息记录")
-        .w_full()
-        .max_w(px(780.))
-        .mx_auto()
         .gap_3()
-        .px_6()
         .pt_5()
         .pb_8();
 

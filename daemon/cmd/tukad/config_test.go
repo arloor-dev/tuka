@@ -529,7 +529,7 @@ func TestLoadConfigDeepSeekWebSearchModesAndPriority(t *testing.T) {
 		return harness.ModelConfig{}
 	}
 
-	t.Run("default hosted mode follows grok > openai > gemini priority", func(t *testing.T) {
+	t.Run("default mode uses deepseek native search and ignores hosted models", func(t *testing.T) {
 		dir := t.TempDir()
 		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"}, func(k string) string {
 			return map[string]string{
@@ -542,8 +542,30 @@ func TestLoadConfigDeepSeekWebSearchModesAndPriority(t *testing.T) {
 			t.Fatal(err)
 		}
 		ds := findDeepSeek(t, cfg.Models)
+		if !ds.DeepSeekNativeSearch || ds.WebSearchModel != "" {
+			t.Fatalf("expected native search by default, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
+		}
+	})
+
+	t.Run("hosted mode follows default grok > openai > gemini priority", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+			DeepSeek: localsettings.ProviderConfig{
+				APIKey:        "ds-key",
+				WebSearchMode: localsettings.DeepSeekWebSearchModeHosted,
+			},
+			OpenAI: localsettings.ProviderConfig{APIKey: "oa-key"},
+			Gemini: localsettings.ProviderConfig{APIKey: "gm-key"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"}, nil, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds := findDeepSeek(t, cfg.Models)
 		if ds.DeepSeekNativeSearch || ds.WebSearchModel != harness.ProviderOpenAI {
-			t.Fatalf("expected openai ahead of gemini by default, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
+			t.Fatalf("expected openai ahead of gemini by default priority, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
 		}
 	})
 

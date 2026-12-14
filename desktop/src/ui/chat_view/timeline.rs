@@ -86,7 +86,13 @@ impl Render for ChatTimelineView {
             .role(Role::List)
             .aria_label("任务消息记录")
             .size_full()
-            .child(gpui::list(self.state.clone(), move |i, _, cx| row(i, cx)).size_full())
+            .child(
+                gpui::list(self.state.clone(), move |i, _, cx| {
+                    // Each item is a layout root. Auto margins need a full-width parent.
+                    div().w_full().child(row(i, cx)).into_any_element()
+                })
+                .size_full(),
+            )
             // GPUI 0.3.16 clears *all* size hints in the first prepaint and
             // on width changes. Seed missing hints after layout, once per resize.
             .child(
@@ -548,12 +554,9 @@ impl TimelinePlanCache {
         let (t, seg) = identity(&self.items[item]);
         let turn = &vm.turns[t];
         let id = turn.segment_element_id(t, seg);
-        let mut wrapper = v_flex()
-            .id(named_id(format!("{}:{:?}", self.rows.session, row.key)))
-            .w_full()
-            .max_w(px(780.))
-            .mx_auto()
-            .px_6();
+        let mut wrapper = chat_content_column()
+            .v_flex()
+            .id(named_id(format!("{}:{:?}", self.rows.session, row.key)));
         wrapper = if index == 0 {
             wrapper.pt_5()
         } else if self.rows.rows[index - 1].item != item {
@@ -588,7 +591,7 @@ impl TimelinePlanCache {
         if matches!(row.key.part, Part::Header | Part::Block(..)) {
             super::bench::ROWS.set(super::bench::ROWS.get() + 1);
         }
-        let inner = crate::ui::selectable_text::with_row_order(index, &self.rows.selection, || {
+        crate::ui::selectable_text::with_row_order(index, &self.rows.selection, || {
             match row.key.part {
                 Part::Header => wrapper
                     .child(render_assistant_header(format!("{id}:heading"), cx))
@@ -650,8 +653,7 @@ impl TimelinePlanCache {
                     cx,
                 ),
             }
-        });
-        div().w_full().child(inner).into_any_element()
+        })
     }
 }
 fn block_text(block: &MdBlock, chunk: Option<usize>, out: &mut Vec<String>) {

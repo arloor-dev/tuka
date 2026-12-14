@@ -415,8 +415,8 @@ func TestDeepSeekWebSearchSettingsPersistenceAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.DeepSeek.WebSearchMode != DeepSeekWebSearchModeHosted {
-		t.Fatalf("default webSearchMode = %q, want %q", view.DeepSeek.WebSearchMode, DeepSeekWebSearchModeHosted)
+	if view.DeepSeek.WebSearchMode != DeepSeekWebSearchModeNative {
+		t.Fatalf("default webSearchMode = %q, want %q", view.DeepSeek.WebSearchMode, DeepSeekWebSearchModeNative)
 	}
 	wantDefault := []string{"grok", "openai", "gemini"}
 	if strings.Join(view.DeepSeek.WebSearchPriority, ",") != strings.Join(wantDefault, ",") {
@@ -441,7 +441,7 @@ func TestDeepSeekWebSearchSettingsPersistenceAndValidation(t *testing.T) {
 
 	// No-op update matching defaults should not require restart.
 	var noop UpdateRequest
-	if err := json.Unmarshal([]byte(`{"deepseek":{"webSearchMode":"hosted_model","webSearchPriority":["grok","openai","gemini"]}}`), &noop); err != nil {
+	if err := json.Unmarshal([]byte(`{"deepseek":{"webSearchMode":"deepseek_native","webSearchPriority":["grok","openai","gemini"]}}`), &noop); err != nil {
 		t.Fatal(err)
 	}
 	restart, err := store.Update(ctx, noop)
@@ -449,9 +449,9 @@ func TestDeepSeekWebSearchSettingsPersistenceAndValidation(t *testing.T) {
 		t.Fatalf("noop update: restart=%v err=%v", restart, err)
 	}
 
-	// Switching to native mode and custom priority persists and requires restart.
+	// Switching to hosted mode and custom priority persists and requires restart.
 	var update UpdateRequest
-	if err := json.Unmarshal([]byte(`{"deepseek":{"webSearchMode":"deepseek_native","webSearchPriority":["openai","gemini"]}}`), &update); err != nil {
+	if err := json.Unmarshal([]byte(`{"deepseek":{"webSearchMode":"hosted_model","webSearchPriority":["openai","gemini"]}}`), &update); err != nil {
 		t.Fatal(err)
 	}
 	restart, err = store.Update(ctx, update)
@@ -462,8 +462,8 @@ func TestDeepSeekWebSearchSettingsPersistenceAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.DeepSeek.WebSearchMode != DeepSeekWebSearchModeNative {
-		t.Fatalf("webSearchMode = %q, want %q", view.DeepSeek.WebSearchMode, DeepSeekWebSearchModeNative)
+	if view.DeepSeek.WebSearchMode != DeepSeekWebSearchModeHosted {
+		t.Fatalf("webSearchMode = %q, want %q", view.DeepSeek.WebSearchMode, DeepSeekWebSearchModeHosted)
 	}
 	if got := strings.Join(view.DeepSeek.WebSearchPriority, ","); got != "openai,gemini,grok" {
 		t.Fatalf("webSearchPriority = %q, want openai,gemini,grok", got)

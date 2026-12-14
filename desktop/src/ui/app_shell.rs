@@ -14,8 +14,9 @@ use crate::ui::a11y::{
 use crate::ui::chat_view::{
     ChatEmptyStateContext, ChatTimelineCallbacks, ChatTimelineView, ReplyUsage,
     SubagentCompactionStatus, SubagentLiveStats, TimelinePlanCache, abbreviate_home,
-    format_short_url, normalize_screenshot_path_key, render_chat_timeline, render_empty_workbench,
-    render_usage_compact_pill, split_filename_dir, toggle_activity_override, virtual_enabled,
+    chat_content_column, format_short_url, normalize_screenshot_path_key, render_chat_timeline,
+    render_empty_workbench, render_usage_compact_pill, split_filename_dir,
+    toggle_activity_override, virtual_enabled,
 };
 use crate::ui::clipboard_image::{
     ClipboardPasteOutcome, PastedImagePayload, is_paste_keystroke, next_pasted_image_name,
@@ -11931,76 +11932,78 @@ impl TukaApp {
         self.run_notices
             .get(&self.current_vm.session_id)
             .map(|(message, stopped)| {
-                h_flex()
-                    .id("run-termination")
-                    .role(if *stopped { Role::Status } else { Role::Alert })
-                    .mx_auto()
-                    .max_w(px(732.))
-                    .w_full()
-                    .mb_4()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .rounded_md()
-                    .bg(if *stopped {
-                        theme.warning.opacity(0.12)
-                    } else {
-                        theme.danger.opacity(0.12)
-                    })
-                    .child(div().flex_1().min_w_0().text_sm().child(message.clone()))
-                    .when_some(
-                        self.chat_models
-                            .switch_back
-                            .get(&self.current_vm.session_id)
-                            .cloned(),
-                        |row, choice| {
-                            row.child(
-                                Button::new("restore-previous-model")
-                                    .secondary()
-                                    .xsmall()
-                                    .label(format!("切回 {}", choice.id))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.chat_models.select(choice.clone());
-                                        this.run_notices.remove(&this.current_vm.session_id);
-                                        this.chat_models
-                                            .switch_back
-                                            .remove(&this.current_vm.session_id);
-                                        cx.notify();
-                                    })),
+                chat_content_column()
+                    .pb_4()
+                    .child(
+                        h_flex()
+                            .id("run-termination")
+                            .role(if *stopped { Role::Status } else { Role::Alert })
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(if *stopped {
+                                theme.warning.opacity(0.12)
+                            } else {
+                                theme.danger.opacity(0.12)
+                            })
+                            .child(div().flex_1().min_w_0().text_sm().child(message.clone()))
+                            .when_some(
+                                self.chat_models
+                                    .switch_back
+                                    .get(&self.current_vm.session_id)
+                                    .cloned(),
+                                |row, choice| {
+                                    row.child(
+                                        Button::new("restore-previous-model")
+                                            .secondary()
+                                            .xsmall()
+                                            .label(format!("切回 {}", choice.id))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.chat_models.select(choice.clone());
+                                                this.run_notices
+                                                    .remove(&this.current_vm.session_id);
+                                                this.chat_models
+                                                    .switch_back
+                                                    .remove(&this.current_vm.session_id);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("new-chat-after-switch")
+                                            .secondary()
+                                            .xsmall()
+                                            .label("新建对话")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let provider = this.selected_model.clone();
+                                                let model = this.chat_models.selection.clone();
+                                                this.start_new_chat(cx);
+                                                if this.current_vm.session_id.is_empty() {
+                                                    this.selected_model = provider;
+                                                    this.chat_models.restore(model);
+                                                }
+                                            })),
+                                    )
+                                },
                             )
-                            .child(
-                                Button::new("new-chat-after-switch")
-                                    .secondary()
-                                    .xsmall()
-                                    .label("新建对话")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let provider = this.selected_model.clone();
-                                        let model = this.chat_models.selection.clone();
-                                        this.start_new_chat(cx);
-                                        if this.current_vm.session_id.is_empty() {
-                                            this.selected_model = provider;
-                                            this.chat_models.restore(model);
-                                        }
-                                    })),
-                            )
-                        },
-                    )
-                    .children(
-                        (!self
-                            .chat_models
-                            .switch_back
-                            .contains_key(&self.current_vm.session_id)
-                            && self.current_vm.turns.iter().any(|turn| turn.is_user()))
-                        .then(|| {
-                            Button::new("retry-run-notice")
-                                .secondary()
-                                .xsmall()
-                                .label("重试")
-                                .disabled(self.current_vm.running || self.session_loading)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.retry_turn(this.current_vm.turns.len(), cx)
-                                }))
-                        }),
+                            .children(
+                                (!self
+                                    .chat_models
+                                    .switch_back
+                                    .contains_key(&self.current_vm.session_id)
+                                    && self.current_vm.turns.iter().any(|turn| turn.is_user()))
+                                .then(|| {
+                                    Button::new("retry-run-notice")
+                                        .secondary()
+                                        .xsmall()
+                                        .label("重试")
+                                        .disabled(self.current_vm.running || self.session_loading)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.retry_turn(this.current_vm.turns.len(), cx)
+                                        }))
+                                }),
+                            ),
                     )
                     .into_any_element()
             })
@@ -13598,7 +13601,10 @@ impl TukaApp {
                                         cx,
                                     )),
                             )
-                            .children(self.run_notice_element(cx)),
+                            .children(
+                                self.run_notice_element(cx)
+                                    .map(|notice| div().w_full().child(notice)),
+                            ),
                     );
                 None
             };
@@ -13761,15 +13767,12 @@ impl TukaApp {
             } else {
                 status_text.clone()
             };
-            let mut status_row = h_flex()
+            let mut status_row = chat_content_column()
+                .h_flex()
                 .id("chat-run-status")
                 .accessibility_id("tuka.chat.run-status")
                 .role(Role::Status)
                 .aria_label(aria_label)
-                .w_full()
-                .max_w(px(780.))
-                .mx_auto()
-                .px_6()
                 .py_1p5()
                 .flex_wrap()
                 .justify_between()
@@ -13814,13 +13817,7 @@ impl TukaApp {
                 Vec::new()
             };
             if !queued_steers.is_empty() {
-                let mut steer_strip = v_flex()
-                    .w_full()
-                    .max_w(px(780.))
-                    .mx_auto()
-                    .px_6()
-                    .pb_1()
-                    .gap_1();
+                let mut steer_strip = chat_content_column().v_flex().pb_1().gap_1();
                 for s in &queued_steers {
                     let preview: String = s.text.chars().take(72).collect();
                     let suffix = if s.text.chars().count() > 72 {
@@ -13854,15 +13851,12 @@ impl TukaApp {
 
         let queued_messages = self.message_queue.messages(&self.current_vm.session_id);
         if !queued_messages.is_empty() {
-            let mut queue_strip = v_flex()
+            let mut queue_strip = chat_content_column()
+                .v_flex()
                 .id("queued-messages")
                 .accessibility_id("tuka.chat.queue")
                 .role(Role::List)
                 .aria_label("待发送消息队列，当前任务结束后按顺序发送")
-                .w_full()
-                .max_w(px(780.))
-                .mx_auto()
-                .px_6()
                 .pb_1()
                 .max_h(px(180.))
                 .overflow_y_scroll()
@@ -14032,11 +14026,7 @@ impl TukaApp {
                 }),
             };
             root = root.child(
-                div()
-                    .w_full()
-                    .max_w(px(780.))
-                    .mx_auto()
-                    .px_6()
+                chat_content_column()
                     .pt_2()
                     .pb_1()
                     .child(render_question_panel(
@@ -14058,57 +14048,47 @@ impl TukaApp {
             .contains_key(&self.current_vm.session_id)
         {
             root = root.child(
-                h_flex()
-                    .id("composer-question-lock")
-                    .role(Role::Status)
-                    .w_full()
-                    .max_w(px(732.))
-                    .mx_auto()
-                    .px_3()
-                    .py_2()
-                    .mb_3()
-                    .gap_2()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .child("请先在上方回答 Agent 的提问，或选择跳过。"),
-                    )
-                    .child(
-                        Button::new("stop-awaiting-question")
-                            .xsmall()
-                            .secondary()
-                            .label("停止任务")
-                            .disabled(
-                                self.cancelling_sessions
-                                    .contains(&self.current_vm.session_id),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_current_run(cx))),
-                    ),
+                chat_content_column().pb_3().child(
+                    h_flex()
+                        .id("composer-question-lock")
+                        .role(Role::Status)
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .child("请先在上方回答 Agent 的提问，或选择跳过。"),
+                        )
+                        .child(
+                            Button::new("stop-awaiting-question")
+                                .xsmall()
+                                .secondary()
+                                .label("停止任务")
+                                .disabled(
+                                    self.cancelling_sessions
+                                        .contains(&self.current_vm.session_id),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.cancel_current_run(cx)),
+                                ),
+                        ),
+                ),
             );
         } else if let Some(composer) = composer {
             root = root.child(
-                div()
-                    .w_full()
-                    .max_w(px(780.))
-                    .mx_auto()
-                    .px_6()
-                    .pb_4()
-                    .pt_1p5()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_2()
-                            .children(self.work_strip(
-                                latest_plan,
-                                &callbacks.on_work_action,
-                                cx,
-                            ))
-                            .child(composer),
-                    ),
+                chat_content_column().pb_4().pt_1p5().child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .children(self.work_strip(latest_plan, &callbacks.on_work_action, cx))
+                        .child(composer),
+                ),
             );
         }
 

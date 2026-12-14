@@ -69,7 +69,7 @@ Tuka 原生适配四类主流模型 Provider，并在 `daemon/internal/harness/m
 | Provider | 协议 / 接入方式 | 特色能力 |
 | :--- | :--- | :--- |
 | **OpenAI** | Responses API（API Key 或 Sign in with ChatGPT OAuth） | 支持自定义 `BaseURL`（OAuth 锁定官方端点）、高思考级别、上下文自动压缩、Prompt Cache 诊断 |
-| **DeepSeek** | Responses 兼容接口 | 固定使用 `deepseek-flash` 处理文字和图片，联网搜索可选 DeepSeek 原生独立 Search API（`/v1/tools/search`）或按自定义优先级桥接其他模型（Grok / OpenAI / Gemini）内置搜索能力 |
+| **DeepSeek** | Responses 兼容接口 | 固定使用 `deepseek-flash` 处理文字和图片，联网搜索默认使用 DeepSeek 原生独立 Search API（`/v1/tools/search`），也支持按自定义优先级桥接其他模型（Grok / OpenAI / Gemini）内置搜索能力 |
 | **Grok (xAI)** | Responses API | 内置原生 Hosted Web Search，支持高上下文预算 |
 | **Google Gemini** | Vertex AI（API Key / GCP ADC / 服务账号 JSON）或 Google AI Studio | 支持 Thought Signatures 保留、原生 Web Search、超大上下文窗口 |
 

@@ -50,19 +50,19 @@ func DefaultDeepSeekWebSearchPriority() []string {
 
 // NormalizeDeepSeekWebSearchMode normalizes persisted/request DeepSeek webSearchMode values.
 func NormalizeDeepSeekWebSearchMode(mode string) string {
-	if strings.EqualFold(strings.TrimSpace(mode), DeepSeekWebSearchModeNative) {
-		return DeepSeekWebSearchModeNative
+	if strings.EqualFold(strings.TrimSpace(mode), DeepSeekWebSearchModeHosted) {
+		return DeepSeekWebSearchModeHosted
 	}
-	return DeepSeekWebSearchModeHosted
+	return DeepSeekWebSearchModeNative
 }
 
 // ValidateDeepSeekWebSearchMode validates a requested DeepSeek webSearchMode value.
 func ValidateDeepSeekWebSearchMode(mode string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "", DeepSeekWebSearchModeHosted:
-		return DeepSeekWebSearchModeHosted, nil
-	case DeepSeekWebSearchModeNative:
+	case "", DeepSeekWebSearchModeNative:
 		return DeepSeekWebSearchModeNative, nil
+	case DeepSeekWebSearchModeHosted:
+		return DeepSeekWebSearchModeHosted, nil
 	default:
 		return "", ErrInvalidWebSearch
 	}
