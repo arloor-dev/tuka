@@ -811,7 +811,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		if imageFilesErr != nil {
 			logger.Warn("Feishu local image reader unavailable", "error", imageFilesErr)
 		}
-		feishuImages := &feishuImageFetcher{
+		feishuImages := &channelImageFetcher{
 			compositeImageFetcher: imageFetcher,
 			files:                 imageFiles,
 			runDirs:               runScreenshotDirs,
@@ -880,7 +880,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		if imageFilesErr != nil {
 			logger.Warn("Weixin local image reader unavailable", "error", imageFilesErr)
 		}
-		weixinImages := &feishuImageFetcher{
+		weixinImages := &channelImageFetcher{
 			compositeImageFetcher: imageFetcher,
 			files:                 imageFiles,
 			runDirs:               runScreenshotDirs,
@@ -1161,22 +1161,27 @@ func (c *compositeImageFetcher) FetchImage(ctx context.Context, rawURL string) (
 	return c.remote.FetchImage(ctx, rawURL)
 }
 
-// feishuImageFetcher also serves native paths emitted by the agent. The HTTP
+// channelImageFetcher also serves native paths emitted by the agent. The HTTP
 // image proxy uses compositeImageFetcher directly and accepts no native paths.
-type feishuImageFetcher struct {
+type channelImageFetcher struct {
 	*compositeImageFetcher
 	files   *webtools.FileService
 	runDirs []string
 }
 
-func (f *feishuImageFetcher) FetchImage(ctx context.Context, source string) ([]byte, string, error) {
-	if _, ok := localmedia.ParseReference(source); !ok && filepath.IsAbs(source) {
+func (f *channelImageFetcher) FetchImage(ctx context.Context, source string) ([]byte, string, error) {
+	source, kind := localmedia.ParseChannelImage(source)
+	switch kind {
+	case localmedia.RemoteImage, localmedia.StoredImage:
+		return f.compositeImageFetcher.FetchImage(ctx, source)
+	case localmedia.LocalImage:
 		if f.files == nil {
 			return nil, "", fmt.Errorf("local image reader unavailable")
 		}
 		return f.files.ReadLocalImage(ctx, source, f.runDirs, 0)
+	default:
+		return nil, "", fmt.Errorf("invalid channel image source")
 	}
-	return f.compositeImageFetcher.FetchImage(ctx, source)
 }
 
 func assembleTools(

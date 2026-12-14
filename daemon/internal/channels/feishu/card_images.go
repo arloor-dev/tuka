@@ -5,14 +5,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net/url"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/localmedia"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
@@ -218,21 +217,15 @@ func renderCardMarkdown(ctx context.Context, content string, images *cardImages,
 		if label == "" {
 			label = "图片"
 		}
-		lower := strings.ToLower(source)
-		remote := strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://")
-		stored := strings.HasPrefix(source, "tuka-media://") || strings.HasPrefix(source, "/api/chat/media/")
-		localFile := false
-		if !remote && !stored {
-			source = localCardImagePath(source)
-			localFile = source != ""
-		}
+		source, kind := localmedia.ParseChannelImage(source)
+		remote := kind == localmedia.RemoteImage
 
 		fallback := label
 		if remote {
 			fallback = "[" + label + "](" + groups[2] + ")"
 		}
-		if images != nil && images.resolver != nil && (remote || stored || localFile) {
-			key, settled := images.entry(ctx, source, localFile).result()
+		if images != nil && images.resolver != nil && kind != localmedia.InvalidImage {
+			key, settled := images.entry(ctx, source, kind == localmedia.LocalImage).result()
 			if key != "" {
 				return "![" + alt + "](" + key + ")"
 			}
@@ -245,30 +238,4 @@ func renderCardMarkdown(ctx context.Context, content string, images *cardImages,
 		}
 		return fallback + "（图片上传失败）"
 	})
-}
-
-func localCardImagePath(source string) string {
-	if strings.HasPrefix(strings.ToLower(source), "file://") {
-		u, err := url.Parse(source)
-		if err != nil || u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
-			return ""
-		}
-		source = u.Path
-		if filepath.VolumeName(strings.TrimPrefix(source, "/")) != "" {
-			source = strings.TrimPrefix(source, "/")
-		}
-	}
-	if !filepath.IsAbs(source) {
-		return ""
-	}
-	source = filepath.Clean(source)
-	if filepath.Separator == '\\' {
-		// Reject UNC shares, device paths and alternate data streams.
-		volume := filepath.VolumeName(source)
-		relative := strings.TrimPrefix(strings.TrimPrefix(source, volume), "\\")
-		if len(volume) != 2 || !filepath.IsLocal(relative) {
-			return ""
-		}
-	}
-	return source
 }

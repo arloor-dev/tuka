@@ -113,16 +113,17 @@ func TestRenderCardMarkdownAcceptsFileURLsAndSkipsImageExamples(t *testing.T) {
 	examplePath := filepath.Join(filepath.Dir(source), "example.png")
 	example := "![例子](" + filepath.ToSlash(examplePath) + ")"
 	preserved := "`" + example + "`" + "\n\n~~~markdown\n" + example + "\n~~~\n\n\\" + example + "\n"
-	content := preserved + "![截图](<" + imageURL + ">)"
+	relative := "speedtest/result.png"
+	content := preserved + "![截图](<" + imageURL + ">)\n\n![相对截图](" + relative + ")"
 	fetcher := &fakeCardImageFetcher{}
 	images := &cardImages{resolver: newCardImageResolver(fetcher, fakeImageUploader{}, nil)}
 	renderCardMarkdown(t.Context(), content, images, false)
 	waitSettled(t, images)
-	if got, want := renderCardMarkdown(t.Context(), content, images, true), preserved+"![截图](img_v3_uploaded)"; got != want {
+	if got, want := renderCardMarkdown(t.Context(), content, images, true), preserved+"![截图](img_v3_uploaded)\n\n![相对截图](img_v3_uploaded)"; got != want {
 		t.Fatalf("render = %q, want %q", got, want)
 	}
-	if fetcher.count(source) != 1 || fetcher.count(examplePath) != 0 {
-		t.Fatal("expected only the file URL image to be fetched")
+	if fetcher.count(source) != 1 || fetcher.count(filepath.FromSlash(relative)) != 1 || fetcher.count(examplePath) != 0 {
+		t.Fatal("expected only the file URL and relative image to be fetched")
 	}
 }
 

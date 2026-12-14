@@ -11,7 +11,7 @@ import (
 	webtools "github.com/arloor/tuka/daemon/internal/tools"
 )
 
-func TestFeishuImageFetcherReadsLocalScreenshotsWithFilePolicy(t *testing.T) {
+func TestChannelImageFetcherReadsLocalScreenshotsWithFilePolicy(t *testing.T) {
 	workspace := t.TempDir()
 	private := t.TempDir()
 	runDir := filepath.Join(private, "computer-runs")
@@ -30,29 +30,40 @@ func TestFeishuImageFetcherReadsLocalScreenshotsWithFilePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy := &compositeImageFetcher{}
-	fetcher := &feishuImageFetcher{compositeImageFetcher: proxy, files: files, runDirs: []string{runDir}}
+	fetcher := &channelImageFetcher{compositeImageFetcher: proxy, files: files, runDirs: []string{runDir}}
+	workspaceRelative := filepath.Join(workspace, "speedtest", "shot.png")
+	if err := os.MkdirAll(filepath.Dir(workspaceRelative), 0700); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		path    string
+		source  string
 		allowed bool
 	}{
-		{filepath.Join(workspace, "wechat login.png"), true},
-		{filepath.Join(runScreenshots, "shot-1.png"), true},
-		{filepath.Join(private, "private.png"), false},
-		{filepath.Join(runScreenshots, "other.png"), false},
+		{path: filepath.Join(workspace, "wechat login.png"), allowed: true},
+		{path: workspaceRelative, source: "speedtest/shot.png", allowed: true},
+		{path: filepath.Join(workspace, "100%.png"), source: "100%.png", allowed: true},
+		{path: filepath.Join(runScreenshots, "shot-1.png"), allowed: true},
+		{path: filepath.Join(private, "private.png"), allowed: false},
+		{path: filepath.Join(runScreenshots, "other.png"), allowed: false},
 	} {
 		if err := os.WriteFile(tc.path, pngData.Bytes(), 0600); err != nil {
 			t.Fatal(err)
 		}
-		data, mime, err := fetcher.FetchImage(t.Context(), tc.path)
+		source := tc.source
+		if source == "" {
+			source = tc.path
+		}
+		data, mime, err := fetcher.FetchImage(t.Context(), source)
 		if tc.allowed {
 			if err != nil || mime != "image/png" || !bytes.Equal(data, pngData.Bytes()) {
-				t.Errorf("fetch %q: got MIME %q and error %v", tc.path, mime, err)
+				t.Errorf("fetch %q: got MIME %q and error %v", source, mime, err)
 			}
 		} else if err == nil {
-			t.Errorf("read protected image %q", tc.path)
+			t.Errorf("read protected image %q", source)
 		}
-		if _, _, err := proxy.FetchImage(t.Context(), tc.path); err == nil {
-			t.Errorf("HTTP image proxy read local image %q", tc.path)
+		if _, _, err := proxy.FetchImage(t.Context(), source); err == nil {
+			t.Errorf("HTTP image proxy read local image %q", source)
 		}
 	}
 }
