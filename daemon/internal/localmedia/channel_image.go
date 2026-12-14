@@ -2,6 +2,7 @@ package localmedia
 
 import (
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -52,6 +53,14 @@ func ParseChannelImage(raw string) (string, ChannelImageKind) {
 		(!filepath.IsAbs(source) && imageScheme.MatchString(source)) {
 		return "", InvalidImage
 	}
+	// Expand before cleaning so ~/../ is relative to home, not the workspace.
+	if strings.HasPrefix(filepath.ToSlash(source), "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return "", InvalidImage
+		}
+		source = filepath.Join(home, source[2:])
+	}
 	path := filepath.Clean(source)
 	if filepath.IsAbs(path) {
 		if filepath.Separator == '\\' {
@@ -63,9 +72,14 @@ func ParseChannelImage(raw string) (string, ChannelImageKind) {
 		}
 		return path, LocalImage
 	}
-	// Never allow FileService to expand '~' outside the workspace.
+	// Keep explicit parent hops, but validate the remaining path (including
+	// Windows drive-relative paths, reserved names and alternate streams).
+	tail := path
+	for strings.HasPrefix(tail, ".."+string(filepath.Separator)) {
+		tail = tail[3:]
+	}
 	if path == "." || path == "~" || strings.HasPrefix(filepath.ToSlash(path), "~/") ||
-		imageScheme.MatchString(path) || !filepath.IsLocal(path) {
+		imageScheme.MatchString(tail) || !filepath.IsLocal(tail) {
 		return "", InvalidImage
 	}
 	return path, LocalImage

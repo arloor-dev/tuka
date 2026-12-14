@@ -195,6 +195,15 @@ func (s *inspectImageService) load(ctx context.Context, item InspectImageSource)
 	return img, err
 }
 
+// ReadChannelImage treats explicit parent paths in outbound Markdown like
+// absolute paths. Ordinary relative paths retain the workspace symlink check.
+func (s *FileService) ReadChannelImage(ctx context.Context, path string, runDirs []string) ([]byte, string, error) {
+	if strings.HasPrefix(filepath.ToSlash(path), "../") {
+		path = filepath.Join(s.workingDirectory, path)
+	}
+	return s.ReadLocalImage(ctx, path, runDirs, 0)
+}
+
 // ReadLocalImage uses the file tool's path rules, with a narrow exception for
 // browser and computer run screenshots. A non-positive maxBytes uses 10 MiB.
 func (s *FileService) ReadLocalImage(ctx context.Context, path string, runDirs []string, maxBytes int64) ([]byte, string, error) {

@@ -12,8 +12,14 @@ import (
 )
 
 func TestChannelImageFetcherReadsLocalScreenshotsWithFilePolicy(t *testing.T) {
-	workspace := t.TempDir()
-	private := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	workspace := filepath.Join(home, "workspace")
+	if err := os.Mkdir(workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(home, "private")
 	runDir := filepath.Join(private, "computer-runs")
 	runScreenshots := filepath.Join(runDir, "session", "run", "screenshots")
 	if err := os.MkdirAll(runScreenshots, 0700); err != nil {
@@ -43,6 +49,11 @@ func TestChannelImageFetcherReadsLocalScreenshotsWithFilePolicy(t *testing.T) {
 		{path: filepath.Join(workspace, "wechat login.png"), allowed: true},
 		{path: workspaceRelative, source: "speedtest/shot.png", allowed: true},
 		{path: filepath.Join(workspace, "100%.png"), source: "100%.png", allowed: true},
+		{path: filepath.Join(home, "home.png"), source: "~/home.png", allowed: true},
+		{path: filepath.Join(home, "outside.png"), source: "../outside.png", allowed: true},
+		{path: filepath.Join(home, ".env.png"), source: "../.env.png", allowed: false},
+		{path: filepath.Join(private, "blocked.png"), source: "~/private/blocked.png", allowed: false},
+		{path: filepath.Join(private, "blocked.png"), source: "../private/blocked.png", allowed: false},
 		{path: filepath.Join(runScreenshots, "shot-1.png"), allowed: true},
 		{path: filepath.Join(private, "private.png"), allowed: false},
 		{path: filepath.Join(runScreenshots, "other.png"), allowed: false},
@@ -65,5 +76,8 @@ func TestChannelImageFetcherReadsLocalScreenshotsWithFilePolicy(t *testing.T) {
 		if _, _, err := proxy.FetchImage(t.Context(), source); err == nil {
 			t.Errorf("HTTP image proxy read local image %q", source)
 		}
+	}
+	if _, _, err := files.ReadLocalImage(t.Context(), "../outside.png", nil, 0); err == nil {
+		t.Fatal("non-channel image reader accepted a relative workspace escape")
 	}
 }

@@ -1178,7 +1178,7 @@ func (f *channelImageFetcher) FetchImage(ctx context.Context, source string) ([]
 		if f.files == nil {
 			return nil, "", fmt.Errorf("local image reader unavailable")
 		}
-		return f.files.ReadLocalImage(ctx, source, f.runDirs, 0)
+		return f.files.ReadChannelImage(ctx, source, f.runDirs)
 	default:
 		return nil, "", fmt.Errorf("invalid channel image source")
 	}

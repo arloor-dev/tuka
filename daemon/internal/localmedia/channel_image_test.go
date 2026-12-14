@@ -10,6 +10,9 @@ import (
 func TestParseChannelImage(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	absolute := filepath.Join(t.TempDir(), "shot 100%.png")
+	home := filepath.Join(t.TempDir(), "home")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	fileURL := url.URL{Scheme: "file", Host: "localhost", Path: "/" + strings.TrimPrefix(filepath.ToSlash(absolute), "/")}
 	for _, tc := range []struct {
 		input string
@@ -17,6 +20,11 @@ func TestParseChannelImage(t *testing.T) {
 		kind  ChannelImageKind
 	}{
 		{"./speedtest/100%.png", filepath.Join("speedtest", "100%.png"), LocalImage},
+		{"~/Downloads/shot.png", filepath.Join(home, "Downloads", "shot.png"), LocalImage},
+		{filepath.FromSlash("~/shot.png"), filepath.Join(home, "shot.png"), LocalImage},
+		{"~/../shot.png", filepath.Join(filepath.Dir(home), "shot.png"), LocalImage},
+		{"dir/../../outside.png", filepath.FromSlash("../outside.png"), LocalImage},
+		{"../../outside.png", filepath.FromSlash("../../outside.png"), LocalImage},
 		{absolute, absolute, LocalImage},
 		{fileURL.String(), absolute, LocalImage},
 		{" HTTPS://example.com/a.png ", "HTTPS://example.com/a.png", RemoteImage},
@@ -32,14 +40,14 @@ func TestParseChannelImage(t *testing.T) {
 
 func TestParseChannelImageRejectsInvalidSources(t *testing.T) {
 	invalid := []string{
-		"", ".", "../outside.png", "dir/../../outside.png", "~/shot.png", "./~/shot.png",
+		"", ".", "..", "../..", "~", "./~/shot.png", "../ftp://host/shot.png",
 		"file://", "file://host/shot.png", "file://user@localhost/shot.png",
 		"file:////host/share/shot.png", "file:///bad%.png", "//host/share/shot.png",
 		"ftp://host/100%.png", "data:image/png;base64,abcd", URIPrefix + "bad", DisplayPathPrefix + "bad",
 	}
 	if filepath.Separator == '\\' {
 		invalid = append(invalid, `C:shot.png`, `C:\dir\shot.png:stream`, `\\host\share\shot.png`,
-			`\\?\C:\shot.png`, `\\.\C:\shot.png`, `~\shot.png`, `dir\NUL.png`)
+			`\\?\C:\shot.png`, `\\.\C:\shot.png`, `..\NUL.png`, `..\shot.png:stream`, `dir\NUL.png`)
 	}
 	for _, input := range invalid {
 		if got, kind := ParseChannelImage(input); kind != InvalidImage || got != "" {
