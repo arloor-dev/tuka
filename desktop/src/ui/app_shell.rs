@@ -1127,7 +1127,7 @@ impl TukaApp {
             .retain(|(_, pending)| pending != &action);
         match action {
             BannerAction::ApproveFeishu(code) => {
-                self.open_settings_tab(SettingsTab::Feishu, cx);
+                self.open_settings_tab(SettingsTab::Channels, cx);
                 self.settings_inputs
                     .feishu_pairing_code
                     .update(cx, |s, cx| s.set_value(code, window, cx));
@@ -3049,7 +3049,7 @@ impl TukaApp {
                 self.settings_inputs.remote_dirty(&self.settings, cx)
                     || self.remote_enabled_draft != self.settings.remote_access.enabled
             }
-            SettingsTab::Feishu => {
+            SettingsTab::Channels => {
                 self.settings_inputs.feishu_dirty(&self.settings, cx)
                     || self.allow_unbound_dm_draft != self.settings.feishu.allow_unbound_dm
             }
@@ -3067,7 +3067,7 @@ impl TukaApp {
                     || self.settings_inputs.sched_time.read(cx).value().as_str() != "09:00"
                     || self.schedule_draft_kind != "daily"
             }
-            SettingsTab::Browser | SettingsTab::Workspace | SettingsTab::Weixin => false,
+            SettingsTab::Browser | SettingsTab::Workspace => false,
         }
     }
 
@@ -3130,7 +3130,7 @@ impl TukaApp {
                 self.settings_inputs
                     .hydrate_remote(&self.settings, window, cx);
             }
-            SettingsTab::Feishu => {
+            SettingsTab::Channels => {
                 self.allow_unbound_dm_draft = self.settings.feishu.allow_unbound_dm;
                 self.settings_inputs
                     .hydrate_feishu(&self.settings, window, cx);
@@ -3141,7 +3141,7 @@ impl TukaApp {
                 self.discard_memory_edit(window, cx);
             }
             SettingsTab::Schedules => self.reset_schedule_form(window, cx),
-            SettingsTab::Browser | SettingsTab::Workspace | SettingsTab::Weixin => {}
+            SettingsTab::Browser | SettingsTab::Workspace => {}
         }
     }
 
@@ -11318,6 +11318,9 @@ impl TukaApp {
             "error" => ("微信连接异常", theme.danger),
             _ => ("微信未连接", quiet),
         };
+        let channels_tip =
+            SharedString::from(format!("{feishu_tip} · {weixin_tip} · 点击管理消息渠道"));
+        let channels_tip_tooltip = channels_tip.clone();
         let (browser_tip, browser_color) = if self.browser_bridge_status_unavailable {
             ("浏览器扩展状态暂不可用 · 点击查看安装指引", quiet)
         } else {
@@ -11726,18 +11729,18 @@ impl TukaApp {
                             )
                             .child(
                                 h_flex()
-                                    .id("sidebar-feishu-status")
-                                    .accessibility_id("tuka.statusbar.feishu")
+                                    .id("sidebar-channels-status")
+                                    .accessibility_id("tuka.statusbar.channels")
                                     .role(Role::Button)
-                                    .aria_label(feishu_tip)
+                                    .aria_label(channels_tip)
                                     .tooltip(move |window, cx| {
-                                        Tooltip::new(feishu_tip).build(window, cx)
+                                        Tooltip::new(channels_tip_tooltip.clone()).build(window, cx)
                                     })
                                     .focusable()
                                     .tab_stop(true)
                                     .h(px(30.))
                                     .px_2()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .justify_center()
                                     .items_center()
                                     .rounded(px(8.))
@@ -11747,61 +11750,37 @@ impl TukaApp {
                                     .hover(move |s| s.bg(theme.popover).border_color(hover_border))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings_tab(SettingsTab::Feishu, cx);
+                                        this.open_settings_tab(SettingsTab::Channels, cx);
                                     }))
                                     .on_key_down(cx.listener(|this, event, _, cx| {
                                         if is_activation_key(event) {
                                             cx.stop_propagation();
-                                            this.open_settings_tab(SettingsTab::Feishu, cx);
+                                            this.open_settings_tab(SettingsTab::Channels, cx);
                                         }
                                     }))
-                                    .child(div().size(px(7.)).rounded_full().bg(feishu_color))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .size(px(6.5))
+                                                    .rounded_full()
+                                                    .bg(feishu_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size(px(6.5))
+                                                    .rounded_full()
+                                                    .bg(weixin_color),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_medium()
                                             .text_color(theme.foreground.opacity(0.78))
-                                            .child("飞书"),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("sidebar-weixin-status")
-                                    .accessibility_id("tuka.statusbar.weixin")
-                                    .role(Role::Button)
-                                    .aria_label(weixin_tip)
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(weixin_tip).build(window, cx)
-                                    })
-                                    .focusable()
-                                    .tab_stop(true)
-                                    .h(px(30.))
-                                    .px_2()
-                                    .gap_1()
-                                    .justify_center()
-                                    .items_center()
-                                    .rounded(px(8.))
-                                    .bg(theme.popover.opacity(0.75))
-                                    .border_1()
-                                    .border_color(card_border)
-                                    .hover(move |s| s.bg(theme.popover).border_color(hover_border))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings_tab(SettingsTab::Weixin, cx);
-                                    }))
-                                    .on_key_down(cx.listener(|this, event, _, cx| {
-                                        if is_activation_key(event) {
-                                            cx.stop_propagation();
-                                            this.open_settings_tab(SettingsTab::Weixin, cx);
-                                        }
-                                    }))
-                                    .child(div().size(px(7.)).rounded_full().bg(weixin_color))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(theme.foreground.opacity(0.78))
-                                            .child("微信"),
+                                            .child("渠道"),
                                     ),
                             )
                             .child(
@@ -16865,7 +16844,7 @@ impl TukaApp {
         }
 
         let body = match self.settings_tab {
-            SettingsTab::Models | SettingsTab::Feishu
+            SettingsTab::Models | SettingsTab::Channels
                 if self.settings_saving && !self.settings_saving_inline =>
             {
                 h_flex()
@@ -17025,10 +17004,13 @@ impl TukaApp {
                     this.set_banner(label, false, cx);
                 },
             ),
-            SettingsTab::Feishu => render_feishu_panel(
+            SettingsTab::Channels => render_channels_panel(
                 &self.settings,
                 &self.feishu_status,
                 &self.feishu_bind,
+                &self.weixin_status,
+                self.weixin_login.as_ref(),
+                self.weixin_qr_image.clone(),
                 &self.settings_inputs,
                 self.allow_unbound_dm_draft,
                 cx,
@@ -17107,13 +17089,6 @@ impl TukaApp {
                             })
                     });
                 },
-            ),
-            SettingsTab::Weixin => render_weixin_panel(
-                &self.weixin_status,
-                self.weixin_login.as_ref(),
-                self.weixin_qr_image.clone(),
-                &self.settings_inputs,
-                cx,
                 |this, window, cx| this.start_weixin_login(window, cx),
                 |this, code, window, cx| this.submit_weixin_verify_code(code, window, cx),
                 |this, window, cx| this.reconnect_weixin(window, cx),
@@ -18468,12 +18443,12 @@ impl Render for TukaApp {
                             .label(label)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let next = action.clone();
-                                let stays_on_feishu =
+                                let stays_on_channels =
                                     matches!(action, BannerAction::ApproveFeishu(_))
                                         && this.active_page == ActivePage::Settings
-                                        && this.settings_tab == SettingsTab::Feishu;
+                                        && this.settings_tab == SettingsTab::Channels;
                                 if matches!(action, BannerAction::Unarchive(_))
-                                    || stays_on_feishu
+                                    || stays_on_channels
                                     || !this.confirm_discard(
                                         move |this, window, cx| {
                                             this.open_banner_action(next.clone(), window, cx)
