@@ -41,6 +41,7 @@ impl TukaApp {
             && !self.session_loading
             && !self.current_vm.running
             && !self.running_sessions.contains(sid)
+            && !self.compacting_sessions.contains(sid)
             && !self.pending_questions.contains_key(sid)
             && self.uploading_attachments == 0
             && !self.models_loading
@@ -141,7 +142,6 @@ impl TukaApp {
                 let artifact_id = doc.artifact_id.map(str::to_owned);
                 let is_latest = artifacts.latest_plan().is_some_and(|p| p.key == key);
                 if matches!(action, WorkAction::Revise) {
-                    self.work.plan_mode = true;
                     if !is_latest {
                         let draft = self.composer_input.read(cx).value();
                         if draft.trim().is_empty() {

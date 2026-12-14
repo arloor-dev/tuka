@@ -8,7 +8,7 @@ import type { ComponentPropsWithoutRef, ReactNode, WheelEvent as ReactWheelEvent
 import { createPortal } from "react-dom";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { isSuccessfulTodosExecution, parseWorkCommand, WorkDocument, workCards, type ReviewActions, type WorkCard } from "./work-panel";
+import { isSuccessfulTodosExecution, parseWorkCommand, todoCardFromExecution, WorkDocument, workCards, type ReviewActions, type WorkCard } from "./work-panel";
 import {
   ArrowDownIcon,
   ArrowPathIcon,
@@ -412,6 +412,7 @@ export interface EarlyToolResult {
 }
 
 export interface SessionDetail {
+  canCompact?: boolean;
   session: ChatSession | null;
   events: AgentEvent[];
   totalEvents?: number;
@@ -436,6 +437,7 @@ export interface RunEventsDetail {
   running: boolean;
   pendingQuestion: TukaPendingQuestion | null;
   earlyToolResults: EarlyToolResult[];
+  error: string | null;
 }
 
 export interface StreamPacket {
@@ -451,6 +453,8 @@ export const SESSION_KEY_PREFIX = "session:";
 export const DRAFT_KEY_PREFIX = "draft:";
 
 export interface ConversationView {
+  canCompact?: boolean;
+  compactPending?: boolean;
   events: AgentEvent[];
   etag?: string | null;
   imageDimensions?: ImageDimensionsMap;
@@ -889,8 +893,10 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
     data?.hasMoreEvents === true ||
     (eventsOffset !== undefined && eventsOffset > 0);
 
+  const canCompact = root?.canCompact ?? data?.canCompact;
   return {
     session,
+    canCompact: typeof canCompact === "boolean" ? canCompact : undefined,
     imageDimensions,
     running: root?.running === true || data?.running === true,
     share: shareToken
@@ -928,6 +934,9 @@ export function extractRunEventsDetail(payload: unknown): RunEventsDetail {
       ? rawCursor
       : 0;
 
+  const rawError = asRecord(root?.error ?? data?.error);
+  const errorMessage = rawError ? formatAgentError(rawError) : null;
+
   return {
     events: rawEvents
       .map((event, index) =>
@@ -942,7 +951,27 @@ export function extractRunEventsDetail(payload: unknown): RunEventsDetail {
     pendingQuestion: normalizePendingQuestion(
       root?.pendingQuestion ?? data?.pendingQuestion
     ),
+    error: errorMessage,
   };
+}
+
+export function hasCompactableHistory(events: AgentEvent[]): boolean {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i];
+    if (!event || event.partial) continue;
+    const compactionParts = event.parts.filter((part) => part.type === "compaction");
+    if (compactionParts.length > 0 && compactionParts.length === event.parts.length) {
+      const completed = compactionParts.some(
+        (part) => (part.status || "completed").trim().toLowerCase() === "completed"
+      );
+      if (completed) return false;
+      continue;
+    }
+    if (event.parts.some((part) => part.type !== "compaction")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function eventText(event: AgentEvent): string {
@@ -2778,19 +2807,25 @@ export const CompactionStatusBanner = memo(function CompactionStatusBanner({
   const canExpand = summary.length > 0;
   const detail = readCompactionDetail(part);
 
-  const isIdle =
-    (typeof asRecord(part.result)?.trigger === "string"
+  const trigger =
+    typeof asRecord(part.result)?.trigger === "string"
       ? (asRecord(part.result)?.trigger as string).trim().toLowerCase()
-      : "") === "idle";
+      : "";
+  const isIdle = trigger === "idle";
+  const isManual = trigger === "manual";
   const label = isCompacting
     ? "正在压缩上下文…"
     : isStopped
       ? "上下文压缩已停止"
       : isFailed
-        ? "上下文压缩失败，继续使用完整上下文"
+        ? isManual
+          ? "手动压缩上下文失败"
+          : "上下文压缩失败，继续使用完整上下文"
         : isIdle
           ? "空闲时已压缩上下文"
-          : "已压缩上下文";
+          : isManual
+            ? "已手动压缩上下文"
+            : "已压缩上下文";
   const fullLabel = detail ? `${label} · ${detail}` : label;
   const stateClass = isCompacting
     ? "is-compacting"
@@ -4105,6 +4140,7 @@ const CompactToolCallStep = memo(function CompactToolCallStep({
 });
 
 const ActivitySegmentView = memo(function ActivitySegmentView({
+  nestedTodos,
   segment,
   sessionRunning,
   inTailAssistantBlock,
@@ -4112,6 +4148,7 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
   selectedSubagent,
   onOpenSubagent,
 }: {
+  nestedTodos?: ReactNode;
   segment: Extract<AssistantSegment, { kind: "activity" }>;
   sessionRunning: boolean;
   inTailAssistantBlock: boolean;
@@ -4171,18 +4208,6 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
         )
     );
 
-  if (allSubagents) {
-    return (
-      <div className="agent-subagent-stack">
-        {segment.steps.map((step) =>
-          step.kind === "tool_call"
-            ? renderSubagent(step.execution, step.key)
-            : null
-        )}
-      </div>
-    );
-  }
-
   const summary = useMemo(
     () => summarizeActivity(segment.steps, canHavePendingWork),
     [segment.steps, canHavePendingWork]
@@ -4190,7 +4215,7 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
   const isActive = summary.activeTitle !== null || isTailActive;
   const primaryTitle =
     summary.activeTitle ??
-    (isTailActive ? "正在处理…" : summary.description || "执行过程");
+    (isTailActive ? "正在处理…" : segment.steps.length === 0 ? "执行过程 · 任务清单" : summary.description || "执行过程");
   const collapsedSubagents = useMemo(
     () =>
       segment.steps.filter(
@@ -4203,6 +4228,18 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
       ),
     [segment.steps]
   );
+
+  if (allSubagents && !nestedTodos) {
+    return (
+      <div className="agent-subagent-stack">
+        {segment.steps.map((step) =>
+          step.kind === "tool_call"
+            ? renderSubagent(step.execution, step.key)
+            : null
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="agent-activity-wrap">
@@ -4263,6 +4300,7 @@ const ActivitySegmentView = memo(function ActivitySegmentView({
                 />
               );
             })}
+            {nestedTodos}
           </div>
         )}
       </div>
@@ -4518,7 +4556,7 @@ const AssistantBodySegmentView = memo(function AssistantBodySegmentView({
 });
 
 const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
-  expandedTodos,
+  collapsedTodos,
   onToggleTodo,
   block,
   onImageOpen,
@@ -4528,11 +4566,15 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
   onOpenSubagent,
   showTrailingTyping,
   documents,
+  segmentTodos,
+  lastActivityKey,
   review,
 }: {
-  expandedTodos: ReadonlySet<string>;
-  onToggleTodo: (group: string) => void;
+  collapsedTodos: ReadonlySet<string>;
+  onToggleTodo: (key: string) => void;
   documents: Map<string, WorkCard>;
+  lastActivityKey?: string;
+  segmentTodos: ReadonlyMap<string, WorkCard[]>;
   review?: ReviewActions;
   block: Extract<TimelineBlock, { kind: "assistant" }>;
   onImageOpen: (images: ViewedImage[], initialIndex: number) => void;
@@ -4564,15 +4606,31 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
             const inline = segment.steps.flatMap((step) => {
               const location = step.kind === "tool_call" && step.execution.callLocation;
               const document = location && documents.get(toolPartLocationKey(location));
-              return document ? [{ step, document }] : [];
+              return document && document.kind !== "todos" ? [{ step, document }] : [];
             });
             const regular = segment.steps.filter((step) =>
               !inline.some((entry) => entry.step === step) &&
               !(step.kind === "tool_call" && isSuccessfulTodosExecution(step.execution)),
             );
+            const todos = segmentTodos.get(segment.key) ?? [];
+            const isLastActivity = segment.key === lastActivityKey;
+            const todoCards = todos.map((card) => {
+              const cardKey = `${segment.key}:${card.group}`;
+              return (
+                <WorkDocument
+                  key={cardKey}
+                  card={card}
+                  review={review}
+                  todoExpanded={!collapsedTodos.has(cardKey)}
+                  onToggleTodo={() => onToggleTodo(cardKey)}
+                />
+              );
+            });
+            const nestedTodos = !isLastActivity && todos.length > 0 ? todoCards : null;
             return (
               <Fragment key={segment.key}>
-                {regular.length > 0 && <ActivitySegmentView
+                {(regular.length > 0 || nestedTodos) && <ActivitySegmentView
+                  nestedTodos={nestedTodos}
                   key={segment.key}
                   segment={regular.length === segment.steps.length ? segment : { ...segment, steps: regular }}
                   sessionRunning={sessionRunning}
@@ -4585,9 +4643,10 @@ const AssistantTimelineBlockView = memo(function AssistantTimelineBlockView({
                   key={document.kind === "todos" ? document.group : document.key}
                   card={document}
                   review={review}
-                  todoExpanded={expandedTodos.has(document.group)}
-                  onToggleTodo={() => onToggleTodo(document.group)}
+                  todoExpanded={true}
+                  onToggleTodo={() => {}}
                 />)}
+                {isLastActivity && todoCards}
               </Fragment>
             );
           }
@@ -4676,8 +4735,8 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
   onOpenSubagent?: (execution: ToolExecution) => void;
   showTyping?: boolean;
 }) {
-  // A newer revision can move the card to another timeline segment.
-  const [expandedTodos, setExpandedTodos] = useState<ReadonlySet<string>>(() => new Set());
+  // Absence means expanded; only explicitly collapsed cards are tracked.
+  const [collapsedTodos, setCollapsedTodos] = useState<ReadonlySet<string>>(() => new Set());
   const firstEventId = events.length === 0 ? "" : (!events[0].local && events[0].id ? events[0].id : null);
   const lastConversationIdRef = useRef<string>("");
   useEffect(() => {
@@ -4685,14 +4744,14 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
     const previous = lastConversationIdRef.current;
     lastConversationIdRef.current = firstEventId;
     if (firstEventId === "" || (previous !== "" && previous !== firstEventId)) {
-      setExpandedTodos(current => (current.size === 0 ? current : new Set()));
+      setCollapsedTodos(current => (current.size === 0 ? current : new Set()));
     }
   }, [firstEventId]);
-  const onToggleTodo = useCallback((group: string) => {
-    setExpandedTodos(previous => {
+  const onToggleTodo = useCallback((key: string) => {
+    setCollapsedTodos(previous => {
       const next = new Set(previous);
-      if (next.has(group)) next.delete(group);
-      else next.add(group);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   }, []);
@@ -4700,6 +4759,39 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
     () => buildAgentTimeline(events, toolExecutions, sessionRunning),
     [events, toolExecutions, sessionRunning]
   );
+  const { segmentTodos, lastActivityKey } = useMemo(() => {
+    let lastActivityKey: string | undefined;
+    const replyStarts: number[] = [];
+    let replyStart = -1;
+    for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
+      if (isUserEvent(events[eventIndex])) replyStart = eventIndex;
+      replyStarts.push(replyStart);
+    }
+    const result = new Map<string, WorkCard[]>();
+    const current = new Map<string, WorkCard>();
+    for (const block of blocks) {
+      if (block.kind === "user") {
+        current.clear();
+        continue;
+      }
+      if (block.kind !== "assistant") continue;
+      for (const segment of block.segments) {
+        if (segment.kind !== "activity") continue;
+        for (const step of segment.steps) {
+          if (step.kind !== "tool_call") continue;
+          const location = step.execution.callLocation;
+          const card = todoCardFromExecution(
+            step.execution,
+            location ? replyStarts[location.eventIndex] ?? -1 : -1
+          );
+          if (card) current.set(card.group, card);
+        }
+        lastActivityKey = segment.key;
+        result.set(segment.key, Array.from(current.values()));
+      }
+    }
+    return { segmentTodos: result, lastActivityKey };
+  }, [blocks, events]);
   const documents = useMemo(() => {
     const all = cards ?? workCards(toolExecutions, events);
     return new Map(all.map(card => [card.location, card]));
@@ -4739,9 +4831,11 @@ export const AgentConversationTimeline = memo(function AgentConversationTimeline
           <AssistantTimelineBlockView
             key={block.key}
             block={block}
-            expandedTodos={expandedTodos}
+            collapsedTodos={collapsedTodos}
             onToggleTodo={onToggleTodo}
             documents={documents}
+            lastActivityKey={lastActivityKey}
+            segmentTodos={segmentTodos}
             review={review}
             onImageOpen={(images, initialIndex) =>
               onImageOpen(null, images, initialIndex)

@@ -493,6 +493,44 @@ fn timeline_items(turns: &[DisplayTurn], running: bool) -> Vec<TimelineItem> {
     items
 }
 
+fn resolve_activity_todo_sources(
+    turns: &[DisplayTurn],
+    items: &[TimelineItem],
+) -> Vec<Vec<(usize, usize)>> {
+    let mut result = vec![Vec::new(); items.len()];
+    let mut current: Vec<(Option<&str>, (usize, usize))> = Vec::new();
+    for (item_idx, item) in items.iter().enumerate() {
+        match item {
+            TimelineItem::UserTurn(_) => current.clear(),
+            TimelineItem::Activity(segments) => {
+                for (turn_idx, tool_idx, tc) in activity_tools(turns, segments) {
+                    let Some(snapshot) = TodoSnapshot::from_call(tc) else {
+                        continue;
+                    };
+                    let key = snapshot.work_id;
+                    if let Some((_, source)) = current.iter_mut().find(|(seen, _)| *seen == key) {
+                        *source = (turn_idx, tool_idx);
+                    } else {
+                        current.push((key, (turn_idx, tool_idx)));
+                    }
+                }
+                result[item_idx] = current.iter().map(|(_, source)| *source).collect();
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+fn activity_todos<'a>(
+    turns: &'a [DisplayTurn],
+    sources: &'a [(usize, usize)],
+) -> impl Iterator<Item = TodoSnapshot<'a>> {
+    sources.iter().filter_map(|&(turn, tool)| {
+        TodoSnapshot::from_call(turns.get(turn)?.tool_calls.get(tool)?)
+    })
+}
+
 fn timeline_assistant_headers(items: &[TimelineItem]) -> Vec<bool> {
     let mut flags = Vec::with_capacity(items.len());
     let mut show_header = true;
@@ -833,7 +871,6 @@ fn latest_activity_usage(
 
 #[derive(Debug, Default)]
 struct ActivitySummary<'a> {
-    todos: Vec<TodoSnapshot<'a>>,
     counts: Vec<(&'a str, usize)>,
     request_count: usize,
     stopped: usize,
@@ -842,18 +879,6 @@ struct ActivitySummary<'a> {
 }
 
 impl<'a> ActivitySummary<'a> {
-    fn record_todo(&mut self, snapshot: TodoSnapshot<'a>) {
-        if let Some(previous) = self
-            .todos
-            .iter_mut()
-            .find(|t| t.work_id == snapshot.work_id)
-        {
-            *previous = snapshot;
-        } else {
-            self.todos.push(snapshot);
-        }
-    }
-
     fn count(&mut self, label: &'a str) {
         if let Some((_, count)) = self.counts.iter_mut().find(|(name, _)| *name == label) {
             *count += 1;
@@ -903,8 +928,7 @@ impl<'a> ActivitySummary<'a> {
                 TurnSegment::ToolCalls(range) => {
                     let mut visible = false;
                     for tc in &turn.tool_calls[range.clone()] {
-                        if let Some(snapshot) = TodoSnapshot::from_call(tc) {
-                            summary.record_todo(snapshot);
+                        if TodoSnapshot::from_call(tc).is_some() {
                             continue;
                         }
                         visible = true;
@@ -1220,6 +1244,8 @@ pub struct TimelinePlanCache {
     show_headers: Vec<bool>,
     request_numbers: Vec<usize>,
     activity_continuations: HashSet<ActivitySegmentRef>,
+    activity_todo_sources: Vec<Vec<(usize, usize)>>,
+    last_activity_idx: Option<usize>,
     tail_item_idx: Option<usize>,
 }
 
@@ -1237,13 +1263,19 @@ impl TimelinePlanCache {
         self.last_user_idx = vm.turns.iter().rposition(DisplayTurn::is_user);
         self.show_headers = timeline_assistant_headers(&items);
         self.request_numbers = model_request_numbers(&vm.turns);
-        self.activity_continuations = activity_continuation_starts(&items);
+        let activity_continuations = activity_continuation_starts(&items);
+        let activity_todo_sources = resolve_activity_todo_sources(&vm.turns, &items);
+        self.last_activity_idx = items
+            .iter()
+            .rposition(|item| matches!(item, TimelineItem::Activity(_)));
         self.tail_item_idx = items.iter().rposition(|item| {
             !matches!(
                 item,
                 TimelineItem::RequestUsage(_) | TimelineItem::ReplyUsageFooter(_)
             )
         });
+        self.activity_continuations = activity_continuations;
+        self.activity_todo_sources = activity_todo_sources;
         self.items = items;
         self.key = Some((vm.session_id.clone(), revision, turn_count, running));
     }
@@ -1341,9 +1373,15 @@ fn render_items(
                 );
                 let activity = render_activity_group(
                     activity_part,
+                    Some(item_idx) == plan_cache.last_activity_idx,
                     &vm.session_id,
                     segments,
                     &vm.turns,
+                    plan_cache
+                        .activity_todo_sources
+                        .get(item_idx)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
                     request_numbers,
                     activity_continuations,
                     in_tail_assistant_turn,
@@ -1609,15 +1647,23 @@ fn render_compaction_notice(
     let toggle_key = format!("compaction:{session_id}:{turn_idx}");
     let is_open = has_summary && expanded_tools.contains(&toggle_key);
 
-    let is_idle = comp.trigger.as_deref() == Some("idle");
+    let trigger = comp.trigger.as_deref();
+    let is_idle = trigger == Some("idle");
+    let is_manual = trigger == Some("manual");
     let title = if is_compacting {
         "正在压缩上下文…"
     } else if is_stopped {
         "上下文压缩已停止"
     } else if is_failed {
-        "上下文压缩失败，继续使用完整上下文"
+        if is_manual {
+            "手动压缩上下文失败"
+        } else {
+            "上下文压缩失败，继续使用完整上下文"
+        }
     } else if is_idle {
         "空闲时已压缩上下文"
+    } else if is_manual {
+        "已手动压缩上下文"
     } else {
         "已压缩上下文"
     };
@@ -2742,12 +2788,18 @@ enum ActivityPart {
     Todos,
 }
 
+fn todo_is_expanded(toggle_overrides: &HashSet<String>, todo_key: &str) -> bool {
+    !toggle_overrides.contains(todo_key)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_activity_group(
     part: ActivityPart,
+    last_activity: bool,
     session_id: &str,
     segments: &[ActivitySegmentRef],
     turns: &[DisplayTurn],
+    todo_sources: &[(usize, usize)],
     request_numbers: &[usize],
     continuation_starts: &HashSet<ActivitySegmentRef>,
     running: bool,
@@ -2866,13 +2918,7 @@ fn render_activity_group(
         return render_requests(&segments[start..end]);
     }
     let summary = if part == ActivityPart::Todos {
-        let mut summary = ActivitySummary::default();
-        for (_, _, tc) in activity_tools(turns, segments) {
-            if let Some(snapshot) = TodoSnapshot::from_call(tc) {
-                summary.record_todo(snapshot);
-            }
-        }
-        summary
+        ActivitySummary::default()
     } else {
         ActivitySummary::from_segments(turns, segments, running)
     };
@@ -2881,7 +2927,7 @@ fn render_activity_group(
         .w_full()
         .min_w_0()
         .gap_1();
-    let todo_cards = summary.todos.iter().map(|&todos| {
+    let todo_cards = activity_todos(turns, todo_sources).map(|todos| {
         let todo_key = match todos.work_id {
             Some(work_id) => format!("todos:{key}:{work_id}"),
             None => format!("todos:{key}"),
@@ -2889,12 +2935,12 @@ fn render_activity_group(
         super::app_shell::work_panel::progress_event(
             &todo_key,
             todos,
-            expanded_tools.contains(&todo_key),
+            todo_is_expanded(expanded_tools, &todo_key),
             callbacks.on_toggle_tool.clone(),
             cx,
         )
     });
-    if part == ActivityPart::Todos || summary.request_count == 0 {
+    if part == ActivityPart::Todos || (summary.request_count == 0 && last_activity) {
         return group.children(todo_cards).into_any_element();
     }
     let expanded = match part {
@@ -2906,7 +2952,11 @@ fn render_activity_group(
         ),
         _ => part == ActivityPart::Header,
     };
-    let description = summary.description();
+    let description = if summary.request_count == 0 {
+        "任务清单".to_owned()
+    } else {
+        summary.description()
+    };
     let active_title = summary.active.map(ActivityStep::title);
     let title = active_title.as_deref().unwrap_or(if is_tail_range {
         "正在处理"
@@ -3263,7 +3313,10 @@ fn render_activity_group(
             group = group.child(details().children(cards));
         }
     }
-    group.children(todo_cards).into_any_element()
+    if expanded || last_activity {
+        group = group.children(todo_cards);
+    }
+    group.into_any_element()
 }
 
 fn timeline_tool_key(tc: &ToolCallItem, turn_idx: usize, idx: usize) -> String {
@@ -6182,10 +6235,13 @@ mod tests {
         else {
             panic!("{items:?}");
         };
-        let head = ActivitySummary::from_segments(&vm.turns, before, false);
-        assert_eq!(todo_progress(head.todos[0].items), (1, 1));
+        let sources = resolve_activity_todo_sources(&vm.turns, &items);
+        for index in [0, 2] {
+            let mut cards = activity_todos(&vm.turns, &sources[index]);
+            assert_eq!(todo_progress(cards.next().unwrap().items), (1, 1));
+            assert!(cards.next().is_none());
+        }
         let tail = ActivitySummary::from_segments(&vm.turns, after, false);
-        assert_eq!(todo_progress(tail.todos[0].items), (1, 1));
         assert_eq!(tail.counts, [("更新任务清单", 1)]); // failed call remains visible
         assert!(vm.work_artifacts().todos.is_some());
         assert!(
@@ -6204,11 +6260,8 @@ mod tests {
         event.parts = calls;
         event.partial = true;
         stream.apply_event(&event);
-        assert!(
-            ActivitySummary::from_segments(&stream.turns, before, true)
-                .todos
-                .is_empty()
-        );
+        let partial = [TimelineItem::Activity(before.clone())];
+        assert!(resolve_activity_todo_sources(&stream.turns, &partial)[0].is_empty());
         event.partial = false;
         event.id = "canonical".into();
         stream.apply_event(&event);
@@ -6242,9 +6295,9 @@ mod tests {
             assert_eq!(activity_request_slices(segments).count(), index + 1);
             let current = activity_group_key("stream", segments[0], &vm.turns[0]);
             assert_eq!(&current, key.get_or_insert(current.clone()));
-            let summary = ActivitySummary::from_segments(&vm.turns, segments, true);
+            let sources = resolve_activity_todo_sources(&vm.turns, &items);
             assert_eq!(
-                summary.todos.first().map(|t| todo_progress(t.items)),
+                activity_todos(&vm.turns, &sources[0]).next().map(|t| todo_progress(t.items)),
                 [None, Some((0, 1)), Some((0, 1)), Some((1, 1)), Some((1, 1))][index]
             );
         }
@@ -6277,8 +6330,9 @@ mod tests {
             panic!("{items:?}")
         };
         assert_eq!(usage.clone(), 0..3);
-        let summary = ActivitySummary::from_segments(&vm.turns, segments, false);
-        assert_eq!(todo_progress(summary.todos[0].items), (1, 1));
+        let sources = resolve_activity_todo_sources(&vm.turns, &items);
+        let latest = activity_todos(&vm.turns, &sources[0]).next().unwrap();
+        assert_eq!(todo_progress(latest.items), (1, 1));
         assert!(
             activity_request_slices(segments)
                 .all(|slice| !slice_has_visible_activity(&vm.turns, slice))
@@ -6314,14 +6368,85 @@ mod tests {
         latest["parts"][1]["result"] = json!({"work_id":"a","revision":2});
         let vm = replay(json!([first, other, latest]));
         let items = timeline_items(&vm.turns, false);
-        let TimelineItem::Activity(segments) = &items[0] else {
-            panic!("{items:?}")
-        };
-        let summary = ActivitySummary::from_segments(&vm.turns, segments, false);
+        let sources = resolve_activity_todo_sources(&vm.turns, &items);
         assert_eq!(
-            summary.todos.iter().map(|todo| (todo.work_id, todo_progress(todo.items))).collect::<Vec<_>>(),
+            activity_todos(&vm.turns, &sources[0])
+                .map(|todo| (todo.work_id, todo_progress(todo.items)))
+                .collect::<Vec<_>>(),
             [(Some("a"), (1, 1)), (Some("b"), (0, 1))]
         );
+    }
+
+    #[test]
+    fn activity_todo_sources_inherit_within_reply_and_reset_on_user_message() {
+        use serde_json::json;
+        let update = |id: &str, status: &str, revision: u64, failed: bool| {
+            json!({"id":id,"invocationId":"inv","responseId":id,"author":"assistant","parts":[
+                {"type":"tool_call","name":"update_todos","callId":id,
+                 "args":{"todos":[{"id":"1","content":"Check","status":status}]}},
+                {"type":"tool_result","name":"update_todos","callId":id,
+                 "result": if failed { json!({"error":"rejected"}) } else { json!({"work_id":"w","revision":revision}) }}
+            ]})
+        };
+        let read = |id: &str| {
+            json!({"id":id,"invocationId":"inv","author":"assistant","parts":[
+                {"type":"tool_call","name":"Read","callId":id,"args":{"path":"a.rs"}},
+                {"type":"tool_result","name":"Read","callId":id,"result":{"ok":true}}
+            ]})
+        };
+        let mut failed_with_read = read("r1");
+        failed_with_read["parts"] = json!([
+            {"type":"tool_call","name":"update_todos","callId":"bad",
+             "args":{"todos":[{"id":"1","content":"Check","status":"completed"}]}},
+            {"type":"tool_result","name":"update_todos","callId":"bad","result":{"error":"rejected"}},
+            {"type":"tool_call","name":"Read","callId":"r1","args":{"path":"a.rs"}},
+            {"type":"tool_result","name":"Read","callId":"r1","result":{"ok":true}}
+        ]);
+        let vm = replay(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"开始"}]},
+            update("t1", "pending", 1, false),
+            {"id":"body1","invocationId":"inv","author":"assistant","parts":[{"type":"text","text":"继续"}]},
+            failed_with_read,
+            {"id":"body2","invocationId":"inv","author":"assistant","parts":[{"type":"text","text":"再继续"}]},
+            update("t2", "completed", 2, false),
+            {"id":"body3","invocationId":"inv","author":"assistant","parts":[{"type":"text","text":"检查"}]},
+            read("r2"),
+            {"id":"u2","author":"user","parts":[{"type":"text","text":"新任务"}]},
+            read("r3"),
+        ]));
+        let items = timeline_items(&vm.turns, false);
+        let sources = resolve_activity_todo_sources(&vm.turns, &items);
+        let statuses = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                matches!(item, TimelineItem::Activity(_)).then(|| {
+                    sources[index]
+                        .first()
+                        .map(|&(turn_idx, tool_idx)| {
+                            TodoSnapshot::from_call(&vm.turns[turn_idx].tool_calls[tool_idx])
+                                .unwrap()
+                                .items[0]["status"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned()
+                        })
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            statuses,
+            [Some("pending"), Some("pending"), Some("completed"), Some("completed"), None]
+                .map(|status| status.map(str::to_owned))
+        );
+
+        let todo_key = "todos:group:w";
+        let mut overrides = HashSet::new();
+        assert!(todo_is_expanded(&overrides, todo_key));
+        overrides.insert(todo_key.to_owned());
+        assert!(!todo_is_expanded(&overrides, todo_key));
+        overrides.remove(todo_key);
+        assert!(todo_is_expanded(&overrides, todo_key));
     }
 
     #[test]

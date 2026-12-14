@@ -455,6 +455,7 @@ impl DisplayTurn {
 /// - Provider-hosted tool statuses update in place by `callId`
 #[derive(Debug, Clone, Default)]
 pub struct SessionViewModel {
+    pub can_compact: Option<bool>,
     pub session_id: String,
     pub title: String,
     pub model: String,
@@ -474,6 +475,24 @@ pub struct SessionViewModel {
 impl SessionViewModel {
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// A checkpoint can retain raw turns. Only infer from the timeline when
+    /// the server has not supplied a hint for this revision.
+    pub fn has_compactable_history(&self) -> bool {
+        if let Some(available) = self.can_compact {
+            return available;
+        }
+        for turn in self.turns.iter().rev() {
+            if let Some(comp) = &turn.compaction {
+                if comp.status == "completed" {
+                    return false;
+                }
+                continue;
+            }
+            return true;
+        }
+        false
     }
 
     fn bump_revision(&mut self) {
@@ -725,6 +744,10 @@ impl SessionViewModel {
             if !event.partial {
                 self.seen_event_ids.insert(event.id.clone());
             }
+        }
+
+        if !event.partial {
+            self.can_compact = None;
         }
 
         // Stream retry reset: remove ONLY the partial preview with the same responseId.
@@ -2470,5 +2493,71 @@ mod tests {
         assert_eq!(item.budget_before, Some(248_500));
         assert_eq!(item.budget_after, Some(14_500));
         assert_eq!(item.event_count, Some(18));
+    }
+
+    #[test]
+    fn has_compactable_history_tracks_turns_after_latest_completed_compaction() {
+        let mut vm = SessionViewModel::new("s1");
+        assert!(!vm.has_compactable_history());
+
+        vm.apply_event(&make_event(
+            "u1",
+            "u1",
+            "inv1",
+            "user",
+            false,
+            false,
+            vec![text_part("hello")],
+        ));
+        assert!(vm.has_compactable_history());
+
+        vm.apply_event(&make_event(
+            "c1",
+            "c1",
+            "c1",
+            "system",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "compaction".into(),
+                call_id: "c1".into(),
+                status: "completed".into(),
+                text: "summary".into(),
+                result: Some(serde_json::json!({ "trigger": "manual" })),
+                ..text_part("")
+            }],
+        ));
+        assert!(!vm.has_compactable_history());
+        vm.can_compact = Some(true);
+        assert!(vm.has_compactable_history());
+        vm.can_compact = Some(false);
+
+        vm.apply_event(&make_event(
+            "u2",
+            "u2",
+            "inv2",
+            "user",
+            false,
+            false,
+            vec![text_part("next turn")],
+        ));
+        assert!(vm.has_compactable_history());
+
+        vm.apply_event(&make_event(
+            "c2",
+            "c2",
+            "c2",
+            "system",
+            false,
+            false,
+            vec![EventPart {
+                part_type: "compaction".into(),
+                call_id: "c2".into(),
+                status: "failed".into(),
+                result: Some(serde_json::json!({ "trigger": "manual" })),
+                ..text_part("")
+            }],
+        ));
+        assert!(vm.has_compactable_history());
     }
 }

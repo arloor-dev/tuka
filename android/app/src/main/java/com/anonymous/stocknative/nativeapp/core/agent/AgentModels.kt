@@ -125,6 +125,7 @@ data class TukaCapabilitiesFeatures(
     val computerAgent: Boolean = false,
     val askUser: Boolean = false,
     val steer: Boolean = false,
+    val manualCompaction: Boolean = false,
     val memories: Boolean = false,
     val schedules: Boolean = false,
     val feishu: Boolean = false,
@@ -242,6 +243,7 @@ data class ImageDimension(val width: Int = 0, val height: Int = 0)
 
 @Serializable
 data class SessionDetailResponse(
+    val canCompact: Boolean? = null,
     val session: ChatSession? = null,
     val events: List<AgentEvent> = emptyList(),
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
@@ -258,6 +260,7 @@ data class RunEventsResponse(
     val nextCursor: Long = 0,
     val running: Boolean = false,
     val pendingQuestion: AgentPendingQuestion? = null,
+    val error: JsonElement? = null,
 )
 
 /** Tuka EventView 的 part: text / thinking / tool_call / tool_result / hosted_tool_status / image / file。 */

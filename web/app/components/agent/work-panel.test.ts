@@ -75,7 +75,7 @@ test("work history keeps plan revisions and only the last successful list per re
   }));
   assert.match(html, /agent-work-document/);
   assert.equal(html.match(/class="agent-todo-card"/g)?.length, 1);
-  assert.match(html, /agent-todo-card" data-state="finished"><button[^>]*aria-expanded="false"/);
+  assert.match(html, /agent-todo-card" data-state="finished"><button[^>]*aria-expanded="true"/);
   assert.match(html, /当前版本/);
   assert.match(html, /历史版本/);
   assert.doesNotMatch(html, /<h1|按此方案执行|服务端路径|与上一版对照/);
@@ -89,6 +89,44 @@ test("work history keeps plan revisions and only the last successful list per re
     onImageOpen: () => {},
   }));
   assert.doesNotMatch(successfulHtml, /agent-activity-summary|更新任务清单/);
+});
+
+test("new activity folds inherit the previous todo list within a reply and reset on user messages", () => {
+  const events: AgentEvent[] = [
+    {
+      id: "update-1", invocationId: "inv", author: "assistant", partial: false,
+      parts: [
+        { type: "tool_call", name: "update_todos", callId: "t1", args: { todos: [{ id: "1", content: "检查", status: "in_progress" }] } },
+        { type: "tool_result", name: "update_todos", callId: "t1", result: { work_id: "w", revision: 1 } },
+      ],
+    },
+    { id: "text-1", invocationId: "inv", author: "assistant", partial: false, parts: [{ type: "text", text: "第一阶段完成" }] },
+    {
+      id: "read-1", invocationId: "inv", author: "assistant", partial: false,
+      parts: [
+        { type: "tool_call", name: "Read", callId: "r1", args: { path: "a.ts" } },
+        { type: "tool_result", name: "Read", callId: "r1", result: { ok: true } },
+      ],
+    },
+    { id: "user-2", author: "user", partial: false, parts: [{ type: "text", text: "新任务" }] },
+    {
+      id: "read-2", invocationId: "inv2", author: "assistant", partial: false,
+      parts: [
+        { type: "tool_call", name: "Read", callId: "r2", args: { path: "b.ts" } },
+        { type: "tool_result", name: "Read", callId: "r2", result: { ok: true } },
+      ],
+    },
+  ];
+  const render = (history: AgentEvent[]) => renderToStaticMarkup(createElement(AgentConversationTimeline, {
+    events: history, toolExecutions: buildToolExecutionIndex(history), lastUserIndex: history.length > 3 ? 3 : -1,
+    onImageOpen: () => {},
+  }));
+  const html = render(events.slice(0, 3));
+  assert.equal(html.match(/class="agent-todo-card"/g)?.length, 1);
+  assert.equal(html.match(/aria-expanded="true"/g)?.length, 1);
+  assert.equal(html.match(/任务清单 0\/1 · 检查/g)?.length, 1);
+  assert.equal(html.match(/class="agent-activity-wrap"/g)?.length, 2);
+  assert.doesNotMatch(render(events), /agent-todo-card/);
 });
 
 test("todo revisions share a stable group and show status-specific headings and SVG disclosure", () => {

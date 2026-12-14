@@ -619,6 +619,20 @@ class AgentRepository(
         Unit
     }
 
+    suspend fun compactSession(sessionId: String, target: TukaTarget) = withContext(Dispatchers.IO) {
+        val url = "${target.baseUrl}/api/chat/sessions".toHttpUrl().newBuilder()
+            .addPathSegment(sessionId)
+            .addPathSegment("compact")
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .withTukaAuth(target)
+            .post("".toRequestBody(null))
+            .build()
+        execute(request)
+        Unit
+    }
+
     suspend fun uploadMedia(name: String, mimeType: String, bytes: ByteArray): UploadedAgentMedia =
         withContext(Dispatchers.IO) {
             val target = requireTarget()

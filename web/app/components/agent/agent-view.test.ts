@@ -8,6 +8,7 @@ import {
   extractProjects,
   extractRunEventsDetail,
   extractSessionDetail,
+  hasCompactableHistory,
   lightboxNeighborIndices,
   mergeIncomingEvent,
   normalizeSession,
@@ -169,5 +170,49 @@ describe("project helpers", () => {
       running: false,
     });
     assert.equal(detail.session?.projectId, "p1");
+  });
+});
+
+describe("manual compaction helpers", () => {
+  it("distinguishes explicit server hints from legacy session details", () => {
+    assert.equal(extractSessionDetail({ canCompact: false }).canCompact, false);
+    assert.equal(extractSessionDetail({ data: { canCompact: true } }).canCompact, true);
+    assert.equal(extractSessionDetail({ events: [] }).canCompact, undefined);
+  });
+
+  it("tracks whether turns exist after the latest completed compaction", () => {
+    assert.equal(hasCompactableHistory([]), false);
+    const userTurn: AgentEvent = {
+      id: "u1",
+      author: "user",
+      partial: false,
+      parts: [{ type: "text", text: "你好" }],
+    };
+    const completedCompaction: AgentEvent = {
+      id: "c1",
+      author: "system",
+      partial: false,
+      parts: [{ type: "compaction", status: "completed", text: "summary", result: { trigger: "manual" } }],
+    };
+    const failedCompaction: AgentEvent = {
+      id: "c2",
+      author: "system",
+      partial: false,
+      parts: [{ type: "compaction", status: "failed", result: { trigger: "manual" } }],
+    };
+    assert.equal(hasCompactableHistory([userTurn]), true);
+    assert.equal(hasCompactableHistory([userTurn, completedCompaction]), false);
+    assert.equal(hasCompactableHistory([userTurn, completedCompaction, { ...userTurn, id: "u2" }]), true);
+    assert.equal(hasCompactableHistory([userTurn, failedCompaction]), true);
+  });
+
+  it("extracts terminal run error from run_events", () => {
+    const detail = extractRunEventsDetail({
+      running: false,
+      nextCursor: 1,
+      events: [],
+      error: { code: "nothing_to_compact", message: "当前会话暂无可压缩的新对话内容" },
+    });
+    assert.equal(detail.error, "当前会话暂无可压缩的新对话内容");
   });
 });

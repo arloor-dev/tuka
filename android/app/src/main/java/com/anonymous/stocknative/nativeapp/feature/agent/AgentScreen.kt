@@ -91,6 +91,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Lightbulb
@@ -554,6 +555,17 @@ fun AgentScreen(
                 launchCamera()
             } else {
                 cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+        },
+        onCompact = {
+            viewModel.compactActiveSession { result ->
+                result.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: "手动压缩上下文失败",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
             }
         },
         onRemoveImage = viewModel::removeImage,
@@ -1171,6 +1183,7 @@ internal fun AgentChatContent(
     onPasteImages: (List<Uri>) -> Unit,
     onAttachFile: () -> Unit,
     onAttachCamera: () -> Unit,
+    onCompact: () -> Unit = {},
     onRemoveImage: (String) -> Unit,
     onRemoveFile: (String) -> Unit,
     onOpenFile: (url: String, name: String, mimeType: String) -> Unit,
@@ -1193,14 +1206,13 @@ internal fun AgentChatContent(
     val input = inputState.text
     val composerFocus = remember { FocusRequester() }
     val chatScope = rememberCoroutineScope()
-    LaunchedEffect(uiState.pendingComposerPrompt) {
-        val prompt = uiState.pendingComposerPrompt
-        if (!prompt.isNullOrBlank()) {
-            inputState.setTextAndPlaceCursorAtEnd(prompt)
-            onConsumePendingPrompt()
-        }
-    }
     var planMode by remember(uiState.activeTarget.id, uiState.conversationEpoch) { mutableStateOf(false) }
+    LaunchedEffect(uiState.pendingComposerPrompt) {
+        val draft = uiState.pendingComposerPrompt ?: return@LaunchedEffect
+        inputState.setTextAndPlaceCursorAtEnd(draft.text)
+        planMode = draft.mode == "plan"
+        onConsumePendingPrompt()
+    }
     var rollbackTarget by remember(conversationKey) { mutableStateOf<AgentEvent?>(null) }
     var rollbackBusy by remember { mutableStateOf(false) }
     var rollbackError by remember { mutableStateOf<String?>(null) }
@@ -1250,7 +1262,7 @@ internal fun AgentChatContent(
     var readerKey by remember(conversationKey) { mutableStateOf<String?>(null) }
     var focusComposer by remember(conversationKey) { mutableStateOf(false) }
     val usedAttachmentSlots = uiState.pendingImages.size + uiState.pendingFiles.size + uiState.imageUploadsInProgress
-    val reviewEnabled = !uiState.running && usedAttachmentSlots == 0 && uiState.pendingQuestion == null &&
+    val reviewEnabled = !uiState.running && !uiState.compacting && usedAttachmentSlots == 0 && uiState.pendingQuestion == null &&
         !uiState.conversationLoading && !uiState.targetOfflineOrAuthError
     val executePlan: (WorkCard) -> Unit = { card ->
         if (reviewEnabled) {
@@ -1269,7 +1281,6 @@ internal fun AgentChatContent(
         }
     }
     val revisePlan: (WorkCard) -> Unit = { card ->
-        planMode = true
         if (card != latestPlan && inputState.text.isBlank()) {
             val prefix = if (card.artifactId.isNotEmpty()) {
                 "基于实施方案《${card.title}》(v${card.revision}, artifact_id: ${card.artifactId})修订："
@@ -1650,7 +1661,7 @@ internal fun AgentChatContent(
                                             eventIndex = item.eventIndex,
                                             activeTarget = uiState.activeTarget,
                                             sessionId = uiState.activeSessionId,
-                                            onRollback = if (!rollbackBusy && !event.local && event.id != null) {
+                                            onRollback = if (!rollbackBusy && !uiState.compacting && !event.local && event.id != null) {
                                                 { rollbackError = null; rollbackTarget = event }
                                             } else {
                                                 null
@@ -1671,15 +1682,32 @@ internal fun AgentChatContent(
                                     }
                                     is AgentTimelineItem.ActivityGroup -> {
                                         val inline = item.steps.mapNotNull { step ->
-                                            (step as? ActivityStep.ToolCall)?.execution?.callLocation?.let(documents::get)
+                                            (step as? ActivityStep.ToolCall)?.execution?.callLocation
+                                                ?.let(documents::get)
+                                                ?.takeIf { it.kind != "todos" }
                                         }
                                         val regular = item.steps.filter { step ->
                                             val execution = (step as? ActivityStep.ToolCall)?.execution
                                             execution == null || (execution.callLocation?.let(documents::get) == null &&
                                                 !isSuccessfulTodosExecution(execution))
                                         }
+                                        @Composable
+                                        fun TodoCards() {
+                                            item.todos.forEach { card ->
+                                                val section = "todos:${item.key}:${card.workId}"
+                                                key(section) {
+                                                    val expanded = expandedSections[section] != false
+                                                    WorkDocument(card, expanded) {
+                                                        expandedSections[section] = !expanded
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        val nestedTodos = !item.isLastActivity && item.todos.isNotEmpty()
+                                        val showGroup = regular.isNotEmpty() || nestedTodos
                                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            if (regular.isNotEmpty()) ActivityGroupItem(
+                                            if (showGroup) ActivityGroupItem(
+                                                nestedTodos = if (nestedTodos) ({ TodoCards() }) else null,
                                                 item = if (regular.size == item.steps.size) item else item.copy(steps = regular),
                                                 sessionId = uiState.activeSessionId,
                                                 subagentSteps = uiState.subagentSteps,
@@ -1697,16 +1725,14 @@ internal fun AgentChatContent(
                                                 },
                                             )
                                             inline.forEach { card ->
-                                                val section = "todos:${card.workId}"
-                                                key(if (card.kind == "todos") section else card.key) {
-                                                    val expanded = expandedSections[section] == true
-                                                    WorkDocument(card, expanded) {
-                                                        if (card.kind == "todos") expandedSections[section] = !expanded
-                                                        else readerKey = card.key
+                                                key(card.key) {
+                                                    WorkDocument(card, expanded = true) {
+                                                        readerKey = card.key
                                                     }
                                                 }
                                             }
-                                            if (regular.isEmpty()) {
+                                            if (item.isLastActivity) TodoCards()
+                                            if (!showGroup) {
                                                 item.trailingUsage?.let { AssistantMessageTools(copyableText = "", usage = it) }
                                             }
                                         }
@@ -1953,12 +1979,22 @@ internal fun AgentChatContent(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             key(uiState.activeTarget.id, conversationKey) {
+                val compactEnabled = !uiState.activeSessionId.isNullOrBlank() &&
+                    !uiState.conversationLoading &&
+                    !uiState.running &&
+                    !uiState.compacting &&
+                    !rollbackBusy &&
+                    uiState.pendingQuestion == null &&
+                    !uiState.targetOfflineOrAuthError &&
+                    uiState.capabilities?.features?.manualCompaction == true &&
+                    (uiState.canCompact ?: remember(uiState.events) { hasCompactableHistory(uiState.events) })
                 ComposerMenu(
                     showImages = supportsImages,
                     showFiles = supportsFiles,
                     attachEnabled = attachEnabled,
                     plan = planMode,
                     planEnabled = !uiState.conversationLoading && !rollbackBusy,
+                    compactEnabled = compactEnabled,
                     onCamera = onAttachCamera,
                     onPhotos = onAttachImage,
                     onFiles = onAttachFile,
@@ -1966,6 +2002,7 @@ internal fun AgentChatContent(
                         planMode = !planMode
                         focusComposer = true
                     },
+                    onCompact = onCompact,
                 )
             }
             BasicTextField(
@@ -2060,6 +2097,7 @@ internal fun AgentChatContent(
                     .clickable(enabled = canSend) {
                         followOutput = true
                         if (onSend(inputState.text.toString(), if (planMode) "plan" else null)) {
+                            planMode = false
                             inputState.clearText()
                             // 发送后收起键盘,避免遮挡刚到达的回复。
                             keyboardController?.hide()
@@ -2293,10 +2331,12 @@ private fun ComposerMenu(
     attachEnabled: Boolean,
     plan: Boolean,
     planEnabled: Boolean,
+    compactEnabled: Boolean,
     onCamera: () -> Unit,
     onPhotos: () -> Unit,
     onFiles: () -> Unit,
     onTogglePlan: () -> Unit,
+    onCompact: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -2347,6 +2387,10 @@ private fun ComposerMenu(
                     ComposerMenuItem(Icons.Outlined.Lightbulb, "计划模式", "agent.plan", planEnabled, plan) {
                         expanded = false
                         onTogglePlan()
+                    }
+                    ComposerMenuItem(Icons.Outlined.Compress, "压缩上下文", "agent.compact", compactEnabled) {
+                        expanded = false
+                        onCompact()
                     }
                 }
             }
@@ -3171,6 +3215,7 @@ private fun AssistantMessageItem(
 
 @Composable
 private fun ActivityGroupItem(
+    nestedTodos: (@Composable () -> Unit)?,
     item: AgentTimelineItem.ActivityGroup,
     sessionId: String?,
     subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>>,
@@ -3206,7 +3251,7 @@ private fun ActivityGroupItem(
         )
     }
 
-    if (allSubagents) {
+    if (allSubagents && nestedTodos == null) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(SpacingXs),
@@ -3229,6 +3274,7 @@ private fun ActivityGroupItem(
     val primaryText = when {
         summary.activeTitle != null -> summary.activeTitle
         isTailActive -> "正在处理…"
+        item.steps.isEmpty() -> "执行过程 · 任务清单"
         summary.description.isNotEmpty() -> summary.description
         else -> "执行过程"
     }
@@ -3363,6 +3409,7 @@ private fun ActivityGroupItem(
                         }
                     }
                 }
+                nestedTodos?.invoke()
             }
         }
 
@@ -3927,12 +3974,15 @@ private fun CompactionStatusItem(
     val detail = remember(part.result) { formatCompactionDetail(part) }
 
     val isIdle = remember(part.result) { isIdleCompaction(part) }
+    val isManual = remember(part.result) { isManualCompaction(part) }
 
     val baseLabel = when {
         isCompacting -> "正在压缩上下文…"
         isStopped -> "上下文压缩已停止"
+        isFailed && isManual -> "手动压缩上下文失败"
         isFailed -> "上下文压缩失败，继续使用完整上下文"
         isIdle -> "空闲时已压缩上下文"
+        isManual -> "已手动压缩上下文"
         else -> "已压缩上下文"
     }
     val fullLabel = if (detail != null) "$baseLabel · $detail" else baseLabel

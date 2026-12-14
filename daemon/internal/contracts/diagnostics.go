@@ -59,6 +59,7 @@ const (
 
 	CompactionTriggerThreshold = "threshold"
 	CompactionTriggerIdle      = "idle"
+	CompactionTriggerManual    = "manual"
 )
 
 const (

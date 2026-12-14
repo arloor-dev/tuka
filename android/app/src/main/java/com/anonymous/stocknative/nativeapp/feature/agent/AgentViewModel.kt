@@ -100,6 +100,8 @@ data class AgentUiState(
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     val conversationLoading: Boolean = false,
     val running: Boolean = false,
+    val compacting: Boolean = false,
+    val canCompact: Boolean? = null,
     /** 当前会话待用户确认的 ask_user 提问。 */
     val pendingQuestion: AgentPendingQuestion? = null,
     val answeringQuestion: Boolean = false,
@@ -127,7 +129,7 @@ data class AgentUiState(
     val imageUploadsInProgress: Int = 0,
     val imageUploadError: String? = null,
     /** 从其他页面（如人气股票「问 AI」）带入的新对话预填草稿，消费后清空。 */
-    val pendingComposerPrompt: String? = null,
+    val pendingComposerPrompt: ComposerDraft? = null,
     val subagentSteps: Map<SubagentProgressKey, Map<Int, SubagentStep>> = emptyMap(),
     val projects: List<AgentProject> = emptyList(),
     val selectedProjectId: String = "",
@@ -191,7 +193,11 @@ data class PendingAgentFile(
 private const val SESSION_KEY_PREFIX = "session:"
 private const val DRAFT_KEY_PREFIX = "draft:"
 
+data class ComposerDraft(val text: String, val mode: String? = null)
+
 internal data class ConversationView(
+    val compacting: Boolean = false,
+    val canCompact: Boolean? = null,
     val events: List<AgentEvent> = emptyList(),
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     val running: Boolean = false,
@@ -316,6 +322,7 @@ class AgentViewModel(
     private val conversationStore = AgentConversationStore()
     private val sessionStreams = mutableMapOf<String, SessionStream>()
     private val syncJobs = mutableMapOf<String, Job>()
+    private val compactJobs = mutableMapOf<String, Job>()
     private var activeConversationKey = newDraftKey().also {
         conversationStore.put(it, ConversationView())
     }
@@ -522,6 +529,8 @@ class AgentViewModel(
         sessionStreams.clear()
         syncJobs.values.toSet().forEach { it.cancel() }
         syncJobs.clear()
+        compactJobs.values.forEach { it.cancel() }
+        compactJobs.clear()
         detailJob?.cancel()
         detailJob = null
         sessionSearchJob?.cancel()
@@ -613,6 +622,9 @@ class AgentViewModel(
                 sessionsHasMore = false,
                 sidebarError = null,
                 activeSessionId = null,
+                compacting = false,
+                canCompact = null,
+                pendingComposerPrompt = null,
                 events = emptyList(),
                 imageDimensions = emptyMap(),
                 conversationLoading = false,
@@ -984,7 +996,8 @@ class AgentViewModel(
                             "run_started" -> {
                                 loadSessions(quiet = true)
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                followExternalRun(sid)
+                                // The local POST owns recovery, even if the start event arrives first.
+                                if (!compactJobs.containsKey(sessionKey(sid))) followExternalRun(sid)
                             }
                             "run_finished" -> {
                                 loadSessions(quiet = true)
@@ -1442,6 +1455,8 @@ class AgentViewModel(
             } else {
                 state.copy(
                     events = next.events,
+                    compacting = next.compacting,
+                    canCompact = next.canCompact,
                     imageDimensions = next.imageDimensions,
                     running = next.running,
                     pendingQuestion = next.pendingQuestion,
@@ -1465,6 +1480,9 @@ class AgentViewModel(
         _uiState.update {
             it.copy(
                 activeSessionId = sessionId,
+                compacting = view.compacting,
+                canCompact = view.canCompact,
+                pendingComposerPrompt = null,
                 events = view.events,
                 imageDimensions = view.imageDimensions,
                 conversationLoading = loading,
@@ -1513,7 +1531,7 @@ class AgentViewModel(
         val normalized = prompt.trim()
         if (normalized.isEmpty()) return
         startNewConversation()
-        _uiState.update { it.copy(pendingComposerPrompt = normalized) }
+        _uiState.update { it.copy(pendingComposerPrompt = ComposerDraft(normalized)) }
     }
 
     fun consumePendingComposerPrompt() {
@@ -1528,7 +1546,7 @@ class AgentViewModel(
         detailJob?.cancel()
         pendingExternalRunSessionId = null
         val key = sessionKey(sessionId)
-        val hasLiveState = sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
+        val hasLiveState = compactJobs.containsKey(key) || sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
         activateConversation(key, sessionId, loading = !hasLiveState)
         _uiState.update { it.copy(conversationEpoch = it.conversationEpoch + 1) }
         current.sessions.firstOrNull { it.id == sessionId }?.let { session ->
@@ -1723,7 +1741,7 @@ class AgentViewModel(
             model = selectedModel,
         )
         _uiState.update { it.copy(pendingImages = emptyList(), pendingFiles = emptyList(), imageUploadError = null) }
-        if (view.running || view.queuedMessages.isNotEmpty()) {
+        if (view.compacting || syncJobs[key]?.isActive == true || view.running || view.queuedMessages.isNotEmpty()) {
             updateConversation(key) {
                 it.copy(queuedMessages = it.queuedMessages + queuedMessage, streamError = null)
             }
@@ -1815,6 +1833,7 @@ class AgentViewModel(
         }
         val textParts = message.takeIf { it.isNotEmpty() }?.let { listOf(AgentPart(type = "text", text = it)) }.orEmpty()
 
+        val previousCanCompact = conversationStore.get(key).canCompact
         val optimisticEvent = AgentEvent(
             id = newLocalId(),
             author = "user",
@@ -1826,6 +1845,7 @@ class AgentViewModel(
         updateConversation(key) {
             it.copy(
                 events = it.events + optimisticEvent,
+                canCompact = null,
                 running = true,
                 backgroundSyncing = false,
                 streamError = null,
@@ -1960,6 +1980,7 @@ class AgentViewModel(
                                         !event.partial &&
                                             (streamAccepted || event.id != optimisticEvent.id)
                                     },
+                                    canCompact = if (streamAccepted) it.canCompact else previousCanCompact,
                                     running = false,
                                     backgroundSyncing = false,
                                     pendingQuestion = null,
@@ -1972,7 +1993,7 @@ class AgentViewModel(
                                 _uiState.update { current ->
                                     current.copy(
                                         pendingComposerPrompt = current.pendingComposerPrompt
-                                            ?: message.takeIf { it.isNotEmpty() },
+                                            ?: ComposerDraft(message, queuedMessage.mode),
                                         pendingImages = if (current.pendingImages.isEmpty()) images else current.pendingImages,
                                         pendingFiles = if (current.pendingFiles.isEmpty()) files else current.pendingFiles,
                                     )
@@ -1997,7 +2018,7 @@ class AgentViewModel(
     private fun drainQueuedMessage(key: String) {
         if (rollbackSessionId != null && sessionIdFromKey(key) == rollbackSessionId) return
         val view = conversationStore.get(key)
-        if (view.running || sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true) return
+        if (view.compacting || view.running || sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true) return
         val next = view.queuedMessages.firstOrNull() ?: return
         if (next.isEditing) return
         updateConversation(key) { it.copy(queuedMessages = it.queuedMessages.drop(1)) }
@@ -2075,10 +2096,54 @@ class AgentViewModel(
     private var rollbackInProgress = false
     private var rollbackSessionId: String? = null
 
+    fun compactActiveSession(onResult: (Result<Unit>) -> Unit = {}) {
+        val state = _uiState.value
+        val sessionId = state.activeSessionId
+        if (sessionId.isNullOrBlank() ||
+            state.conversationLoading ||
+            state.running ||
+            state.pendingQuestion != null ||
+            rollbackInProgress ||
+            state.compacting ||
+            state.capabilities?.features?.manualCompaction != true ||
+            !(state.canCompact ?: hasCompactableHistory(state.events))
+        ) {
+            return
+        }
+        if (state.targetOfflineOrAuthError) {
+            val err = IllegalStateException("当前节点暂不可达，请重连或切换目标后再试。")
+            onResult(Result.failure(err))
+            return
+        }
+        val expectedSig = lastTargetSignature
+        val key = sessionKey(sessionId)
+        if (sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true) return
+        updateConversation(key) { it.copy(compacting = true, streamError = null) }
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val result = runCatching { agentRepository.compactSession(sessionId, state.activeTarget) }
+            if (!isActive || lastTargetSignature != expectedSig) return@launch
+            compactJobs.remove(key)
+            val view = updateConversation(key) {
+                it.copy(compacting = false, streamError = result.exceptionOrNull()?.let { err ->
+                    err.message?.takeIf(String::isNotBlank) ?: "手动压缩上下文失败，请稍后重试。"
+                } ?: it.streamError)
+            }
+            if (result.isSuccess && syncJobs[key]?.isActive != true) {
+                interruptedSessionIds += sessionId
+                startSessionSync(sessionId, pollImmediately = true)
+            } else if (!view.running) {
+                drainQueuedMessage(key)
+            }
+            if (activeConversationKey == key) onResult(result)
+        }
+        compactJobs[key] = job
+        job.start()
+    }
+
     fun rollbackTurn(event: AgentEvent, onResult: (Result<Unit>) -> Unit) {
         val state = _uiState.value
         val sessionId = state.activeSessionId
-        if (sessionId == null || rollbackInProgress) {
+        if (sessionId == null || rollbackInProgress || state.compacting) {
             onResult(Result.failure(IllegalStateException("会话正在处理请求，请稍后重试")))
             return
         }
@@ -2273,6 +2338,7 @@ class AgentViewModel(
         updateConversation(key) { view ->
             view.copy(
                 events = normalizePersistedEvents(detail.events),
+                canCompact = detail.canCompact,
                 imageDimensions = detail.imageDimensions,
                 running = detail.running,
                 backgroundSyncing = detail.running,
@@ -2281,8 +2347,7 @@ class AgentViewModel(
             )
         }
         _uiState.update { state ->
-            state.copy(
-                conversationLoading = if (activeConversationKey == key) false else state.conversationLoading,
+            val updated = state.copy(
                 sessions = detail.session?.let { session ->
                     state.sessions.map {
                         if (it.id == session.id) {
@@ -2292,6 +2357,11 @@ class AgentViewModel(
                         }
                     }
                 } ?: state.sessions,
+            )
+            // A recovery job can outlive navigation to another session or draft.
+            if (activeConversationKey != key) return@update updated
+            updated.copy(
+                conversationLoading = false,
                 selectedModel = detail.session?.model?.takeIf { it.isNotBlank() } ?: state.selectedModel,
                 selectedProjectId = detail.session?.projectId?.let { id ->
                     val name = state.projects.firstOrNull { it.id == id }?.name
@@ -2340,7 +2410,7 @@ class AgentViewModel(
      * 补拉一次持久会话详情完成对账；不干扰本端 SSE 正常结束流程。
      */
     private fun refreshSettledExternalRun(sessionId: String, source: String) {
-        if (source != "feishu" && source != "weixin" && source != "schedule") return
+        if (source != "feishu" && source != "weixin" && source != "schedule" && source != "manual_compaction") return
         refreshIdleUpdatedSession(sessionId)
     }
 
@@ -2404,6 +2474,7 @@ class AgentViewModel(
                         )
                     }
                 }
+                var lastBatchError: String? = null
                 runSessionRecoveryLoop(
                     pollImmediately = pollImmediately,
                     intervalMs = SESSION_SYNC_INTERVAL_MS,
@@ -2412,6 +2483,13 @@ class AgentViewModel(
                     fetchSession = { agentRepository.getSession(sessionId) },
                     onFailure = onFailure,
                     onBatch = { batch, replayFromStart ->
+                        val batchError = (batch.error as? JsonObject)
+                            ?.get("message")
+                            ?.jsonPrimitive
+                            ?.contentOrNull
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() }
+                        lastBatchError = if (batch.running) null else batchError
                         updateConversation(key) { view ->
                             val base = if (replayFromStart) view.events.filterNot { it.partial } else view.events
                             val merged = batch.events.fold(base) { events, event ->
@@ -2422,13 +2500,16 @@ class AgentViewModel(
                                 running = batch.running,
                                 backgroundSyncing = batch.running,
                                 pendingQuestion = batch.pendingQuestion,
-                                streamError = null,
+                                streamError = if (!batch.running) batchError else null,
                             )
                         }
                     },
                     onSessionDetail = { finalDetail ->
                         applySessionDetail(sessionId, finalDetail, clearErrorOnSuccess = true)
                         if (!finalDetail.running) {
+                            lastBatchError?.let { msg ->
+                                updateConversation(key) { it.copy(streamError = msg) }
+                            }
                             interruptedSessionIds -= sessionId
                             loadSessions(quiet = true)
                         }
@@ -2508,6 +2589,8 @@ class AgentViewModel(
         sessionStreams.clear()
         syncJobs.values.toSet().forEach { it.cancel() }
         syncJobs.clear()
+        compactJobs.values.forEach { it.cancel() }
+        compactJobs.clear()
         detailJob?.cancel()
         sessionSearchJob?.cancel()
         sessionListJob?.cancel()

@@ -204,6 +204,8 @@ pub struct EarlyToolResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
+    #[serde(default)]
+    pub can_compact: Option<bool>,
     pub session: SessionSummary,
     #[serde(default)]
     pub chat_model: Option<ChatModel>,
@@ -407,6 +409,22 @@ pub struct RunSSERequest {
     pub images: Vec<AttachmentRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<AttachmentRef>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactSessionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub budget_before: i64,
+    #[serde(default)]
+    pub event_count: i64,
 }
 
 #[derive(Debug, Clone)]

@@ -6,6 +6,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
+import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesFeatures
+import com.anonymous.stocknative.nativeapp.core.agent.TukaCapabilitiesResponse
 import com.anonymous.stocknative.nativeapp.ui.StockNativeTheme
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -34,6 +36,7 @@ class ComposerMenuTest {
                     onRollback = { _, _ -> }, onDismissError = {}, onSelectModel = {}, onSelectProject = {},
                     onAttachImage = { picked = "image" }, onPasteImages = {},
                     onAttachFile = { picked = "file" }, onAttachCamera = { picked = "camera" },
+                    onCompact = { picked = "compact" },
                     onRemoveImage = {}, onRemoveFile = {}, onOpenFile = { _, _, _ -> },
                     onAnswerQuestion = {}, onDismissQuestion = {}, onBeginQueuedMessageEdit = {},
                     onCancelQueuedMessageEdit = {}, onUpdateQueuedMessage = { _, _ -> }, onDeleteQueuedMessage = {},
@@ -74,6 +77,33 @@ class ComposerMenuTest {
         input.assertTextContains("需求")
     }
 
+    @Test fun failedPlanRestoresComposerMode() {
+        show(AgentUiState(pendingComposerPrompt = ComposerDraft("重新调研", "plan")))
+        input.assertTextContains("重新调研")
+        plus.performClick()
+        plan.assertIsSelected()
+    }
+
+    @Test fun manualCompactionRequiresServerSupportAndAvailableHistory() {
+        val state = mutableStateOf(AgentUiState(activeSessionId = "test", canCompact = true))
+        show { state.value }
+        plus.performClick()
+        val compact = rule.onNodeWithTag("agent.compact")
+        compact.assertIsNotEnabled()
+        rule.runOnIdle {
+            state.value = state.value.copy(
+                capabilities = TukaCapabilitiesResponse(features = TukaCapabilitiesFeatures(manualCompaction = true)),
+                canCompact = false,
+            )
+        }
+        compact.assertIsNotEnabled()
+        rule.runOnIdle { state.value = state.value.copy(canCompact = true, compacting = true) }
+        compact.assertIsNotEnabled()
+        rule.runOnIdle { state.value = state.value.copy(compacting = false) }
+        compact.assertIsEnabled().performClick()
+        rule.runOnIdle { assertEquals("compact", picked) }
+    }
+
     @Test fun todosToggleInsideConversation() {
         val events = listOf(
             AgentEvent(author = "user", parts = listOf(AgentPart(type = "text", text = "验证清单"))),
@@ -82,8 +112,6 @@ class ComposerMenuTest {
         show(AgentUiState(activeSessionId = "test", events = events))
         val card = rule.onNodeWithTag("agent.todos.work")
         val detail = rule.onNodeWithText("验证新步骤")
-        detail.assertDoesNotExist()
-        card.assertIsDisplayed().performClick()
         detail.assertIsDisplayed().performTouchInput { click() }
         card.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开"))
         detail.assertIsDisplayed()
@@ -92,9 +120,11 @@ class ComposerMenuTest {
         card.performClick()
         card.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已收起"))
         detail.assertDoesNotExist()
+        card.performClick()
+        detail.assertIsDisplayed()
     }
 
-    @Test fun todoUpdatesKeepDetailsOpenAndHideSuccessfulActivity() {
+    @Test fun latestTodoStaysOpenAndEarlierSnapshotFoldsIntoActivity() {
         val completed = WorkTodoItem("a", "准备输入", "completed", "")
         val active = WorkTodoItem("b", "运行验证", "in_progress", "")
         val blocked = WorkTodoItem("c", "构建产物", "blocked", "缺少输入文件")
@@ -103,7 +133,7 @@ class ComposerMenuTest {
         show { state.value }
 
         val card = rule.onNodeWithTag("agent.todos.reply-0")
-        card.assertTextContains("任务清单 1/3 · 阻塞 · 构建产物：缺少输入文件").performClick()
+        card.assertTextContains("任务清单 1/3 · 阻塞 · 构建产物：缺少输入文件")
         rule.onNodeWithText("构建产物").assertIsDisplayed()
         rule.onNodeWithText("缺少输入文件").assertIsDisplayed()
 
@@ -114,12 +144,14 @@ class ComposerMenuTest {
         rule.runOnIdle {
             state.value = state.value.copy(events = listOf(first, checkpoint, finished))
         }
-        card.assertTextContains("已结束 · 2 完成 · 1 取消")
+        rule.onNodeWithText("已结束 · 2 完成 · 1 取消", substring = true)
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "已展开"))
         rule.onNodeWithText("取消").assertIsDisplayed()
         rule.onNodeWithText("本轮跳过").assertIsDisplayed()
         rule.onNodeWithText("更新任务清单", substring = true).assertDoesNotExist()
-        rule.onNodeWithContentDescription("展开执行过程").assertDoesNotExist()
+        rule.onNodeWithText("缺少输入文件").assertDoesNotExist()
+        rule.onNodeWithText("执行过程 · 任务清单").performScrollTo().performClick()
+        rule.onNodeWithText("缺少输入文件").assertExists()
     }
 
     private fun todoUpdate(revision: Int, vararg todos: WorkTodoItem, workId: String? = "work"): AgentEvent {
@@ -171,7 +203,7 @@ class ComposerMenuTest {
         rule.waitForIdle()
         input.assertIsFocused()
         plus.performClick()
-        plan.assertIsSelected()
+        plan.assertIsNotSelected()
         rule.onNodeWithText("审阅 v1", substring = true).assertDoesNotExist()
     }
 }

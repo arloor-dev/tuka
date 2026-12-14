@@ -239,8 +239,26 @@ fn build_rows(
             } else {
                 ActivityPart::Collapsed
             };
+            let todo_sources = plan
+                .activity_todo_sources
+                .get(i)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let last_activity = Some(i) == plan.last_activity_idx;
+            let has_todos = !todo_sources.is_empty() && (last_activity || expanded);
+            let todo_version = if has_todos {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                todo_sources.hash(&mut hasher);
+                hasher.finish().max(1)
+            } else {
+                0
+            };
+            if last_activity && has_todos && !slice_has_visible_activity(&vm.turns, segments) {
+                add(Part::Activity(ActivityPart::Todos), None, todo_version);
+                continue;
+            }
             add(Part::Activity(header), None, version);
-            let mut has_todos = false;
             for (turn_idx, tool_idx, tc) in activity_tools(&vm.turns, segments) {
                 if !expanded && activity_tool_visible_when_collapsed(tc) {
                     // Keep even parallel calls independently virtualized. Completed cards
@@ -251,15 +269,12 @@ fn build_rows(
                         if tc.completed { 0 } else { version },
                     );
                 }
-                has_todos = has_todos || TodoSnapshot::from_call(tc).is_some();
             }
-            let mut has_details = false;
             if expanded {
                 let mut start = 0;
                 for request in activity_request_slices(segments) {
                     let end = start + request.len();
                     if slice_has_visible_activity(&vm.turns, request) {
-                        has_details = true;
                         add(
                             Part::Activity(ActivityPart::Request(start, end)),
                             None,
@@ -268,12 +283,9 @@ fn build_rows(
                     }
                     start = end;
                 }
-            } else if has_todos {
-                has_details = slice_has_visible_activity(&vm.turns, segments);
             }
-            // A todo-only group renders its cards in place of the header.
-            if has_todos && has_details {
-                add(Part::Activity(ActivityPart::Todos), None, version);
+            if has_todos {
+                add(Part::Activity(ActivityPart::Todos), None, todo_version);
             }
         } else if let TimelineItem::AssistantBody {
             is_last_text_in_turn,
@@ -1194,6 +1206,64 @@ mod tests {
             plan.rows.rows[2].key.part,
             Part::Activity(ActivityPart::Todos)
         );
+    }
+
+    #[test]
+    fn historical_todos_stay_inside_their_activity_after_a_new_turn() {
+        let vm = model(json!([
+            {"id":"u1","author":"user","parts":[{"type":"text","text":"开始"}]},
+            {"id":"a1","invocationId":"i","responseId":"r1","author":"assistant","parts":[
+                {"type":"tool_call","name":"update_todos","callId":"t",
+                 "args":{"todos":[{"id":"1","content":"检查","status":"in_progress"}]}},
+                {"type":"tool_result","name":"update_todos","callId":"t",
+                 "result":{"work_id":"w","revision":1}}
+            ]},
+            {"id":"body","invocationId":"i","responseId":"r1","author":"assistant","parts":[
+                {"type":"text","text":"继续"}
+            ]},
+            {"id":"a2","invocationId":"i","responseId":"r2","author":"assistant","parts":[
+                {"type":"tool_call","name":"Read","callId":"read","args":{"path":"a.rs"}},
+                {"type":"tool_result","name":"Read","callId":"read","result":{"ok":true}}
+            ]},
+            {"id":"u2","author":"user","parts":[{"type":"text","text":"新任务"}]},
+            {"id":"a3","invocationId":"i","responseId":"r3","author":"assistant","parts":[
+                {"type":"tool_call","name":"Read","callId":"read2","args":{"path":"b.rs"}},
+                {"type":"tool_result","name":"Read","callId":"read2","result":{"ok":true}}
+            ]},
+        ]));
+        let mut plan = TimelinePlanCache::default();
+        sync(&mut plan, &vm);
+        let todo_rows = plan
+            .rows
+            .rows
+            .iter()
+            .filter(|row| row.key.part == Part::Activity(ActivityPart::Todos))
+            .count();
+        assert_eq!(todo_rows, 0);
+        let activities = plan
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches!(item, TimelineItem::Activity(_)))
+            .map(|(index, _)| plan.activity_todo_sources[index].len())
+            .collect::<Vec<_>>();
+        assert_eq!(activities, [1, 1, 0]);
+
+        let overrides = plan.items.iter().filter_map(|item| {
+            let TimelineItem::Activity(segments) = item else {
+                return None;
+            };
+            let turn = &vm.turns[identity(item).0];
+            Some((activity_group_key(&vm.session_id, segments[0], turn), true))
+        }).collect();
+        plan.invalidate_activity_rows();
+        plan.update_rows(
+            &vm, false, false, &overrides, ConversationStepsMode::Default, px(800.),
+        );
+        let visible = plan.rows.rows.iter()
+            .filter(|row| row.key.part == Part::Activity(ActivityPart::Todos))
+            .count();
+        assert_eq!(visible, 2);
     }
 
     #[test]

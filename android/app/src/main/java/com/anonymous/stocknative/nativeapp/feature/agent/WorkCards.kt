@@ -94,6 +94,65 @@ internal fun isSuccessfulTodosExecution(execution: ToolExecution): Boolean {
             active?.isString == false && active.booleanOrNull != null)
 }
 
+internal fun todoCardFromExecution(execution: ToolExecution, replyStart: Int): WorkCard? {
+    val location = execution.callLocation ?: return null
+    val call = execution.call ?: return null
+    if (!isSuccessfulTodosExecution(execution)) return null
+    val args = call.args as? JsonObject ?: return null
+    val saved = execution.result?.result as? JsonObject ?: return null
+    val todos = (args["todos"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().map {
+        val reason = (it["reason"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        WorkTodoItem(it.field("id"), it.field("content"), it.field("status"), reason)
+    }
+    if (todos.isEmpty()) return null
+    val revision = (saved["revision"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
+    val savedId = (saved["work_id"] as? JsonPrimitive)?.takeIf { it.isString && revision != null }
+        ?.content?.takeIf { it.isNotBlank() }
+    val id = savedId ?: "reply-$replyStart"
+    val done = todos.count { it.status == "completed" }
+    val total = todos.size
+    val blocked = todos.firstOrNull { it.status == "blocked" }
+    val state = when {
+        todos.all { it.status == "completed" || it.status == "cancelled" } -> WorkTodoState.Finished
+        blocked != null -> WorkTodoState.Blocked
+        else -> WorkTodoState.Active
+    }
+    val progress = "任务清单 $done/$total"
+    val heading = when {
+        state == WorkTodoState.Finished -> if (done == total) "✓ $done 项已完成"
+            else "已结束 · $done 完成 · ${total - done} 取消"
+        blocked != null -> {
+            val content = blocked.content.trim()
+            val reason = blocked.reason.trim()
+            buildString {
+                append("$progress · 阻塞")
+                if (content.isNotEmpty()) append(" · $content")
+                if (reason.isNotEmpty()) append("：$reason")
+            }
+        }
+        else -> {
+            val current = todos.firstOrNull { it.status == "in_progress" }
+                ?: todos.firstOrNull { it.status == "pending" }
+            val content = current?.content.orEmpty().trim()
+            if (content.isEmpty()) progress else "$progress · $content"
+        }
+    }
+    val version = if (savedId != null) "$revision" else "${location.eventIndex}:${location.partIndex}"
+    return WorkCard(
+        key = "$id:todos:$version",
+        location = location,
+        kind = "todos",
+        title = heading,
+        heading = heading,
+        revision = revision ?: 0,
+        markdown = "",
+        status = WorkStatus.Current,
+        workId = id,
+        todos = todos,
+        todoState = state,
+    )
+}
+
 internal fun workCards(events: List<AgentEvent>, index: ToolExecutionIndex): List<WorkCard> {
     val seen = mutableSetOf<String>()
     var replyStart = 0
@@ -109,59 +168,10 @@ internal fun workCards(events: List<AgentEvent>, index: ToolExecutionIndex): Lis
         val saved = execution.result?.result as? JsonObject ?: return@mapNotNull null
         if (saved["error"]?.let { it != JsonNull } == true) return@mapNotNull null
         if (call.name == "update_todos") {
-            if (!isSuccessfulTodosExecution(execution)) return@mapNotNull null
-            val todos = (args["todos"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>().map {
-                val reason = (it["reason"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                WorkTodoItem(it.field("id"), it.field("content"), it.field("status"), reason)
-            }
-            if (todos.isEmpty()) return@mapNotNull null
-            val revision = (saved["revision"] as? JsonPrimitive)?.takeUnless { it.isString }?.intOrNull
-            val savedId = (saved["work_id"] as? JsonPrimitive)?.takeIf { it.isString && revision != null }
-                ?.content?.takeIf { it.isNotBlank() }
-            val id = savedId ?: "reply-${replyStarts.getOrElse(location.eventIndex) { 0 }}"
-            if (!seen.add("$id:todos")) return@mapNotNull null
-            val done = todos.count { it.status == "completed" }
-            val total = todos.size
-            val blocked = todos.firstOrNull { it.status == "blocked" }
-            val state = when {
-                todos.all { it.status == "completed" || it.status == "cancelled" } -> WorkTodoState.Finished
-                blocked != null -> WorkTodoState.Blocked
-                else -> WorkTodoState.Active
-            }
-            val progress = "任务清单 $done/$total"
-            val heading = when {
-                state == WorkTodoState.Finished -> if (done == total) "✓ $done 项已完成"
-                    else "已结束 · $done 完成 · ${total - done} 取消"
-                blocked != null -> {
-                    val content = blocked.content.trim()
-                    val reason = blocked.reason.trim()
-                    buildString {
-                        append("$progress · 阻塞")
-                        if (content.isNotEmpty()) append(" · $content")
-                        if (reason.isNotEmpty()) append("：$reason")
-                    }
-                }
-                else -> {
-                    val current = todos.firstOrNull { it.status == "in_progress" }
-                        ?: todos.firstOrNull { it.status == "pending" }
-                    val content = current?.content.orEmpty().trim()
-                    if (content.isEmpty()) progress else "$progress · $content"
-                }
-            }
-            val version = if (savedId != null) "$revision" else "${location.eventIndex}:${location.partIndex}"
-            return@mapNotNull WorkCard(
-                key = "$id:todos:$version",
-                location = location,
-                kind = "todos",
-                title = heading,
-                heading = heading,
-                revision = revision ?: 0,
-                markdown = "",
-                status = WorkStatus.Current,
-                workId = id,
-                todos = todos,
-                todoState = state,
-            )
+            val card = todoCardFromExecution(execution, replyStarts.getOrElse(location.eventIndex) { 0 })
+                ?: return@mapNotNull null
+            if (!seen.add("${card.workId}:todos")) return@mapNotNull null
+            return@mapNotNull card
         }
         if (call.name != "write_artifact") return@mapNotNull null
         val revision = (saved["revision"] as? JsonPrimitive)?.intOrNull ?: return@mapNotNull null

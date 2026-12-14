@@ -145,6 +145,7 @@ type Config struct {
 	Headless          bool
 	Remote            RemoteController
 	IdleCompaction    IdleCompactionController
+	ManualCompaction  ManualCompactionController
 	OpenAIOAuth       OpenAIOAuthController
 	OpenAIOAuthActive bool
 }
@@ -231,6 +232,19 @@ func (a *runAdmission) tryAcquire(now time.Time) (release func(), retryAfter tim
 	}
 }
 
+func (a *runAdmission) acquireHTTP(w http.ResponseWriter) (func(), bool) {
+	release, retryAfter, admitted := a.tryAcquire(time.Now())
+	if !admitted {
+		seconds := int64((retryAfter + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+		writeJSON(w, http.StatusTooManyRequests, ErrorView{
+			Code: "rate_limited", Message: "Agent 当前请求过多，请稍后重试", Retryable: true,
+		})
+		return nil, false
+	}
+	return release, true
+}
+
 // sessionTurnLocks rejects overlapping mutations for one conversation before
 // an SSE response is committed. ADK Session values are optimistic snapshots;
 // concurrent runs against the same snapshot can otherwise leave an orphaned
@@ -280,16 +294,16 @@ type activeRun struct {
 	cancel           context.CancelFunc
 	turnCancel       context.CancelCauseFunc
 	events           []EventView
+	disallowSteer    bool
 }
 
 func (r *runRegistry) register(userID, sessionID string, cancel context.CancelFunc) (unregister func()) {
-	unregister, _ = r.registerStream(userID, sessionID, cancel)
+	unregister, _ = r.registerStream(userID, sessionID, &activeRun{cancel: cancel})
 	return unregister
 }
 
-func (r *runRegistry) registerStream(userID, sessionID string, cancel context.CancelFunc) (unregister func(), appendEvent func(EventView)) {
+func (r *runRegistry) registerStream(userID, sessionID string, run *activeRun) (unregister func(), appendEvent func(EventView)) {
 	key := userID + "\x00" + sessionID
-	run := &activeRun{cancel: cancel}
 	r.mu.Lock()
 	if r.runs == nil {
 		r.runs = make(map[string]*activeRun)
@@ -362,21 +376,6 @@ func (r *runRegistry) setTurnCancel(userID, sessionID string, cancel context.Can
 		run.turnCancel = cancel
 	}
 	r.mu.Unlock()
-}
-
-func (r *runRegistry) interruptTurn(userID, sessionID string, cause error) bool {
-	key := userID + "\x00" + sessionID
-	r.mu.Lock()
-	var cancel context.CancelCauseFunc
-	if run := r.runs[key]; run != nil {
-		cancel = run.turnCancel
-	}
-	r.mu.Unlock()
-	if cancel == nil {
-		return false
-	}
-	cancel(cause)
-	return true
 }
 
 func (r *runRegistry) running(userID, sessionID string) bool {
@@ -610,6 +609,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/control-runs", server.controlRuns)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/artifacts/restore", server.restoreArtifact)
 	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/rollback", server.rollbackSession)
+	mux.HandleFunc("POST /api/chat/sessions/{sessionID}/compact", server.compactSession)
 	mux.HandleFunc("GET /api/chat/image_proxy", server.proxyImage)
 	mux.HandleFunc("GET /api/chat/feishu/status", server.getFeishuStatus)
 	mux.HandleFunc("GET /api/chat/feishu/bind", server.getFeishuBind)
@@ -1033,6 +1033,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		"events":  window.Events,
 		"running": s.sessionRunning(userID, stored.ID()),
 	}
+	payload["canCompact"] = s.cfg.ManualCompaction != nil && s.cfg.ManualCompaction.HasCompactableHistory(stored)
 	if llm := s.cfg.Runtimes[summary.Model].MainLLM; llm != nil && AuthScopeFromContext(ctx) == ScopeLocalAdmin {
 		if choice := SessionChatModel(stored); choice.ID != "" {
 			payload["chatModel"] = s.chatModelView(ctx, llm, choice)
@@ -1314,7 +1315,7 @@ func (s *Server) ObserveExternalRun(userID, sessionID string, cancel context.Can
 	if cancel == nil {
 		cancel = func() {}
 	}
-	unregister, appendView := s.runs.registerStream(userID, sessionID, cancel)
+	unregister, appendView := s.runs.registerStream(userID, sessionID, &activeRun{cancel: cancel})
 	projection := s.projector()
 	var projectMu sync.Mutex
 	seenUserInvocations := make(map[string]struct{})
@@ -1410,11 +1411,23 @@ func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
 		writeError(w, 400, "invalid_work_command", "方案命令不能作为实时引导，请单独发送")
 		return
 	}
-	if !s.sessionRunning(userID, sessionID) {
-		writeError(w, http.StatusConflict, "not_running", "当前会话未在运行")
+	// A storage reservation alone is not a steerable run. Register and remove
+	// the stream under the same lock used to admit a steer, and interrupt only
+	// the turn we actually queued it for.
+	s.runs.mu.Lock()
+	run := s.runs.runs[userID+"\x00"+sessionID]
+	if run == nil || run.disallowSteer {
+		s.runs.mu.Unlock()
+		if run == nil {
+			writeError(w, http.StatusConflict, "not_running", "当前会话未在运行")
+		} else {
+			writeError(w, http.StatusConflict, "compacting", "当前正在压缩上下文，请等待压缩完成后再发送消息")
+		}
 		return
 	}
-	msg, err := s.cfg.Steer.Enqueue(userID, sessionID, message)
+	msg, notify, err := s.cfg.Steer.EnqueueDeferred(userID, sessionID, message)
+	interrupt := run.turnCancel
+	s.runs.mu.Unlock()
 	if err != nil {
 		switch {
 		case errors.Is(err, hitl.ErrSteerFull):
@@ -1424,7 +1437,10 @@ func (s *Server) steerRun(w http.ResponseWriter, request *http.Request) {
 		}
 		return
 	}
-	s.runs.interruptTurn(userID, sessionID, hitl.ErrSteerInterrupted)
+	notify()
+	if interrupt != nil {
+		interrupt(hitl.ErrSteerInterrupted)
+	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"steer": msg})
 }
 
@@ -1550,11 +1566,6 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				payload["error"] = runFinishErr
 			}
 			s.cfg.Events.Publish("run_finished", payload)
-		}
-	}()
-	defer func() {
-		if s.cfg.Steer != nil {
-			s.cfg.Steer.ClearSession(userID, sessionID)
 		}
 	}()
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
@@ -1782,13 +1793,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			FileURI: obj.URI, MIMEType: mimeType, DisplayName: name,
 		}})
 	}
-	releaseRun, retryAfter, admitted := s.admit.tryAcquire(time.Now())
+	releaseRun, admitted := s.admit.acquireHTTP(w)
 	if !admitted {
-		seconds := int64((retryAfter + time.Second - 1) / time.Second)
-		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
-		writeJSON(w, http.StatusTooManyRequests, ErrorView{
-			Code: "rate_limited", Message: "Agent 当前请求过多，请稍后重试", Retryable: true,
-		})
 		return
 	}
 	defer releaseRun()
@@ -1859,6 +1865,9 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	// through the cancel endpoint. Register before exposing the
 	// session ID so an immediate reconnect cannot briefly observe running=false.
 
+	if s.cfg.Steer != nil {
+		defer s.cfg.Steer.ClearSession(userID, sessionID)
+	}
 	unregister := s.runs.register(userID, sessionID, cancel)
 	defer unregister()
 	if s.cfg.Events != nil {

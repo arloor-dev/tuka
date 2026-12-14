@@ -499,7 +499,7 @@ impl ApiClient {
         let text = resp.text().await.context("read steer_run response")?;
         if status == reqwest::StatusCode::CONFLICT
             && let Ok(err) = serde_json::from_str::<ErrorView>(&text)
-            && err.code == "not_running"
+            && matches!(err.code.as_str(), "not_running" | "compacting")
         {
             return Ok(SteerRunOutcome::NotRunning);
         }
@@ -575,6 +575,16 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn compact_session(&self, session_id: &str) -> Result<CompactSessionResponse> {
+        let path = format!("/api/chat/sessions/{}/compact", url_encode(session_id));
+        let resp = self
+            .request(Method::POST, &path)
+            .timeout(SESSION_RPC_TIMEOUT)
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
     pub async fn export_session_markdown(&self, session_id: &str) -> Result<String> {
         let resp = self
             .request(
@@ -643,8 +653,8 @@ impl ApiClient {
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
             if let Ok(err) = serde_json::from_str::<ErrorView>(&text) {
-                let _ = tx.send(RunStreamMessage::Error(err.clone())).await;
-                return Err(anyhow!("{}", err.message));
+                let _ = tx.send(RunStreamMessage::Error(err)).await;
+                return Ok(());
             }
             return Err(anyhow!("run_sse failed: {text}"));
         }

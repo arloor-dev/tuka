@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEventHandler } from "react";
-import { ArrowPathIcon, CheckIcon, LightBulbIcon, PaperClipIcon, PhotoIcon, PlusIcon } from "@heroicons/react/24/outline";
+import { ArrowPathIcon, ArrowsPointingInIcon, CheckIcon, LightBulbIcon, PaperClipIcon, PhotoIcon, PlusIcon } from "@heroicons/react/24/outline";
 import { DOCUMENT_ACCEPT, IMAGE_MIME_TYPES } from "../../lib/agent-attachments";
 
 const IMAGE_ACCEPT = Array.from(IMAGE_MIME_TYPES).join(",");
@@ -10,13 +10,29 @@ type Props = {
   attachmentDisabled: boolean;
   planDisabled: boolean;
   plan: boolean;
+  compactDisabled?: boolean;
+  compacting?: boolean;
   reading: boolean;
   onSelect: ChangeEventHandler<HTMLInputElement>;
   onTogglePlan: () => void;
+  onCompact?: () => void;
   onOpen: () => void;
 };
 
-export function ComposerMenu({ images, files, attachmentDisabled, planDisabled, plan, reading, onSelect, onTogglePlan, onOpen }: Props) {
+export function ComposerMenu({
+  images,
+  files,
+  attachmentDisabled,
+  planDisabled,
+  plan,
+  compactDisabled = true,
+  compacting = false,
+  reading,
+  onSelect,
+  onTogglePlan,
+  onCompact,
+  onOpen,
+}: Props) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
@@ -72,6 +88,13 @@ export function ComposerMenu({ images, files, attachmentDisabled, planDisabled, 
             <LightBulbIcon aria-hidden="true" />计划模式
             {plan && <CheckIcon aria-hidden="true" className="agent-plan-check" />}
           </button>
+          {onCompact && (
+            <button type="button" disabled={compactDisabled || compacting}
+              onClick={() => { setOpen(false); onCompact(); }}>
+              {compacting ? <ArrowPathIcon aria-hidden="true" className="is-spinning" /> : <ArrowsPointingInIcon aria-hidden="true" />}
+              压缩上下文
+            </button>
+          )}
         </div>
       )}
     </div>

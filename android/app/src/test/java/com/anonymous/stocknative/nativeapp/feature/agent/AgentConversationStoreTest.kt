@@ -47,6 +47,19 @@ class AgentConversationStoreTest {
         assertTrue(store.get(draftKey).events.isEmpty())
     }
 
+    @Test
+    fun compactionStateAndQueuedModeAreScopedToTheSession() {
+        val store = AgentConversationStore()
+        val plan = QueuedAgentMessage("q", "设计", "plan", emptyList(), emptyList(), "openai")
+        store.put("session:a", ConversationView(compacting = true, canCompact = true, queuedMessages = listOf(plan)))
+        store.put("session:b", ConversationView(canCompact = false))
+        assertFalse(store.get("session:b").compacting)
+        assertEquals(false, store.get("session:b").canCompact)
+        val settled = store.update("session:a") { it.copy(compacting = false, canCompact = false) }
+        assertEquals("plan", settled.queuedMessages.single().mode)
+        assertTrue(store.get("session:b").queuedMessages.isEmpty())
+    }
+
     private fun textEvent(id: String, text: String, partial: Boolean): AgentEvent {
         return AgentEvent(
             id = id,

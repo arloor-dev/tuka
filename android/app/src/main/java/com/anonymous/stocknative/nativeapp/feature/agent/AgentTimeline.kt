@@ -37,6 +37,8 @@ internal sealed interface AgentTimelineItem {
         val isInTailAssistantTurn: Boolean = isTailGroup,
         val trailingUsage: ReplyUsage? = null,
         val isFirstInAssistantTurn: Boolean,
+        val todos: List<WorkCard> = emptyList(),
+        val isLastActivity: Boolean = false,
     ) : AgentTimelineItem
 
     data class ThinkingGroup(
@@ -526,6 +528,36 @@ internal fun buildAgentTimeline(
         }
     }
 
+    val replyStarts = IntArray(events.size)
+    var replyStart = 0
+    events.forEachIndexed { eventIndex, event ->
+        if (event.isUser) replyStart = eventIndex + 1
+        replyStarts[eventIndex] = replyStart
+    }
+    val lastActivity = items.indexOfLast { it is AgentTimelineItem.ActivityGroup }
+    val currentTodos = linkedMapOf<String, WorkCard>()
+    items.forEachIndexed { itemIndex, item ->
+        when (item) {
+            is AgentTimelineItem.UserMessage -> currentTodos.clear()
+            is AgentTimelineItem.ActivityGroup -> {
+                item.steps.forEach { step ->
+                    if (step is ActivityStep.ToolCall) {
+                        val location = step.execution.callLocation
+                        val reply = location?.let { replyStarts.getOrElse(it.eventIndex) { 0 } } ?: 0
+                        todoCardFromExecution(step.execution, reply)?.let { card ->
+                            currentTodos[card.workId] = card
+                        }
+                    }
+                }
+                items[itemIndex] = item.copy(
+                    todos = currentTodos.values.toList(),
+                    isLastActivity = itemIndex == lastActivity,
+                )
+            }
+            else -> Unit
+        }
+    }
+
     return items
 }
 
@@ -547,5 +579,31 @@ internal fun formatCompactionDetail(part: AgentPart): String? {
     }
 }
 
+internal fun compactionTrigger(part: AgentPart): String =
+    part.result.asObject()?.stringField("trigger")?.trim()?.lowercase().orEmpty()
+
 internal fun isIdleCompaction(part: AgentPart): Boolean =
-    part.result.asObject()?.stringField("trigger")?.trim()?.equals("idle", ignoreCase = true) == true
+    compactionTrigger(part) == "idle"
+
+internal fun isManualCompaction(part: AgentPart): Boolean =
+    compactionTrigger(part) == "manual"
+
+internal fun hasCompactableHistory(events: List<AgentEvent>): Boolean {
+    for (i in events.lastIndex downTo 0) {
+        val event = events[i]
+        if (event.partial) continue
+        val compactionParts = event.parts.filter { it.type == "compaction" }
+        if (compactionParts.isNotEmpty() && compactionParts.size == event.parts.size) {
+            val completed = compactionParts.any { part ->
+                val status = part.status?.trim()?.lowercase().orEmpty().ifEmpty { "completed" }
+                status == "completed"
+            }
+            if (completed) return false
+            continue
+        }
+        if (event.parts.any { it.type != "compaction" }) {
+            return true
+        }
+    }
+    return false
+}

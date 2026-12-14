@@ -205,6 +205,10 @@ func testIdleCompactionWithRetention(t *testing.T, mode contextcompact.Mode, ret
 			retained++
 		}
 	}
+	manual := contextcompact.NewManualCompactor(contextcompact.ManualCompactorConfig{Sessions: services.Sessions})
+	if manual.HasCompactableHistory(stored.Session) != (wantRetained > 0) {
+		t.Fatalf("manual compaction availability disagrees with %d retained raw events", wantRetained)
+	}
 	if retained != wantRetained {
 		t.Fatalf("retention %d left %d raw events, want %d", retention, retained, wantRetained)
 	}

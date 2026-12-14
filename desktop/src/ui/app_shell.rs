@@ -288,6 +288,7 @@ pub struct TukaApp {
     openai_oauth_busy: bool,
     openai_oauth_authorize_url: Option<String>,
     current_vm: SessionViewModel,
+    compacting_sessions: HashSet<String>,
     run_notices: HashMap<String, (String, bool)>,
     expanded_thinking: HashSet<String>,
     work: work_panel::WorkPanel,
@@ -761,6 +762,7 @@ impl TukaApp {
             openai_oauth_busy: false,
             openai_oauth_authorize_url: None,
             current_vm: SessionViewModel::default(),
+            compacting_sessions: HashSet::new(),
             run_notices: HashMap::new(),
             expanded_thinking: HashSet::new(),
             work: Default::default(),
@@ -1889,6 +1891,7 @@ impl TukaApp {
         self.archived_active_sessions.remove(session_id);
         self.cancelling_sessions.remove(session_id);
         self.pending_steers.remove(session_id);
+        self.compacting_sessions.remove(session_id);
         self.message_queue.clear_session(session_id);
         if let Some(old) = self.pending_questions.remove(session_id) {
             self.question_drafts.remove(&old.request_id);
@@ -2798,6 +2801,10 @@ impl TukaApp {
                         "run_started" => {
                             if let Some(sid) = evt.payload.get("sessionId").and_then(|v| v.as_str())
                             {
+                                if evt.payload["source"] == "manual_compaction" {
+                                    this.compacting_sessions.remove(sid);
+                                    this.run_notices.remove(sid);
+                                }
                                 this.running_sessions.insert(sid.to_string());
                                 this.ensure_active_session_metadata(sid.to_string(), cx);
                                 if this.current_vm.session_id == sid
@@ -2846,26 +2853,26 @@ impl TukaApp {
                                         !matches!(action, BannerAction::Reply(session) if session == sid)
                                     });
                                     let (failed, error) = run_finished_error(&evt.payload);
-                                    if !failed {
+                                    let manual = evt.payload["source"] == "manual_compaction";
+                                    if manual {
+                                        this.compacting_sessions.remove(sid);
+                                    }
+                                    if !failed || manual {
                                         this.send_next_queued_message(sid.to_string(), cx);
                                     }
                                     if let Some(old) = this.pending_questions.remove(sid) {
                                         this.question_drafts.remove(&old.request_id);
                                     }
-                                    if failed {
-                                        if let Some(error) =
-                                            error.filter(|e| !e.message.trim().is_empty())
-                                        {
-                                            this.run_notices
-                                                .entry(sid.to_string())
-                                                .or_insert((error.message, false));
-                                        }
-                                        if this.current_vm.session_id == sid {
-                                            this.current_vm.running = false;
-                                        }
-                                    } else if this.current_vm.session_id == sid && !this.session_loading {
+                                    if let Some(error) = error.filter(|e| failed && !e.message.trim().is_empty()) {
+                                        this.run_notices
+                                            .entry(sid.to_string())
+                                            .or_insert((error.message, false));
+                                    }
+                                    if this.current_vm.session_id == sid && !this.session_loading {
                                         this.current_vm.running = false;
-                                        this.reload_session(sid.to_string(), None, cx);
+                                        if !failed || manual {
+                                            this.reload_session(sid.to_string(), None, cx);
+                                        }
                                     }
                                 } else if this.current_vm.session_id == sid
                                     && !this.current_vm.running
@@ -4285,6 +4292,7 @@ impl TukaApp {
                     detail.running,
                     &detail.events,
                 );
+                vm.can_compact = detail.can_compact;
                 vm.workspace_roots = detail.session.workspace_roots.clone();
                 let seed_started_at = Instant::now();
                 timing.replay = Some(seed_started_at - replay_started_at);
@@ -4601,6 +4609,11 @@ impl TukaApp {
                             this.current_vm.running = false;
                             this.run_notices
                                 .insert(session_id.clone(), (error.message, false));
+                            if this.current_vm.turns.last().and_then(|turn| turn.compaction.as_ref())
+                                .is_some_and(|item| item.trigger.as_deref() == Some("manual"))
+                            {
+                                this.reload_session(session_id.clone(), None, cx);
+                            }
                             this.notify_if_visible(cx);
                         } else {
                             this.reload_session(session_id.clone(), None, cx);
@@ -4649,7 +4662,10 @@ impl TukaApp {
         }
         let message = self.composer_input.read(cx).value().trim().to_string();
         let sid = self.current_vm.session_id.clone();
-        if self.current_vm.running || !self.message_queue.messages(&sid).is_empty() {
+        if self.current_vm.running
+            || self.compacting_sessions.contains(&sid)
+            || !self.message_queue.messages(&sid).is_empty()
+        {
             if message.is_empty() && self.pending_attachments.is_empty() {
                 return;
             }
@@ -4690,6 +4706,7 @@ impl TukaApp {
             let Some(id) = self.message_queue.push(request) else {
                 return;
             };
+            self.work.plan_mode = false;
             self.composer_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             if steer && self.current_vm.running {
@@ -4764,7 +4781,7 @@ impl TukaApp {
     }
 
     fn steer_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
-        if self.pending_questions.contains_key(&sid) {
+        if self.compacting_sessions.contains(&sid) || self.pending_questions.contains_key(&sid) {
             return;
         }
         let Some(request) = self.message_queue.begin(&sid, id) else {
@@ -4848,7 +4865,7 @@ impl TukaApp {
     }
 
     fn send_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
-        if self.pending_questions.contains_key(&sid) {
+        if self.compacting_sessions.contains(&sid) || self.pending_questions.contains_key(&sid) {
             return;
         }
         let Some(request) = self.message_queue.begin_idle(&sid, id) else {
@@ -4953,6 +4970,7 @@ impl TukaApp {
 
     fn dispatch_message(&mut self, message: String, cx: &mut Context<Self>) {
         if self.current_vm.running
+            || self.compacting_sessions.contains(&self.current_vm.session_id)
             || self.session_loading
             || self.models_loading
             || self.models_error.is_some()
@@ -5005,7 +5023,7 @@ impl TukaApp {
             },
             session_id: session_id_opt,
             message,
-            mode: self.work.plan_mode.then(|| "plan".to_owned()),
+            mode: std::mem::take(&mut self.work.plan_mode).then(|| "plan".to_owned()),
             model: model_opt,
             chat_model: self.chat_models.selection.clone(),
             images,
@@ -5020,6 +5038,7 @@ impl TukaApp {
         if self.current_vm.running
             || self.session_loading
             || sid.is_empty()
+            || self.compacting_sessions.contains(&sid)
             || self.pending_questions.contains_key(&sid)
             || self.running_sessions.contains(&sid)
         {
@@ -5170,6 +5189,7 @@ impl TukaApp {
         });
 
         cx.spawn(async move |this, cx| {
+            let mut accepted = false;
             let mut pending: Vec<RunStreamMessage> = Vec::new();
             let mut last_flush: Option<Instant> = None;
             let mut channel_closed = false;
@@ -5254,6 +5274,7 @@ impl TukaApp {
                     for msg in batch {
                         match msg {
                             RunStreamMessage::Session(ev) => {
+                                accepted = true;
                                 let title_only_update = !ev.session_id.is_empty()
                                     && this.current_vm.session_id == ev.session_id
                                     && !ev.is_new;
@@ -5312,6 +5333,9 @@ impl TukaApp {
                                 this.current_vm.running = false;
                                 let sid = this.current_vm.session_id.clone();
                                 let was_cancelled = err.code == "cancelled";
+                                if !accepted && !was_cancelled && let Some(req) = restore.take() {
+                                    this.chat_models.rejected.insert(sid.clone(), req);
+                                }
                                 this.running_sessions.remove(&sid);
                                 this.cancelling_sessions.remove(&sid);
                                 this.pending_steers.remove(&sid);
@@ -6021,6 +6045,7 @@ impl TukaApp {
                 let this = entity.read(cx);
                 let plan = this.work.plan_mode;
                 let locked = this.session_loading;
+                let compact_disabled = !this.can_compact_current_session();
                 menu = menu.check_side(Side::Right);
                 for (show, label, icon, images_only) in [
                     (images, "图片", IconName::Image, true),
@@ -6044,16 +6069,16 @@ impl TukaApp {
                 if images || files {
                     menu = menu.separator();
                 }
-                let app = app.clone();
-                let key = key.clone();
-                menu.item(
+                let app_plan = app.clone();
+                let key_plan = key.clone();
+                menu = menu.item(
                     PopupMenuItem::new("计划模式")
                         .icon(IconName::FilePen)
                         .checked(plan)
                         .disabled(locked)
                         .on_click(move |_, window, cx| {
-                            let _ = app.update(cx, |this, cx| {
-                                if this.current_composer_key() != key || this.session_loading {
+                            let _ = app_plan.update(cx, |this, cx| {
+                                if this.current_composer_key() != key_plan || this.session_loading {
                                     return;
                                 }
                                 this.work.plan_mode = !this.work.plan_mode;
@@ -6061,8 +6086,70 @@ impl TukaApp {
                                 cx.notify();
                             });
                         }),
+                );
+                let app_compact = app.clone();
+                let key_compact = key.clone();
+                menu.item(
+                    PopupMenuItem::new("压缩上下文")
+                        .icon(IconName::Layers)
+                        .disabled(compact_disabled)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_compact.update(cx, |this, cx| {
+                                if this.current_composer_key() != key_compact {
+                                    return;
+                                }
+                                this.trigger_manual_compaction(cx);
+                            });
+                        }),
                 )
             })
+    }
+
+    fn can_compact_current_session(&self) -> bool {
+        let sid = &self.current_vm.session_id;
+        !sid.is_empty()
+            && !self.session_loading
+            && !self.current_vm.running
+            && !self.running_sessions.contains(sid)
+            && !self.compacting_sessions.contains(sid)
+            && !self.pending_questions.contains_key(sid)
+            && self.current_vm.has_compactable_history()
+    }
+
+    fn trigger_manual_compaction(&mut self, cx: &mut Context<Self>) {
+        if !self.can_compact_current_session() {
+            return;
+        }
+        let sid = self.current_vm.session_id.clone();
+        self.compacting_sessions.insert(sid.clone());
+        let api = self.api.clone();
+        let sid_req = sid.clone();
+        let task = self.rt.spawn(async move { api.compact_session(&sid_req).await });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|res| res);
+            let _ = this.update(cx, |this, cx| {
+                // The event stream may already have started (and even finished) this run.
+                if !this.compacting_sessions.remove(&sid) {
+                    return;
+                }
+                if let Err(err) = result {
+                    this.run_notices.insert(sid.clone(), (err.to_string(), false));
+                    this.send_next_queued_message(sid, cx);
+                } else {
+                    this.running_sessions.insert(sid.clone());
+                    this.run_notices.remove(&sid);
+                    if this.current_vm.session_id == sid
+                        && !this.current_vm.running
+                        && !this.session_loading
+                    {
+                        this.attach_running_session_stream(sid, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn pick_attachment(&mut self, images_only: bool, cx: &mut Context<Self>) {
@@ -12190,7 +12277,7 @@ impl TukaApp {
             on_rollback: Rc::new(move |event_id, window, cx| {
                 let entity = e3.clone();
                 let sid = entity.read(cx).current_vm.session_id.clone();
-                if sid.is_empty() {
+                if sid.is_empty() || entity.read(cx).compacting_sessions.contains(&sid) {
                     return;
                 }
                 window.open_alert_dialog(cx, move |alert, _, _| {
@@ -12208,7 +12295,7 @@ impl TukaApp {
                             let sid = sid.clone();
                             let event_id = event_id.clone();
                             entity.update(cx, |this, cx| {
-                                if this.current_vm.session_id != sid {
+                                if this.current_vm.session_id != sid || this.compacting_sessions.contains(&sid) {
                                     return;
                                 }
                                 let was_running = this.current_vm.running;

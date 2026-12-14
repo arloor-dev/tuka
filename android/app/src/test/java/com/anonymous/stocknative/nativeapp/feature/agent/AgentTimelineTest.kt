@@ -570,6 +570,111 @@ class AgentTimelineTest {
     }
 
     @Test
+    fun activityGroupsInheritTodosWithinReplyAndResetOnUserMessage() {
+        val todoEvent = AgentEvent(
+            id = "a1",
+            invocationId = "inv1",
+            author = "assistant",
+            parts = listOf(
+                AgentPart(
+                    type = "tool_call",
+                    name = "update_todos",
+                    callId = "t1",
+                    args = buildJsonObject {
+                        put("todos", buildJsonArray {
+                            add(buildJsonObject {
+                                put("id", JsonPrimitive("1"))
+                                put("content", JsonPrimitive("检查"))
+                                put("status", JsonPrimitive("in_progress"))
+                            })
+                        })
+                    },
+                ),
+                AgentPart(
+                    type = "tool_result",
+                    name = "update_todos",
+                    callId = "t1",
+                    result = buildJsonObject {
+                        put("work_id", JsonPrimitive("w"))
+                        put("revision", JsonPrimitive(1))
+                    },
+                ),
+            ),
+        )
+        val failedTodoAndRead = AgentEvent(
+            id = "a3",
+            invocationId = "inv1",
+            author = "assistant",
+            parts = listOf(
+                AgentPart(
+                    type = "tool_call",
+                    name = "update_todos",
+                    callId = "t2",
+                    args = buildJsonObject {
+                        put("todos", buildJsonArray {
+                            add(buildJsonObject {
+                                put("id", JsonPrimitive("1"))
+                                put("content", JsonPrimitive("检查"))
+                                put("status", JsonPrimitive("completed"))
+                            })
+                        })
+                    },
+                ),
+                AgentPart(
+                    type = "tool_result",
+                    name = "update_todos",
+                    callId = "t2",
+                    result = buildJsonObject { put("error", JsonPrimitive("rejected")) },
+                ),
+                AgentPart(
+                    type = "tool_call",
+                    name = "Read",
+                    callId = "r1",
+                    args = buildJsonObject { put("path", JsonPrimitive("a.ts")) },
+                ),
+                AgentPart(
+                    type = "tool_result",
+                    name = "Read",
+                    callId = "r1",
+                    result = buildJsonObject { put("ok", JsonPrimitive(true)) },
+                ),
+            ),
+        )
+        val secondReplyRead = AgentEvent(
+            id = "a4",
+            invocationId = "inv2",
+            author = "assistant",
+            parts = listOf(
+                AgentPart(type = "tool_call", name = "Read", callId = "r2", args = buildJsonObject {
+                    put("path", JsonPrimitive("b.ts"))
+                }),
+                AgentPart(type = "tool_result", name = "Read", callId = "r2", result = buildJsonObject {
+                    put("ok", JsonPrimitive(true))
+                }),
+            ),
+        )
+        val events = listOf(
+            AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "开始"))),
+            todoEvent,
+            AgentEvent(id = "a2", invocationId = "inv1", author = "assistant", parts = listOf(
+                AgentPart(type = "text", text = "继续执行"),
+            )),
+            failedTodoAndRead,
+            AgentEvent(id = "u2", author = "user", parts = listOf(AgentPart(type = "text", text = "新任务"))),
+            secondReplyRead,
+        )
+        val items = buildAgentTimeline(events, buildToolExecutionIndex(events), running = false)
+        val groups = items.filterIsInstance<AgentTimelineItem.ActivityGroup>()
+        assertEquals(3, groups.size)
+        assertEquals(listOf(false, false, true), groups.map { it.isLastActivity })
+        assertEquals("w", groups[0].todos.single().workId)
+        assertEquals("任务清单 0/1 · 检查", groups[0].todos.single().heading)
+        assertEquals("任务清单 0/1 · 检查", groups[1].todos.single().heading)
+        assertEquals(1, groups[1].todos.single().revision)
+        assertTrue(groups[2].todos.isEmpty())
+    }
+
+    @Test
     fun compactionEventsAppearInChronologicalOrderAndPreserveAssistantHeader() {
         val events = listOf(
             AgentEvent(id = "u1", author = "user", parts = listOf(AgentPart(type = "text", text = "继续"))),
@@ -617,9 +722,51 @@ class AgentTimelineTest {
             },
         )
         assertTrue(isIdleCompaction(idlePart))
+        assertFalse(isManualCompaction(idlePart))
         assertEquals("248.5k → 14.5k", formatCompactionDetail(idlePart))
         val msg = timeline[2] as AgentTimelineItem.AssistantMessage
         assertTrue(msg.isFirstInAssistantTurn)
         assertEquals(24_000, msg.aggregatedUsage?.reported?.inputTokens)
+    }
+
+    @Test
+    fun manualCompactionTriggerAndCompactableHistoryDetection() {
+        assertFalse(hasCompactableHistory(emptyList()))
+        val userTurn = AgentEvent(
+            id = "u1",
+            author = "user",
+            parts = listOf(AgentPart(type = "text", text = "你好")),
+        )
+        val completedManual = AgentEvent(
+            id = "c1",
+            author = "system",
+            parts = listOf(
+                AgentPart(
+                    type = "compaction",
+                    callId = "c1",
+                    status = "completed",
+                    text = "manual summary",
+                    result = buildJsonObject { put("trigger", JsonPrimitive("manual")) },
+                ),
+            ),
+        )
+        val failedManual = AgentEvent(
+            id = "c2",
+            author = "system",
+            parts = listOf(
+                AgentPart(
+                    type = "compaction",
+                    callId = "c2",
+                    status = "failed",
+                    result = buildJsonObject { put("trigger", JsonPrimitive("manual")) },
+                ),
+            ),
+        )
+        assertTrue(isManualCompaction(completedManual.parts.first()))
+        assertFalse(isIdleCompaction(completedManual.parts.first()))
+        assertTrue(hasCompactableHistory(listOf(userTurn)))
+        assertFalse(hasCompactableHistory(listOf(userTurn, completedManual)))
+        assertTrue(hasCompactableHistory(listOf(userTurn, completedManual, userTurn.copy(id = "u2"))))
+        assertTrue(hasCompactableHistory(listOf(userTurn, failedManual)))
     }
 }

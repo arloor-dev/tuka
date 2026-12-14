@@ -75,7 +75,7 @@ func CompactIdle(ctx context.Context, opts IdleOptions) IdleResult {
 	if opts.EventRetentionSize < 0 {
 		return IdleResult{Err: fmt.Errorf("idle compaction event retention size must be non-negative")}
 	}
-	if hasPendingInteractiveRequest(opts.Session) {
+	if HasPendingInteractiveRequest(EffectiveEvents(opts.Session)) {
 		return IdleResult{Declined: true}
 	}
 
@@ -311,8 +311,9 @@ func sessionChangedSince(latest []*session.Event, beforeIDs map[string]struct{},
 	return false
 }
 
-func hasPendingInteractiveRequest(sess session.Session) bool {
-	effective := EffectiveEvents(sess)
+// HasPendingInteractiveRequest reports whether the effective session history
+// contains an unanswered tool confirmation or auth config request.
+func HasPendingInteractiveRequest(effective []*session.Event) bool {
 	answered := make(map[string]bool)
 	for i := len(effective) - 1; i >= 0; i-- {
 		ev := effective[i]

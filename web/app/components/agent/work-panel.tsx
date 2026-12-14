@@ -25,7 +25,83 @@ export function isSuccessfulTodosExecution({ call, result }: ToolExecution) {
     (saved.count === todos.length && typeof saved.completed === "number" && typeof saved.active === "boolean");
 }
 
-export function workCards(index: ToolExecutionIndex, events: AgentEvent[]) {
+export type WorkCard = {
+  key: string;
+  location: string;
+  group: string;
+  kind: string;
+  latest: boolean;
+  todoState?: "blocked" | "finished" | "active";
+  summary: string;
+  title: string;
+  revision: number;
+  status: "history" | "current";
+  todos: Array<Record<string, unknown>>;
+  artifactId: string;
+  path: string;
+  unavailable: boolean;
+  source: string;
+  heading: string;
+  content: string;
+};
+
+export function todoCardFromExecution(
+  execution: ToolExecution,
+  replyStart: number
+): WorkCard | null {
+  const { call, callLocation } = execution;
+  if (!callLocation || !isSuccessfulTodosExecution(execution)) return null;
+  const args = asRecord(call?.args);
+  const saved = asRecord(execution.result?.result);
+  const todos = Array.isArray(args?.todos)
+    ? args.todos.map(asRecord).filter((todo) => todo !== null)
+    : [];
+  if (!args || !saved || todos.length === 0) return null;
+  const savedWorkId = typeof saved.work_id === "string" && typeof saved.revision === "number" ? saved.work_id : "";
+  const group = `${savedWorkId || `reply-${replyStart}`}:todos`;
+  const done = todos.filter(todo => todo.status === "completed").length;
+  const total = todos.length;
+  const blocked = todos.find(todo => todo.status === "blocked");
+  let todoState: "blocked" | "finished" | "active" = "active";
+  let heading = `任务清单 ${done}/${total}`;
+  if (todos.every(todo => todo.status === "completed" || todo.status === "cancelled")) {
+    todoState = "finished";
+    heading = done === total ? `✓ ${done} 项已完成` : `已结束 · ${done} 完成 · ${total - done} 取消`;
+  } else if (blocked) {
+    todoState = "blocked";
+    const content = typeof blocked.content === "string" ? blocked.content.trim() : "";
+    const reason = typeof blocked.reason === "string" ? blocked.reason.trim() : "";
+    heading += " · 阻塞";
+    if (content) heading += ` · ${content}`;
+    if (reason) heading += `：${reason}`;
+  } else {
+    const task = todos.find(todo => todo.status === "in_progress") ?? todos.find(todo => todo.status === "pending");
+    const current = typeof task?.content === "string" ? task.content.trim() : "";
+    if (current) heading += ` · ${current}`;
+  }
+  const revision = typeof saved.revision === "number" ? saved.revision : 0;
+  return {
+    key: `${group}:${!savedWorkId ? toolPartLocationKey(callLocation) : revision}`,
+    location: toolPartLocationKey(callLocation),
+    group,
+    kind: "todos",
+    latest: true,
+    todoState,
+    summary: "",
+    title: "",
+    revision,
+    status: "current",
+    todos,
+    artifactId: "",
+    path: "",
+    unavailable: false,
+    source: "",
+    heading,
+    content: "",
+  };
+}
+
+export function workCards(index: ToolExecutionIndex, events: AgentEvent[]): WorkCard[] {
   let replyStart = -1;
   const replyStarts: number[] = [];
   for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
@@ -35,69 +111,43 @@ export function workCards(index: ToolExecutionIndex, events: AgentEvent[]) {
   const seen = new Set<string>();
   return Array.from(index.byCallLocation.values()).reverse().flatMap(execution => {
     const { call, result, callLocation } = execution;
+    if (!callLocation) return [];
+    if (call?.name === "update_todos") {
+      const card = todoCardFromExecution(execution, replyStarts[callLocation.eventIndex] ?? -1);
+      if (!card || seen.has(card.group)) return [];
+      seen.add(card.group);
+      return [card];
+    }
     const data = asRecord(call?.args);
     const saved = asRecord(result?.result);
-    if (!callLocation || !data || !saved || saved.error != null) return [];
+    if (!data || !saved || saved.error != null) return [];
     const rawType = (typeof saved.type === "string" && saved.type.trim()) || (typeof data.type === "string" && data.type.trim()) || "implementation_plan";
-    const kind = call?.name === "update_todos" ? "todos" : rawType;
-    if (call?.name !== "update_todos" && (call?.name !== "write_artifact" ||
-        (kind !== "implementation_plan" && kind !== "walkthrough"))) return [];
-    if (kind !== "todos" && (typeof data.title !== "string" || typeof data.content !== "string" ||
-        typeof saved.revision !== "number")) return [];
-    if (kind === "todos" && !isSuccessfulTodosExecution(execution)) return [];
-    const todos = kind === "todos" && Array.isArray(data.todos)
-      ? data.todos.map(asRecord).filter((todo) => todo !== null) : [];
-    if (kind === "todos" && todos.length === 0) return [];
+    if (call?.name !== "write_artifact" || (rawType !== "implementation_plan" && rawType !== "walkthrough")) return [];
+    if (typeof data.title !== "string" || typeof data.content !== "string" || typeof saved.revision !== "number") return [];
     const artifactId = typeof saved.artifact_id === "string" ? saved.artifact_id : "";
     const savedWorkId = typeof saved.work_id === "string" && typeof saved.revision === "number" ? saved.work_id : "";
     const docId = artifactId || savedWorkId || call?.callId || toolPartLocationKey(callLocation);
-    const group = kind === "todos" ? `${savedWorkId || `reply-${replyStarts[callLocation.eventIndex]}`}:todos` : `${docId}:${kind}`;
-    const latestKey = kind === "todos" ? group : artifactId || String(kind);
+    const group = `${docId}:${rawType}`;
+    const latestKey = artifactId || rawType;
     const latest = !seen.has(latestKey);
-    if (kind === "todos" && !latest) return [];
     seen.add(latestKey);
     const title = String(data.title ?? "");
-    let heading = `${kind === "walkthrough" ? "完工说明" : "实施方案"} · ${title}`;
-    let todoState: "blocked" | "finished" | "active" | undefined;
-    if (kind === "todos") {
-      const done = todos.filter(todo => todo.status === "completed").length;
-      const total = todos.length;
-      const blocked = todos.find(todo => todo.status === "blocked");
-      heading = `任务清单 ${done}/${total}`;
-      if (todos.every(todo => todo.status === "completed" || todo.status === "cancelled")) {
-        todoState = "finished";
-        heading = done === total ? `✓ ${done} 项已完成` : `已结束 · ${done} 完成 · ${total - done} 取消`;
-      } else if (blocked) {
-        todoState = "blocked";
-        const content = typeof blocked.content === "string" ? blocked.content.trim() : "";
-        const reason = typeof blocked.reason === "string" ? blocked.reason.trim() : "";
-        heading += " · 阻塞";
-        if (content) heading += ` · ${content}`;
-        if (reason) heading += `：${reason}`;
-      } else {
-        todoState = "active";
-        const task = todos.find(todo => todo.status === "in_progress") ?? todos.find(todo => todo.status === "pending");
-        const current = typeof task?.content === "string" ? task.content.trim() : "";
-        if (current) heading += ` · ${current}`;
-      }
-    }
-    const revision = typeof saved.revision === "number" ? saved.revision : 0;
+    const revision = saved.revision as number;
     const status: "history" | "current" = latest ? "current" : "history";
     return [{
-      key: `${group}:${kind === "todos" && !savedWorkId ? toolPartLocationKey(callLocation) : revision}`,
+      key: `${group}:${revision}`,
       location: toolPartLocationKey(callLocation),
-      group, kind, latest, todoState,
-      summary: typeof data.summary === "string" ? data.summary : "", title, revision, status, todos, artifactId,
+      group, kind: rawType, latest, todoState: undefined,
+      summary: typeof data.summary === "string" ? data.summary : "", title, revision, status, todos: [], artifactId,
       path: typeof saved.file_path === "string" ? saved.file_path : "",
       unavailable: saved.file_unavailable === true,
       source: typeof saved.source === "string" ? saved.source : "",
-      heading,
+      heading: `${rawType === "walkthrough" ? "完工说明" : "实施方案"} · ${title}`,
       content: String(data.content ?? ""),
     }];
   });
 }
 
-export type WorkCard = ReturnType<typeof workCards>[number];
 export type ReviewActions = {
   disabled: boolean;
   draft: string;

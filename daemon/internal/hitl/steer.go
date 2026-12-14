@@ -177,17 +177,27 @@ func (b *SteerBroker) AddHooks(h SteerHooks) {
 
 // Enqueue appends a user steering instruction for an active session.
 func (b *SteerBroker) Enqueue(userID, sessionID, text string) (SteerMessage, error) {
+	msg, notify, err := b.EnqueueDeferred(userID, sessionID, text)
+	if err == nil {
+		notify()
+	}
+	return msg, err
+}
+
+// EnqueueDeferred lets the caller atomically check the active run and enqueue
+// a message. On success call notify exactly once after releasing the run lock.
+func (b *SteerBroker) EnqueueDeferred(userID, sessionID, text string) (SteerMessage, func(), error) {
 	if b == nil {
-		return SteerMessage{}, ErrInvalidSteer
+		return SteerMessage{}, nil, ErrInvalidSteer
 	}
 	uid := strings.TrimSpace(userID)
 	sid := strings.TrimSpace(sessionID)
 	clean := strings.TrimSpace(text)
 	if uid == "" || sid == "" || clean == "" || !utf8.ValidString(clean) {
-		return SteerMessage{}, fmt.Errorf("%w: userId, sessionId, and valid UTF-8 message are required", ErrInvalidSteer)
+		return SteerMessage{}, nil, fmt.Errorf("%w: userId, sessionId, and valid UTF-8 message are required", ErrInvalidSteer)
 	}
 	if utf8.RuneCountInString(clean) > maxSteerMessageRunes {
-		return SteerMessage{}, fmt.Errorf("%w: steer message exceeds %d characters", ErrInvalidSteer, maxSteerMessageRunes)
+		return SteerMessage{}, nil, fmt.Errorf("%w: steer message exceeds %d characters", ErrInvalidSteer, maxSteerMessageRunes)
 	}
 
 	msg := SteerMessage{
@@ -202,18 +212,19 @@ func (b *SteerBroker) Enqueue(userID, sessionID, text string) (SteerMessage, err
 	b.mu.Lock()
 	if len(b.queued[key]) >= maxQueuedSteers {
 		b.mu.Unlock()
-		return SteerMessage{}, ErrSteerFull
+		return SteerMessage{}, nil, ErrSteerFull
 	}
 	b.queued[key] = append(b.queued[key], msg)
 	hooks := append([]SteerHooks(nil), b.hooks...)
 	b.mu.Unlock()
 
-	for _, h := range hooks {
-		if h.OnQueued != nil {
-			h.OnQueued(msg)
+	return msg, func() {
+		for _, h := range hooks {
+			if h.OnQueued != nil {
+				h.OnQueued(msg)
+			}
 		}
-	}
-	return msg, nil
+	}, nil
 }
 
 // Pending returns a snapshot of queued (not yet delivered) steering messages for one session.

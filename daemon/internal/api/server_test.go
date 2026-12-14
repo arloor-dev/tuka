@@ -2361,6 +2361,15 @@ func TestSteerEndpointValidationAndFollowUpContinuation(t *testing.T) {
 		t.Fatalf("active steer: status=%d body=%s", steerRec.Code, steerRec.Body.String())
 	}
 
+	// A rejected second run must not clear the live run's pending guidance.
+	overlap := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"sessionId":"sess-steer-1","message":"overlap"}`))
+	setTestIdentity(overlap, "alice")
+	overlapRec := httptest.NewRecorder()
+	server.ServeHTTP(overlapRec, overlap)
+	if overlapRec.Code != http.StatusConflict || len(steerBroker.Pending("alice", "sess-steer-1")) != 1 {
+		t.Error("concurrent run was accepted or discarded pending guidance")
+	}
+
 	close(releaseTurn)
 	select {
 	case <-runDone:

@@ -938,6 +938,34 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	apiContext, cancelAPIRuns := context.WithCancel(context.Background())
 	app.cancelAPIRuns = cancelAPIRuns
 
+	resolveCompactionTarget := func(ctx context.Context, sess session.Session) (contextcompact.IdleModelTarget, bool) {
+		id := api.SessionProvider(sess, "")
+		if id == "" {
+			if dm, dmErr := settingsStore.DefaultModel(ctx, ""); dmErr == nil && dm != "" {
+				id = dm
+			} else {
+				id = app.DefaultModel
+			}
+		}
+		target, ok := idleTargets[id]
+		if !ok {
+			return contextcompact.IdleModelTarget{}, false
+		}
+		return target(ctx, sess), true
+	}
+
+	var manualCompactor api.ManualCompactionController
+	if len(idleTargets) > 0 {
+		manualCompactor = contextcompact.NewManualCompactor(contextcompact.ManualCompactorConfig{
+			Sessions:     services.Sessions,
+			ResolveModel: resolveCompactionTarget,
+			ShouldSkipEvent: func(ev *session.Event) bool {
+				return usermemory.IsSnapshot(ev) || workspace.IsSnapshot(ev)
+			},
+			Logger: logger,
+		})
+	}
+
 	if len(idleTargets) > 0 && services.Catalog != nil {
 		idleCompactor := contextcompact.NewIdleWorker(contextcompact.IdleWorkerConfig{
 			AppName:      cfg.AppName,
@@ -970,21 +998,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				}
 				return guard.TryAcquireBackgroundCommit(cfg.AppName, userID, sessionID)
 			},
-			ResolveModel: func(ctx context.Context, sess session.Session) (contextcompact.IdleModelTarget, bool) {
-				id := api.SessionProvider(sess, "")
-				if id == "" {
-					if dm, dmErr := settingsStore.DefaultModel(ctx, ""); dmErr == nil && dm != "" {
-						id = dm
-					} else {
-						id = app.DefaultModel
-					}
-				}
-				target, ok := idleTargets[id]
-				if !ok {
-					return contextcompact.IdleModelTarget{}, false
-				}
-				return target(ctx, sess), true
-			},
+			ResolveModel:    resolveCompactionTarget,
 			ShouldSkipEvent: usermemory.IsSnapshot,
 			OnCompacted: func(evt contextcompact.IdleCompactedEvent) {
 				eventHub.PublishForUser(evt.UserID, "session_updated", map[string]any{
@@ -1047,6 +1061,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		WorkDataDir:        workDataDir,
 		RunnerRestoresWork: true,
 		IdleCompaction:     app.idleCompactor,
+		ManualCompaction:   manualCompactor,
 		OpenAIOAuth:        openAIOAuthMgr,
 		OpenAIOAuthActive:  openAIOAuthActive,
 	}

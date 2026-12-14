@@ -207,6 +207,7 @@ import {
   firstString,
   formatAgentError,
   formatSessionTime,
+  hasCompactableHistory,
   lastUserEventIndex,
   makeDraftKey,
   makeLocalId,
@@ -358,6 +359,8 @@ export default function AgentPage() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [canCompact, setCanCompact] = useState<boolean>();
+  const [compacting, setCompacting] = useState(false);
   const [imageDimensions, setImageDimensions] = useState<SessionDetail["imageDimensions"]>();
   const [input, setInput] = useState("");
   const composerHistoryRef = useRef<{
@@ -453,6 +456,7 @@ export default function AgentPage() {
   >(() => new Map());
 
   const detailAbortRef = useRef<AbortController | null>(null);
+  const compactAbortRefs = useRef(new Map<string, AbortController>());
   const recoveryAbortRefs = useRef(new Map<string, AbortController>());
   const activeSessionIdRef = useRef<string | null>(null);
   const activeConversationKeyRef = useRef(initialDraftKeyRef.current);
@@ -825,6 +829,8 @@ export default function AgentPage() {
 
   const applyActiveView = useCallback((view: ConversationView) => {
     setEvents(view.events);
+    setCanCompact(view.canCompact);
+    setCompacting(!!view.compactPending);
     setImageDimensions(view.imageDimensions);
     setRunning(view.running);
     setShareLinkUrl(view.shareUrl);
@@ -1559,6 +1565,8 @@ export default function AgentPage() {
         controller.abort();
       }
       recoveryAbortRefs.current.clear();
+      for (const controller of compactAbortRefs.current.values()) controller.abort();
+      compactAbortRefs.current.clear();
       pendingExternalRunSessionIdRef.current = null;
       conversationViewsRef.current.clear();
       const draftKey = makeDraftKey();
@@ -1590,6 +1598,8 @@ export default function AgentPage() {
       setImageError(null);
       setSidebarError(null);
       setEvents([]);
+      setCanCompact(undefined);
+      setCompacting(false);
       setImageDimensions(undefined);
       setRunning(false);
       setStreamError(null);
@@ -1921,7 +1931,10 @@ export default function AgentPage() {
                 const sid = firstString(rec, ["sessionId"]);
                 if (sid && activeSessionIdRef.current === sid) {
                   const key = sessionKey(sid);
+                  // Local compaction starts recovery after the POST. Do not race it
+                  // with a second poller or let a late 202 restart a finished run.
                   if (
+                    !compactAbortRefs.current.has(key) &&
                     !runsRef.current.has(key) &&
                     !recoveryAbortRefs.current.has(key) &&
                     rollbackKeyRef.current !== key
@@ -1988,6 +2001,7 @@ export default function AgentPage() {
                         updateConversationView(key, (current) => ({
                           ...current,
                           events: detail.events,
+                          canCompact: detail.canCompact,
                           etag: nextETag,
                           imageDimensions: detail.imageDimensions,
                         }));
@@ -2106,6 +2120,8 @@ export default function AgentPage() {
         controller.abort();
       }
       recoveryAbortRefs.current.clear();
+      for (const controller of compactAbortRefs.current.values()) controller.abort();
+      compactAbortRefs.current.clear();
       if (scrollFrameRef.current !== null) {
         cancelAnimationFrame(scrollFrameRef.current);
       }
@@ -2508,6 +2524,7 @@ export default function AgentPage() {
               updateConversationView(key, (current) => ({
                 ...current,
                 events: finalDetail.events,
+                canCompact: finalDetail.canCompact,
                 etag: finalETag,
                 imageDimensions: finalDetail.imageDimensions,
                 running: finalDetail.running,
@@ -2515,7 +2532,7 @@ export default function AgentPage() {
                   ? finalDetail.share.url ||
                     `${window.location.origin}/share/${encodeURIComponent(finalDetail.share.token)}`
                   : null,
-                error: null,
+                error: !finalDetail.running && detail.error ? detail.error : null,
                 announcement: finalDetail.running ? "AI 仍在后台生成回答" : "",
               }));
               setSessionRunning(sessionId, finalDetail.running);
@@ -2680,11 +2697,48 @@ export default function AgentPage() {
   }, [startNewConversation]);
 
   const [rollingBack, setRollingBack] = useState(false);
+  const handleCompactContext = useCallback(async () => {
+    const id = activeSessionIdRef.current;
+    if (!id || rollbackBusyRef.current) return;
+    const key = sessionKey(id);
+    if (compactAbortRefs.current.has(key) || runsRef.current.has(key) || recoveryAbortRefs.current.has(key)) return;
+    const target = activeTargetRef.current;
+    const controller = new AbortController();
+    compactAbortRefs.current.set(key, controller);
+    updateConversationView(key, current => ({ ...current, compactPending: true, error: null }));
+    let error: string | null = null;
+    try {
+      const response = await tukaFetch(target, `sessions/${encodeURIComponent(id)}/compact`, {
+        method: "POST",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(await responseError(response));
+    } catch (err) {
+      error = err instanceof Error ? err.message : "手动压缩上下文失败，请稍后重试。";
+    }
+    if (compactAbortRefs.current.get(key) !== controller) return;
+    compactAbortRefs.current.delete(key);
+    if (controller.signal.aborted || getTukaTargetKey(activeTargetRef.current) !== getTukaTargetKey(target)) return;
+    updateConversationView(key, current => ({
+      ...current, compactPending: false, error: error ?? current.error,
+    }));
+    if (recoveryAbortRefs.current.has(key) || runsRef.current.has(key)) return;
+    if (error) {
+      drainQueuedMessagesRef.current(key);
+      return;
+    }
+    setSessionRunning(id, true);
+    updateConversationView(key, current => ({
+      ...current, running: true, announcement: "正在压缩上下文…",
+    }));
+    void recoverConversation(id, key);
+  }, [recoverConversation, setSessionRunning, updateConversationView]);
   const rollbackBusyRef = useRef(false);
   const rollbackKeyRef = useRef<string | null>(null);
   const rollbackTurn = useCallback(async (event: AgentEvent) => {
     const id = activeSessionIdRef.current;
-    if (!id || rollbackBusyRef.current) return;
+    if (!id || rollbackBusyRef.current || compactAbortRefs.current.has(sessionKey(id))) return;
     if (!window.confirm("停止当前生成，删除这轮提问、回答及后续全部对话，清空待发送消息，并将问题和附件恢复到输入框？当前草稿将被替换。已执行的工具操作和已保存的长期记忆不会撤销。")) return;
     rollbackBusyRef.current = true;
     setRollingBack(true);
@@ -2718,6 +2772,7 @@ export default function AgentPage() {
         ...emptyConversationView(),
         shareUrl: current.shareUrl,
         events: detail.events,
+        canCompact: detail.canCompact,
         imageDimensions: detail.imageDimensions,
       }));
       if (activeSessionIdRef.current === id) {
@@ -2786,7 +2841,8 @@ export default function AgentPage() {
         scrollReadyKeyRef.current = null;
       }
 
-      if (runsRef.current.has(key) || recoveryAbortRefs.current.has(key)) {
+      if (cached.compactPending || runsRef.current.has(key) || recoveryAbortRefs.current.has(key)) {
+        detailAbortRef.current = null;
         void refreshPendingQuestions(sessionId);
         queueConversationScroll(key, cached, cached.events, cached.running);
         setConversationLoading(false);
@@ -2873,6 +2929,7 @@ export default function AgentPage() {
         updateConversationView(key, (current) => ({
           ...current,
           events: detail.events,
+          canCompact: detail.canCompact,
           etag: nextETag,
           imageDimensions: detail.imageDimensions,
           running: detail.running,
@@ -3335,6 +3392,7 @@ export default function AgentPage() {
       updateConversationView(initialKey, (current) => ({
         ...current,
         events: [...current.events, optimisticEvent],
+        canCompact: undefined,
         running: true,
         error: null,
         announcement: "AI 正在生成回答",
@@ -3420,6 +3478,10 @@ export default function AgentPage() {
             !streamAccepted &&
             activeConversationKeyRef.current === initialKey
           ) {
+            if (!textareaRef.current?.value) {
+              setInput(message);
+              setPlanMode(mode === "plan");
+            }
             setPendingImages((current) =>
               [...images, ...current].slice(0, MAX_ATTACHMENTS_PER_TURN)
             );
@@ -3428,6 +3490,7 @@ export default function AgentPage() {
           flushPendingEvents();
           updateConversationView(run.key, (current) => ({
             ...current,
+            canCompact: streamAccepted ? current.canCompact : initialView.canCompact,
             events: current.events.filter(
               (event) =>
                 !event.partial &&
@@ -3496,6 +3559,7 @@ export default function AgentPage() {
         conversationViewsRef.current.get(key) || emptyConversationView();
       if (
         rollbackKeyRef.current === key ||
+        view.compactPending ||
         view.running ||
         runsRef.current.has(key) ||
         recoveryAbortRefs.current.has(key)
@@ -3665,11 +3729,12 @@ export default function AgentPage() {
       if (!preserveDraft) {
         composerHistoryRef.current = null;
         setInput("");
+        setPlanMode(false);
       }
       setPendingImages([]);
       setPendingFiles([]);
       setImageError(null);
-      if (view.running || view.queuedMessages.length > 0) {
+      if (view.compactPending || recoveryAbortRefs.current.has(key) || view.running || view.queuedMessages.length > 0) {
         if (
           sessionId &&
           message &&
@@ -3729,7 +3794,7 @@ export default function AgentPage() {
   const cards = useMemo(() => workCards(toolExecutions, events), [toolExecutions, events]);
   const latestPlan = cards.find(card => card.kind === "implementation_plan");
   const review = {
-    disabled: running || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length ||
+    disabled: running || compacting || !!pendingQuestion || !!pendingImages.length || !!pendingFiles.length ||
       readingImages || readingFiles || conversationLoading || rollingBack,
     draft: input.trim(),
     execute: (card: WorkCard) => {
@@ -3743,7 +3808,6 @@ export default function AgentPage() {
       sendMessage(text, false, "auto");
     },
     comment: (card: WorkCard, quote?: string) => {
-      setPlanMode(true);
       setInput(draft => {
         const prefix = card !== latestPlan
           ? (card.artifactId
@@ -4778,7 +4842,7 @@ export default function AgentPage() {
                   review={review}
                   lastUserIndex={lastUserIndex}
                   onRollback={
-                    !rollingBack && !conversationLoading
+                    !rollingBack && !compacting && !conversationLoading
                       ? rollbackTurn
                       : undefined
                   }
@@ -5043,6 +5107,16 @@ export default function AgentPage() {
                   readingImages || readingFiles || conversationLoading}
                 planDisabled={conversationLoading || rollingBack}
                 plan={planMode}
+                compactDisabled={
+                  !activeSessionId ||
+                  conversationLoading ||
+                  running ||
+                  rollingBack ||
+                  !!pendingQuestion ||
+                  !capabilities?.features?.manualCompaction ||
+                  !(canCompact ?? hasCompactableHistory(events))
+                }
+                compacting={compacting}
                 reading={readingImages || readingFiles}
                 onSelect={handleAttachmentSelection}
                 onOpen={() => setModelMenuOpen(false)}
@@ -5050,6 +5124,7 @@ export default function AgentPage() {
                   setPlanMode(current => !current);
                   textareaRef.current?.focus();
                 }}
+                onCompact={() => void handleCompactContext()}
               />
               <textarea
                 ref={textareaRef}

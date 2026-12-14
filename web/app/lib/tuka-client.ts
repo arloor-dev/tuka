@@ -27,6 +27,7 @@ export interface TukaCapabilities {
     computerAgent?: boolean;
     askUser?: boolean;
     steer?: boolean;
+    manualCompaction?: boolean;
     memories?: boolean;
     schedules?: boolean;
     feishu?: boolean;
