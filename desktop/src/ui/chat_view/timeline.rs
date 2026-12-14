@@ -131,7 +131,7 @@ pub struct TimelineRowPlan {
     session: String,
     touched: Option<(String, u64, usize)>,
     pub selection: TimelineSelection,
-    revision: Option<(u64, usize, bool, bool)>,
+    revision: Option<(u64, usize, bool, bool, ConversationStepsMode)>,
     rows: Vec<TimelineRow>,
     pub state: Option<ListState>,
     metrics: Option<(Pixels, f32)>,
@@ -158,6 +158,7 @@ fn build_rows(
     vm: &SessionViewModel,
     running: bool,
     overrides: &HashMap<String, bool>,
+    steps_mode: ConversationStepsMode,
 ) -> Vec<TimelineRow> {
     let mut rows = Vec::new();
     let mut last_body_turn = None;
@@ -222,7 +223,7 @@ fn build_rows(
             );
             let key = activity_group_key(&vm.session_id, segments[0], turn);
             let version = if tail { vm.revision() } else { 0 };
-            if is_activity_group_expanded(overrides, &key, tail) {
+            if is_activity_group_expanded(overrides, &key, tail, steps_mode) {
                 add(Part::Activity(ActivityPart::Header), None, version);
                 let mut start = 0;
                 let mut has_details = false;
@@ -344,6 +345,7 @@ impl TimelinePlanCache {
         running: bool,
         notice: bool,
         overrides: &HashMap<String, bool>,
+        steps_mode: ConversationStepsMode,
         window: &Window,
     ) -> ListState {
         let state = self.update_rows(
@@ -351,6 +353,7 @@ impl TimelinePlanCache {
             running,
             notice,
             overrides,
+            steps_mode,
             window.viewport_size().height,
         );
         let metrics = (window.rem_size(), window.scale_factor());
@@ -370,13 +373,14 @@ impl TimelinePlanCache {
         running: bool,
         notice: bool,
         overrides: &HashMap<String, bool>,
+        steps_mode: ConversationStepsMode,
         height: Pixels,
     ) -> ListState {
         self.sync(vm, running);
-        let key = (vm.revision(), vm.turns.len(), running, notice);
+        let key = (vm.revision(), vm.turns.len(), running, notice, steps_mode);
         let same = self.rows.session == vm.session_id && self.rows.state.is_some();
         if !same || self.rows.revision != Some(key) {
-            let mut next = build_rows(self, vm, running, overrides);
+            let mut next = build_rows(self, vm, running, overrides, steps_mode);
             let count = next.len() + usize::from(notice);
             if !same {
                 self.rows.selection = Default::default();
@@ -796,7 +800,14 @@ mod tests {
         )
     }
     fn sync(plan: &mut TimelinePlanCache, vm: &SessionViewModel) -> ListState {
-        plan.update_rows(vm, false, false, &Default::default(), px(800.))
+        plan.update_rows(
+            vm,
+            false,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Default,
+            px(800.),
+        )
     }
 
     #[test]
@@ -808,7 +819,14 @@ mod tests {
         });
         let mut vm = model(json!([preview]));
         let mut plan = TimelinePlanCache::default();
-        let state = plan.update_rows(&vm, true, false, &Default::default(), px(800.));
+        let state = plan.update_rows(
+            &vm,
+            true,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
         let anchor = gpui::ListOffset {
             item_ix: 32,
             offset_in_item: px(7.5),
@@ -830,7 +848,14 @@ mod tests {
         preview["parts"][0]["text"] = json!(format!("{text}最终补充"));
         preview["usage"] = json!({"totalTokens":42});
         vm.apply_event(&serde_json::from_value(preview.clone()).unwrap());
-        plan.update_rows(&vm, true, false, &Default::default(), px(800.));
+        plan.update_rows(
+            &vm,
+            true,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
         check(&plan, &vm);
         sync(&mut plan, &vm);
         check(&plan, &vm);
@@ -954,7 +979,14 @@ mod tests {
             &vm.turns[0],
         );
         plan.invalidate_disclosures();
-        plan.update_rows(&vm, false, false, &HashMap::from([(key, true)]), px(800.));
+        plan.update_rows(
+            &vm,
+            false,
+            false,
+            &HashMap::from([(key, true)]),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
         assert_eq!(state.item_count(), size + 1);
         let top = state.logical_scroll_top();
         assert_eq!(plan.rows.rows[top.item_ix].key, stable);
@@ -1001,7 +1033,14 @@ mod tests {
             },
             &vm.turns[0],
         );
-        plan.update_rows(&vm, false, false, &HashMap::from([(key, true)]), px(800.));
+        plan.update_rows(
+            &vm,
+            false,
+            false,
+            &HashMap::from([(key, true)]),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
         let tools = HashSet::from(["tool:i:x".to_string()]);
         assert_eq!(
             plan.copy_range(&vm, 0..usize::MAX, &Default::default(), &tools),
@@ -1016,12 +1055,65 @@ mod tests {
         let old = sync(&mut plan, &vm);
         old.pause_following_tail();
         vm.session_id = "other".into();
-        let state = plan.update_rows(&vm, false, true, &Default::default(), px(600.));
+        let state = plan.update_rows(
+            &vm,
+            false,
+            true,
+            &Default::default(),
+            ConversationStepsMode::Default,
+            px(600.),
+        );
         assert!(state.is_following_tail());
         assert!(!old.is_following_tail());
         assert_eq!(state.item_count(), 2);
         assert!(plan.is_notice(1));
         sync(&mut plan, &vm);
         assert_eq!(state.item_count(), 1);
+    }
+
+    #[test]
+    fn running_tail_activity_switches_row_count_with_steps_mode() {
+        let vm = model(json!([
+            {"id":"u","author":"user","parts":[{"type":"text","text":"查一下"}]},
+            {"id":"a1","invocationId":"i","responseId":"r1","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c1","name":"Read","args":{"path":"a.rs"}}
+            ]},
+            {"id":"r1","invocationId":"i","parts":[{"type":"tool_result","callId":"c1","result":{"ok":true}}]},
+            {"id":"a2","invocationId":"i","responseId":"r2","author":"assistant","parts":[
+                {"type":"tool_call","callId":"c2","name":"shell","args":{"command":"cargo test"}}
+            ]}
+        ]));
+        let mut plan = TimelinePlanCache::default();
+        let state = plan.update_rows(
+            &vm,
+            true,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
+        // UserTurn + single compact live Activity row.
+        assert_eq!(state.item_count(), 2);
+
+        let state = plan.update_rows(
+            &vm,
+            true,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Verbose,
+            px(800.),
+        );
+        // UserTurn + Activity Header + 2 Request slices.
+        assert_eq!(state.item_count(), 4);
+
+        let state = plan.update_rows(
+            &vm,
+            true,
+            false,
+            &Default::default(),
+            ConversationStepsMode::Default,
+            px(800.),
+        );
+        assert_eq!(state.item_count(), 2);
     }
 }

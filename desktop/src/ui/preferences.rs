@@ -58,6 +58,36 @@ pub fn normalize_ui_scale_pct(pct: u16) -> u16 {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ConversationStepsMode {
+    #[default]
+    Default,
+    Verbose,
+}
+
+impl ConversationStepsMode {
+    pub const ALL: &'static [Self] = &[Self::Default, Self::Verbose];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "简约",
+            Self::Verbose => "详细",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    pub fn auto_expand_running(self) -> bool {
+        matches!(self, Self::Verbose)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SidebarGroupBy {
     #[default]
     Project,
@@ -84,6 +114,7 @@ pub struct DesktopPreferences {
     pub dark: bool,
     pub ui_scale_pct: u16,
     pub ui_text_smoothing: UiTextSmoothing,
+    pub conversation_steps_mode: ConversationStepsMode,
     pub sidebar_visible: bool,
     pub inspector_visible: bool,
     pub tray_hint_shown: bool,
@@ -120,6 +151,7 @@ impl Default for DesktopPreferences {
             dark: false,
             ui_scale_pct: DEFAULT_UI_SCALE_PCT,
             ui_text_smoothing: DEFAULT_UI_TEXT_SMOOTHING,
+            conversation_steps_mode: ConversationStepsMode::default(),
             sidebar_visible: true,
             inspector_visible: false,
             tray_hint_shown: false,
@@ -220,6 +252,7 @@ mod tests {
             dark: true,
             ui_scale_pct: 110,
             ui_text_smoothing: UiTextSmoothing::Grayscale,
+            conversation_steps_mode: ConversationStepsMode::Verbose,
             inspector_visible: true,
             browser_bridge_hint_dismissed: true,
             auto_check_updates: false,
@@ -267,6 +300,10 @@ mod tests {
         assert_eq!(
             upgraded.sidebar_project_sort,
             ProjectSortOrder::RecentActivity
+        );
+        assert_eq!(
+            upgraded.conversation_steps_mode,
+            ConversationStepsMode::Default
         );
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();

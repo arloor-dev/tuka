@@ -13,6 +13,7 @@ use crate::ui::markdown_view::{
     build_inline_diff_lines, patch_diff_lines, render_compact_markdown_doc, render_diff_lines,
     render_markdown_doc,
 };
+use crate::ui::preferences::ConversationStepsMode;
 use crate::ui::selectable_text::selectable_text;
 use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
@@ -112,6 +113,7 @@ pub struct ChatTimelineCallbacks {
     pub subagent_compaction: HashMap<(String, String), SubagentCompactionStatus>,
     pub selected_agent: Option<(String, String)>,
     pub running: bool,
+    pub steps_mode: ConversationStepsMode,
     pub copied_key: Option<String>,
     pub on_copy_text: crate::ui::AppCallback2<String, String>,
     pub on_open_agent: crate::ui::AppCallback2<String, String>,
@@ -526,11 +528,13 @@ fn is_activity_group_expanded(
     activity_overrides: &HashMap<String, bool>,
     key: &str,
     is_tail_range: bool,
+    steps_mode: ConversationStepsMode,
 ) -> bool {
+    let default_expanded = is_tail_range && steps_mode.auto_expand_running();
     activity_overrides
         .get(key)
         .copied()
-        .unwrap_or(is_tail_range)
+        .unwrap_or(default_expanded)
 }
 
 pub fn toggle_activity_override(
@@ -538,9 +542,11 @@ pub fn toggle_activity_override(
     key: String,
     current_expanded: bool,
     is_tail_range: bool,
+    steps_mode: ConversationStepsMode,
 ) {
+    let default_expanded = is_tail_range && steps_mode.auto_expand_running();
     let next_expanded = !current_expanded;
-    if next_expanded == is_tail_range {
+    if next_expanded == default_expanded {
         activity_overrides.remove(&key);
     } else {
         activity_overrides.insert(key, next_expanded);
@@ -593,12 +599,133 @@ fn activity_tool_visible_when_collapsed(tc: &ToolCallItem) -> bool {
     ) && !tool_result_has_error(tc)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActivityLiveLine {
+    icon: IconName,
+    verb: String,
+    detail: String,
+    is_mono: bool,
+    is_active: bool,
+    is_error: bool,
+}
+
+fn format_patch_files_summary(patch_files: &[PatchFile]) -> String {
+    let Some(first) = patch_files.first() else {
+        return String::new();
+    };
+    let (filename, _) = split_filename_dir(&first.path);
+    let added: usize = patch_files.iter().map(|f| f.added).sum();
+    let removed: usize = patch_files.iter().map(|f| f.removed).sum();
+    let mut summary = if patch_files.len() == 1 {
+        filename.to_string()
+    } else {
+        format!("{filename} 等 {} 个文件", patch_files.len())
+    };
+    if added > 0 {
+        summary.push_str(&format!(" +{added}"));
+    }
+    if removed > 0 {
+        summary.push_str(&format!(" -{removed}"));
+    }
+    summary
+}
+
+fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine {
+    let is_err = !active && tool_result_has_error(tc);
+    let (verb, default_icon, is_mono) = match tc.name.as_str() {
+        "Read" => ("读取", IconName::FileText, true),
+        "Write" => ("写入", IconName::FilePlus, true),
+        "Edit" => ("编辑", IconName::FilePen, true),
+        "apply_patch" => ("应用补丁", IconName::FileDiff, true),
+        "Grep" => ("搜索", IconName::Search, true),
+        "Glob" => ("查找", IconName::FolderOpen, true),
+        "shell" | "bash" | "bash_session" => ("执行", IconName::Terminal, true),
+        "inspect_image" => ("查看图片", IconName::Image, true),
+        "load_skill" => ("加载技能", IconName::Sparkles, false),
+        "browser_agent" => ("浏览器任务", IconName::Bot, false),
+        "computer_agent" => ("桌面任务", IconName::Bot, false),
+        "ask_user" => ("等待确认", IconName::MessageSquare, false),
+        "write_artifact" => ("保存工作产物", IconName::FileText, false),
+        "read_artifact" => ("读取产物", IconName::FileText, false),
+        other => (other, IconName::Wrench, true),
+    };
+    let detail = if !tc.patch_files.is_empty() {
+        format_patch_files_summary(&tc.patch_files)
+    } else if tc.name == "read_artifact" {
+        if arg_str(tc, "type").trim() == "walkthrough" {
+            "完工说明".into()
+        } else {
+            "实施方案".into()
+        }
+    } else if tc.name == "ask_user" {
+        let prompt = ["question", "prompt", "title"]
+            .into_iter()
+            .map(|k| arg_str(tc, k))
+            .find(|v| !v.is_empty())
+            .unwrap_or("请在下方确认后继续");
+        prompt.lines().next().unwrap_or("").trim().chars().take(80).collect()
+    } else if matches!(tc.name.as_str(), "shell" | "bash" | "bash_session") {
+        clean_shell_preview(arg_str(tc, "command"))
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(96)
+            .collect()
+    } else {
+        let path = arg_str(tc, "path");
+        if !path.is_empty() && matches!(tc.name.as_str(), "Read" | "Write" | "Edit") {
+            let (filename, parent) = split_filename_dir(path);
+            if parent.is_empty() {
+                filename.to_string()
+            } else {
+                format!("{filename} · {}", abbreviate_home(parent))
+            }
+        } else {
+            ["command", "path", "pattern", "name", "query", "url", "task", "goal"]
+                .into_iter()
+                .map(|k| arg_str(tc, k))
+                .find(|v| !v.is_empty())
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(96)
+                .collect()
+        }
+    };
+    let icon = if is_err {
+        IconName::CircleAlert
+    } else if !active {
+        IconName::CircleCheck
+    } else {
+        default_icon
+    };
+    let verb = if is_err {
+        format!("{verb}失败")
+    } else {
+        verb.to_string()
+    };
+    ActivityLiveLine {
+        icon,
+        verb,
+        detail,
+        is_mono,
+        is_active: active,
+        is_error: is_err,
+    }
+}
+
 #[derive(Debug, Default)]
 struct ActivitySummary<'a> {
     todos: Vec<TodoSnapshot<'a>>,
     counts: Vec<(String, usize)>,
     stopped: usize,
     active: Option<String>,
+    live_line: Option<ActivityLiveLine>,
+    latest_usage: Option<ReplyUsage>,
 }
 
 impl<'a> ActivitySummary<'a> {
@@ -608,6 +735,18 @@ impl<'a> ActivitySummary<'a> {
         running: bool,
     ) -> Self {
         let mut summary = Self::default();
+        let mut active_line: Option<ActivityLiveLine> = None;
+        let mut last_done_line: Option<ActivityLiveLine> = None;
+        let mut waiting_for_user = false;
+
+        for slice in activity_request_slices(segments) {
+            if let Some(usage) =
+                activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
+            {
+                summary.latest_usage = Some(usage);
+            }
+        }
+
         for &seg_ref in segments {
             let turn = &turns[seg_ref.turn_idx];
             let Some(seg) = turn.segments.get(seg_ref.seg_idx) else {
@@ -615,13 +754,37 @@ impl<'a> ActivitySummary<'a> {
             };
             match seg {
                 TurnSegment::Thinking(doc) => {
-                    if running
-                        && turn.partial
-                        && seg_ref.seg_idx + 1 == turn.segments.len()
-                        && summary.active.as_deref() != Some("等待你的回复")
-                        && !doc.raw_text().trim().is_empty()
-                    {
-                        summary.active = Some("正在思考".into());
+                    let text = doc.raw_text().trim();
+                    if !text.is_empty() {
+                        let char_count = doc.raw_text().chars().count();
+                        if running
+                            && turn.partial
+                            && seg_ref.seg_idx + 1 == turn.segments.len()
+                            && !waiting_for_user
+                        {
+                            summary.active = Some("正在思考".into());
+                            active_line = Some(ActivityLiveLine {
+                                icon: IconName::Sparkles,
+                                verb: "正在思考".into(),
+                                detail: if char_count > 0 {
+                                    format!("{char_count} 字")
+                                } else {
+                                    "分析中…".into()
+                                },
+                                is_mono: false,
+                                is_active: true,
+                                is_error: false,
+                            });
+                        } else {
+                            last_done_line = Some(ActivityLiveLine {
+                                icon: IconName::Sparkles,
+                                verb: "思考完成".into(),
+                                detail: format!("{char_count} 字"),
+                                is_mono: false,
+                                is_active: false,
+                                is_error: false,
+                            });
+                        }
                     }
                 }
                 TurnSegment::ToolCalls(range) => {
@@ -650,8 +813,10 @@ impl<'a> ActivitySummary<'a> {
                             usize::from(tc.is_interrupted_result() || (!tc.completed && !running));
                         if !tc.completed && running {
                             if tc.name == "ask_user" {
+                                waiting_for_user = true;
                                 summary.active = Some("等待你的回复".into());
-                            } else if summary.active.as_deref() != Some("等待你的回复") {
+                                active_line = Some(activity_live_tool_line(tc, true));
+                            } else if !waiting_for_user {
                                 let target = ["command", "path", "pattern", "name", "query"]
                                     .into_iter()
                                     .map(|key| arg_str(tc, key))
@@ -674,7 +839,10 @@ impl<'a> ActivitySummary<'a> {
                                 } else {
                                     format!("正在{label} · {preview}")
                                 });
+                                active_line = Some(activity_live_tool_line(tc, true));
                             }
+                        } else {
+                            last_done_line = Some(activity_live_tool_line(tc, false));
                         }
                     }
                 }
@@ -689,9 +857,34 @@ impl<'a> ActivitySummary<'a> {
                             summary.counts.push((label.into(), 1));
                         }
                         let pending = matches!(ht.status.as_str(), "searching" | "in_progress");
-                        if pending && running && summary.active.as_deref() != Some("等待你的回复")
-                        {
+                        if pending && running && !waiting_for_user {
                             summary.active = Some(format!("正在{label}"));
+                            active_line = Some(ActivityLiveLine {
+                                icon: IconName::Search,
+                                verb: format!("正在{label}"),
+                                detail: ht.name.clone(),
+                                is_mono: false,
+                                is_active: true,
+                                is_error: false,
+                            });
+                        } else {
+                            let is_err = matches!(ht.status.as_str(), "failed" | "error");
+                            last_done_line = Some(ActivityLiveLine {
+                                icon: if is_err {
+                                    IconName::CircleAlert
+                                } else {
+                                    IconName::CircleCheck
+                                },
+                                verb: if is_err {
+                                    format!("{label}失败")
+                                } else {
+                                    label.to_string()
+                                },
+                                detail: ht.name.clone(),
+                                is_mono: false,
+                                is_active: false,
+                                is_error: is_err,
+                            });
                         }
                         summary.stopped += usize::from(
                             matches!(ht.status.as_str(), "cancelled" | "interrupted")
@@ -702,6 +895,7 @@ impl<'a> ActivitySummary<'a> {
                 TurnSegment::Text(_) => {}
             }
         }
+        summary.live_line = active_line.or(last_done_line);
         summary
     }
 
@@ -718,7 +912,7 @@ impl<'a> ActivitySummary<'a> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ReplyUsage {
     reported: UsageView,
     cache_hit_input: i64,
@@ -2524,7 +2718,8 @@ fn render_activity_group(
     let first_ref = segments[0];
     let first_idx = first_ref.turn_idx;
     let key = activity_group_key(session_id, first_ref, &turns[first_idx]);
-    let expanded = is_activity_group_expanded(activity_overrides, &key, is_tail_range);
+    let expanded =
+        is_activity_group_expanded(activity_overrides, &key, is_tail_range, callbacks.steps_mode);
     let is_dark = theme.mode.is_dark();
     let render_details = |visible_slices: Vec<&[ActivitySegmentRef]>| {
         let mut details = v_flex()
@@ -2672,103 +2867,321 @@ fn render_activity_group(
         )
     };
     let quiet = crate::ui::theme::quiet_text(is_dark);
-    let mut header = h_flex()
-        .id(named_id(format!("{key}:toggle")))
-        .accessibility_id(a11y_toggle_id)
-        .role(Role::Button)
-        .aria_label(if summary.stopped > 0 {
-            format!("{title}，{description}，{} 项已停止", summary.stopped)
+    let compact_live_bar = is_tail_range && !expanded;
+    let aria_label = if summary.stopped > 0 {
+        format!("{title}，{description}，{} 项已停止", summary.stopped)
+    } else {
+        format!("{title}，{description}")
+    };
+
+    let render_latest_usage_chip = |usage: &ReplyUsage| -> AnyElement {
+        let display = UsageInlineDisplay::from_usage(usage, false, None);
+        let mut chip = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .text_size(typography::META)
+            .text_color(quiet)
+            .child(display.input);
+        if let Some((badge_text, highlight_success)) = display.cache_hit_badge {
+            chip = chip.child(
+                div()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_full()
+                    .bg(if highlight_success {
+                        theme.success.opacity(0.12)
+                    } else {
+                        theme.muted
+                    })
+                    .text_size(rems(11. / typography::REM_BASE_PX))
+                    .font_medium()
+                    .text_color(if highlight_success {
+                        theme.success
+                    } else {
+                        quiet
+                    })
+                    .child(badge_text),
+            );
+        }
+        if let Some((badge_text, _)) = display.cache_anomaly_badge {
+            chip = chip.child(
+                div()
+                    .px_1p5()
+                    .py_px()
+                    .rounded_full()
+                    .bg(theme.warning.opacity(0.14))
+                    .text_size(rems(11. / typography::REM_BASE_PX))
+                    .font_medium()
+                    .text_color(theme.warning)
+                    .child(badge_text),
+            );
+        }
+        chip.into_any_element()
+    };
+
+    let header: AnyElement = if compact_live_bar {
+        let top_title = if summary.active.as_deref() == Some("等待你的回复") {
+            "等待你的回复"
         } else {
-            format!("{title}，{description}")
-        })
-        .aria_expanded(expanded)
-        .focusable()
-        .tab_stop(true)
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py_1p5()
-        .rounded(px(10.))
-        .bg(theme.muted.opacity(if expanded { 0.85 } else { 0.6 }))
-        .border_1()
-        .border_color(if expanded {
-            card_border
-        } else {
-            card_border.opacity(0.7)
-        })
-        .text_color(theme.muted_foreground)
-        .hover(move |s| s.bg(theme.secondary).border_color(hover_border))
-        .focus_visible(move |s| s.border_color(ring))
-        .cursor_pointer()
-        .on_click(move |_, _, cx| toggle(click_key.clone(), expanded, is_tail_range, cx))
-        .on_key_down(move |event, _, cx| {
-            if is_activation_key(event) {
-                cx.stop_propagation();
-                key_toggle(keyboard_key.clone(), expanded, is_tail_range, cx);
-            }
-        })
-        .child(
-            Icon::new(if expanded {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .xsmall()
-            .text_color(quiet),
-        )
-        .child(if summary.active.is_some() {
-            Spinner::new().xsmall().into_any_element()
-        } else {
-            Icon::new(IconName::ListChecks)
-                .xsmall()
-                .text_color(theme.muted_foreground)
-                .into_any_element()
-        })
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(typography::ACTIVITY_LABEL)
-                .font_medium()
-                .text_color(theme.foreground.opacity(0.86))
-                .child(title.to_string()),
-        );
-    if !description.is_empty() {
-        header = header
+            "执行中"
+        };
+        let mut top_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .h(px(20.))
+            .items_center()
+            .gap_2()
+            .child(
+                Icon::new(IconName::ChevronRight)
+                    .xsmall()
+                    .text_color(quiet),
+            )
+            .child(Spinner::new().xsmall())
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(typography::META)
-                    .text_color(quiet.opacity(0.5))
-                    .child("·"),
-            )
-            .child(
+                    .text_size(typography::ACTIVITY_LABEL)
+                    .font_medium()
+                    .text_color(theme.foreground.opacity(0.88))
+                    .child(top_title),
+            );
+        if !description.is_empty() {
+            top_row = top_row
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(typography::META)
+                        .text_color(quiet.opacity(0.5))
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(typography::META)
+                        .text_color(quiet)
+                        .child(description),
+                );
+        } else {
+            top_row = top_row.child(div().flex_1().min_w_0());
+        }
+        if let Some(usage) = summary.latest_usage.as_ref() {
+            top_row = top_row.child(render_latest_usage_chip(usage));
+        }
+        if summary.stopped > 0 {
+            top_row = top_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_px()
+                    .rounded_full()
+                    .bg(theme.warning.opacity(0.12))
+                    .text_size(rems(12. / typography::REM_BASE_PX))
+                    .font_medium()
+                    .text_color(theme.warning)
+                    .child(format!("{} 项已停止", summary.stopped)),
+            );
+        }
+
+        // Always keep the second line present at a fixed height during a live run so
+        // switching between thinking, shell commands, and code edits never causes vertical jitter.
+        let mut bottom_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .h(px(18.))
+            .pl(px(20.))
+            .items_center()
+            .gap_1p5();
+        if let Some(line) = summary.live_line.as_ref() {
+            let icon_color = if line.is_error {
+                theme.danger
+            } else if line.is_active {
+                theme.primary.opacity(0.85)
+            } else {
+                quiet.opacity(0.85)
+            };
+            let verb_color = if line.is_error {
+                theme.danger
+            } else if line.is_active {
+                theme.foreground.opacity(0.78)
+            } else {
+                quiet
+            };
+            bottom_row = bottom_row
+                .child(
+                    Icon::new(line.icon)
+                        .xsmall()
+                        .text_color(icon_color),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(verb_color)
+                        .child(line.verb.clone()),
+                );
+            if !line.detail.is_empty() {
+                let mut detail_el = div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(if line.is_error {
+                        theme.danger.opacity(0.88)
+                    } else {
+                        theme.muted_foreground
+                    });
+                if line.is_mono {
+                    detail_el = detail_el.font_family(theme.mono_font_family.clone());
+                }
+                bottom_row = bottom_row.child(detail_el.child(line.detail.clone()));
+            }
+        } else {
+            bottom_row = bottom_row.child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(typography::META)
+                    .text_xs()
                     .text_color(quiet)
-                    .child(description),
+                    .child("等待模型响应…"),
             );
+        }
+
+        v_flex()
+            .id(named_id(format!("{key}:toggle")))
+            .accessibility_id(a11y_toggle_id)
+            .role(Role::Button)
+            .aria_label(aria_label)
+            .aria_expanded(expanded)
+            .focusable()
+            .tab_stop(true)
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .bg(theme.muted.opacity(0.72))
+            .border_1()
+            .border_color(card_border.opacity(0.85))
+            .text_color(theme.muted_foreground)
+            .hover(move |s| s.bg(theme.secondary).border_color(hover_border))
+            .focus_visible(move |s| s.border_color(ring))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| toggle(click_key.clone(), expanded, is_tail_range, cx))
+            .on_key_down(move |event, _, cx| {
+                if is_activation_key(event) {
+                    cx.stop_propagation();
+                    key_toggle(keyboard_key.clone(), expanded, is_tail_range, cx);
+                }
+            })
+            .child(top_row)
+            .child(bottom_row)
+            .into_any_element()
     } else {
-        header = header.child(div().flex_1().min_w_0());
-    }
-    if summary.stopped > 0 {
-        header = header.child(
-            div()
-                .flex_shrink_0()
-                .px_2()
-                .py_px()
-                .rounded_full()
-                .bg(theme.warning.opacity(0.12))
-                .text_size(rems(12. / typography::REM_BASE_PX))
-                .font_medium()
-                .text_color(theme.warning)
-                .child(format!("{} 项已停止", summary.stopped)),
-        );
-    }
+        let mut header = h_flex()
+            .id(named_id(format!("{key}:toggle")))
+            .accessibility_id(a11y_toggle_id)
+            .role(Role::Button)
+            .aria_label(aria_label)
+            .aria_expanded(expanded)
+            .focusable()
+            .tab_stop(true)
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .rounded(px(10.))
+            .bg(theme.muted.opacity(if expanded { 0.85 } else { 0.6 }))
+            .border_1()
+            .border_color(if expanded {
+                card_border
+            } else {
+                card_border.opacity(0.7)
+            })
+            .text_color(theme.muted_foreground)
+            .hover(move |s| s.bg(theme.secondary).border_color(hover_border))
+            .focus_visible(move |s| s.border_color(ring))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| toggle(click_key.clone(), expanded, is_tail_range, cx))
+            .on_key_down(move |event, _, cx| {
+                if is_activation_key(event) {
+                    cx.stop_propagation();
+                    key_toggle(keyboard_key.clone(), expanded, is_tail_range, cx);
+                }
+            })
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall()
+                .text_color(quiet),
+            )
+            .child(if summary.active.is_some() {
+                Spinner::new().xsmall().into_any_element()
+            } else {
+                Icon::new(IconName::ListChecks)
+                    .xsmall()
+                    .text_color(theme.muted_foreground)
+                    .into_any_element()
+            })
+            .child({
+                let label = div()
+                    .text_size(typography::ACTIVITY_LABEL)
+                    .font_medium()
+                    .text_color(theme.foreground.opacity(0.86))
+                    .child(title.to_string());
+                if summary.active.is_some() {
+                    label.min_w_0().max_w(px(360.)).truncate()
+                } else {
+                    label.flex_shrink_0()
+                }
+            });
+        if !description.is_empty() {
+            header = header
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(typography::META)
+                        .text_color(quiet.opacity(0.5))
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(typography::META)
+                        .text_color(quiet)
+                        .child(description),
+                );
+        } else {
+            header = header.child(div().flex_1().min_w_0());
+        }
+        if summary.stopped > 0 {
+            header = header.child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_px()
+                    .rounded_full()
+                    .bg(theme.warning.opacity(0.12))
+                    .text_size(rems(12. / typography::REM_BASE_PX))
+                    .font_medium()
+                    .text_color(theme.warning)
+                    .child(format!("{} 项已停止", summary.stopped)),
+            );
+        }
+        header.into_any_element()
+    };
     group = group.child(header);
     if part == ActivityPart::Header {
         return group.into_any_element();
@@ -6714,34 +7127,197 @@ mod tests {
     }
 
     #[test]
-    fn tail_activity_auto_expands_until_prose_or_completion_with_manual_override() {
+    fn tail_activity_respects_steps_mode_and_manual_override() {
         let mut overrides = HashMap::new();
         let key = "activity:s1:run:1".to_string();
 
-        // Running tail activity defaults to expanded, and collapses automatically once
-        // prose arrives or the run finishes (is_tail_range -> false).
-        assert!(is_activity_group_expanded(&overrides, &key, true));
-        assert!(!is_activity_group_expanded(&overrides, &key, false));
+        // Default compact mode: running tail stays collapsed as the fixed live bar,
+        // and manual expansion persists until the user collapses it again.
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            true,
+            ConversationStepsMode::Default
+        ));
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            false,
+            ConversationStepsMode::Default
+        ));
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            false,
+            true,
+            ConversationStepsMode::Default,
+        );
+        assert!(is_activity_group_expanded(
+            &overrides,
+            &key,
+            true,
+            ConversationStepsMode::Default
+        ));
+        assert!(is_activity_group_expanded(
+            &overrides,
+            &key,
+            false,
+            ConversationStepsMode::Default
+        ));
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            true,
+            false,
+            ConversationStepsMode::Default,
+        );
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            false,
+            ConversationStepsMode::Default
+        ));
+        assert!(overrides.is_empty());
+
+        // Verbose mode: running tail defaults to expanded, and collapses automatically
+        // once prose arrives or the run finishes (is_tail_range -> false).
+        assert!(is_activity_group_expanded(
+            &overrides,
+            &key,
+            true,
+            ConversationStepsMode::Verbose
+        ));
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            false,
+            ConversationStepsMode::Verbose
+        ));
 
         // Manually collapsing while running keeps it collapsed both during and after the run,
         // and clicking once after completion immediately expands it.
-        toggle_activity_override(&mut overrides, key.clone(), true, true);
-        assert!(!is_activity_group_expanded(&overrides, &key, true));
-        assert!(!is_activity_group_expanded(&overrides, &key, false));
-        toggle_activity_override(&mut overrides, key.clone(), false, false);
-        assert!(is_activity_group_expanded(&overrides, &key, false));
-        toggle_activity_override(&mut overrides, key.clone(), true, false);
-        assert!(!is_activity_group_expanded(&overrides, &key, false));
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            true,
+            true,
+            ConversationStepsMode::Verbose,
+        );
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            true,
+            ConversationStepsMode::Verbose
+        ));
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            false,
+            ConversationStepsMode::Verbose
+        ));
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            false,
+            false,
+            ConversationStepsMode::Verbose,
+        );
+        assert!(is_activity_group_expanded(
+            &overrides,
+            &key,
+            false,
+            ConversationStepsMode::Verbose
+        ));
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            true,
+            false,
+            ConversationStepsMode::Verbose,
+        );
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            false,
+            ConversationStepsMode::Verbose
+        ));
         assert!(overrides.is_empty());
 
         // Collapsing then re-expanding while still running returns to auto-follow so it
         // still auto-collapses once prose or completion arrives.
-        toggle_activity_override(&mut overrides, key.clone(), true, true);
-        assert!(!is_activity_group_expanded(&overrides, &key, true));
-        toggle_activity_override(&mut overrides, key.clone(), false, true);
-        assert!(is_activity_group_expanded(&overrides, &key, true));
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            true,
+            true,
+            ConversationStepsMode::Verbose,
+        );
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            true,
+            ConversationStepsMode::Verbose
+        ));
+        toggle_activity_override(
+            &mut overrides,
+            key.clone(),
+            false,
+            true,
+            ConversationStepsMode::Verbose,
+        );
+        assert!(is_activity_group_expanded(
+            &overrides,
+            &key,
+            true,
+            ConversationStepsMode::Verbose
+        ));
         assert!(overrides.is_empty());
-        assert!(!is_activity_group_expanded(&overrides, &key, false));
+        assert!(!is_activity_group_expanded(
+            &overrides,
+            &key,
+            false,
+            ConversationStepsMode::Verbose
+        ));
+    }
+
+    #[test]
+    fn activity_summary_tracks_live_line_fallback_and_latest_usage() {
+        use serde_json::json;
+        let vm = replay(json!([
+            {
+                "id": "a1",
+                "invocationId": "run",
+                "author": "assistant",
+                "parts": [
+                    {"type": "thinking", "text": "分析改动范围"},
+                    {"type": "tool_call", "name": "shell", "callId": "c1", "args": {"command": "git status --short"}}
+                ],
+                "usage": {"inputTokens": 89100, "outputTokens": 660, "cachedTokens": 88100, "totalTokens": 89760}
+            },
+            {
+                "id": "r1",
+                "invocationId": "run",
+                "parts": [
+                    {"type": "tool_result", "callId": "c1", "result": {"exit_code": 0}}
+                ]
+            }
+        ]));
+        let segments = [seg(0, 0), seg(0, 1)];
+        // Even between tool completion and the next model call, live_line falls back to
+        // the latest completed action so the 2-line bar never collapses or jumps.
+        let summary = ActivitySummary::from_segments(&vm.turns, &segments, true);
+        let live = summary.live_line.expect("fallback live line");
+        assert!(!live.is_active);
+        assert!(!live.is_error);
+        assert_eq!(live.verb, "执行");
+        assert_eq!(live.detail, "git status --short");
+        assert_eq!(
+            summary
+                .latest_usage
+                .as_ref()
+                .map(|u| u.reported.input_tokens),
+            Some(89100)
+        );
     }
 
     #[test]

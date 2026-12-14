@@ -133,6 +133,7 @@ fn callbacks() -> ChatTimelineCallbacks {
         subagent_compaction: Default::default(),
         selected_agent: None,
         running: false,
+        steps_mode: ConversationStepsMode::Default,
         copied_key: None,
         on_copy_text: Rc::new(|_, _, _| {}),
         on_open_agent: Rc::new(|_, _, _| {}),
@@ -210,9 +211,14 @@ impl Render for Replay {
         let body = if let Some(app) = &self.workspace {
             app.clone().into_any_element()
         } else if virtual_enabled() {
-            let state =
-                self.plan
-                    .prepare_list(&self.vm, false, false, &Default::default(), _window);
+            let state = self.plan.prepare_list(
+                &self.vm,
+                false,
+                false,
+                &Default::default(),
+                ConversationStepsMode::Default,
+                _window,
+            );
             let owner = cx.weak_entity();
             let cb = callbacks();
             let model = owner.clone();

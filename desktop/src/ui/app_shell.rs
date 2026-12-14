@@ -39,8 +39,8 @@ use crate::ui::memory_view::{
 };
 use crate::ui::model_icons::{ModelProvider, model_display_name, model_logo_icon};
 use crate::ui::preferences::{
-    DesktopPreferences, ProjectSortOrder, SidebarGroupBy, UI_SCALE_PRESETS, UiTextSmoothing,
-    normalize_ui_scale_pct,
+    ConversationStepsMode, DesktopPreferences, ProjectSortOrder, SidebarGroupBy, UI_SCALE_PRESETS,
+    UiTextSmoothing, normalize_ui_scale_pct,
 };
 use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
@@ -226,6 +226,7 @@ pub struct TukaApp {
     is_dark: bool,
     ui_scale_pct: u16,
     ui_text_smoothing: UiTextSmoothing,
+    conversation_steps_mode: ConversationStepsMode,
     sidebar_visible: bool,
     search_visible: bool,
     inspector_visible: bool,
@@ -698,6 +699,7 @@ impl TukaApp {
             is_dark: cx.theme().mode.is_dark(),
             ui_scale_pct: normalize_ui_scale_pct(preferences.ui_scale_pct),
             ui_text_smoothing: preferences.ui_text_smoothing,
+            conversation_steps_mode: preferences.conversation_steps_mode,
             sidebar_visible: preferences.sidebar_visible,
             search_visible: false,
             inspector_visible: preferences.inspector_visible,
@@ -998,6 +1000,7 @@ impl TukaApp {
         next.dark = self.is_dark;
         next.ui_scale_pct = self.ui_scale_pct;
         next.ui_text_smoothing = self.ui_text_smoothing;
+        next.conversation_steps_mode = self.conversation_steps_mode;
         next.sidebar_visible = self.sidebar_visible;
         next.inspector_visible = self.inspector_visible;
         next.auto_check_updates = self.auto_check_updates;
@@ -7496,6 +7499,22 @@ impl TukaApp {
         cx.notify();
     }
 
+    fn set_conversation_steps_mode(
+        &mut self,
+        mode: ConversationStepsMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.conversation_steps_mode == mode {
+            return;
+        }
+        self.conversation_steps_mode = mode;
+        self.activity_overrides.clear();
+        self.timeline_plan_cache.invalidate_disclosures();
+        self.save_window_preferences(window, false);
+        cx.notify();
+    }
+
     fn open_in_finder(&self, path: String) {
         #[cfg(target_os = "macos")]
         {
@@ -12085,6 +12104,7 @@ impl TukaApp {
                 .collect(),
             selected_agent,
             running: self.current_vm.running,
+            steps_mode: self.conversation_steps_mode,
             copied_key: cx.global::<CopyFeedback>().copied_key.clone(),
             on_copy_text: Rc::new(move |key, text, cx| {
                 copy_entity.update(cx, |app, cx| {
@@ -12137,6 +12157,7 @@ impl TukaApp {
                             key,
                             current_expanded,
                             is_tail_range,
+                            this.conversation_steps_mode,
                         );
                         this.timeline_plan_cache.invalidate_disclosures();
                         cx.notify();
@@ -13410,6 +13431,7 @@ impl TukaApp {
                     callbacks.running,
                     run_notice.is_some(),
                     &self.activity_overrides,
+                    self.conversation_steps_mode,
                     window,
                 );
                 if self.follow_output && !state.is_following_tail() {
@@ -17530,15 +17552,130 @@ impl TukaApp {
                         "settings-appearance",
                         "外观",
                         if cfg!(target_os = "macos") {
-                            "主题与界面缩放实时生效并保存在本机。"
+                            "主题、执行过程展示与界面缩放实时生效并保存在本机。"
                         } else {
-                            "主题、文字平滑与界面缩放实时生效并保存在本机。"
+                            "主题、执行过程展示、文字平滑与界面缩放实时生效并保存在本机。"
                         },
                         cx,
                     )
                     .child(
                         v_flex()
                             .gap_3()
+                            .child({
+                                let theme = cx.theme();
+                                let is_dark = self.is_dark;
+                                let pill_border = crate::ui::theme::subtle_card_border(is_dark);
+                                let ring = theme.ring;
+                                let hover_fg = theme.foreground;
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_size(typography::SETTINGS_LABEL)
+                                                    .font_medium()
+                                                    .text_color(theme.foreground)
+                                                    .child("执行过程展示"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("控制运行中执行步骤的详略；简约模式显示固定 2 行活跃条，点击可随时展开。"),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("settings-conversation-steps-mode")
+                                            .accessibility_id("tuka.settings.conversation-steps-mode")
+                                            .role(Role::TabList)
+                                            .aria_label("执行过程展示")
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .p_0p5()
+                                            .rounded_full()
+                                            .bg(theme.muted)
+                                            .border_1()
+                                            .border_color(pill_border.opacity(0.85))
+                                            .children(ConversationStepsMode::ALL.iter().copied().map(
+                                                |mode| {
+                                                    let selected =
+                                                        self.conversation_steps_mode == mode;
+                                                    let key = mode.key();
+                                                    let label = mode.label();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "settings-steps-mode-{key}"
+                                                        )))
+                                                        .accessibility_id(format!(
+                                                            "tuka.settings.steps-mode.{key}"
+                                                        ))
+                                                        .role(Role::Tab)
+                                                        .aria_label(label)
+                                                        .aria_selected(selected)
+                                                        .focusable()
+                                                        .tab_stop(true)
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            pill_border
+                                                        } else {
+                                                            theme.transparent
+                                                        })
+                                                        .bg(if selected {
+                                                            theme.background
+                                                        } else {
+                                                            theme.transparent
+                                                        })
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(if selected {
+                                                            theme.foreground
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
+                                                        .hover(move |s| {
+                                                            if selected {
+                                                                s
+                                                            } else {
+                                                                s.text_color(hover_fg)
+                                                            }
+                                                        })
+                                                        .focus_visible(move |s| s.border_color(ring))
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.set_conversation_steps_mode(
+                                                                    mode, window, cx,
+                                                                )
+                                                            },
+                                                        ))
+                                                        .on_key_down(cx.listener(
+                                                            move |this, event, window, cx| {
+                                                                if is_activation_key(event) {
+                                                                    cx.stop_propagation();
+                                                                    this.set_conversation_steps_mode(
+                                                                        mode, window, cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(label)
+                                                },
+                                            )),
+                                    )
+                            })
                             .child(
                                 v_flex()
                                     .gap_1p5()
