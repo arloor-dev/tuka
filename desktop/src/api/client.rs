@@ -1026,6 +1026,52 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
+    pub async fn trigger_memory_consolidation(&self) -> Result<MemoryConsolidationOverview> {
+        let resp = self
+            .request(Method::POST, "/api/chat/memories/consolidate")
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn get_memory_consolidations(
+        &self,
+        limit: usize,
+    ) -> Result<MemoryConsolidationOverview> {
+        let resp = self
+            .request(Method::GET, "/api/chat/memories/consolidations")
+            .query(&[("limit", limit.to_string())])
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            || resp.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            return Ok(MemoryConsolidationOverview::default());
+        }
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn rollback_memory_consolidation(
+        &self,
+        run_id: &str,
+        force: bool,
+    ) -> Result<MemoryConsolidationRun> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            run: MemoryConsolidationRun,
+        }
+        let encoded_id = url_encode(run_id);
+        let resp = self
+            .request(
+                Method::POST,
+                &format!("/api/chat/memories/consolidations/{encoded_id}/rollback"),
+            )
+            .json(&json!({ "force": force }))
+            .send()
+            .await?;
+        Ok(Self::check_json::<Wrap>(resp, None).await?.run)
+    }
+
     fn memory_mutation_request(
         &self,
         method: Method,
@@ -1152,6 +1198,27 @@ mod tests {
         assert!(ApiClient::parse_memory_entries(&json!({"notes": null})).is_empty());
         let settings: MemorySettings = serde_json::from_value(json!({"enabled": true})).unwrap();
         assert_eq!(settings.idle_seconds, 60);
+        assert!(settings.auto_consolidate);
+
+        let overview: MemoryConsolidationOverview = serde_json::from_value(json!({
+            "running": false,
+            "autoEnabled": true,
+            "state": {"mutationsSinceRun": 3, "lastStatus": "completed"},
+            "runs": [{
+                "id": "cons-1",
+                "trigger": "manual",
+                "status": "completed",
+                "summary": "合并 1 组",
+                "canRollback": true,
+                "stats": {"mergedGroups": 1, "mergedSources": 1, "totalBefore": 4, "totalAfter": 3},
+                "actions": [{"kind": "merge", "targetPath": "notes/a.md", "targetName": "A", "sourcePaths": ["notes/b.md"], "sourceNames": ["B"], "reason": "重复"}]
+            }]
+        }))
+        .unwrap();
+        assert!(!overview.running);
+        assert_eq!(overview.runs.len(), 1);
+        assert!(overview.runs[0].can_rollback);
+        assert_eq!(overview.runs[0].actions[0].kind, "merge");
 
         let file: MemoryFileView = serde_json::from_value(json!({
             "path": "notes/coffee.md", "content": "不加糖", "revision": "r1",

@@ -374,7 +374,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		}
 		memories, memErr := usermemory.New(usermemory.Config{
 			Directory: directory, AppName: cfg.AppName, AgentName: cfg.AgentName,
-			Sessions: services.Sessions, SessionLookup: services.Catalog, Model: stack.MemoryLLM, Logger: logger, IdleAfter: cfg.Memory.IdleAfter,
+			Sessions: services.Sessions, SessionLookup: services.Catalog, Model: stack.MemoryLLM, Logger: logger,
+			IdleAfter: cfg.Memory.IdleAfter, AutoConsolidate: cfg.Memory.AutoConsolidate,
 			ProjectName: func(lookupCtx context.Context, userID, projectID string) (string, error) {
 				p, lookupErr := projectStore.Get(lookupCtx, userID, projectID)
 				if lookupErr != nil {

@@ -350,6 +350,8 @@ pub struct TukaApp {
     memory_workspace: MemoryWorkspaceState,
     memory_request: u64,
     memory_list_request: u64,
+    memory_consolidation_request: u64,
+    memory_consolidation_poll_task: Option<gpui::Task<()>>,
     memory_search_request: u64,
     memory_search_task: Option<gpui::Task<()>>,
     allow_unbound_dm_draft: bool,
@@ -811,6 +813,8 @@ impl TukaApp {
             memory_workspace: MemoryWorkspaceState::new(),
             memory_request: 0,
             memory_list_request: 0,
+            memory_consolidation_request: 0,
+            memory_consolidation_poll_task: None,
             memory_search_request: 0,
             memory_search_task: None,
             allow_unbound_dm_draft: false,
@@ -2349,6 +2353,9 @@ impl TukaApp {
         self.memory_workspace.refreshing = true;
         if self.active_page == ActivePage::Settings && self.settings_tab == SettingsTab::Memory {
             cx.notify();
+        }
+        if !self.memory_workspace.consolidating {
+            self.refresh_memory_consolidations(cx);
         }
         // Dispatch immediately on tokio so the first hop never waits behind ForegroundExecutor.
         let api = self.api.clone();
@@ -7042,9 +7049,15 @@ impl TukaApp {
             .get("memory")
             .and_then(|memory| memory.get("idleSeconds"))
             .is_some();
+        let saved_memory_auto_consolidate = payload
+            .get("memory")
+            .and_then(|memory| memory.get("autoConsolidate"))
+            .is_some();
         let saved_feishu = payload.get("feishu").is_some();
         let saved_remote = payload.get("remoteAccess").is_some();
-        let memory_only = (saved_memory_enabled || saved_memory_idle)
+        let memory_only = (saved_memory_enabled
+            || saved_memory_idle
+            || saved_memory_auto_consolidate)
             && !saved_models
             && !saved_context
             && !saved_feishu
@@ -7129,6 +7142,7 @@ impl TukaApp {
                                 this.memories_version = this.memories_version.wrapping_add(1);
                             }
                             this.memory_search_task = None;
+                            this.memory_consolidation_poll_task = None;
                             this.memory_workspace.clear_remote_search();
                             this.memory_workspace
                                 .reset(&this.settings_inputs, window, cx);
@@ -7153,6 +7167,15 @@ impl TukaApp {
                                 "配置已保存，本地引擎已重启并生效"
                             } else if saved_memory_idle && !saved_models && !saved_context {
                                 "静默提炼等待已保存并实时生效"
+                            } else if saved_memory_auto_consolidate
+                                && !saved_models
+                                && !saved_context
+                            {
+                                if this.settings.memory.auto_consolidate {
+                                    "自动定期整理已启用并实时生效"
+                                } else {
+                                    "自动定期整理已关闭并实时生效"
+                                }
                             } else if saved_memory_enabled && !saved_models && !saved_context {
                                 if this.settings.memory.enabled {
                                     "长期记忆已启用"
@@ -16506,6 +16529,197 @@ impl TukaApp {
         .detach();
     }
 
+    fn refresh_memory_consolidations(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.memory.enabled {
+            return;
+        }
+        self.memory_consolidation_request = self.memory_consolidation_request.wrapping_add(1);
+        let req_id = self.memory_consolidation_request;
+        let api = self.api.clone();
+        let task = self.rt.spawn(async move { api.get_memory_consolidations(10).await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.memory_consolidation_request != req_id {
+                    return;
+                }
+                if let Ok(Ok(overview)) = res {
+                    let was_running = this.memory_workspace.consolidating;
+                    this.memory_workspace.consolidating = overview.running;
+                    this.memory_workspace.consolidation_overview = Some(overview);
+                    if this.memory_workspace.consolidating && !was_running {
+                        this.start_memory_consolidation_poll(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_memory_consolidation(&mut self, cx: &mut Context<Self>) {
+        if self.memory_workspace.consolidating
+            || self.memory_workspace.consolidation_rolling_back
+            || self.memory_workspace.saving
+            || self.memory_workspace.is_editing()
+            || self.memories.len() < 2
+        {
+            return;
+        }
+        self.memory_workspace.consolidating = true;
+        self.memory_workspace.consolidation_dismissed_run_id = None;
+        self.memory_workspace.consolidation_rollback_conflict = None;
+        self.memory_workspace.consolidation_details_open = false;
+        cx.notify();
+
+        let api = self.api.clone();
+        let task = self
+            .rt
+            .spawn(async move { api.trigger_memory_consolidation().await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(Ok(overview)) => {
+                    this.memory_workspace.consolidating = overview.running;
+                    this.memory_workspace.consolidation_overview = Some(overview);
+                    if this.memory_workspace.consolidating {
+                        this.start_memory_consolidation_poll(cx);
+                    } else {
+                        this.refresh_memories(cx);
+                    }
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.memory_workspace.consolidating = false;
+                    let msg = err.to_string();
+                    if msg.contains("进行中") || msg.contains("consolidation_running") {
+                        this.refresh_memory_consolidations(cx);
+                    }
+                    this.set_banner(format!("触发记忆整理失败：{msg}"), true, cx);
+                }
+                Err(err) => {
+                    this.memory_workspace.consolidating = false;
+                    this.set_banner(format!("触发记忆整理失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_memory_consolidation_poll(&mut self, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        let poll = cx.spawn(async move |this, cx| {
+            for _ in 0..240 {
+                let api_step = api.clone();
+                let step = rt.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    api_step.get_memory_consolidations(10).await
+                });
+                let res = step.await;
+                let keep_polling = match this.update(cx, |this, cx| match res {
+                    Ok(Ok(overview)) => {
+                        let still_running = overview.running;
+                        let latest_summary = overview
+                            .runs
+                            .first()
+                            .map(|r| (r.status.clone(), r.summary.clone()));
+                        this.memory_workspace.consolidating = still_running;
+                        this.memory_workspace.consolidation_overview = Some(overview);
+                        if !still_running {
+                            this.memory_workspace.consolidation_dismissed_run_id = None;
+                            this.memory_consolidation_poll_task = None;
+                            this.refresh_memories(cx);
+                            if let Some((status, summary)) = latest_summary {
+                                let is_err = status == "failed";
+                                let banner = if is_err {
+                                    summary
+                                } else {
+                                    format!("记忆整理完成：{summary}")
+                                };
+                                this.set_banner(banner, is_err, cx);
+                            }
+                        }
+                        cx.notify();
+                        still_running
+                    }
+                    _ => true,
+                }) {
+                    Ok(v) => v,
+                    Err(_) => false,
+                };
+                if !keep_polling {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.memory_workspace.consolidating = false;
+                this.memory_consolidation_poll_task = None;
+                this.set_banner("记忆整理仍在后台执行，请稍后手动刷新查看结果", false, cx);
+            });
+        });
+        self.memory_consolidation_poll_task = Some(poll);
+    }
+
+    fn rollback_memory_consolidation(
+        &mut self,
+        run_id: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.memory_workspace.consolidation_rolling_back
+            || self.memory_workspace.consolidating
+            || self.memory_workspace.saving
+            || self.memory_workspace.is_editing()
+        {
+            return;
+        }
+        self.memory_workspace.consolidation_rolling_back = true;
+        cx.notify();
+        let api = self.api.clone();
+        let run_id_req = run_id.clone();
+        let task = self
+            .rt
+            .spawn(async move { api.rollback_memory_consolidation(&run_id_req, force).await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.memory_workspace.consolidation_rolling_back = false;
+                match res {
+                    Ok(Ok(_run)) => {
+                        this.memory_workspace.consolidation_rollback_conflict = None;
+                        this.memory_workspace.consolidation_details_open = false;
+                        this.refresh_memories(cx);
+                        this.refresh_memory_consolidations(cx);
+                        this.set_banner("已撤销该次记忆整理，笔记已还原", false, cx);
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        if !force
+                            && (msg.contains("conflict")
+                                || msg.contains("revision")
+                                || msg.contains("409"))
+                        {
+                            this.memory_workspace.consolidation_rollback_conflict = Some(run_id);
+                            this.set_banner(
+                                "整理后有笔记被手动修改，如需覆盖还原请点击“强制撤销”",
+                                true,
+                                cx,
+                            );
+                        } else {
+                            this.set_banner(format!("撤销记忆整理失败：{msg}"), true, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.set_banner(format!("撤销记忆整理失败：{err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn reload_memory_after_conflict(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.memory_workspace.saving {
             return;
@@ -17009,6 +17223,7 @@ impl TukaApp {
                 render_memory_panel(
                     MemoryPanelProps {
                         enabled: self.settings.memory.enabled,
+                        auto_consolidate: self.settings.memory.auto_consolidate,
                         idle_dirty,
                         settings_saving: self.settings_saving,
                         entries: &self.memories,
@@ -17033,9 +17248,50 @@ impl TukaApp {
                                 cx,
                             );
                         }),
+                        on_toggle_auto_consolidate: Rc::new(
+                            |this: &mut Self, enabled, window, cx| {
+                                this.apply_settings_update(
+                                    json!({ "memory": { "autoConsolidate": enabled } }),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ),
                         on_save_idle: Rc::new(|this: &mut Self, window, cx| {
                             this.save_memory_idle_seconds(window, cx);
                         }),
+                        on_trigger_consolidation: Rc::new(|this: &mut Self, _, cx| {
+                            this.trigger_memory_consolidation(cx);
+                        }),
+                        on_show_consolidation_history: Rc::new(|this: &mut Self, _, cx| {
+                            this.memory_workspace.consolidation_dismissed_run_id = None;
+                            this.memory_workspace.consolidation_details_open = true;
+                            cx.notify();
+                        }),
+                        on_toggle_consolidation_details: Rc::new(|this: &mut Self, _, cx| {
+                            this.memory_workspace.consolidation_details_open =
+                                !this.memory_workspace.consolidation_details_open;
+                            cx.notify();
+                        }),
+                        on_dismiss_consolidation_banner: Rc::new(|this: &mut Self, _, cx| {
+                            if let Some(id) = this
+                                .memory_workspace
+                                .consolidation_overview
+                                .as_ref()
+                                .and_then(|o| o.runs.first())
+                                .map(|r| r.id.clone())
+                            {
+                                this.memory_workspace.consolidation_dismissed_run_id = Some(id);
+                            }
+                            this.memory_workspace.consolidation_details_open = false;
+                            this.memory_workspace.consolidation_rollback_conflict = None;
+                            cx.notify();
+                        }),
+                        on_rollback_consolidation: Rc::new(
+                            |this: &mut Self, (run_id, force), _, cx| {
+                                this.rollback_memory_consolidation(run_id, force, cx);
+                            },
+                        ),
                         on_refresh: Rc::new(|this: &mut Self, _, cx| {
                             this.refresh_memories(cx);
                         }),

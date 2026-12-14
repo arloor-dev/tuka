@@ -80,7 +80,8 @@ func (s *Service) Start(ctx context.Context) {
 				u.mu.Unlock()
 			}
 			s.metrics.backlog.Record(ctx, pending)
-			now, idleAfter := time.Now(), s.IdleAfter()
+			now, idleAfter := s.currentTime(), s.IdleAfter()
+			autoConsolidate := s.AutoConsolidate()
 			for _, u := range users {
 				u.mu.Lock()
 				if u.working {
@@ -88,33 +89,60 @@ func (s *Service) Start(ctx context.Context) {
 					continue
 				}
 				eligible := selectEligibleJobs(u.state, u.active, now, idleAfter)
-				if len(eligible) == 0 || u.isTrivialDeferred(eligible, now, idleAfter) {
-					u.mu.Unlock()
-					continue
-				}
-				select {
-				case slots <- struct{}{}:
-				default:
-					u.mu.Unlock()
-					continue
-				}
-				u.working = true
-				u.mu.Unlock()
-				s.wg.Add(1)
-				go func() {
-					var advanced bool
-					defer s.wg.Done()
-					defer func() {
-						u.mu.Lock()
-						u.working = false
+				if len(eligible) > 0 && !u.isTrivialDeferred(eligible, now, idleAfter) {
+					select {
+					case slots <- struct{}{}:
+					default:
 						u.mu.Unlock()
-						<-slots
-						if advanced {
-							s.notify()
-						}
-					}()
-					advanced = s.processDue(ctx, u, idleAfter)
-				}()
+						continue
+					}
+					u.working = true
+					u.mu.Unlock()
+					s.wg.Add(1)
+					go func(u *userStore) {
+						var advanced bool
+						defer s.wg.Done()
+						defer func() {
+							u.mu.Lock()
+							u.working = false
+							u.mu.Unlock()
+							<-slots
+							if advanced {
+								s.notify()
+							}
+						}()
+						advanced = s.processDue(ctx, u, idleAfter)
+					}(u)
+					continue
+				}
+				if autoConsolidate && len(u.state.Jobs) == 0 && len(u.active) == 0 && u.maybeAutoConsolidateDue(now, idleAfter) {
+					select {
+					case slots <- struct{}{}:
+					default:
+						u.mu.Unlock()
+						continue
+					}
+					runID := newConsolidationRunID(now)
+					u.working = true
+					u.consolidating = true
+					u.consolidateRunID = runID
+					u.mu.Unlock()
+					s.wg.Add(1)
+					go func(u *userStore, runID string) {
+						defer s.wg.Done()
+						defer func() {
+							u.mu.Lock()
+							u.working = false
+							u.consolidating = false
+							u.consolidateRunID = ""
+							u.mu.Unlock()
+							<-slots
+						}()
+						_, _ = s.runConsolidation(ctx, u, runID, "auto", idleAfter)
+					}(u, runID)
+					continue
+				}
+				u.mu.Unlock()
 			}
 		}
 	}()
@@ -300,6 +328,9 @@ func (s *Service) processDue(ctx context.Context, u *userStore, idleAfter time.D
 	} else if err == nil {
 		for _, j := range jobs {
 			next.complete(j.InvocationID, now)
+		}
+		if len(files) > 0 {
+			next.Consolidation.MutationsSinceRun++
 		}
 		advanced = true
 		next.Generation++

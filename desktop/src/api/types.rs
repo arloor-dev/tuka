@@ -541,10 +541,16 @@ pub struct MemorySettings {
     pub model: String,
     #[serde(default = "default_memory_idle_seconds")]
     pub idle_seconds: i32,
+    #[serde(default = "default_memory_auto_consolidate")]
+    pub auto_consolidate: bool,
 }
 
 pub(crate) const fn default_memory_idle_seconds() -> i32 {
     60
+}
+
+pub(crate) const fn default_memory_auto_consolidate() -> bool {
+    true
 }
 
 impl Default for MemorySettings {
@@ -553,6 +559,7 @@ impl Default for MemorySettings {
             enabled: false,
             model: String::new(),
             idle_seconds: default_memory_idle_seconds(),
+            auto_consolidate: default_memory_auto_consolidate(),
         }
     }
 }
@@ -883,6 +890,105 @@ pub struct MemorySearchMatch {
     pub path: String,
     #[serde(default)]
     pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConsolidationStats {
+    #[serde(default)]
+    pub merged_groups: usize,
+    #[serde(default)]
+    pub merged_sources: usize,
+    #[serde(default)]
+    pub refined_notes: usize,
+    #[serde(default)]
+    pub pruned_notes: usize,
+    #[serde(default)]
+    pub skipped_conflicts: usize,
+    #[serde(default)]
+    pub total_before: usize,
+    #[serde(default)]
+    pub total_after: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConsolidationAction {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub target_path: String,
+    #[serde(default)]
+    pub target_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_paths: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_names: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConsolidationRun {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub stats: MemoryConsolidationStats,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub actions: Vec<MemoryConsolidationAction>,
+    #[serde(default)]
+    pub rolled_back_at: Option<String>,
+    #[serde(default)]
+    pub can_rollback: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConsolidationStateView {
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_auto_attempt_at: Option<String>,
+    #[serde(default)]
+    pub mutations_since_run: usize,
+    #[serde(default)]
+    pub last_run_id: String,
+    #[serde(default)]
+    pub last_status: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub last_summary: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryConsolidationOverview {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub active_run_id: String,
+    #[serde(default = "default_memory_auto_consolidate")]
+    pub auto_enabled: bool,
+    #[serde(default)]
+    pub state: MemoryConsolidationStateView,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub runs: Vec<MemoryConsolidationRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

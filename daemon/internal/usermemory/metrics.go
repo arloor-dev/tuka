@@ -58,13 +58,30 @@ func (s *Service) recordExtraction(ctx context.Context, status, reason string, j
 	}
 }
 
+func (s *Service) recordConsolidation(ctx context.Context, trigger, status, reason string, started time.Time) {
+	s.metrics.consolidations.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("trigger", trigger),
+		attribute.String("status", status),
+		attribute.String("reason", reason),
+	))
+	s.metrics.consolidationLatency.Record(ctx, time.Since(started).Seconds())
+	args := []any{"trigger", trigger, "status", status, "reason", reason, "duration", time.Since(started)}
+	if status == "completed" || status == "noop" || status == "rolled_back" {
+		s.cfg.Logger.Info("memory consolidation", args...)
+	} else {
+		s.cfg.Logger.Warn("memory consolidation", args...)
+	}
+}
+
 type metrics struct {
-	backlog       metric.Int64Gauge
-	extractions   metric.Int64Counter
-	conflicts     metric.Int64Counter
-	readFailures  metric.Int64Counter
-	latency       metric.Float64Histogram
-	snapshotBytes metric.Int64Histogram
+	backlog              metric.Int64Gauge
+	extractions          metric.Int64Counter
+	consolidations       metric.Int64Counter
+	conflicts            metric.Int64Counter
+	readFailures         metric.Int64Counter
+	latency              metric.Float64Histogram
+	consolidationLatency metric.Float64Histogram
+	snapshotBytes        metric.Int64Histogram
 }
 
 func newMetrics() (metrics, error) {
@@ -77,6 +94,9 @@ func newMetrics() (metrics, error) {
 	if m.extractions, err = meter.Int64Counter("tuke.memory.extractions"); err != nil {
 		return m, err
 	}
+	if m.consolidations, err = meter.Int64Counter("tuke.memory.consolidations"); err != nil {
+		return m, err
+	}
 	if m.conflicts, err = meter.Int64Counter("tuke.memory.conflicts"); err != nil {
 		return m, err
 	}
@@ -84,6 +104,9 @@ func newMetrics() (metrics, error) {
 		return m, err
 	}
 	if m.latency, err = meter.Float64Histogram("tuke.memory.extraction.duration", metric.WithUnit("s")); err != nil {
+		return m, err
+	}
+	if m.consolidationLatency, err = meter.Float64Histogram("tuke.memory.consolidation.duration", metric.WithUnit("s")); err != nil {
 		return m, err
 	}
 	m.snapshotBytes, err = meter.Int64Histogram("tuke.memory.snapshot.bytes", metric.WithUnit("By"))

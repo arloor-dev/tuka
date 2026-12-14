@@ -28,6 +28,8 @@ func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 	}
 	if s.cfg.Memories != nil {
 		view.Memory.IdleSeconds = int(s.cfg.Memories.IdleAfter() / time.Second)
+		autoConsolidate := s.cfg.Memories.AutoConsolidate()
+		view.Memory.AutoConsolidate = &autoConsolidate
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
 }
@@ -55,8 +57,8 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端修改该设置")
 		return
 	}
-	updateMemoryIdle := req.Memory != nil && req.Memory.IdleSeconds != nil && s.cfg.Memories != nil
-	if updateMemoryIdle {
+	updateMemoryRuntime := req.Memory != nil && (req.Memory.IdleSeconds != nil || req.Memory.AutoConsolidate != nil) && s.cfg.Memories != nil
+	if updateMemoryRuntime {
 		s.memorySettingsMu.Lock()
 		defer s.memorySettingsMu.Unlock()
 	}
@@ -116,9 +118,14 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			}
 		}
 	}
-	if updateMemoryIdle {
+	if updateMemoryRuntime {
 		if memCfg, cfgErr := s.cfg.Settings.Memory(request.Context()); cfgErr == nil {
-			s.cfg.Memories.ApplyIdleAfter(time.Duration(memCfg.IdleSeconds) * time.Second)
+			if req.Memory.IdleSeconds != nil {
+				s.cfg.Memories.ApplyIdleAfter(time.Duration(memCfg.IdleSeconds) * time.Second)
+			}
+			if req.Memory.AutoConsolidate != nil {
+				s.cfg.Memories.ApplyAutoConsolidate(memCfg.UseAutoConsolidate())
+			}
 		}
 	}
 	if req.Context != nil && s.cfg.IdleCompaction != nil {
@@ -152,6 +159,8 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 	}
 	if s.cfg.Memories != nil {
 		view.Memory.IdleSeconds = int(s.cfg.Memories.IdleAfter() / time.Second)
+		autoConsolidate := s.cfg.Memories.AutoConsolidate()
+		view.Memory.AutoConsolidate = &autoConsolidate
 	}
 	payload := map[string]any{
 		"settings":        view,

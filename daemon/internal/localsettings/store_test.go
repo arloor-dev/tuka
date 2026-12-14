@@ -309,12 +309,36 @@ func TestMemoryIdleSettingsPatchAndLegacyClients(t *testing.T) {
 			t.Fatalf("%s restart=%v err=%v", tc.input, restart, err)
 		}
 		mem, err := store.Memory(t.Context())
-		if err != nil || mem != tc.want {
+		if err != nil || mem.Enabled != tc.want.Enabled || mem.Model != tc.want.Model || mem.IdleSeconds != tc.want.IdleSeconds || !mem.UseAutoConsolidate() {
 			t.Fatalf("%s memory=%+v want=%+v err=%v", tc.input, mem, tc.want, err)
 		}
 		view, err := store.Public(t.Context(), dir, "fixture")
-		if err != nil || view.Memory != mem {
+		if err != nil || view.Memory.Enabled != mem.Enabled || view.Memory.Model != mem.Model || view.Memory.IdleSeconds != mem.IdleSeconds || view.Memory.AutoConsolidate == nil || !*view.Memory.AutoConsolidate {
 			t.Fatalf("%s public memory=%+v err=%v", tc.input, view.Memory, err)
+		}
+	}
+
+	// Verify autoConsolidate patches live without requiring restart.
+	for _, want := range []bool{false, true} {
+		var req UpdateRequest
+		payload := `{"memory":{"autoConsolidate":false}}`
+		if want {
+			payload = `{"memory":{"autoConsolidate":true}}`
+		}
+		if err := json.Unmarshal([]byte(payload), &req); err != nil {
+			t.Fatal(err)
+		}
+		restart, err := store.Update(t.Context(), req)
+		if err != nil || restart {
+			t.Fatalf("autoConsolidate=%v restart=%v err=%v", want, restart, err)
+		}
+		mem, err := store.Memory(t.Context())
+		if err != nil || mem.UseAutoConsolidate() != want {
+			t.Fatalf("autoConsolidate=%v mem=%+v err=%v", want, mem, err)
+		}
+		view, err := store.Public(t.Context(), dir, "fixture")
+		if err != nil || view.Memory.AutoConsolidate == nil || *view.Memory.AutoConsolidate != want {
+			t.Fatalf("autoConsolidate=%v public=%+v err=%v", want, view.Memory, err)
 		}
 	}
 }

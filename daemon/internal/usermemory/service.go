@@ -37,12 +37,13 @@ const (
 )
 
 var (
-	ErrPath     = errors.New("invalid memory path")
-	ErrConflict = errors.New("memory revision conflict; read the current version and retry")
-	ErrLimit    = errors.New("memory limit reached; merge or remove notes first")
-	ErrInvalid  = errors.New("invalid memory Markdown")
-	ErrIdentity = errors.New("memory is unavailable for this identity")
-	ErrReadOnly = errors.New("scheduled tasks may only read memory")
+	ErrPath                 = errors.New("invalid memory path")
+	ErrConflict             = errors.New("memory revision conflict; read the current version and retry")
+	ErrLimit                = errors.New("memory limit reached; merge or remove notes first")
+	ErrInvalid              = errors.New("invalid memory Markdown")
+	ErrIdentity             = errors.New("memory is unavailable for this identity")
+	ErrReadOnly             = errors.New("scheduled tasks may only read memory")
+	ErrConsolidationRunning = errors.New("memory consolidation is already running")
 )
 
 type Config struct {
@@ -53,6 +54,7 @@ type Config struct {
 	Model                         model.LLM // The dedicated memory bridge, with ThinkingMedium.
 	Logger                        *slog.Logger
 	IdleAfter                     time.Duration
+	AutoConsolidate               *bool
 }
 
 type Source struct {
@@ -105,6 +107,17 @@ type userState struct {
 	CompletedAt         map[string]time.Time `json:"completedAt,omitempty"`
 	RecentDeleted       []deletedNote        `json:"recentDeleted,omitempty"`
 	FailedJobs          []failedJob          `json:"failedJobs,omitempty"`
+	Consolidation       consolidationState   `json:"consolidation,omitempty"`
+}
+
+type consolidationState struct {
+	LastRunAt         time.Time `json:"lastRunAt,omitempty"`
+	LastAutoAttemptAt time.Time `json:"lastAutoAttemptAt,omitempty"`
+	MutationsSinceRun int       `json:"mutationsSinceRun,omitempty"`
+	LastRunID         string    `json:"lastRunId,omitempty"`
+	LastStatus        string    `json:"lastStatus,omitempty"`
+	LastError         string    `json:"lastError,omitempty"`
+	LastSummary       string    `json:"lastSummary,omitempty"`
 }
 
 type deletedNote struct {
@@ -133,6 +146,11 @@ type userStore struct {
 	state                  userState
 	active                 map[string]string
 	working                bool
+	consolidating          bool
+	consolidateRunID       string
+	noteCount              int
+	noteCountGen           uint64
+	noteCountKnown         bool
 	dirty                  bool
 	trivialDeferredUntil   time.Time
 	trivialBatchIDs        []string
@@ -162,18 +180,22 @@ func (u *userStore) isTrivialDeferred(eligible []job, now time.Time, idleAfter t
 }
 
 type Service struct {
-	cfg       Config
-	root      *os.Root
-	lock      *os.File
-	enabledAt time.Time
-	mu        sync.Mutex
-	users     map[string]*userStore
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closed    bool
-	metrics   metrics
-	idleAfter atomic.Int64
-	wake      chan struct{}
+	cfg             Config
+	root            *os.Root
+	lock            *os.File
+	enabledAt       time.Time
+	mu              sync.Mutex
+	users           map[string]*userStore
+	runCtx          context.Context
+	runCancel       context.CancelFunc
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	closed          bool
+	metrics         metrics
+	idleAfter       atomic.Int64
+	autoConsolidate atomic.Bool
+	wake            chan struct{}
+	now             func() time.Time
 }
 
 const defaultIdleAfter = 60 * time.Second
@@ -186,6 +208,20 @@ func (s *Service) ApplyIdleAfter(d time.Duration) {
 	}
 	s.idleAfter.Store(int64(d))
 	s.notify()
+}
+
+func (s *Service) AutoConsolidate() bool { return s.autoConsolidate.Load() }
+
+func (s *Service) ApplyAutoConsolidate(enabled bool) {
+	s.autoConsolidate.Store(enabled)
+	s.notify()
+}
+
+func (s *Service) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 func (s *Service) notify() {
@@ -216,8 +252,17 @@ func New(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Service{cfg: cfg, root: r, users: make(map[string]*userStore), wake: make(chan struct{}, 1)}
+	runCtx, runCancel := context.WithCancel(context.Background())
+	s := &Service{
+		cfg:       cfg,
+		root:      r,
+		users:     make(map[string]*userStore),
+		runCtx:    runCtx,
+		runCancel: runCancel,
+		wake:      make(chan struct{}, 1),
+	}
 	s.ApplyIdleAfter(cfg.IdleAfter)
+	s.ApplyAutoConsolidate(cfg.AutoConsolidate == nil || *cfg.AutoConsolidate)
 	ok := false
 	defer func() {
 		if !ok {
@@ -328,6 +373,9 @@ func (s *Service) Close() error {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	if s.runCancel != nil {
+		s.runCancel()
+	}
 	s.mu.Unlock()
 	s.wg.Wait()
 	var err error
@@ -375,7 +423,7 @@ func (s *Service) user(id string) (*userStore, error) {
 			_ = r.Close()
 		}
 	}()
-	for _, dir := range []string{"notes", ".state"} {
+	for _, dir := range []string{"notes", ".state", ".state/consolidations"} {
 		if err := safePath(r, dir); err != nil {
 			return nil, err
 		}
@@ -650,6 +698,9 @@ func (u *userStore) notes() ([]Note, error) {
 		}
 		result = append(result, n)
 	}
+	u.noteCount = len(result)
+	u.noteCountGen = u.state.Generation
+	u.noteCountKnown = true
 	return result, nil
 }
 
@@ -795,6 +846,7 @@ func (s *Service) Write(ctx context.Context, userID, name, content, expected str
 	}
 	state := u.cloneState()
 	state.ManualWrites[name] = n.UpdatedAt
+	state.Consolidation.MutationsSinceRun++
 	state.Generation++
 	err = u.commit(state, map[string]*string{name: &text})
 	return n, err
@@ -845,6 +897,7 @@ func (s *Service) Delete(ctx context.Context, userID, name, expected string) err
 	state := u.cloneState()
 	now := time.Now().UTC()
 	state.Generation++
+	state.Consolidation.MutationsSinceRun++
 	state.Deleted[name] = now
 	for _, n := range notes {
 		if n.Path == name {

@@ -265,6 +265,12 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			memoryIdleSeconds = localsettings.NormalizeMemoryIdleSeconds(parsed)
 		}
 	}
+	memoryAutoConsolidate := fileCfg.Memory.UseAutoConsolidate()
+	if raw := strings.TrimSpace(getenv("TUKA_MEMORY_AUTO_CONSOLIDATE")); raw != "" {
+		if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
+			memoryAutoConsolidate = parsed
+		}
+	}
 
 	idleCompactionEnabled := fileCfg.Context.IdleCompactionEnabled
 	if raw := strings.TrimSpace(getenv("TUKA_IDLE_COMPACTION_ENABLED")); raw != "" {
@@ -335,10 +341,11 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		},
 		Models: models,
 		Memory: harness.MemoryConfig{
-			Enabled:   memoryEnabled,
-			Directory: filepath.Join(absDataDir, "sessions", "memory"),
-			Model:     firstNonEmpty(getenv("TUKA_MEMORY_MODEL"), fileCfg.Memory.Model),
-			IdleAfter: time.Duration(memoryIdleSeconds) * time.Second,
+			Enabled:         memoryEnabled,
+			Directory:       filepath.Join(absDataDir, "sessions", "memory"),
+			Model:           firstNonEmpty(getenv("TUKA_MEMORY_MODEL"), fileCfg.Memory.Model),
+			IdleAfter:       time.Duration(memoryIdleSeconds) * time.Second,
+			AutoConsolidate: &memoryAutoConsolidate,
 		},
 		IdleCompaction: harness.IdleCompactionConfig{
 			Enabled:   idleCompactionEnabled,

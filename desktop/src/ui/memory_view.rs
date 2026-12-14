@@ -1,5 +1,8 @@
 use crate::api::client::ApiClient;
-use crate::api::types::MemoryEntryView;
+use crate::api::types::{
+    MemoryConsolidationAction, MemoryConsolidationOverview, MemoryConsolidationRun,
+    MemoryEntryView,
+};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::ui::a11y::{a11y_heading, a11y_label, a11y_status, is_activation_key, named_id};
 use crate::ui::image_cache::TukaImageCache;
@@ -143,6 +146,12 @@ pub struct MemoryWorkspaceState {
     pub category_draft: String,
     pub saving: bool,
     pub refreshing: bool,
+    pub consolidating: bool,
+    pub consolidation_rolling_back: bool,
+    pub consolidation_overview: Option<MemoryConsolidationOverview>,
+    pub consolidation_dismissed_run_id: Option<String>,
+    pub consolidation_details_open: bool,
+    pub consolidation_rollback_conflict: Option<String>,
     pub conflict_notice: Option<String>,
     pub list_scroll: ScrollHandle,
     pub preview_scroll: ScrollHandle,
@@ -179,6 +188,12 @@ impl MemoryWorkspaceState {
             category_draft: "preference".into(),
             saving: false,
             refreshing: false,
+            consolidating: false,
+            consolidation_rolling_back: false,
+            consolidation_overview: None,
+            consolidation_dismissed_run_id: None,
+            consolidation_details_open: false,
+            consolidation_rollback_conflict: None,
             conflict_notice: None,
             list_scroll: ScrollHandle::new(),
             preview_scroll: ScrollHandle::new(),
@@ -329,10 +344,32 @@ impl MemoryWorkspaceState {
         self.doc = MemoryDocState::Empty;
         self.category_draft = "preference".into();
         self.conflict_notice = None;
+        self.consolidating = false;
+        self.consolidation_rolling_back = false;
+        self.consolidation_overview = None;
+        self.consolidation_dismissed_run_id = None;
+        self.consolidation_details_open = false;
+        self.consolidation_rollback_conflict = None;
         self.edit_dirty = false;
         self.edit_byte_len = 0;
         self.edit_scope_invalid = false;
         clear_memory_inputs(inputs, window, cx);
+    }
+
+    pub fn latest_visible_consolidation(&self) -> Option<&MemoryConsolidationRun> {
+        let run = self.consolidation_overview.as_ref()?.runs.first()?;
+        if self.consolidation_dismissed_run_id.as_deref() == Some(run.id.as_str()) {
+            return None;
+        }
+        Some(run)
+    }
+
+    pub fn latest_rollback_run(&self) -> Option<&MemoryConsolidationRun> {
+        self.consolidation_overview
+            .as_ref()?
+            .runs
+            .iter()
+            .find(|r| r.can_rollback)
     }
 
     pub fn sync_entry_metadata(&mut self, updated: &MemoryEntryView) {
@@ -788,6 +825,7 @@ pub fn clear_memory_inputs(inputs: &SettingsInputs, window: &mut Window, cx: &mu
 
 pub struct MemoryPanelProps<'a> {
     pub enabled: bool,
+    pub auto_consolidate: bool,
     pub idle_dirty: bool,
     pub settings_saving: bool,
     pub entries: &'a [MemoryEntryView],
@@ -810,7 +848,13 @@ type MemoryCallback<T, V> = Rc<dyn Fn(&mut T, V, &mut Window, &mut Context<T>)>;
 
 pub struct MemoryPanelCallbacks<T: 'static> {
     pub on_toggle_enabled: MemoryCallback<T, bool>,
+    pub on_toggle_auto_consolidate: MemoryCallback<T, bool>,
     pub on_save_idle: MemoryAction<T>,
+    pub on_trigger_consolidation: MemoryAction<T>,
+    pub on_show_consolidation_history: MemoryAction<T>,
+    pub on_toggle_consolidation_details: MemoryAction<T>,
+    pub on_dismiss_consolidation_banner: MemoryAction<T>,
+    pub on_rollback_consolidation: MemoryCallback<T, (String, bool)>,
     pub on_refresh: MemoryAction<T>,
     pub on_open_memory_dir: MemoryCallback<T, String>,
     pub on_select_entry: MemoryCallback<T, String>,
@@ -839,6 +883,11 @@ pub fn render_memory_panel<T: 'static>(
     let is_dark = cx.theme().mode.is_dark();
     let canvas_bg = crate::ui::theme::warm_canvas_bg(is_dark);
     let config_bar = render_memory_config_bar(&props, &callbacks, cx);
+    let consolidation_banner = if props.enabled {
+        render_memory_consolidation_banner(&props, &callbacks, cx)
+    } else {
+        None
+    };
 
     let body: AnyElement = if !props.enabled {
         render_memory_disabled_state(&props, &callbacks, cx)
@@ -873,6 +922,7 @@ pub fn render_memory_panel<T: 'static>(
         .w_full()
         .bg(canvas_bg)
         .child(config_bar)
+        .when_some(consolidation_banner, |el, banner| el.child(banner))
         .child(body)
         .into_any_element()
 }
@@ -890,7 +940,10 @@ fn render_memory_config_bar<T: 'static>(
     let quiet = crate::ui::theme::quiet_text(is_dark);
 
     let on_toggle = callbacks.on_toggle_enabled.clone();
+    let on_toggle_auto = callbacks.on_toggle_auto_consolidate.clone();
     let on_save_idle = callbacks.on_save_idle.clone();
+    let on_consolidate = callbacks.on_trigger_consolidation.clone();
+    let on_show_history = callbacks.on_show_consolidation_history.clone();
     let on_refresh = callbacks.on_refresh.clone();
 
     let mut right_actions = h_flex().flex_shrink_0().items_center().gap_2().child(
@@ -901,6 +954,59 @@ fn render_memory_config_bar<T: 'static>(
     );
 
     if props.enabled {
+        let consolidating = props.workspace.consolidating;
+        let can_consolidate = !consolidating
+            && !props.workspace.consolidation_rolling_back
+            && !props.workspace.saving
+            && !props.workspace.is_editing()
+            && props.entries.len() >= 2;
+        let consolidate_tip = if consolidating {
+            "正在后台整理长期记忆…"
+        } else if props.workspace.is_editing() {
+            "请先保存或取消当前编辑后再整理"
+        } else if props.entries.len() < 2 {
+            "至少需要 2 篇记忆笔记才可整理"
+        } else {
+            "全局聚类合并重叠记忆、修正冲突并归档一次性过程记录（支持一键撤销）"
+        };
+        let mut consolidate_btn = Button::new("memory-consolidate")
+            .accessibility_id("tuka.settings.memory.consolidate")
+            .accessibility_label("整理长期记忆")
+            .tooltip(consolidate_tip)
+            .secondary()
+            .xsmall()
+            .disabled(!can_consolidate)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_consolidate(this, window, cx);
+            }));
+        if consolidating {
+            consolidate_btn = consolidate_btn
+                .child(Spinner::new().xsmall())
+                .label("整理中");
+        } else {
+            consolidate_btn = consolidate_btn
+                .icon(Icon::new(IconName::Sparkles).xsmall())
+                .label("整理记忆");
+        }
+        right_actions = right_actions.child(consolidate_btn);
+
+        if !consolidating
+            && props.workspace.latest_visible_consolidation().is_none()
+            && props.workspace.latest_rollback_run().is_some()
+        {
+            right_actions = right_actions.child(
+                Button::new("memory-consolidation-history")
+                    .accessibility_id("tuka.settings.memory.consolidation.history")
+                    .tooltip("查看上次可撤销的记忆整理记录")
+                    .ghost()
+                    .xsmall()
+                    .label("整理记录")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_show_history(this, window, cx);
+                    })),
+            );
+        }
+
         let mut refresh_btn = Button::new("memory-refresh")
             .accessibility_id("tuka.settings.memory.refresh")
             .accessibility_label("刷新长期记忆列表")
@@ -1009,10 +1115,351 @@ fn render_memory_config_bar<T: 'static>(
                                     on_save_idle(this, window, cx);
                                 })),
                         ),
-                ),
+                )
+                .when(props.enabled, |el| {
+                    el.child(div().w(px(1.)).h(px(14.)).bg(border)).child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Switch::new("memory-auto-consolidate-switch")
+                                    .accessibility_label("自动定期整理长期记忆")
+                                    .checked(props.auto_consolidate)
+                                    .disabled(props.settings_saving)
+                                    .on_click(cx.listener(
+                                        move |this, checked: &bool, window, cx| {
+                                            on_toggle_auto(this, *checked, window, cx);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                a11y_label("memory-auto-consolidate-label", "自动定期整理")
+                                    .text_xs()
+                                    .text_color(muted),
+                            ),
+                    )
+                }),
         )
         .child(right_actions)
         .into_any_element()
+}
+
+fn consolidation_action_badge(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "merge" => ("合并", "merge"),
+        "prune" => ("归档", "prune"),
+        _ => ("精简", "refine"),
+    }
+}
+
+fn format_consolidation_action_target(action: &MemoryConsolidationAction) -> String {
+    match action.kind.as_str() {
+        "merge" => {
+            let sources = if !action.source_names.is_empty() {
+                action.source_names.join("、")
+            } else {
+                action.source_paths.join("、")
+            };
+            let target = if !action.target_name.is_empty() {
+                action.target_name.as_str()
+            } else {
+                action.target_path.as_str()
+            };
+            if sources.is_empty() {
+                target.to_string()
+            } else {
+                format!("{sources} → {target}")
+            }
+        }
+        "prune" => {
+            if !action.source_names.is_empty() {
+                action.source_names.join("、")
+            } else {
+                action.source_paths.join("、")
+            }
+        }
+        _ => {
+            if !action.target_name.is_empty() {
+                action.target_name.clone()
+            } else {
+                action.target_path.clone()
+            }
+        }
+    }
+}
+
+fn render_memory_consolidation_banner<T: 'static>(
+    props: &MemoryPanelProps<'_>,
+    callbacks: &MemoryPanelCallbacks<T>,
+    cx: &mut Context<T>,
+) -> Option<AnyElement> {
+    let is_dark = cx.theme().mode.is_dark();
+    let theme = cx.theme();
+    let primary = theme.primary;
+    let border = theme.border.opacity(0.65);
+    let muted = theme.muted_foreground;
+    let danger = theme.danger;
+
+    if props.workspace.consolidating {
+        let bg = primary.opacity(if is_dark { 0.14 } else { 0.06 });
+        return Some(
+            h_flex()
+                .id("memory-consolidation-running")
+                .accessibility_id("tuka.settings.memory.consolidation.running")
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .px_5()
+                .py_2()
+                .bg(bg)
+                .border_b_1()
+                .border_color(border)
+                .child(Spinner::new().xsmall())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child("正在后台整理长期记忆（聚类合并重叠笔记、核对事实冲突、归档一次性过程）…"),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let run = props.workspace.latest_visible_consolidation()?;
+    let rollback_target = if run.can_rollback {
+        Some(run)
+    } else {
+        props.workspace.latest_rollback_run()
+    };
+    let detail_run = if !run.actions.is_empty() {
+        Some(run)
+    } else {
+        rollback_target.filter(|rb| !rb.actions.is_empty())
+    };
+    let is_failed = run.status == "failed";
+    let is_rolled_back = run.status == "rolled_back";
+    let is_conflict = rollback_target.is_some_and(|rb| {
+        props.workspace.consolidation_rollback_conflict.as_deref() == Some(rb.id.as_str())
+    });
+    let bg = if is_failed {
+        danger.opacity(if is_dark { 0.14 } else { 0.07 })
+    } else if is_rolled_back {
+        theme.secondary.opacity(0.5)
+    } else {
+        primary.opacity(if is_dark { 0.12 } else { 0.05 })
+    };
+
+    let time_label = if !run.finished_at.is_empty() {
+        (props.format_relative_time)(&run.finished_at)
+    } else {
+        String::new()
+    };
+    let trigger_label = if run.trigger == "auto" {
+        "自动整理"
+    } else {
+        "记忆整理"
+    };
+    let headline = if is_rolled_back {
+        format!("已撤销{trigger_label}：{}", run.summary)
+    } else if is_failed {
+        run.summary.clone()
+    } else if time_label.is_empty() {
+        format!("{trigger_label}：{}", run.summary)
+    } else {
+        format!("{trigger_label}（{time_label}）：{}", run.summary)
+    };
+
+    let on_toggle_details = callbacks.on_toggle_consolidation_details.clone();
+    let on_dismiss = callbacks.on_dismiss_consolidation_banner.clone();
+    let on_rollback = callbacks.on_rollback_consolidation.clone();
+
+    let mut action_row = h_flex().flex_shrink_0().items_center().gap_1p5();
+    if detail_run.is_some() {
+        let expanded = props.workspace.consolidation_details_open;
+        action_row = action_row.child(
+            Button::new("memory-consolidation-details-toggle")
+                .accessibility_id("tuka.settings.memory.consolidation.details")
+                .ghost()
+                .xsmall()
+                .icon(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .xsmall(),
+                )
+                .label(if expanded { "收起明细" } else { "查看明细" })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_toggle_details(this, window, cx);
+                })),
+        );
+    }
+    if let Some(rb) = rollback_target {
+        let rolling_back = props.workspace.consolidation_rolling_back;
+        let force = is_conflict;
+        let is_previous_run = rb.id != run.id;
+        let run_id_for_btn = rb.id.clone();
+        let mut rb_btn = Button::new("memory-consolidation-rollback")
+            .accessibility_id("tuka.settings.memory.consolidation.rollback")
+            .xsmall()
+            .disabled(rolling_back || props.workspace.saving || props.workspace.is_editing())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_rollback(this, (run_id_for_btn.clone(), force), window, cx);
+            }));
+        if force {
+            rb_btn = rb_btn.danger();
+        } else {
+            rb_btn = rb_btn.secondary();
+        }
+        if rolling_back {
+            rb_btn = rb_btn.child(Spinner::new().xsmall()).label("撤销中");
+        } else if force {
+            rb_btn = rb_btn.label("强制撤销");
+        } else if is_previous_run {
+            rb_btn = rb_btn.label("撤销上次整理");
+        } else {
+            rb_btn = rb_btn.label("撤销本次整理");
+        }
+        action_row = action_row.child(rb_btn);
+    }
+    action_row = action_row.child(
+        Button::new("memory-consolidation-dismiss")
+            .accessibility_id("tuka.settings.memory.consolidation.dismiss")
+            .accessibility_label("关闭整理结果提示")
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::X).xsmall())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_dismiss(this, window, cx);
+            })),
+    );
+
+    let mut container = v_flex()
+        .id("memory-consolidation-banner")
+        .accessibility_id("tuka.settings.memory.consolidation.banner")
+        .w_full()
+        .flex_shrink_0()
+        .bg(bg)
+        .border_b_1()
+        .border_color(border)
+        .px_5()
+        .py_2()
+        .gap_2()
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(if is_failed {
+                                IconName::CircleAlert
+                            } else {
+                                IconName::Sparkles
+                            })
+                            .xsmall()
+                            .text_color(if is_failed { danger } else { primary }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(headline),
+                        ),
+                )
+                .child(action_row),
+        );
+
+    if props.workspace.consolidation_details_open
+        && let Some(shown_run) = detail_run
+    {
+        let mut details = v_flex()
+            .id("memory-consolidation-details")
+            .w_full()
+            .gap_1p5()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(border);
+        if shown_run.id != run.id {
+            details = details.child(
+                div()
+                    .text_size(typography::META)
+                    .text_color(muted)
+                    .child(format!("上次可撤销整理明细：{}", shown_run.summary)),
+            );
+        }
+        for (idx, action) in shown_run.actions.iter().enumerate() {
+            let (badge_label, _) = consolidation_action_badge(&action.kind);
+            let target_text = format_consolidation_action_target(action);
+            let detail_note = if !action.summary.is_empty() {
+                action.summary.as_str()
+            } else {
+                action.reason.as_str()
+            };
+            let badge_bg = match action.kind.as_str() {
+                "prune" => danger.opacity(if is_dark { 0.22 } else { 0.12 }),
+                "merge" => primary.opacity(if is_dark { 0.22 } else { 0.12 }),
+                _ => theme.secondary,
+            };
+            let badge_fg = match action.kind.as_str() {
+                "prune" => danger,
+                "merge" => primary,
+                _ => muted,
+            };
+            details = details.child(
+                h_flex()
+                    .id(("memory-consolidation-action", idx))
+                    .w_full()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .bg(badge_bg)
+                            .text_size(typography::META)
+                            .font_medium()
+                            .text_color(badge_fg)
+                            .child(badge_label),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(theme.foreground)
+                            .child(target_text),
+                    )
+                    .when(!detail_note.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(muted)
+                                .truncate()
+                                .child(format!("— {detail_note}")),
+                        )
+                    }),
+            );
+        }
+        container = container.child(details);
+    }
+
+    Some(container.into_any_element())
 }
 
 fn render_memory_disabled_state<T: 'static>(
@@ -3083,5 +3530,45 @@ mod tests {
         assert_eq!(with_sources.sources.len(), 1);
         assert_eq!(with_sources.sources[0].session_id, "sess-1");
         assert_eq!(with_sources.sources[0].event_id, "evt-1");
+    }
+
+    #[test]
+    fn latest_rollback_run_survives_newer_noop_or_failed_runs() {
+        let mut ws = MemoryWorkspaceState::new();
+        ws.consolidation_overview = Some(MemoryConsolidationOverview {
+            running: false,
+            active_run_id: String::new(),
+            auto_enabled: true,
+            state: Default::default(),
+            runs: vec![
+                MemoryConsolidationRun {
+                    id: "cons-noop".into(),
+                    status: "noop".into(),
+                    can_rollback: false,
+                    ..Default::default()
+                },
+                MemoryConsolidationRun {
+                    id: "cons-completed".into(),
+                    status: "completed".into(),
+                    summary: "合并 1 组".into(),
+                    can_rollback: true,
+                    ..Default::default()
+                },
+            ],
+        });
+        assert_eq!(
+            ws.latest_visible_consolidation().map(|r| r.id.as_str()),
+            Some("cons-noop")
+        );
+        assert_eq!(
+            ws.latest_rollback_run().map(|r| r.id.as_str()),
+            Some("cons-completed")
+        );
+        ws.consolidation_dismissed_run_id = Some("cons-noop".into());
+        assert!(ws.latest_visible_consolidation().is_none());
+        assert_eq!(
+            ws.latest_rollback_run().map(|r| r.id.as_str()),
+            Some("cons-completed")
+        );
     }
 }

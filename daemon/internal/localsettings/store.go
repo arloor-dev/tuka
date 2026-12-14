@@ -95,15 +95,23 @@ type FeishuConfig struct {
 
 // MemoryConfig configures local Markdown long-term memory.
 type MemoryConfig struct {
-	Enabled     bool   `json:"enabled"`
-	Model       string `json:"model,omitempty"`
-	IdleSeconds int    `json:"idleSeconds,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	Model           string `json:"model,omitempty"`
+	IdleSeconds     int    `json:"idleSeconds,omitempty"`
+	AutoConsolidate *bool  `json:"autoConsolidate,omitempty"`
+}
+
+// UseAutoConsolidate reports whether background memory consolidation is enabled,
+// defaulting to true when unset in config.json.
+func (c MemoryConfig) UseAutoConsolidate() bool {
+	return c.AutoConsolidate == nil || *c.AutoConsolidate
 }
 
 type MemoryUpdateRequest struct {
-	Enabled     *bool   `json:"enabled,omitempty"`
-	Model       *string `json:"model,omitempty"`
-	IdleSeconds *int    `json:"idleSeconds,omitempty"`
+	Enabled         *bool   `json:"enabled,omitempty"`
+	Model           *string `json:"model,omitempty"`
+	IdleSeconds     *int    `json:"idleSeconds,omitempty"`
+	AutoConsolidate *bool   `json:"autoConsolidate,omitempty"`
 }
 
 const (
@@ -531,6 +539,8 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	contextView.IdleCompactionMinTokens = NormalizeIdleCompactionMinTokens(contextView.IdleCompactionMinTokens)
 	memoryView := cfg.Memory
 	memoryView.IdleSeconds = NormalizeMemoryIdleSeconds(memoryView.IdleSeconds)
+	autoConsolidate := memoryView.UseAutoConsolidate()
+	memoryView.AutoConsolidate = &autoConsolidate
 	return PublicView{
 		DefaultModel: defaultModel,
 		WorkspaceDir: workspace,
@@ -671,6 +681,10 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 		}
 		if patch.IdleSeconds != nil {
 			cfg.Memory.IdleSeconds = NormalizeMemoryIdleSeconds(*patch.IdleSeconds)
+		}
+		if patch.AutoConsolidate != nil {
+			v := *patch.AutoConsolidate
+			cfg.Memory.AutoConsolidate = &v
 		}
 	}
 	if req.Context != nil {
