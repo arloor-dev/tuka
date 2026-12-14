@@ -34,6 +34,7 @@ type responseStream interface {
 // rotates the card, while completed IDs make replayed events idempotent.
 type responseCardSet struct {
 	current           responseStream
+	footer            string // Delivery only; never included in the model response.
 	currentResponseID string
 	currentHasContent bool
 	finishedResponses map[string]struct{}
@@ -88,7 +89,10 @@ func (s *responseCardSet) FinishFinalResponseID(ctx context.Context, responseID 
 	if !s.currentHasContent {
 		return nil
 	}
-	return s.FinishResponseID(ctx, responseID)
+	if id := strings.TrimSpace(responseID); id != "" && s.currentResponseID != "" && s.currentResponseID != id {
+		return nil
+	}
+	return s.Close(ctx)
 }
 
 func (s *responseCardSet) FinishResponse(ctx context.Context) error {
@@ -110,6 +114,11 @@ func (s *responseCardSet) FinishResponse(ctx context.Context) error {
 }
 
 func (s *responseCardSet) Close(ctx context.Context) error {
+	if s.footer != "" && s.current != nil && s.currentHasContent {
+		err := s.current.Append(ctx, s.footer)
+		s.footer = ""
+		return errors.Join(err, s.FinishResponse(ctx))
+	}
 	return s.FinishResponse(ctx)
 }
 

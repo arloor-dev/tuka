@@ -77,14 +77,14 @@ type conversationScope struct {
 	threadID string
 	// bound reports that userID is the bound product account (the web/App
 	// X-Tuke-User-ID) instead of an isolated feishu:* channel identity.
-	// Explicit selection may continue any session owned by this account.
+	// Explicit selection is limited to this owner's reduced-tool sessions.
 	bound bool
 }
 
 // sessionSourceFeishu marks sessions created from the Feishu channel. The
 // product API surfaces it so bound users can tell these conversations apart
 // in the web/App session list.
-const sessionSourceFeishu = "feishu"
+const sessionSourceFeishu = sessioncatalog.SourceFeishu
 
 // sessionStateFeishuEmpty keeps /new placeholders distinguishable from
 // conversations after metadata-only updates such as changing modelProvider.
@@ -542,6 +542,8 @@ func (p *Plugin) handleMessage(eventContext context.Context, message *channeltyp
 			return p.showMenu(eventContext, message, fields[1:])
 		case "/sessions":
 			return p.listSessions(eventContext, message, fields[1:])
+		case "/plan":
+			return p.sendNotice(eventContext, message, "飞书、微信和定时任务会话不支持 Plan 模式。需要方案时可直接要求文字回复，或在桌面端新建普通会话。")
 		case "/use":
 			return p.useSession(eventContext, message, fields[1:])
 		case "/model":
@@ -829,7 +831,7 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	modelName := ""
 	if current != nil {
 		sessionID = current.ID()
-		isNew = isEmptyFeishuSession(current)
+		isNew = sessioncatalog.IsEmptyChannel(current)
 		modelName = sessionModel(current)
 	}
 	p.setRunSession(scope.userID, sessionID, message)
@@ -859,7 +861,7 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	prepersisted := false
 	if isNew {
 		state := p.newSessionState(ctx, scope.kind, content, modelName)
-		state[sessionStateFeishuEmpty] = false
+		sessioncatalog.InitChannelTurn(state, current)
 		initialTitle, _ = state["title"].(string)
 		if p.cfg.Sessions != nil {
 			if current == nil {
@@ -1072,7 +1074,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 		SessionID: sessionID,
 		State: map[string]any{
 			"title":         taskName,
-			"source":        "schedule",
+			"source":        sessioncatalog.SourceSchedule,
 			"scheduleName":  taskName,
 			"modelProvider": modelName,
 			"createdAt":     platform.Now(ctx).UTC().Format(time.RFC3339Nano),
@@ -1101,6 +1103,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 		}
 		responses = &responseCardSet{
 			current: stream,
+			footer:  "\n\n本条定时任务推送不支持直接续聊。请发送 `/sessions`，手动切换到对应的定时任务会话后再提问。",
 			start: func(ctx context.Context) (responseStream, error) {
 				return p.startResponseCard(ctx, followupTarget)
 			},
@@ -1355,7 +1358,7 @@ func (p *Plugin) createNewSession(eventContext context.Context, message *channel
 	current, err := p.currentSession(ctx, scope)
 	if err != nil {
 		p.cfg.Logger.Warn("find reusable empty Feishu session", "message_id", message.MessageID, "error", err)
-	} else if current != nil && isEmptyFeishuSession(current) {
+	} else if current != nil && sessioncatalog.IsEmptyChannel(current) {
 		modelName := p.defaultModelForScope(ctx, scope)
 		if err := p.setEmptyFeishuSessionModel(ctx, current, modelName); err != nil {
 			p.cfg.Logger.Error("update reused Feishu session model", "message_id", message.MessageID,
@@ -1396,7 +1399,7 @@ func (p *Plugin) setEmptyFeishuSessionModel(
 	current session.Session,
 	modelName string,
 ) error {
-	if current == nil || !isEmptyFeishuSession(current) {
+	if current == nil || !sessioncatalog.IsEmptyChannel(current) {
 		return fmt.Errorf("session is not an empty Feishu session")
 	}
 	modelName = strings.ToLower(strings.TrimSpace(modelName))
@@ -1407,7 +1410,7 @@ func (p *Plugin) setEmptyFeishuSessionModel(
 	event.Author = "system"
 	event.LLMResponse = model.LLMResponse{}
 	event.Actions.StateDelta["modelProvider"] = modelName
-	event.Actions.StateDelta[sessionStateFeishuEmpty] = true
+	event.Actions.StateDelta[sessioncatalog.ReducedToolSource(current)+"Empty"] = true
 	return p.cfg.Sessions.AppendEvent(ctx, current, event)
 }
 
@@ -1478,6 +1481,9 @@ func (p *Plugin) selectSessionByID(
 		return p.sendNotice(ctx, message, "读取会话失败，请稍后重试。")
 	}
 	selected := stored.Session
+	if sessioncatalog.ReducedToolSource(selected) == "" {
+		return p.sendNotice(ctx, message, "只能切换到飞书、微信或定时任务会话，请发送 /sessions 查看。")
+	}
 	if err := p.selectSession(ctx, scope, selected.ID()); err != nil {
 		p.cfg.Logger.Error("select Feishu session", "message_id", message.MessageID,
 			"session", selected.ID(), "error", err)
@@ -1500,7 +1506,7 @@ func (p *Plugin) sessionPage(
 	}
 	query := sessioncatalog.Query{
 		AppName: p.cfg.AppName, UserID: scope.userID,
-		Limit: feishuSessionsPageSize, After: after, Before: before, IncludeEmptyFeishu: true,
+		Limit: feishuSessionsPageSize, After: after, Before: before, IncludeEmptyFeishu: true, ReducedToolsOnly: true,
 	}
 	return p.cfg.SessionCatalog.List(ctx, query)
 }
@@ -1521,10 +1527,8 @@ func (p *Plugin) hasActiveRun(userID string) bool {
 // currentSessionID returns the conversation this chat should continue, or a
 // fresh ID (isNew=true) when none exists. An empty /new placeholder remains a
 // first turn even after metadata-only updates: its first real message must
-// initialize state and trigger title generation. Isolated feishu:* identities own
-// nothing but channel conversations, so their most recent session wins. For a
-// bound product user, automatic selection only considers source=feishu.
-// An explicit selection may continue any session owned by that user.
+// initialize state and trigger title generation. Automatic selection stays
+// within Feishu; other sources require an explicit selection.
 func (p *Plugin) currentSessionID(ctx context.Context, scope conversationScope) (sessionID string, isNew bool, err error) {
 	current, err := p.currentSession(ctx, scope)
 	if err != nil {
@@ -1533,20 +1537,7 @@ func (p *Plugin) currentSessionID(ctx context.Context, scope conversationScope) 
 	if current == nil {
 		return platform.NewUUID(ctx), true, nil
 	}
-	return current.ID(), isEmptyFeishuSession(current), nil
-}
-
-func isEmptyFeishuSession(value session.Session) bool {
-	if value == nil {
-		return false
-	}
-	if raw, err := value.State().Get(sessionStateFeishuEmpty); err == nil {
-		if empty, ok := raw.(bool); ok {
-			return empty
-		}
-	}
-	// Compatibility with /new placeholders created before feishuEmpty existed.
-	return value.Events().Len() == 0
+	return current.ID(), sessioncatalog.IsEmptyChannel(current), nil
 }
 
 func (p *Plugin) currentSession(ctx context.Context, scope conversationScope) (session.Session, error) {
@@ -1559,7 +1550,7 @@ func (p *Plugin) currentSession(ctx context.Context, scope conversationScope) (s
 	if err != nil {
 		return nil, err
 	}
-	if current == nil {
+	if !isFeishuSession(current) {
 		return nil, nil
 	}
 	if err := p.selectSession(ctx, scope, current.ID()); err != nil {
@@ -1585,14 +1576,12 @@ func (p *Plugin) selectedSession(ctx context.Context, scope conversationScope) (
 	stored, err := p.cfg.Sessions.Get(ctx, &session.GetRequest{
 		AppName: p.cfg.AppName, UserID: scope.userID, SessionID: sessionID, NumRecentEvents: 1,
 	})
-	if err != nil {
-		if errors.Is(err, session.ErrNotFound) {
-			if clearErr := p.cfg.SessionSelections.Clear(ctx, scope.key, scope.userID); clearErr != nil {
-				return nil, false, clearErr
-			}
-			return nil, false, nil
-		}
+	if err != nil && !errors.Is(err, session.ErrNotFound) {
 		return nil, false, err
+	}
+	if err != nil || sessioncatalog.ReducedToolSource(stored.Session) == "" {
+		// Discard pre-restriction selections before handling replies or /stop.
+		return nil, false, p.cfg.SessionSelections.Clear(ctx, scope.key, scope.userID)
 	}
 	return stored.Session, true, nil
 }
@@ -1667,10 +1656,7 @@ func sessionTitle(value session.Session) string {
 func (p *Plugin) latestFeishuSession(ctx context.Context, scope conversationScope) (session.Session, error) {
 	if p.cfg.SessionCatalog != nil {
 		query := sessioncatalog.Query{
-			AppName: p.cfg.AppName, UserID: scope.userID, Limit: 1, IncludeEmptyFeishu: true,
-		}
-		if scope.bound {
-			query.Source = sessionSourceFeishu
+			AppName: p.cfg.AppName, UserID: scope.userID, Source: sessionSourceFeishu, Limit: 1, IncludeEmptyFeishu: true,
 		}
 		page, err := p.cfg.SessionCatalog.List(ctx, query)
 		if err != nil {
@@ -1696,7 +1682,7 @@ func (p *Plugin) latestFeishuSession(ctx context.Context, scope conversationScop
 	}
 	var current session.Session
 	for _, candidate := range response.Sessions {
-		if scope.bound && !isFeishuSession(candidate) {
+		if !isFeishuSession(candidate) {
 			continue
 		}
 		if current == nil || candidate.LastUpdateTime().After(current.LastUpdateTime()) {
@@ -1707,12 +1693,7 @@ func (p *Plugin) latestFeishuSession(ctx context.Context, scope conversationScop
 }
 
 func isFeishuSession(value session.Session) bool {
-	stateSource, err := value.State().Get("source")
-	if err != nil {
-		return false
-	}
-	source, _ := stateSource.(string)
-	return strings.TrimSpace(source) == sessionSourceFeishu
+	return sessioncatalog.ReducedToolSource(value) == sessionSourceFeishu
 }
 
 func scopeForMessage(message *channeltypes.NormalizedMessage) conversationScope {

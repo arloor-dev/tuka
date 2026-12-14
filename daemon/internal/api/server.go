@@ -55,9 +55,9 @@ const (
 	sessionTitleKey            = "title"
 	sessionModelKey            = "modelProvider"
 	sessionSourceKey           = "source"
-	sessionSourceSchedule      = "schedule"
-	sessionSourceFeishu        = "feishu"
-	sessionSourceWeixin        = "weixin"
+	sessionSourceSchedule      = sessioncatalog.SourceSchedule
+	sessionSourceFeishu        = sessioncatalog.SourceFeishu
+	sessionSourceWeixin        = sessioncatalog.SourceWeixin
 	defaultModel               = "deepseek"
 	maxMessageBytes            = 64 << 10
 	maxRunRequestBytes         = 30 << 20
@@ -1604,6 +1604,11 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 		existingSession = stored
 	}
+	reducedSource := sessioncatalog.ReducedToolSource(existingSession)
+	if reducedSource != "" && planMode {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "飞书、微信和定时任务会话不支持 Plan 模式，请切回 Auto 或新建普通会话。")
+		return
+	}
 	projectID := strings.TrimSpace(input.ProjectID)
 	roots := []string{s.cfg.WorkspaceDir}
 	if isNew && projectID != "" {
@@ -1801,14 +1806,19 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 			title = "图片分析"
 		}
 	}
-	if existingSession != nil {
+	emptyChannel := sessioncatalog.IsEmptyChannel(existingSession)
+	if existingSession != nil && !emptyChannel {
 		title = sessionTitle(existingSession)
 	}
-	files := s.workFiles(request.Context(), userID)
-	if s.cfg.RunnerRestoresWork {
-		runContext = files.BeginPending(runContext, planMode)
-	} else {
-		runContext = files.Begin(runContext, existingSession, planMode)
+	// The work toolset is part of the session's cache prefix, not a property
+	// of the client that happens to be continuing it.
+	if reducedSource == "" {
+		files := s.workFiles(request.Context(), userID)
+		if s.cfg.RunnerRestoresWork {
+			runContext = files.BeginPending(runContext, planMode)
+		} else {
+			runContext = files.Begin(runContext, existingSession, planMode)
+		}
 	}
 	runContext = sessioncatalog.WithReadSource(runContext, "runner")
 	initialState := map[string]any{
@@ -1880,6 +1890,8 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	var turnDelta map[string]any
 	if planMode {
 		turnDelta = map[string]any{work.TurnModeKey: "plan"}
+	} else if emptyChannel {
+		turnDelta = map[string]any{reducedSource + "Empty": false, sessionTitleKey: title}
 	}
 	if len(turnDelta) > 0 {
 		options = append(options, runner.WithStateDelta(turnDelta))

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -197,7 +198,7 @@ func (p *Plugin) selectModelProvider(
 	if err != nil {
 		return fmt.Errorf("resolve current session: %w", err)
 	}
-	if current != nil && isEmptyFeishuSession(current) {
+	if current != nil && sessioncatalog.IsEmptyChannel(current) {
 		if err := p.setEmptyFeishuSessionModel(ctx, current, provider); err != nil {
 			return fmt.Errorf("update existing empty session model: %w", err)
 		}

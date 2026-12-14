@@ -6,9 +6,58 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"google.golang.org/adk/v2/session"
 )
 
 const defaultTitle = "新任务"
+
+const (
+	SourceFeishu   = "feishu"
+	SourceWeixin   = "weixin"
+	SourceSchedule = "schedule"
+)
+
+// ReducedToolSource identifies the reduced tool profile by creation source, never
+// by the transport of the current turn. Missing/unknown sources are not eligible.
+func ReducedToolSource(s session.Session) string {
+	if s != nil {
+		raw, _ := s.State().Get("source")
+		source, _ := raw.(string)
+		source = strings.TrimSpace(source)
+		switch source {
+		case SourceFeishu, SourceWeixin, SourceSchedule:
+			return source
+		}
+	}
+	return ""
+}
+
+// IsEmptyChannel recognizes /new placeholders even after a model
+// change has already added metadata events. Always use the creator's flag.
+func IsEmptyChannel(s session.Session) bool {
+	source := ReducedToolSource(s)
+	if source == "" || source == SourceSchedule {
+		return false
+	}
+	raw, _ := s.State().Get(source + "Empty")
+	if empty, ok := raw.(bool); ok {
+		return empty
+	}
+	return s.Events().Len() == 0
+}
+
+// InitChannelTurn prepares the first message's state delta. A placeholder may
+// have been created on the other channel; its original identity must survive.
+func InitChannelTurn(state map[string]any, placeholder session.Session) {
+	source, _ := state["source"].(string)
+	if placeholder != nil {
+		source = ReducedToolSource(placeholder)
+		delete(state, "source")
+		delete(state, "createdAt")
+	}
+	state[source+"Empty"] = false
+}
 
 // ActivityTimeStateKey is the product-level conversation activity timestamp.
 // ADK's update_time also advances for metadata StateDelta events; keeping the
@@ -37,16 +86,17 @@ type Cursor struct {
 }
 
 type Query struct {
-	AppName       string
-	UserID        string
-	Source        string
-	Title         string
-	Limit         int
-	After         *Cursor
-	Before        *Cursor
-	Navigation    *NavigationFilter
-	ProjectID     string
-	FilterProject bool
+	AppName          string
+	UserID           string
+	Source           string
+	ReducedToolsOnly bool // Restrict channel pickers before pagination.
+	Title            string
+	Limit            int
+	After            *Cursor
+	Before           *Cursor
+	Navigation       *NavigationFilter
+	ProjectID        string
+	FilterProject    bool
 	// IncludeEmptyFeishu is reserved for channel-side session selection.
 	// Product lists keep hiding zero-event /new placeholders by default.
 	IncludeEmptyFeishu bool
@@ -297,6 +347,10 @@ func pageSQL(query Query) (string, []any) {
 	if source != "" {
 		statement += ` AND ` + sourceExpression + ` = ?`
 		args = append(args, source)
+	}
+	if query.ReducedToolsOnly {
+		statement += ` AND ` + sourceExpression + ` IN (?, ?, ?)`
+		args = append(args, SourceFeishu, SourceWeixin, SourceSchedule)
 	}
 	if !query.IncludeEmptyFeishu {
 		statement += `

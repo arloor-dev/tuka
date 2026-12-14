@@ -32,7 +32,7 @@ func (p *Plugin) handleSlashCommand(ctx context.Context, acct weixinstate.Accoun
 		return true, p.sendText(ctx, acct, peerUserID, contextToken,
 			"可用命令：\n"+
 				"/new - 创建并切换到新会话\n"+
-				"/sessions - 查看最近历史会话（支持 /use 序号 或 /use <ID> 切换）\n"+
+				"/sessions - 查看最近的飞书、微信和定时任务会话（支持 /use 序号 或 /use <ID> 切换）\n"+
 				"/use <序号|Session ID> - 切换到指定会话\n"+
 				"/model [provider] - 查看或切换当前模型\n"+
 				"/memory [list|del <路径>] - 浏览或删除长期记忆\n"+
@@ -56,6 +56,8 @@ func (p *Plugin) handleSlashCommand(ctx context.Context, acct weixinstate.Accoun
 		return true, p.newSessionCommand(ctx, acct, peerUserID, contextToken)
 	case "/sessions":
 		return true, p.listSessionsCommand(ctx, acct, peerUserID, contextToken)
+	case "/plan":
+		return true, p.sendText(ctx, acct, peerUserID, contextToken, "飞书、微信和定时任务会话不支持 Plan 模式。需要方案时可直接要求文字回复，或在桌面端新建普通会话。")
 	case "/use":
 		return true, p.useSessionCommand(ctx, acct, peerUserID, contextToken, args)
 	case "/model":
@@ -87,7 +89,7 @@ func (p *Plugin) newSessionCommand(ctx context.Context, acct weixinstate.Account
 		return p.sendText(ctx, acct, peerUserID, contextToken, "当前回复仍在执行，请先发送 /stop 或等待完成后再创建新会话。")
 	}
 	current, err := p.currentSession(ctx, acct)
-	if err == nil && current != nil && isEmptyWeixinSession(current) {
+	if err == nil && current != nil && sessioncatalog.IsEmptyChannel(current) {
 		modelName := p.defaultModelForUser(ctx, acct.OwnerUserID)
 		if err := p.setEmptyWeixinSessionModel(ctx, current, modelName); err != nil {
 			return p.sendText(ctx, acct, peerUserID, contextToken, "更新新会话模型失败，请稍后重试。")
@@ -123,6 +125,7 @@ func (p *Plugin) listSessionsCommand(ctx context.Context, acct weixinstate.Accou
 		AppName:            p.cfg.AppName,
 		UserID:             acct.OwnerUserID,
 		Limit:              weixinSessionsPageSize,
+		ReducedToolsOnly:   true,
 		IncludeEmptyFeishu: true,
 	})
 	if err != nil {
@@ -138,13 +141,16 @@ func (p *Plugin) listSessionsCommand(ctx context.Context, acct weixinstate.Accou
 	}
 
 	var b strings.Builder
-	b.WriteString("最近历史会话：\n")
+	b.WriteString("最近历史会话（飞书、微信和定时任务）：\n")
 	ids := make([]string, 0, len(page.Items))
 	for i, item := range page.Items {
 		ids = append(ids, item.ID)
 		title := strings.TrimSpace(item.Title)
 		if title == "" {
 			title = "新对话"
+		}
+		if item.Source == sessioncatalog.SourceSchedule {
+			title = "【定时任务】" + title
 		}
 		mark := ""
 		if item.ID == currentID {
@@ -178,6 +184,9 @@ func (p *Plugin) useSessionCommand(ctx context.Context, acct weixinstate.Account
 			return p.sendText(ctx, acct, peerUserID, contextToken, "未找到该会话，请发送 /sessions 查看可切换的会话。")
 		}
 		return p.sendText(ctx, acct, peerUserID, contextToken, "读取会话失败，请稍后重试。")
+	}
+	if sessioncatalog.ReducedToolSource(stored.Session) == "" {
+		return p.sendText(ctx, acct, peerUserID, contextToken, "只能切换到飞书、微信或定时任务会话，请发送 /sessions 查看。")
 	}
 	if err := p.selectSession(ctx, acct, stored.Session.ID()); err != nil {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "切换会话失败，请稍后重试。")
@@ -226,7 +235,7 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 	if err != nil {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "查询当前会话失败，请稍后重试。")
 	}
-	if current != nil && isEmptyWeixinSession(current) {
+	if current != nil && sessioncatalog.IsEmptyChannel(current) {
 		if err := p.setEmptyWeixinSessionModel(ctx, current, provider); err != nil {
 			return p.sendText(ctx, acct, peerUserID, contextToken, "切换模型失败，请稍后重试。")
 		}
@@ -290,7 +299,7 @@ func (p *Plugin) memoryCommand(ctx context.Context, acct weixinstate.Account, pe
 }
 
 func (p *Plugin) setEmptyWeixinSessionModel(ctx context.Context, current session.Session, modelName string) error {
-	if current == nil || !isEmptyWeixinSession(current) {
+	if current == nil || !sessioncatalog.IsEmptyChannel(current) {
 		return fmt.Errorf("session is not an empty weixin session")
 	}
 	modelName = strings.ToLower(strings.TrimSpace(modelName))
@@ -301,7 +310,7 @@ func (p *Plugin) setEmptyWeixinSessionModel(ctx context.Context, current session
 	event.Author = "system"
 	event.LLMResponse = model.LLMResponse{}
 	event.Actions.StateDelta["modelProvider"] = modelName
-	event.Actions.StateDelta[sessionStateWeixinEmpty] = true
+	event.Actions.StateDelta[sessioncatalog.ReducedToolSource(current)+"Empty"] = true
 	return p.cfg.Sessions.AppendEvent(ctx, current, event)
 }
 

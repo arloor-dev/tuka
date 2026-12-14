@@ -804,7 +804,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !isEmptyFeishuSession(selected.Session) ||
+	if !sessioncatalog.IsEmptyChannel(selected.Session) ||
 		sessionModel(selected.Session) != "deepseek" ||
 		!isFeishuSession(selected.Session) {
 		t.Fatalf("selected model session state = %#v", selected.Session.State())
@@ -960,7 +960,7 @@ func TestModelSwitchReusesCurrentEmptySessionAcrossProviders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sessionModel(stored.Session) != "deepseek" || !isEmptyFeishuSession(stored.Session) {
+	if sessionModel(stored.Session) != "deepseek" || !sessioncatalog.IsEmptyChannel(stored.Session) {
 		t.Fatalf("reused session state = %#v", stored.Session.State())
 	}
 }
@@ -1025,6 +1025,8 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 		activity          int64
 	}{
 		{"web-session", "网页会话", "", 20000},
+		{"schedule-session", "早报", "schedule", 18000},
+		{"wx-session", "微信会话", "weixin", 15000},
 		{"feishu-latest", "最新飞书会话", sessionSourceFeishu, 12000},
 	}
 	for position := 2; position <= 11; position++ {
@@ -1044,11 +1046,14 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	for _, item := range items {
 		existingIDs[item.id] = true
 		state := map[string]any{
-			"title": item.title, sessionStateFeishuEmpty: false,
+			"title":                             item.title,
 			sessioncatalog.ActivityTimeStateKey: item.activity,
 		}
 		if item.source != "" {
 			state["source"] = item.source
+			if item.source != "schedule" {
+				state[item.source+"Empty"] = false
+			}
 		}
 		if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
 			AppName: "tuke", UserID: owner, SessionID: item.id, State: state,
@@ -1081,7 +1086,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	}
 	scope := plugin.resolveScope(context.Background(), message)
 	if err := services.FeishuSelections.Set(
-		context.Background(), scope.key, scope.userID, "feishu-latest",
+		context.Background(), scope.key, scope.userID, "web-session", // stale selection from before channel filtering
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -1103,14 +1108,18 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	firstFallback := outbound.sent[0].Markdown
 	if firstCard == "" ||
 		!strings.Contains(firstFallback, "最新飞书会话") ||
-		!strings.Contains(firstFallback, "飞书会话 09") ||
+		!strings.Contains(firstFallback, "【定时任务】早报") ||
+		!strings.Contains(firstFallback, "飞书会话 08") ||
 		strings.Contains(firstFallback, "较早飞书会话") ||
-		!strings.Contains(firstFallback, "网页会话") {
+		strings.Contains(firstFallback, "网页会话") || !strings.Contains(firstFallback, "微信会话") {
 		t.Fatalf("/sessions first page card = %q fallback = %q", firstCard, firstFallback)
 	}
 	if strings.Contains(firstCard, `"horizontal_gap"`) ||
 		!strings.Contains(firstCard, `"horizontal_spacing":"small"`) {
 		t.Fatalf("/sessions card uses invalid Card 2.0 spacing fields: %s", firstCard)
+	}
+	if current, err := plugin.currentSession(t.Context(), scope); err != nil || currentSessionID(current) != "feishu-latest" {
+		t.Fatalf("stale selection did not fall back to latest Feishu session: %v, %v", currentSessionID(current), err)
 	}
 	nextAction := findSessionCardAction(t, firstCard, sessionActionNext, "")
 	if err := plugin.handleSessionCardAction(context.Background(), &channeltypes.CardActionEvent{
@@ -1190,15 +1199,36 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	if err := plugin.handleMessage(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(outbound.sent[len(outbound.sent)-1].Text, "已切换到：网页会话") {
+	if !strings.Contains(outbound.sent[len(outbound.sent)-1].Text, "只能切换") {
 		t.Fatalf("web selection reply = %q", outbound.sent[len(outbound.sent)-1].Text)
 	}
-	current, err = plugin.currentSession(context.Background(), scope)
-	if err != nil {
+	// Stale cards must go through the same source check as typed IDs.
+	useAction["session_id"] = "web-session"
+	if err := plugin.handleSessionCardAction(t.Context(), &channeltypes.CardActionEvent{
+		MessageID: "om_old_card", ChatID: message.ChatID,
+		Operator: channeltypes.CardActionOperator{OpenID: message.UserID},
+		Action:   channeltypes.CardActionPayload{Value: useAction},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if current.ID() != "web-session" {
-		t.Fatalf("web session selection = %q", current.ID())
+	current, err = plugin.currentSession(t.Context(), scope)
+	if err != nil || currentSessionID(current) != "feishu-older" {
+		t.Fatalf("rejected switch changed selection: %q, %v", currentSessionID(current), err)
+	}
+	message.MessageID, message.Content = "om_use_wx", "/use wx-session"
+	if err := plugin.handleMessage(t.Context(), message); err != nil {
+		t.Fatal(err)
+	}
+	current, err = plugin.currentSession(t.Context(), scope)
+	if err != nil || currentSessionID(current) != "wx-session" {
+		t.Fatalf("Weixin selection = %q, %v", currentSessionID(current), err)
+	}
+	message.MessageID, message.Content = "om_plan", "/plan design"
+	if err := plugin.handleMessage(t.Context(), message); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outbound.sent[len(outbound.sent)-1].Text, "不支持 Plan") {
+		t.Fatal("/plan should not start a normal turn")
 	}
 
 	// /stop must cancel a run started by another channel on the selected session.
@@ -1207,24 +1237,24 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	guard := services.Sessions.(interface {
 		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
 	})
-	release, acquired := guard.AcquireRun("tuke", owner, "web-session", cancelRun)
+	release, acquired := guard.AcquireRun("tuke", owner, "wx-session", cancelRun)
 	if !acquired {
-		t.Fatal("could not acquire web run")
+		t.Fatal("could not acquire cross-channel run")
 	}
-	if err := plugin.streamAgent(context.Background(), ModelRuntime{}, "", owner, "web-session", "overlap", nil, nil); err == nil || !strings.Contains(err.Error(), "会话正在处理另一条消息") {
-		t.Fatalf("Feishu did not reject concurrent web run: %v", err)
+	if err := plugin.streamAgent(context.Background(), ModelRuntime{}, "", owner, "wx-session", "overlap", nil, nil); err == nil || !strings.Contains(err.Error(), "会话正在处理另一条消息") {
+		t.Fatalf("Feishu did not reject concurrent cross-channel run: %v", err)
 	}
 	if err := plugin.stopCurrentRun(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
 	if runContext.Err() == nil {
-		t.Fatal("/stop did not cancel selected web run")
+		t.Fatal("/stop did not cancel selected cross-channel run")
 	}
 	release()
 
-	// Other users remain inaccessible even when source filtering is removed.
+	// Other users remain inaccessible even for channel sessions.
 	if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: "other", SessionID: "foreign-session",
+		AppName: "tuke", UserID: "other", SessionID: "foreign-session", State: map[string]any{"source": "weixin"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1234,19 +1264,13 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	if !strings.Contains(outbound.sent[len(outbound.sent)-1].Text, "未找到该会话") {
 		t.Fatal("selected another user's session")
 	}
-	// Scheduled-task sessions can also be selected explicitly.
-	if _, err := services.Sessions.Create(context.Background(), &session.CreateRequest{
-		AppName: "tuke", UserID: owner, SessionID: "schedule-session",
-		State: map[string]any{"source": "schedule", "modelProvider": "grok"},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Only an explicit switch selects the schedule; even an eventless run is not a /new placeholder.
 	if err := plugin.selectSessionByID(context.Background(), message, scope, "schedule-session"); err != nil {
 		t.Fatal(err)
 	}
 	current, err = plugin.currentSession(context.Background(), scope)
-	if err != nil || current == nil || current.ID() != "schedule-session" {
-		t.Fatalf("scheduled session not restored: %v", err)
+	if err != nil || currentSessionID(current) != "schedule-session" || sessioncatalog.IsEmptyChannel(current) {
+		t.Fatalf("scheduled selection = %q: %v", currentSessionID(current), err)
 	}
 
 	after, err := services.Catalog.List(context.Background(), sessioncatalog.Query{
@@ -1286,7 +1310,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !isEmptyFeishuSession(created.Session) {
+	if !sessioncatalog.IsEmptyChannel(created.Session) {
 		t.Fatalf("/new selection %q is not an empty placeholder", selectedID)
 	}
 }
@@ -2232,8 +2256,29 @@ func TestRunScheduledStreamsToOpenIDAndIsolatesSession(t *testing.T) {
 	if len(targets) == 0 || targets[0].openID != "ou_user" || !strings.Contains(targets[0].title, "早报") {
 		t.Fatalf("targets = %#v", targets)
 	}
-	if strings.Join(stream.appended, "") != "早报正文" {
+	if text := strings.Join(stream.appended, ""); !strings.HasPrefix(text, "早报正文\n\n") ||
+		!strings.Contains(text, "不支持直接续聊") || strings.Count(text, "/sessions") != 1 || len(targets) != 1 || !stream.closed {
 		t.Fatalf("streamed = %#v", stream.appended)
+	}
+	full, err := service.Get(t.Context(), &session.GetRequest{AppName: "tuke", UserID: "demo@arloor.com", SessionID: sessionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var storedAnswer string
+	for ev := range full.Session.Events().All() {
+		if ev.Content == nil {
+			continue
+		}
+		text := answerText(ev.Content)
+		if strings.Contains(text, "/sessions") {
+			t.Fatal("delivery footer leaked into session history")
+		}
+		if ev.Content.Role == genai.RoleModel {
+			storedAnswer += text
+		}
+	}
+	if storedAnswer != "早报正文" {
+		t.Fatalf("stored answer = %q", storedAnswer)
 	}
 	listed, err := service.List(context.Background(), &session.ListRequest{AppName: "tuke", UserID: "demo@arloor.com"})
 	if err != nil || len(listed.Sessions) != 1 {

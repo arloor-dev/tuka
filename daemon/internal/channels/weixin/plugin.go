@@ -38,7 +38,7 @@ import (
 )
 
 const (
-	sessionSourceWeixin     = "weixin"
+	sessionSourceWeixin     = sessioncatalog.SourceWeixin
 	sessionStateWeixinEmpty = "weixinEmpty"
 
 	maxMessageBytes            = 64 << 10
@@ -143,12 +143,12 @@ type Config struct {
 }
 
 type activeRun struct {
-	cancel      context.CancelFunc
-	sessionID   string
-	account     weixinstate.Account
-	peerUserID  string
-	contextTok  string
-	typingTick  string
+	cancel     context.CancelFunc
+	sessionID  string
+	account    weixinstate.Account
+	peerUserID string
+	contextTok string
+	typingTick string
 }
 
 type quoteEntry struct {
@@ -917,7 +917,7 @@ func (p *Plugin) executeAgentTurn(ctx context.Context, acct weixinstate.Account,
 	if strings.TrimSpace(answer) == "" {
 		answer = "Agent 已完成处理，但没有生成文本回复。"
 	}
-	if sendErr := p.deliverMarkdownAndImages(sendCtx, acct, peerUserID, contextToken, answer); sendErr != nil {
+	if sendErr := p.deliverMarkdownAndImages(sendCtx, acct, peerUserID, contextToken, answer, ""); sendErr != nil {
 		p.cfg.Logger.Error("send weixin reply", "error", sendErr)
 	}
 }
@@ -935,7 +935,7 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	modelName := ""
 	if current != nil {
 		sessionID = current.ID()
-		isNew = isEmptyWeixinSession(current)
+		isNew = sessioncatalog.IsEmptyChannel(current)
 		modelName = sessionModel(current)
 	}
 	p.setRunSession(acct.OwnerUserID, sessionID)
@@ -965,7 +965,7 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	prepersisted := false
 	if isNew {
 		state := p.newSessionState(ctx, prompt, modelName)
-		state[sessionStateWeixinEmpty] = false
+		sessioncatalog.InitChannelTurn(state, current)
 		initialTitle, _ = state["title"].(string)
 		if current == nil {
 			if _, createErr := p.cfg.Sessions.Create(ctx, &session.CreateRequest{
@@ -1115,20 +1115,23 @@ func (p *Plugin) PushScheduled(ctx context.Context, ownerUserID, taskName, answe
 		return nil
 	}
 	body := fmt.Sprintf("【定时任务 · %s】\n\n%s", strings.TrimSpace(taskName), strings.TrimSpace(answer))
-	return p.deliverMarkdownAndImages(ctx, acct, acct.ILinkUserID, contextToken, body)
+	const footer = "\n\n本条定时任务推送不支持直接续聊。请发送 /sessions，再用 /use 序号 手动切换到对应的定时任务会话。"
+	return p.deliverMarkdownAndImages(ctx, acct, acct.ILinkUserID, contextToken, body, footer)
 }
 
-func (p *Plugin) deliverMarkdownAndImages(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken, rawMarkdown string) error {
+func (p *Plugin) deliverMarkdownAndImages(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken, rawMarkdown, footer string) error {
 	imageRefs := extractMarkdownImageSources(rawMarkdown)
 	filtered := strings.TrimSpace(FilterMarkdown(rawMarkdown))
 	if filtered != "" {
-		chunks := SplitMessageText(filtered, maxChunkRunes)
+		// Reserve room for the delivery notice even when the answer is truncated.
+		limit := maxChunkRunes - utf8.RuneCountInString(footer)
+		chunks := SplitMessageText(filtered, limit)
 		if len(chunks) > maxOutboundTextChunks {
 			const truncationNotice = "\n\n…（回复过长已截断，完整内容请在 Tuka 桌面端查看）"
 			chunks = chunks[:maxOutboundTextChunks]
 			noticeRunes := utf8.RuneCountInString(truncationNotice)
 			lastRunes := []rune(chunks[maxOutboundTextChunks-1])
-			keep := maxChunkRunes - noticeRunes
+			keep := limit - noticeRunes
 			if keep < 0 {
 				keep = 0
 			}
@@ -1137,6 +1140,7 @@ func (p *Plugin) deliverMarkdownAndImages(ctx context.Context, acct weixinstate.
 			}
 			chunks[maxOutboundTextChunks-1] = strings.TrimSpace(string(lastRunes)) + truncationNotice
 		}
+		chunks[len(chunks)-1] += footer
 		for _, chunk := range chunks {
 			if err := p.sendText(ctx, acct, peerUserID, contextToken, chunk); err != nil {
 				return err
@@ -1373,13 +1377,14 @@ func (p *Plugin) currentSession(ctx context.Context, acct weixinstate.Account) (
 		stored, getErr := p.cfg.Sessions.Get(ctx, &session.GetRequest{
 			AppName: p.cfg.AppName, UserID: acct.OwnerUserID, SessionID: sessionID, NumRecentEvents: 1,
 		})
-		if getErr == nil {
+		if getErr == nil && sessioncatalog.ReducedToolSource(stored.Session) != "" {
 			return stored.Session, nil
 		}
-		if errors.Is(getErr, session.ErrNotFound) {
-			_ = sel.Clear(ctx, p.scopeKey(acct), acct.OwnerUserID)
-		} else {
+		if getErr != nil && !errors.Is(getErr, session.ErrNotFound) {
 			return nil, getErr
+		}
+		if err := sel.Clear(ctx, p.scopeKey(acct), acct.OwnerUserID); err != nil {
+			return nil, err
 		}
 	}
 	if p.cfg.SessionCatalog != nil {
@@ -1394,12 +1399,11 @@ func (p *Plugin) currentSession(ctx context.Context, acct weixinstate.Account) (
 			return nil, err
 		}
 		if len(page.Items) > 0 {
-			_ = sel.Set(ctx, p.scopeKey(acct), acct.OwnerUserID, page.Items[0].ID)
 			stored, getErr := p.cfg.Sessions.Get(ctx, &session.GetRequest{
 				AppName: p.cfg.AppName, UserID: acct.OwnerUserID, SessionID: page.Items[0].ID, NumRecentEvents: 1,
 			})
-			if getErr == nil {
-				return stored.Session, nil
+			if getErr == nil && sessioncatalog.ReducedToolSource(stored.Session) == sessionSourceWeixin {
+				return stored.Session, p.selectSession(ctx, acct, stored.Session.ID())
 			}
 		}
 	}
@@ -1817,18 +1821,6 @@ func extractMarkdownImageSources(markdown string) []string {
 		sources = append(sources, src)
 	}
 	return sources
-}
-
-func isEmptyWeixinSession(value session.Session) bool {
-	if value == nil {
-		return false
-	}
-	if raw, err := value.State().Get(sessionStateWeixinEmpty); err == nil {
-		if empty, ok := raw.(bool); ok {
-			return empty
-		}
-	}
-	return value.Events().Len() == 0
 }
 
 func sessionModel(value session.Session) string {

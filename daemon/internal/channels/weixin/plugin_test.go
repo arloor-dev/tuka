@@ -18,6 +18,7 @@ import (
 
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
+	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -121,6 +122,71 @@ func startFakeILinkServer(t *testing.T) (*httptest.Server, *[]recordedSentMsg, *
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &sent, &mu
+}
+
+func TestChannelSelectionAndFeishuPlaceholder(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "switch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = services.Close() })
+	srv, sent, mu := startFakeILinkServer(t)
+	acct := weixinstate.Account{OwnerUserID: "local", ILinkUserID: "wx", AccountID: "bot", BaseURL: srv.URL, BotToken: "fake"}
+	r := newFakeRunner(t, services.Sessions, "deepseek", func(agent.InvocationContext) string { return "ok" })
+	p, err := New(Config{AppName: "tuka", Sessions: services.Sessions, SessionCatalog: services.Catalog,
+		State: services.WeixinState, DefaultModel: "deepseek", Runtimes: map[string]ModelRuntime{"deepseek": {Runner: r}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		id, source string
+		activity   int64
+	}{
+		{"normal", "", 5000}, {"task", "schedule", 4000}, {"unknown", "other", 3000}, {"fs", "feishu", 2000}, {"wx", "weixin", 1000},
+	} {
+		state := map[string]any{"source": row.source, "title": row.id, sessioncatalog.ActivityTimeStateKey: row.activity}
+		if row.id == "fs" {
+			state["feishuEmpty"], state["modelProvider"] = true, "grok"
+		}
+		if _, err := services.Sessions.Create(ctx, &session.CreateRequest{
+			AppName: "tuka", UserID: "local", SessionID: row.id, State: state,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.selectSession(ctx, acct, "normal"); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct{ cmd, want string }{
+		{"/sessions", "wx"}, {"/use 1", "task"}, {"/use normal", "task"}, {"/use 2", "fs"}, {"/use task", "task"}, {"/use unknown", "task"},
+		{"/use 3", "wx"}, {"/use fs", "fs"}, {"/model deepseek", "fs"}, {"/plan design", "fs"},
+	} {
+		if ok, err := p.handleSlashCommand(ctx, acct, "wx", "ctx", step.cmd); err != nil || !ok {
+			t.Fatalf("%s: handled=%v err=%v", step.cmd, ok, err)
+		}
+		current, err := p.currentSession(ctx, acct)
+		if err != nil || current == nil || current.ID() != step.want {
+			t.Fatalf("%s: expected %s, got %v, err=%v", step.cmd, step.want, current, err)
+		}
+	}
+	mu.Lock()
+	list := (*sent)[0].Text
+	last := (*sent)[len(*sent)-1].Text
+	mu.Unlock()
+	if !strings.Contains(last, "不支持 Plan") {
+		t.Fatalf("unexpected /plan reply: %s", last)
+	}
+	if !strings.Contains(list, "1. 【定时任务】task") || !strings.Contains(list, "2. fs") || !strings.Contains(list, "3. wx") || strings.Contains(list, "4. ") {
+		t.Fatalf("unexpected list: %s", list)
+	}
+	if _, err := p.runAgent(ctx, acct, "first", nil, &activeRun{}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := p.currentSession(ctx, acct)
+	if err != nil || sessioncatalog.ReducedToolSource(current) != "feishu" || sessioncatalog.IsEmptyChannel(current) || sessionTitle(current) != "first" {
+		t.Fatalf("first message failed to initialize original Feishu session: %v, %v", current, err)
+	}
 }
 
 func TestPluginAuthCommandsAgentAndScheduledPush(t *testing.T) {
@@ -260,14 +326,36 @@ func TestPluginAuthCommandsAgentAndScheduledPush(t *testing.T) {
 	}
 
 	// 4. Scheduled task push uses persisted latest context_token (ctx-3).
+	before, err := plugin.currentSession(ctx, acct)
+	if err != nil || before == nil {
+		t.Fatal("missing active session")
+	}
 	if err := plugin.PushScheduled(ctx, "local", "每日早报", "今日摘要"); err != nil {
 		t.Fatalf("PushScheduled: %v", err)
 	}
 	mu.Lock()
 	gotSent = append([]recordedSentMsg(nil), (*sent)...)
 	mu.Unlock()
-	if len(gotSent) != 1 || gotSent[0].ContextToken != "ctx-3" || !strings.Contains(gotSent[0].Text, "每日早报") {
+	if len(gotSent) != 1 || gotSent[0].ContextToken != "ctx-3" || !strings.Contains(gotSent[0].Text, "每日早报") ||
+		!strings.Contains(gotSent[0].Text, "今日摘要\n\n本条定时任务推送不支持直接续聊") || strings.Count(gotSent[0].Text, "/sessions") != 1 {
 		t.Fatalf("unexpected scheduled push: %+v", gotSent)
+	}
+	if after, err := plugin.currentSession(ctx, acct); err != nil || after == nil || after.ID() != before.ID() {
+		t.Fatal("push switched the active session")
+	}
+	if err := plugin.PushScheduled(ctx, "local", "长报告", strings.Repeat("长", maxChunkRunes*(maxOutboundTextChunks+1))); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	long := append([]recordedSentMsg(nil), (*sent)[1:]...)
+	mu.Unlock()
+	if len(long) != maxOutboundTextChunks {
+		t.Fatalf("chunks: %d", len(long))
+	}
+	for i, m := range long {
+		if utf8.RuneCountInString(m.Text) > maxChunkRunes || strings.Contains(m.Text, "/sessions") != (i == len(long)-1) {
+			t.Fatalf("unexpected footer or chunk size at %d", i)
+		}
 	}
 
 	// 5. /unbind clears the account.
@@ -511,7 +599,7 @@ func TestPluginGroupRejectionLogoutCancelStatusRecoveryAndBounds(t *testing.T) {
 
 	// 3. Outbound text > 5 chunks must keep <= 5 chunks and each <= maxChunkRunes.
 	huge := strings.Repeat("长消息段落内容示例。\n\n", 1500)
-	if err := plugin.deliverMarkdownAndImages(ctx, acct, "wx-owner", "ctx-huge", huge); err != nil {
+	if err := plugin.deliverMarkdownAndImages(ctx, acct, "wx-owner", "ctx-huge", huge, ""); err != nil {
 		t.Fatalf("deliverMarkdownAndImages: %v", err)
 	}
 	sentMu.Lock()
@@ -630,7 +718,7 @@ func TestPluginEmptyRuntimesImageFallbackAndQuotedHITL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := plugin.deliverMarkdownAndImages(ctx, acct, "wx-owner", "ctx-img", "![img](https://example.com/broken.png)"); err != nil {
+	if err := plugin.deliverMarkdownAndImages(ctx, acct, "wx-owner", "ctx-img", "![img](https://example.com/broken.png)", ""); err != nil {
 		t.Fatalf("deliverMarkdownAndImages: %v", err)
 	}
 	mu.Lock()

@@ -38,7 +38,7 @@ var commandMenuSections = []commandMenuSection{
 			},
 			{
 				command: "/sessions", triggerCommand: "/sessions", buttonLabel: "浏览",
-				buttonType: "primary_filled", description: "浏览最近的历史会话",
+				buttonType: "primary_filled", description: "浏览最近的飞书、微信和定时任务会话",
 			},
 			{
 				command: "/use <Session ID>", triggerCommand: "/sessions", buttonLabel: "选择",

@@ -28,7 +28,7 @@ func buildSessionsCard(
 ) (card, fallback string, err error) {
 	elements := make([]map[string]any, 0, len(page.Items)*2+2)
 	var markdown strings.Builder
-	markdown.WriteString("**历史会话**\n")
+	markdown.WriteString("**历史会话（飞书、微信和定时任务）**\n")
 	for index, item := range page.Items {
 		if index > 0 {
 			elements = append(elements, map[string]any{"tag": "hr"})
@@ -36,6 +36,9 @@ func buildSessionsCard(
 		title := strings.TrimSpace(item.Title)
 		if title == "" {
 			title = "新对话"
+		}
+		if item.Source == sessioncatalog.SourceSchedule {
+			title = "【定时任务】" + title
 		}
 		isCurrent := item.ID == currentID
 		label := ""
@@ -61,7 +64,7 @@ func buildSessionsCard(
 		},
 		"header": map[string]any{
 			"title":    map[string]string{"tag": "plain_text", "content": "历史会话"},
-			"subtitle": map[string]string{"tag": "plain_text", "content": "选择会话或浏览更早记录"},
+			"subtitle": map[string]string{"tag": "plain_text", "content": "仅展示飞书、微信和定时任务会话"},
 			"template": "blue",
 		},
 		"body": map[string]any{"elements": elements},
