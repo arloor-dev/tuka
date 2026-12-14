@@ -7510,7 +7510,7 @@ impl TukaApp {
         }
         self.conversation_steps_mode = mode;
         self.activity_overrides.clear();
-        self.timeline_plan_cache.invalidate_disclosures();
+        self.timeline_plan_cache.invalidate_activity_rows();
         self.save_window_preferences(window, false);
         cx.notify();
     }
@@ -12159,7 +12159,7 @@ impl TukaApp {
                             is_tail_range,
                             this.conversation_steps_mode,
                         );
-                        this.timeline_plan_cache.invalidate_disclosures();
+                        this.timeline_plan_cache.invalidate_activity_rows();
                         cx.notify();
                     });
                 })

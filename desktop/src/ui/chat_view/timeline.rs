@@ -221,12 +221,35 @@ fn build_rows(
                 plan.last_user_idx,
                 running,
             );
-            let key = activity_group_key(&vm.session_id, segments[0], turn);
             let version = if tail { vm.revision() } else { 0 };
-            if is_activity_group_expanded(overrides, &key, tail, steps_mode) {
-                add(Part::Activity(ActivityPart::Header), None, version);
+            let expanded = if overrides.is_empty() {
+                tail && steps_mode.auto_expand_running()
+            } else {
+                let key = activity_group_key(&vm.session_id, segments[0], turn);
+                is_activity_group_expanded(overrides, &key, tail, steps_mode)
+            };
+            let header = if expanded {
+                ActivityPart::Header
+            } else {
+                ActivityPart::Collapsed
+            };
+            add(Part::Activity(header), None, version);
+            let mut has_todos = false;
+            for (turn_idx, tool_idx, tc) in activity_tools(&vm.turns, segments) {
+                if !expanded && activity_tool_visible_when_collapsed(tc) {
+                    // Keep even parallel calls independently virtualized. Completed cards
+                    // don't change height when new thinking deltas arrive at the tail.
+                    add(
+                        Part::Activity(ActivityPart::Interactive { turn_idx, tool_idx }),
+                        None,
+                        if tc.completed { 0 } else { version },
+                    );
+                }
+                has_todos = has_todos || TodoSnapshot::from_call(tc).is_some();
+            }
+            let mut has_details = false;
+            if expanded {
                 let mut start = 0;
-                let mut has_details = false;
                 for request in activity_request_slices(segments) {
                     let end = start + request.len();
                     if slice_has_visible_activity(&vm.turns, request) {
@@ -239,15 +262,12 @@ fn build_rows(
                     }
                     start = end;
                 }
-                if has_details
-                    && !ActivitySummary::from_segments(&vm.turns, segments, running)
-                        .todos
-                        .is_empty()
-                {
-                    add(Part::Activity(ActivityPart::Todos), None, version);
-                }
-            } else {
-                add(Part::Item, None, version);
+            } else if has_todos {
+                has_details = slice_has_visible_activity(&vm.turns, segments);
+            }
+            // A todo-only group renders its cards in place of the header.
+            if has_todos && has_details {
+                add(Part::Activity(ActivityPart::Todos), None, version);
             }
         } else if let TimelineItem::AssistantBody {
             is_last_text_in_turn,
@@ -476,6 +496,12 @@ impl TimelinePlanCache {
             state.remeasure_items(0..state.item_count());
         }
     }
+    // Activity expansion changes the row keys. update_rows splices only the
+    // affected range, preserving the measurements of unrelated disclosures.
+    pub fn invalidate_activity_rows(&mut self) {
+        self.rows.revision = None;
+    }
+
     pub fn invalidate_disclosures(&mut self) {
         self.rows.revision = None;
         if let Some(state) = &self.rows.state {
@@ -978,7 +1004,7 @@ mod tests {
             },
             &vm.turns[0],
         );
-        plan.invalidate_disclosures();
+        plan.invalidate_activity_rows();
         plan.update_rows(
             &vm,
             false,
@@ -995,7 +1021,7 @@ mod tests {
             plan.selection_text(&vm, 0..usize::MAX),
             "before\nread_file\nafter"
         );
-        plan.invalidate_disclosures();
+        plan.invalidate_activity_rows();
         sync(&mut plan, &vm);
         assert_eq!(state.item_count(), size);
     }
@@ -1069,6 +1095,103 @@ mod tests {
         assert!(plan.is_notice(1));
         sync(&mut plan, &vm);
         assert_eq!(state.item_count(), 1);
+    }
+
+    #[test]
+    fn collapsed_interactive_calls_have_independent_rows_and_stable_completed_heights() {
+        let mut vm = model(json!([
+            {"id":"a","author":"assistant","invocationId":"i","parts":[
+                {"type":"tool_call","name":"Read","callId":"file"},
+                {"type":"tool_call","name":"browser_agent","callId":"b"},
+                {"type":"tool_call","name":"computer_agent","callId":"bad"},
+                {"type":"tool_call","name":"ask_user","callId":"q"}
+            ]},
+            {"id":"r","invocationId":"i","parts":[
+                {"type":"tool_result","callId":"b","result":{"ok":true}},
+                {"type":"tool_result","callId":"bad","result":{"error":"failed"}}
+            ]},
+            {"id":"next","author":"assistant","invocationId":"i","parts":[
+                {"type":"tool_call","name":"computer_agent","callId":"c"}
+            ]}
+        ]));
+        let mut plan = TimelinePlanCache::default();
+        let update = |plan: &mut TimelinePlanCache, vm: &SessionViewModel, mode| {
+            plan.update_rows(vm, true, false, &Default::default(), mode, px(800.))
+        };
+        let state = update(&mut plan, &vm, ConversationStepsMode::Default);
+        let parts = |plan: &TimelinePlanCache| {
+            plan.rows
+                .rows
+                .iter()
+                .map(|r| r.key.part.clone())
+                .collect::<Vec<_>>()
+        };
+        let compact = vec![
+            Part::Activity(ActivityPart::Collapsed),
+            Part::Activity(ActivityPart::Interactive {
+                turn_idx: 0,
+                tool_idx: 1,
+            }),
+            Part::Activity(ActivityPart::Interactive {
+                turn_idx: 0,
+                tool_idx: 3,
+            }),
+            Part::Activity(ActivityPart::Interactive {
+                turn_idx: 1,
+                tool_idx: 0,
+            }),
+        ];
+        assert_eq!(parts(&plan), compact);
+        let completed = plan.rows.rows[1].key.clone();
+        let old_version = plan.rows.rows[1].version;
+        let pending_version = plan.rows.rows[3].version;
+        vm.apply_event(
+            &serde_json::from_value(json!({
+                "id":"delta","responseId":"stream","author":"assistant","partial":true,
+                "parts":[{"type":"thinking","text":"检查结果"}]
+            }))
+            .unwrap(),
+        );
+        update(&mut plan, &vm, ConversationStepsMode::Default);
+        assert_eq!(plan.rows.rows[1].key, completed);
+        assert_eq!(plan.rows.rows[1].version, old_version);
+        assert_ne!(plan.rows.rows[3].version, pending_version);
+        update(&mut plan, &vm, ConversationStepsMode::Verbose);
+        assert_eq!(
+            parts(&plan),
+            vec![
+                Part::Activity(ActivityPart::Header),
+                Part::Activity(ActivityPart::Request(0, 1)),
+                Part::Activity(ActivityPart::Request(1, 2)),
+                Part::Activity(ActivityPart::Request(2, 3)),
+            ]
+        );
+        update(&mut plan, &vm, ConversationStepsMode::Default);
+        assert_eq!(state.item_count(), compact.len());
+        assert_eq!(parts(&plan), compact);
+    }
+
+    #[test]
+    fn collapsed_todos_appear_once_after_interactive_tools_or_in_place_of_header() {
+        let mut vm = model(json!([{
+            "id":"t","author":"assistant","parts":[
+                {"type":"tool_call","name":"update_todos","callId":"t",
+                 "args":{"todos":[{"id":"1","content":"test","status":"pending"}]}},
+                {"type":"tool_result","callId":"t","result":{"work_id":"w","revision":1}}
+            ]
+        }]));
+        let mut plan = TimelinePlanCache::default();
+        let state = sync(&mut plan, &vm);
+        assert_eq!(state.item_count(), 1);
+        vm.apply_event(&serde_json::from_value(json!({
+            "id":"a","author":"assistant","parts":[{"type":"tool_call","name":"ask_user","callId":"q"}]
+        })).unwrap());
+        sync(&mut plan, &vm);
+        assert_eq!(state.item_count(), 3);
+        assert_eq!(
+            plan.rows.rows[2].key.part,
+            Part::Activity(ActivityPart::Todos)
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@ use crate::api::client::ApiClient;
 use crate::api::types::{CacheAnomalyView, UsageView};
 use crate::state::patch::{FileOp, PatchFile};
 use crate::state::session_vm::{
-    DisplayTurn, SessionViewModel, TodoSnapshot, ToolCallItem, TurnSegment, WorkCommand,
-    WorkDocument, todo_progress,
+    DisplayTurn, HostedToolStatusItem, SessionViewModel, TodoSnapshot, ToolCallItem, TurnSegment,
+    WorkCommand, WorkDocument, todo_progress,
 };
 use crate::ui::a11y::{a11y_heading, a11y_label, a11y_label_with, is_activation_key, named_id};
 use crate::ui::app_shell::{copy_button, work_panel::OnWorkAction};
@@ -192,7 +192,7 @@ pub fn format_short_url(raw: &str) -> String {
 
 /// Strips noisy PowerShell UTF-8 encoding boilerplate from collapsed shell command previews
 /// so users immediately see the actual command being executed.
-pub fn clean_shell_preview(cmd: &str) -> String {
+fn clean_shell_preview(cmd: &str) -> &str {
     let mut s = cmd.trim();
     loop {
         let before = s;
@@ -229,9 +229,9 @@ pub fn clean_shell_preview(cmd: &str) -> String {
         .unwrap_or(cmd.trim());
     let cleaned = first_line.trim();
     if cleaned.is_empty() {
-        cmd.lines().next().unwrap_or("").trim().to_string()
+        cmd.lines().next().unwrap_or("").trim()
     } else {
-        cleaned.to_string()
+        cleaned
     }
 }
 
@@ -283,7 +283,7 @@ fn completed_usage(turn: &DisplayTurn) -> Option<&UsageView> {
 
 fn activity_request_slices(
     segments: &[ActivitySegmentRef],
-) -> impl Iterator<Item = &[ActivitySegmentRef]> {
+) -> impl DoubleEndedIterator<Item = &[ActivitySegmentRef]> {
     // Deltas and their canonical response share a DisplayTurn. Tool results
     // update the originating calls instead of creating another DisplayTurn.
     segments.chunk_by(|a, b| a.turn_idx == b.turn_idx)
@@ -591,6 +591,21 @@ fn activity_tool_label(name: &str) -> &str {
     }
 }
 
+// Keep the original turn/tool indices even when a single request contains parallel calls.
+fn activity_tools<'a>(
+    turns: &'a [DisplayTurn],
+    segments: &'a [ActivitySegmentRef],
+) -> impl Iterator<Item = (usize, usize, &'a ToolCallItem)> {
+    segments.iter().flat_map(|seg| {
+        let turn = &turns[seg.turn_idx];
+        let indices = match &turn.segments[seg.seg_idx] {
+            TurnSegment::ToolCalls(range) => range.clone(),
+            _ => 0..0,
+        };
+        indices.map(move |idx| (seg.turn_idx, idx, &turn.tool_calls[idx]))
+    })
+}
+
 /// Keep interactive tools accessible while the activity log is collapsed.
 fn activity_tool_visible_when_collapsed(tc: &ToolCallItem) -> bool {
     matches!(
@@ -663,12 +678,16 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
             .map(|k| arg_str(tc, k))
             .find(|v| !v.is_empty())
             .unwrap_or("请在下方确认后继续");
-        prompt.lines().next().unwrap_or("").trim().chars().take(80).collect()
-    } else if matches!(tc.name.as_str(), "shell" | "bash" | "bash_session") {
-        clean_shell_preview(arg_str(tc, "command"))
+        prompt
             .lines()
             .next()
             .unwrap_or("")
+            .trim()
+            .chars()
+            .take(80)
+            .collect()
+    } else if matches!(tc.name.as_str(), "shell" | "bash" | "bash_session") {
+        clean_shell_preview(arg_str(tc, "command"))
             .chars()
             .take(96)
             .collect()
@@ -682,18 +701,20 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
                 format!("{filename} · {}", abbreviate_home(parent))
             }
         } else {
-            ["command", "path", "pattern", "name", "query", "url", "task", "goal"]
-                .into_iter()
-                .map(|k| arg_str(tc, k))
-                .find(|v| !v.is_empty())
-                .unwrap_or("")
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(96)
-                .collect()
+            [
+                "command", "path", "pattern", "name", "query", "url", "task", "goal",
+            ]
+            .into_iter()
+            .map(|k| arg_str(tc, k))
+            .find(|v| !v.is_empty())
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(96)
+            .collect()
         }
     };
     let icon = if is_err {
@@ -718,35 +739,147 @@ fn activity_live_tool_line(tc: &ToolCallItem, active: bool) -> ActivityLiveLine 
     }
 }
 
+// Resolve priority using borrowed candidates. Only the winning step needs a preview.
+#[derive(Clone, Copy, Debug)]
+enum ActivityStep<'a> {
+    Thinking(&'a str),
+    Tool(&'a ToolCallItem),
+    Hosted(&'a HostedToolStatusItem),
+}
+
+impl ActivityStep<'_> {
+    fn waiting_for_user(self) -> bool {
+        matches!(self, Self::Tool(tc) if tc.name == "ask_user")
+    }
+
+    fn title(self) -> String {
+        match self {
+            Self::Thinking(_) => "正在思考".into(),
+            Self::Hosted(ht) => format!("正在{}", activity_tool_label(&ht.name)),
+            Self::Tool(_) if self.waiting_for_user() => "等待你的回复".into(),
+            Self::Tool(tc) => {
+                let label = activity_tool_label(&tc.name);
+                let preview = if tc.name == "update_todos" {
+                    todo_tool_progress(tc)
+                } else {
+                    let target = ["command", "path", "pattern", "name", "query"]
+                        .into_iter()
+                        .map(|key| arg_str(tc, key))
+                        .find(|target| !target.is_empty())
+                        .unwrap_or("");
+                    clean_shell_preview(target).chars().take(72).collect()
+                };
+                if preview.is_empty() {
+                    format!("正在{label}")
+                } else {
+                    format!("正在{label} · {preview}")
+                }
+            }
+        }
+    }
+
+    fn live_line(self, active: bool) -> ActivityLiveLine {
+        match self {
+            Self::Tool(tc) => activity_live_tool_line(tc, active),
+            Self::Thinking(text) => ActivityLiveLine {
+                icon: IconName::Sparkles,
+                verb: if active {
+                    "正在思考"
+                } else {
+                    "思考完成"
+                }
+                .into(),
+                detail: format!("{} 字", text.chars().count()),
+                is_mono: false,
+                is_active: active,
+                is_error: false,
+            },
+            Self::Hosted(ht) => {
+                let label = activity_tool_label(&ht.name);
+                let is_error = matches!(ht.status.as_str(), "failed" | "error");
+                let (icon, verb) = if active {
+                    (IconName::Search, format!("正在{label}"))
+                } else if is_error {
+                    (IconName::CircleAlert, format!("{label}失败"))
+                } else {
+                    (IconName::CircleCheck, label.to_string())
+                };
+                ActivityLiveLine {
+                    icon,
+                    verb,
+                    detail: ht.name.clone(),
+                    is_mono: false,
+                    is_active: active,
+                    is_error,
+                }
+            }
+        }
+    }
+}
+
+fn latest_activity_usage(
+    turns: &[DisplayTurn],
+    segments: &[ActivitySegmentRef],
+) -> Option<ReplyUsage> {
+    activity_request_slices(segments)
+        .rev()
+        .find_map(|slice| activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request))
+}
+
 #[derive(Debug, Default)]
 struct ActivitySummary<'a> {
     todos: Vec<TodoSnapshot<'a>>,
-    counts: Vec<(String, usize)>,
+    counts: Vec<(&'a str, usize)>,
+    request_count: usize,
     stopped: usize,
-    active: Option<String>,
-    live_line: Option<ActivityLiveLine>,
-    latest_usage: Option<ReplyUsage>,
+    active: Option<ActivityStep<'a>>,
+    last_done: Option<ActivityStep<'a>>,
 }
 
 impl<'a> ActivitySummary<'a> {
+    fn record_todo(&mut self, snapshot: TodoSnapshot<'a>) {
+        if let Some(previous) = self
+            .todos
+            .iter_mut()
+            .find(|t| t.work_id == snapshot.work_id)
+        {
+            *previous = snapshot;
+        } else {
+            self.todos.push(snapshot);
+        }
+    }
+
+    fn count(&mut self, label: &'a str) {
+        if let Some((_, count)) = self.counts.iter_mut().find(|(name, _)| *name == label) {
+            *count += 1;
+        } else {
+            self.counts.push((label, 1));
+        }
+    }
+
+    fn record_step(&mut self, step: ActivityStep<'a>, active: bool) {
+        if !active {
+            self.last_done = Some(step);
+        } else if step.waiting_for_user()
+            || !self.active.is_some_and(ActivityStep::waiting_for_user)
+        {
+            self.active = Some(step);
+        }
+    }
+
+    fn live_line(&self) -> Option<ActivityLiveLine> {
+        self.active
+            .or(self.last_done)
+            .map(|step| step.live_line(self.active.is_some()))
+    }
+
     fn from_segments(
         turns: &'a [DisplayTurn],
         segments: &[ActivitySegmentRef],
         running: bool,
     ) -> Self {
         let mut summary = Self::default();
-        let mut active_line: Option<ActivityLiveLine> = None;
-        let mut last_done_line: Option<ActivityLiveLine> = None;
-        let mut waiting_for_user = false;
-
-        for slice in activity_request_slices(segments) {
-            if let Some(usage) =
-                activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
-            {
-                summary.latest_usage = Some(usage);
-            }
-        }
-
+        let mut last_visible_turn = None;
         for &seg_ref in segments {
             let turn = &turns[seg_ref.turn_idx];
             let Some(seg) = turn.segments.get(seg_ref.seg_idx) else {
@@ -754,137 +887,39 @@ impl<'a> ActivitySummary<'a> {
             };
             match seg {
                 TurnSegment::Thinking(doc) => {
-                    let text = doc.raw_text().trim();
-                    if !text.is_empty() {
-                        let char_count = doc.raw_text().chars().count();
-                        if running
-                            && turn.partial
-                            && seg_ref.seg_idx + 1 == turn.segments.len()
-                            && !waiting_for_user
-                        {
-                            summary.active = Some("正在思考".into());
-                            active_line = Some(ActivityLiveLine {
-                                icon: IconName::Sparkles,
-                                verb: "正在思考".into(),
-                                detail: if char_count > 0 {
-                                    format!("{char_count} 字")
-                                } else {
-                                    "分析中…".into()
-                                },
-                                is_mono: false,
-                                is_active: true,
-                                is_error: false,
-                            });
-                        } else {
-                            last_done_line = Some(ActivityLiveLine {
-                                icon: IconName::Sparkles,
-                                verb: "思考完成".into(),
-                                detail: format!("{char_count} 字"),
-                                is_mono: false,
-                                is_active: false,
-                                is_error: false,
-                            });
-                        }
+                    // timeline_items already filtered empty thinking segments.
+                    if running {
+                        summary.record_step(
+                            ActivityStep::Thinking(doc.raw_text()),
+                            turn.partial && seg_ref.seg_idx + 1 == turn.segments.len(),
+                        );
                     }
                 }
                 TurnSegment::ToolCalls(range) => {
+                    let mut visible = false;
                     for tc in &turn.tool_calls[range.clone()] {
                         if let Some(snapshot) = TodoSnapshot::from_call(tc) {
-                            if let Some(previous) = summary
-                                .todos
-                                .iter_mut()
-                                .find(|previous| previous.work_id == snapshot.work_id)
-                            {
-                                *previous = snapshot;
-                            } else {
-                                summary.todos.push(snapshot);
-                            }
+                            summary.record_todo(snapshot);
                             continue;
                         }
-                        let label = activity_tool_label(&tc.name);
-                        if let Some((_, count)) =
-                            summary.counts.iter_mut().find(|(name, _)| name == label)
-                        {
-                            *count += 1;
-                        } else {
-                            summary.counts.push((label.into(), 1));
-                        }
+                        visible = true;
+                        summary.count(activity_tool_label(&tc.name));
                         summary.stopped +=
                             usize::from(tc.is_interrupted_result() || (!tc.completed && !running));
-                        if !tc.completed && running {
-                            if tc.name == "ask_user" {
-                                waiting_for_user = true;
-                                summary.active = Some("等待你的回复".into());
-                                active_line = Some(activity_live_tool_line(tc, true));
-                            } else if !waiting_for_user {
-                                let target = ["command", "path", "pattern", "name", "query"]
-                                    .into_iter()
-                                    .map(|key| arg_str(tc, key))
-                                    .find(|target| !target.is_empty())
-                                    .unwrap_or("");
-                                let preview: String = clean_shell_preview(target)
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("")
-                                    .chars()
-                                    .take(72)
-                                    .collect();
-                                let preview = if tc.name == "update_todos" {
-                                    todo_tool_progress(tc)
-                                } else {
-                                    preview
-                                };
-                                summary.active = Some(if preview.is_empty() {
-                                    format!("正在{label}")
-                                } else {
-                                    format!("正在{label} · {preview}")
-                                });
-                                active_line = Some(activity_live_tool_line(tc, true));
-                            }
-                        } else {
-                            last_done_line = Some(activity_live_tool_line(tc, false));
+                        if running {
+                            summary.record_step(ActivityStep::Tool(tc), !tc.completed);
                         }
+                    }
+                    if !visible {
+                        continue;
                     }
                 }
                 TurnSegment::HostedTools(range) => {
                     for ht in &turn.hosted_tools[range.clone()] {
-                        let label = activity_tool_label(&ht.name);
-                        if let Some((_, count)) =
-                            summary.counts.iter_mut().find(|(name, _)| name == label)
-                        {
-                            *count += 1;
-                        } else {
-                            summary.counts.push((label.into(), 1));
-                        }
+                        summary.count(activity_tool_label(&ht.name));
                         let pending = matches!(ht.status.as_str(), "searching" | "in_progress");
-                        if pending && running && !waiting_for_user {
-                            summary.active = Some(format!("正在{label}"));
-                            active_line = Some(ActivityLiveLine {
-                                icon: IconName::Search,
-                                verb: format!("正在{label}"),
-                                detail: ht.name.clone(),
-                                is_mono: false,
-                                is_active: true,
-                                is_error: false,
-                            });
-                        } else {
-                            let is_err = matches!(ht.status.as_str(), "failed" | "error");
-                            last_done_line = Some(ActivityLiveLine {
-                                icon: if is_err {
-                                    IconName::CircleAlert
-                                } else {
-                                    IconName::CircleCheck
-                                },
-                                verb: if is_err {
-                                    format!("{label}失败")
-                                } else {
-                                    label.to_string()
-                                },
-                                detail: ht.name.clone(),
-                                is_mono: false,
-                                is_active: false,
-                                is_error: is_err,
-                            });
+                        if running {
+                            summary.record_step(ActivityStep::Hosted(ht), pending);
                         }
                         summary.stopped += usize::from(
                             matches!(ht.status.as_str(), "cancelled" | "interrupted")
@@ -892,23 +927,26 @@ impl<'a> ActivitySummary<'a> {
                         );
                     }
                 }
-                TurnSegment::Text(_) => {}
+                TurnSegment::Text(_) => continue,
+            }
+            if last_visible_turn.replace(seg_ref.turn_idx) != Some(seg_ref.turn_idx) {
+                summary.request_count += 1;
             }
         }
-        summary.live_line = active_line.or(last_done_line);
         summary
     }
 
-    fn description(&self, request_count: usize) -> String {
-        let mut parts = vec![format!("{request_count} 次模型调用")];
-        parts.extend(self.counts.iter().map(|(name, count)| {
+    fn description(&self) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!("{} 次模型调用", self.request_count);
+        for &(name, count) in &self.counts {
             if name == "执行命令" {
-                format!("{count} 条命令")
+                write!(text, " · {count} 条命令").unwrap();
             } else {
-                format!("{name} {count} 次")
+                write!(text, " · {name} {count} 次").unwrap();
             }
-        }));
-        parts.join(" · ")
+        }
+        text
     }
 }
 
@@ -1316,7 +1354,12 @@ fn render_items(
                     callbacks,
                     cx,
                 );
-                if show_header && matches!(activity_part, ActivityPart::Whole | ActivityPart::Header) {
+                if show_header
+                    && matches!(
+                        activity_part,
+                        ActivityPart::Whole | ActivityPart::Header | ActivityPart::Collapsed
+                    )
+                {
                     let first_idx = segments[0].turn_idx;
                     let header_id = format!("turn:{first_idx}:{}:heading", vm.turns[first_idx].key);
                     list = list.child(
@@ -1350,7 +1393,6 @@ fn render_items(
                         group = group.child(render_turn_activity(
                             seg_ref,
                             turn,
-                            true,
                             in_tail_assistant_turn,
                             workspace_root,
                             api,
@@ -2692,6 +2734,8 @@ fn render_turn(
 enum ActivityPart {
     Whole,
     Header,
+    Collapsed,
+    Interactive { turn_idx: usize, tool_idx: usize },
     Request(usize, usize),
     Todos,
 }
@@ -2718,11 +2762,9 @@ fn render_activity_group(
     let first_ref = segments[0];
     let first_idx = first_ref.turn_idx;
     let key = activity_group_key(session_id, first_ref, &turns[first_idx]);
-    let expanded =
-        is_activity_group_expanded(activity_overrides, &key, is_tail_range, callbacks.steps_mode);
     let is_dark = theme.mode.is_dark();
-    let render_details = |visible_slices: Vec<&[ActivitySegmentRef]>| {
-        let mut details = v_flex()
+    let details = || {
+        v_flex()
             .id(named_id(format!("{key}:details")))
             .min_w_0()
             .gap_1p5()
@@ -2731,73 +2773,79 @@ fn render_activity_group(
             .pt_1()
             .pb_0p5()
             .border_l_1()
-            .border_color(theme.border.opacity(0.55));
-        let mut has_details = false;
-        for (slice_idx, slice) in visible_slices.into_iter().enumerate() {
+            .border_color(theme.border.opacity(0.55))
+    };
+    let interactive_card = |turn_idx: usize, tool_idx: usize| {
+        render_activity_tool(
+            &turns[turn_idx],
+            turn_idx,
+            tool_idx,
+            running,
+            expanded_tools,
+            callbacks,
+            cx,
+        )
+    };
+    if let ActivityPart::Interactive { turn_idx, tool_idx } = part {
+        return details()
+            .child(interactive_card(turn_idx, tool_idx))
+            .into_any_element();
+    }
+    let render_requests = |segments: &[ActivitySegmentRef]| {
+        let mut details = details();
+        for (slice_idx, slice) in activity_request_slices(segments)
+            .filter(|slice| slice_has_visible_activity(turns, slice))
+            .enumerate()
+        {
             let first = slice[0];
             let turn = &turns[first.turn_idx];
             let mut request = v_flex().w_full().min_w_0().gap_0p5();
-            if expanded {
-                if slice_idx > 0 || matches!(part, ActivityPart::Request(start, _) if start > 0) {
-                    request = request
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(theme.border.opacity(0.45));
-                }
-                let id = turn.segment_element_id(first.turn_idx, first.seg_idx);
-                let number = request_numbers[first.turn_idx];
-                let (aria_label, label) =
-                    activity_request_label(number, continuation_starts.contains(&first));
-                let mut step_header = h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_x_2()
-                    .gap_y_1()
-                    .px_1()
-                    .pb_0p5()
-                    .child(
-                        a11y_label_with(named_id(format!("{id}:request")), aria_label, label)
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .py_px()
-                            .rounded(px(5.))
-                            .bg(crate::ui::theme::subtle_pill_bg(is_dark))
-                            .text_size(rems(12. / typography::REM_BASE_PX))
-                            .font_medium()
-                            .text_color(theme.muted_foreground),
-                    );
-                if let Some(usage) =
-                    activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
-                {
-                    let last = slice.last().unwrap();
-                    let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
-                    step_header = step_header.child(div().min_w_0().ml_auto().child(
-                        render_request_usage(&usage_id, &usage, (number > 0).then_some(number), cx),
-                    ));
-                }
-                request = request.child(step_header);
+            if slice_idx > 0 || matches!(part, ActivityPart::Request(start, _) if start > 0) {
+                request = request
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.45));
             }
-            let mut show_request = expanded;
-            for &seg_ref in slice {
-                if !segment_has_visible_activity(turn, seg_ref) {
-                    continue;
-                }
-                let visible_when_collapsed = matches!(
-                    turn.segments.get(seg_ref.seg_idx),
-                    Some(TurnSegment::ToolCalls(range))
-                        if turn.tool_calls[range.clone()]
-                            .iter()
-                            .any(activity_tool_visible_when_collapsed)
+            let id = turn.segment_element_id(first.turn_idx, first.seg_idx);
+            let number = request_numbers[first.turn_idx];
+            let (aria_label, label) =
+                activity_request_label(number, continuation_starts.contains(&first));
+            let mut step_header = h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_x_2()
+                .gap_y_1()
+                .px_1()
+                .pb_0p5()
+                .child(
+                    a11y_label_with(named_id(format!("{id}:request")), aria_label, label)
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_px()
+                        .rounded(px(5.))
+                        .bg(crate::ui::theme::subtle_pill_bg(is_dark))
+                        .text_size(rems(12. / typography::REM_BASE_PX))
+                        .font_medium()
+                        .text_color(theme.muted_foreground),
                 );
-                if expanded || visible_when_collapsed {
-                    show_request = true;
+            if let Some(usage) =
+                activity_slice_usage(turns, slice).and_then(ReplyUsage::for_request)
+            {
+                let last = slice.last().unwrap();
+                let usage_id = turn.segment_element_id(last.turn_idx, last.seg_idx);
+                step_header = step_header.child(div().min_w_0().ml_auto().child(
+                    render_request_usage(&usage_id, &usage, (number > 0).then_some(number), cx),
+                ));
+            }
+            request = request.child(step_header);
+            for &seg_ref in slice {
+                if segment_has_visible_activity(turn, seg_ref) {
                     request = request.child(render_turn_activity(
                         seg_ref,
                         turn,
-                        expanded,
                         running,
                         workspace_root,
                         api,
@@ -2808,21 +2856,24 @@ fn render_activity_group(
                     ));
                 }
             }
-            if show_request {
-                has_details = true;
-                details = details.child(request);
-            }
+            details = details.child(request);
         }
-        has_details.then(|| details.into_any_element())
+        details.into_any_element()
     };
     if let ActivityPart::Request(start, end) = part {
-        return render_details(vec![&segments[start..end]])
-            .unwrap_or_else(|| div().into_any_element());
+        return render_requests(&segments[start..end]);
     }
-    let summary = ActivitySummary::from_segments(turns, segments, running);
-    let visible_slices: Vec<_> = activity_request_slices(segments)
-        .filter(|slice| slice_has_visible_activity(turns, slice))
-        .collect();
+    let summary = if part == ActivityPart::Todos {
+        let mut summary = ActivitySummary::default();
+        for (_, _, tc) in activity_tools(turns, segments) {
+            if let Some(snapshot) = TodoSnapshot::from_call(tc) {
+                summary.record_todo(snapshot);
+            }
+        }
+        summary
+    } else {
+        ActivitySummary::from_segments(turns, segments, running)
+    };
     let mut group = v_flex()
         .id(named_id(key.clone()))
         .w_full()
@@ -2841,11 +2892,21 @@ fn render_activity_group(
             cx,
         )
     });
-    if part == ActivityPart::Todos || (visible_slices.is_empty() && !summary.todos.is_empty()) {
+    if part == ActivityPart::Todos || summary.request_count == 0 {
         return group.children(todo_cards).into_any_element();
     }
-    let description = summary.description(visible_slices.len());
-    let title = summary.active.as_deref().unwrap_or(if is_tail_range {
+    let expanded = match part {
+        ActivityPart::Whole => is_activity_group_expanded(
+            activity_overrides,
+            &key,
+            is_tail_range,
+            callbacks.steps_mode,
+        ),
+        _ => part == ActivityPart::Header,
+    };
+    let description = summary.description();
+    let active_title = summary.active.map(ActivityStep::title);
+    let title = active_title.as_deref().unwrap_or(if is_tail_range {
         "正在处理"
     } else {
         "执行过程"
@@ -2855,7 +2916,6 @@ fn render_activity_group(
     let key_toggle = toggle.clone();
     let keyboard_key = key.clone();
     let ring = theme.ring;
-    let is_dark = theme.mode.is_dark();
     let card_border = crate::ui::theme::subtle_card_border(is_dark);
     let hover_border = crate::ui::theme::focused_card_border(is_dark);
     let a11y_toggle_id = if first_ref.seg_idx == 0 {
@@ -2875,15 +2935,17 @@ fn render_activity_group(
     };
 
     let render_latest_usage_chip = |usage: &ReplyUsage| -> AnyElement {
-        let display = UsageInlineDisplay::from_usage(usage, false, None);
         let mut chip = h_flex()
             .flex_shrink_0()
             .items_center()
             .gap_1()
             .text_size(typography::META)
             .text_color(quiet)
-            .child(display.input);
-        if let Some((badge_text, highlight_success)) = display.cache_hit_badge {
+            .child(format!(
+                "↑ {}",
+                format_compact_tokens(usage.reported.input_tokens)
+            ));
+        if let Some((badge_text, highlight_success)) = usage.cache_hit_badge() {
             chip = chip.child(
                 div()
                     .px_1p5()
@@ -2904,7 +2966,7 @@ fn render_activity_group(
                     .child(badge_text),
             );
         }
-        if let Some((badge_text, _)) = display.cache_anomaly_badge {
+        if let Some(badge_text) = cache_anomaly_badge_text(&usage.reported.cache_anomalies) {
             chip = chip.child(
                 div()
                     .px_1p5()
@@ -2921,7 +2983,7 @@ fn render_activity_group(
     };
 
     let header: AnyElement = if compact_live_bar {
-        let top_title = if summary.active.as_deref() == Some("等待你的回复") {
+        let top_title = if summary.active.is_some_and(ActivityStep::waiting_for_user) {
             "等待你的回复"
         } else {
             "执行中"
@@ -2967,8 +3029,8 @@ fn render_activity_group(
         } else {
             top_row = top_row.child(div().flex_1().min_w_0());
         }
-        if let Some(usage) = summary.latest_usage.as_ref() {
-            top_row = top_row.child(render_latest_usage_chip(usage));
+        if let Some(usage) = latest_activity_usage(turns, segments) {
+            top_row = top_row.child(render_latest_usage_chip(&usage));
         }
         if summary.stopped > 0 {
             top_row = top_row.child(
@@ -2994,7 +3056,7 @@ fn render_activity_group(
             .pl(px(20.))
             .items_center()
             .gap_1p5();
-        if let Some(line) = summary.live_line.as_ref() {
+        if let Some(line) = summary.live_line() {
             let icon_color = if line.is_error {
                 theme.danger
             } else if line.is_active {
@@ -3021,7 +3083,7 @@ fn render_activity_group(
                         .text_xs()
                         .font_medium()
                         .text_color(verb_color)
-                        .child(line.verb.clone()),
+                        .child(line.verb),
                 );
             if !line.detail.is_empty() {
                 let mut detail_el = div()
@@ -3037,7 +3099,7 @@ fn render_activity_group(
                 if line.is_mono {
                     detail_el = detail_el.font_family(theme.mono_font_family.clone());
                 }
-                bottom_row = bottom_row.child(detail_el.child(line.detail.clone()));
+                bottom_row = bottom_row.child(detail_el.child(line.detail));
             }
         } else {
             bottom_row = bottom_row.child(
@@ -3183,12 +3245,20 @@ fn render_activity_group(
         header.into_any_element()
     };
     group = group.child(header);
-    if part == ActivityPart::Header {
+    if part != ActivityPart::Whole {
         return group.into_any_element();
     }
-    if part == ActivityPart::Whole {
-        if let Some(details) = render_details(visible_slices) {
-            group = group.child(details);
+    // Only the legacy renderer mounts the entire group. Do not build empty request
+    // elements for ordinary tools when the group is collapsed.
+    if expanded {
+        group = group.child(render_requests(segments));
+    } else {
+        let mut cards = activity_tools(turns, segments)
+            .filter(|(_, _, tc)| activity_tool_visible_when_collapsed(tc))
+            .map(|(turn_idx, tool_idx, _)| interactive_card(turn_idx, tool_idx))
+            .peekable();
+        if cards.peek().is_some() {
+            group = group.child(details().children(cards));
         }
     }
     group.children(todo_cards).into_any_element()
@@ -3202,11 +3272,33 @@ fn timeline_tool_key(tc: &ToolCallItem, turn_idx: usize, idx: usize) -> String {
     }
 }
 
+fn render_activity_tool(
+    turn: &DisplayTurn,
+    turn_idx: usize,
+    idx: usize,
+    running: bool,
+    expanded_tools: &HashSet<String>,
+    callbacks: &ChatTimelineCallbacks,
+    cx: &App,
+) -> AnyElement {
+    let tc = &turn.tool_calls[idx];
+    let key = timeline_tool_key(tc, turn_idx, idx);
+    let a11y_key = format!("turn:{turn_idx}:{}:tool:{idx}", turn.key);
+    render_semantic_tool_card(
+        &key,
+        &a11y_key,
+        tc,
+        expanded_tools.contains(&key),
+        running,
+        callbacks,
+        cx,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_turn_activity(
     seg_ref: ActivitySegmentRef,
     turn: &DisplayTurn,
-    expanded: bool,
     running: bool,
     workspace_root: &str,
     api: &ApiClient,
@@ -3228,7 +3320,7 @@ fn render_turn_activity(
     match seg {
         // 1. Hosted tool status pills (web_search / x_search / code_interpreter)
         TurnSegment::HostedTools(range) => {
-            if expanded && !range.is_empty() {
+            if !range.is_empty() {
                 let mut pills = h_flex()
                     .id(named_id(format!("{seg_id}:hosted-tools")))
                     .role(Role::Group)
@@ -3275,7 +3367,7 @@ fn render_turn_activity(
 
         // 2. Collapsible Thinking panel
         TurnSegment::Thinking(doc) => {
-            if expanded && !doc.raw_text().trim().is_empty() {
+            if !doc.raw_text().trim().is_empty() {
                 let think_key = turn.segment_thinking_key(turn_idx, seg_idx);
                 let is_open = expanded_thinking.contains(&think_key);
                 let toggle_key = think_key.clone();
@@ -3388,19 +3480,18 @@ fn render_turn_activity(
         TurnSegment::ToolCalls(range) => {
             if !range.is_empty() {
                 let mut tools_stack = v_flex().w_full().min_w_0().gap_0p5();
-                for (offset, tc) in turn.tool_calls[range.clone()].iter().enumerate() {
-                    let idx = range.start + offset;
-                    if TodoSnapshot::from_call(tc).is_some()
-                        || (!expanded && !activity_tool_visible_when_collapsed(tc))
-                    {
-                        continue;
+                for idx in range.clone() {
+                    if TodoSnapshot::from_call(&turn.tool_calls[idx]).is_none() {
+                        tools_stack = tools_stack.child(render_activity_tool(
+                            turn,
+                            turn_idx,
+                            idx,
+                            running,
+                            expanded_tools,
+                            callbacks,
+                            cx,
+                        ));
                     }
-                    let tool_key = timeline_tool_key(tc, turn_idx, idx);
-                    let a11y_key = format!("{turn_id}:tool:{idx}");
-                    let is_open = expanded_tools.contains(&tool_key);
-                    tools_stack = tools_stack.child(render_semantic_tool_card(
-                        &tool_key, &a11y_key, tc, is_open, running, callbacks, cx,
-                    ));
                 }
                 card = card.child(tools_stack);
             }
@@ -4106,8 +4197,8 @@ fn render_semantic_tool_card(
             .map(|k| arg_str(tc, k))
             .find(|v| !v.is_empty())
             .unwrap_or("");
-        let target = if tc.name == "update_todos" {
-            todo_tool_progress(tc)
+        let target: std::borrow::Cow<'_, str> = if tc.name == "update_todos" {
+            todo_tool_progress(tc).into()
         } else if tc.name == "read_artifact" {
             if arg_str(tc, "type").trim() == "walkthrough" {
                 "完工说明".into()
@@ -4115,16 +4206,16 @@ fn render_semantic_tool_card(
                 "实施方案".into()
             }
         } else if matches!(tc.name.as_str(), "shell" | "bash" | "bash_session") {
-            clean_shell_preview(raw_target)
+            clean_shell_preview(raw_target).into()
         } else if !arg_str(tc, "path").is_empty() && raw_target == arg_str(tc, "path") {
             let (filename, parent) = split_filename_dir(raw_target);
             if parent.is_empty() {
-                filename.to_string()
+                filename.into()
             } else {
-                format!("{filename} · {}", abbreviate_home(parent))
+                format!("{filename} · {}", abbreviate_home(parent)).into()
             }
         } else {
-            raw_target.lines().next().unwrap_or("").trim().to_string()
+            raw_target.lines().next().unwrap_or("").trim().into()
         };
         let preview: String = target.chars().take(96).collect();
         let done = tc.completed || !running;
@@ -6093,7 +6184,7 @@ mod tests {
         assert_eq!(todo_progress(head.todos[0].items), (1, 1));
         let tail = ActivitySummary::from_segments(&vm.turns, after, false);
         assert_eq!(todo_progress(tail.todos[0].items), (1, 1));
-        assert_eq!(tail.counts, [("更新任务清单".to_owned(), 1)]); // failed call remains visible
+        assert_eq!(tail.counts, [("更新任务清单", 1)]); // failed call remains visible
         assert!(vm.work_artifacts().todos.is_some());
         assert!(
             !TodoSnapshot::from_call(&vm.turns[0].tool_calls[1])
@@ -6210,11 +6301,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(visible_slices, [0, 4]);
         let summary = ActivitySummary::from_segments(&vm.turns, segments, false);
-        assert!(
-            summary
-                .description(visible_slices.len())
-                .starts_with("2 次模型调用")
-        );
+        assert!(summary.description().starts_with("2 次模型调用"));
 
         let mut first = todos("old-a1", "pending");
         first["parts"][1]["result"] = json!({"work_id":"a","revision":1});
@@ -6650,7 +6737,7 @@ mod tests {
         assert_eq!(timeline_assistant_headers(&items), vec![false, true, false]);
         let summary = ActivitySummary::from_segments(&vm.turns, &expected_segments, false);
         assert_eq!(
-            summary.description(activity_request_slices(&expected_segments).count()),
+            summary.description(),
             "10 次模型调用 · 查看图片 6 次 · 4 条命令"
         );
         assert_eq!(summary.stopped, 0);
@@ -6726,10 +6813,7 @@ mod tests {
         );
         let segments = [seg(1, 2), seg(2, 0)];
         let summary = ActivitySummary::from_segments(&vm.turns, &segments, false);
-        assert_eq!(
-            summary.description(activity_request_slices(&segments).count()),
-            "2 次模型调用 · 询问用户 1 次"
-        );
+        assert_eq!(summary.description(), "2 次模型调用 · 询问用户 1 次");
     }
 
     #[test]
@@ -6763,10 +6847,7 @@ mod tests {
         );
         let segments = [seg(1, 2), seg(1, 3)];
         let summary = ActivitySummary::from_segments(&vm.turns, &segments, false);
-        assert_eq!(
-            summary.description(activity_request_slices(&segments).count()),
-            "1 次模型调用 · 询问用户 1 次"
-        );
+        assert_eq!(summary.description(), "1 次模型调用 · 询问用户 1 次");
         assert!(activity_slice_usage(&vm.turns, &[seg(1, 0)]).is_none());
         assert!(activity_slice_usage(&vm.turns, &segments).is_none());
     }
@@ -6889,10 +6970,7 @@ mod tests {
         ];
         assert_eq!(timeline_items(&vm.turns, true), running_items);
         let summary = ActivitySummary::from_segments(&vm.turns, &segments, true);
-        assert_eq!(
-            summary.description(activity_request_slices(&segments).count()),
-            "5 次模型调用 · 5 条命令"
-        );
+        assert_eq!(summary.description(), "5 次模型调用 · 5 条命令");
         assert_eq!(summary.stopped, 0);
         assert!(activity_slice_usage(&vm.turns, &[seg(1, 0)]).is_none());
         let card_totals = |turns: &[DisplayTurn]| {
@@ -7026,7 +7104,11 @@ mod tests {
         assert!(tool_result_has_error(&calls[6]));
         let active = ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], true);
         assert_eq!(active.stopped, 1);
-        assert_eq!(active.active.as_deref(), Some("等待你的回复"));
+        assert_eq!(active.live_line().unwrap().verb, "等待确认");
+        assert_eq!(
+            active.active.map(ActivityStep::title).as_deref(),
+            Some("等待你的回复")
+        );
         let stopped = ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], false);
         assert_eq!(stopped.stopped, 4);
         assert!(stopped.active.is_none());
@@ -7046,6 +7128,7 @@ mod tests {
         assert_eq!(
             ActivitySummary::from_segments(&vm.turns, &[seg(0, 0)], true)
                 .active
+                .map(ActivityStep::title)
                 .as_deref(),
             Some("正在思考")
         );
@@ -7068,6 +7151,7 @@ mod tests {
         assert_eq!(
             ActivitySummary::from_segments(&vm.turns, &[seg(0, 0), seg(0, 1)], true)
                 .active
+                .map(ActivityStep::title)
                 .as_deref(),
             Some("正在查看图片")
         );
@@ -7281,6 +7365,36 @@ mod tests {
     }
 
     #[test]
+    fn live_summary_uses_latest_complete_usage_and_only_the_selected_thinking_text() {
+        let vm = replay(serde_json::json!([
+            {"id":"a","author":"assistant","parts":[
+                {"type":"tool_call","callId":"x","name":"Read"},
+                {"type":"tool_result","callId":"x","result":{"ok":true}}
+            ],"usage":{"totalTokens":10}},
+            {"id":"b","author":"assistant","parts":[
+                {"type":"hosted_tool_status","name":"web_search","callId":"web","status":"completed"}
+            ],"usage":{"totalTokens":42}},
+            {"id":"c","author":"assistant","responseId":"c","partial":true,
+             "parts":[{"type":"thinking","text":"推理中"}],"usage":{"totalTokens":99}}
+        ]));
+        let segments = [seg(0, 0), seg(1, 0), seg(2, 0)];
+        let summary = ActivitySummary::from_segments(&vm.turns, &segments, true);
+        assert_eq!(summary.request_count, 3);
+        let live = summary.live_line().unwrap();
+        assert_eq!(live.detail, "3 字");
+        assert!(live.is_active);
+        assert_eq!(
+            latest_activity_usage(&vm.turns, &segments)
+                .unwrap()
+                .reported
+                .total_tokens,
+            42
+        );
+        let history = ActivitySummary::from_segments(&vm.turns, &segments, false);
+        assert!(history.live_line().is_none());
+    }
+
+    #[test]
     fn activity_summary_tracks_live_line_fallback_and_latest_usage() {
         use serde_json::json;
         let vm = replay(json!([
@@ -7306,14 +7420,13 @@ mod tests {
         // Even between tool completion and the next model call, live_line falls back to
         // the latest completed action so the 2-line bar never collapses or jumps.
         let summary = ActivitySummary::from_segments(&vm.turns, &segments, true);
-        let live = summary.live_line.expect("fallback live line");
+        let live = summary.live_line().expect("fallback live line");
         assert!(!live.is_active);
         assert!(!live.is_error);
         assert_eq!(live.verb, "执行");
         assert_eq!(live.detail, "git status --short");
         assert_eq!(
-            summary
-                .latest_usage
+            latest_activity_usage(&vm.turns, &segments)
                 .as_ref()
                 .map(|u| u.reported.input_tokens),
             Some(89100)
@@ -7358,7 +7471,7 @@ mod tests {
         let segments = [seg(1, 0), seg(1, 1), seg(2, 1)];
         let summary = ActivitySummary::from_segments(&vm.turns, &segments, false);
         assert_eq!(
-            summary.description(activity_request_slices(&segments).count()),
+            summary.description(),
             "2 次模型调用 · web_fetch 3 次 · 搜索网页 1 次"
         );
     }
