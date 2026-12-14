@@ -457,6 +457,14 @@ export const DRAFT_KEY_PREFIX = "draft:";
 export interface ConversationView {
   canCompact?: boolean;
   compactPending?: boolean;
+  chatModel?: AgentChatModel | null;
+  chatModelResetPending?: boolean;
+  rejectedComposer?: {
+    text: string;
+    mode?: "plan";
+    images: PendingImage[];
+    files: PendingFile[];
+  } | null;
   events: AgentEvent[];
   etag?: string | null;
   imageDimensions?: ImageDimensionsMap;
@@ -517,6 +525,8 @@ export function makeDraftKey(): string {
 
 export function emptyConversationView(): ConversationView {
   return {
+    chatModel: null,
+    chatModelResetPending: false,
     events: [],
     etag: null,
     running: false,

@@ -653,18 +653,59 @@ func (s *Store) SetModelChoice(ctx context.Context, source string, choice ModelC
 	return s.writeModelChoicesLocked(ctx, choices)
 }
 
-func (s *Store) deleteModelChoicesLocked(ctx context.Context, sources ...string) {
+func (s *Store) updateLegacyModelOverridesLocked(ctx context.Context, req UpdateRequest) (bool, error) {
 	choices := s.readModelChoicesLocked(ctx)
 	changed := false
-	for _, source := range sources {
-		if _, ok := choices[source]; ok {
-			delete(choices, source)
+	patch := func(source string, modelField *string, levelField *model.ThinkingLevel) {
+		if modelField == nil && levelField == nil {
+			return
+		}
+		choice, ok := choices[source]
+		if !ok {
+			return
+		}
+		if modelField != nil && source != "deepseek" {
+			nextModel := strings.TrimSpace(*modelField)
+			if choice.Model != nextModel {
+				choice.Model = nextModel
+				if levelField == nil {
+					choice.ThinkingLevel = ""
+				}
+				changed = true
+			}
+		}
+		if levelField != nil && choice.ThinkingLevel != *levelField {
+			choice.ThinkingLevel = *levelField
 			changed = true
 		}
+		if strings.TrimSpace(choice.Model) == "" && choice.ThinkingLevel == "" {
+			delete(choices, source)
+		} else {
+			choices[source] = choice
+		}
+	}
+	if p := req.DeepSeek; p != nil {
+		patch("deepseek", nil, p.ThinkingLevel)
+	}
+	if p := req.OpenAI; p != nil {
+		patch("openai", p.Model, p.ThinkingLevel)
+		patch("openaiOAuth", p.OAuthModel, p.OAuthThinkingLevel)
+	}
+	if p := req.Grok; p != nil {
+		patch("grok", p.Model, p.ThinkingLevel)
+	}
+	if p := req.Gemini; p != nil {
+		patch("gemini", p.Model, p.ThinkingLevel)
+	}
+	if p := req.GoogleAIStudio; p != nil {
+		patch("googleAiStudio", p.Model, p.ThinkingLevel)
 	}
 	if changed {
-		_ = s.writeModelChoicesLocked(ctx, choices)
+		if err := s.writeModelChoicesLocked(ctx, choices); err != nil {
+			return false, err
+		}
 	}
+	return changed, nil
 }
 
 // Public returns the secret-redacted settings view for the desktop UI.
@@ -815,30 +856,6 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 	if err != nil {
 		return false, err
 	}
-	var clearSources []string
-	if p := req.DeepSeek; p != nil && (p.Model != nil || p.ThinkingLevel != nil) {
-		clearSources = append(clearSources, "deepseek")
-	}
-	if p := req.OpenAI; p != nil {
-		if p.Model != nil || p.ThinkingLevel != nil {
-			clearSources = append(clearSources, "openai")
-		}
-		if p.OAuthModel != nil || p.OAuthThinkingLevel != nil {
-			clearSources = append(clearSources, "openaiOAuth")
-		}
-	}
-	if p := req.Grok; p != nil && (p.Model != nil || p.ThinkingLevel != nil) {
-		clearSources = append(clearSources, "grok")
-	}
-	if p := req.Gemini; p != nil && (p.Model != nil || p.ThinkingLevel != nil) {
-		clearSources = append(clearSources, "gemini")
-	}
-	if p := req.GoogleAIStudio; p != nil && (p.Model != nil || p.ThinkingLevel != nil) {
-		clearSources = append(clearSources, "googleAiStudio")
-	}
-	if len(clearSources) > 0 {
-		s.deleteModelChoicesLocked(ctx, clearSources...)
-	}
 	original := cfg
 	if req.WorkspaceDir != nil {
 		next := strings.TrimSpace(*req.WorkspaceDir)
@@ -930,6 +947,13 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 	}
 	if err := SaveFile(s.configPath, cfg); err != nil {
 		return false, err
+	}
+	overrideChanged, overrideErr := s.updateLegacyModelOverridesLocked(ctx, req)
+	if overrideErr != nil {
+		return false, overrideErr
+	}
+	if overrideChanged {
+		restartRequired = true
 	}
 	return restartRequired, nil
 }

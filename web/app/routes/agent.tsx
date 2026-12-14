@@ -297,7 +297,9 @@ export default function AgentPage() {
   modelCatalogRef.current = modelCatalog;
   const [modelCatalogLoading, setModelCatalogLoading] = useState(false);
   const [modelCatalogError, setModelCatalogError] = useState<string | null>(null);
-  const modelCatalogCacheRef = useRef(new Map<string, TukaModelCatalog>());
+  const modelCatalogCacheRef = useRef(
+    new Map<string, { catalog: TukaModelCatalog; expiresAt: number }>()
+  );
   const modelCatalogAbortRef = useRef<AbortController | null>(null);
   const [pendingQuestion, setPendingQuestion] =
     useState<TukaPendingQuestion | null>(null);
@@ -587,9 +589,22 @@ export default function AgentPage() {
   const projectEditable = modelEditable;
 
   const syncSessionChatModelFromDetail = useCallback(
-    (detail: SessionDetail) => {
-      setSessionChatModel(detail.chatModel ?? null);
-      setChatModelResetPending(false);
+    (key: string, detail: SessionDetail) => {
+      const nextChatModel = detail.chatModel ?? null;
+      const current = conversationViewsRef.current.get(key);
+      if (current) {
+        conversationViewsRef.current.set(key, {
+          ...current,
+          chatModel: nextChatModel,
+          chatModelResetPending: false,
+        });
+      }
+      if (activeConversationKeyRef.current === key) {
+        sessionChatModelRef.current = nextChatModel;
+        chatModelResetPendingRef.current = false;
+        setSessionChatModel(nextChatModel);
+        setChatModelResetPending(false);
+      }
     },
     [],
   );
@@ -775,15 +790,22 @@ export default function AgentPage() {
     const target = activeTargetRef.current;
     const cacheKey = `${target.id}:${provider}`;
     const cached = modelCatalogCacheRef.current.get(cacheKey);
-    if (cached) {
-      setModelCatalog(cached);
+    if (cached && cached.expiresAt > Date.now()) {
+      setModelCatalog(cached.catalog);
       setModelCatalogError(null);
       setModelCatalogLoading(false);
       return;
     }
+    if (cached) modelCatalogCacheRef.current.delete(cacheKey);
     modelCatalogAbortRef.current?.abort();
     const controller = new AbortController();
     modelCatalogAbortRef.current = controller;
+    if (
+      composerModelRef.current === provider &&
+      activeTargetRef.current.id === target.id
+    ) {
+      setModelCatalog(null);
+    }
     setModelCatalogLoading(true);
     setModelCatalogError(null);
     try {
@@ -855,7 +877,15 @@ export default function AgentPage() {
             ? payload.refreshAfterSeconds
             : undefined,
       };
-      modelCatalogCacheRef.current.set(cacheKey, catalog);
+      const ttlMs =
+        typeof catalog.refreshAfterSeconds === "number" &&
+        catalog.refreshAfterSeconds > 0
+          ? catalog.refreshAfterSeconds * 1000
+          : 6 * 60 * 60 * 1000;
+      modelCatalogCacheRef.current.set(cacheKey, {
+        catalog,
+        expiresAt: Date.now() + ttlMs,
+      });
       if (
         !controller.signal.aborted &&
         composerModelRef.current === provider &&
@@ -994,6 +1024,10 @@ export default function AgentPage() {
   );
 
   const applyActiveView = useCallback((view: ConversationView) => {
+    setSessionChatModel(view.chatModel ?? null);
+    sessionChatModelRef.current = view.chatModel ?? null;
+    setChatModelResetPending(Boolean(view.chatModelResetPending));
+    chatModelResetPendingRef.current = Boolean(view.chatModelResetPending);
     setEvents(view.events);
     setCanCompact(view.canCompact);
     setCompacting(!!view.compactPending);
@@ -2201,7 +2235,7 @@ export default function AgentPage() {
                           return;
                         }
                         const detail = extractSessionDetail(detailPayload);
-                        if (activeSessionIdRef.current === sid) syncSessionChatModelFromDetail(detail);
+                        if (activeSessionIdRef.current === sid) syncSessionChatModelFromDetail(key, detail);
                         updateEarlyToolResults(sid, detail.running ? detail.earlyToolResults : null);
                         updateConversationView(key, (current) => ({
                           ...current,
@@ -2722,7 +2756,7 @@ export default function AgentPage() {
                 await finalResponse.json()
               );
               if (controller.signal.aborted) return;
-              if (activeSessionIdRef.current === sessionId) syncSessionChatModelFromDetail(finalDetail);
+              if (activeSessionIdRef.current === sessionId) syncSessionChatModelFromDetail(key, finalDetail);
               updateEarlyToolResults(sessionId, finalDetail.running ? finalDetail.earlyToolResults : null);
               if (activeSessionIdRef.current === sessionId) {
                 updatePendingQuestion(finalDetail.pendingQuestion);
@@ -2975,10 +3009,12 @@ export default function AgentPage() {
       );
       if (!response.ok) throw new Error(await responseError(response));
       const detail = extractSessionDetail(await response.json());
-      if (activeSessionIdRef.current === id) syncSessionChatModelFromDetail(detail);
+      if (activeSessionIdRef.current === id) syncSessionChatModelFromDetail(key, detail);
       setSessionRunning(id, false);
       updateConversationView(key, (current) => ({
         ...emptyConversationView(),
+        chatModel: detail.chatModel ?? null,
+        chatModelResetPending: false,
         shareUrl: current.shareUrl,
         events: detail.events,
         canCompact: detail.canCompact,
@@ -3040,6 +3076,21 @@ export default function AgentPage() {
         conversationViewsRef.current.get(key) || emptyConversationView();
       conversationViewsRef.current.set(key, cached);
       applyActiveView(cached);
+      if (cached.rejectedComposer) {
+        const rejected = cached.rejectedComposer;
+        if (!textareaRef.current?.value) {
+          setInput(rejected.text);
+          setPlanMode(rejected.mode === "plan");
+        }
+        setPendingImages((current) =>
+          [...rejected.images, ...current].slice(0, MAX_ATTACHMENTS_PER_TURN)
+        );
+        setPendingFiles((current) => [...rejected.files, ...current]);
+        conversationViewsRef.current.set(key, {
+          ...cached,
+          rejectedComposer: null,
+        });
+      }
       setDrawerOpen(false);
       setRenamingId(null);
       const hasCachedEvents = cached.events.length > 0;
@@ -3111,7 +3162,7 @@ export default function AgentPage() {
           return;
         }
         const detail = extractSessionDetail(payload);
-        if (activeSessionIdRef.current === sessionId) syncSessionChatModelFromDetail(detail);
+        if (activeSessionIdRef.current === sessionId) syncSessionChatModelFromDetail(key, detail);
         updateEarlyToolResults(sessionId, detail.running ? detail.earlyToolResults : null);
         if (detail.session) {
           applySelectedProject(detail.session.projectId || "");
@@ -3630,6 +3681,12 @@ export default function AgentPage() {
       let streamAccepted = false;
       let completedSuccessfully = false;
       let needsRecovery = false;
+      let modelRejected = false;
+      let modelSwitchError: {
+        message: string;
+        previousModel?: string;
+        previousThinkingLevel?: string;
+      } | null = null;
 
       let httpStatus: number | undefined;
       try {
@@ -3646,18 +3703,109 @@ export default function AgentPage() {
 
         if (!response.ok) throw new Error(await responseError(response));
         streamAccepted = true;
-        if (resetChatModel) setChatModelResetPending(false);
         let completed = false;
         let streamReportedError = false;
         await consumeEventStream(response, (packet) => {
           if (runsRef.current.get(run.key) !== run) return;
           if (packet.type === "done") completed = true;
-          if (packet.type === "error") streamReportedError = true;
+          if (packet.type === "error") {
+            streamReportedError = true;
+            const rec = asRecord(packet.data);
+            const nested = asRecord(rec?.error);
+            const code = (
+              firstString(rec, ["code", "errorCode", "error_code"]) ||
+              firstString(nested, ["code", "type"]) ||
+              ""
+            ).toLowerCase();
+            if (code === "model_switch_context_exceeded") {
+              modelSwitchError = {
+                message:
+                  firstString(rec, ["message", "detail"]) ||
+                  firstString(nested, ["message", "detail"]) ||
+                  "切换模型后上下文超出限制，请切回原模型。",
+                previousModel:
+                  firstString(rec, ["previousModel", "previous_model"]) ||
+                  firstString(nested, ["previousModel", "previous_model"]) ||
+                  undefined,
+                previousThinkingLevel:
+                  firstString(rec, [
+                    "previousThinkingLevel",
+                    "previous_thinking_level",
+                  ]) ||
+                  firstString(nested, [
+                    "previousThinkingLevel",
+                    "previous_thinking_level",
+                  ]) ||
+                  undefined,
+              };
+            }
+          }
           handleStreamPacket(run, packet);
         });
         if (runsRef.current.get(run.key) !== run) return;
         flushPendingEvents();
-        if (streamReportedError) {
+        if (resetChatModel && !streamReportedError && !modelSwitchError) {
+          const resetKey = initialSessionId ? initialKey : run.key;
+          const currentView = conversationViewsRef.current.get(resetKey);
+          if (currentView) {
+            conversationViewsRef.current.set(resetKey, {
+              ...currentView,
+              chatModel: chatModel ?? null,
+              chatModelResetPending: false,
+            });
+          }
+          if (activeConversationKeyRef.current === resetKey) {
+            chatModelResetPendingRef.current = false;
+            setChatModelResetPending(false);
+          }
+        }
+        if (modelSwitchError) {
+          modelRejected = true;
+          const rejection = modelSwitchError as {
+            message: string;
+            previousModel?: string;
+            previousThinkingLevel?: string;
+          };
+          const previousChoice: AgentChatModel | null =
+            rejection.previousModel && rejection.previousThinkingLevel
+              ? {
+                  id: rejection.previousModel,
+                  thinkingLevel: rejection.previousThinkingLevel,
+                }
+              : null;
+          updateConversationView(run.key, (current) => ({
+            ...current,
+            events: current.events.filter(
+              (event) =>
+                !event.partial && event.id !== optimisticEvent.id
+            ),
+            error: rejection.message,
+            ...(previousChoice
+              ? { chatModel: previousChoice, chatModelResetPending: false }
+              : {}),
+          }));
+          const rejectedDraft = {
+            text: message,
+            ...(mode === "plan" ? { mode: "plan" as const } : {}),
+            images,
+            files,
+          };
+          if (activeConversationKeyRef.current === run.key) {
+            if (!textareaRef.current?.value) {
+              setInput(message);
+              setPlanMode(mode === "plan");
+            }
+            setPendingImages((current) =>
+              [...images, ...current].slice(0, MAX_ATTACHMENTS_PER_TURN)
+            );
+            setPendingFiles((current) => [...files, ...current]);
+          } else {
+            updateConversationView(run.key, (current) => ({
+              ...current,
+              rejectedComposer: rejectedDraft,
+            }));
+          }
+        } else if (streamReportedError) {
           updateConversationView(run.key, (current) => ({
             ...current,
             events: current.events.filter((event) => !event.partial),
@@ -3755,7 +3903,7 @@ export default function AgentPage() {
           void loadSessions(true);
           if (needsRecovery && run.sessionId) {
             void recoverConversation(run.sessionId, run.key);
-          } else {
+          } else if (!modelRejected) {
             window.setTimeout(
               () => drainQueuedMessagesRef.current(run.key),
               0
@@ -3868,37 +4016,66 @@ export default function AgentPage() {
     }
   }, [cancelQueuedMessageEdit, editingQueuedMessageId, queuedMessages]);
 
+  const updateActiveChatModelView = useCallback(
+    (choice: AgentChatModel | null, resetPending: boolean) => {
+      const key = activeConversationKeyRef.current;
+      const current = conversationViewsRef.current.get(key);
+      if (current) {
+        conversationViewsRef.current.set(key, {
+          ...current,
+          chatModel: choice,
+          chatModelResetPending: resetPending,
+        });
+      }
+      sessionChatModelRef.current = choice;
+      chatModelResetPendingRef.current = resetPending;
+      setSessionChatModel(choice);
+      setChatModelResetPending(resetPending);
+    },
+    []
+  );
+
   const selectChatModel = useCallback(
     (optionId: string) => {
       if (!optionId) {
-        setSessionChatModel(null);
-        setChatModelResetPending(activeSessionIdRef.current !== null);
+        updateActiveChatModelView(
+          null,
+          activeSessionIdRef.current !== null
+        );
+        return;
+      }
+      const catalog = modelCatalogRef.current;
+      if (
+        catalog &&
+        catalog.models.length > 0 &&
+        !catalog.models.some((item) => item.id === optionId)
+      ) {
         return;
       }
       const base =
         sessionChatModelRef.current ??
         defaultChatModelsRef.current[composerModelRef.current] ??
         null;
-      const option = modelCatalogRef.current?.models.find(
-        (item) => item.id === optionId
-      );
+      const option = catalog?.models.find((item) => item.id === optionId);
       const level =
         option?.defaultThinking || base?.thinkingLevel || "high";
-      setSessionChatModel({
-        id: optionId,
-        thinkingLevel: level,
-        ...(option?.thinkingLevels?.length
-          ? { thinkingLevels: option.thinkingLevels }
-          : base?.thinkingLevels?.length
-            ? { thinkingLevels: base.thinkingLevels }
+      updateActiveChatModelView(
+        {
+          id: optionId,
+          thinkingLevel: level,
+          ...(option?.thinkingLevels?.length
+            ? { thinkingLevels: option.thinkingLevels }
+            : base?.thinkingLevels?.length
+              ? { thinkingLevels: base.thinkingLevels }
+              : {}),
+          ...(base?.catalogProvider
+            ? { catalogProvider: base.catalogProvider }
             : {}),
-        ...(base?.catalogProvider
-          ? { catalogProvider: base.catalogProvider }
-          : {}),
-      });
-      setChatModelResetPending(false);
+        },
+        false
+      );
     },
-    []
+    [updateActiveChatModelView]
   );
 
   const selectThinkingLevel = useCallback((level: string) => {
@@ -3907,9 +4084,8 @@ export default function AgentPage() {
       defaultChatModelsRef.current[composerModelRef.current] ??
       effectiveChatModelRef.current;
     if (!base?.id) return;
-    setSessionChatModel({ ...base, thinkingLevel: level });
-    setChatModelResetPending(false);
-  }, []);
+    updateActiveChatModelView({ ...base, thinkingLevel: level }, false);
+  }, [updateActiveChatModelView]);
 
   const sendMessage = useCallback(
     (rawMessage: string, preserveDraft = false, modeOverride?: "auto" | "plan") => {
@@ -4421,6 +4597,37 @@ export default function AgentPage() {
     () => ({ target: activeTarget, sessionId: activeSessionId, imageDimensions }),
     [activeTarget, activeSessionId, imageDimensions]
   );
+
+  const catalogModels = modelCatalog?.models ?? [];
+  const currentCatalogOption = catalogModels.find(
+    (item) => item.id === effectiveChatModel?.id
+  );
+  const chatModelOptions: TukaModelOption[] =
+    catalogModels.length > 0
+      ? catalogModels
+      : effectiveChatModel
+        ? [{
+            id: effectiveChatModel.id,
+            thinkingLevels: effectiveChatModel.thinkingLevels,
+            defaultThinking: effectiveChatModel.thinkingLevel,
+          }]
+        : [];
+  const rawThinkingLevels =
+    currentCatalogOption?.thinkingLevels?.length
+      ? currentCatalogOption.thinkingLevels
+      : effectiveChatModel?.thinkingLevels?.length
+        ? effectiveChatModel.thinkingLevels
+        : ["low", "medium", "high"];
+  const thinkingLevels = Array.from(
+    new Set([
+      ...rawThinkingLevels,
+      "auto",
+    ])
+  ).filter((level) => level !== "auto" || composerModel !== "deepseek");
+  const followsSettings = sessionChatModel === null;
+  const defaultChoiceLabel = defaultChatModelForProvider
+    ? `${defaultChatModelForProvider.id} · ${thinkingLevelLabel(defaultChatModelForProvider.thinkingLevel)}`
+    : "当前实例默认";
 
   return (
     <TukaAssetContext.Provider value={tukaAssetContextValue}>
@@ -5434,25 +5641,39 @@ export default function AgentPage() {
                   type="button"
                   className="agent-model-trigger"
                   onClick={() => {
-                    if (!modelEditable) {
-                      setModelLockedNoticeId((current) => current + 1);
-                      return;
-                    }
+                    if (!chatModelEditable) return;
                     setModelMenuOpen((open) => !open);
                   }}
-                  aria-haspopup={modelEditable ? "listbox" : undefined}
+                  disabled={!chatModelEditable}
+                  aria-haspopup="menu"
                   aria-expanded={modelMenuOpen}
-                  aria-label={
-                    modelEditable ? "选择模型" : "已有对话不能切换模型"
-                  }
+                  aria-label="选择模型和思考强度"
                   title={
-                    modelEditable ? "选择本次对话模型" : "已有对话不能切换模型"
+                    effectiveChatModel?.id
+                      ? `${effectiveChatModel.id} · ${thinkingLevelLabel(effectiveChatModel.thinkingLevel)}`
+                      : modelLabel(composerModel)
                   }
                 >
                   <span className="agent-model-logo">
                     <AgentModelLogo model={composerModel} />
                   </span>
-                  {modelEditable && <ChevronDownIcon aria-hidden="true" />}
+                  <span className="agent-model-current">
+                    {effectiveChatModel?.id ? (
+                      <>
+                        <span className="agent-model-current-id">
+                          {effectiveChatModel.id}
+                        </span>
+                        <span className="agent-model-current-level">
+                          · {thinkingLevelLabel(effectiveChatModel.thinkingLevel)}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="agent-model-current-id">
+                        {modelLabel(composerModel)}
+                      </span>
+                    )}
+                  </span>
+                  {chatModelEditable && <ChevronDownIcon aria-hidden="true" />}
                 </button>
                 {modelLockedNoticeId > 0 && (
                   <span
@@ -5460,48 +5681,148 @@ export default function AgentPage() {
                     className="agent-model-lock-notice"
                     role="status"
                   >
-                    已有对话不能切换模型
+                    已有对话不能切换模型提供商
                   </span>
                 )}
-                {modelMenuOpen && modelEditable && (
+                {modelMenuOpen && chatModelEditable && (
                   <div
                     className="agent-model-menu"
-                    role="listbox"
-                    aria-label="选择模型"
+                    role="menu"
+                    aria-label="选择模型和思考强度"
                   >
-                    {availableModels.map((model: AgentModel) => {
-                      const selected = composerModel === model;
-                      return (
+                    {modelEditable ? (
+                      <div className="agent-model-section">
+                        <div className="agent-model-section-label">模型提供商</div>
+                        <div className="agent-model-provider-grid">
+                          {availableModels.map((model: AgentModel) => {
+                            const selected = composerModel === model;
+                            return (
+                              <button
+                                key={model}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={selected}
+                                className={`agent-model-provider-chip ${
+                                  selected ? "is-selected" : ""
+                                }`}
+                                onClick={() => applyComposerModel(model)}
+                              >
+                                <span className="agent-model-logo agent-model-logo-chip">
+                                  <AgentModelLogo model={model} />
+                                </span>
+                                <span>{modelLabel(model)}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="agent-model-locked-bar">
+                        <span className="agent-model-logo agent-model-logo-chip">
+                          <AgentModelLogo model={composerModel} />
+                        </span>
+                        <span className="agent-model-locked-name">
+                          {modelLabel(composerModel)}
+                        </span>
+                        <span className="agent-model-locked-hint">
+                          已有对话不可更换提供商
+                        </span>
+                      </div>
+                    )}
+                    <div className="agent-model-divider" />
+                    <div className="agent-model-section">
+                      <div className="agent-model-section-header">
+                        <span className="agent-model-section-label">具体模型</span>
+                        {modelCatalogLoading && (
+                          <span className="agent-model-section-status">加载中…</span>
+                        )}
+                      </div>
+                      {!modelCatalogLoading && modelCatalogError && (
+                        <div className="agent-model-section-note is-warn">
+                          {modelCatalogError}
+                        </div>
+                      )}
+                      <div className="agent-model-list">
                         <button
-                          key={model}
                           type="button"
-                          role="option"
-                          aria-selected={selected}
-                          className={`agent-model-option ${
-                            selected ? "is-selected" : ""
-                          }`}
-                          onClick={() => {
-                            applyComposerModel(model);
-                            setModelMenuOpen(false);
-                          }}
+                          role="menuitemradio"
+                          aria-checked={followsSettings}
+                          className={`agent-model-option ${followsSettings ? "is-selected" : ""}`}
+                          onClick={() => selectChatModel("")}
                         >
-                          <span className="agent-model-logo agent-model-logo-menu">
-                            <AgentModelLogo model={model} />
-                          </span>
                           <span className="agent-model-option-text">
                             <span className="agent-model-option-name">
-                              {modelLabel(model)}
+                              跟随设置
                             </span>
-                            {modelDescription(model) && (
-                              <span className="agent-model-option-desc">
-                                {modelDescription(model)}
-                              </span>
-                            )}
+                            <span className="agent-model-option-desc">
+                              {defaultChoiceLabel}
+                            </span>
                           </span>
-                          {selected && <CheckIcon aria-hidden="true" />}
+                          {followsSettings && <CheckIcon aria-hidden="true" />}
                         </button>
-                      );
-                    })}
+                        {chatModelOptions.map((option) => {
+                          const selected =
+                            !followsSettings && effectiveChatModel?.id === option.id;
+                          const hasDistinctName = Boolean(
+                            option.name && option.name !== option.id
+                          );
+                          const descParts = [
+                            hasDistinctName ? option.id : "",
+                            option.defaultThinking
+                              ? `默认 ${thinkingLevelLabel(option.defaultThinking)}${option.inferred ? "（推断）" : ""}`
+                              : "",
+                          ].filter(Boolean);
+                          return (
+                            <button
+                              key={option.id}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={selected}
+                              className={`agent-model-option ${selected ? "is-selected" : ""}`}
+                              onClick={() => selectChatModel(option.id)}
+                            >
+                              <span className="agent-model-option-text">
+                                <span className="agent-model-option-name">
+                                  {hasDistinctName ? option.name : option.id}
+                                </span>
+                                {descParts.length > 0 && (
+                                  <span className="agent-model-option-desc">
+                                    {descParts.join(" · ")}
+                                  </span>
+                                )}
+                              </span>
+                              {selected && <CheckIcon aria-hidden="true" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="agent-model-divider" />
+                    <div className="agent-model-section">
+                      <div className="agent-model-section-label">思考强度</div>
+                      <div
+                        className="agent-thinking-pills"
+                        role="radiogroup"
+                        aria-label="思考强度"
+                      >
+                        {thinkingLevels.map((level) => {
+                          const selected =
+                            effectiveChatModel?.thinkingLevel === level;
+                          return (
+                            <button
+                              key={level}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              className={`agent-thinking-pill ${selected ? "is-selected" : ""}`}
+                              onClick={() => selectThinkingLevel(level)}
+                            >
+                              {thinkingLevelLabel(level)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>

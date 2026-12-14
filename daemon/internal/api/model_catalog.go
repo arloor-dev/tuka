@@ -667,31 +667,22 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 		s.internalError(w, "load local settings", err)
 		return
 	}
-	source := provider
+	logical := provider
 	switch provider {
-	case "openai":
-		if s.cfg.OpenAIOAuthActive {
-			source = "openaiOAuth"
-		}
-	case "gemini":
-		if cfg.UseGoogleAIStudio {
-			source = "googleAiStudio"
-		}
+	case "openaioauth":
+		logical = "openai"
+	case "googleaistudio":
+		logical = "gemini"
 	}
-	if _, ok := s.cfg.Runtimes[provider]; !ok {
-		// openaiOAuth / googleAiStudio are catalog aliases for the logical
-		// openai / gemini runtime.
-		logical := provider
-		switch provider {
-		case "openaiOAuth":
-			logical = "openai"
-		case "googleAiStudio":
-			logical = "gemini"
-		}
-		if _, exists := s.cfg.Runtimes[logical]; !exists {
-			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
-			return
-		}
+	if _, ok := s.cfg.Runtimes[logical]; !ok {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
+		return
+	}
+	source := logical
+	if logical == "openai" && (provider == "openaioauth" || s.cfg.OpenAIOAuthActive) {
+		source = "openaiOAuth"
+	} else if logical == "gemini" && (provider == "googleaistudio" || cfg.UseGoogleAIStudio) {
+		source = "googleAiStudio"
 	}
 	if source == "deepseek" {
 		levels := openairesponses.DeepSeekProfile().ThinkingLevels
@@ -763,6 +754,11 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
 		return
 	}
+	if llm := s.cfg.Runtimes[logical].MainLLM; llm != nil {
+		if effective := bridgeChatDefaults(llm).ID; effective != "" {
+			defaultID = effective
+		}
+	}
 	profile := oauthProfile
 	if source != "openaiOAuth" {
 		profile = NewCatalogProfile(source, key, baseURL, project, location, credentialsFile)
@@ -773,10 +769,13 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 		entry, ok := catalogs.loadLocked(profile.source, profile)
 		catalogs.mu.Unlock()
 		if ok {
-			entry.Catalog.RefreshAfter = entry.refreshAfter()
-			entry.Catalog.Default = defaultID
-			writeJSON(w, http.StatusOK, entry.Catalog.forPicker(profile))
-			return
+			refresh := entry.refreshAfter()
+			if refresh > 0 {
+				entry.Catalog.RefreshAfter = refresh
+				entry.Catalog.Default = defaultID
+				writeJSON(w, http.StatusOK, entry.Catalog.forPicker(profile))
+				return
+			}
 		}
 	}
 	if source == "grok" {

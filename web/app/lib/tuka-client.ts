@@ -77,7 +77,7 @@ export function thinkingLevelLabel(level: string): string {
   }
 }
 
-export interface TukaModelCatalog {
+export interface TukaModelsResponse {
   defaultModel: string;
   models: TukaModelInfo[];
 }

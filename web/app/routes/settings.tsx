@@ -29,7 +29,12 @@ import {
 import {
   DEFAULT_TUKA_PROBE_TIMEOUT_MS,
   DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+  parseAgentChatModel,
+  thinkingLevelLabel,
   tukaFetch,
+  type AgentChatModel,
+  type TukaModelCatalog,
+  type TukaModelOption,
 } from "~/lib/tuka-client";
 import {
   FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS,
@@ -136,6 +141,18 @@ export default function SettingsPage() {
   const [currentDefault, setCurrentDefault] = useState<AgentModel>("deepseek");
   const [savingModel, setSavingModel] = useState<AgentModel | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
+  const [chatModelDefaults, setChatModelDefaults] = useState<
+    Record<string, AgentChatModel>
+  >({});
+  const [modelCatalog, setModelCatalog] = useState<TukaModelCatalog | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [selectedChatModelId, setSelectedChatModelId] = useState("");
+  const [selectedThinkingLevel, setSelectedThinkingLevel] = useState("high");
+  const [savingModelChoice, setSavingModelChoice] = useState(false);
+  const [modelChoiceSaved, setModelChoiceSaved] = useState(false);
+  const modelChoiceSavedTimerRef = useRef<number | null>(null);
+  const catalogAbortRef = useRef<AbortController | null>(null);
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [schedulesError, setSchedulesError] = useState<string | null>(null);
   const [memories, setMemories] = useState<MemoryNote[]>([]);
@@ -264,6 +281,12 @@ export default function SettingsPage() {
     setFeishuError(null);
     setModels(["deepseek"]);
     setCurrentDefault("deepseek");
+    setChatModelDefaults({});
+    setSelectedChatModelId("");
+    setSelectedThinkingLevel("high");
+    setModelCatalog(null);
+    setCatalogError(null);
+    setCatalogLoading(false);
     setMemories([]);
     setSchedules([]);
     setFeishuBound(false);
@@ -396,18 +419,30 @@ export default function SettingsPage() {
         if (modelsRes?.ok) {
           const payload = (await modelsRes.json().catch(() => null)) as {
             defaultModel?: unknown;
-            models?: Array<{ name?: unknown }>;
+            models?: Array<{ name?: unknown; chatModel?: unknown }>;
           } | null;
-          const names = Array.isArray(payload?.models)
-            ? payload.models
-                .map((m) => (typeof m?.name === "string" ? m.name.trim() : ""))
-                .filter(Boolean)
+          const entries = Array.isArray(payload?.models)
+            ? payload.models.flatMap((m) => {
+                const name =
+                  typeof m?.name === "string" ? m.name.trim() : "";
+                if (!name) return [];
+                return [{ name, chatModel: parseAgentChatModel(m?.chatModel) }];
+              })
             : [];
+          const names = entries.map((entry) => entry.name);
           if (names.length > 0) {
+            const nextDefaults: Record<string, AgentChatModel> = {};
+            for (const entry of entries) {
+              if (entry.chatModel) nextDefaults[entry.name] = entry.chatModel;
+            }
+            setChatModelDefaults(nextDefaults);
             setModels(names);
             const def = parseAgentModel(payload?.defaultModel);
             const resolved = def && names.includes(def) ? def : names[0];
             setCurrentDefault(resolved);
+            const activeChoice = nextDefaults[resolved];
+            setSelectedChatModelId(activeChoice?.id || "");
+            setSelectedThinkingLevel(activeChoice?.thinkingLevel || "high");
             recordTargetDefaultModel(activeTarget, resolved, { notify: false });
           }
         } else {
@@ -718,10 +753,11 @@ export default function SettingsPage() {
 
   const saveDefaultModel = async (model: AgentModel) => {
     if (model === currentDefault || savingModel) return;
+    const target = activeTargetRef.current;
     setSavingModel(model);
     setModelError(null);
     try {
-      const response = await tukaFetch(activeTarget, "settings", {
+      const response = await tukaFetch(target, "settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ defaultModel: model }),
@@ -735,15 +771,162 @@ export default function SettingsPage() {
       if (!response.ok) {
         throw new Error(payload?.message || payload?.error || "保存默认模型失败");
       }
+      if (activeTargetRef.current.id !== target.id) return;
       const next =
         parseAgentModel(payload?.settings?.defaultModel ?? payload?.defaultModel) ||
         model;
       setCurrentDefault(next);
-      recordTargetDefaultModel(activeTarget, next, { notify: true });
+      const nextChoice = chatModelDefaults[next];
+      setSelectedChatModelId(nextChoice?.id || "");
+      setSelectedThinkingLevel(nextChoice?.thinkingLevel || "high");
+      setModelCatalog(null);
+      setCatalogError(null);
+      setModelChoiceSaved(false);
+      recordTargetDefaultModel(target, next, { notify: true });
     } catch (error) {
       setModelError(error instanceof Error ? error.message : "保存默认模型失败");
     } finally {
       setSavingModel(null);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (modelChoiceSavedTimerRef.current !== null) {
+        window.clearTimeout(modelChoiceSavedTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!targetsHydrated || targetStatus !== "online" || !models.includes(currentDefault)) {
+      return;
+    }
+    catalogAbortRef.current?.abort();
+    const controller = new AbortController();
+    catalogAbortRef.current = controller;
+    setCatalogLoading(true);
+    setCatalogError(null);
+    setModelCatalog(null);
+    void tukaFetch(
+      activeTarget,
+      `model-catalog?provider=${encodeURIComponent(currentDefault)}`,
+      {
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+        signal: controller.signal,
+        timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+      },
+    )
+      .then(async (response) => {
+        if (controller.signal.aborted) return;
+        if (!response.ok) {
+          const payload = (await response.json().catch(() => null)) as
+            | { message?: string; error?: string }
+            | null;
+          throw new Error(payload?.message || payload?.error || "加载模型目录失败");
+        }
+        const payload = (await response.json().catch(() => null)) as
+          | { models?: unknown; defaultModel?: unknown; source?: unknown }
+          | null;
+        const options: TukaModelOption[] = Array.isArray(payload?.models)
+          ? payload.models.flatMap((item) => {
+              if (!item || typeof item !== "object") return [];
+              const rec = item as Record<string, unknown>;
+              const id = typeof rec.id === "string" ? rec.id.trim() : "";
+              if (!id) return [];
+              return [{
+                id,
+                name: typeof rec.name === "string" ? rec.name : undefined,
+                thinkingLevels: Array.isArray(rec.thinkingLevels)
+                  ? rec.thinkingLevels.filter(
+                      (v): v is string => typeof v === "string" && v.trim() !== "",
+                    )
+                  : undefined,
+                defaultThinking:
+                  typeof rec.defaultThinking === "string"
+                    ? rec.defaultThinking
+                    : undefined,
+                inferred: rec.inferred === true,
+              }];
+            })
+          : [];
+        if (!controller.signal.aborted) {
+          setModelCatalog({
+            models: options,
+            defaultModel:
+              typeof payload?.defaultModel === "string"
+                ? payload.defaultModel
+                : undefined,
+            source:
+              typeof payload?.source === "string" ? payload.source : undefined,
+          });
+        }
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setModelCatalog(null);
+        setCatalogError(
+          error instanceof Error ? error.message : "加载模型目录失败",
+        );
+      })
+      .finally(() => {
+        if (catalogAbortRef.current === controller) {
+          catalogAbortRef.current = null;
+          setCatalogLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [activeTarget, currentDefault, models, targetStatus, targetsHydrated]);
+
+  const saveModelChoice = async () => {
+    if (savingModelChoice || savingModel) return;
+    const target = activeTargetRef.current;
+    const provider = currentDefault;
+    setSavingModelChoice(true);
+    setModelError(null);
+    try {
+      const response = await tukaFetch(target, "settings/model-choice", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider,
+          model: selectedChatModelId,
+          thinkingLevel: selectedThinkingLevel,
+        }),
+      });
+      const payload = (await response.json().catch(() => null)) as {
+        chatModel?: unknown;
+        provider?: unknown;
+        error?: string;
+        message?: string;
+      } | null;
+      if (!response.ok) {
+        throw new Error(payload?.message || payload?.error || "保存模型设置失败");
+      }
+      const saved = parseAgentChatModel(payload?.chatModel);
+      if (saved) {
+        setChatModelDefaults((current) => ({
+          ...current,
+          [provider]: saved,
+        }));
+        if (activeTargetRef.current.id === target.id && currentDefault === provider) {
+          setSelectedChatModelId(saved.id);
+          setSelectedThinkingLevel(saved.thinkingLevel);
+          setModelChoiceSaved(true);
+          if (modelChoiceSavedTimerRef.current !== null) {
+            window.clearTimeout(modelChoiceSavedTimerRef.current);
+          }
+          modelChoiceSavedTimerRef.current = window.setTimeout(() => {
+            setModelChoiceSaved(false);
+            modelChoiceSavedTimerRef.current = null;
+          }, 2500);
+        }
+      }
+    } catch (error) {
+      setModelError(error instanceof Error ? error.message : "保存模型设置失败");
+    } finally {
+      setSavingModelChoice(false);
     }
   };
 
@@ -776,6 +959,40 @@ export default function SettingsPage() {
   };
 
   const effectiveMode = effectiveConnectionMode(activeTarget);
+  const selectedDefaultChatModel = chatModelDefaults[currentDefault] ?? null;
+  const catalogOptions = modelCatalog?.models ?? [];
+  const chatModelOptions: TukaModelOption[] =
+    catalogOptions.length > 0
+      ? catalogOptions
+      : selectedDefaultChatModel
+        ? [{
+            id: selectedDefaultChatModel.id,
+            thinkingLevels: selectedDefaultChatModel.thinkingLevels,
+            defaultThinking: selectedDefaultChatModel.thinkingLevel,
+          }]
+        : selectedChatModelId
+          ? [{ id: selectedChatModelId, thinkingLevels: [selectedThinkingLevel] }]
+          : [];
+  const selectedCatalogOption = chatModelOptions.find(
+    (item) => item.id === selectedChatModelId,
+  );
+  const thinkingLevels = Array.from(
+    new Set([
+      ...(selectedCatalogOption?.thinkingLevels?.length
+        ? selectedCatalogOption.thinkingLevels
+        : selectedDefaultChatModel?.thinkingLevels?.length
+          ? selectedDefaultChatModel.thinkingLevels
+          : selectedThinkingLevel
+            ? [selectedThinkingLevel]
+            : []),
+      "auto",
+    ]),
+  ).filter((level) => level !== "auto" || currentDefault !== "deepseek");
+
+  const isModelChoiceDirty =
+    Boolean(selectedChatModelId && selectedThinkingLevel) &&
+    (selectedChatModelId !== (selectedDefaultChatModel?.id || "") ||
+      selectedThinkingLevel !== (selectedDefaultChatModel?.thinkingLevel || ""));
 
   return (
     <div className="min-h-screen bg-[#f7f8fb]">
@@ -965,10 +1182,16 @@ export default function SettingsPage() {
                   默认模型
                 </h2>
                 <p className="mt-1 text-sm text-slate-500">
-                  写入当前 Tuka 实例配置，仅对新对话生效；已经开始的对话会保持原模型。
+                  写入当前 Tuka 实例全局配置，影响该实例所有用户与设备；仅对新对话及未单独覆盖的会话生效，已有对话的会话级选择不会被改写。
                 </p>
               </div>
-              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div
+                className={`mt-4 grid grid-cols-1 gap-3 ${
+                  models.length === 2 || models.length === 4
+                    ? "sm:grid-cols-2"
+                    : "sm:grid-cols-3"
+                }`}
+              >
                 {models.map((model) => {
                   const selected = currentDefault === model;
                   const saving = savingModel === model;
@@ -1024,6 +1247,132 @@ export default function SettingsPage() {
                     </button>
                   );
                 })}
+              </div>
+              <div className="mt-4 rounded-2xl border border-slate-200/85 bg-white p-5 shadow-2xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      {modelLabel(currentDefault)} 具体模型与思考强度
+                    </h3>
+                    {catalogLoading && (
+                      <span className="text-xs text-slate-400">加载目录中…</span>
+                    )}
+                  </div>
+                  {selectedDefaultChatModel && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                      <span>当前生效</span>
+                      <span className="font-mono text-slate-800">
+                        {selectedDefaultChatModel.id}
+                      </span>
+                      <span>·</span>
+                      <span>
+                        {thinkingLevelLabel(selectedDefaultChatModel.thinkingLevel)}
+                      </span>
+                    </span>
+                  )}
+                </div>
+                <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <label className="flex flex-col gap-1.5 text-xs font-medium text-slate-600">
+                    具体模型
+                    <select
+                      value={selectedChatModelId}
+                      onChange={(event) => {
+                        const nextId = event.target.value;
+                        setSelectedChatModelId(nextId);
+                        setModelChoiceSaved(false);
+                        const option = chatModelOptions.find((item) => item.id === nextId);
+                        if (option?.defaultThinking) {
+                          setSelectedThinkingLevel(option.defaultThinking);
+                        }
+                      }}
+                      disabled={catalogLoading || savingModelChoice || savingModel !== null}
+                      aria-label="具体模型"
+                      className="h-10 rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-800 outline-none transition-colors focus:border-[#5b49ce] focus:ring-2 focus:ring-[#5b49ce]/15 disabled:opacity-60"
+                    >
+                      {chatModelOptions.length === 0 && (
+                        <option value={selectedChatModelId}>
+                          {selectedChatModelId || "暂无可用模型"}
+                        </option>
+                      )}
+                      {chatModelOptions.map((option) => (
+                        <option key={option.id} value={option.id}>
+                          {option.name && option.name !== option.id
+                            ? `${option.name} (${option.id})`
+                            : option.id}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs font-medium text-slate-600">
+                      思考强度
+                    </span>
+                    <div
+                      role="radiogroup"
+                      aria-label="思考强度"
+                      className="flex flex-wrap items-center gap-1.5"
+                    >
+                      {thinkingLevels.map((level) => {
+                        const active = selectedThinkingLevel === level;
+                        return (
+                          <button
+                            key={level}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            disabled={savingModelChoice || savingModel !== null}
+                            onClick={() => {
+                              setSelectedThinkingLevel(level);
+                              setModelChoiceSaved(false);
+                            }}
+                            className={`h-10 min-w-[54px] flex-1 rounded-xl border px-3 text-xs font-semibold transition-all disabled:opacity-60 ${
+                              active
+                                ? "border-[#5b49ce] bg-[#f5f2ff] text-[#5b49ce] shadow-2xs"
+                                : "border-slate-200 bg-white text-slate-600 hover:border-[#cfc8f4] hover:bg-[#fbfaff] hover:text-slate-900"
+                            }`}
+                          >
+                            {thinkingLevelLabel(level)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void saveModelChoice()}
+                      disabled={
+                        !isModelChoiceDirty ||
+                        savingModelChoice ||
+                        savingModel !== null
+                      }
+                      className="rounded-xl bg-[#5b49ce] px-4 py-2 text-xs font-semibold text-white shadow-2xs transition-colors hover:bg-[#4c3bb8] disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400 disabled:shadow-none"
+                    >
+                      {savingModelChoice ? "保存中…" : "保存模型与思考强度"}
+                    </button>
+                    {modelChoiceSaved && !isModelChoiceDirty && (
+                      <span
+                        role="status"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600"
+                      >
+                        <CheckIcon className="h-3.5 w-3.5 stroke-[2.5]" aria-hidden="true" />
+                        已保存并生效
+                      </span>
+                    )}
+                    {isModelChoiceDirty && !savingModelChoice && (
+                      <span className="text-xs text-slate-500">
+                        有未保存的更改
+                      </span>
+                    )}
+                  </div>
+                  {catalogError && !catalogLoading && (
+                    <span className="text-xs text-amber-600">
+                      {catalogError}，仍可直接保存当前模型
+                    </span>
+                  )}
+                </div>
               </div>
               {modelError && (
                 <p className="mt-3 text-sm text-rose-600" role="alert">

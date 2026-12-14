@@ -486,9 +486,9 @@ fun SyncExpandedBottomSheetOnHeightChange(
         if (latestOnUnexpectedHidden == null) return@LaunchedEffect
         var hasBeenVisible = false
         snapshotFlow { sheetState.currentValue to sheetState.targetValue }.collect { (current, target) ->
-            if (current != SheetValue.Hidden || target != SheetValue.Hidden) {
+            if (current != SheetValue.Hidden) {
                 hasBeenVisible = true
-            } else if (hasBeenVisible) {
+            } else if (hasBeenVisible && target == SheetValue.Hidden) {
                 withFrameNanos { }
                 if (sheetState.currentValue == SheetValue.Hidden && sheetState.targetValue == SheetValue.Hidden) {
                     latestOnUnexpectedHidden?.invoke()

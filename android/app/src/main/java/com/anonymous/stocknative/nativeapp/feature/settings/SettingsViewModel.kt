@@ -3,6 +3,8 @@ package com.anonymous.stocknative.nativeapp.feature.settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.anonymous.stocknative.nativeapp.core.agent.AGENT_MODEL_DEEPSEEK
+import com.anonymous.stocknative.nativeapp.core.agent.AgentChatModel
+import com.anonymous.stocknative.nativeapp.core.agent.AgentProviderCatalogResponse
 import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
 import com.anonymous.stocknative.nativeapp.core.agent.BUILTIN_TUKA_TARGET_ID
 import com.anonymous.stocknative.nativeapp.core.agent.FOREGROUND_HEALTH_RECHECK_MIN_AGE_MS
@@ -52,6 +54,12 @@ data class SettingsUiState(
     val modelLoading: Boolean = false,
     val modelSaving: Boolean = false,
     val modelError: String? = null,
+    val defaultChatModel: AgentChatModel? = null,
+    val selectedChatModelId: String = "",
+    val selectedThinkingLevel: String = "high",
+    val modelCatalog: AgentProviderCatalogResponse? = null,
+    val catalogLoading: Boolean = false,
+    val catalogError: String? = null,
     val feishuLoading: Boolean = false,
     val feishuBound: Boolean = false,
     val feishuOpenId: String? = null,
@@ -80,6 +88,7 @@ class SettingsViewModel(
     private var targetRefreshStartedAtMs: Long = 0L
     private var targetHealthJob: Job? = null
     private var modelLoadJob: Job? = null
+    private var modelCatalogJob: Job? = null
     private var feishuLoadJob: Job? = null
     private var probeAllTargetsJob: Job? = null
 
@@ -153,6 +162,8 @@ class SettingsViewModel(
     ) {
         targetHealthJob?.cancel()
         modelLoadJob?.cancel()
+        modelCatalogJob?.cancel()
+        modelCatalogJob = null
         feishuLoadJob?.cancel()
         probeAllTargetsJob?.cancel()
         probeAllTargetsJob = null
@@ -176,7 +187,14 @@ class SettingsViewModel(
                 defaultModel = AGENT_MODEL_DEEPSEEK,
                 availableModels = listOf(AGENT_MODEL_DEEPSEEK),
                 modelLoading = false,
+                modelSaving = false,
                 modelError = null,
+                defaultChatModel = null,
+                selectedChatModelId = "",
+                selectedThinkingLevel = "high",
+                modelCatalog = null,
+                catalogLoading = false,
+                catalogError = null,
                 feishuLoading = false,
                 feishuError = null,
                 feishuBound = false,
@@ -323,13 +341,18 @@ class SettingsViewModel(
             if (lastTargetSignature != expectedSig) return@launch
             result
                 .onSuccess { settings ->
+                    val choice = settings.chatModelFor(settings.defaultModel)
                     _uiState.update {
                         it.copy(
                             defaultModel = settings.defaultModel,
                             availableModels = settings.models.ifEmpty { it.availableModels },
+                            defaultChatModel = choice,
+                            selectedChatModelId = choice?.id.orEmpty(),
+                            selectedThinkingLevel = choice?.thinkingLevel?.takeIf { level -> level.isNotBlank() } ?: "high",
                             modelLoading = false,
                         )
                     }
+                    loadModelCatalog(settings.defaultModel, target)
                 }
                 .onFailure { error ->
                     _uiState.update {
@@ -346,17 +369,108 @@ class SettingsViewModel(
             _uiState.update { it.copy(modelSaving = true, modelError = null) }
             runCatching { agentRepository.updateDefaultModel(model) }
                 .onSuccess { settings ->
+                    val choice = settings.chatModelFor(settings.defaultModel)
                     _uiState.update {
                         it.copy(
                             defaultModel = settings.defaultModel,
                             availableModels = settings.models.ifEmpty { it.availableModels },
+                            defaultChatModel = choice,
+                            selectedChatModelId = choice?.id.orEmpty(),
+                            selectedThinkingLevel = choice?.thinkingLevel?.takeIf { level -> level.isNotBlank() } ?: "high",
+                            modelCatalog = null,
+                            catalogError = null,
+                            modelSaving = false,
+                        )
+                    }
+                    loadModelCatalog(settings.defaultModel)
+                }
+                .onFailure { error ->
+                    _uiState.update {
+                        it.copy(modelSaving = false, modelError = error.message ?: "保存默认模型失败")
+                    }
+                }
+        }
+    }
+
+    fun loadModelCatalog(
+        provider: String = _uiState.value.defaultModel,
+        target: TukaTarget = targetStore.currentTarget(),
+    ) {
+        if (provider.isBlank()) return
+        val expectedSig = lastTargetSignature
+        modelCatalogJob?.cancel()
+        modelCatalogJob = viewModelScope.launch {
+            _uiState.update { it.copy(catalogLoading = true, catalogError = null) }
+            runCatching { agentRepository.getModelCatalog(provider, target) }
+                .onSuccess { catalog ->
+                    if (lastTargetSignature != expectedSig) return@onSuccess
+                    _uiState.update { current ->
+                        if (current.defaultModel != provider) return@update current
+                        current.copy(
+                            modelCatalog = catalog,
+                            catalogLoading = false,
+                        )
+                    }
+                }
+                .onFailure { error ->
+                    if (lastTargetSignature != expectedSig) return@onFailure
+                    _uiState.update {
+                        it.copy(
+                            modelCatalog = null,
+                            catalogLoading = false,
+                            catalogError = error.message ?: "加载模型目录失败",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun setChatModel(modelId: String) {
+        val state = _uiState.value
+        if (state.modelSaving || modelId.isBlank()) return
+        val option = state.modelCatalog?.models?.firstOrNull { it.id == modelId }
+        val level = option?.defaultThinking?.takeIf { it.isNotBlank() }
+            ?: state.selectedThinkingLevel
+        persistModelChoice(modelId, level)
+    }
+
+    fun setThinkingLevel(level: String) {
+        val state = _uiState.value
+        if (state.modelSaving || level.isBlank() || state.selectedChatModelId.isBlank()) return
+        persistModelChoice(state.selectedChatModelId, level)
+    }
+
+    private fun persistModelChoice(modelId: String, thinkingLevel: String) {
+        val provider = _uiState.value.defaultModel
+        val expectedSig = lastTargetSignature
+        viewModelScope.launch {
+            _uiState.update { it.copy(modelSaving = true, modelError = null) }
+            runCatching {
+                agentRepository.updateModelChoice(
+                    provider = provider,
+                    model = modelId,
+                    thinkingLevel = thinkingLevel,
+                )
+            }
+                .onSuccess { settings ->
+                    if (lastTargetSignature != expectedSig) return@onSuccess
+                    val choice = settings.chatModelFor(settings.defaultModel)
+                    _uiState.update {
+                        it.copy(
+                            defaultChatModel = choice,
+                            selectedChatModelId = choice?.id ?: modelId,
+                            selectedThinkingLevel = choice?.thinkingLevel ?: thinkingLevel,
                             modelSaving = false,
                         )
                     }
                 }
                 .onFailure { error ->
+                    if (lastTargetSignature != expectedSig) return@onFailure
                     _uiState.update {
-                        it.copy(modelSaving = false, modelError = error.message ?: "保存默认模型失败")
+                        it.copy(
+                            modelSaving = false,
+                            modelError = error.message ?: "保存模型设置失败",
+                        )
                     }
                 }
         }

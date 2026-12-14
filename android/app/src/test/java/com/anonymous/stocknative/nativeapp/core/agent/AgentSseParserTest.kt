@@ -59,7 +59,7 @@ class AgentSseParserTest {
         readAgentSse(source, json, packets::add)
 
         assertEquals(
-            listOf(AgentStreamPacket.Failure("模型调用失败")),
+            listOf(AgentStreamPacket.Failure("模型调用失败", code = "internal")),
             packets,
         )
     }

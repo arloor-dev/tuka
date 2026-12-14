@@ -3,6 +3,7 @@ package com.anonymous.stocknative.nativeapp.feature.agent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.anonymous.stocknative.nativeapp.core.agent.AGENT_MODEL_DEEPSEEK
+import com.anonymous.stocknative.nativeapp.core.agent.AgentChatModel
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentFileInput
 import com.anonymous.stocknative.nativeapp.core.agent.AgentImageInput
@@ -10,6 +11,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.AgentModelInfo
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPendingQuestion
 import com.anonymous.stocknative.nativeapp.core.agent.AgentProject
+import com.anonymous.stocknative.nativeapp.core.agent.AgentProviderCatalogResponse
 import com.anonymous.stocknative.nativeapp.core.agent.AgentQuestionAnswer
 import com.anonymous.stocknative.nativeapp.core.agent.AgentRepository
 import com.anonymous.stocknative.nativeapp.core.agent.AgentSettings
@@ -120,6 +122,12 @@ data class AgentUiState(
     /** 模型目录来自 Tuka `/api/chat/models`；加载前只兜底 DeepSeek。 */
     val availableModels: List<String> = listOf(AGENT_MODEL_DEEPSEEK),
     val modelInfos: List<AgentModelInfo> = emptyList(),
+    val defaultChatModels: Map<String, AgentChatModel> = emptyMap(),
+    val sessionChatModel: AgentChatModel? = null,
+    val chatModelResetPending: Boolean = false,
+    val modelCatalog: AgentProviderCatalogResponse? = null,
+    val modelCatalogLoading: Boolean = false,
+    val modelCatalogError: String? = null,
     val modelSettingsLoading: Boolean = false,
     /** true 表示已拿到服务端设置，或首次请求失败后已确定使用回退值。 */
     val modelSettingsInitialized: Boolean = false,
@@ -146,6 +154,13 @@ data class AgentUiState(
 
     val modelSelectorEnabled: Boolean
         get() = showModelDropdown && !modelSettingsLoading
+
+    /** 已有会话也允许在同一 provider 下切换具体模型/思考强度。 */
+    val chatModelSelectorEnabled: Boolean
+        get() = modelSettingsInitialized && !modelSettingsLoading && !running && !conversationLoading
+
+    val effectiveChatModel: AgentChatModel?
+        get() = sessionChatModel ?: defaultChatModels[selectedModel]
 
     val projectEditable: Boolean get() = modelEditable
 
@@ -214,6 +229,8 @@ data class QueuedAgentMessage(
     val images: List<PendingAgentImage>,
     val files: List<PendingAgentFile>,
     val model: String,
+    val chatModel: AgentChatModel? = null,
+    val resetChatModel: Boolean = false,
     val isEditing: Boolean = false,
 )
 
@@ -295,6 +312,16 @@ class AgentViewModel(
     private var sessionListJob: Job? = null
     private var sessionRetryJob: Job? = null
     private var modelSettingsJob: Job? = null
+    private var modelCatalogJob: Job? = null
+    private val sessionChatModels = mutableMapOf<String, AgentChatModel>()
+    private val sessionChatModelResets = mutableSetOf<String>()
+    private data class RejectedDraft(
+        val text: String,
+        val mode: String?,
+        val images: List<PendingAgentImage>,
+        val files: List<PendingAgentFile>,
+    )
+    private val sessionRejectedDrafts = mutableMapOf<String, RejectedDraft>()
     private var projectsJob: Job? = null
     private var globalEventsJob: Job? = null
     private var targetConnectJob: Job? = null
@@ -541,6 +568,11 @@ class AgentViewModel(
         sessionRetryJob = null
         modelSettingsJob?.cancel()
         modelSettingsJob = null
+        modelCatalogJob?.cancel()
+        modelCatalogJob = null
+        sessionChatModels.clear()
+        sessionChatModelResets.clear()
+        sessionRejectedDrafts.clear()
         projectsJob?.cancel()
         projectsJob = null
         probeAllTargetsJob?.cancel()
@@ -640,6 +672,12 @@ class AgentViewModel(
                 selectedModel = AGENT_MODEL_DEEPSEEK,
                 availableModels = listOf(AGENT_MODEL_DEEPSEEK),
                 modelInfos = emptyList(),
+                defaultChatModels = emptyMap(),
+                sessionChatModel = null,
+                chatModelResetPending = false,
+                modelCatalog = null,
+                modelCatalogLoading = false,
+                modelCatalogError = null,
                 modelSettingsLoading = false,
                 modelSettingsInitialized = !canConnect && !awaitingAuthRestore,
                 modelSettingsError = null,
@@ -993,6 +1031,27 @@ class AgentViewModel(
                                     }
                                 }
                             }
+                            "chat_model_updated" -> {
+                                val provider = payloadObj?.get("provider")?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                                val modelId = payloadObj?.get("model")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val level = payloadObj?.get("thinkingLevel")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                val catalogProvider = payloadObj?.get("catalogProvider")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                if (provider.isNotEmpty() && modelId.isNotEmpty() && level.isNotEmpty()) {
+                                    _uiState.update { state ->
+                                        val previous = state.defaultChatModels[provider]
+                                        val updated = AgentChatModel(
+                                            id = modelId,
+                                            thinkingLevel = level,
+                                            thinkingLevels = previous?.thinkingLevels.orEmpty(),
+                                            catalogProvider = catalogProvider.ifBlank { previous?.catalogProvider.orEmpty() },
+                                        )
+                                        state.copy(
+                                            defaultChatModels = state.defaultChatModels + (provider to updated),
+                                            modelCatalog = if (state.selectedModel == provider) null else state.modelCatalog,
+                                        )
+                                    }
+                                }
+                            }
                             "run_started" -> {
                                 loadSessions(quiet = true)
                                 val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -1275,12 +1334,26 @@ class AgentViewModel(
                 discardPendingFiles()
             }
         }
+        val nextChatModels = resolvedInfos.mapNotNull { info ->
+            info.chatModel?.let { info.name to it }
+        }.toMap()
+        val providerChangedOnDraft = current.modelEditable && nextSelected != current.selectedModel
+        if (providerChangedOnDraft) {
+            modelCatalogJob?.cancel()
+            modelCatalogJob = null
+        }
         _uiState.update { state ->
             state.copy(
                 defaultModel = resolvedDefault,
                 selectedModel = nextSelected,
                 availableModels = resolvedModels,
                 modelInfos = resolvedInfos,
+                defaultChatModels = nextChatModels,
+                sessionChatModel = if (providerChangedOnDraft) null else state.sessionChatModel,
+                chatModelResetPending = if (providerChangedOnDraft) false else state.chatModelResetPending,
+                modelCatalog = if (providerChangedOnDraft) null else state.modelCatalog,
+                modelCatalogLoading = if (providerChangedOnDraft) false else state.modelCatalogLoading,
+                modelCatalogError = if (providerChangedOnDraft) null else state.modelCatalogError,
                 modelSettingsLoading = false,
                 modelSettingsInitialized = true,
                 modelSettingsError = null,
@@ -1298,8 +1371,116 @@ class AgentViewModel(
         } else if (!current.supportsFiles(model)) {
             discardPendingFiles()
         }
+        modelCatalogJob?.cancel()
+        modelCatalogJob = null
         _uiState.update { state ->
-            state.copy(selectedModel = model)
+            state.copy(
+                selectedModel = model,
+                sessionChatModel = null,
+                chatModelResetPending = false,
+                modelCatalog = null,
+                modelCatalogLoading = false,
+                modelCatalogError = null,
+            )
+        }
+        loadModelCatalog()
+    }
+
+    fun loadModelCatalog() {
+        val state = _uiState.value
+        val provider = state.selectedModel
+        if (provider.isBlank()) return
+        val target = targetStore.currentTarget()
+        val expectedSig = lastTargetSignature
+        modelCatalogJob?.cancel()
+        _uiState.update { current ->
+            if (current.selectedModel != provider) current
+            else current.copy(modelCatalogLoading = true, modelCatalogError = null)
+        }
+        modelCatalogJob = viewModelScope.launch {
+            try {
+                val catalog = agentRepository.getModelCatalog(provider, target)
+                if (lastTargetSignature != expectedSig) return@launch
+                _uiState.update { current ->
+                    if (current.selectedModel != provider) return@update current
+                    current.copy(
+                        modelCatalog = catalog,
+                        modelCatalogLoading = false,
+                        modelCatalogError = null,
+                    )
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Throwable) {
+                if (lastTargetSignature != expectedSig) return@launch
+                _uiState.update { current ->
+                    if (current.selectedModel != provider) return@update current
+                    current.copy(
+                        modelCatalog = null,
+                        modelCatalogLoading = false,
+                        modelCatalogError = error.message ?: "加载模型目录失败",
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectChatModel(optionId: String) {
+        val state = _uiState.value
+        if (!state.chatModelSelectorEnabled) return
+        if (optionId.isBlank()) {
+            val sid = state.activeSessionId
+            if (sid != null) {
+                sessionChatModels.remove(sid)
+                sessionChatModelResets.add(sid)
+            }
+            _uiState.update {
+                it.copy(
+                    sessionChatModel = null,
+                    chatModelResetPending = it.activeSessionId != null,
+                )
+            }
+            return
+        }
+        val base = state.effectiveChatModel
+        val option = state.modelCatalog?.models?.firstOrNull { it.id == optionId }
+        val level = option?.defaultThinking?.takeIf { it.isNotBlank() }
+            ?: base?.thinkingLevel?.takeIf { it.isNotBlank() }
+            ?: "high"
+        val levels = option?.thinkingLevels?.takeIf { it.isNotEmpty() } ?: base?.thinkingLevels.orEmpty()
+        val nextChoice = AgentChatModel(
+            id = optionId,
+            thinkingLevel = level,
+            thinkingLevels = levels,
+            catalogProvider = base?.catalogProvider.orEmpty(),
+        )
+        state.activeSessionId?.let { sid ->
+            sessionChatModels[sid] = nextChoice
+            sessionChatModelResets.remove(sid)
+        }
+        _uiState.update {
+            it.copy(
+                sessionChatModel = nextChoice,
+                chatModelResetPending = false,
+            )
+        }
+    }
+
+    fun selectThinkingLevel(level: String) {
+        val state = _uiState.value
+        if (!state.chatModelSelectorEnabled || level.isBlank()) return
+        val base = state.effectiveChatModel ?: return
+        if (base.id.isBlank()) return
+        val nextChoice = base.copy(thinkingLevel = level)
+        state.activeSessionId?.let { sid ->
+            sessionChatModels[sid] = nextChoice
+            sessionChatModelResets.remove(sid)
+        }
+        _uiState.update {
+            it.copy(
+                sessionChatModel = nextChoice,
+                chatModelResetPending = false,
+            )
         }
     }
 
@@ -1523,7 +1704,16 @@ class AgentViewModel(
             _uiState.update { it.copy(sessionQuery = "") }
         }
 
-        _uiState.update { it.copy(selectedModel = it.defaultModel, conversationEpoch = it.conversationEpoch + 1) }
+        _uiState.update {
+            it.copy(
+                selectedModel = it.defaultModel,
+                sessionChatModel = null,
+                chatModelResetPending = false,
+                modelCatalog = null,
+                modelCatalogError = null,
+                conversationEpoch = it.conversationEpoch + 1,
+            )
+        }
     }
 
     /** 从其他页面带入提问草稿并切换到新对话，供用户确认或切换模型后发送。 */
@@ -1547,8 +1737,25 @@ class AgentViewModel(
         pendingExternalRunSessionId = null
         val key = sessionKey(sessionId)
         val hasLiveState = compactJobs.containsKey(key) || sessionStreams.containsKey(key) || syncJobs[key]?.isActive == true
+        modelCatalogJob?.cancel()
+        modelCatalogJob = null
         activateConversation(key, sessionId, loading = !hasLiveState)
-        _uiState.update { it.copy(conversationEpoch = it.conversationEpoch + 1) }
+        val rejectedDraft = sessionRejectedDrafts[sessionId]
+        _uiState.update { current ->
+            current.copy(
+                conversationEpoch = current.conversationEpoch + 1,
+                sessionChatModel = sessionChatModels[sessionId],
+                chatModelResetPending = sessionId in sessionChatModelResets,
+                modelCatalog = null,
+                modelCatalogLoading = false,
+                modelCatalogError = null,
+                pendingComposerPrompt = if (rejectedDraft != null) {
+                    ComposerDraft(rejectedDraft.text, rejectedDraft.mode)
+                } else current.pendingComposerPrompt,
+                pendingImages = if (rejectedDraft != null && current.pendingImages.isEmpty()) rejectedDraft.images else current.pendingImages,
+                pendingFiles = if (rejectedDraft != null && current.pendingFiles.isEmpty()) rejectedDraft.files else current.pendingFiles,
+            )
+        }
         current.sessions.firstOrNull { it.id == sessionId }?.let { session ->
             val projectId = session.projectId.orEmpty()
             val projectName = current.projects.firstOrNull { it.id == projectId }?.name.orEmpty()
@@ -1717,6 +1924,7 @@ class AgentViewModel(
         val files = state.pendingFiles
         val key = activeConversationKey
         val selectedModel = state.selectedModel
+        state.activeSessionId?.let { sessionRejectedDrafts.remove(it) }
         val view = conversationStore.get(key)
         if ((message.isEmpty() && images.isEmpty() && files.isEmpty()) ||
             state.conversationLoading || state.imageUploadsInProgress > 0 || !hasTargetConfigured()) return false
@@ -1739,6 +1947,8 @@ class AgentViewModel(
             images = images,
             files = files,
             model = selectedModel,
+            chatModel = state.sessionChatModel,
+            resetChatModel = state.chatModelResetPending,
         )
         _uiState.update { it.copy(pendingImages = emptyList(), pendingFiles = emptyList(), imageUploadError = null) }
         if (view.compacting || syncJobs[key]?.isActive == true || view.running || view.queuedMessages.isNotEmpty()) {
@@ -1811,6 +2021,8 @@ class AgentViewModel(
         val images = queuedMessage.images
         val files = queuedMessage.files
         val selectedModel = queuedMessage.model
+        val chatModel = queuedMessage.chatModel
+        val resetChatModel = queuedMessage.resetChatModel
         val imageInputs = images.map { image ->
             AgentImageInput(
                 name = image.name,
@@ -1872,6 +2084,8 @@ class AgentViewModel(
         var streamAccepted = false
         var streamReportedFailure = false
         var failureMessage: String? = null
+        var modelRejected = false
+        var rejectedFailure: AgentStreamPacket.Failure? = null
         sessionId?.let { interruptedSessionIds -= it }
 
         val expectedSig = lastTargetSignature
@@ -1884,6 +2098,8 @@ class AgentViewModel(
                     message = message,
                     mode = queuedMessage.mode,
                     model = selectedModel.takeIf { sessionId == null },
+                    chatModel = chatModel,
+                    resetChatModel = resetChatModel,
                     projectId = _uiState.value.selectedProjectId.takeIf { sessionId == null && it.isNotBlank() },
                     images = imageInputs,
                     files = fileInputs,
@@ -1892,7 +2108,7 @@ class AgentViewModel(
                     when (packet) {
                         is AgentStreamPacket.Session -> {
                             coalescer.flush()
-                            adoptStreamSession(stream, packet)
+                            adoptStreamSession(stream, packet, chatModel)
                             if (stream.stopRequested) {
                                 cancelBoundStream(stream)
                                 return@collect
@@ -1914,17 +2130,42 @@ class AgentViewModel(
                             coalescer.discard()
                             streamReportedFailure = true
                             failureMessage = packet.message
-                            updateConversation(stream.key) {
-                                it.copy(
-                                    events = it.events.filter { event -> !event.partial },
-                                    streamError = packet.message,
-                                    pendingQuestion = null,
-                                )
+                            if (packet.code == "model_switch_context_exceeded") {
+                                modelRejected = true
+                                rejectedFailure = packet
+                                updateConversation(stream.key) {
+                                    it.copy(
+                                        events = it.events.filter { event ->
+                                            !event.partial && event.id != optimisticEvent.id
+                                        },
+                                        streamError = packet.message,
+                                        pendingQuestion = null,
+                                    )
+                                }
+                            } else {
+                                updateConversation(stream.key) {
+                                    it.copy(
+                                        events = it.events.filter { event -> !event.partial },
+                                        streamError = packet.message,
+                                        pendingQuestion = null,
+                                    )
+                                }
                             }
                         }
                         is AgentStreamPacket.Done -> {
                             coalescer.flush()
                             completed = true
+                            if (resetChatModel) {
+                                val sid = packet.sessionId ?: stream.sessionId ?: sessionId
+                                if (sid != null) sessionChatModelResets.remove(sid)
+                                if (activeConversationKey == stream.key ||
+                                    (sid != null && _uiState.value.activeSessionId == sid)
+                                ) {
+                                    _uiState.update { current ->
+                                        if (current.chatModelResetPending) current.copy(chatModelResetPending = false) else current
+                                    }
+                                }
+                            }
                             (packet.sessionId ?: stream.sessionId)?.let { interruptedSessionIds -= it }
                         }
                     }
@@ -1999,7 +2240,65 @@ class AgentViewModel(
                                     )
                                 }
                             }
-                            drainQueuedMessage(stream.key)
+                            if (modelRejected) {
+                                val failure = rejectedFailure
+                                val sid = stream.sessionId ?: sessionId
+                                val prevModel = failure?.previousModel?.takeIf { it.isNotBlank() }
+                                val prevLevel = failure?.previousThinkingLevel
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: "high"
+                                if (prevModel != null && sid != null) {
+                                    val previousChoice = AgentChatModel(
+                                        id = prevModel,
+                                        thinkingLevel = prevLevel,
+                                        thinkingLevels = _uiState.value.defaultChatModels[_uiState.value.selectedModel]?.thinkingLevels.orEmpty(),
+                                        catalogProvider = _uiState.value.defaultChatModels[_uiState.value.selectedModel]?.catalogProvider.orEmpty(),
+                                    )
+                                    sessionChatModels[sid] = previousChoice
+                                    sessionChatModelResets.remove(sid)
+                                    _uiState.update { current ->
+                                        if (current.activeSessionId == sid || activeConversationKey == stream.key) {
+                                            current.copy(
+                                                sessionChatModel = previousChoice,
+                                                chatModelResetPending = false,
+                                            )
+                                        } else current
+                                    }
+                                }
+                                if (activeConversationKey == stream.key ||
+                                    (sid != null && _uiState.value.activeSessionId == sid)
+                                ) {
+                                    _uiState.update { current ->
+                                        current.copy(
+                                            pendingComposerPrompt = current.pendingComposerPrompt
+                                                ?: ComposerDraft(message, queuedMessage.mode),
+                                            pendingImages = if (current.pendingImages.isEmpty()) images else current.pendingImages,
+                                            pendingFiles = if (current.pendingFiles.isEmpty()) files else current.pendingFiles,
+                                            pendingQuestion = null,
+                                        )
+                                    }
+                                } else if (sid != null) {
+                                    sessionRejectedDrafts[sid] = RejectedDraft(
+                                        text = message,
+                                        mode = queuedMessage.mode,
+                                        images = images,
+                                        files = files,
+                                    )
+                                }
+                                if (sid != null && lastTargetSignature == expectedSig) {
+                                    val rejectedSessionId = sid
+                                    viewModelScope.launch {
+                                        runCatching { agentRepository.getSession(rejectedSessionId) }
+                                            .onSuccess { detail ->
+                                                if (lastTargetSignature == expectedSig) {
+                                                    applySessionDetail(rejectedSessionId, detail, drainQueue = false)
+                                                }
+                                            }
+                                    }
+                                }
+                            } else {
+                                drainQueuedMessage(stream.key)
+                            }
                         }
                         completed && !stream.suppressRecovery -> {
                             updateConversation(stream.key) {
@@ -2278,7 +2577,15 @@ class AgentViewModel(
     }
 
     /** 流式首帧携带会话 ID：新会话缓存和 Job 在此原子迁移到真实 session key。 */
-    private fun adoptStreamSession(stream: SessionStream, packet: AgentStreamPacket.Session) {
+    private fun adoptStreamSession(
+        stream: SessionStream,
+        packet: AgentStreamPacket.Session,
+        chatModel: AgentChatModel? = null,
+    ) {
+        if (chatModel != null) {
+            sessionChatModels[packet.sessionId] = chatModel
+            sessionChatModelResets.remove(packet.sessionId)
+        }
         val previousKey = stream.key
         val nextKey = sessionKey(packet.sessionId)
         stream.sessionId = packet.sessionId
@@ -2333,6 +2640,7 @@ class AgentViewModel(
         sessionId: String,
         detail: SessionDetailResponse,
         clearErrorOnSuccess: Boolean = false,
+        drainQueue: Boolean = true,
     ) {
         val key = sessionKey(sessionId)
         updateConversation(key) { view ->
@@ -2360,9 +2668,15 @@ class AgentViewModel(
             )
             // A recovery job can outlive navigation to another session or draft.
             if (activeConversationKey != key) return@update updated
+            detail.chatModel?.let { choice ->
+                sessionChatModels[sessionId] = choice
+            } ?: sessionChatModels.remove(sessionId)
+            sessionChatModelResets.remove(sessionId)
             updated.copy(
                 conversationLoading = false,
                 selectedModel = detail.session?.model?.takeIf { it.isNotBlank() } ?: state.selectedModel,
+                sessionChatModel = detail.chatModel,
+                chatModelResetPending = false,
                 selectedProjectId = detail.session?.projectId?.let { id ->
                     val name = state.projects.firstOrNull { it.id == id }?.name
                     appPreferences.setSelectedProjectId(state.activeTarget.id, id, name)
@@ -2373,7 +2687,7 @@ class AgentViewModel(
                 } ?: state.selectedProjectName,
             )
         }
-        if (!detail.running) drainQueuedMessage(key)
+        if (!detail.running && drainQueue) drainQueuedMessage(key)
     }
 
     /**

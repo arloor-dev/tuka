@@ -104,11 +104,49 @@ fun agentModelIcon(model: String): Int = when (model.lowercase()) {
 }
 
 @Serializable
+data class AgentChatModel(
+    val id: String,
+    val thinkingLevel: String,
+    val thinkingLevels: List<String> = emptyList(),
+    val catalogProvider: String = "",
+)
+
+@Serializable
 data class AgentModelInfo(
     val name: String,
     val supportsImages: Boolean = true,
     val supportsFiles: Boolean = false,
+    val chatModel: AgentChatModel? = null,
 )
+
+@Serializable
+data class AgentModelOption(
+    val id: String,
+    val name: String = "",
+    val thinkingLevels: List<String> = emptyList(),
+    val defaultThinking: String = "",
+    val inferred: Boolean = false,
+)
+
+@Serializable
+data class AgentProviderCatalogResponse(
+    val models: List<AgentModelOption> = emptyList(),
+    val defaultModel: String = "",
+    val source: String = "",
+    val refreshAfterSeconds: Long = 0L,
+)
+
+fun agentThinkingLevelLabel(level: String): String = when (level) {
+    "auto" -> "模型默认"
+    "off" -> "关闭"
+    "minimal" -> "极低"
+    "low" -> "低"
+    "medium" -> "中"
+    "high" -> "高"
+    "xhigh" -> "超高"
+    "max" -> "最高"
+    else -> level.ifBlank { "默认" }
+}
 
 @Serializable
 data class AgentModelCatalogResponse(
@@ -155,6 +193,9 @@ data class AgentSettings(
 
     fun supportsFiles(model: String): Boolean =
         modelInfos.firstOrNull { it.name == model }?.supportsFiles ?: agentModelSupportsFiles(model)
+
+    fun chatModelFor(model: String): AgentChatModel? =
+        modelInfos.firstOrNull { it.name == model }?.chatModel
 }
 
 /**
@@ -244,6 +285,7 @@ data class ImageDimension(val width: Int = 0, val height: Int = 0)
 @Serializable
 data class SessionDetailResponse(
     val canCompact: Boolean? = null,
+    val chatModel: AgentChatModel? = null,
     val session: ChatSession? = null,
     val events: List<AgentEvent> = emptyList(),
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
@@ -631,7 +673,12 @@ sealed interface AgentStreamPacket {
     data class Event(val event: AgentEvent) : AgentStreamPacket
 
     /** 上游以 error 帧通报失败(模型错误、限流等),流随后结束。 */
-    data class Failure(val message: String) : AgentStreamPacket
+    data class Failure(
+        val message: String,
+        val code: String? = null,
+        val previousModel: String? = null,
+        val previousThinkingLevel: String? = null,
+    ) : AgentStreamPacket
 
     data class Done(val sessionId: String?) : AgentStreamPacket
 }

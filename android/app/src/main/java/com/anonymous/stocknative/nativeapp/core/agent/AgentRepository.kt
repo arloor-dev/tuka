@@ -325,6 +325,46 @@ class AgentRepository(
         updated
     }
 
+    suspend fun getModelCatalog(
+        provider: String,
+        target: TukaTarget = requireTarget(),
+    ): AgentProviderCatalogResponse = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url("${target.baseUrl}/api/chat/model-catalog?provider=${provider.trim()}")
+            .withTukaAuth(target)
+            .get()
+            .build()
+        json.decodeFromString<AgentProviderCatalogResponse>(execute(request))
+    }
+
+    suspend fun updateModelChoice(
+        provider: String,
+        model: String,
+        thinkingLevel: String,
+    ): AgentSettings = withContext(Dispatchers.IO) {
+        val target = requireTarget()
+        val payload = buildJsonObject {
+            put("provider", provider)
+            put("model", model)
+            put("thinkingLevel", thinkingLevel)
+        }.toString()
+        val request = Request.Builder()
+            .url("${target.baseUrl}/api/chat/settings/model-choice")
+            .withTukaAuth(target)
+            .put(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        execute(request)
+        val updated = getSettings(target = target)
+        _settingsUpdates.tryEmit(
+            TargetSettingsUpdate(
+                targetId = target.id,
+                baseUrl = target.baseUrl,
+                settings = updated,
+            ),
+        )
+        updated
+    }
+
     suspend fun listSkills(): AgentSkillListResponse = AgentSkillListResponse(emptyList())
 
     suspend fun getSkill(name: String): AgentSkillDetailResponse = AgentSkillDetailResponse(null)
@@ -711,6 +751,8 @@ class AgentRepository(
         message: String,
         mode: String? = null,
         model: String? = null,
+        chatModel: AgentChatModel? = null,
+        resetChatModel: Boolean = false,
         projectId: String? = null,
         images: List<AgentImageInput> = emptyList(),
         files: List<AgentFileInput> = emptyList(),
@@ -726,6 +768,17 @@ class AgentRepository(
             put("message", message)
             mode?.takeIf { it.isNotBlank() }?.let { put("mode", it) }
             model?.let { put("model", it) }
+            if (chatModel != null && chatModel.id.isNotBlank()) {
+                put("chatModel", buildJsonObject {
+                    put("id", chatModel.id)
+                    put("thinkingLevel", chatModel.thinkingLevel)
+                })
+            } else if (resetChatModel) {
+                put("chatModel", buildJsonObject {
+                    put("id", "")
+                    put("thinkingLevel", "")
+                })
+            }
             projectId?.takeIf { it.isNotBlank() && sessionId == null }?.let { put("projectId", it) }
             if (images.isNotEmpty()) {
                 putJsonArray("images") {
@@ -944,10 +997,29 @@ internal fun readAgentSse(
                 }
             }
             "error" -> {
+                val nested = runCatching { payload?.get("error")?.jsonObject }.getOrNull()
                 val message = payload?.get("message")?.jsonPrimitive?.contentOrNull
+                    ?: nested?.get("message")?.jsonPrimitive?.contentOrNull
                     ?: payload?.get("error")?.jsonPrimitive?.contentOrNull
                     ?: data
-                onPacket(AgentStreamPacket.Failure(message.ifBlank { "Agent 执行失败" }))
+                val code = payload?.get("code")?.jsonPrimitive?.contentOrNull
+                    ?: payload?.get("errorCode")?.jsonPrimitive?.contentOrNull
+                    ?: nested?.get("code")?.jsonPrimitive?.contentOrNull
+                    ?: nested?.get("type")?.jsonPrimitive?.contentOrNull
+                val previousModel = payload?.get("previousModel")?.jsonPrimitive?.contentOrNull
+                    ?: payload?.get("previous_model")?.jsonPrimitive?.contentOrNull
+                    ?: nested?.get("previousModel")?.jsonPrimitive?.contentOrNull
+                val previousThinkingLevel = payload?.get("previousThinkingLevel")?.jsonPrimitive?.contentOrNull
+                    ?: payload?.get("previous_thinking_level")?.jsonPrimitive?.contentOrNull
+                    ?: nested?.get("previousThinkingLevel")?.jsonPrimitive?.contentOrNull
+                onPacket(
+                    AgentStreamPacket.Failure(
+                        message = message.ifBlank { "Agent 执行失败" },
+                        code = code,
+                        previousModel = previousModel,
+                        previousThinkingLevel = previousThinkingLevel,
+                    ),
+                )
             }
             "done" -> {
                 val sessionId = payload?.get("sessionId")?.jsonPrimitive?.contentOrNull

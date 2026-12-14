@@ -12,6 +12,9 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -29,6 +32,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -39,6 +44,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -117,6 +123,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -160,6 +167,7 @@ import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
@@ -198,7 +206,9 @@ import coil.request.SuccessResult
 import coil.size.Size
 import com.anonymous.stocknative.nativeapp.core.agent.AgentAttachmentDownloader
 import com.anonymous.stocknative.nativeapp.core.agent.AgentCacheAnomaly
+import com.anonymous.stocknative.nativeapp.core.agent.AgentChatModel
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
+import com.anonymous.stocknative.nativeapp.core.agent.AgentProviderCatalogResponse
 import com.anonymous.stocknative.nativeapp.core.agent.AgentImageProxy
 import com.anonymous.stocknative.nativeapp.core.agent.ImageDimension
 import com.anonymous.stocknative.nativeapp.core.agent.ResolvedAgentAssetKind
@@ -223,6 +233,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.agentModelIcon
 import com.anonymous.stocknative.nativeapp.core.agent.sourceLabel
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelLabel
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSubtitle
+import com.anonymous.stocknative.nativeapp.core.agent.agentThinkingLevelLabel
 import com.anonymous.stocknative.nativeapp.ui.Background
 import com.anonymous.stocknative.nativeapp.ui.BannerTone
 import com.anonymous.stocknative.nativeapp.ui.Border
@@ -252,6 +263,7 @@ import com.anonymous.stocknative.nativeapp.ui.computePulseAlpha
 import com.anonymous.stocknative.nativeapp.ui.rememberContinuousElapsedMillis
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -540,6 +552,9 @@ fun AgentScreen(
         onRollback = viewModel::rollbackTurn,
         onDismissError = viewModel::dismissStreamError,
         onSelectModel = viewModel::selectModel,
+        onLoadModelCatalog = viewModel::loadModelCatalog,
+        onSelectChatModel = viewModel::selectChatModel,
+        onSelectThinkingLevel = viewModel::selectThinkingLevel,
         onSelectProject = viewModel::selectProject,
         onAttachImage = { galleryPickerVisible = true },
         onPasteImages = handleAttachmentsSelected,
@@ -1178,6 +1193,9 @@ internal fun AgentChatContent(
     onRollback: (AgentEvent, (Result<Unit>) -> Unit) -> Unit,
     onDismissError: () -> Unit,
     onSelectModel: (String) -> Unit,
+    onLoadModelCatalog: () -> Unit = {},
+    onSelectChatModel: (String) -> Unit = {},
+    onSelectThinkingLevel: (String) -> Unit = {},
     onSelectProject: (String) -> Unit,
     onAttachImage: () -> Unit,
     onPasteImages: (List<Uri>) -> Unit,
@@ -1926,7 +1944,6 @@ internal fun AgentChatContent(
             !uiState.conversationLoading &&
             uiState.imageUploadsInProgress == 0 &&
             !uiState.targetOfflineOrAuthError
-        val composerShape = RoundedCornerShape(24.dp)
         val attachEnabled = usedAttachmentSlots < MAX_AGENT_ATTACHMENTS &&
             !uiState.conversationLoading &&
             !uiState.targetOfflineOrAuthError
@@ -1952,167 +1969,200 @@ internal fun AgentChatContent(
         }
         val supportsImages = uiState.supportsImages(uiState.selectedModel)
         val supportsFiles = uiState.supportsFiles(uiState.selectedModel)
+        val density = LocalDensity.current
+        val imeVisible = WindowInsets.ime.getBottom(density) > 0
+        val composerExpanded = imeVisible || input.isNotEmpty()
+        val adaptiveComposerShape = RoundedCornerShape(if (composerExpanded) 22.dp else 24.dp)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = SpacingSm),
         ) {
-        Row(
+        ComposerLayout(
+            expanded = composerExpanded,
             modifier = Modifier
                 .fillMaxWidth()
+                .animateContentSize(animationSpec = spring(stiffness = Spring.StiffnessMediumLow))
                 .shadow(
                     elevation = if (composerFocused) 6.dp else 4.dp,
-                    shape = composerShape,
+                    shape = adaptiveComposerShape,
                     clip = false,
                     ambientColor = composerShadowColor,
                     spotColor = composerShadowColor,
                 )
-                .clip(composerShape)
+                .clip(adaptiveComposerShape)
                 .background(Card)
                 .border(
                     width = 1.dp,
                     color = composerBorderColor,
-                    shape = composerShape,
+                    shape = adaptiveComposerShape,
                 )
-                .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            key(uiState.activeTarget.id, conversationKey) {
-                val compactEnabled = !uiState.activeSessionId.isNullOrBlank() &&
-                    !uiState.conversationLoading &&
-                    !uiState.running &&
-                    !uiState.compacting &&
-                    !rollbackBusy &&
-                    uiState.pendingQuestion == null &&
-                    !uiState.targetOfflineOrAuthError &&
-                    uiState.capabilities?.features?.manualCompaction == true &&
-                    (uiState.canCompact ?: remember(uiState.events) { hasCompactableHistory(uiState.events) })
-                ComposerMenu(
-                    showImages = supportsImages,
-                    showFiles = supportsFiles,
-                    attachEnabled = attachEnabled,
-                    plan = planMode,
-                    planEnabled = !uiState.conversationLoading && !rollbackBusy,
-                    compactEnabled = compactEnabled,
-                    onCamera = onAttachCamera,
-                    onPhotos = onAttachImage,
-                    onFiles = onAttachFile,
-                    onTogglePlan = {
-                        planMode = !planMode
-                        focusComposer = true
-                    },
-                    onCompact = onCompact,
-                )
-            }
-            BasicTextField(
-                state = inputState,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 34.dp, max = 184.dp)
-                    .focusRequester(composerFocus)
-                    .onFocusChanged { composerFocused = it.isFocused }
-                    .contentReceiver { content ->
-                        receivePastedImages(
-                            content = content,
-                            context = context,
-                            supportsImages = supportsImages,
-                            remainingSlots = MAX_AGENT_ATTACHMENTS - usedAttachmentSlots,
-                            onImages = onPasteImages,
-                        )
-                    }
-                    .testTag("agent.input"),
-                lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 7),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                enabled = !uiState.conversationLoading,
-                textStyle = ChatBodyTextStyle.copy(
-                    color = TextPrimary,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
+                .padding(
+                    start = if (composerExpanded) 8.dp else 6.dp,
+                    end = if (composerExpanded) 8.dp else 6.dp,
+                    top = if (composerExpanded) 8.dp else 6.dp,
+                    bottom = 6.dp,
                 ),
-                cursorBrush = SolidColor(Primary),
-                decorator = { innerTextField ->
-                    Box(contentAlignment = Alignment.CenterStart) {
-                        if (input.isEmpty()) {
-                            Text(
-                                text = when {
-                                    planMode -> "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
-                                    supportsFiles -> "输入消息，或添加附件"
-                                    supportsImages -> "输入消息，或添加图片"
-                                    else -> "输入消息"
-                                },
-                                style = ChatBodyTextStyle.copy(fontSize = 14.sp, lineHeight = 20.sp),
-                                color = TextSubtle,
-                            )
-                        }
-                        innerTextField()
-                    }
-                },
-            )
-            AgentModelSelector(
-                selectedModel = uiState.selectedModel,
-                models = uiState.availableModels,
-                initialized = uiState.modelSettingsInitialized,
-                enabled = uiState.modelSelectorEnabled,
-                showDropdown = uiState.showModelDropdown,
-                locked = !modelEditable,
-                onSelectModel = onSelectModel,
-            )
-            if (uiState.running) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(32.dp)
-                        .shadow(
-                            elevation = 4.dp,
-                            shape = CircleShape,
-                            ambientColor = Color.Black.copy(alpha = 0.2f),
-                            spotColor = Color.Black.copy(alpha = 0.2f),
-                        )
-                        .clip(CircleShape)
-                        .background(TextPrimary)
-                        .semantics { contentDescription = "停止生成" }
-                        .clickable(onClick = onStop),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(13.dp)
-                            .border(2.dp, Card, RoundedCornerShape(3.dp)),
+            attach = {
+                key(uiState.activeTarget.id, conversationKey) {
+                    val compactEnabled = !uiState.activeSessionId.isNullOrBlank() &&
+                        !uiState.conversationLoading &&
+                        !uiState.running &&
+                        !uiState.compacting &&
+                        !rollbackBusy &&
+                        uiState.pendingQuestion == null &&
+                        !uiState.targetOfflineOrAuthError &&
+                        uiState.capabilities?.features?.manualCompaction == true &&
+                        (uiState.canCompact ?: remember(uiState.events) { hasCompactableHistory(uiState.events) })
+                    ComposerMenu(
+                        showImages = supportsImages,
+                        showFiles = supportsFiles,
+                        attachEnabled = attachEnabled,
+                        plan = planMode,
+                        planEnabled = !uiState.conversationLoading && !rollbackBusy,
+                        compactEnabled = compactEnabled,
+                        onCamera = onAttachCamera,
+                        onPhotos = onAttachImage,
+                        onFiles = onAttachFile,
+                        onTogglePlan = {
+                            planMode = !planMode
+                            focusComposer = true
+                        },
+                        onCompact = onCompact,
                     )
                 }
-            }
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(32.dp)
-                    .shadow(
-                        elevation = if (canSend) 4.dp else 0.dp,
-                        shape = CircleShape,
-                        ambientColor = Primary.copy(alpha = 0.28f),
-                        spotColor = Primary.copy(alpha = 0.28f),
-                    )
-                    .clip(CircleShape)
-                    .background(brush = sendBrush, shape = CircleShape)
-                    .testTag("agent.send")
-                    .clickable(enabled = canSend) {
-                        followOutput = true
-                        if (onSend(inputState.text.toString(), if (planMode) "plan" else null)) {
-                            planMode = false
-                            inputState.clearText()
-                            // 发送后收起键盘,避免遮挡刚到达的回复。
-                            keyboardController?.hide()
-                            focusManager.clearFocus()
+            },
+            input = {
+                BasicTextField(
+                    state = inputState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 32.dp, max = 160.dp)
+                        .padding(vertical = 2.dp)
+                        .focusRequester(composerFocus)
+                        .onFocusChanged { composerFocused = it.isFocused }
+                        .contentReceiver { content ->
+                            receivePastedImages(
+                                content = content,
+                                context = context,
+                                supportsImages = supportsImages,
+                                remainingSlots = MAX_AGENT_ATTACHMENTS - usedAttachmentSlots,
+                                onImages = onPasteImages,
+                            )
+                        }
+                        .testTag("agent.input"),
+                    lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 6),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                    enabled = !uiState.conversationLoading,
+                    textStyle = ChatBodyTextStyle.copy(
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                    ),
+                    cursorBrush = SolidColor(Primary),
+                    decorator = { innerTextField ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (input.isEmpty()) {
+                                Text(
+                                    text = when {
+                                        planMode -> "Plan 模式：描述需求或修改意见，仅调研并编写方案…"
+                                        supportsFiles -> "输入消息，或添加附件"
+                                        supportsImages -> "输入消息，或添加图片"
+                                        else -> "输入消息"
+                                    },
+                                    style = ChatBodyTextStyle.copy(fontSize = 14.sp, lineHeight = 20.sp),
+                                    color = TextSubtle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            innerTextField()
                         }
                     },
-            ) {
-                Icon(
-                    imageVector = Icons.Default.ArrowUpward,
-                    contentDescription = "发送",
-                    tint = if (canSend) MaterialTheme.colorScheme.onPrimary else TextSubtle,
-                    modifier = Modifier.size(16.dp),
                 )
-            }
-        }
+            },
+            model = {
+                AgentModelSelector(
+                    selectedModel = uiState.selectedModel,
+                    models = uiState.availableModels,
+                    initialized = uiState.modelSettingsInitialized,
+                    enabled = uiState.chatModelSelectorEnabled,
+                    compact = !composerExpanded,
+                    locked = !modelEditable,
+                    effectiveChatModel = uiState.effectiveChatModel,
+                    followsSettings = uiState.sessionChatModel == null,
+                    defaultChatModel = uiState.defaultChatModels[uiState.selectedModel],
+                    modelCatalog = uiState.modelCatalog,
+                    catalogLoading = uiState.modelCatalogLoading,
+                    catalogError = uiState.modelCatalogError,
+                    onLoadCatalog = onLoadModelCatalog,
+                    onSelectModel = onSelectModel,
+                    onSelectChatModel = onSelectChatModel,
+                    onSelectThinkingLevel = onSelectThinkingLevel,
+                )
+            },
+            actions = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (uiState.running) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .shadow(
+                                    elevation = 4.dp,
+                                    shape = CircleShape,
+                                    ambientColor = Color.Black.copy(alpha = 0.2f),
+                                    spotColor = Color.Black.copy(alpha = 0.2f),
+                                )
+                                .clip(CircleShape)
+                                .background(TextPrimary)
+                                .semantics { contentDescription = "停止生成" }
+                                .clickable(onClick = onStop),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(13.dp)
+                                    .border(2.dp, Card, RoundedCornerShape(3.dp)),
+                            )
+                        }
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .shadow(
+                                elevation = if (canSend) 4.dp else 0.dp,
+                                shape = CircleShape,
+                                ambientColor = Primary.copy(alpha = 0.28f),
+                                spotColor = Primary.copy(alpha = 0.28f),
+                            )
+                            .clip(CircleShape)
+                            .background(brush = sendBrush, shape = CircleShape)
+                            .testTag("agent.send")
+                            .clickable(enabled = canSend) {
+                                followOutput = true
+                                if (onSend(inputState.text.toString(), if (planMode) "plan" else null)) {
+                                    planMode = false
+                                    inputState.clearText()
+                                    // 发送后收起键盘,避免遮挡刚到达的回复。
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus()
+                                }
+                            },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ArrowUpward,
+                            contentDescription = "发送",
+                            tint = if (canSend) MaterialTheme.colorScheme.onPrimary else TextSubtle,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            },
+        )
         }
         }
     }
@@ -2421,57 +2471,177 @@ private fun ComposerMenuItem(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ComposerLayout(
+    expanded: Boolean,
+    modifier: Modifier = Modifier,
+    attach: @Composable () -> Unit,
+    input: @Composable () -> Unit,
+    model: @Composable () -> Unit,
+    actions: @Composable () -> Unit,
+) {
+    Layout(
+        content = {
+            Box { attach() }
+            Box { input() }
+            Box { model() }
+            Box { actions() }
+        },
+        modifier = modifier,
+    ) { measurables, constraints ->
+        val gapPx = 6.dp.roundToPx()
+        val rowGapPx = 4.dp.roundToPx()
+        val textInsetPx = 4.dp.roundToPx()
+        val maxW = constraints.maxWidth
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+
+        if (!expanded) {
+            val attachP = measurables[0].measure(loose)
+            val modelP = measurables[2].measure(loose)
+            val actionsP = measurables[3].measure(loose)
+            val inputWidth = (maxW - attachP.width - modelP.width - actionsP.width - gapPx * 3)
+                .coerceAtLeast(0)
+            val inputP = measurables[1].measure(
+                loose.copy(minWidth = inputWidth, maxWidth = inputWidth),
+            )
+            val totalHeight = maxOf(attachP.height, inputP.height, modelP.height, actionsP.height)
+            layout(maxW, totalHeight) {
+                var x = 0
+                attachP.placeRelative(x, (totalHeight - attachP.height) / 2)
+                x += attachP.width + gapPx
+                inputP.placeRelative(x, (totalHeight - inputP.height) / 2)
+                x += inputP.width + gapPx
+                modelP.placeRelative(x, (totalHeight - modelP.height) / 2)
+                actionsP.placeRelative(maxW - actionsP.width, (totalHeight - actionsP.height) / 2)
+            }
+        } else {
+            val inputWidth = (maxW - textInsetPx * 2).coerceAtLeast(0)
+            val inputP = measurables[1].measure(
+                loose.copy(minWidth = inputWidth, maxWidth = inputWidth),
+            )
+            val attachP = measurables[0].measure(loose)
+            val actionsP = measurables[3].measure(loose)
+            val maxModelWidth = (maxW - attachP.width - actionsP.width - gapPx * 2)
+                .coerceAtLeast(0)
+            val modelP = measurables[2].measure(loose.copy(maxWidth = maxModelWidth))
+            val row2Height = maxOf(attachP.height, modelP.height, actionsP.height)
+            val totalHeight = inputP.height + rowGapPx + row2Height
+            layout(maxW, totalHeight) {
+                inputP.placeRelative(textInsetPx, 0)
+                val row2Top = inputP.height + rowGapPx
+                attachP.placeRelative(0, row2Top + (row2Height - attachP.height) / 2)
+                modelP.placeRelative(
+                    attachP.width + gapPx,
+                    row2Top + (row2Height - modelP.height) / 2,
+                )
+                actionsP.placeRelative(
+                    maxW - actionsP.width,
+                    row2Top + (row2Height - actionsP.height) / 2,
+                )
+            }
+        }
+    }
+}
+
+private fun compactChatModelLabel(provider: String, modelId: String): String {
+    val raw = modelId.trim()
+    if (raw.isEmpty()) return agentModelLabel(provider)
+    val withoutPrefix = when (provider.lowercase()) {
+        "deepseek" -> raw.removePrefix("deepseek-").removePrefix("DeepSeek-")
+        "openai" -> raw.removePrefix("gpt-").removePrefix("GPT-")
+        "gemini" -> raw.removePrefix("gemini-").removePrefix("Gemini-")
+        "grok" -> raw.removePrefix("grok-").removePrefix("Grok-")
+        else -> raw
+    }.ifBlank { raw }
+    return withoutPrefix.removeSuffix("-preview").ifBlank { withoutPrefix }
+}
+
+private fun compactThinkingLevelLabel(level: String): String =
+    if (level == "auto") "默认" else agentThinkingLevelLabel(level)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun AgentModelSelector(
     selectedModel: String,
     models: List<String>,
     initialized: Boolean,
     enabled: Boolean,
-    showDropdown: Boolean,
+    compact: Boolean,
     locked: Boolean,
+    effectiveChatModel: AgentChatModel?,
+    followsSettings: Boolean,
+    defaultChatModel: AgentChatModel?,
+    modelCatalog: AgentProviderCatalogResponse?,
+    catalogLoading: Boolean,
+    catalogError: String?,
+    onLoadCatalog: () -> Unit,
     onSelectModel: (String) -> Unit,
+    onSelectChatModel: (String) -> Unit,
+    onSelectThinkingLevel: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    Box {
-        Row(
-            modifier = Modifier
-                .height(30.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .clickable {
-                    when {
-                        enabled -> expanded = true
-                        locked -> Toast.makeText(
-                            context,
-                            "已有对话不能切换模型",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+    val keyboardController = LocalSoftwareKeyboardController.current
+    Row(
+        modifier = Modifier
+            .height(32.dp)
+            .then(if (compact) Modifier else Modifier.widthIn(max = 172.dp))
+            .clip(RoundedCornerShape(10.dp))
+            .testTag("agent.modelSelector")
+            .clickable {
+                when {
+                    enabled -> {
+                        keyboardController?.hide()
+                        expanded = true
                     }
+                    locked -> Toast.makeText(
+                        context,
+                        "已有对话只能修改具体模型和思考强度",
+                        Toast.LENGTH_SHORT,
+                    ).show()
                 }
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (initialized) {
-                Icon(
-                    painter = painterResource(agentModelIcon(selectedModel)),
-                    contentDescription = agentModelLabel(selectedModel),
-                    tint = agentModelIconTint(selectedModel),
-                    modifier = Modifier.size(20.dp),
-                )
-            } else {
-                // 保留最终 Logo 的尺寸，首次设置尚未返回时不绘制错误的默认模型。
-                Spacer(modifier = Modifier.size(20.dp))
             }
-            if (showDropdown) {
-                Icon(
-                    imageVector = Icons.Default.KeyboardArrowDown,
-                    contentDescription = "选择模型",
-                    tint = TextSubtle,
-                    modifier = Modifier.size(13.dp),
-                )
+            .padding(horizontal = if (compact) 6.dp else 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 5.dp),
+    ) {
+        if (initialized) {
+            Icon(
+                painter = painterResource(agentModelIcon(selectedModel)),
+                contentDescription = agentModelLabel(selectedModel),
+                tint = agentModelIconTint(selectedModel),
+                modifier = Modifier.size(if (compact) 20.dp else 17.dp),
+            )
+            if (!compact) {
+                if (effectiveChatModel != null) {
+                    Text(
+                        text = compactChatModelLabel(selectedModel, effectiveChatModel.id),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Text(
+                        text = compactThinkingLevelLabel(effectiveChatModel.thinkingLevel),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSubtle,
+                        maxLines = 1,
+                    )
+                } else {
+                    Text(
+                        text = agentModelLabel(selectedModel),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
+        } else {
+            Spacer(modifier = Modifier.size(if (compact) 20.dp else 17.dp))
         }
     }
     if (expanded) {
@@ -2482,11 +2652,21 @@ private fun AgentModelSelector(
             contentHeightPx = contentHeightPx,
             onUnexpectedHidden = { expanded = false },
         )
+        // 等底部弹窗完成首帧展开后再拉取模型目录，避免打开动画期间高度突变引起锚点异常关闭。
+        LaunchedEffect(sheetState, selectedModel) {
+            snapshotFlow { sheetState.currentValue }.first { it != SheetValue.Hidden }
+            if (modelCatalog == null && !catalogLoading) {
+                onLoadCatalog()
+            }
+        }
         ModalBottomSheet(
             onDismissRequest = { expanded = false },
             sheetState = sheetState,
             containerColor = Card,
             contentWindowInsets = { WindowInsets.statusBars },
+            modifier = Modifier
+                .semantics { testTagsAsResourceId = true }
+                .testTag("agent.modelSheet"),
         ) {
             Column(
                 modifier = Modifier
@@ -2495,54 +2675,291 @@ private fun AgentModelSelector(
                     .navigationBarsPadding()
                     .verticalScroll(rememberScrollState()),
             ) {
-                Text(
-                    text = "选择模型",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = TextPrimary,
-                    modifier = Modifier.padding(horizontal = 20.dp),
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                models.forEach { model ->
-                    val selected = model == selectedModel
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "模型与思考设置",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { expanded = false },
+                        modifier = Modifier.testTag("agent.modelSheet.done"),
+                    ) {
+                        Text("完成", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                if (locked) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable {
-                                expanded = false
-                                onSelectModel(model)
-                            }
-                            .padding(horizontal = 20.dp, vertical = 13.dp),
+                            .padding(horizontal = 20.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CardVariant.copy(alpha = 0.72f))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
-                            painter = painterResource(agentModelIcon(model)),
+                            painter = painterResource(agentModelIcon(selectedModel)),
                             contentDescription = null,
-                            tint = agentModelIconTint(model),
-                            modifier = Modifier.size(22.dp),
+                            tint = agentModelIconTint(selectedModel),
+                            modifier = Modifier.size(18.dp),
                         )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = agentModelLabel(model),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = if (selected) Primary else TextPrimary,
-                            )
-                            val subtitle = agentModelSubtitle(model)
-                            if (subtitle.isNotEmpty()) {
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = TextSubtle,
-                                )
+                        Text(
+                            text = agentModelLabel(selectedModel),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(modifier = Modifier.weight(1f))
+                        Text(
+                            text = "已有对话不可更换提供商",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSubtle,
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "模型提供商",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSubtle,
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        models.chunked(2).forEach { rowModels ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                rowModels.forEach { model ->
+                                    val selected = model == selectedModel
+                                    val chipShape = RoundedCornerShape(12.dp)
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(chipShape)
+                                            .background(if (selected) PrimaryContainer.copy(alpha = 0.75f) else Card)
+                                            .border(
+                                                width = 1.dp,
+                                                color = if (selected) Primary else Border,
+                                                shape = chipShape,
+                                            )
+                                            .testTag("agent.modelProvider.$model")
+                                            .clickable { onSelectModel(model) }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(agentModelIcon(model)),
+                                            contentDescription = null,
+                                            tint = agentModelIconTint(model),
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = agentModelLabel(model),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = if (selected) Primary else TextPrimary,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                                if (rowModels.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
                             }
                         }
-                        if (selected) {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = null,
-                                tint = Primary,
-                                modifier = Modifier.size(20.dp),
+                    }
+                }
+                val selectedOption = modelCatalog?.models?.firstOrNull { it.id == effectiveChatModel?.id }
+                val levels = buildList {
+                    addAll(
+                        selectedOption?.thinkingLevels?.takeIf { it.isNotEmpty() }
+                            ?: effectiveChatModel?.thinkingLevels.orEmpty()
+                    )
+                    if (selectedModel != "deepseek") add("auto")
+                    if (isEmpty()) addAll(listOf("low", "medium", "high"))
+                }.distinct()
+                HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = Border)
+                Text(
+                    text = "思考强度",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSubtle,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    levels.forEach { level ->
+                        val selected = effectiveChatModel?.thinkingLevel == level
+                        val levelShape = RoundedCornerShape(10.dp)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .widthIn(min = 64.dp)
+                                .clip(levelShape)
+                                .background(if (selected) PrimaryContainer.copy(alpha = 0.75f) else Card)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (selected) Primary else Border,
+                                    shape = levelShape,
+                                )
+                                .testTag("agent.thinkingLevel.$level")
+                                .clickable { onSelectThinkingLevel(level) }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = agentThinkingLevelLabel(level),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (selected) Primary else TextPrimary,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             )
+                        }
+                    }
+                }
+                HorizontalDivider(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), color = Border)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "具体模型",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = TextSubtle,
+                    )
+                    if (catalogLoading) {
+                        LoadingSpinner(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp)
+                        Text(
+                            text = "加载目录中…",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSubtle,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                if (!catalogError.isNullOrBlank() && !catalogLoading) {
+                    Text(
+                        text = catalogError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Danger,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                    )
+                }
+                val options = when {
+                    modelCatalog?.models?.isNotEmpty() == true -> modelCatalog.models
+                    effectiveChatModel != null -> listOf(
+                        com.anonymous.stocknative.nativeapp.core.agent.AgentModelOption(
+                            id = effectiveChatModel.id,
+                            thinkingLevels = effectiveChatModel.thinkingLevels,
+                            defaultThinking = effectiveChatModel.thinkingLevel,
+                        ),
+                    )
+                    else -> emptyList()
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (followsSettings) PrimaryContainer.copy(alpha = 0.7f) else Color.Transparent)
+                            .testTag("agent.chatModel.followSettings")
+                            .clickable { onSelectChatModel("") }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "跟随设置",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (followsSettings) Primary else TextPrimary,
+                                fontWeight = if (followsSettings) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                            Text(
+                                text = defaultChatModel?.let { "${it.id} · ${agentThinkingLevelLabel(it.thinkingLevel)}" }
+                                    ?: "当前实例默认",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSubtle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (followsSettings) {
+                            Icon(Icons.Default.Check, null, tint = Primary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    options.forEach { option ->
+                        val selected = !followsSettings && effectiveChatModel?.id == option.id
+                        val hasDistinctName = option.name.isNotEmpty() && option.name != option.id
+                        val desc = buildList {
+                            if (hasDistinctName) add(option.id)
+                            if (option.defaultThinking.isNotBlank()) {
+                                val inferredSuffix = if (option.inferred) "（推断）" else ""
+                                add("默认 ${agentThinkingLevelLabel(option.defaultThinking)}$inferredSuffix")
+                            }
+                        }.joinToString(" · ")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) PrimaryContainer.copy(alpha = 0.7f) else Color.Transparent)
+                                .testTag("agent.chatModel.${option.id}")
+                                .clickable { onSelectChatModel(option.id) }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (hasDistinctName) option.name else option.id,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (selected) Primary else TextPrimary,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (desc.isNotBlank()) {
+                                    Text(
+                                        text = desc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSubtle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            if (selected) {
+                                Icon(Icons.Default.Check, null, tint = Primary, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
                 }

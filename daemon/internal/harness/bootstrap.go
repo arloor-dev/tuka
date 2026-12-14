@@ -762,13 +762,19 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			toolDecls := buildIdleToolDeclarations(append(providerTools, workTools...))
 			idleTargets[provider] = func(ctx context.Context, sess session.Session) contextcompact.IdleModelTarget {
 				choice := api.SessionChatModel(sess)
-				modelName := cmp.Or(choice.ID, stack.ModelName)
+				modelName := choice.ID
+				thinkingLevel := choice.ThinkingLevel
+				if modelName == "" {
+					defaultModel, defaultThinking := stack.LLM.Defaults()
+					modelName = cmp.Or(defaultModel, stack.ModelName)
+					thinkingLevel = defaultThinking.Level
+				}
 				limits := catalogs.RuntimeLimits(ctx, modelRuntime, modelName)
 				return contextcompact.IdleModelTarget{
 					Provider: provider,
 					BindSummary: func(ctx context.Context) context.Context {
-						if choice.ID != "" {
-							ctx = stack.LLM.WithTurnModel(ctx, modelName, choice.ThinkingLevel)
+						if modelName != "" {
+							ctx = stack.LLM.WithTurnModel(ctx, modelName, thinkingLevel)
 						}
 						return stack.LLM.WithTurnBudget(ctx, adkbridge.TurnBudget{Limits: limits})
 					},
@@ -776,8 +782,8 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 					HardThreshold:      stack.LLM.CompactionThresholdFor(limits),
 					EventRetentionSize: idleRetention,
 					Estimate: func(estCtx context.Context, events []*session.Event) (int, error) {
-						if choice.ID != "" {
-							estCtx = stack.LLM.WithTurnModel(estCtx, modelName, choice.ThinkingLevel)
+						if modelName != "" {
+							estCtx = stack.LLM.WithTurnModel(estCtx, modelName, thinkingLevel)
 						}
 						return stack.LLM.EstimateBudget(estCtx, buildIdleEstimateRequest(modelName, cfg.Instruction, toolDecls, events))
 					},

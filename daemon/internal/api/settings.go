@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -235,6 +236,8 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
 		return
 	}
+	s.modelChoiceMu.Lock()
+	defer s.modelChoiceMu.Unlock()
 	var raw map[string]json.RawMessage
 	if err := decodeJSON(request.Body, 64<<10, &raw); err != nil || raw == nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "模型设置请求格式无效")
@@ -266,9 +269,9 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 	}
 	runtimeProvider := provider
 	switch provider {
-	case "openaiOAuth":
+	case "openaioauth":
 		runtimeProvider = "openai"
-	case "googleAiStudio":
+	case "googleaistudio":
 		runtimeProvider = "gemini"
 	}
 	modelRuntime, ok := s.cfg.Runtimes[runtimeProvider]
@@ -293,6 +296,26 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度")
 		return
 	}
+	if choice.ID != defaults.ID {
+		catalog := s.cfg.ModelCatalogs.runtimeCatalog(request.Context(), modelRuntime)
+		var matched *catalogOption
+		for i := range catalog.Models {
+			option := &catalog.Models[i]
+			if option.ID == choice.ID || slices.Contains(option.Aliases, choice.ID) {
+				matched = option
+				break
+			}
+		}
+		if matched == nil {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商模型目录中不存在该模型")
+			return
+		}
+		if len(matched.Levels) > 0 && choice.ThinkingLevel != model.ThinkingAuto &&
+			!slices.Contains(matched.Levels, choice.ThinkingLevel) {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "该模型不支持所选思考强度")
+			return
+		}
+	}
 	defaultProvider := strings.ToLower(strings.TrimSpace(req.DefaultProvider))
 	if defaultProvider != "" {
 		if _, ok := s.cfg.Runtimes[defaultProvider]; !ok {
@@ -301,6 +324,7 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 		}
 	}
 	source := s.catalogProviderName(request.Context(), modelRuntime.MainLLM)
+	previousChoice, hadPreviousChoice, _ := s.cfg.Settings.ModelChoice(request.Context(), source)
 	if err := s.cfg.Settings.SetModelChoice(request.Context(), source, localsettings.ModelChoice{
 		Model: choice.ID, ThinkingLevel: choice.ThinkingLevel,
 	}); err != nil {
@@ -315,15 +339,20 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 			err = s.cfg.Settings.SetDefaultModel(request.Context(), defaultProvider)
 		}
 		if err != nil {
+			rollback := localsettings.ModelChoice{}
+			if hadPreviousChoice {
+				rollback = previousChoice
+			}
+			_ = s.cfg.Settings.SetModelChoice(request.Context(), source, rollback)
 			s.internalError(w, "update default model", err)
 			return
 		}
 		s.setDefaultModel(defaultProvider)
-		if s.cfg.Events != nil {
-			s.cfg.Events.Publish("default_model_updated", map[string]any{"defaultModel": defaultProvider})
-		}
 	}
 	modelRuntime.MainLLM.SetDefaults(choice.ID, choice.ThinkingLevel)
+	if defaultProvider != "" && s.cfg.Events != nil {
+		s.cfg.Events.Publish("default_model_updated", map[string]any{"defaultModel": defaultProvider})
+	}
 	if s.cfg.Events != nil {
 		payload := map[string]any{
 			"provider":        runtimeProvider,

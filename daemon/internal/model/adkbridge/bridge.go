@@ -1133,7 +1133,10 @@ func (b *Bridge) BindDefault(ctx context.Context) context.Context {
 	if b == nil || b.ResolveLimits == nil {
 		return ctx
 	}
-	modelID, _ := b.Defaults()
+	modelID, thinking := b.Defaults()
+	if modelID != "" {
+		ctx = b.WithTurnModel(ctx, modelID, thinking.Level)
+	}
 	return b.WithTurnBudget(ctx, TurnBudget{Limits: b.ResolveLimits(ctx, modelID)})
 }
 

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -81,6 +82,7 @@ import com.anonymous.stocknative.nativeapp.core.agent.TukaConnectionState
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelIcon
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelLabel
 import com.anonymous.stocknative.nativeapp.core.agent.agentModelSubtitle
+import com.anonymous.stocknative.nativeapp.core.agent.agentThinkingLevelLabel
 import com.anonymous.stocknative.nativeapp.core.agent.displayTukaTargetEndpoint
 import com.anonymous.stocknative.nativeapp.feature.agent.TukaTargetManagerSheet
 import com.anonymous.stocknative.nativeapp.core.data.AuthManager
@@ -138,6 +140,8 @@ fun SettingsScreen(
     var updateActionError by remember { mutableStateOf<String?>(null) }
     var updateActionMessage by remember { mutableStateOf<String?>(null) }
     var modelPickerOpen by remember { mutableStateOf(false) }
+    var chatModelPickerOpen by remember { mutableStateOf(false) }
+    var thinkingPickerOpen by remember { mutableStateOf(false) }
     var targetManagerOpen by remember { mutableStateOf(false) }
     var homeTabPickerOpen by remember { mutableStateOf(false) }
     var showLogin by remember { mutableStateOf(false) }
@@ -406,6 +410,7 @@ fun SettingsScreen(
                     SettingsGroupDivider()
                     SettingsRow(
                         title = "默认模型",
+                        subtitle = "当前 Tuka 实例默认提供商",
                         modifier = Modifier.testTag("settings.defaultModel"),
                         enabled = !uiState.modelLoading && !uiState.modelSaving,
                         showChevron = true,
@@ -425,6 +430,56 @@ fun SettingsScreen(
                                 )
                                 Text(
                                     text = agentModelLabel(uiState.defaultModel),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                    )
+                    SettingsGroupDivider()
+                    SettingsRow(
+                        title = "具体模型",
+                        subtitle = "新对话默认使用的具体模型",
+                        modifier = Modifier.testTag("settings.chatModel"),
+                        enabled = !uiState.modelLoading && !uiState.modelSaving,
+                        showChevron = true,
+                        onClick = {
+                            if (uiState.modelCatalog == null && !uiState.catalogLoading) {
+                                viewModel.loadModelCatalog()
+                            }
+                            chatModelPickerOpen = true
+                        },
+                        trailing = {
+                            if (uiState.modelSaving || uiState.catalogLoading) {
+                                LoadingSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text(
+                                    text = uiState.selectedChatModelId.ifBlank { "跟随默认" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 172.dp),
+                                )
+                            }
+                        },
+                    )
+                    SettingsGroupDivider()
+                    SettingsRow(
+                        title = "思考强度",
+                        subtitle = "新对话默认思考深度",
+                        modifier = Modifier.testTag("settings.thinkingLevel"),
+                        enabled = !uiState.modelLoading && !uiState.modelSaving,
+                        showChevron = true,
+                        onClick = { thinkingPickerOpen = true },
+                        trailing = {
+                            if (uiState.modelSaving) {
+                                LoadingSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text(
+                                    text = agentThinkingLevelLabel(uiState.selectedThinkingLevel),
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TextMuted,
                                     maxLines = 1,
@@ -694,6 +749,73 @@ fun SettingsScreen(
         )
     }
 
+    if (chatModelPickerOpen) {
+        val optionRows = buildList {
+            if (uiState.modelCatalog?.models.isNullOrEmpty() != false) {
+                if (uiState.selectedChatModelId.isNotBlank()) {
+                    add(PickerOption(uiState.selectedChatModelId, uiState.selectedChatModelId))
+                }
+            } else {
+                uiState.modelCatalog?.models?.forEach { option ->
+                    val hasDistinctName = option.name.isNotBlank() && option.name != option.id
+                    val sub = buildList {
+                        if (hasDistinctName) add(option.id)
+                        if (option.defaultThinking.isNotBlank()) {
+                            val inferredSuffix = if (option.inferred) "（推断）" else ""
+                            add("默认 ${agentThinkingLevelLabel(option.defaultThinking)}$inferredSuffix")
+                        }
+                    }.joinToString(" · ")
+                    add(
+                        PickerOption(
+                            key = option.id,
+                            label = if (hasDistinctName) option.name else option.id,
+                            subtitle = sub,
+                        ),
+                    )
+                }
+            }
+            if (isEmpty()) add(PickerOption("", "跟随默认"))
+        }
+        OptionPickerSheet(
+            title = "选择具体模型",
+            subtitle = "写入当前 Tuka 实例全局配置，已有会话不受影响",
+            options = optionRows,
+            selectedKey = uiState.selectedChatModelId,
+            loading = uiState.catalogLoading,
+            error = uiState.catalogError,
+            testTag = "settings.chatModelSheet",
+            onSelect = { id ->
+                chatModelPickerOpen = false
+                viewModel.setChatModel(id)
+            },
+            onDismiss = { chatModelPickerOpen = false },
+        )
+    }
+
+    if (thinkingPickerOpen) {
+        val selectedOption = uiState.modelCatalog?.models?.firstOrNull { it.id == uiState.selectedChatModelId }
+        val levels = buildList {
+            addAll(
+                selectedOption?.thinkingLevels?.takeIf { it.isNotEmpty() }
+                    ?: uiState.defaultChatModel?.thinkingLevels.orEmpty(),
+            )
+            if (uiState.defaultModel != "deepseek") add("auto")
+            if (isEmpty()) add("high")
+        }.distinct()
+        OptionPickerSheet(
+            title = "选择思考强度",
+            subtitle = "写入当前 Tuka 实例全局配置，仅对新对话及未覆盖会话生效",
+            options = levels.map { level -> PickerOption(level, agentThinkingLevelLabel(level)) },
+            selectedKey = uiState.selectedThinkingLevel,
+            testTag = "settings.thinkingSheet",
+            onSelect = { level ->
+                thinkingPickerOpen = false
+                viewModel.setThinkingLevel(level)
+            },
+            onDismiss = { thinkingPickerOpen = false },
+        )
+    }
+
     if (feishuSheetOpen) {
         FeishuBindSheet(
             bound = uiState.feishuBound,
@@ -913,7 +1035,125 @@ private fun HomeTabSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private data class PickerOption(
+    val key: String,
+    val label: String,
+    val subtitle: String = "",
+)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
+@Composable
+private fun OptionPickerSheet(
+    title: String,
+    subtitle: String,
+    options: List<PickerOption>,
+    selectedKey: String,
+    loading: Boolean = false,
+    error: String? = null,
+    testTag: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Card,
+        contentWindowInsets = { WindowInsets.statusBars },
+        modifier = Modifier
+            .semantics { testTagsAsResourceId = true }
+            .testTag(testTag),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = TextPrimary,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = SpacingXl),
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSubtle,
+                modifier = Modifier.padding(horizontal = SpacingXl, vertical = SpacingXs),
+            )
+            Spacer(modifier = Modifier.height(SpacingSm))
+            if (loading) {
+                Row(
+                    modifier = Modifier.padding(horizontal = SpacingXl, vertical = SpacingSm),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(SpacingSm),
+                ) {
+                    LoadingSpinner(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text("加载中…", style = MaterialTheme.typography.bodySmall, color = TextSubtle)
+                }
+            }
+            if (!error.isNullOrBlank() && !loading) {
+                Text(
+                    text = error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Danger,
+                    modifier = Modifier.padding(horizontal = SpacingXl, vertical = SpacingXs),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = SpacingMd),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                options.forEach { option ->
+                    val selected = option.key == selectedKey
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (selected) PrimaryContainer.copy(alpha = 0.7f) else Color.Transparent)
+                            .clickable { onSelect(option.key) }
+                            .padding(horizontal = SpacingMd, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = if (selected) Primary else TextPrimary,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (option.subtitle.isNotBlank()) {
+                                Text(
+                                    text = option.subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSubtle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = Primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(SpacingXl))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun DefaultModelSheet(
     selectedModel: String,
@@ -926,7 +1166,9 @@ private fun DefaultModelSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = Card,
         contentWindowInsets = { WindowInsets.statusBars },
-        modifier = Modifier.testTag("settings.modelSheet"),
+        modifier = Modifier
+            .semantics { testTagsAsResourceId = true }
+            .testTag("settings.modelSheet"),
     ) {
         Column(
             modifier = Modifier
@@ -942,7 +1184,7 @@ private fun DefaultModelSheet(
                 modifier = Modifier.padding(horizontal = SpacingXl),
             )
             Text(
-                text = "仅对新对话生效",
+                text = "写入当前 Tuka 实例全局配置，仅对新对话生效",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSubtle,
                 modifier = Modifier.padding(horizontal = SpacingXl, vertical = SpacingXs),

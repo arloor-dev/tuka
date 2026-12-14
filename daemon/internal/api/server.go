@@ -180,6 +180,7 @@ type Server struct {
 	internalAPIKeyHash   [sha256.Size]byte
 	ticketSalt           [32]byte
 	staticAllowedOrigins map[string]struct{}
+	modelChoiceMu        sync.Mutex
 	remoteMu             sync.RWMutex
 	remoteAPIKeyHash     [sha256.Size]byte
 	hasRemoteAPIKey      bool
@@ -1682,8 +1683,12 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度，请重新选择或恢复默认")
 		return
 	}
-	if choice.ID != "" {
-		runContext = modelRuntime.MainLLM.WithTurnModel(runContext, choice.ID, choice.ThinkingLevel)
+	turnChoice := choice
+	if turnChoice.ID == "" && modelRuntime.MainLLM != nil {
+		turnChoice = bridgeChatDefaults(modelRuntime.MainLLM)
+	}
+	if turnChoice.ID != "" {
+		runContext = modelRuntime.MainLLM.WithTurnModel(runContext, turnChoice.ID, turnChoice.ThinkingLevel)
 	}
 	if (len(input.Images) > 0 && !modelSupportsImages(selectedModel)) || (len(input.Files) > 0 && !modelSupportsFiles(selectedModel)) {
 		writeError(w, http.StatusBadRequest, "unsupported_capability", "当前模型不支持附件输入")
@@ -1831,7 +1836,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		"createdAt": time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if modelRuntime.MainLLM != nil {
-		initialState["lastChatModel"] = cmp.Or(choice.ID, bridgeChatDefaults(modelRuntime.MainLLM).ID)
+		initialState["lastChatModel"] = turnChoice.ID
 	}
 	if isNew && choice.ID != "" {
 		maps.Copy(initialState, choice.stateDelta())
@@ -1909,7 +1914,10 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	}
 	if llm != nil && llm.ContextEstimator != nil {
 		defaults := bridgeChatDefaults(llm)
-		target := cmp.Or(choice.ID, defaults.ID)
+		target := turnChoice.ID
+		if target == "" {
+			target = defaults.ID
+		}
 		last := ""
 		if existingSession != nil {
 			v, _ := existingSession.State().Get("lastChatModel")
