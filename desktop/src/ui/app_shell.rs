@@ -13000,18 +13000,7 @@ impl TukaApp {
             || (self.composer_input.read(cx).value().trim().is_empty()
                 && self.pending_attachments.is_empty());
 
-        let has_draft_input = !self.composer_input.read(cx).value().trim().is_empty()
-            || !self.pending_attachments.is_empty();
-        let mut bottom_right = h_flex().items_center().gap_1p5();
-        if !self.current_vm.running && has_draft_input && !send_disabled {
-            bottom_right = bottom_right.child(
-                div()
-                    .text_xs()
-                    .text_color(crate::ui::theme::quiet_text(self.is_dark))
-                    .pr_0p5()
-                    .child("Enter 发送"),
-            );
-        }
+        let mut bottom_right = h_flex().items_center().gap_1p5().flex_shrink_0();
         if self.models_error.is_some() {
             bottom_right = bottom_right.child(
                 Button::new("retry-models")
@@ -13029,34 +13018,6 @@ impl TukaApp {
                     .accessibility_id("tuka.chat.composer.hint")
                     .text_xs()
                     .text_color(theme.muted_foreground),
-            );
-        } else {
-            let ctx_count =
-                self.workspace_context.instructions.len() + self.workspace_context.skills.len();
-            let ctx_label = if ctx_count > 0 {
-                format!("上下文 ({ctx_count})")
-            } else {
-                "上下文".to_string()
-            };
-            bottom_right = bottom_right.child(
-                Button::new("composer-context-btn")
-                    .accessibility_id("tuka.chat.composer.context")
-                    .accessibility_label("查看工作区规则与技能上下文")
-                    .tooltip("查看工作区规则与技能上下文")
-                    .ghost()
-                    .small()
-                    .icon(
-                        Icon::new(IconName::Shield)
-                            .xsmall()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .label(ctx_label)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_inspector_responsive();
-                        this.selected_agent = None;
-                        this.inspector_tab = InspectorTab::Context;
-                        cx.notify();
-                    })),
             );
         }
 
@@ -13154,6 +13115,7 @@ impl TukaApp {
                     .gap_2()
                     .child(
                         h_flex()
+                            .min_w_0()
                             .items_center()
                             .gap_1p5()
                             .flex_wrap()
