@@ -1,12 +1,14 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	"github.com/arloor/tuka/daemon/internal/model"
 )
 
 func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
@@ -220,4 +222,124 @@ func (s *Server) exportSession(w http.ResponseWriter, request *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(md.String()))
+}
+
+// updateModelChoice updates the instance-wide concrete model and thinking level
+// for one configured provider, optionally switching the default provider. It is
+// intentionally narrow: credentials and connection fields remain local-admin only.
+func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request) {
+	if _, ok := s.userID(w, request); !ok {
+		return
+	}
+	if s.cfg.Settings == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
+		return
+	}
+	var raw map[string]json.RawMessage
+	if err := decodeJSON(request.Body, 64<<10, &raw); err != nil || raw == nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "模型设置请求格式无效")
+		return
+	}
+	for key := range raw {
+		switch key {
+		case "provider", "model", "thinkingLevel", "defaultProvider":
+		default:
+			writeError(w, http.StatusBadRequest, "invalid_argument", "仅允许修改模型、思考强度和默认提供商")
+			return
+		}
+	}
+	var req struct {
+		Provider        string `json:"provider"`
+		Model           string `json:"model"`
+		ThinkingLevel   string `json:"thinkingLevel"`
+		DefaultProvider string `json:"defaultProvider"`
+	}
+	encoded, _ := json.Marshal(raw)
+	if err := json.Unmarshal(encoded, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "模型设置请求格式无效")
+		return
+	}
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	if provider == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "缺少模型提供商")
+		return
+	}
+	runtimeProvider := provider
+	switch provider {
+	case "openaiOAuth":
+		runtimeProvider = "openai"
+	case "googleAiStudio":
+		runtimeProvider = "gemini"
+	}
+	modelRuntime, ok := s.cfg.Runtimes[runtimeProvider]
+	if !ok || modelRuntime.MainLLM == nil {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
+		return
+	}
+	defaults := bridgeChatDefaults(modelRuntime.MainLLM)
+	modelID := strings.TrimSpace(req.Model)
+	if modelID == "" {
+		modelID = defaults.ID
+	}
+	level := model.ThinkingLevel(strings.TrimSpace(req.ThinkingLevel))
+	if level == "" {
+		level = defaults.ThinkingLevel
+	}
+	if level == "" {
+		level = model.ThinkingHigh
+	}
+	choice := ChatModel{ID: modelID, ThinkingLevel: level}
+	if !choice.valid(request.Context(), modelRuntime.MainLLM) {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "当前提供商不支持该模型或思考强度")
+		return
+	}
+	defaultProvider := strings.ToLower(strings.TrimSpace(req.DefaultProvider))
+	if defaultProvider != "" {
+		if _, ok := s.cfg.Runtimes[defaultProvider]; !ok {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的默认模型")
+			return
+		}
+	}
+	source := s.catalogProviderName(request.Context(), modelRuntime.MainLLM)
+	if err := s.cfg.Settings.SetModelChoice(request.Context(), source, localsettings.ModelChoice{
+		Model: choice.ID, ThinkingLevel: choice.ThinkingLevel,
+	}); err != nil {
+		s.internalError(w, "update model choice", err)
+		return
+	}
+	if defaultProvider != "" {
+		var err error
+		if s.cfg.Headless {
+			err = s.cfg.Settings.SetDefaultModelOnly(request.Context(), defaultProvider)
+		} else {
+			err = s.cfg.Settings.SetDefaultModel(request.Context(), defaultProvider)
+		}
+		if err != nil {
+			s.internalError(w, "update default model", err)
+			return
+		}
+		s.setDefaultModel(defaultProvider)
+		if s.cfg.Events != nil {
+			s.cfg.Events.Publish("default_model_updated", map[string]any{"defaultModel": defaultProvider})
+		}
+	}
+	modelRuntime.MainLLM.SetDefaults(choice.ID, choice.ThinkingLevel)
+	if s.cfg.Events != nil {
+		payload := map[string]any{
+			"provider":        runtimeProvider,
+			"catalogProvider": source,
+			"model":           choice.ID,
+			"thinkingLevel":   choice.ThinkingLevel,
+			"defaultModel":    s.defaultModel(),
+		}
+		if defaultProvider != "" {
+			payload["defaultProvider"] = defaultProvider
+		}
+		s.cfg.Events.Publish("chat_model_updated", payload)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"defaultModel": s.defaultModel(),
+		"provider":     runtimeProvider,
+		"chatModel":    s.chatModelView(request.Context(), modelRuntime.MainLLM, choice),
+	})
 }

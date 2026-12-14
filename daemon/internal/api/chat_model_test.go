@@ -244,7 +244,7 @@ func TestChatModelValidation(t *testing.T) {
 		{"gpt-5", "high", false, 400},
 		{deepseek.DefaultModel, "medium", false, 400},
 		{deepseek.DefaultModel, "invalid", false, 400},
-		{deepseek.DefaultModel, "low", true, 403},
+		{deepseek.DefaultModel, "low", true, 200},
 		{deepseek.DefaultModel, "low", false, 200},
 	} {
 		server.cfg.Headless = tc.headless

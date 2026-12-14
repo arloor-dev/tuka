@@ -90,6 +90,7 @@ import {
   type ImageDimensionsMap,
   type TukaPendingQuestion,
 } from "~/lib/tuka-client";
+import { parseAgentChatModel, type AgentChatModel } from "~/lib/tuka-client";
 import type { TukaTarget } from "~/lib/tuka-targets";
 
 export type JsonRecord = Record<string, unknown>;
@@ -413,6 +414,7 @@ export interface EarlyToolResult {
 
 export interface SessionDetail {
   canCompact?: boolean;
+  chatModel?: AgentChatModel | null;
   session: ChatSession | null;
   events: AgentEvent[];
   totalEvents?: number;
@@ -473,6 +475,8 @@ export interface QueuedMessage {
   images: PendingImage[];
   files: PendingFile[];
   model: AgentModel;
+  chatModel?: AgentChatModel | null;
+  resetChatModel?: boolean;
 }
 
 export interface ConversationScrollState {
@@ -894,8 +898,10 @@ export function extractSessionDetail(payload: unknown): SessionDetail {
     (eventsOffset !== undefined && eventsOffset > 0);
 
   const canCompact = root?.canCompact ?? data?.canCompact;
+  const chatModel = parseAgentChatModel(root?.chatModel ?? data?.chatModel);
   return {
     session,
+    ...(chatModel ? { chatModel } : {}),
     canCompact: typeof canCompact === "boolean" ? canCompact : undefined,
     imageDimensions,
     running: root?.running === true || data?.running === true,

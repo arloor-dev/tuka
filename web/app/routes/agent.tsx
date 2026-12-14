@@ -97,10 +97,15 @@ import {
   DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
   isAbortError,
   normalizePendingQuestion,
+  parseAgentChatModel,
   subscribeTukaGlobalEvents,
+  thinkingLevelLabel,
   tukaFetch,
+  type AgentChatModel,
   type TukaCapabilities,
+  type TukaModelCatalog,
   type TukaModelInfo,
+  type TukaModelOption,
   type TukaPendingQuestion,
   type TukaQuestionAnswer,
 } from "~/lib/tuka-client";
@@ -274,6 +279,26 @@ export default function AgentPage() {
   ]);
   const modelInfosRef = useRef(modelInfos);
   modelInfosRef.current = modelInfos;
+  const [defaultChatModels, setDefaultChatModels] = useState<
+    Record<string, AgentChatModel>
+  >({});
+  const defaultChatModelsRef = useRef(defaultChatModels);
+  defaultChatModelsRef.current = defaultChatModels;
+  const [sessionChatModel, setSessionChatModel] = useState<AgentChatModel | null>(
+    null
+  );
+  const sessionChatModelRef = useRef<AgentChatModel | null>(sessionChatModel);
+  sessionChatModelRef.current = sessionChatModel;
+  const [chatModelResetPending, setChatModelResetPending] = useState(false);
+  const chatModelResetPendingRef = useRef(chatModelResetPending);
+  chatModelResetPendingRef.current = chatModelResetPending;
+  const [modelCatalog, setModelCatalog] = useState<TukaModelCatalog | null>(null);
+  const modelCatalogRef = useRef<TukaModelCatalog | null>(null);
+  modelCatalogRef.current = modelCatalog;
+  const [modelCatalogLoading, setModelCatalogLoading] = useState(false);
+  const [modelCatalogError, setModelCatalogError] = useState<string | null>(null);
+  const modelCatalogCacheRef = useRef(new Map<string, TukaModelCatalog>());
+  const modelCatalogAbortRef = useRef<AbortController | null>(null);
   const [pendingQuestion, setPendingQuestion] =
     useState<TukaPendingQuestion | null>(null);
   const pendingQuestionRef = useRef(pendingQuestion);
@@ -549,14 +574,31 @@ export default function AgentPage() {
   const composerModel = activeSession?.model || selectedModel;
   const composerModelRef = useRef(composerModel);
   composerModelRef.current = composerModel;
+  const defaultChatModelForProvider =
+    defaultChatModels[composerModel] ?? null;
+  const effectiveChatModel =
+    sessionChatModel ?? defaultChatModelForProvider;
+  const effectiveChatModelRef = useRef<AgentChatModel | null>(effectiveChatModel);
+  effectiveChatModelRef.current = effectiveChatModel;
+  const chatModelEditable = !running && !conversationLoading;
   const composerProjectId = activeSession
     ? activeSession.projectId || ""
     : selectedProjectId;
   const projectEditable = modelEditable;
 
+  const syncSessionChatModelFromDetail = useCallback(
+    (detail: SessionDetail) => {
+      setSessionChatModel(detail.chatModel ?? null);
+      setChatModelResetPending(false);
+    },
+    [],
+  );
+
   const applyComposerModel = useCallback(
     (model: AgentModel) => {
       setSelectedModel(model);
+      setSessionChatModel(null);
+      setChatModelResetPending(false);
       if (!checkModelSupportsImages(model)) {
         setPendingImages([]);
         setPendingFiles([]);
@@ -667,11 +709,13 @@ export default function AgentPage() {
               const rec = item as Record<string, unknown>;
               const name = typeof rec.name === "string" ? rec.name.trim() : "";
               if (!name) return [];
+              const chatModel = parseAgentChatModel(rec.chatModel);
               return [
                 {
                   name,
                   supportsImages: rec.supportsImages === true,
                   supportsFiles: rec.supportsFiles === true,
+                  ...(chatModel ? { chatModel } : {}),
                 },
               ];
             })
@@ -691,6 +735,12 @@ export default function AgentPage() {
             : names[0];
         const wasLoaded = modelsLoadedEpochRef.current === epoch;
         modelsLoadedEpochRef.current = epoch;
+        const nextChatDefaults: Record<string, AgentChatModel> = {};
+        for (const info of infos) {
+          if (info.chatModel) nextChatDefaults[info.name] = info.chatModel;
+        }
+        setDefaultChatModels(nextChatDefaults);
+        defaultChatModelsRef.current = nextChatDefaults;
         recordTargetDefaultModel(target, nextDefault, { notify: false });
         setModelInfos(infos);
         setAvailableModels(names);
@@ -720,6 +770,117 @@ export default function AgentPage() {
     },
     [applyDefaultModelSync],
   );
+
+  const loadModelCatalog = useCallback(async (provider: AgentModel) => {
+    const target = activeTargetRef.current;
+    const cacheKey = `${target.id}:${provider}`;
+    const cached = modelCatalogCacheRef.current.get(cacheKey);
+    if (cached) {
+      setModelCatalog(cached);
+      setModelCatalogError(null);
+      setModelCatalogLoading(false);
+      return;
+    }
+    modelCatalogAbortRef.current?.abort();
+    const controller = new AbortController();
+    modelCatalogAbortRef.current = controller;
+    setModelCatalogLoading(true);
+    setModelCatalogError(null);
+    try {
+      const response = await tukaFetch(
+        target,
+        `model-catalog?provider=${encodeURIComponent(provider)}`,
+        {
+          headers: { Accept: "application/json" },
+          cache: "no-store",
+          signal: controller.signal,
+          timeoutMs: DEFAULT_TUKA_REQUEST_TIMEOUT_MS,
+        }
+      );
+      if (controller.signal.aborted) return;
+      if (!response.ok) {
+        const payload = (await response.json().catch(() => null)) as
+          | { message?: string; error?: string }
+          | null;
+        throw new Error(payload?.message || payload?.error || "加载模型目录失败");
+      }
+      const payload = (await response.json().catch(() => null)) as
+        | {
+            models?: unknown;
+            defaultModel?: unknown;
+            source?: unknown;
+            refreshAfterSeconds?: unknown;
+          }
+        | null;
+      const models: TukaModelOption[] = Array.isArray(payload?.models)
+        ? payload.models.flatMap((item) => {
+            if (!item || typeof item !== "object") return [];
+            const rec = item as Record<string, unknown>;
+            const id = typeof rec.id === "string" ? rec.id.trim() : "";
+            if (!id) return [];
+            const levels = Array.isArray(rec.thinkingLevels)
+              ? rec.thinkingLevels.filter(
+                  (v): v is string => typeof v === "string" && v.trim() !== ""
+                )
+              : undefined;
+            const aliases = Array.isArray(rec.aliases)
+              ? rec.aliases.filter(
+                  (v): v is string => typeof v === "string" && v.trim() !== ""
+                )
+              : undefined;
+            return [
+              {
+                id,
+                name: typeof rec.name === "string" ? rec.name : undefined,
+                aliases,
+                thinkingLevels: levels,
+                defaultThinking:
+                  typeof rec.defaultThinking === "string"
+                    ? rec.defaultThinking
+                    : undefined,
+                inferred: rec.inferred === true,
+              },
+            ];
+          })
+        : [];
+      const catalog: TukaModelCatalog = {
+        models,
+        defaultModel:
+          typeof payload?.defaultModel === "string"
+            ? payload.defaultModel
+            : undefined,
+        source: typeof payload?.source === "string" ? payload.source : undefined,
+        refreshAfterSeconds:
+          typeof payload?.refreshAfterSeconds === "number"
+            ? payload.refreshAfterSeconds
+            : undefined,
+      };
+      modelCatalogCacheRef.current.set(cacheKey, catalog);
+      if (
+        !controller.signal.aborted &&
+        composerModelRef.current === provider &&
+        activeTargetRef.current.id === target.id
+      ) {
+        setModelCatalog(catalog);
+      }
+    } catch (error) {
+      if (controller.signal.aborted || isAbortError(error)) return;
+      if (
+        composerModelRef.current === provider &&
+        activeTargetRef.current.id === target.id
+      ) {
+        setModelCatalog(null);
+        setModelCatalogError(
+          error instanceof Error ? error.message : "加载模型目录失败"
+        );
+      }
+    } finally {
+      if (modelCatalogAbortRef.current === controller) {
+        modelCatalogAbortRef.current = null;
+        setModelCatalogLoading(false);
+      }
+    }
+  }, []);
 
   const refreshProjects = useCallback(
     async (target: TukaTarget, epoch: number) => {
@@ -782,8 +943,13 @@ export default function AgentPage() {
   );
 
   useEffect(() => {
-    if (!modelEditable && modelMenuOpen) setModelMenuOpen(false);
-  }, [modelEditable, modelMenuOpen]);
+    if (!chatModelEditable && modelMenuOpen) setModelMenuOpen(false);
+  }, [chatModelEditable, modelMenuOpen]);
+
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    void loadModelCatalog(composerModel);
+  }, [loadModelCatalog, modelMenuOpen, composerModel, activeTarget.id]);
 
   useEffect(() => {
     if (!modelMenuOpen) return;
@@ -1541,6 +1707,15 @@ export default function AgentPage() {
     sessionListAbortRef.current = null;
     modelsAbortRef.current?.abort();
     modelsAbortRef.current = null;
+    modelCatalogAbortRef.current?.abort();
+    modelCatalogAbortRef.current = null;
+    modelCatalogCacheRef.current.clear();
+    setDefaultChatModels({});
+    setSessionChatModel(null);
+    setChatModelResetPending(false);
+    setModelCatalog(null);
+    setModelCatalogError(null);
+    setModelCatalogLoading(false);
     projectsAbortRef.current?.abort();
     projectsAbortRef.current = null;
     targetProbeAbortRef.current?.abort();
@@ -1925,6 +2100,35 @@ export default function AgentPage() {
                     forceFollow: next !== defaultModelRef.current,
                   });
                 }
+              } else if (event.type === "chat_model_updated") {
+                const rec = asRecord(event.payload);
+                const provider = (firstString(rec, ["provider"]) || "").toLowerCase();
+                const modelId = firstString(rec, ["model"]) || "";
+                const level = firstString(rec, ["thinkingLevel"]) || "";
+                const catalogProvider = firstString(rec, ["catalogProvider"]) || "";
+                if (provider && modelId && level) {
+                  setDefaultChatModels((current) => {
+                    const previous = current[provider];
+                    const next = {
+                      ...current,
+                      [provider]: {
+                        id: modelId,
+                        thinkingLevel: level,
+                        ...(catalogProvider
+                          ? { catalogProvider }
+                          : previous?.catalogProvider
+                            ? { catalogProvider: previous.catalogProvider }
+                            : {}),
+                        ...(previous?.thinkingLevels?.length
+                          ? { thinkingLevels: previous.thinkingLevels }
+                          : {}),
+                      },
+                    };
+                    defaultChatModelsRef.current = next;
+                    return next;
+                  });
+                  modelCatalogCacheRef.current.clear();
+                }
               } else if (event.type === "run_started") {
                 void loadSessions(true);
                 const rec = asRecord(event.payload);
@@ -1997,6 +2201,7 @@ export default function AgentPage() {
                           return;
                         }
                         const detail = extractSessionDetail(detailPayload);
+                        if (activeSessionIdRef.current === sid) syncSessionChatModelFromDetail(detail);
                         updateEarlyToolResults(sid, detail.running ? detail.earlyToolResults : null);
                         updateConversationView(key, (current) => ({
                           ...current,
@@ -2517,6 +2722,7 @@ export default function AgentPage() {
                 await finalResponse.json()
               );
               if (controller.signal.aborted) return;
+              if (activeSessionIdRef.current === sessionId) syncSessionChatModelFromDetail(finalDetail);
               updateEarlyToolResults(sessionId, finalDetail.running ? finalDetail.earlyToolResults : null);
               if (activeSessionIdRef.current === sessionId) {
                 updatePendingQuestion(finalDetail.pendingQuestion);
@@ -2667,6 +2873,8 @@ export default function AgentPage() {
     setSessionQuery("");
     setRenamingId(null);
     setSelectedModel(defaultModelRef.current);
+    setSessionChatModel(null);
+    setChatModelResetPending(false);
     setPendingImages([]);
     setPendingFiles([]);
     setImageError(null);
@@ -2767,6 +2975,7 @@ export default function AgentPage() {
       );
       if (!response.ok) throw new Error(await responseError(response));
       const detail = extractSessionDetail(await response.json());
+      if (activeSessionIdRef.current === id) syncSessionChatModelFromDetail(detail);
       setSessionRunning(id, false);
       updateConversationView(key, (current) => ({
         ...emptyConversationView(),
@@ -2902,6 +3111,7 @@ export default function AgentPage() {
           return;
         }
         const detail = extractSessionDetail(payload);
+        if (activeSessionIdRef.current === sessionId) syncSessionChatModelFromDetail(detail);
         updateEarlyToolResults(sessionId, detail.running ? detail.earlyToolResults : null);
         if (detail.session) {
           applySelectedProject(detail.session.projectId || "");
@@ -3298,7 +3508,7 @@ export default function AgentPage() {
 
   const startMessage = useCallback(
     async (initialKey: string, queuedMessage: QueuedMessage) => {
-      const { message, mode, images, files, model } = queuedMessage;
+      const { message, mode, images, files, model, chatModel, resetChatModel } = queuedMessage;
       const initialSessionId = sessionIdFromKey(initialKey);
       const initialView =
         conversationViewsRef.current.get(initialKey) || emptyConversationView();
@@ -3330,6 +3540,16 @@ export default function AgentPage() {
         ...(initialSessionId ? { sessionId: initialSessionId } : {}),
         ...(!initialSessionId ? { model } : {}),
         ...(mode ? { mode } : {}),
+        ...(chatModel?.id
+          ? {
+              chatModel: {
+                id: chatModel.id,
+                thinkingLevel: chatModel.thinkingLevel,
+              },
+            }
+          : resetChatModel && initialSessionId
+            ? { chatModel: { id: "", thinkingLevel: "" } }
+            : {}),
         message,
         ...(images.length > 0
           ? {
@@ -3426,6 +3646,7 @@ export default function AgentPage() {
 
         if (!response.ok) throw new Error(await responseError(response));
         streamAccepted = true;
+        if (resetChatModel) setChatModelResetPending(false);
         let completed = false;
         let streamReportedError = false;
         await consumeEventStream(response, (packet) => {
@@ -3647,6 +3868,49 @@ export default function AgentPage() {
     }
   }, [cancelQueuedMessageEdit, editingQueuedMessageId, queuedMessages]);
 
+  const selectChatModel = useCallback(
+    (optionId: string) => {
+      if (!optionId) {
+        setSessionChatModel(null);
+        setChatModelResetPending(activeSessionIdRef.current !== null);
+        return;
+      }
+      const base =
+        sessionChatModelRef.current ??
+        defaultChatModelsRef.current[composerModelRef.current] ??
+        null;
+      const option = modelCatalogRef.current?.models.find(
+        (item) => item.id === optionId
+      );
+      const level =
+        option?.defaultThinking || base?.thinkingLevel || "high";
+      setSessionChatModel({
+        id: optionId,
+        thinkingLevel: level,
+        ...(option?.thinkingLevels?.length
+          ? { thinkingLevels: option.thinkingLevels }
+          : base?.thinkingLevels?.length
+            ? { thinkingLevels: base.thinkingLevels }
+            : {}),
+        ...(base?.catalogProvider
+          ? { catalogProvider: base.catalogProvider }
+          : {}),
+      });
+      setChatModelResetPending(false);
+    },
+    []
+  );
+
+  const selectThinkingLevel = useCallback((level: string) => {
+    const base =
+      sessionChatModelRef.current ??
+      defaultChatModelsRef.current[composerModelRef.current] ??
+      effectiveChatModelRef.current;
+    if (!base?.id) return;
+    setSessionChatModel({ ...base, thinkingLevel: level });
+    setChatModelResetPending(false);
+  }, []);
+
   const sendMessage = useCallback(
     (rawMessage: string, preserveDraft = false, modeOverride?: "auto" | "plan") => {
       const message = rawMessage.trim();
@@ -3689,6 +3953,8 @@ export default function AgentPage() {
         images,
         files,
         model: composerModel,
+        chatModel: sessionChatModelRef.current,
+        resetChatModel: chatModelResetPendingRef.current,
       };
       const sessionId = sessionIdFromKey(key);
       const serializedPayload = JSON.stringify({
@@ -3701,6 +3967,16 @@ export default function AgentPage() {
                 : {}),
             }),
         ...(mode ? { mode } : {}),
+        ...(sessionChatModelRef.current?.id
+          ? {
+              chatModel: {
+                id: sessionChatModelRef.current.id,
+                thinkingLevel: sessionChatModelRef.current.thinkingLevel,
+              },
+            }
+          : chatModelResetPendingRef.current && sessionId
+            ? { chatModel: { id: "", thinkingLevel: "" } }
+            : {}),
         message,
         ...(images.length > 0
           ? {

@@ -14,6 +14,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,6 +46,7 @@ type continuationSignature struct {
 }
 
 type Bridge struct {
+	defaultsMu   sync.RWMutex
 	Backend      tukemodel.LLMBackend
 	DefaultModel string
 	Thinking     tukemodel.ThinkingRequest
@@ -92,6 +94,36 @@ type SpanEnricher interface {
 }
 
 var _ model.LLM = (*Bridge)(nil)
+
+// Defaults returns a concurrency-safe snapshot of the provider's current default
+// model and thinking request.
+func (b *Bridge) Defaults() (string, tukemodel.ThinkingRequest) {
+	if b == nil {
+		return "", tukemodel.ThinkingRequest{}
+	}
+	b.defaultsMu.RLock()
+	defer b.defaultsMu.RUnlock()
+	return b.DefaultModel, b.Thinking
+}
+
+// SetDefaults hot-updates a provider's default model and thinking level for
+// subsequent requests without rebuilding the runtime.
+func (b *Bridge) SetDefaults(id string, level tukemodel.ThinkingLevel) {
+	if b == nil {
+		return
+	}
+	b.defaultsMu.Lock()
+	if strings.TrimSpace(id) != "" {
+		b.DefaultModel = strings.TrimSpace(id)
+	}
+	if level != "" {
+		b.Thinking.Level = level
+	}
+	b.defaultsMu.Unlock()
+	if b.Summary != nil && b.Summary != b {
+		b.Summary.SetDefaults(id, level)
+	}
+}
 
 func (b *Bridge) Name() string {
 	if b.Backend == nil {
@@ -404,9 +436,11 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					observedModel = responseModel
 				}
 			case tukemodel.EventThinkingStart:
-				content.start(responsePartThinking, thinkingDeltaDisplaySafe(event, b.Thinking))
+				_, thinking := b.Defaults()
+				content.start(responsePartThinking, thinkingDeltaDisplaySafe(event, thinking))
 			case tukemodel.EventThinkingDelta:
-				displaySafe := thinkingDeltaDisplaySafe(event, b.Thinking)
+				_, thinking := b.Defaults()
+				displaySafe := thinkingDeltaDisplaySafe(event, thinking)
 				content.append(responsePartThinking, event.Delta, displaySafe)
 				if stream && event.Delta != "" {
 					partialEmitted = true
@@ -545,7 +579,7 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					sources.Add(src.URL, src.Title)
 				}
 				var items []json.RawMessage
-				if b.Thinking.PreserveItems {
+				if _, thinking := b.Defaults(); thinking.PreserveItems {
 					items = event.OpaqueItems
 				}
 				if len(items) > 0 || len(sources) > 0 {
@@ -1099,7 +1133,8 @@ func (b *Bridge) BindDefault(ctx context.Context) context.Context {
 	if b == nil || b.ResolveLimits == nil {
 		return ctx
 	}
-	return b.WithTurnBudget(ctx, TurnBudget{Limits: b.ResolveLimits(ctx, b.DefaultModel)})
+	modelID, _ := b.Defaults()
+	return b.WithTurnBudget(ctx, TurnBudget{Limits: b.ResolveLimits(ctx, modelID)})
 }
 
 // BindWorker snapshots the actual worker model, never the parent's selection.
@@ -1107,12 +1142,13 @@ func (b *Bridge) BindWorker(ctx context.Context, output int32, fallback int) (co
 	if b.ResolveLimits == nil {
 		return ctx, fallback
 	}
-	limits := b.ResolveLimits(ctx, b.DefaultModel)
-	ctx = b.WithTurnModel(ctx, b.DefaultModel, b.Thinking.Level)
+	modelID, thinking := b.Defaults()
+	limits := b.ResolveLimits(ctx, modelID)
+	ctx = b.WithTurnModel(ctx, modelID, thinking.Level)
 	ctx = b.WithTurnBudget(ctx, TurnBudget{Limits: limits})
 	effective := b.resolve(limits, int64(output), fallback)
 	if b.Logger != nil {
-		b.Logger.InfoContext(ctx, "worker_budget_resolved", "model", b.DefaultModel, "source", limits.Source, "input_limit", effective.MaxInput, "compaction_threshold", effective.Threshold)
+		b.Logger.InfoContext(ctx, "worker_budget_resolved", "model", modelID, "source", limits.Source, "input_limit", effective.MaxInput, "compaction_threshold", effective.Threshold)
 	}
 	return ctx, effective.Threshold
 }
@@ -1156,7 +1192,8 @@ func (b *Bridge) EffectiveModel(ctx context.Context, requestModel string) string
 	if m := strings.TrimSpace(requestModel); m != "" && m != b.Name() {
 		return m
 	}
-	return strings.TrimSpace(b.DefaultModel)
+	modelID, _ := b.Defaults()
+	return strings.TrimSpace(modelID)
 }
 
 type hostedToolsContextKey struct{}
@@ -1173,15 +1210,15 @@ func WithHostedToolsOverride(ctx context.Context, tools []tukemodel.HostedToolDe
 
 func (b *Bridge) prepare(ctx context.Context, request *model.LLMRequest) (*model.LLMRequest, tukemodel.Request, error) {
 	normalized := *request
-	thinking := b.Thinking
+	defaultModel, thinking := b.Defaults()
 	if choice, ok := ctx.Value(turnModelKey{b}).(turnModel); ok {
 		normalized.Model = choice.id
 		thinking.Level = choice.level
 	} else if normalized.Model == "" || normalized.Model == b.Name() {
-		normalized.Model = b.DefaultModel
+		normalized.Model = defaultModel
 	}
 	normalized.Contents = normalizeToolHistory(request.Contents)
-	canonical, err := toRequest(&normalized, b.DefaultModel, thinking)
+	canonical, err := toRequest(&normalized, defaultModel, thinking)
 	if override, ok := ctx.Value(hostedToolsContextKey{}).(hostedToolsOverride); ok {
 		canonical.HostedTools = override.tools
 	} else {

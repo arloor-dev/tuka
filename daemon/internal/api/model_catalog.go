@@ -377,7 +377,7 @@ func (c *ModelCatalogs) refresh(ctx context.Context, runtime ModelRuntime, key a
 	}
 	delete(c.failures, llm)
 	source := cmp.Or(profile.source, llm.Backend.ID())
-	catalog := projectCatalog(source, llm.DefaultModel, models)
+	catalog := projectCatalog(source, bridgeChatDefaults(llm).ID, models)
 	c.storeLocked(key, profile, cachedCatalog{catalogVersion, profile.identity, time.Now(), catalog})
 	return catalog
 }
@@ -636,6 +636,164 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 	}
 	catalog := projectCatalog(req.Provider, defaultID, models)
 	if cacheable {
+		catalogs := s.cfg.ModelCatalogs
+		catalogs.mu.Lock()
+		catalogs.storeLocked(profile.source, profile, cachedCatalog{catalogVersion, profile.identity, time.Now(), catalog})
+		catalogs.mu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, catalog.forPicker(profile))
+}
+
+// configuredModelCatalog exposes read-only model discovery for clients that
+// cannot pass draft credentials (Web, Android and headless BFF users). It uses
+// only server-saved provider settings and the shared catalog cache.
+func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.userID(w, r); !ok {
+		return
+	}
+	if s.cfg.Settings == nil {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "本地设置未启用")
+		return
+	}
+	provider := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
+	if provider == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "缺少模型提供商")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 16*time.Second)
+	defer cancel()
+	cfg, err := s.cfg.Settings.Load(ctx)
+	if err != nil {
+		s.internalError(w, "load local settings", err)
+		return
+	}
+	source := provider
+	switch provider {
+	case "openai":
+		if s.cfg.OpenAIOAuthActive {
+			source = "openaiOAuth"
+		}
+	case "gemini":
+		if cfg.UseGoogleAIStudio {
+			source = "googleAiStudio"
+		}
+	}
+	if _, ok := s.cfg.Runtimes[provider]; !ok {
+		// openaiOAuth / googleAiStudio are catalog aliases for the logical
+		// openai / gemini runtime.
+		logical := provider
+		switch provider {
+		case "openaiOAuth":
+			logical = "openai"
+		case "googleAiStudio":
+			logical = "gemini"
+		}
+		if _, exists := s.cfg.Runtimes[logical]; !exists {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
+			return
+		}
+	}
+	if source == "deepseek" {
+		levels := openairesponses.DeepSeekProfile().ThinkingLevels
+		catalog := modelCatalog{
+			Source: "deepseek", Default: deepseek.DefaultModel,
+			RefreshAfter: int64(catalogTTL.Seconds()),
+			Models: []catalogOption{{
+				ID: deepseek.DefaultModel, Levels: levels,
+				Default: model.ThinkingHigh, Inferred: true,
+			}},
+		}
+		writeJSON(w, http.StatusOK, catalog.forPicker(CatalogProfile{official: true, source: "deepseek"}))
+		return
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	env := func(k string) string { return strings.TrimSpace(os.Getenv(k)) }
+	key := ""
+	resolve := func(context.Context) (string, error) { return key, nil }
+	var backend model.BackendDescriptor
+	var models []model.ModelDescriptor
+	var baseURL, project, location, credentialsFile string
+	var oauthProfile CatalogProfile
+	var grokBaseURL string
+	var defaultID string
+	switch source {
+	case "grok":
+		key = cmp.Or(env("GROK_API_KEY"), cfg.Grok.APIKey)
+		defaultID = cmp.Or(env("GROK_MODEL"), grok.DefaultModel)
+		if key == "" {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "Grok 未配置 API Key")
+			return
+		}
+		grokBaseURL = cmp.Or(env("GROK_BASE_URL"), cfg.Grok.BaseURL, grok.DefaultBaseURL)
+		baseURL = grokBaseURL
+	case "openai", "openaiOAuth":
+		oa := openairesponses.Config{HTTPClient: client, APIKey: resolve}
+		if source == "openaiOAuth" {
+			if s.cfg.OpenAIOAuth == nil {
+				writeError(w, http.StatusServiceUnavailable, "unavailable", "请先登录 ChatGPT")
+				return
+			}
+			oa.APIKey = s.cfg.OpenAIOAuth.Token
+			oauthProfile = OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status())
+			oa.BaseURL = openairesponses.DefaultBaseURL
+			defaultID = openaioauth.DefaultModel
+		} else {
+			key = cmp.Or(env("OPENAI_API_KEY"), cfg.OpenAI.APIKey)
+			oa.BaseURL = cmp.Or(env("OPENAI_BASE_URL"), cfg.OpenAI.BaseURL)
+			defaultID = cmp.Or(env("OPENAI_MODEL"), openairesponses.DefaultModel)
+		}
+		baseURL = oa.BaseURL
+		backend, err = openairesponses.New(oa)
+	case "gemini", "googleAiStudio":
+		g := gemini.Config{HTTPClient: client, APIKey: resolve, UseDeveloperAPI: source == "googleAiStudio"}
+		defaultID = gemini.DefaultModel
+		if g.UseDeveloperAPI {
+			key = cmp.Or(cfg.GoogleAIStudio.APIKey)
+		} else {
+			key = cmp.Or(env("VERTEX_API_KEY"), env("GEMINI_API_KEY"), env("GOOGLE_API_KEY"), cfg.Gemini.APIKey)
+			g.BaseURL = cmp.Or(env("GOOGLE_VERTEX_BASE_URL"), env("GEMINI_BASE_URL"), cfg.Gemini.BaseURL)
+			g.Project = cmp.Or(env("GOOGLE_CLOUD_PROJECT"), env("GCP_PROJECT"), cfg.Gemini.Project)
+			g.Location = cmp.Or(env("GOOGLE_CLOUD_LOCATION"), env("GOOGLE_CLOUD_REGION"), cfg.Gemini.Location)
+			g.CredentialsFile = cmp.Or(env("GOOGLE_APPLICATION_CREDENTIALS"), cfg.Gemini.CredentialsFile)
+			defaultID = cmp.Or(env("GEMINI_MODEL"), defaultID)
+		}
+		baseURL, project, location, credentialsFile = g.BaseURL, g.Project, g.Location, g.CredentialsFile
+		backend, err = gemini.New(g)
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的模型提供商")
+		return
+	}
+	profile := oauthProfile
+	if source != "openaiOAuth" {
+		profile = NewCatalogProfile(source, key, baseURL, project, location, credentialsFile)
+	}
+	if profile.identity != "" {
+		catalogs := s.cfg.ModelCatalogs
+		catalogs.mu.Lock()
+		entry, ok := catalogs.loadLocked(profile.source, profile)
+		catalogs.mu.Unlock()
+		if ok {
+			entry.Catalog.RefreshAfter = entry.refreshAfter()
+			entry.Catalog.Default = defaultID
+			writeJSON(w, http.StatusOK, entry.Catalog.forPicker(profile))
+			return
+		}
+	}
+	if source == "grok" {
+		models, err = grok.DiscoverModels(ctx, grokBaseURL, key, client)
+	} else if err == nil && backend != nil {
+		models, err = backend.DiscoverModels(ctx)
+	}
+	if source == "openaiOAuth" && OAuthCatalogProfile(s.cfg.OpenAIOAuth.Status()) != oauthProfile {
+		writeError(w, http.StatusConflict, "conflict", "ChatGPT 账号已切换，请重新拉取模型")
+		return
+	}
+	if err != nil || len(models) == 0 {
+		writeError(w, http.StatusBadGateway, "unavailable", catalogErrorMessage(err))
+		return
+	}
+	catalog := projectCatalog(source, defaultID, models)
+	if profile.identity != "" {
 		catalogs := s.cfg.ModelCatalogs
 		catalogs.mu.Lock()
 		catalogs.storeLocked(profile.source, profile, cachedCatalog{catalogVersion, profile.identity, time.Now(), catalog})

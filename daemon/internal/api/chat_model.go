@@ -36,6 +36,14 @@ func (m ChatModel) stateDelta() map[string]any {
 
 var geminiChatModelID = regexp.MustCompile(`^gemini-[a-zA-Z0-9._-]+$`)
 
+func bridgeChatDefaults(llm *adkbridge.Bridge) ChatModel {
+	if llm == nil {
+		return ChatModel{}
+	}
+	id, thinking := llm.Defaults()
+	return ChatModel{ID: id, ThinkingLevel: thinking.Level}
+}
+
 func (m ChatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
 	if m == (ChatModel{}) {
 		return true
@@ -43,18 +51,19 @@ func (m ChatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
 	if llm == nil || m.ID == "" || len(m.ID) > 256 || strings.ContainsAny(m.ID, " \t\r\n\x00") || m.ThinkingLevel == "" {
 		return false
 	}
+	defaults := bridgeChatDefaults(llm)
 	provider := llm.Backend.ID()
 	switch provider {
 	case "deepseek":
-		return m.ID == llm.DefaultModel && slices.Contains(openairesponses.DeepSeekProfile().ThinkingLevels, m.ThinkingLevel)
+		return m.ID == defaults.ID && slices.Contains(openairesponses.DeepSeekProfile().ThinkingLevels, m.ThinkingLevel)
 	case "gemini":
-		if m.ID != llm.DefaultModel && !geminiChatModelID.MatchString(m.ID) {
+		if m.ID != defaults.ID && !geminiChatModelID.MatchString(m.ID) {
 			return false
 		}
 		caps, err := llm.Backend.Capabilities(ctx, m.ID)
 		return err == nil && (m.ThinkingLevel == model.ThinkingAuto || slices.Contains(caps.ThinkingLevels, m.ThinkingLevel))
 	case "grok":
-		if m.ID != llm.DefaultModel && m.ID != "latest" && !strings.HasPrefix(strings.ToLower(m.ID), "grok-") {
+		if m.ID != defaults.ID && m.ID != "latest" && !strings.HasPrefix(strings.ToLower(m.ID), "grok-") {
 			return false
 		}
 		provider = "grok_responses"
@@ -69,6 +78,22 @@ func (m ChatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
 
 // Provide offline hints without contacting an upstream on every session load.
 // The desktop's explicitly fetched catalog takes precedence over these hints.
+func (s *Server) catalogProviderName(ctx context.Context, llm *adkbridge.Bridge) string {
+	provider := llm.Backend.ID()
+	switch provider {
+	case "openai":
+		if s.cfg.OpenAIOAuthActive {
+			return "openaiOAuth"
+		}
+	case "gemini":
+		caps, _ := llm.Backend.Capabilities(ctx, bridgeChatDefaults(llm).ID)
+		if caps.Protocol == model.ProtocolGeminiDeveloper {
+			return "googleAiStudio"
+		}
+	}
+	return provider
+}
+
 func (s *Server) chatModelView(ctx context.Context, llm *adkbridge.Bridge, m ChatModel) map[string]any {
 	provider := llm.Backend.ID()
 	var levels []model.ThinkingLevel

@@ -4,10 +4,77 @@ import {
   type TukaTarget,
 } from "~/lib/tuka-targets";
 
+export interface AgentChatModel {
+  id: string;
+  thinkingLevel: string;
+  thinkingLevels?: string[];
+  catalogProvider?: string;
+}
+
 export interface TukaModelInfo {
   name: string;
   supportsImages: boolean;
   supportsFiles: boolean;
+  chatModel?: AgentChatModel;
+}
+
+export interface TukaModelOption {
+  id: string;
+  name?: string;
+  aliases?: string[];
+  thinkingLevels?: string[];
+  defaultThinking?: string;
+  inferred?: boolean;
+}
+
+export interface TukaModelCatalog {
+  models: TukaModelOption[];
+  defaultModel?: string;
+  source?: string;
+  refreshAfterSeconds?: number;
+}
+
+export function parseAgentChatModel(value: unknown): AgentChatModel | null {
+  if (!value || typeof value !== "object") return null;
+  const rec = value as Record<string, unknown>;
+  const id = typeof rec.id === "string" ? rec.id.trim() : "";
+  const thinkingLevel =
+    typeof rec.thinkingLevel === "string" ? rec.thinkingLevel.trim() : "";
+  if (!id || !thinkingLevel) return null;
+  const levels = Array.isArray(rec.thinkingLevels)
+    ? rec.thinkingLevels.filter((v): v is string => typeof v === "string" && v.trim() !== "")
+    : undefined;
+  const catalogProvider =
+    typeof rec.catalogProvider === "string" ? rec.catalogProvider.trim() : undefined;
+  return {
+    id,
+    thinkingLevel,
+    ...(levels && levels.length > 0 ? { thinkingLevels: levels } : {}),
+    ...(catalogProvider ? { catalogProvider } : {}),
+  };
+}
+
+export function thinkingLevelLabel(level: string): string {
+  switch (level) {
+    case "auto":
+      return "模型默认";
+    case "off":
+      return "关闭";
+    case "minimal":
+      return "极低";
+    case "low":
+      return "低";
+    case "medium":
+      return "中";
+    case "high":
+      return "高";
+    case "xhigh":
+      return "超高";
+    case "max":
+      return "最高";
+    default:
+      return level || "默认";
+  }
 }
 
 export interface TukaModelCatalog {

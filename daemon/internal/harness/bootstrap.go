@@ -300,6 +300,20 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	providers := make([]string, 0, len(cfg.Models))
 	for _, modelCfg := range cfg.Models {
 		modelCfg.MediaReader = mediaStore.ReadByURI
+		choiceSource := modelCfg.Provider
+		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
+			choiceSource = "openaiOAuth"
+		} else if modelCfg.Provider == ProviderGemini && modelCfg.GeminiAIStudio {
+			choiceSource = "googleAiStudio"
+		}
+		if choice, ok, _ := settingsStore.ModelChoice(ctx, choiceSource); ok {
+			if choiceSource != ProviderDeepSeek && strings.TrimSpace(choice.Model) != "" {
+				modelCfg.Model = strings.TrimSpace(choice.Model)
+			}
+			if choice.ThinkingLevel != "" {
+				modelCfg.Thinking.Level = choice.ThinkingLevel
+			}
+		}
 		if modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth {
 			if openAIOAuthMgr == nil {
 				return app, fmt.Errorf("openai oauth is unavailable in headless mode")

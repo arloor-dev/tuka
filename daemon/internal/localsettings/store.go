@@ -33,11 +33,12 @@ var ErrInvalidWebSearch = errors.New("不支持的联网搜索配置")
 var ErrNotFound = errors.New("setting not found")
 
 const (
-	KeyDefaultModel                = "default_model"
-	OpenAIAuthModeAPIKey           = "api_key"
-	OpenAIAuthModeChatGPTOAuth     = "chatgpt_oauth"
-	DeepSeekWebSearchModeNative    = "deepseek_native"
-	DeepSeekWebSearchModeHosted    = "hosted_model"
+	KeyDefaultModel             = "default_model"
+	KeyModelChoices             = "model_choices"
+	OpenAIAuthModeAPIKey        = "api_key"
+	OpenAIAuthModeChatGPTOAuth  = "chatgpt_oauth"
+	DeepSeekWebSearchModeNative = "deepseek_native"
+	DeepSeekWebSearchModeHosted = "hosted_model"
 )
 
 var defaultDeepSeekWebSearchPriority = []string{"grok", "openai", "gemini"}
@@ -431,12 +432,21 @@ type FeishuUpdateRequest struct {
 	HasAllowedGroups    bool     `json:"hasAllowedGroups,omitempty"`
 }
 
+// ModelChoice is the effective concrete model and thinking level selected for
+// one provider profile. It is persisted in SQLite so headless deployments with
+// a read-only config.json can still update model defaults.
+type ModelChoice struct {
+	Model         string              `json:"model,omitempty"`
+	ThinkingLevel model.ThinkingLevel `json:"thinkingLevel,omitempty"`
+}
+
 // Store owns <data_dir>/config.json and the tuka_app_settings SQLite table.
 type Store struct {
-	mu         sync.RWMutex
-	configPath string
-	dataDir    string
-	db         *sql.DB
+	mu                sync.RWMutex
+	configPath        string
+	dataDir           string
+	db                *sql.DB
+	modelChoiceMemory map[string]ModelChoice
 }
 
 const createSettingsTable = `CREATE TABLE IF NOT EXISTS tuka_app_settings (
@@ -544,7 +554,117 @@ func (s *Store) Load(ctx context.Context) (FileConfig, error) {
 	if dm, err := s.getKV(ctx, KeyDefaultModel); err == nil && dm != "" {
 		cfg.DefaultModel = dm
 	}
+	s.applyModelChoicesLocked(ctx, &cfg)
 	return cfg, nil
+}
+
+func (s *Store) readModelChoicesLocked(ctx context.Context) map[string]ModelChoice {
+	choices := make(map[string]ModelChoice)
+	if s.db != nil {
+		if raw, err := s.getKV(ctx, KeyModelChoices); err == nil && strings.TrimSpace(raw) != "" {
+			_ = json.Unmarshal([]byte(raw), &choices)
+		}
+	}
+	for source, choice := range s.modelChoiceMemory {
+		choices[source] = choice
+	}
+	return choices
+}
+
+func (s *Store) writeModelChoicesLocked(ctx context.Context, choices map[string]ModelChoice) error {
+	if len(choices) == 0 {
+		s.modelChoiceMemory = nil
+		if s.db != nil {
+			_, err := s.db.ExecContext(ctx, "DELETE FROM tuka_app_settings WHERE key = ?", KeyModelChoices)
+			return err
+		}
+		return nil
+	}
+	raw, err := json.Marshal(choices)
+	if err != nil {
+		return err
+	}
+	if s.db != nil {
+		if err := s.setKV(ctx, KeyModelChoices, string(raw)); err != nil {
+			return err
+		}
+	} else {
+		s.modelChoiceMemory = make(map[string]ModelChoice, len(choices))
+		for k, v := range choices {
+			s.modelChoiceMemory[k] = v
+		}
+	}
+	return nil
+}
+
+func (s *Store) applyModelChoicesLocked(ctx context.Context, cfg *FileConfig) {
+	choices := s.readModelChoicesLocked(ctx)
+	if len(choices) == 0 {
+		return
+	}
+	if choice, ok := choices["deepseek"]; ok {
+		cfg.DeepSeek.ThinkingLevel = choice.ThinkingLevel
+	}
+	if choice, ok := choices["openai"]; ok {
+		cfg.OpenAI.Model = strings.TrimSpace(choice.Model)
+		cfg.OpenAI.ThinkingLevel = choice.ThinkingLevel
+	}
+	if choice, ok := choices["openaiOAuth"]; ok {
+		cfg.OpenAI.OAuthModel = strings.TrimSpace(choice.Model)
+		cfg.OpenAI.OAuthThinkingLevel = choice.ThinkingLevel
+	}
+	if choice, ok := choices["grok"]; ok {
+		cfg.Grok.Model = strings.TrimSpace(choice.Model)
+		cfg.Grok.ThinkingLevel = choice.ThinkingLevel
+	}
+	if choice, ok := choices["gemini"]; ok {
+		cfg.Gemini.Model = strings.TrimSpace(choice.Model)
+		cfg.Gemini.ThinkingLevel = choice.ThinkingLevel
+	}
+	if choice, ok := choices["googleAiStudio"]; ok {
+		cfg.GoogleAIStudio.Model = strings.TrimSpace(choice.Model)
+		cfg.GoogleAIStudio.ThinkingLevel = choice.ThinkingLevel
+	}
+}
+
+// ModelChoice returns the persisted SQLite override for a provider profile.
+func (s *Store) ModelChoice(ctx context.Context, source string) (ModelChoice, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	choices := s.readModelChoicesLocked(ctx)
+	choice, ok := choices[source]
+	return choice, ok, nil
+}
+
+// SetModelChoice persists a provider profile's model and thinking level without
+// writing config.json. Empty model/thinking values clear the override.
+func (s *Store) SetModelChoice(ctx context.Context, source string, choice ModelChoice) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	choices := s.readModelChoicesLocked(ctx)
+	if strings.TrimSpace(choice.Model) == "" && choice.ThinkingLevel == "" {
+		delete(choices, source)
+	} else {
+		choices[source] = ModelChoice{
+			Model:         strings.TrimSpace(choice.Model),
+			ThinkingLevel: choice.ThinkingLevel,
+		}
+	}
+	return s.writeModelChoicesLocked(ctx, choices)
+}
+
+func (s *Store) deleteModelChoicesLocked(ctx context.Context, sources ...string) {
+	choices := s.readModelChoicesLocked(ctx)
+	changed := false
+	for _, source := range sources {
+		if _, ok := choices[source]; ok {
+			delete(choices, source)
+			changed = true
+		}
+	}
+	if changed {
+		_ = s.writeModelChoicesLocked(ctx, choices)
+	}
 }
 
 // Public returns the secret-redacted settings view for the desktop UI.
@@ -694,6 +814,30 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 	cfg, err := LoadFile(s.configPath)
 	if err != nil {
 		return false, err
+	}
+	var clearSources []string
+	if p := req.DeepSeek; p != nil && (p.Model != nil || p.ThinkingLevel != nil) {
+		clearSources = append(clearSources, "deepseek")
+	}
+	if p := req.OpenAI; p != nil {
+		if p.Model != nil || p.ThinkingLevel != nil {
+			clearSources = append(clearSources, "openai")
+		}
+		if p.OAuthModel != nil || p.OAuthThinkingLevel != nil {
+			clearSources = append(clearSources, "openaiOAuth")
+		}
+	}
+	if p := req.Grok; p != nil && (p.Model != nil || p.ThinkingLevel != nil) {
+		clearSources = append(clearSources, "grok")
+	}
+	if p := req.Gemini; p != nil && (p.Model != nil || p.ThinkingLevel != nil) {
+		clearSources = append(clearSources, "gemini")
+	}
+	if p := req.GoogleAIStudio; p != nil && (p.Model != nil || p.ThinkingLevel != nil) {
+		clearSources = append(clearSources, "googleAiStudio")
+	}
+	if len(clearSources) > 0 {
+		s.deleteModelChoicesLocked(ctx, clearSources...)
 	}
 	original := cfg
 	if req.WorkspaceDir != nil {

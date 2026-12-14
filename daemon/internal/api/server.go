@@ -567,6 +567,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("POST /api/chat/media-ticket", server.issueMediaTicket)
 	mux.HandleFunc("GET /api/chat/events", server.streamGlobalEvents)
 	mux.HandleFunc("GET /api/chat/models", server.listModels)
+	mux.HandleFunc("GET /api/chat/model-catalog", server.configuredModelCatalog)
 	mux.HandleFunc("GET /api/chat/projects", server.projects)
 	mux.HandleFunc("POST /api/chat/projects", server.projects)
 	mux.HandleFunc("PUT /api/chat/projects/{projectID}", server.projects)
@@ -578,6 +579,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/workspace/diff", server.workspaceGitDiff)
 	mux.HandleFunc("GET /api/chat/settings", server.getSettings)
 	mux.HandleFunc("POST /api/chat/settings/models", server.discoverModels)
+	mux.HandleFunc("PUT /api/chat/settings/model-choice", server.updateModelChoice)
 	mux.HandleFunc("PUT /api/chat/settings", server.updateSettings)
 	mux.HandleFunc("GET /api/chat/auth/openai/status", server.getOpenAIOAuthStatus)
 	mux.HandleFunc("POST /api/chat/auth/openai/start", server.startOpenAIOAuth)
@@ -1034,7 +1036,7 @@ func (s *Server) getSession(w http.ResponseWriter, request *http.Request) {
 		"running": s.sessionRunning(userID, stored.ID()),
 	}
 	payload["canCompact"] = s.cfg.ManualCompaction != nil && s.cfg.ManualCompaction.HasCompactableHistory(stored)
-	if llm := s.cfg.Runtimes[summary.Model].MainLLM; llm != nil && AuthScopeFromContext(ctx) == ScopeLocalAdmin {
+	if llm := s.cfg.Runtimes[summary.Model].MainLLM; llm != nil {
 		if choice := SessionChatModel(stored); choice.ID != "" {
 			payload["chatModel"] = s.chatModelView(ctx, llm, choice)
 		}
@@ -1674,10 +1676,6 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	previous := SessionChatModel(existingSession)
 	choice := previous
 	if input.ChatModel != nil {
-		if AuthScopeFromContext(request.Context()) != ScopeLocalAdmin {
-			writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端切换对话模型")
-			return
-		}
 		choice = *input.ChatModel
 	}
 	if !choice.valid(runContext, modelRuntime.MainLLM) {
@@ -1833,7 +1831,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		"createdAt": time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	if modelRuntime.MainLLM != nil {
-		initialState["lastChatModel"] = cmp.Or(choice.ID, modelRuntime.MainLLM.DefaultModel)
+		initialState["lastChatModel"] = cmp.Or(choice.ID, bridgeChatDefaults(modelRuntime.MainLLM).ID)
 	}
 	if isNew && choice.ID != "" {
 		maps.Copy(initialState, choice.stateDelta())
@@ -1910,13 +1908,14 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		options = append(options, runner.WithStateDelta(initialState))
 	}
 	if llm != nil && llm.ContextEstimator != nil {
-		target := cmp.Or(choice.ID, llm.DefaultModel)
+		defaults := bridgeChatDefaults(llm)
+		target := cmp.Or(choice.ID, defaults.ID)
 		last := ""
 		if existingSession != nil {
 			v, _ := existingSession.State().Get("lastChatModel")
 			last, _ = v.(string)
 		}
-		old := cmp.Or(previous.ID, last, llm.DefaultModel)
+		old := cmp.Or(previous.ID, last, defaults.ID)
 		catalog := s.cfg.ModelCatalogs.runtimeCatalog(runContext, modelRuntime)
 		budget := adkbridge.TurnBudget{Limits: catalog.limitsFor(modelRuntime, target), PreviousModel: old, PreviousLimits: catalog.limitsFor(modelRuntime, old), Rejection: &rejection}
 		if !isNew && (choice != previous || last != target) {
@@ -1997,7 +1996,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 				runErr = err
 				view := classifyError(err)
 				if view.Code == string(contracts.ErrModelSwitchContext) {
-					view.PreviousThinkingLevel = string(cmp.Or(previous.ThinkingLevel, llm.Thinking.Level))
+					view.PreviousThinkingLevel = string(cmp.Or(previous.ThinkingLevel, bridgeChatDefaults(llm).ThinkingLevel))
 					view.PreviousModel = rejection.Previous
 					view.TargetModel = rejection.Target
 					view.EstimatedInputTokens = rejection.Estimated
@@ -2150,8 +2149,8 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			"supportsImages": modelSupportsImages(name),
 			"supportsFiles":  modelSupportsFiles(name),
 		}
-		if llm := s.cfg.Runtimes[name].MainLLM; llm != nil && AuthScopeFromContext(r.Context()) == ScopeLocalAdmin {
-			entry["chatModel"] = s.chatModelView(r.Context(), llm, ChatModel{llm.DefaultModel, llm.Thinking.Level})
+		if llm := s.cfg.Runtimes[name].MainLLM; llm != nil {
+			entry["chatModel"] = s.chatModelView(r.Context(), llm, bridgeChatDefaults(llm))
 		}
 		models = append(models, entry)
 	}
