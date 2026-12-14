@@ -626,6 +626,7 @@ export function formatAgentError(
 export function sessionSourceLabel(source?: string): string | null {
   if (source === "schedule") return "定时任务";
   if (source === "feishu") return "飞书";
+  if (source === "weixin") return "微信";
   return null;
 }
 
@@ -656,7 +657,10 @@ export function normalizeSession(value: unknown): ChatSession | null {
   return {
     id,
     title,
-    source: source === "schedule" || source === "feishu" ? source : undefined,
+    source:
+      source === "schedule" || source === "feishu" || source === "weixin"
+        ? source
+        : undefined,
     updatedAt:
       typeof rawUpdatedAt === "string" || typeof rawUpdatedAt === "number"
         ? String(rawUpdatedAt)

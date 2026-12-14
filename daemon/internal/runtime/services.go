@@ -19,6 +19,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/scheduletask"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
+	"github.com/arloor/tuka/daemon/internal/weixinstate"
 	"github.com/glebarez/sqlite"
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/memory"
@@ -38,6 +39,7 @@ type Services struct {
 	Sessions         session.Service
 	Catalog          *sessioncatalog.Store
 	FeishuSelections *feishuselection.Store
+	WeixinState      *weixinstate.Store
 	Artifacts        artifact.Service
 	Memory           memory.Service
 	db, readDB       *sql.DB
@@ -130,6 +132,10 @@ func newPersistentServices(ctx context.Context, databasePath string, separateRea
 	if err := localsettings.Migrate(ctx, rawDB); err != nil {
 		return Services{}, fmt.Errorf("migrate local settings: %w", err)
 	}
+	weixinState, err := weixinstate.NewStore(ctx, rawDB)
+	if err != nil {
+		return Services{}, fmt.Errorf("migrate weixin state: %w", err)
+	}
 	feishuSelections, err := feishuselection.New(rawDB)
 	if err != nil {
 		return Services{}, fmt.Errorf("create Feishu session selections: %w", err)
@@ -162,6 +168,7 @@ func newPersistentServices(ctx context.Context, databasePath string, separateRea
 	handles.Sessions = &serializedSessionService{next: service, db: rawDB, reader: reader, readDB: readDB}
 	handles.Catalog = catalog
 	handles.FeishuSelections = feishuSelections
+	handles.WeixinState = weixinState
 	handles.Artifacts = artifact.InMemoryService()
 	handles.Memory = memory.InMemoryService()
 	initialized = true

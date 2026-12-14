@@ -340,6 +340,11 @@ pub struct TukaApp {
     autostart_status: AutostartStatus,
     feishu_status: FeishuRuntimeStatus,
     feishu_bind: FeishuBindStatus,
+    weixin_status: WeixinRuntimeStatus,
+    weixin_login: Option<WeixinLoginState>,
+    weixin_qr_image: Option<std::sync::Arc<gpui::Image>>,
+    weixin_qr_url: String,
+    weixin_poll_task: Option<gpui::Task<()>>,
     schedules: Vec<ScheduleView>,
     schedule_draft_kind: String,
     schedule_weekday: i32,
@@ -801,6 +806,11 @@ impl TukaApp {
             autostart_status: crate::autostart::status(),
             feishu_status: FeishuRuntimeStatus::default(),
             feishu_bind: FeishuBindStatus::default(),
+            weixin_status: WeixinRuntimeStatus::default(),
+            weixin_login: None,
+            weixin_qr_image: None,
+            weixin_qr_url: String::new(),
+            weixin_poll_task: None,
             schedules: Vec::new(),
             schedule_draft_kind: "daily".into(),
             schedule_weekday: 1,
@@ -2233,11 +2243,12 @@ impl TukaApp {
                     let s = api.get_settings().await?;
                     let f_stat = api.get_feishu_status().await.unwrap_or_default();
                     let f_bind = api.get_feishu_bind().await.unwrap_or_default();
+                    let w_stat = api.get_weixin_status().await.unwrap_or_default();
                     let r_stat = api.get_remote_status().await.unwrap_or_default();
-                    Ok::<_, anyhow::Error>((s, f_stat, f_bind, r_stat))
+                    Ok::<_, anyhow::Error>((s, f_stat, f_bind, w_stat, r_stat))
                 })
                 .await;
-            if let Ok(Ok((settings, f_stat, f_bind, r_stat))) = res {
+            if let Ok(Ok((settings, f_stat, f_bind, w_stat, r_stat))) = res {
                 let _ = this.update_in(cx, |this, window, cx| {
                     let clean_sources: Vec<_> = MODEL_SOURCES
                         .into_iter()
@@ -2291,6 +2302,7 @@ impl TukaApp {
                     }
                     this.feishu_status = f_stat;
                     this.feishu_bind = f_bind;
+                    this.weixin_status = w_stat;
                     this.remote_status = r_stat;
                     cx.notify();
                 });
@@ -2385,21 +2397,23 @@ impl TukaApp {
         // Dispatch immediately on tokio and fetch all four endpoints concurrently.
         let api = self.api.clone();
         let task = self.rt.spawn(async move {
-            let (schedules, memories, f_bind, f_stat) = tokio::join!(
+            let (schedules, memories, f_bind, f_stat, w_stat) = tokio::join!(
                 api.list_schedules(),
                 api.list_memories(),
                 api.get_feishu_bind(),
                 api.get_feishu_status(),
+                api.get_weixin_status(),
             );
             (
                 schedules.unwrap_or_default(),
                 memories.unwrap_or_default(),
                 f_bind.unwrap_or_default(),
                 f_stat.unwrap_or_default(),
+                w_stat.unwrap_or_default(),
             )
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((schedules, memories, f_bind, f_stat)) = task.await {
+            if let Ok((schedules, memories, f_bind, f_stat, w_stat)) = task.await {
                 let _ = this.update(cx, |this, cx| {
                     let mut changed = false;
                     if this.schedules != schedules {
@@ -2421,6 +2435,10 @@ impl TukaApp {
                     }
                     if this.feishu_status != f_stat {
                         this.feishu_status = f_stat;
+                        changed = true;
+                    }
+                    if this.weixin_status != w_stat {
+                        this.weixin_status = w_stat;
                         changed = true;
                     }
                     if changed {
@@ -2649,6 +2667,25 @@ impl TukaApp {
                             let next = FeishuRuntimeStatus { state, error: err };
                             if this.feishu_status != next {
                                 this.feishu_status = next;
+                                changed = true;
+                            }
+                        }
+                        "weixin_status" => {
+                            if let Some(raw) = evt.payload.get("status")
+                                && let Ok(next) =
+                                    serde_json::from_value::<WeixinRuntimeStatus>(raw.clone())
+                                && this.weixin_status != next
+                            {
+                                this.weixin_status = next;
+                                changed = true;
+                            }
+                        }
+                        "weixin_login_updated" => {
+                            if let Some(raw) = evt.payload.get("login")
+                                && let Ok(next) =
+                                    serde_json::from_value::<WeixinLoginState>(raw.clone())
+                            {
+                                this.apply_weixin_login_state(next, cx);
                                 changed = true;
                             }
                         }
@@ -3030,7 +3067,7 @@ impl TukaApp {
                     || self.settings_inputs.sched_time.read(cx).value().as_str() != "09:00"
                     || self.schedule_draft_kind != "daily"
             }
-            SettingsTab::Browser | SettingsTab::Workspace => false,
+            SettingsTab::Browser | SettingsTab::Workspace | SettingsTab::Weixin => false,
         }
     }
 
@@ -3104,7 +3141,7 @@ impl TukaApp {
                 self.discard_memory_edit(window, cx);
             }
             SettingsTab::Schedules => self.reset_schedule_form(window, cx),
-            SettingsTab::Browser | SettingsTab::Workspace => {}
+            SettingsTab::Browser | SettingsTab::Workspace | SettingsTab::Weixin => {}
         }
     }
 
@@ -6983,6 +7020,193 @@ impl TukaApp {
         .detach();
     }
 
+    fn apply_weixin_login_state(&mut self, state: WeixinLoginState, cx: &mut Context<Self>) {
+        if !state.qrcode_url.is_empty() && state.qrcode_url != self.weixin_qr_url {
+            self.weixin_qr_url = state.qrcode_url.clone();
+            self.weixin_qr_image = encode_qr(&state.qrcode_url).map(|m| m.to_gpui_image(5));
+        }
+        let terminal = matches!(
+            state.status.as_str(),
+            "confirmed" | "already_connected" | "expired" | "error"
+        );
+        if terminal {
+            self.weixin_poll_task = None;
+        }
+        let confirmed = matches!(state.status.as_str(), "confirmed" | "already_connected");
+        self.weixin_login = Some(state);
+        if confirmed {
+            self.weixin_qr_image = None;
+            self.weixin_qr_url.clear();
+            let api = self.api.clone();
+            let rt = self.rt.clone();
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(st)) = rt.spawn(async move { api.get_weixin_status().await }).await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.weixin_status = st;
+                        this.set_banner("个人微信连接成功！", false, cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn start_weixin_login_poll(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        self.weixin_poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let res = rt
+                    .spawn({
+                        let api = api.clone();
+                        let session_id = session_id.clone();
+                        async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                            api.get_weixin_login_status(&session_id).await
+                        }
+                    })
+                    .await;
+                let keep_going = match res {
+                    Ok(Ok(st)) => {
+                        let cont = matches!(
+                            st.status.as_str(),
+                            "wait" | "scaned" | "need_verifycode"
+                        );
+                        let _ = this.update(cx, |this, cx| {
+                            if st.status != "none" {
+                                this.apply_weixin_login_state(st, cx);
+                                cx.notify();
+                            }
+                        });
+                        cont
+                    }
+                    _ => false,
+                };
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn start_weixin_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        self.settings_inputs
+            .weixin_verify_code
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt.spawn(async move { api.start_weixin_login().await }).await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(Ok(st)) => {
+                    let sid = st.session_id.clone();
+                    this.apply_weixin_login_state(st, cx);
+                    if !sid.is_empty() {
+                        this.start_weixin_login_poll(sid, cx);
+                    }
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.set_banner(format!("获取微信登录二维码失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.set_banner(format!("获取微信登录二维码失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn submit_weixin_verify_code(
+        &mut self,
+        code: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = code.trim().to_string();
+        if trimmed.is_empty() {
+            self.set_banner("请输入手机微信上显示的数字验证码", true, cx);
+            return;
+        }
+        let session_id = self
+            .weixin_login
+            .as_ref()
+            .map(|s| s.session_id.clone())
+            .unwrap_or_default();
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt
+                .spawn(async move { api.submit_weixin_verify_code(&session_id, &trimmed).await })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(Ok(st)) => {
+                    this.settings_inputs
+                        .weixin_verify_code
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    this.apply_weixin_login_state(st, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.set_banner(format!("提交验证码失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.set_banner(format!("提交验证码失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn reconnect_weixin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt.spawn(async move { api.reconnect_weixin().await }).await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(Ok(st)) => {
+                    this.weixin_status = st;
+                    this.set_banner("已触发微信重连", false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.set_banner(format!("触发微信重连失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.set_banner(format!("触发微信重连失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn logout_weixin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = rt.spawn(async move { api.logout_weixin().await }).await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(Ok(st)) => {
+                    this.weixin_poll_task = None;
+                    this.weixin_login = None;
+                    this.weixin_qr_image = None;
+                    this.weixin_qr_url.clear();
+                    this.weixin_status = st;
+                    this.set_banner("已退出个人微信连接", false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.set_banner(format!("退出微信连接失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.set_banner(format!("退出微信连接失败：{err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn apply_settings_update(
         &mut self,
         payload: serde_json::Value,
@@ -10691,6 +10915,7 @@ impl TukaApp {
 
             let badge = match item.source.as_str() {
                 "feishu" => Some("飞书"),
+                "weixin" => Some("微信"),
                 "schedule" => Some("定时"),
                 _ => None,
             };
@@ -10820,21 +11045,22 @@ impl TukaApp {
                     .child(title.clone()),
             );
             if let Some(b) = badge {
-                let is_feishu = item.source == "feishu";
-                let badge_icon = if is_feishu {
-                    IconName::MessageSquare
-                } else {
-                    IconName::Clock
-                };
-                let badge_tip = if is_feishu {
-                    "来自飞书"
-                } else {
-                    "定时任务"
-                };
-                let badge_colors = if is_feishu {
-                    crate::ui::theme::feishu_badge_colors(is_dark)
-                } else {
-                    crate::ui::theme::schedule_badge_colors(is_dark)
+                let (badge_icon, badge_tip, badge_colors) = match item.source.as_str() {
+                    "feishu" => (
+                        IconName::MessageSquare,
+                        "来自飞书",
+                        crate::ui::theme::feishu_badge_colors(is_dark),
+                    ),
+                    "weixin" => (
+                        IconName::MessageSquare,
+                        "来自微信",
+                        crate::ui::theme::weixin_badge_colors(is_dark),
+                    ),
+                    _ => (
+                        IconName::Clock,
+                        "定时任务",
+                        crate::ui::theme::schedule_badge_colors(is_dark),
+                    ),
                 };
                 title_row = title_row.child(
                     h_flex()
@@ -11084,6 +11310,13 @@ impl TukaApp {
             "connecting" | "reconnecting" => ("飞书重连中", theme.warning),
             "error" => ("飞书连接异常", theme.danger),
             _ => ("飞书未启用", quiet),
+        };
+        let (weixin_tip, weixin_color) = match self.weixin_status.state.as_str() {
+            "connected" => ("个人微信在线", theme.success),
+            "connecting" | "reconnecting" => ("微信重连中", theme.warning),
+            "paused_cooldown" => ("微信凭据过期冷却中", theme.warning),
+            "error" => ("微信连接异常", theme.danger),
+            _ => ("微信未连接", quiet),
         };
         let (browser_tip, browser_color) = if self.browser_bridge_status_unavailable {
             ("浏览器扩展状态暂不可用 · 点击查看安装指引", quiet)
@@ -11529,6 +11762,46 @@ impl TukaApp {
                                             .font_medium()
                                             .text_color(theme.foreground.opacity(0.78))
                                             .child("飞书"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("sidebar-weixin-status")
+                                    .accessibility_id("tuka.statusbar.weixin")
+                                    .role(Role::Button)
+                                    .aria_label(weixin_tip)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(weixin_tip).build(window, cx)
+                                    })
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .h(px(30.))
+                                    .px_2()
+                                    .gap_1()
+                                    .justify_center()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .bg(theme.popover.opacity(0.75))
+                                    .border_1()
+                                    .border_color(card_border)
+                                    .hover(move |s| s.bg(theme.popover).border_color(hover_border))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings_tab(SettingsTab::Weixin, cx);
+                                    }))
+                                    .on_key_down(cx.listener(|this, event, _, cx| {
+                                        if is_activation_key(event) {
+                                            cx.stop_propagation();
+                                            this.open_settings_tab(SettingsTab::Weixin, cx);
+                                        }
+                                    }))
+                                    .child(div().size(px(7.)).rounded_full().bg(weixin_color))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(theme.foreground.opacity(0.78))
+                                            .child("微信"),
                                     ),
                             )
                             .child(
@@ -16871,6 +17144,39 @@ impl TukaApp {
                                 true
                             })
                     });
+                },
+            ),
+            SettingsTab::Weixin => render_weixin_panel(
+                &self.weixin_status,
+                self.weixin_login.as_ref(),
+                self.weixin_qr_image.clone(),
+                &self.settings_inputs,
+                cx,
+                |this, window, cx| this.start_weixin_login(window, cx),
+                |this, code, window, cx| this.submit_weixin_verify_code(code, window, cx),
+                |this, window, cx| this.reconnect_weixin(window, cx),
+                |_, window, cx| {
+                    let entity = cx.entity().downgrade();
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        let entity = entity.clone();
+                        alert
+                            .title("退出个人微信连接？")
+                            .description("退出后将清除本机保存的微信登录凭据，可通过重新扫码恢复连接。")
+                            .confirm()
+                            .ok_text("退出连接")
+                            .ok_variant(ButtonVariant::Danger)
+                            .cancel_text("取消")
+                            .on_ok(move |_, window, cx| {
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.logout_weixin(window, cx);
+                                });
+                                true
+                            })
+                    });
+                },
+                |this, text, label, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    this.set_banner(label, false, cx);
                 },
             ),
             SettingsTab::Schedules => render_schedules_panel(

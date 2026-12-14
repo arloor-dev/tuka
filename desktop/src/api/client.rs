@@ -911,6 +911,69 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn get_weixin_status(&self) -> Result<WeixinRuntimeStatus> {
+        let resp = self
+            .request(Method::GET, "/api/chat/weixin/status")
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn start_weixin_login(&self) -> Result<WeixinLoginState> {
+        let resp = self
+            .request(Method::POST, "/api/chat/weixin/login/start")
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn get_weixin_login_status(&self, session_id: &str) -> Result<WeixinLoginState> {
+        let mut req = self.request(Method::GET, "/api/chat/weixin/login/status");
+        if !session_id.trim().is_empty() {
+            req = req.query(&[("sessionId", session_id.trim())]);
+        }
+        let resp = req.send().await?;
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn submit_weixin_verify_code(
+        &self,
+        session_id: &str,
+        code: &str,
+    ) -> Result<WeixinLoginState> {
+        let resp = self
+            .request(Method::POST, "/api/chat/weixin/login/verify")
+            .json(&json!({
+                "sessionId": session_id.trim(),
+                "code": code.trim(),
+            }))
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn reconnect_weixin(&self) -> Result<WeixinRuntimeStatus> {
+        let resp = self
+            .request(Method::POST, "/api/chat/weixin/reconnect")
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
+    pub async fn logout_weixin(&self) -> Result<WeixinRuntimeStatus> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            status: WeixinRuntimeStatus,
+        }
+        let resp = self
+            .request(Method::DELETE, "/api/chat/weixin/account")
+            .send()
+            .await?;
+        let wrapped: Wrap = Self::check_json(resp, None).await?;
+        Ok(wrapped.status)
+    }
+
     pub async fn list_schedules(&self) -> Result<Vec<ScheduleView>> {
         #[derive(Deserialize)]
         struct Wrap {

@@ -236,16 +236,21 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 		{"web", `{"title":"网页"}`, 0},
 		{"feishu-empty", `{"title":"飞书空会话","source":"feishu"}`, -time.Minute},
 		{"feishu-used", `{"title":"飞书对话","source":"feishu"}`, -2 * time.Minute},
+		{"weixin-empty", `{"title":"微信空会话","source":"weixin"}`, -3 * time.Minute},
+		{"weixin-meta-empty", `{"title":"微信新会话","source":"weixin","weixinEmpty":true}`, -3*time.Minute - 30*time.Second},
+		{"weixin-used", `{"title":"微信对话","source":"weixin"}`, -4 * time.Minute},
 	} {
 		if _, err := db.Exec(insert, "tuke", "owner", row.id, row.state, now.Add(row.delta)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec(
-		`INSERT INTO events (app_name, user_id, session_id) VALUES (?, ?, ?)`,
-		"tuke", "owner", "feishu-used",
-	); err != nil {
-		t.Fatal(err)
+	for _, id := range []string{"feishu-used", "weixin-meta-empty", "weixin-used"} {
+		if _, err := db.Exec(
+			`INSERT INTO events (app_name, user_id, session_id) VALUES (?, ?, ?)`,
+			"tuke", "owner", id,
+		); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	store, err := New(db)
@@ -296,6 +301,24 @@ func TestListFiltersSourceAndCanIncludeEmptyFeishuSessions(t *testing.T) {
 	}
 	if got := ids(previous.Items); len(got) != 1 || got[0] != "feishu-empty" || previous.HasMore {
 		t.Fatalf("previous Feishu page = %#v", previous)
+	}
+	wxVisible, err := store.List(context.Background(), Query{
+		AppName: "tuke", UserID: "owner", Source: "weixin", Limit: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(wxVisible.Items); len(got) != 1 || got[0] != "weixin-used" {
+		t.Fatalf("visible Weixin sessions = %#v", got)
+	}
+	wxWithEmpty, err := store.List(context.Background(), Query{
+		AppName: "tuke", UserID: "owner", Source: "weixin", Limit: 10, IncludeEmptyFeishu: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(wxWithEmpty.Items); len(got) != 3 || got[0] != "weixin-empty" || got[1] != "weixin-meta-empty" || got[2] != "weixin-used" {
+		t.Fatalf("Weixin sessions including empty = %#v", got)
 	}
 }
 

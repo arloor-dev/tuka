@@ -300,7 +300,9 @@ func pageSQL(query Query) (string, []any) {
 	}
 	if !query.IncludeEmptyFeishu {
 		statement += `
-				AND (` + sourceExpression + ` <> 'feishu' OR EXISTS (
+				AND COALESCE(json_extract(state, '$.feishuEmpty'), 0) <> 1
+				AND COALESCE(json_extract(state, '$.weixinEmpty'), 0) <> 1
+				AND (` + sourceExpression + ` NOT IN ('feishu', 'weixin') OR EXISTS (
 					SELECT 1 FROM events
 					WHERE events.app_name = sessions.app_name
 						AND events.user_id = sessions.user_id

@@ -21,6 +21,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/api"
 	"github.com/arloor/tuka/daemon/internal/browseragent"
 	"github.com/arloor/tuka/daemon/internal/channels/feishu"
+	"github.com/arloor/tuka/daemon/internal/channels/weixin"
 	"github.com/arloor/tuka/daemon/internal/computeragent"
 	"github.com/arloor/tuka/daemon/internal/contextcompact"
 	"github.com/arloor/tuka/daemon/internal/controlrun"
@@ -66,6 +67,7 @@ type App struct {
 
 	logger          *slog.Logger
 	feishu          *feishu.Plugin
+	weixin          *weixin.Plugin
 	scheduler       *scheduletask.Scheduler
 	memories        *usermemory.Service
 	idleCompactor   *contextcompact.IdleWorker
@@ -833,6 +835,72 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		feishuStatusFn = func() (string, string) { return "disabled", "" }
 	}
 
+	if !cfg.Headless && services.WeixinState != nil {
+		imageFiles, imageFilesErr := webtools.NewFileService(webtools.FileServiceConfig{
+			WorkingDirectory:  workspaceDir,
+			DeniedDirectories: toolDeniedDirectories,
+		})
+		if imageFilesErr != nil {
+			logger.Warn("Weixin local image reader unavailable", "error", imageFilesErr)
+		}
+		weixinImages := &feishuImageFetcher{
+			compositeImageFetcher: imageFetcher,
+			files:                 imageFiles,
+			runDirs:               runScreenshotDirs,
+		}
+		weixinRuntimes := make(map[string]weixin.ModelRuntime, len(modelRuntimes))
+		for name, rt := range modelRuntimes {
+			weixinRuntimes[name] = weixin.ModelRuntime{
+				Runner: rt.Runner, ModelSystem: rt.ModelSystem, BindBudget: rt.MainLLM.BindDefault,
+				TitleGenerator: rt.TitleGenerator,
+			}
+		}
+		weixinCfg := weixin.Config{
+			AppName:           cfg.AppName,
+			AgentName:         cfg.AgentName,
+			BotAgent:          fmt.Sprintf("Tuka/%s", cmp.Or(strings.TrimSpace(cfg.Version), "0.0.0")),
+			Runtimes:          weixinRuntimes,
+			DefaultModel:      app.DefaultModel,
+			Sessions:          services.Sessions,
+			SessionCatalog:    services.Catalog,
+			State:             services.WeixinState,
+			ModelResolver:     settingsStore,
+			Media:             mediaStore,
+			Images:            weixinImages,
+			WorkspaceDir:      workspaceDir,
+			MaxConcurrentRuns: cfg.Limits.MaxConcurrentRuns,
+			Questions:         questionBroker,
+			Logger:            logger,
+			OnStatus: func(st weixin.StatusSnapshot) {
+				eventHub.PublishLocalAdmin("weixin_status", map[string]any{"status": st})
+			},
+			OnLoginUpdated: func(st weixin.LoginState) {
+				eventHub.PublishLocalAdmin("weixin_login_updated", map[string]any{"login": st})
+			},
+			OnRunEvent: func(kind, sessionID, source string) {
+				eventHub.Publish(kind, map[string]any{"sessionId": sessionID, "source": source})
+			},
+			OnTitleUpdated: func(sessionID, title string) {
+				eventHub.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
+			},
+		}
+		if app.memories != nil {
+			weixinCfg.Memories = app.memories
+		}
+		weixinPlugin, weixinErr := weixin.New(weixinCfg)
+		if weixinErr != nil {
+			return app, fmt.Errorf("configure Weixin bot: %w", weixinErr)
+		}
+		app.weixin = weixinPlugin
+		app.addCloser(func(context.Context) {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if stopErr := weixinPlugin.Stop(stopCtx); stopErr != nil {
+				logger.Warn("stop Weixin bot", "error", stopErr)
+			}
+		})
+	}
+
 	scheduleService := scheduletask.NewService(scheduleStore, feishuBinder, logger)
 	schedRunner := &hybridScheduleRunner{
 		appName:      cfg.AppName,
@@ -841,6 +909,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		defaultModel: app.DefaultModel,
 		settings:     settingsStore,
 		feishu:       app.feishu,
+		weixin:       app.weixin,
 		events:       eventHub,
 	}
 	app.scheduler = scheduletask.NewScheduler(scheduleService, schedRunner, logger)
@@ -970,6 +1039,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		OpenAIOAuth:        openAIOAuthMgr,
 		OpenAIOAuthActive:  openAIOAuthActive,
 	}
+	if app.weixin != nil {
+		apiConfig.Weixin = app.weixin
+	}
 	if app.browserSessions != nil {
 		apiConfig.BrowserSessions = app.browserSessions
 	}
@@ -980,6 +1052,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	recordEarlyToolResult = productAPI.RecordEarlyToolResult
 	if app.feishu != nil {
 		app.feishu.SetRunObserver(productAPI.ObserveExternalRun)
+	}
+	if app.weixin != nil {
+		app.weixin.SetRunObserver(productAPI.ObserveExternalRun)
 	}
 	schedRunner.SetRunObserver(productAPI.ObserveExternalRun)
 	app.headless = cfg.Headless
@@ -1265,6 +1340,13 @@ func (a *App) Run(ctx context.Context) error {
 		go func() {
 			if feishuErr := a.feishu.Start(ctx); feishuErr != nil && ctx.Err() == nil {
 				a.logger.Error("Feishu bot stopped unexpectedly", "error", feishuErr)
+			}
+		}()
+	}
+	if a.weixin != nil {
+		go func() {
+			if weixinErr := a.weixin.Start(ctx); weixinErr != nil && ctx.Err() == nil {
+				a.logger.Error("Weixin bot stopped unexpectedly", "error", weixinErr)
 			}
 		}()
 	}

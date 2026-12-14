@@ -206,6 +206,7 @@ func (s *Server) getCapabilities(w http.ResponseWriter, r *http.Request) {
 			"memories":        s.cfg.Memories != nil,
 			"schedules":       s.cfg.Schedules != nil,
 			"feishu":          s.cfg.FeishuBind != nil,
+			"weixin":          !s.cfg.Headless && s.cfg.Weixin != nil,
 			"mediaThumbnails": s.cfg.Media != nil,
 			"mediaTickets":    true,
 		},

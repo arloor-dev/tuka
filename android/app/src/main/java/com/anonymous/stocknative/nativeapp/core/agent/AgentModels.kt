@@ -26,6 +26,7 @@ data class ChatSession(
 
 const val SESSION_SOURCE_SCHEDULE = "schedule"
 const val SESSION_SOURCE_FEISHU = "feishu"
+const val SESSION_SOURCE_WEIXIN = "weixin"
 
 fun ChatSession.isScheduled(): Boolean = source == SESSION_SOURCE_SCHEDULE
 
@@ -33,6 +34,7 @@ fun ChatSession.isScheduled(): Boolean = source == SESSION_SOURCE_SCHEDULE
 fun ChatSession.sourceLabel(): String? = when (source) {
     SESSION_SOURCE_SCHEDULE -> "定时"
     SESSION_SOURCE_FEISHU -> "飞书"
+    SESSION_SOURCE_WEIXIN -> "微信"
     else -> null
 }
 

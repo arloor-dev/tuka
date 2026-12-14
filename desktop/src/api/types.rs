@@ -803,6 +803,48 @@ pub struct FeishuRuntimeStatus {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeixinRuntimeStatus {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub bound: bool,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub ilink_user_id: String,
+    #[serde(default)]
+    pub paused_until: String,
+    #[serde(default)]
+    pub bound_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeixinLoginState {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub qrcode_url: String,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub ilink_user_id: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub refresh_count: u32,
+    #[serde(default)]
+    pub need_verify_code: bool,
+    #[serde(default)]
+    pub verify_code_failed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleView {

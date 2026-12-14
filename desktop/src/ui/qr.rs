@@ -550,4 +550,12 @@ mod tests {
         assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         assert!(png.ends_with(b"IEND\xAE\x42\x60\x82"));
     }
+
+    #[test]
+    fn encodes_weixin_login_qr_url() {
+        let url = "https://liteapp.weixin.qq.com/q/7GiQu1?qrcode=8f4c12a9e3d7b01234567890abcdef12&bot_type=3";
+        let qr = encode_qr(url).expect("should encode Weixin login URL");
+        assert!(qr.size >= 29);
+        assert!(qr.get(0, 0));
+    }
 }

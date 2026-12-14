@@ -2336,11 +2336,11 @@ class AgentViewModel(
     }
 
     /**
-     * 仅当外部渠道（飞书、定时任务）结束且当前会话未挂同步（如重连期间错过 run_started）时，
+     * 仅当外部渠道（飞书、微信、定时任务）结束且当前会话未挂同步（如重连期间错过 run_started）时，
      * 补拉一次持久会话详情完成对账；不干扰本端 SSE 正常结束流程。
      */
     private fun refreshSettledExternalRun(sessionId: String, source: String) {
-        if (source != "feishu" && source != "schedule") return
+        if (source != "feishu" && source != "weixin" && source != "schedule") return
         refreshIdleUpdatedSession(sessionId)
     }
 

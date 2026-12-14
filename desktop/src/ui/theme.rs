@@ -388,6 +388,13 @@ const FEISHU_BADGE_DARK_BG: u32 = 0x122d42;
 const FEISHU_BADGE_DARK_BORDER: u32 = 0x2a6691;
 const FEISHU_BADGE_DARK_FG: u32 = 0x7dd3fc;
 
+const WEIXIN_BADGE_LIGHT_BG: u32 = 0xdcfce7;
+const WEIXIN_BADGE_LIGHT_BORDER: u32 = 0x22c55e;
+const WEIXIN_BADGE_LIGHT_FG: u32 = 0x166534;
+const WEIXIN_BADGE_DARK_BG: u32 = 0x112b1b;
+const WEIXIN_BADGE_DARK_BORDER: u32 = 0x1e6b3a;
+const WEIXIN_BADGE_DARK_FG: u32 = 0x86efac;
+
 pub fn apply(
     mode: ThemeMode,
     ui_scale_pct: u16,
@@ -555,6 +562,23 @@ pub fn feishu_badge_colors(is_dark: bool) -> BadgeColors {
             bg: rgb(FEISHU_BADGE_LIGHT_BG).into(),
             border: rgb(FEISHU_BADGE_LIGHT_BORDER).into(),
             fg: rgb(FEISHU_BADGE_LIGHT_FG).into(),
+        }
+    }
+}
+
+/// Sidebar badge palette for Weixin-origin sessions (`source == "weixin"`).
+pub fn weixin_badge_colors(is_dark: bool) -> BadgeColors {
+    if is_dark {
+        BadgeColors {
+            bg: rgb(WEIXIN_BADGE_DARK_BG).into(),
+            border: rgb(WEIXIN_BADGE_DARK_BORDER).into(),
+            fg: rgb(WEIXIN_BADGE_DARK_FG).into(),
+        }
+    } else {
+        BadgeColors {
+            bg: rgb(WEIXIN_BADGE_LIGHT_BG).into(),
+            border: rgb(WEIXIN_BADGE_LIGHT_BORDER).into(),
+            fg: rgb(WEIXIN_BADGE_LIGHT_FG).into(),
         }
     }
 }
@@ -862,6 +886,18 @@ mod tests {
                 7.0,
                 "dark feishu badge icon",
             ),
+            (
+                WEIXIN_BADGE_LIGHT_FG,
+                WEIXIN_BADGE_LIGHT_BG,
+                4.5,
+                "light weixin badge icon",
+            ),
+            (
+                WEIXIN_BADGE_DARK_FG,
+                WEIXIN_BADGE_DARK_BG,
+                7.0,
+                "dark weixin badge icon",
+            ),
         ] {
             assert!(
                 contrast_ratio(fg, bg) >= min_ratio,
@@ -906,6 +942,18 @@ mod tests {
                 0x1e2026,
                 2.2,
                 "dark feishu border vs dark card",
+            ),
+            (
+                WEIXIN_BADGE_LIGHT_BORDER,
+                0xffffff,
+                1.8,
+                "light weixin border vs white card",
+            ),
+            (
+                WEIXIN_BADGE_DARK_BORDER,
+                0x1e2026,
+                2.2,
+                "dark weixin border vs dark card",
             ),
         ] {
             assert!(

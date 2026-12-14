@@ -832,7 +832,7 @@ func sessionStateSource(value session.Session) string {
 	}
 	source, _ := stateSource.(string)
 	source = strings.TrimSpace(source)
-	if source == sessionSourceSchedule || source == sessionSourceFeishu {
+	if source == sessionSourceSchedule || source == sessionSourceFeishu || source == sessionSourceWeixin {
 		return source
 	}
 	return ""

@@ -57,6 +57,7 @@ const (
 	sessionSourceKey           = "source"
 	sessionSourceSchedule      = "schedule"
 	sessionSourceFeishu        = "feishu"
+	sessionSourceWeixin        = "weixin"
 	defaultModel               = "deepseek"
 	maxMessageBytes            = 64 << 10
 	maxRunRequestBytes         = 30 << 20
@@ -137,6 +138,7 @@ type Config struct {
 		CloseSession(userID, sessionID string)
 	}
 	FeishuBind        *feishubind.Service
+	Weixin            WeixinController
 	Schedules         scheduleAPI
 	Images            ImageFetcher
 	Version           string
@@ -613,6 +615,12 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/feishu/bind", server.getFeishuBind)
 	mux.HandleFunc("POST /api/chat/feishu/bind", server.confirmFeishuBind)
 	mux.HandleFunc("DELETE /api/chat/feishu/bind", server.deleteFeishuBind)
+	mux.HandleFunc("GET /api/chat/weixin/status", server.getWeixinStatus)
+	mux.HandleFunc("POST /api/chat/weixin/login/start", server.startWeixinLogin)
+	mux.HandleFunc("GET /api/chat/weixin/login/status", server.getWeixinLoginStatus)
+	mux.HandleFunc("POST /api/chat/weixin/login/verify", server.verifyWeixinLogin)
+	mux.HandleFunc("POST /api/chat/weixin/reconnect", server.reconnectWeixin)
+	mux.HandleFunc("DELETE /api/chat/weixin/account", server.deleteWeixinAccount)
 	mux.HandleFunc("GET /api/chat/schedules", server.listSchedules)
 	mux.HandleFunc("POST /api/chat/schedules", server.createSchedule)
 	mux.HandleFunc("GET /api/chat/schedules/{id}", server.getSchedule)
@@ -778,7 +786,7 @@ func (s *Server) listSessions(w http.ResponseWriter, request *http.Request) {
 	items := make([]SessionListItem, 0, len(page.Items))
 	for _, item := range page.Items {
 		source := strings.TrimSpace(item.Source)
-		if source != sessionSourceSchedule && source != sessionSourceFeishu {
+		if source != sessionSourceSchedule && source != sessionSourceFeishu && source != sessionSourceWeixin {
 			source = ""
 		}
 		items = append(items, SessionListItem{

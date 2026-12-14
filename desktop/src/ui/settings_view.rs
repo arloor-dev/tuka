@@ -35,6 +35,7 @@ pub enum SettingsTab {
     Browser,
     RemoteAccess,
     Feishu,
+    Weixin,
     Schedules,
     Memory,
     Workspace,
@@ -47,6 +48,7 @@ impl SettingsTab {
             SettingsTab::Browser,
             SettingsTab::RemoteAccess,
             SettingsTab::Feishu,
+            SettingsTab::Weixin,
             SettingsTab::Schedules,
             SettingsTab::Memory,
             SettingsTab::Workspace,
@@ -59,6 +61,7 @@ impl SettingsTab {
             SettingsTab::Browser,
             SettingsTab::RemoteAccess,
             SettingsTab::Feishu,
+            SettingsTab::Weixin,
             SettingsTab::Workspace,
         ]
     }
@@ -73,6 +76,7 @@ impl SettingsTab {
             SettingsTab::Browser => "浏览器插件",
             SettingsTab::RemoteAccess => "远程访问",
             SettingsTab::Feishu => "飞书长连接",
+            SettingsTab::Weixin => "微信",
             SettingsTab::Schedules => "定时任务",
             SettingsTab::Memory => "长期记忆",
             SettingsTab::Workspace => "通用与存储",
@@ -85,6 +89,7 @@ impl SettingsTab {
             SettingsTab::Browser => "browser",
             SettingsTab::RemoteAccess => "remote",
             SettingsTab::Feishu => "feishu",
+            SettingsTab::Weixin => "weixin",
             SettingsTab::Schedules => "schedules",
             SettingsTab::Memory => "memory",
             SettingsTab::Workspace => "workspace",
@@ -97,6 +102,7 @@ impl SettingsTab {
             SettingsTab::Browser => IconName::Layers,
             SettingsTab::RemoteAccess => IconName::Globe,
             SettingsTab::Feishu => IconName::MessageSquare,
+            SettingsTab::Weixin => IconName::MessageSquare,
             SettingsTab::Schedules => IconName::Clock,
             SettingsTab::Memory => IconName::Brain,
             SettingsTab::Workspace => IconName::Folder,
@@ -129,6 +135,7 @@ pub struct SettingsInputs {
     pub feishu_app_secret: Entity<InputState>,
     pub feishu_pairing_code: Entity<InputState>,
     pub feishu_allowed_groups: Entity<InputState>,
+    pub weixin_verify_code: Entity<InputState>,
 
     pub sched_name: Entity<InputState>,
     pub sched_time: Entity<InputState>,
@@ -216,6 +223,9 @@ impl SettingsInputs {
             }),
             feishu_allowed_groups: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("逗号分隔群 chat_id（留空默认禁用群聊）")
+            }),
+            weixin_verify_code: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("输入手机微信上显示的数字验证码")
             }),
 
             sched_name: cx.new(|cx| InputState::new(window, cx).placeholder("如：每日科技早报")),
@@ -2351,6 +2361,397 @@ pub fn render_feishu_panel<T: 'static>(
         page = page.child(creds_card).child(bind_card);
     }
     page
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_weixin_panel<T: 'static>(
+    status: &WeixinRuntimeStatus,
+    login: Option<&WeixinLoginState>,
+    qr_image: Option<std::sync::Arc<gpui::Image>>,
+    inputs: &SettingsInputs,
+    cx: &mut Context<T>,
+    on_start_login: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_submit_verify: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
+    on_reconnect: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_logout: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+    on_copy_text: impl Fn(&mut T, String, SharedString, &mut Window, &mut Context<T>) + Clone + 'static,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let (conn_label, conn_spoken, conn_dot, conn_badge_bg, conn_badge_fg, conn_badge_border) =
+        match status.state.as_str() {
+            "connected" => (
+                "个人微信在线",
+                "个人微信已连接",
+                theme.success,
+                theme.success.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.success,
+                theme.success.opacity(0.32),
+            ),
+            "connecting" | "reconnecting" => (
+                "正在连接微信…",
+                "正在连接个人微信",
+                theme.warning,
+                theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.warning,
+                theme.warning.opacity(0.32),
+            ),
+            "paused_cooldown" => (
+                "凭据过期冷却中（-14）",
+                "微信凭据已过期，冷却中",
+                theme.warning,
+                theme.warning.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.warning,
+                theme.warning.opacity(0.32),
+            ),
+            "error" => (
+                "连接异常",
+                "微信连接异常",
+                theme.danger,
+                theme.danger.opacity(if is_dark { 0.16 } else { 0.10 }),
+                theme.danger,
+                theme.danger.opacity(0.32),
+            ),
+            "disabled" => (
+                "不可用（仅限本地桌面端）",
+                "微信连接仅限本地桌面端可用",
+                crate::ui::theme::quiet_text(is_dark),
+                theme.muted,
+                theme.muted_foreground,
+                crate::ui::theme::subtle_card_border(is_dark),
+            ),
+            "unconfigured" | "" => (
+                "未绑定微信账号",
+                "尚未扫码绑定微信账号",
+                crate::ui::theme::quiet_text(is_dark),
+                theme.muted,
+                theme.muted_foreground,
+                crate::ui::theme::subtle_card_border(is_dark),
+            ),
+            other => (
+                other,
+                other,
+                theme.muted_foreground,
+                theme.muted,
+                theme.muted_foreground,
+                crate::ui::theme::subtle_card_border(is_dark),
+            ),
+        };
+
+    let mut status_card = v_flex()
+        .id("settings-card:weixin.status")
+        .accessibility_id("tuka.settings.weixin.status")
+        .role(Role::Region)
+        .aria_label("微信连接状态")
+        .w_full()
+        .rounded(px(14.))
+        .border_1()
+        .border_color(crate::ui::theme::subtle_card_border(is_dark))
+        .bg(theme.popover)
+        .shadow_xs()
+        .p_5()
+        .gap_3()
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            a11y_heading("settings-card:weixin.status:title", 2, "连接状态")
+                                .text_size(typography::SECTION_TITLE)
+                                .font_semibold()
+                                .text_color(theme.foreground),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("基于微信 ClawBot iLink 长轮询直连，无需公网域名与 Webhook"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .id("weixin-conn-status")
+                        .accessibility_id("tuka.settings.weixin.conn-status")
+                        .role(Role::Status)
+                        .aria_label(conn_spoken.to_string())
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(conn_badge_bg)
+                        .border_1()
+                        .border_color(conn_badge_border)
+                        .text_xs()
+                        .font_medium()
+                        .text_color(conn_badge_fg)
+                        .child(div().size(px(7.)).rounded_full().bg(conn_dot))
+                        .child(conn_label.to_string()),
+                ),
+        );
+    if !status.error.is_empty() {
+        status_card = status_card.child(
+            a11y_alert("weixin-conn-error", status.error.clone())
+                .accessibility_id("tuka.settings.weixin.error")
+                .text_xs()
+                .text_color(theme.danger),
+        );
+    }
+
+    let mut account_card = render_section_card(
+        "weixin.account",
+        "个人微信扫码登录（ClawBot）",
+        if status.bound {
+            "微信已与当前本机 Tuka 账号绑定，仅响应你本人微信号发送的私聊消息。"
+        } else {
+            "在手机微信「我 → 设置 → 插件」启用 ClawBot 后，点击下方按钮生成二维码并扫码绑定。"
+        },
+        cx,
+    );
+
+    if status.bound {
+        let mut action_row = h_flex().gap_2();
+        if matches!(
+            status.state.as_str(),
+            "paused_cooldown" | "error" | "reconnecting"
+        ) {
+            action_row = action_row.child(
+                Button::new("weixin-reconnect-btn")
+                    .accessibility_id("tuka.settings.weixin.reconnect")
+                    .secondary()
+                    .small()
+                    .label("立即重连")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_reconnect(this, window, cx);
+                    })),
+            );
+        }
+        action_row = action_row.child(
+            Button::new("weixin-logout-btn")
+                .accessibility_id("tuka.settings.weixin.logout")
+                .danger()
+                .small()
+                .label("退出微信连接")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_logout(this, window, cx);
+                })),
+        );
+
+        let mut info_col = v_flex()
+            .gap_0p5()
+            .child(
+                a11y_label("weixin-bound-title", "已绑定个人微信")
+                    .text_sm()
+                    .font_semibold(),
+            )
+            .child(
+                a11y_label(
+                    "weixin-bound-user",
+                    format!(
+                        "微信用户 ID：{} · Bot ID：{}",
+                        if status.ilink_user_id.is_empty() {
+                            "已授权"
+                        } else {
+                            status.ilink_user_id.as_str()
+                        },
+                        status.account_id
+                    ),
+                )
+                .text_xs()
+                .text_color(theme.muted_foreground),
+            );
+        if !status.paused_until.is_empty() {
+            info_col = info_col.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child("若在冷却期，可重新扫码或点击「立即重连」恢复。"),
+            );
+        }
+
+        account_card = account_card.child(
+            h_flex()
+                .id("weixin-bound-status")
+                .accessibility_id("tuka.settings.weixin.bound")
+                .role(Role::Status)
+                .justify_between()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .rounded_md()
+                .bg(theme.secondary)
+                .child(info_col)
+                .child(action_row),
+        );
+    }
+
+    let is_polling = login.is_some_and(|st| {
+        matches!(
+            st.status.as_str(),
+            "wait" | "scaned" | "need_verifycode"
+        )
+    });
+    let btn_label = if status.bound {
+        "重新扫码绑定"
+    } else if login.is_some() {
+        "重新生成二维码"
+    } else {
+        "生成微信登录二维码"
+    };
+    account_card = account_card.child(
+        h_flex()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if let Some(st) = login {
+                        if !st.message.is_empty() {
+                            st.message.clone()
+                        } else {
+                            "请使用手机微信扫描二维码".to_string()
+                        }
+                    } else {
+                        "扫码完成后即可在手机微信「微信 ClawBot」中直接对话。".to_string()
+                    }),
+            )
+            .child(
+                Button::new("weixin-start-login-btn")
+                    .accessibility_id("tuka.settings.weixin.start-login")
+                    .primary()
+                    .small()
+                    .disabled(status.state == "disabled")
+                    .label(btn_label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_start_login(this, window, cx);
+                    })),
+            ),
+    );
+
+    if let Some(st) = login {
+        if !st.qrcode_url.is_empty() && !matches!(st.status.as_str(), "confirmed" | "already_connected") {
+            let qr_url_copy = st.qrcode_url.clone();
+            let on_copy = on_copy_text;
+            let mut qr_row = h_flex().gap_4().items_start().flex_wrap().pt_2();
+            if let Some(img) = qr_image {
+                qr_row = qr_row.child(
+                    div()
+                        .p_2()
+                        .rounded_lg()
+                        .bg(gpui::rgb(0xFFFFFF))
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(gpui::img(img).size(px(184.))),
+                );
+            }
+            let mut detail_col = v_flex()
+                .flex_1()
+                .min_w(px(220.))
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .when(is_polling, |row| row.child(Spinner::new().small()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.foreground)
+                                .child(if st.status == "scaned" {
+                                    "已扫码，请在手机微信点击确认"
+                                } else if st.need_verify_code {
+                                    "需要输入手机微信显示的验证码"
+                                } else if st.status == "expired" {
+                                    "二维码已过期，请点击重新生成"
+                                } else {
+                                    "等待手机微信扫码…"
+                                }),
+                        ),
+                )
+                .child(
+                    h_flex().gap_2().child(
+                        Button::new("weixin-copy-qr-url")
+                            .secondary()
+                            .small()
+                            .label("复制备用链接")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_copy(
+                                    this,
+                                    qr_url_copy.clone(),
+                                    "已复制微信登录链接".into(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+                );
+            if st.need_verify_code {
+                let verify_input = inputs.weixin_verify_code.clone();
+                detail_col = detail_col
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&inputs.weixin_verify_code)))
+                            .child(
+                                Button::new("weixin-submit-verify-btn")
+                                    .accessibility_id("tuka.settings.weixin.submit-verify")
+                                    .primary()
+                                    .small()
+                                    .label("提交验证码")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let code = verify_input.read(cx).value().to_string();
+                                        on_submit_verify(this, code, window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(st.verify_code_failed, |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child("验证码不匹配，请核对手机微信显示的数字后重试。"),
+                        )
+                    });
+            }
+            qr_row = qr_row.child(detail_col);
+            account_card = account_card.child(qr_row);
+        }
+    }
+
+    let guide_card = render_section_card(
+        "weixin.guide",
+        "支持能力与常用命令",
+        "微信端对话与本机 Tuka 桌面端共享同一套会话列表、模型设置、本地技能、长期记忆与定时任务推送。",
+        cx,
+    )
+    .child(
+        v_flex()
+            .gap_1()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("1. 手机微信打开「我 → 设置 → 插件」，启用「微信 ClawBot」，扫码连接后即可在通讯录中找到对话窗口。")
+            .child("2. 支持文本、图片、文件/视频附件、语音转文字与引用回复，也支持「询问用户（ask_user）」文本编号续跑。")
+            .child("3. 常用斜杠指令：/new 新建会话、/sessions 历史会话、/use <序号|ID> 切换、/model 切换模型、/memory 长期记忆、/stop 停止、/unbind 解绑。")
+            .child("4. 桌面端设置的定时任务在完成时，若近期在微信发过消息（存在有效会话上下文），会自动推送摘要与图片到微信。"),
+    );
+
+    v_flex()
+        .w_full()
+        .gap_4()
+        .child(status_card)
+        .child(account_card)
+        .child(guide_card)
         .into_any_element()
 }
 
