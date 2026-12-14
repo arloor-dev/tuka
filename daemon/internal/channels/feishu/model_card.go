@@ -32,11 +32,15 @@ func (p *Plugin) showModelMenu(
 		p.cfg.Logger.Error("resolve current Feishu model", "message_id", message.MessageID, "error", err)
 		return p.sendNotice(ctx, message, "查询当前模型失败，请稍后重试。")
 	}
+	defaultModel := p.defaultModelForScope(ctx, scope)
 	modelName := sessionModel(current)
 	if modelName == "" {
-		modelName = p.defaultModelForScope(ctx, scope)
+		modelName = defaultModel
 	}
-	card, fallback, err := buildModelCard(scope, configuredModelProviders(p.cfg.Runtimes), modelName)
+	if !scope.bound || p.cfg.SetDefaultModel == nil {
+		defaultModel = ""
+	}
+	card, fallback, err := buildModelCard(scope, configuredModelProviders(p.cfg.Runtimes), modelName, defaultModel)
 	if err != nil {
 		return fmt.Errorf("build Feishu model menu: %w", err)
 	}
@@ -62,7 +66,7 @@ func configuredModelProviders(runtimes map[string]ModelRuntime) []string {
 func buildModelCard(
 	scope conversationScope,
 	providers []string,
-	current string,
+	current, defaultModel string,
 ) (card, fallback string, err error) {
 	if len(providers) == 0 {
 		return "", "", fmt.Errorf("no model provider is configured")
@@ -71,11 +75,16 @@ func buildModelCard(
 	elements := make([]map[string]any, 0, len(providers))
 	var markdown strings.Builder
 	fmt.Fprintf(&markdown, "**当前模型：%s**\n\n", current)
+	subtitle := "切换后将进入对应模型的新会话"
+	if defaultModel != "" {
+		subtitle = "实例默认：" + defaultModel + "。切换将开启新会话并更新实例默认。"
+		markdown.WriteString(subtitle + "\n\n")
+	}
 	markdown.WriteString("可用 Provider：\n")
 	for _, provider := range providers {
 		provider = strings.ToLower(strings.TrimSpace(provider))
 		isCurrent := provider == current
-		elements = append(elements, modelCardRow(scope, provider, isCurrent))
+		elements = append(elements, modelCardRow(scope, provider, isCurrent, defaultModel))
 		label := ""
 		if isCurrent {
 			label = "（当前）"
@@ -93,7 +102,7 @@ func buildModelCard(
 		},
 		"header": map[string]any{
 			"title":    map[string]string{"tag": "plain_text", "content": "选择模型 Provider"},
-			"subtitle": map[string]string{"tag": "plain_text", "content": "切换后将进入对应模型的新会话"},
+			"subtitle": map[string]string{"tag": "plain_text", "content": subtitle},
 			"template": "blue",
 		},
 		"body": map[string]any{"elements": elements},
@@ -104,7 +113,7 @@ func buildModelCard(
 	return string(cardJSON), strings.TrimSpace(markdown.String()), nil
 }
 
-func modelCardRow(scope conversationScope, provider string, isCurrent bool) map[string]any {
+func modelCardRow(scope conversationScope, provider string, isCurrent bool, defaultModel string) map[string]any {
 	button := map[string]any{
 		"tag":      "button",
 		"text":     map[string]string{"tag": "plain_text", "content": "切换"},
@@ -119,7 +128,11 @@ func modelCardRow(scope conversationScope, provider string, isCurrent bool) map[
 			}),
 		}},
 	}
-	if isCurrent {
+	label := "**" + escapeCardMarkdown(provider) + "**"
+	if isCurrent && defaultModel != "" && provider != defaultModel {
+		label += "（当前）"
+		button["text"] = map[string]string{"tag": "plain_text", "content": "设为默认"}
+	} else if isCurrent {
 		button["text"] = map[string]string{"tag": "plain_text", "content": "当前"}
 		button["type"] = "default"
 		button["disabled"] = true
@@ -133,7 +146,7 @@ func modelCardRow(scope conversationScope, provider string, isCurrent bool) map[
 			{
 				"tag": "column", "width": "weighted", "weight": 4, "vertical_align": "center",
 				"elements": []map[string]any{{
-					"tag": "markdown", "content": "**" + escapeCardMarkdown(provider) + "**",
+					"tag": "markdown", "content": label,
 				}},
 			},
 			{
@@ -178,7 +191,16 @@ func (p *Plugin) handleModelCardAction(
 			"message_id", event.MessageID, "provider", provider, "error", err)
 		return p.sendNotice(ctx, message, "切换模型失败，请稍后重试。")
 	}
-	card, _, err := buildModelCard(scope, configuredModelProviders(p.cfg.Runtimes), provider)
+	// Binding is resolved again for the operator, never taken from the card.
+	defaultModel := ""
+	if scope.bound && p.cfg.SetDefaultModel != nil {
+		if err := p.cfg.SetDefaultModel(ctx, provider); err != nil {
+			p.cfg.Logger.Error("save Feishu default model", "provider", provider, "error", err)
+			return p.sendNotice(ctx, message, "当前会话已使用 "+provider+"，但保存实例默认模型失败。请重新发送 /model 重试。")
+		}
+		defaultModel = provider
+	}
+	card, _, err := buildModelCard(scope, configuredModelProviders(p.cfg.Runtimes), provider, defaultModel)
 	if err != nil {
 		return fmt.Errorf("build selected Feishu model card: %w", err)
 	}
@@ -197,6 +219,9 @@ func (p *Plugin) selectModelProvider(
 	current, err := p.currentSession(ctx, scope)
 	if err != nil {
 		return fmt.Errorf("resolve current session: %w", err)
+	}
+	if sessionModel(current) == provider {
+		return nil // Setting the current provider as default must not discard the conversation.
 	}
 	if current != nil && sessioncatalog.IsEmptyChannel(current) {
 		if err := p.setEmptyFeishuSessionModel(ctx, current, provider); err != nil {

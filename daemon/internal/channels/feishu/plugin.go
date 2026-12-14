@@ -104,9 +104,8 @@ type TitleGenerator interface {
 	Generate(ctx context.Context, message string) (string, error)
 }
 
-// DefaultModelResolver reads the product user's preferred provider. The
-// channel only consults it when creating a new bound-user conversation;
-// existing conversations remain locked to their persisted modelProvider.
+// DefaultModelResolver reads the instance default for bound private chats.
+// Existing conversations remain locked to their persisted modelProvider.
 type DefaultModelResolver interface {
 	DefaultModel(ctx context.Context, userID string) (string, error)
 }
@@ -145,6 +144,7 @@ type Config struct {
 	AgentName         string
 	Binder            AccountBinder
 	ModelResolver     DefaultModelResolver
+	SetDefaultModel   func(context.Context, string) error
 	SessionCatalog    SessionCatalog
 	SessionSelections SessionSelectionStore
 	// Images fetches external, stored and local Markdown images in answers so

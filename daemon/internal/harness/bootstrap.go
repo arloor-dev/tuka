@@ -797,6 +797,11 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 		imageFetcher.remote = localmedia.NewRemoteImageCache(mediaStore, remoteImageFetcher.FetchImage)
 	}
 
+	// Channels are constructed before the API, but start only after bootstrap.
+	var productAPI *api.Server
+	updateDefaultModel := func(ctx context.Context, provider string) error {
+		return productAPI.UpdateDefaultModel(ctx, provider)
+	}
 	var feishuStatusFn func() (string, string)
 	if cfg.Feishu.AppID != "" && len(modelRuntimes) > 0 {
 		imageFiles, imageFilesErr := webtools.NewFileService(webtools.FileServiceConfig{
@@ -827,6 +832,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			AgentName:           cfg.AgentName,
 			Binder:              feishuBinder,
 			ModelResolver:       settingsStore,
+			SetDefaultModel:     updateDefaultModel,
 			Images:              feishuImages,
 			Media:               mediaStore,
 			StrictAccess:        true,
@@ -896,6 +902,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			SessionCatalog:    services.Catalog,
 			State:             services.WeixinState,
 			ModelResolver:     settingsStore,
+			SetDefaultModel:   updateDefaultModel,
 			Media:             mediaStore,
 			Images:            weixinImages,
 			WorkspaceDir:      workspaceDir,
@@ -1091,7 +1098,7 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 	if app.browserSessions != nil {
 		apiConfig.BrowserSessions = app.browserSessions
 	}
-	productAPI, err := api.NewServer(apiConfig)
+	productAPI, err = api.NewServer(apiConfig)
 	if err != nil {
 		return app, err
 	}

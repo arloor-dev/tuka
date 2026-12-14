@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/arloor/tuka/daemon/internal/hitl"
+	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
@@ -122,6 +123,58 @@ func startFakeILinkServer(t *testing.T) (*httptest.Server, *[]recordedSentMsg, *
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &sent, &mu
+}
+
+func TestModelCommandPersistsDefaultForNewAndReusedSessions(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(dir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = services.Close() })
+	store, err := localsettings.New(ctx, dir, "", services.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, sent, mu := startFakeILinkServer(t)
+	acct := weixinstate.Account{OwnerUserID: "local", ILinkUserID: "wx", AccountID: "bot", BaseURL: srv.URL, BotToken: "fake"}
+	p, err := New(Config{
+		AppName: "tuka", Sessions: services.Sessions, State: services.WeixinState,
+		DefaultModel: "deepseek", ModelResolver: store, SetDefaultModel: store.SetDefaultModel,
+		Runtimes: map[string]ModelRuntime{
+			"deepseek": {Runner: &runner.Runner{}}, "grok": {Runner: &runner.Runner{}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionID string
+	for _, step := range []struct{ cmd, want string }{
+		{"/model Grok", "grok"}, {"/new", "grok"}, {"/model deepseek", "deepseek"},
+		{"/model", "deepseek"}, {"/model missing", "deepseek"}, {"/new", "deepseek"},
+	} {
+		if ok, err := p.handleSlashCommand(ctx, acct, "wx", "ctx", step.cmd); err != nil || !ok {
+			t.Fatalf("%s: handled=%v err=%v", step.cmd, ok, err)
+		}
+		current, err := p.currentSession(ctx, acct)
+		if err != nil || sessionModel(current) != step.want || (sessionID != "" && current.ID() != sessionID) {
+			t.Fatalf("%s: unexpected session model=%q err=%v", step.cmd, sessionModel(current), err)
+		}
+		sessionID = current.ID()
+		cfg, err := localsettings.LoadFile(store.ConfigPath())
+		if err != nil || cfg.DefaultModel != step.want {
+			t.Fatalf("%s: config default=%q err=%v", step.cmd, cfg.DefaultModel, err)
+		}
+	}
+	p.cfg.SetDefaultModel = func(context.Context, string) error { return io.ErrClosedPipe }
+	if err := p.modelCommand(ctx, acct, "wx", "ctx", []string{"grok"}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains((*sent)[len(*sent)-1].Text, "保存实例默认模型失败") {
+		t.Fatalf("expected partial failure notice, got %q", (*sent)[len(*sent)-1].Text)
+	}
 }
 
 func TestChannelSelectionAndFeishuPlaceholder(t *testing.T) {

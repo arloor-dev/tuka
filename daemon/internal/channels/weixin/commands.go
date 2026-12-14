@@ -34,7 +34,7 @@ func (p *Plugin) handleSlashCommand(ctx context.Context, acct weixinstate.Accoun
 				"/new - 创建并切换到新会话\n"+
 				"/sessions - 查看最近的飞书、微信和定时任务会话（支持 /use 序号 或 /use <ID> 切换）\n"+
 				"/use <序号|Session ID> - 切换到指定会话\n"+
-				"/model [provider] - 查看或切换当前模型\n"+
+				"/model [provider] - 查看或切换模型并设为实例默认\n"+
 				"/memory [list|del <路径>] - 浏览或删除长期记忆\n"+
 				"/stop - 停止当前正在生成的回复\n"+
 				"/whoami - 查看当前微信绑定信息\n"+
@@ -203,14 +203,20 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 	if len(providers) == 0 {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "尚未配置可用模型。")
 	}
+	canSetDefault := p.cfg.SetDefaultModel != nil && acct.ILinkUserID != "" && peerUserID == acct.ILinkUserID
 	if len(args) == 0 {
 		current, _ := p.currentSession(ctx, acct)
+		defaultModel := p.defaultModelForUser(ctx, acct.OwnerUserID)
 		curModel := sessionModel(current)
 		if curModel == "" {
-			curModel = p.defaultModelForUser(ctx, acct.OwnerUserID)
+			curModel = defaultModel
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "当前会话模型：%s\n\n可用模型：\n", curModel)
+		fmt.Fprintf(&b, "当前会话模型：%s\n", curModel)
+		if canSetDefault {
+			fmt.Fprintf(&b, "实例默认模型：%s\n", defaultModel)
+		}
+		b.WriteString("\n可用模型：\n")
 		for _, prov := range providers {
 			mark := ""
 			if prov == curModel {
@@ -218,7 +224,10 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 			}
 			fmt.Fprintf(&b, "- %s%s\n", prov, mark)
 		}
-		b.WriteString("\n发送 /model <模型名> 切换到新模型会话。")
+		b.WriteString("\n发送 /model <供应商> 切换模型。")
+		if canSetDefault {
+			b.WriteString("所选供应商也会设为实例默认。")
+		}
 		return p.sendText(ctx, acct, peerUserID, contextToken, strings.TrimSpace(b.String()))
 	}
 	if len(args) != 1 {
@@ -235,27 +244,41 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 	if err != nil {
 		return p.sendText(ctx, acct, peerUserID, contextToken, "查询当前会话失败，请稍后重试。")
 	}
-	if current != nil && sessioncatalog.IsEmptyChannel(current) {
+	var reply string
+	switch {
+	case sessionModel(current) == provider:
+		reply = "当前会话已使用：" + provider
+	case current != nil && sessioncatalog.IsEmptyChannel(current):
 		if err := p.setEmptyWeixinSessionModel(ctx, current, provider); err != nil {
 			return p.sendText(ctx, acct, peerUserID, contextToken, "切换模型失败，请稍后重试。")
 		}
-		return p.sendText(ctx, acct, peerUserID, contextToken, "已将新会话模型切换为："+provider)
+		reply = "已将新会话模型切换为：" + provider
+	default:
+		sessionID := platform.NewUUID(ctx)
+		state := p.newSessionState(ctx, "", provider)
+		state[sessionStateWeixinEmpty] = true
+		if _, err := p.cfg.Sessions.Create(ctx, &session.CreateRequest{
+			AppName:   p.cfg.AppName,
+			UserID:    acct.OwnerUserID,
+			SessionID: sessionID,
+			State:     state,
+		}); err != nil {
+			return p.sendText(ctx, acct, peerUserID, contextToken, "创建模型会话失败，请稍后重试。")
+		}
+		if err := p.selectSession(ctx, acct, sessionID); err != nil {
+			return p.sendText(ctx, acct, peerUserID, contextToken, "切换模型失败，请稍后重试。")
+		}
+		reply = fmt.Sprintf("已切换到模型 %s 的新会话，Session ID：%s", provider, sessionID)
 	}
-	sessionID := platform.NewUUID(ctx)
-	state := p.newSessionState(ctx, "", provider)
-	state[sessionStateWeixinEmpty] = true
-	if _, err := p.cfg.Sessions.Create(ctx, &session.CreateRequest{
-		AppName:   p.cfg.AppName,
-		UserID:    acct.OwnerUserID,
-		SessionID: sessionID,
-		State:     state,
-	}); err != nil {
-		return p.sendText(ctx, acct, peerUserID, contextToken, "创建模型会话失败，请稍后重试。")
+	if canSetDefault {
+		if err := p.cfg.SetDefaultModel(ctx, provider); err != nil {
+			p.cfg.Logger.Error("save Weixin default model", "provider", provider, "error", err)
+			reply += "\n保存实例默认模型失败，请重试 /model " + provider
+		} else {
+			reply += "\n已设为实例默认模型。"
+		}
 	}
-	if err := p.selectSession(ctx, acct, sessionID); err != nil {
-		return p.sendText(ctx, acct, peerUserID, contextToken, "切换模型失败，请稍后重试。")
-	}
-	return p.sendText(ctx, acct, peerUserID, contextToken, fmt.Sprintf("已切换到模型 %s 的新会话，Session ID：%s", provider, sessionID))
+	return p.sendText(ctx, acct, peerUserID, contextToken, reply)
 }
 
 func (p *Plugin) memoryCommand(ctx context.Context, acct weixinstate.Account, peerUserID, contextToken string, args []string) error {

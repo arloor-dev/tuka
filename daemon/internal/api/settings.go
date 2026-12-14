@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -11,6 +13,32 @@ import (
 	"github.com/arloor/tuka/daemon/internal/localsettings"
 	"github.com/arloor/tuka/daemon/internal/model"
 )
+
+// UpdateDefaultModel is shared by the settings endpoint and bound IM accounts.
+// Keep persistence, live routing and the client notification in the same order.
+func (s *Server) UpdateDefaultModel(ctx context.Context, provider string) error {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if _, ok := s.cfg.Runtimes[provider]; !ok || provider == "" {
+		return localsettings.ErrInvalidDefaultModel
+	}
+	s.modelChoiceMu.Lock()
+	defer s.modelChoiceMu.Unlock()
+	if err := s.persistDefaultModel(ctx, provider); err != nil {
+		return err
+	}
+	s.setDefaultModel(provider)
+	return nil
+}
+
+func (s *Server) persistDefaultModel(ctx context.Context, provider string) error {
+	if s.cfg.Settings == nil {
+		return errors.New("local settings unavailable")
+	}
+	if s.cfg.Headless {
+		return s.cfg.Settings.SetDefaultModelOnly(ctx, provider)
+	}
+	return s.cfg.Settings.SetDefaultModel(ctx, provider)
+}
 
 func (s *Server) getSettings(w http.ResponseWriter, request *http.Request) {
 	if _, ok := s.userID(w, request); !ok {
@@ -74,26 +102,20 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "默认模型不能为空")
 			return
 		}
-		if _, ok := s.cfg.Runtimes[candidate]; !ok {
+		err = s.UpdateDefaultModel(request.Context(), candidate)
+		if errors.Is(err, localsettings.ErrInvalidDefaultModel) {
 			writeError(w, http.StatusBadRequest, "invalid_argument", "不支持的默认模型")
 			return
-		}
-		if s.cfg.Headless {
-			err = s.cfg.Settings.SetDefaultModelOnly(request.Context(), candidate)
-		} else {
-			err = s.cfg.Settings.SetDefaultModel(request.Context(), candidate)
 		}
 		if err != nil {
 			s.internalError(w, "update default model", err)
 			return
 		}
-		s.setDefaultModel(candidate)
-		if s.cfg.Events != nil {
-			s.cfg.Events.Publish("default_model_updated", map[string]any{
-				"defaultModel": candidate,
-			})
+	} else if hasOtherFields {
+		if req.DefaultModel != nil {
+			s.modelChoiceMu.Lock()
+			defer s.modelChoiceMu.Unlock()
 		}
-	} else if hasOtherFields || req.DefaultModel != nil {
 		restartRequired, err = s.cfg.Settings.UpdateWithDefaultCheck(request.Context(), req, func(candidate string) bool {
 			_, ok := s.cfg.Runtimes[candidate]
 			return ok
@@ -137,11 +159,6 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 		candidate := strings.ToLower(strings.TrimSpace(*req.DefaultModel))
 		if _, ok := s.cfg.Runtimes[candidate]; ok {
 			s.setDefaultModel(candidate)
-			if s.cfg.Events != nil {
-				s.cfg.Events.Publish("default_model_updated", map[string]any{
-					"defaultModel": candidate,
-				})
-			}
 		}
 	}
 	view, err := s.cfg.Settings.Public(request.Context(), s.cfg.WorkspaceDir, s.defaultModel())
@@ -332,13 +349,7 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 		return
 	}
 	if defaultProvider != "" {
-		var err error
-		if s.cfg.Headless {
-			err = s.cfg.Settings.SetDefaultModelOnly(request.Context(), defaultProvider)
-		} else {
-			err = s.cfg.Settings.SetDefaultModel(request.Context(), defaultProvider)
-		}
-		if err != nil {
+		if err := s.persistDefaultModel(request.Context(), defaultProvider); err != nil {
 			rollback := localsettings.ModelChoice{}
 			if hadPreviousChoice {
 				rollback = previousChoice
@@ -347,11 +358,10 @@ func (s *Server) updateModelChoice(w http.ResponseWriter, request *http.Request)
 			s.internalError(w, "update default model", err)
 			return
 		}
-		s.setDefaultModel(defaultProvider)
 	}
 	modelRuntime.MainLLM.SetDefaults(choice.ID, choice.ThinkingLevel)
-	if defaultProvider != "" && s.cfg.Events != nil {
-		s.cfg.Events.Publish("default_model_updated", map[string]any{"defaultModel": defaultProvider})
+	if defaultProvider != "" {
+		s.setDefaultModel(defaultProvider)
 	}
 	if s.cfg.Events != nil {
 		payload := map[string]any{

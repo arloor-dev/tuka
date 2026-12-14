@@ -941,11 +941,11 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 			return false, ErrInvalidDefaultModel
 		}
 		cfg.DefaultModel = dm
-		if err := s.setKV(ctx, KeyDefaultModel, dm); err != nil {
-			return false, err
-		}
+		err = s.saveWithDefaultLocked(ctx, cfg)
+	} else {
+		err = SaveFile(s.configPath, cfg)
 	}
-	if err := SaveFile(s.configPath, cfg); err != nil {
+	if err != nil {
 		return false, err
 	}
 	overrideChanged, overrideErr := s.updateLegacyModelOverridesLocked(ctx, req)
@@ -1183,16 +1183,32 @@ func (s *Store) DefaultModel(ctx context.Context, _ string) (string, error) {
 func (s *Store) SetDefaultModel(ctx context.Context, modelID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dm := strings.ToLower(strings.TrimSpace(modelID))
-	if err := s.setKV(ctx, KeyDefaultModel, dm); err != nil {
-		return err
-	}
 	cfg, err := LoadFile(s.configPath)
 	if err != nil {
 		return err
 	}
-	cfg.DefaultModel = dm
-	return SaveFile(s.configPath, cfg)
+	cfg.DefaultModel = strings.ToLower(strings.TrimSpace(modelID))
+	return s.saveWithDefaultLocked(ctx, cfg)
+}
+
+// DefaultModel reads SQLite first. Don't expose a new default there if writing
+// config.json fails and the runtime keeps using the previous provider.
+func (s *Store) saveWithDefaultLocked(ctx context.Context, cfg FileConfig) error {
+	if s.db == nil {
+		return SaveFile(s.configPath, cfg)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, upsertSetting, KeyDefaultModel, cfg.DefaultModel, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	if err := SaveFile(s.configPath, cfg); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SetDefaultModelOnly persists the dynamic default model exclusively in SQLite
@@ -1217,16 +1233,16 @@ func (s *Store) getKV(ctx context.Context, key string) (string, error) {
 	return val, err
 }
 
+const upsertSetting = `
+	INSERT INTO tuka_app_settings (key, value, updated_at)
+	VALUES (?, ?, ?)
+	ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+
 func (s *Store) setKV(ctx context.Context, key, val string) error {
 	if s.db == nil {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO tuka_app_settings (key, value, updated_at)
-		VALUES (?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-		key, val, time.Now().UTC().Format(time.RFC3339Nano),
-	)
+	_, err := s.db.ExecContext(ctx, upsertSetting, key, val, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 

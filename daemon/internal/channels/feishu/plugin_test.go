@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/contracts"
+	"github.com/arloor/tuka/daemon/internal/localsettings"
 	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
@@ -706,6 +707,10 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = services.Close() }()
+	store, err := localsettings.New(t.Context(), t.TempDir(), "", services.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	const owner = "demo@arloor.com"
 	var calls int
@@ -726,6 +731,7 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 		cfg: Config{
 			AppName: "tuke", DefaultModel: "grok", Sessions: services.Sessions,
 			SessionCatalog: services.Catalog, SessionSelections: services.FeishuSelections,
+			ModelResolver: store, SetDefaultModel: store.SetDefaultModelOnly,
 			Runtimes: map[string]ModelRuntime{
 				"grok":     {Runner: grokRunner, ModelSystem: "grok"},
 				"deepseek": {Runner: deepSeekRunner, ModelSystem: "deepseek"},
@@ -786,8 +792,11 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(patchedCards) != 1 || !strings.Contains(patchedCards[0], "deepseek") {
+	if len(patchedCards) != 1 || !strings.Contains(patchedCards[0], "实例默认：deepseek") {
 		t.Fatalf("model card patches = %#v", patchedCards)
+	}
+	if got, err := store.DefaultModel(t.Context(), owner); err != nil || got != "deepseek" {
+		t.Fatalf("instance default = %q, err=%v", got, err)
 	}
 	if len(outbound.sent) != 1 {
 		t.Fatalf("successful switch sent extra notices: %#v", outbound.sent)
@@ -839,6 +848,68 @@ func TestModelMenuSwitchesProviderWithNewEmptySession(t *testing.T) {
 	)
 	if err != nil || reusedID != selectedID {
 		t.Fatalf("same provider selection = %q, want %q, err=%v", reusedID, selectedID, err)
+	}
+
+	if err := plugin.createNewSession(t.Context(), message); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := plugin.currentSession(t.Context(), scope); err != nil || sessionModel(current) != "deepseek" {
+		t.Fatalf("/new did not inherit saved default: model=%q err=%v", sessionModel(current), err)
+	}
+
+	// Returning to history must not change the default. Explicitly setting the
+	// current provider as default must not replace that conversation either.
+	if err := plugin.selectSession(t.Context(), scope, "existing-grok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := plugin.showModelMenu(t.Context(), message, nil); err != nil {
+		t.Fatal(err)
+	}
+	card = outbound.sent[len(outbound.sent)-1].Card
+	if !strings.Contains(card, "设为默认") || !strings.Contains(card, "实例默认：deepseek") {
+		t.Fatalf("missing default action: %s", card)
+	}
+	if err := plugin.handleCardAction(t.Context(), &channeltypes.CardActionEvent{
+		MessageID: "om_model_card", ChatID: message.ChatID,
+		Operator: channeltypes.CardActionOperator{OpenID: message.UserID},
+		Action:   channeltypes.CardActionPayload{Value: findCardAction(t, card, modelActionUse, "provider", "grok")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.DefaultModel(t.Context(), owner); err != nil || got != "grok" {
+		t.Fatalf("instance default = %q, err=%v", got, err)
+	}
+	if current, err := plugin.currentSession(t.Context(), scope); err != nil || currentSessionID(current) != "existing-grok" {
+		t.Fatalf("history replaced: id=%q err=%v", currentSessionID(current), err)
+	}
+}
+
+func TestModelCardIsolatedScopesDoNotWriteInstanceDefault(t *testing.T) {
+	p := &Plugin{
+		cfg: Config{
+			AppName: "tuke", Sessions: session.InMemoryService(), Binder: &fakeBinder{},
+			Runtimes: testModelRuntimes(&runner.Runner{}, "grok"), Logger: slog.Default(),
+			SetDefaultModel: func(context.Context, string) error {
+				t.Fatal("isolated chat changed the instance default")
+				return nil
+			},
+		},
+		patchCard: func(_ context.Context, _ string, card string) error {
+			if strings.Contains(card, "实例默认") {
+				t.Fatal("isolated chat exposed the instance default")
+			}
+			return nil
+		},
+	}
+	for _, kind := range []conversationKind{conversationPrivate, conversationGroup, conversationTopic} {
+		if err := p.handleCardAction(t.Context(), &channeltypes.CardActionEvent{
+			MessageID: "card", ChatID: "chat", Operator: channeltypes.CardActionOperator{OpenID: "unbound"},
+			Action: channeltypes.CardActionPayload{Value: map[string]any{
+				"action": modelActionUse, "scope_kind": string(kind), "thread_id": "thread", "provider": "grok",
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

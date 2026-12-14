@@ -478,6 +478,29 @@ func TestRemoteAndHeadlessDefaultModelUpdateAndBroadcast(t *testing.T) {
 		}
 	})
 
+	t.Run("failed channel update keeps SQLite, live routing and events unchanged", func(t *testing.T) {
+		srv, _, hub, store := newWithModels(t, false)
+		if err := srv.UpdateDefaultModel(t.Context(), "grok"); err != nil {
+			t.Fatal(err)
+		}
+		subID, subCh := hub.subscribe()
+		defer hub.unsubscribe(subID)
+		if err := os.WriteFile(store.ConfigPath(), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.UpdateDefaultModel(t.Context(), "deepseek"); err == nil {
+			t.Fatal("expected config error")
+		}
+		if got, err := store.DefaultModel(t.Context(), "local"); err != nil || got != "grok" || srv.defaultModel() != got {
+			t.Fatalf("SQLite=%q runtime=%q err=%v", got, srv.defaultModel(), err)
+		}
+		select {
+		case evt := <-subCh:
+			t.Fatalf("failed update published an event: %s", evt.Type)
+		default:
+		}
+	})
+
 	t.Run("desktop RemoteHandler updates defaultModel in SQLite + config.json and notifies desktop EventHub", func(t *testing.T) {
 		srv, _, hub, store := newWithModels(t, false)
 		remoteKey := strings.Repeat("r", 64)

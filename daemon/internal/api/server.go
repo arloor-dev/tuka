@@ -653,6 +653,9 @@ func (s *Server) setDefaultModel(model string) {
 	s.defaultModelMu.Lock()
 	s.cfg.DefaultModel = model
 	s.defaultModelMu.Unlock()
+	if s.cfg.Events != nil {
+		s.cfg.Events.Publish("default_model_updated", map[string]any{"defaultModel": model})
+	}
 }
 
 func (s *Server) withInternalAuthentication(next http.Handler) http.Handler {

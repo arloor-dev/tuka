@@ -126,6 +126,7 @@ type Config struct {
 	SessionCatalog    SessionCatalog
 	State             *weixinstate.Store
 	ModelResolver     DefaultModelResolver
+	SetDefaultModel   func(context.Context, string) error
 	Media             *localmedia.Store
 	Images            ImageFetcher
 	WorkspaceDir      string
