@@ -29,13 +29,80 @@ import (
 
 var ErrInvalidThinking = errors.New("不支持的思考等级")
 var ErrInvalidDefaultModel = errors.New("不支持的默认模型")
+var ErrInvalidWebSearch = errors.New("不支持的联网搜索配置")
 var ErrNotFound = errors.New("setting not found")
 
 const (
-	KeyDefaultModel            = "default_model"
-	OpenAIAuthModeAPIKey       = "api_key"
-	OpenAIAuthModeChatGPTOAuth = "chatgpt_oauth"
+	KeyDefaultModel                = "default_model"
+	OpenAIAuthModeAPIKey           = "api_key"
+	OpenAIAuthModeChatGPTOAuth     = "chatgpt_oauth"
+	DeepSeekWebSearchModeNative    = "deepseek_native"
+	DeepSeekWebSearchModeHosted    = "hosted_model"
 )
+
+var defaultDeepSeekWebSearchPriority = []string{"grok", "openai", "gemini"}
+
+// DefaultDeepSeekWebSearchPriority returns a fresh copy of the default hosted
+// web search provider priority order for DeepSeek.
+func DefaultDeepSeekWebSearchPriority() []string {
+	return append([]string(nil), defaultDeepSeekWebSearchPriority...)
+}
+
+// NormalizeDeepSeekWebSearchMode normalizes persisted/request DeepSeek webSearchMode values.
+func NormalizeDeepSeekWebSearchMode(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), DeepSeekWebSearchModeNative) {
+		return DeepSeekWebSearchModeNative
+	}
+	return DeepSeekWebSearchModeHosted
+}
+
+// ValidateDeepSeekWebSearchMode validates a requested DeepSeek webSearchMode value.
+func ValidateDeepSeekWebSearchMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", DeepSeekWebSearchModeHosted:
+		return DeepSeekWebSearchModeHosted, nil
+	case DeepSeekWebSearchModeNative:
+		return DeepSeekWebSearchModeNative, nil
+	default:
+		return "", ErrInvalidWebSearch
+	}
+}
+
+// NormalizeDeepSeekWebSearchPriority deduplicates known candidate providers in order
+// and appends any missing default candidates.
+func NormalizeDeepSeekWebSearchPriority(priority []string) []string {
+	out := make([]string, 0, len(defaultDeepSeekWebSearchPriority))
+	seen := make(map[string]struct{}, len(defaultDeepSeekWebSearchPriority))
+	for _, raw := range priority {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if !slices.Contains(defaultDeepSeekWebSearchPriority, name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, fallback := range defaultDeepSeekWebSearchPriority {
+		if _, ok := seen[fallback]; !ok {
+			out = append(out, fallback)
+		}
+	}
+	return out
+}
+
+// ValidateDeepSeekWebSearchPriority validates and normalizes a requested priority list,
+// rejecting unknown provider entries.
+func ValidateDeepSeekWebSearchPriority(priority []string) ([]string, error) {
+	for _, raw := range priority {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if !slices.Contains(defaultDeepSeekWebSearchPriority, name) {
+			return nil, ErrInvalidWebSearch
+		}
+	}
+	return NormalizeDeepSeekWebSearchPriority(priority), nil
+}
 
 // NormalizeOpenAIAuthMode normalizes persisted/request OpenAI authMode values.
 func NormalizeOpenAIAuthMode(mode string) string {
@@ -60,6 +127,9 @@ type ProviderConfig struct {
 
 	OAuthModel         string              `json:"oauthModel,omitempty"`
 	OAuthThinkingLevel model.ThinkingLevel `json:"oauthThinkingLevel,omitempty"`
+
+	WebSearchMode     string   `json:"webSearchMode,omitempty"`
+	WebSearchPriority []string `json:"webSearchPriority,omitempty"`
 }
 
 // MainThinking keeps existing installations on high unless explicitly changed.
@@ -263,6 +333,9 @@ type ProviderView struct {
 	OAuthThinkingLevels []model.ThinkingLevel `json:"oauthThinkingLevels,omitempty"`
 	OAuthModel          string                `json:"oauthModel,omitempty"`
 	OAuthThinkingLevel  model.ThinkingLevel   `json:"oauthThinkingLevel,omitempty"`
+
+	WebSearchMode     string   `json:"webSearchMode,omitempty"`
+	WebSearchPriority []string `json:"webSearchPriority,omitempty"`
 }
 
 // FeishuView is the redacted view of FeishuConfig returned to desktop UI.
@@ -344,6 +417,9 @@ type ProviderUpdateRequest struct {
 
 	OAuthModel         *string              `json:"oauthModel,omitempty"`
 	OAuthThinkingLevel *model.ThinkingLevel `json:"oauthThinkingLevel,omitempty"`
+
+	WebSearchMode     *string   `json:"webSearchMode,omitempty"`
+	WebSearchPriority *[]string `json:"webSearchPriority,omitempty"`
 }
 
 type FeishuUpdateRequest struct {
@@ -504,6 +580,8 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 	deepSeek := redactProvider(cfg.DeepSeek)
 	deepSeek.Model = deepseek.DefaultModel
 	deepSeek.DefaultModel = deepseek.DefaultModel
+	deepSeek.WebSearchMode = NormalizeDeepSeekWebSearchMode(cfg.DeepSeek.WebSearchMode)
+	deepSeek.WebSearchPriority = NormalizeDeepSeekWebSearchPriority(cfg.DeepSeek.WebSearchPriority)
 	openAI := redactProvider(cfg.OpenAI)
 	openAI.DefaultModel = cmp.Or(strings.TrimSpace(os.Getenv("OPENAI_MODEL")), openairesponses.DefaultModel)
 	openAI.ThinkingLevels = openairesponses.InferredLevels("openai", cmp.Or(strings.TrimSpace(os.Getenv("OPENAI_MODEL")), openAI.Model, openAI.DefaultModel))
@@ -570,6 +648,18 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (bool, error) {
 
 // UpdateWithDefaultCheck validates a requested default before committing any changes.
 func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, available func(string) bool) (restartRequired bool, err error) {
+	if p := req.DeepSeek; p != nil {
+		if p.WebSearchMode != nil {
+			if _, err := ValidateDeepSeekWebSearchMode(*p.WebSearchMode); err != nil {
+				return false, err
+			}
+		}
+		if p.WebSearchPriority != nil {
+			if _, err := ValidateDeepSeekWebSearchPriority(*p.WebSearchPriority); err != nil {
+				return false, err
+			}
+		}
+	}
 	if p := req.OpenAI; p != nil && p.OAuthThinkingLevel != nil {
 		if level := *p.OAuthThinkingLevel; level != "" && level != model.ThinkingAuto {
 			if _, err := model.MapThinking("openai", level, false); err != nil {
@@ -701,9 +791,23 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 }
 
 func providerConnectionChanged(provider string, before, after FileConfig) bool {
-	connection := func(p ProviderConfig) ProviderConfig {
-		return ProviderConfig{AuthMode: NormalizeOpenAIAuthMode(p.AuthMode), APIKey: p.APIKey, BaseURL: p.BaseURL,
-			Project: p.Project, Location: p.Location, CredentialsFile: p.CredentialsFile}
+	type providerConnection struct {
+		AuthMode        string
+		APIKey          string
+		BaseURL         string
+		Project         string
+		Location        string
+		CredentialsFile string
+	}
+	connection := func(p ProviderConfig) providerConnection {
+		return providerConnection{
+			AuthMode:        NormalizeOpenAIAuthMode(p.AuthMode),
+			APIKey:          p.APIKey,
+			BaseURL:         p.BaseURL,
+			Project:         p.Project,
+			Location:        p.Location,
+			CredentialsFile: p.CredentialsFile,
+		}
 	}
 	switch provider {
 	case "deepseek":
@@ -1035,6 +1139,21 @@ func applyProviderUpdate(dst *ProviderConfig, patch ProviderUpdateRequest) bool 
 	if patch.MaxOutputTokens != nil && *patch.MaxOutputTokens != dst.MaxOutputTokens {
 		dst.MaxOutputTokens = *patch.MaxOutputTokens
 		changed = true
+	}
+	if patch.WebSearchMode != nil {
+		val := NormalizeDeepSeekWebSearchMode(*patch.WebSearchMode)
+		if val != NormalizeDeepSeekWebSearchMode(dst.WebSearchMode) {
+			changed = true
+		}
+		dst.WebSearchMode = val
+	}
+	if patch.WebSearchPriority != nil {
+		next := NormalizeDeepSeekWebSearchPriority(*patch.WebSearchPriority)
+		prev := NormalizeDeepSeekWebSearchPriority(dst.WebSearchPriority)
+		if !slices.Equal(next, prev) {
+			changed = true
+		}
+		dst.WebSearchPriority = next
 	}
 	return changed
 }

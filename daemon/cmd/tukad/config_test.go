@@ -515,3 +515,106 @@ func TestCompactionModeFileAndEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigDeepSeekWebSearchModesAndPriority(t *testing.T) {
+	ws := filepath.Join(t.TempDir(), "ws")
+	findDeepSeek := func(t *testing.T, models []harness.ModelConfig) harness.ModelConfig {
+		t.Helper()
+		for _, m := range models {
+			if m.Provider == harness.ProviderDeepSeek {
+				return m
+			}
+		}
+		t.Fatalf("deepseek model not found in %+v", models)
+		return harness.ModelConfig{}
+	}
+
+	t.Run("default hosted mode follows grok > openai > gemini priority", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"}, func(k string) string {
+			return map[string]string{
+				"DEEPSEEK_API_KEY": "ds-key",
+				"OPENAI_API_KEY":   "oa-key",
+				"VERTEX_API_KEY":   "gm-key",
+			}[k]
+		}, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds := findDeepSeek(t, cfg.Models)
+		if ds.DeepSeekNativeSearch || ds.WebSearchModel != harness.ProviderOpenAI {
+			t.Fatalf("expected openai ahead of gemini by default, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
+		}
+	})
+
+	t.Run("custom priority order picks first configured provider", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+			DeepSeek: localsettings.ProviderConfig{
+				APIKey:            "ds-key",
+				WebSearchMode:     localsettings.DeepSeekWebSearchModeHosted,
+				WebSearchPriority: []string{"gemini", "openai", "grok"},
+			},
+			Grok:   localsettings.ProviderConfig{APIKey: "gr-key"},
+			Gemini: localsettings.ProviderConfig{APIKey: "gm-key"},
+			OpenAI: localsettings.ProviderConfig{APIKey: "oa-key"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"}, nil, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds := findDeepSeek(t, cfg.Models)
+		if ds.DeepSeekNativeSearch || ds.WebSearchModel != harness.ProviderGemini {
+			t.Fatalf("expected gemini by custom priority, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
+		}
+	})
+
+	t.Run("deepseek native mode enables standalone search and ignores hosted models", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+			DeepSeek: localsettings.ProviderConfig{
+				APIKey:        "ds-key",
+				WebSearchMode: localsettings.DeepSeekWebSearchModeNative,
+			},
+			Grok: localsettings.ProviderConfig{APIKey: "gr-key"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"}, nil, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds := findDeepSeek(t, cfg.Models)
+		if !ds.DeepSeekNativeSearch || ds.WebSearchModel != "" {
+			t.Fatalf("expected native search only, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
+		}
+	})
+
+	t.Run("env overrides mode and priority", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), localsettings.FileConfig{
+			DeepSeek: localsettings.ProviderConfig{
+				APIKey:        "ds-key",
+				WebSearchMode: localsettings.DeepSeekWebSearchModeNative,
+			},
+			Grok:   localsettings.ProviderConfig{APIKey: "gr-key"},
+			OpenAI: localsettings.ProviderConfig{APIKey: "oa-key"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		env := map[string]string{
+			"DEEPSEEK_WEB_SEARCH_MODE":     "hosted_model",
+			"DEEPSEEK_WEB_SEARCH_PRIORITY": "openai,grok",
+		}
+		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: ws, Token: "tok"}, func(k string) string { return env[k] }, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds := findDeepSeek(t, cfg.Models)
+		if ds.DeepSeekNativeSearch || ds.WebSearchModel != harness.ProviderOpenAI {
+			t.Fatalf("expected env-overridden openai hosted search, got native=%v model=%q", ds.DeepSeekNativeSearch, ds.WebSearchModel)
+		}
+	})
+}

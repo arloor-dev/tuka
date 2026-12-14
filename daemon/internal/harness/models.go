@@ -26,18 +26,21 @@ import (
 )
 
 type configuredModelStack struct {
-	EnableApplyPatch   bool
-	ModelName          string
-	LLM                *adkbridge.Bridge
-	CompactionLLM      adkmodel.LLM
-	AuxiliaryLLM       adkmodel.LLM
-	MemoryLLM          adkmodel.LLM
-	SearchLLM          adkmodel.LLM
-	SubagentLLM        *adkbridge.Bridge
-	WebSearchModel     string
-	MaxOutputTokens    int32
-	Compaction         *compaction.Config
-	SubagentCompaction *compaction.Config
+	EnableApplyPatch     bool
+	ModelName            string
+	BaseURL              string
+	APIKey               string
+	LLM                  *adkbridge.Bridge
+	CompactionLLM        adkmodel.LLM
+	AuxiliaryLLM         adkmodel.LLM
+	MemoryLLM            adkmodel.LLM
+	SearchLLM            adkmodel.LLM
+	SubagentLLM          *adkbridge.Bridge
+	WebSearchModel       string
+	DeepSeekNativeSearch bool
+	MaxOutputTokens      int32
+	Compaction           *compaction.Config
+	SubagentCompaction   *compaction.Config
 }
 
 func buildModelStack(
@@ -277,8 +280,10 @@ func buildModelStack(
 	}
 	return configuredModelStack{
 		EnableApplyPatch: modelCfg.Provider == ProviderOpenAI && modelCfg.OpenAIOAuth,
-		ModelName:        modelName, LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
-		SearchLLM: searchLLM, SubagentLLM: subagentLLM, WebSearchModel: modelCfg.WebSearchModel,
+		ModelName:        modelName, BaseURL: serverAddress, APIKey: modelCfg.APIKey,
+		LLM: mainLLM, AuxiliaryLLM: auxiliaryLLM, MemoryLLM: memoryLLM,
+		SearchLLM: searchLLM, SubagentLLM: subagentLLM,
+		WebSearchModel: modelCfg.WebSearchModel, DeepSeekNativeSearch: modelCfg.DeepSeekNativeSearch,
 		MaxOutputTokens: maxOutputTokens, Compaction: compactionCfg, CompactionLLM: compactionLLM,
 		SubagentCompaction: subagentCompactionCfg,
 	}, nil

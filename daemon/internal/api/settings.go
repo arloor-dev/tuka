@@ -95,7 +95,7 @@ func (s *Server) updateSettings(w http.ResponseWriter, request *http.Request) {
 			_, ok := s.cfg.Runtimes[candidate]
 			return ok
 		})
-		if err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel {
+		if err == localsettings.ErrInvalidThinking || err == localsettings.ErrInvalidDefaultModel || err == localsettings.ErrInvalidWebSearch {
 			writeError(w, http.StatusBadRequest, "invalid_argument", err.Error())
 			return
 		}

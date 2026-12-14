@@ -516,6 +516,63 @@ pub(super) const MODEL_SOURCES: [&str; 6] = [
     "googleAiStudio",
 ];
 
+pub const DEEPSEEK_WEB_SEARCH_MODE_NATIVE: &str = "deepseek_native";
+pub const DEEPSEEK_WEB_SEARCH_MODE_HOSTED: &str = "hosted_model";
+pub const DEEPSEEK_WEB_SEARCH_PROVIDERS: [&str; 3] = ["grok", "openai", "gemini"];
+
+pub fn normalize_deepseek_web_search_mode(mode: &str) -> &'static str {
+    if mode
+        .trim()
+        .eq_ignore_ascii_case(DEEPSEEK_WEB_SEARCH_MODE_NATIVE)
+    {
+        DEEPSEEK_WEB_SEARCH_MODE_NATIVE
+    } else {
+        DEEPSEEK_WEB_SEARCH_MODE_HOSTED
+    }
+}
+
+pub fn normalize_deepseek_web_search_priority(priority: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(DEEPSEEK_WEB_SEARCH_PROVIDERS.len());
+    for raw in priority {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if let Some(&canonical) = DEEPSEEK_WEB_SEARCH_PROVIDERS
+            .iter()
+            .find(|&&candidate| candidate == normalized)
+            && !out.iter().any(|existing| existing == canonical)
+        {
+            out.push(canonical.to_owned());
+        }
+    }
+    for &fallback in &DEEPSEEK_WEB_SEARCH_PROVIDERS {
+        if !out.iter().any(|existing| existing == fallback) {
+            out.push(fallback.to_owned());
+        }
+    }
+    out
+}
+
+pub fn move_deepseek_web_search_priority(
+    priority: &[String],
+    index: usize,
+    delta: isize,
+) -> Vec<String> {
+    let mut list = normalize_deepseek_web_search_priority(priority);
+    let target = index as isize + delta;
+    if index < list.len() && target >= 0 && (target as usize) < list.len() {
+        list.swap(index, target as usize);
+    }
+    list
+}
+
+fn deepseek_web_search_provider_label(provider: &str) -> &'static str {
+    match provider {
+        "grok" => "Grok",
+        "gemini" => "Gemini",
+        "openai" => "OpenAI",
+        _ => "模型",
+    }
+}
+
 pub(super) fn active_model_sources(
     use_openai_oauth: bool,
     use_google_ai_studio: bool,
@@ -833,6 +890,8 @@ pub fn render_models_panel<T: 'static>(
     running_models: &std::collections::HashMap<String, ChatModel>,
     use_google_ai_studio: bool,
     use_openai_oauth: bool,
+    deepseek_web_search_mode: &str,
+    deepseek_web_search_priority: &[String],
     openai_oauth_busy: bool,
     openai_oauth_authorize_url: Option<&str>,
     cache_safe_fork_compaction_enabled: bool,
@@ -842,6 +901,10 @@ pub fn render_models_panel<T: 'static>(
     refresh: impl Fn(&mut T, &'static str, &mut Context<T>) + Copy + 'static,
     choose: impl Fn(&mut T, &'static str, String, &mut Context<T>) + Copy + 'static,
     on_select_default: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + Copy + 'static,
+    on_select_deepseek_web_search_mode: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
+    on_move_deepseek_web_search_priority: impl Fn(&mut T, usize, isize, &mut Window, &mut Context<T>)
+    + Copy
+    + 'static,
     on_select_gemini_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_select_openai_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_start_openai_oauth: impl Fn(&mut T, bool, Option<String>, &mut Window, &mut Context<T>)
@@ -1172,7 +1235,252 @@ pub fn render_models_panel<T: 'static>(
                 Some(InputContentType::Url),
                 cx,
             ))
-            .child(render_picker("deepseek", settings, inputs, cx, refresh, choose)),
+            .child(render_picker("deepseek", settings, inputs, cx, refresh, choose))
+            .child({
+                let use_deepseek_native_search =
+                    normalize_deepseek_web_search_mode(deepseek_web_search_mode)
+                        == DEEPSEEK_WEB_SEARCH_MODE_NATIVE;
+                let normalized_priority =
+                    normalize_deepseek_web_search_priority(deepseek_web_search_priority);
+                let provider_configured = |prov: &str| match prov {
+                    "openai" => configured_flags[1],
+                    "grok" => configured_flags[2],
+                    "gemini" => configured_flags[3],
+                    _ => false,
+                };
+                let effective_search_provider = normalized_priority
+                    .iter()
+                    .find(|prov| provider_configured(prov.as_str()))
+                    .cloned();
+
+                v_flex()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(theme.border.opacity(0.6))
+                    .gap_2p5()
+                    .child(
+                        a11y_label("settings-field:models.deepseek.web-search:label", "网络搜索")
+                            .text_size(typography::SETTINGS_LABEL)
+                            .font_medium()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(render_radio_group(
+                        "tuka.settings.models.deepseek.web-search-mode",
+                        &["DeepSeek 原生（产生 DeepSeek 费用）", "其他模型内置搜索能力"],
+                        usize::from(!use_deepseek_native_search),
+                        move |this, index, window, cx| {
+                            let mode = if index == 0 {
+                                DEEPSEEK_WEB_SEARCH_MODE_NATIVE
+                            } else {
+                                DEEPSEEK_WEB_SEARCH_MODE_HOSTED
+                            };
+                            on_select_deepseek_web_search_mode(this, mode.to_owned(), window, cx);
+                        },
+                        cx,
+                    ))
+                    .when(use_deepseek_native_search, |section| {
+                        section.child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(theme.muted.opacity(if is_dark { 0.45 } else { 0.65 }))
+                                .border_1()
+                                .border_color(card_border)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("调用 DeepSeek 官方 Search API（POST /v1/tools/search），按次产生 DeepSeek 账户费用；直接复用上方 DeepSeek API Key 与 Base URL。"),
+                        )
+                    })
+                    .when(!use_deepseek_native_search, |section| {
+                        let total = normalized_priority.len();
+                        let mut list = v_flex()
+                            .id("deepseek-web-search-priority-list")
+                            .accessibility_id("tuka.settings.models.deepseek.web-search-priority")
+                            .role(Role::List)
+                            .aria_label("DeepSeek 联网搜索模型提供商优先级")
+                            .gap_1p5();
+                        for (idx, prov) in normalized_priority.iter().enumerate() {
+                            let label = deepseek_web_search_provider_label(prov);
+                            let is_configured = provider_configured(prov);
+                            let is_effective =
+                                effective_search_provider.as_deref() == Some(prov.as_str());
+                            let row_bg = if is_effective {
+                                theme.background.opacity(if is_dark { 0.85 } else { 0.96 })
+                            } else {
+                                theme.background.opacity(if is_dark { 0.45 } else { 0.7 })
+                            };
+                            let row_border = if is_effective {
+                                ring.opacity(0.65)
+                            } else {
+                                card_border
+                            };
+                            list = list.child(
+                                h_flex()
+                                    .id(named_id(format!("ds-search-priority:{prov}")))
+                                    .accessibility_id(format!(
+                                        "tuka.settings.models.deepseek.web-search-priority.{prov}"
+                                    ))
+                                    .role(Role::ListItem)
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(8.))
+                                    .bg(row_bg)
+                                    .border_1()
+                                    .border_color(row_border)
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .size(px(18.))
+                                                    .rounded_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(if is_effective {
+                                                        theme.primary.opacity(0.14)
+                                                    } else {
+                                                        theme.muted
+                                                    })
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(if is_effective {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    })
+                                                    .child(format!("{}", idx + 1)),
+                                            )
+                                            .child(model_logo_icon(prov, cx).size(px(15.)))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .when(is_effective, |d| d.font_medium())
+                                                    .text_color(if is_configured {
+                                                        theme.foreground
+                                                    } else {
+                                                        theme.muted_foreground
+                                                    })
+                                                    .child(label),
+                                            )
+                                            .when(is_effective, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(theme.primary.opacity(0.14))
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(theme.primary)
+                                                        .child("当前生效"),
+                                                )
+                                            })
+                                            .when(!is_effective && is_configured, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(theme.success.opacity(if is_dark {
+                                                            0.16
+                                                        } else {
+                                                            0.10
+                                                        }))
+                                                        .text_xs()
+                                                        .text_color(theme.success)
+                                                        .child("已配置"),
+                                                )
+                                            })
+                                            .when(!is_configured, |r| {
+                                                r.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(theme.muted)
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("未配置"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(named_id(format!(
+                                                    "ds-search-priority-up:{prov}"
+                                                )))
+                                                .accessibility_id(format!(
+                                                    "tuka.settings.models.deepseek.web-search-priority.{prov}.up"
+                                                ))
+                                                .accessibility_label(format!("提高 {label} 搜索优先级"))
+                                                .tooltip("上移")
+                                                .secondary()
+                                                .xsmall()
+                                                .icon(Icon::new(IconName::ArrowUp).xsmall())
+                                                .disabled(idx == 0)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    on_move_deepseek_web_search_priority(
+                                                        this, idx, -1, window, cx,
+                                                    );
+                                                })),
+                                            )
+                                            .child(
+                                                Button::new(named_id(format!(
+                                                    "ds-search-priority-down:{prov}"
+                                                )))
+                                                .accessibility_id(format!(
+                                                    "tuka.settings.models.deepseek.web-search-priority.{prov}.down"
+                                                ))
+                                                .accessibility_label(format!("降低 {label} 搜索优先级"))
+                                                .tooltip("下移")
+                                                .secondary()
+                                                .xsmall()
+                                                .icon(Icon::new(IconName::ArrowDown).xsmall())
+                                                .disabled(idx + 1 >= total)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    on_move_deepseek_web_search_priority(
+                                                        this, idx, 1, window, cx,
+                                                    );
+                                                })),
+                                            ),
+                                    ),
+                            );
+                        }
+                        section.child(
+                            v_flex()
+                                .gap_2()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(theme.muted.opacity(if is_dark { 0.45 } else { 0.65 }))
+                                .border_1()
+                                .border_color(card_border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("按优先级顺序自动选用首个已配置模型的内置联网搜索能力："),
+                                )
+                                .child(list)
+                                .when(effective_search_provider.is_none(), |box_el| {
+                                    box_el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.warning)
+                                            .child("当前未配置其他可用模型，DeepSeek 将无法使用联网搜索；请先配置下方任意模型或切换为「DeepSeek 原生」。"),
+                                    )
+                                }),
+                        )
+                    })
+            }),
         )
         .child(
             render_section_card_with_header(
@@ -4659,7 +4967,11 @@ pub fn render_macos_permissions_content<T: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SettingsTab, format_openai_plan_label};
+    use super::{
+        DEEPSEEK_WEB_SEARCH_MODE_HOSTED, DEEPSEEK_WEB_SEARCH_MODE_NATIVE, SettingsTab,
+        format_openai_plan_label, move_deepseek_web_search_priority,
+        normalize_deepseek_web_search_mode, normalize_deepseek_web_search_priority,
+    };
     use std::collections::HashSet;
 
     #[test]
@@ -4682,5 +4994,42 @@ mod tests {
         assert_eq!(format_openai_plan_label("business"), "Business");
         assert_eq!(format_openai_plan_label("custom"), "Custom");
         assert_eq!(format_openai_plan_label("  "), "");
+    }
+
+    #[test]
+    fn deepseek_web_search_mode_and_priority_normalize_and_reorder() {
+        assert_eq!(
+            normalize_deepseek_web_search_mode(""),
+            DEEPSEEK_WEB_SEARCH_MODE_HOSTED
+        );
+        assert_eq!(
+            normalize_deepseek_web_search_mode("DEEPSEEK_NATIVE"),
+            DEEPSEEK_WEB_SEARCH_MODE_NATIVE
+        );
+        assert_eq!(
+            normalize_deepseek_web_search_priority(&[]),
+            vec!["grok", "openai", "gemini"]
+        );
+        assert_eq!(
+            normalize_deepseek_web_search_priority(&[
+                "Gemini".into(),
+                "invalid".into(),
+                "gemini".into(),
+            ]),
+            vec!["gemini", "grok", "openai"]
+        );
+        let initial: Vec<String> = vec!["grok".into(), "openai".into(), "gemini".into()];
+        assert_eq!(
+            move_deepseek_web_search_priority(&initial, 2, -1),
+            vec!["grok", "gemini", "openai"]
+        );
+        assert_eq!(
+            move_deepseek_web_search_priority(&initial, 0, -1),
+            vec!["grok", "openai", "gemini"]
+        );
+        assert_eq!(
+            move_deepseek_web_search_priority(&initial, 0, 1),
+            vec!["openai", "grok", "gemini"]
+        );
     }
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -399,5 +400,72 @@ func TestCacheSafeForkUpdateRequiresRestartOnlyOnChange(t *testing.T) {
 		if err != nil || view.Context.CacheSafeForkEnabled == nil || *view.Context.CacheSafeForkEnabled != tc.enabled || view.Context.UseCacheSafeFork() != tc.enabled {
 			t.Fatalf("context=%+v err=%v", view.Context, err)
 		}
+	}
+}
+
+func TestDeepSeekWebSearchSettingsPersistenceAndValidation(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := New(ctx, dir, filepath.Join(dir, "config.json"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := store.Public(ctx, dir, "deepseek")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.DeepSeek.WebSearchMode != DeepSeekWebSearchModeHosted {
+		t.Fatalf("default webSearchMode = %q, want %q", view.DeepSeek.WebSearchMode, DeepSeekWebSearchModeHosted)
+	}
+	wantDefault := []string{"grok", "openai", "gemini"}
+	if strings.Join(view.DeepSeek.WebSearchPriority, ",") != strings.Join(wantDefault, ",") {
+		t.Fatalf("default webSearchPriority = %v, want %v", view.DeepSeek.WebSearchPriority, wantDefault)
+	}
+
+	// Reject invalid mode and invalid priority provider.
+	for _, body := range []string{
+		`{"deepseek":{"webSearchMode":"unknown"}}`,
+		`{"deepseek":{"webSearchPriority":["grok","deepseek"]}}`,
+		`{"deepseek":{"webSearchPriority":["invalid"]}}`,
+	} {
+		var req UpdateRequest
+		if err := json.Unmarshal([]byte(body), &req); err != nil {
+			t.Fatal(err)
+		}
+		restart, err := store.Update(ctx, req)
+		if err != ErrInvalidWebSearch || restart {
+			t.Fatalf("body=%s: restart=%v err=%v, want ErrInvalidWebSearch", body, restart, err)
+		}
+	}
+
+	// No-op update matching defaults should not require restart.
+	var noop UpdateRequest
+	if err := json.Unmarshal([]byte(`{"deepseek":{"webSearchMode":"hosted_model","webSearchPriority":["grok","openai","gemini"]}}`), &noop); err != nil {
+		t.Fatal(err)
+	}
+	restart, err := store.Update(ctx, noop)
+	if err != nil || restart {
+		t.Fatalf("noop update: restart=%v err=%v", restart, err)
+	}
+
+	// Switching to native mode and custom priority persists and requires restart.
+	var update UpdateRequest
+	if err := json.Unmarshal([]byte(`{"deepseek":{"webSearchMode":"deepseek_native","webSearchPriority":["openai","gemini"]}}`), &update); err != nil {
+		t.Fatal(err)
+	}
+	restart, err = store.Update(ctx, update)
+	if err != nil || !restart {
+		t.Fatalf("update: restart=%v err=%v", restart, err)
+	}
+	view, err = store.Public(ctx, dir, "deepseek")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.DeepSeek.WebSearchMode != DeepSeekWebSearchModeNative {
+		t.Fatalf("webSearchMode = %q, want %q", view.DeepSeek.WebSearchMode, DeepSeekWebSearchModeNative)
+	}
+	if got := strings.Join(view.DeepSeek.WebSearchPriority, ","); got != "openai,gemini,grok" {
+		t.Fatalf("webSearchPriority = %q, want openai,gemini,grok", got)
 	}
 }

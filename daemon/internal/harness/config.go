@@ -92,6 +92,7 @@ type ModelConfig struct {
 	Thinking               tukemodel.ThinkingRequest
 	HostedTools            []tukemodel.HostedToolDefinition
 	WebSearchModel         string
+	DeepSeekNativeSearch   bool
 	MediaReader            func(ctx context.Context, uri string) ([]byte, string, error)
 }
 

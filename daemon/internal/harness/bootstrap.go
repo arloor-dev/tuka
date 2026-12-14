@@ -475,7 +475,18 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				providerTools = append(providerTools, candidate)
 			}
 		}
-		if stack.WebSearchModel != "" {
+		if stack.DeepSeekNativeSearch {
+			searchTool, searchErr := webtools.NewDeepSeekSearchTool(webtools.DeepSeekSearchConfig{
+				HTTPClient: modelClient,
+				BaseURL:    stack.BaseURL,
+				APIKey:     stack.APIKey,
+			})
+			if searchErr != nil {
+				return app, searchErr
+			}
+			providerTools = append(providerTools, searchTool)
+			logger.Info("DeepSeek native web_search ready", "provider", provider)
+		} else if stack.WebSearchModel != "" {
 			if searchStack, ok := modelStacks[stack.WebSearchModel]; ok {
 				searchTool, searchErr := webtools.NewModelSearchTool(searchStack.SearchLLM)
 				if searchErr != nil {

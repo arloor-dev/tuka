@@ -515,6 +515,10 @@ pub struct ProviderView {
     pub max_input_tokens: i64,
     #[serde(default)]
     pub max_output_tokens: i32,
+    #[serde(default)]
+    pub web_search_mode: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub web_search_priority: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1265,6 +1269,33 @@ mod tests {
         assert!(response.pending_steers.is_empty());
         assert_eq!(response.next_cursor, 42);
         assert!(response.running);
+    }
+
+    #[test]
+    fn provider_view_deserializes_deepseek_web_search_settings() {
+        let settings: PublicSettings = serde_json::from_str(
+            r#"{
+                "defaultModel": "deepseek",
+                "deepseek": {
+                    "hasApiKey": true,
+                    "webSearchMode": "deepseek_native",
+                    "webSearchPriority": ["openai", "gemini", "grok"]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.deepseek.web_search_mode, "deepseek_native");
+        assert_eq!(
+            settings.deepseek.web_search_priority,
+            vec!["openai", "gemini", "grok"]
+        );
+
+        let legacy: PublicSettings = serde_json::from_str(
+            r#"{"deepseek":{"hasApiKey":true,"webSearchPriority":null}}"#,
+        )
+        .unwrap();
+        assert!(legacy.deepseek.web_search_mode.is_empty());
+        assert!(legacy.deepseek.web_search_priority.is_empty());
     }
 }
 

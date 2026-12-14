@@ -135,10 +135,46 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 		}
-		if grKey != "" {
-			dsCfg.WebSearchModel = harness.ProviderGrok
-		} else if gmEnabled {
-			dsCfg.WebSearchModel = harness.ProviderGemini
+		dsSearchMode := localsettings.NormalizeDeepSeekWebSearchMode(fileCfg.DeepSeek.WebSearchMode)
+		if rawMode := strings.TrimSpace(getenv("DEEPSEEK_WEB_SEARCH_MODE")); rawMode != "" {
+			if validated, modeErr := localsettings.ValidateDeepSeekWebSearchMode(rawMode); modeErr == nil {
+				dsSearchMode = validated
+			}
+		}
+		dsSearchPriority := localsettings.NormalizeDeepSeekWebSearchPriority(fileCfg.DeepSeek.WebSearchPriority)
+		if rawPriority := strings.TrimSpace(getenv("DEEPSEEK_WEB_SEARCH_PRIORITY")); rawPriority != "" {
+			var parts []string
+			for _, item := range strings.Split(rawPriority, ",") {
+				if cleaned := strings.TrimSpace(item); cleaned != "" {
+					parts = append(parts, cleaned)
+				}
+			}
+			if len(parts) > 0 {
+				dsSearchPriority = localsettings.NormalizeDeepSeekWebSearchPriority(parts)
+			}
+		}
+		if dsSearchMode == localsettings.DeepSeekWebSearchModeNative {
+			dsCfg.DeepSeekNativeSearch = true
+		} else {
+			for _, candidate := range dsSearchPriority {
+				switch candidate {
+				case harness.ProviderGrok:
+					if grKey != "" {
+						dsCfg.WebSearchModel = harness.ProviderGrok
+					}
+				case harness.ProviderGemini:
+					if gmEnabled {
+						dsCfg.WebSearchModel = harness.ProviderGemini
+					}
+				case harness.ProviderOpenAI:
+					if oaOAuthEnabled || oaKey != "" {
+						dsCfg.WebSearchModel = harness.ProviderOpenAI
+					}
+				}
+				if dsCfg.WebSearchModel != "" {
+					break
+				}
+			}
 		}
 		models = append(models, dsCfg)
 	}
