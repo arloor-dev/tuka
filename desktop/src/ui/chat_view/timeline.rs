@@ -80,7 +80,7 @@ impl Render for ChatTimelineView {
         let selection = self.selection.clone();
         let copy = self.copy.clone();
         let width = state.viewport_bounds().size.width;
-        div()
+        let list = div()
             .id("chat-turns-list")
             .accessibility_id("tuka.chat.turns")
             .role(Role::List)
@@ -112,7 +112,9 @@ impl Render for ChatTimelineView {
                     |_, _, _, _| {},
                 )
                 .absolute(),
-            )
+            );
+        // Keep the pane listener inside the cached view with its text registrations.
+        crate::ui::selectable_text::selection_panel(list, "timeline-selection", true)
     }
 }
 

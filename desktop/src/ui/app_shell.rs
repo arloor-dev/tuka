@@ -45,7 +45,7 @@ use crate::ui::preferences::{
 };
 use crate::ui::qr::encode_qr;
 use crate::ui::question_panel::{QuestionDraft, QuestionPanelCallbacks, render_question_panel};
-use crate::ui::selectable_text::{begin_render_frame, selectable_text};
+use crate::ui::selectable_text::{begin_render_frame, selectable_text, selection_panel};
 use crate::ui::settings_view::*;
 use crate::ui::sidebar_model::{
     self, TaskFilter, TaskListScope, main_list_pinned_filter, parse_rfc3339_unix_secs,
@@ -14578,7 +14578,11 @@ impl TukaApp {
             .min_w_0()
             .items_start()
             .overflow_hidden()
-            .child(root);
+            .child(if virtual_enabled() {
+                root.into_any_element()
+            } else {
+                selection_panel(root, "legacy-selection", true).into_any_element()
+            });
 
         if self.inspector_visible {
             if let Some((sid, inv, call)) = &self.selected_agent
@@ -14590,7 +14594,11 @@ impl TukaApp {
                     .flat_map(|t| &t.tool_calls)
                     .find(|t| &t.invocation_id == inv && &t.call_id == call)
             {
-                workspace_row = workspace_row.child(self.render_subagent_detail_panel(tc, sid, cx));
+                workspace_row = workspace_row.child(selection_panel(
+                    self.render_subagent_detail_panel(tc, sid, cx),
+                    "subagent-selection",
+                    false,
+                ));
             } else {
                 workspace_row = workspace_row.child(self.chat_pane(ChatPane::Inspector, window, cx));
             }

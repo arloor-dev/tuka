@@ -294,6 +294,34 @@ impl Render for Replay {
                 ))
                 .into_any_element()
         };
+        let body = if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("panes") {
+            use ui::selectable_text::{selectable_text, selection_panel};
+            h_flex()
+                .size_full()
+                .child(selection_panel(
+                    v_flex()
+                        .flex_1()
+                        .h_full()
+                        .child(selectable_text("first", "FIRST").document_order(1 << 32))
+                        .child(div().h(px(80.)))
+                        .child(selectable_text("last", "LAST").document_order(2 << 32)),
+                    "main-pane",
+                    true,
+                ))
+                .child(selection_panel(
+                    v_flex()
+                        .w(px(240.))
+                        .h_full()
+                        .pt(px(30.))
+                        .child(selectable_text("step", "STEP"))
+                        .child(selectable_text("reply", "REPLY")),
+                    "side-pane",
+                    false,
+                ))
+                .into_any_element()
+        } else {
+            body
+        };
         div()
             .size_full()
             .bg(cx.theme().background)
@@ -1225,6 +1253,79 @@ async fn drive(
         );
     }
     if std::env::var_os("TUKA_BENCH_VERIFY").is_some() {
+        if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("panes") {
+            use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+            for side in [false, true, false] {
+                cx.update(|window, cx| {
+                    let x = if side {
+                        window.viewport_size().width - px(239.)
+                    } else {
+                        px(1.)
+                    };
+                    let position = point(x, px(if side { 120. } else { 90. }));
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            position,
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    // Move down and back through the paragraph gap, passing both
+                    // sidebar rows by Y. Check every frame, not just mouse-up.
+                    let mut end = position;
+                    let path: &[f32] = if side {
+                        &[155.]
+                    } else {
+                        &[110., 125., 145., 165., 130.]
+                    };
+                    for &y in path {
+                        let cursor_x = if !side && y == 145. {
+                            window.viewport_size().width - px(180.)
+                        } else {
+                            x + px(100.)
+                        };
+                        end = point(cursor_x, px(y));
+                        window.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: end,
+                                pressed_button: Some(MouseButton::Left),
+                                ..Default::default()
+                            }),
+                            cx,
+                        );
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                        assert_eq!(
+                            gpui_base::TextSelection::selected_text(window, cx),
+                            if side { "STEP\nREPLY" } else { "FIRST" },
+                            "drag at y={y}"
+                        );
+                    }
+                    let position = end;
+                    window.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            position,
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                })
+                .unwrap();
+                executor.timer(Duration::from_millis(150)).await;
+                cx.update(|window, cx| {
+                    let text = gpui_base::TextSelection::selected_text(window, cx);
+                    assert_eq!(text, if side { "STEP\nREPLY" } else { "FIRST" });
+                })
+                .unwrap();
+            }
+            println!("PASS: isolated timeline and subagent selections");
+            cx.update(|_, cx| cx.quit()).unwrap();
+            return;
+        }
         if scene == "S11" {
             verify_table(cx, &view).await;
             return;
