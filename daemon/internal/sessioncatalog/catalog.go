@@ -62,7 +62,7 @@ func InitChannelTurn(state map[string]any, placeholder session.Session) {
 // ActivityTimeStateKey is the product-level conversation activity timestamp.
 // ADK's update_time also advances for metadata StateDelta events; keeping the
 // last real conversation activity in session state lets product lists retain
-// their expected order while all mutations still use SessionService.AppendEvent.
+// their expected order. Display-only title updates leave both timestamps alone.
 const ActivityTimeStateKey = "_tukeActivityAtUnixMilli"
 
 // ActivityIndexName is versioned because SQLite's IF NOT EXISTS only compares
@@ -72,6 +72,8 @@ const ActivityIndexName = "idx_sessions_catalog_activity_v1"
 
 // IdleIndexName orders idle candidates across all users of one app.
 const IdleIndexName = "idx_sessions_idle_activity_v1"
+
+const subagentParentIndex = "idx_sessions_subagent_parent_v1"
 
 const activityTimeExpression = `COALESCE(
 	CAST(json_extract(state, '$.` + ActivityTimeStateKey + `') AS INTEGER),
@@ -185,6 +187,15 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+IdleIndexName+` ON sessions (app_name, `+activityTimeExpression+` DESC, user_id DESC, id DESC)`); err != nil {
 		return fmt.Errorf("create idle activity index: %w", err)
 	}
+	// The child already owns the durable link, including for older databases.
+	// Avoid a second write to the running parent's ADK event stream.
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS `+subagentParentIndex+`
+		ON sessions (user_id, json_extract(state,'$.subagent_run.parent_app_name'),
+			json_extract(state,'$.subagent_run.parent_session_id'),
+			json_extract(state,'$.subagent_run.started_at'), id)
+		WHERE json_extract(state,'$.subagent_run.parent_session_id') IS NOT NULL`); err != nil {
+		return fmt.Errorf("create subagent parent index: %w", err)
+	}
 	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS session_navigation (
         app_name TEXT NOT NULL, user_id TEXT NOT NULL, id TEXT NOT NULL,
         pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, read_ms INTEGER NOT NULL DEFAULT 0,
@@ -192,6 +203,38 @@ func Migrate(ctx context.Context, db *sql.DB) error {
         FOREIGN KEY (app_name, user_id, id) REFERENCES sessions(app_name, user_id, id) ON DELETE CASCADE
     )`)
 	return err
+}
+
+// SubagentSession identifies an execution even when the parent tool never
+// returned a response. The child session ID is the run ID.
+type SubagentSession struct {
+	AppName, SessionID, ParentInvocationID, ParentCallID string
+}
+
+const subagentSessionsSQL = `SELECT app_name, id,
+		COALESCE(json_extract(state,'$.subagent_run.parent_invocation_id'),''),
+		COALESCE(json_extract(state,'$.subagent_run.parent_call_id'),'')
+		FROM sessions WHERE user_id=? AND json_extract(state,'$.subagent_run.parent_app_name')=?
+		AND json_extract(state,'$.subagent_run.parent_session_id')=?
+		AND json_extract(state,'$.subagent_run.parent_user_id')=?
+		ORDER BY json_extract(state,'$.subagent_run.started_at'), id`
+
+// SubagentSessions looks up durable run records independently of parent history.
+func (s *Store) SubagentSessions(ctx context.Context, app, user, id string) ([]SubagentSession, error) {
+	rows, err := s.reader.QueryContext(ctx, subagentSessionsSQL, user, app, id, user)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []SubagentSession
+	for rows.Next() {
+		var run SubagentSession
+		if err := rows.Scan(&run.AppName, &run.SessionID, &run.ParentInvocationID, &run.ParentCallID); err != nil {
+			return nil, err
+		}
+		runs = append(runs, run)
+	}
+	return runs, rows.Err()
 }
 
 // UpdateNavigation neither appends a chat event nor locks a running turn. A late

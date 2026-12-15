@@ -241,6 +241,12 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 .\scripts\dev.ps1
 ```
 
+#### 桌面端更新下载线路
+
+在「设置 → 通用与存储 → 应用更新」中选择下载线路，后台和手动下载共用该设置。默认「自动加速」依次尝试 `gh-proxy.org`、`ghfast.top`，均失败后直连 GitHub。也可固定单条代理或选择「直连」跳过公共代理。选择会保存，从下次下载生效；所有线路都沿用系统网络代理设置。
+
+只有官方公开 Release 安装包会经第三方代理下载，代理可看到请求来源和安装包路径。版本检查和 SHA-256 校验信息仍来自 GitHub，检查更新需要能访问 GitHub API。自定义 `TUKA_UPDATE_RELEASES_URL` 不使用公共代理。安装包校验成功后仍需手动确认安装。
+
 #### 打包自包含应用
 
 - **macOS**：自动内置 `rg` 与经 SHA-256 校验的原生 `agent-browser`，并在登录钥匙串创建/复用持久化签名证书 `Tuka Local Code Signing`（指纹固定在 `~/Library/Application Support/Tuka/codesign-identity`，也可通过 `TUKA_CODESIGN_IDENTITY` 指定），避免重编译后辅助功能/屏幕录制等 TCC 权限失效：

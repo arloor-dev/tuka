@@ -3309,3 +3309,106 @@ func TestSessionDetailAndWorkspaceReadOnce(t *testing.T) {
 		t.Fatalf("async title: %t %v", changed, err)
 	}
 }
+
+func TestDeleteSessionRespectsSharedReservations(t *testing.T) {
+	ctx := t.Context()
+	services, err := runtime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	hub, steer := NewEventHub(), hitl.NewSteerBroker()
+	server, _ := testServer(t, func(cfg *Config) {
+		cfg.Events, cfg.Steer = hub, steer
+	})
+	server.cfg.Sessions = services.Sessions
+	subID, events := hub.subscribe()
+	defer hub.unsubscribe(subID)
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuke", UserID: "owner", SessionID: "shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := steer.Enqueue("owner", "shared", "keep me"); err != nil {
+		t.Fatal(err)
+	}
+	guard := services.Sessions.(interface {
+		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
+		BeginRollback(context.Context, string, string, string) (func(), error)
+		TryAcquireBackgroundCommit(string, string, string) (func(), bool)
+	})
+	requestDelete := func(want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodDelete, "/api/chat/sessions/shared", nil)
+		setTestIdentity(req, "owner")
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		if rec.Code != want || (want == http.StatusConflict && !strings.Contains(rec.Body.String(), "session_busy")) {
+			t.Fatalf("delete: got %d %s, want %d", rec.Code, rec.Body.String(), want)
+		}
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	release, ok := guard.AcquireRun("tuke", "owner", "shared", cancel)
+	if !ok {
+		t.Fatal("cannot start external run")
+	}
+	_, finish := server.ObserveExternalRun("owner", "shared", cancel)
+	requestDelete(http.StatusConflict)
+	if runCtx.Err() != nil || !server.sessionRunning("owner", "shared") {
+		t.Fatal("delete interrupted active run")
+	}
+	event := session.NewEvent(runCtx, "external")
+	event.Author = "agent"
+	if err := services.Sessions.AppendEvent(runCtx, created.Session, event); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	requestDelete(http.StatusConflict) // The cancelled runner still owns cleanup.
+	finish()
+	release()
+
+	release, err = guard.BeginRollback(ctx, "tuke", "owner", "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestDelete(http.StatusConflict)
+	release()
+	release, ok = guard.TryAcquireBackgroundCommit("tuke", "owner", "shared")
+	if !ok {
+		t.Fatal("cannot reserve background commit")
+	}
+	requestDelete(http.StatusConflict)
+	release()
+	release, ok = server.turns.tryAcquire("owner", "shared")
+	if !ok {
+		t.Fatal("cannot reserve HTTP turn")
+	}
+	requestDelete(http.StatusConflict)
+	release()
+	if len(steer.Pending("owner", "shared")) != 1 {
+		t.Fatal("rejected delete dropped pending steering")
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("rejected delete published %s", event.Type)
+	default:
+	}
+	requestDelete(http.StatusNoContent)
+	if len(steer.Pending("owner", "shared")) != 0 {
+		t.Fatal("successful delete left stale steering")
+	}
+	select {
+	case event := <-events:
+		if event.Type != "session_deleted" {
+			t.Fatalf("unexpected event: %s", event.Type)
+		}
+	default:
+		t.Fatal("missing session_deleted")
+	}
+	requestDelete(http.StatusNotFound)
+	release, ok = guard.TryAcquireBackgroundCommit("tuke", "owner", "shared")
+	if !ok {
+		t.Fatal("failed lookup leaked the shared reservation")
+	}
+	release()
+}

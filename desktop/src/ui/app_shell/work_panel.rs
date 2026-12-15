@@ -35,6 +35,10 @@ pub(crate) enum WorkAction {
 pub(crate) type OnWorkAction = Rc<dyn Fn(WorkAction, &str, &mut Window, &mut App)>;
 
 impl TukaApp {
+    pub(super) fn work_reader_open(&self) -> bool {
+        self.work.reader.is_some()
+    }
+
     fn can_execute_plan(&self) -> bool {
         let sid = &self.current_vm.session_id;
         !sid.is_empty()

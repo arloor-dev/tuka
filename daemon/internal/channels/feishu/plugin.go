@@ -826,16 +826,16 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	if err != nil {
 		return fmt.Errorf("resolve current Feishu session: %w", err)
 	}
-	sessionID := platform.NewUUID(ctx)
-	isNew := true
-	modelName := ""
-	if current != nil {
-		sessionID = current.ID()
-		isNew = sessioncatalog.IsEmptyChannel(current)
-		modelName = sessionModel(current)
+	turn, err := tukeruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeInteractive), p.cfg.Sessions, p.cfg.AppName, scope.userID, current)
+	if err != nil {
+		return err
 	}
+	defer turn.Close()
+	ctx, current = turn.Context, turn.Current
+	sessionID := turn.SessionID
+	isNew := current == nil || sessioncatalog.IsEmptyChannel(current)
+	modelName := sessionModel(current)
 	p.setRunSession(scope.userID, sessionID, message)
-	ctx = hitl.WithMode(ctx, hitl.ModeInteractive)
 	if err := p.selectSession(ctx, scope, sessionID); err != nil {
 		return fmt.Errorf("persist current Feishu session: %w", err)
 	}
@@ -893,14 +893,12 @@ func (p *Plugin) runAgent(ctx context.Context, scope conversationScope, message 
 	if isNew && prepersisted && runtime.TitleGenerator != nil && visibleRuneCount(content) >= titleGenerationMinRunes {
 		titleDone = p.startAsyncTitleRewrite(ctx, scope.userID, sessionID, initialTitle, runtime.TitleGenerator, content)
 	}
-	runErr = p.streamAgent(ctx, runtime, modelName, scope.userID, sessionID, prompt, imageParts, responses, options...)
+	runErr = p.streamAgent(turn, runtime, modelName, scope.userID, prompt, imageParts, responses, options...)
 	if runErr == nil {
 		p.waitForAsyncTitle(titleDone, titleApplyWait)
 	}
 	return runErr
 }
-
-const feishuTitlePersistMaxAttempts = 5
 
 func (p *Plugin) startAsyncTitleRewrite(
 	ctx context.Context,
@@ -922,7 +920,9 @@ func (p *Plugin) startAsyncTitleRewrite(
 			p.cfg.Logger.Warn("Feishu session title generation returned an empty title", "session", sessionID)
 			return
 		}
-		persisted, err := p.persistGeneratedTitle(baseCtx, userID, sessionID, initialTitle, title)
+		persistCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+		defer cancel()
+		persisted, err := tukeruntime.UpdateGeneratedTitle(persistCtx, p.cfg.Sessions, p.cfg.AppName, userID, sessionID, initialTitle, title)
 		if err != nil {
 			p.cfg.Logger.Warn("persist generated Feishu session title", "session", sessionID, "error", err)
 			return
@@ -952,50 +952,6 @@ func (p *Plugin) waitForAsyncTitle(done <-chan struct{}, wait time.Duration) {
 	case <-done:
 	case <-timer.C:
 	}
-}
-
-func (p *Plugin) persistGeneratedTitle(ctx context.Context, userID, sessionID, expectedInitialTitle, title string) (bool, error) {
-	persistContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	for attempt := 0; attempt < feishuTitlePersistMaxAttempts; attempt++ {
-		stored, err := p.cfg.Sessions.Get(sessioncatalog.WithReadSource(persistContext, "title"), &session.GetRequest{NumRecentEvents: 1,
-			AppName: p.cfg.AppName, UserID: userID, SessionID: sessionID,
-		})
-		if err != nil {
-			if errors.Is(err, session.ErrNotFound) {
-				return false, nil
-			}
-			return false, err
-		}
-		if expectedInitialTitle != "" && sessionTitle(stored.Session) != expectedInitialTitle {
-			return false, nil
-		}
-		event := session.NewEvent(persistContext, "metadata-"+platform.NewUUID(persistContext))
-		event.Author = "system"
-		event.LLMResponse = model.LLMResponse{}
-		event.Actions.StateDelta["title"] = title
-		if ts := stored.Session.LastUpdateTime(); !ts.IsZero() {
-			event.Timestamp = ts
-		}
-		err = p.cfg.Sessions.AppendEvent(persistContext, stored.Session, event)
-		if err == nil {
-			return true, nil
-		}
-		if errors.Is(err, session.ErrNotFound) {
-			return false, nil
-		}
-		if !strings.Contains(strings.ToLower(err.Error()), "stale session") || attempt+1 == feishuTitlePersistMaxAttempts {
-			return false, err
-		}
-		backoff := time.NewTimer(time.Duration(attempt+1) * 15 * time.Millisecond)
-		select {
-		case <-persistContext.Done():
-			backoff.Stop()
-			return false, persistContext.Err()
-		case <-backoff.C:
-		}
-	}
-	return false, nil
 }
 
 // newSessionState mirrors the HTTP API's new-session state: a title derived
@@ -1071,7 +1027,13 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 	if err != nil {
 		return "", err
 	}
-	sessionID := platform.NewUUID(ctx)
+	turn, err := tukeruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeNonInteractive), p.cfg.Sessions, p.cfg.AppName, userID, nil)
+	if err != nil {
+		return "", err
+	}
+	defer turn.Close()
+	ctx = turn.Context
+	sessionID := turn.SessionID
 	_, err = p.cfg.Sessions.Create(ctx, &session.CreateRequest{
 		AppName:   p.cfg.AppName,
 		UserID:    userID,
@@ -1114,7 +1076,7 @@ func (p *Plugin) RunScheduled(ctx context.Context, ownerUserID, openID, taskName
 		}
 	}
 	runPrompt := fmt.Sprintf("这是定时任务「%s」的自动执行。请按下面的指令完成，并把结果整理成清晰易读的 Markdown。\n\n%s", taskName, prompt)
-	err = p.streamAgent(hitl.WithMode(ctx, hitl.ModeNonInteractive), runtime, modelName, userID, sessionID, runPrompt, nil, responses)
+	err = p.streamAgent(turn, runtime, modelName, userID, runPrompt, nil, responses)
 	if responses != nil {
 		finishContext, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer finishCancel()
@@ -1150,24 +1112,16 @@ func (p *Plugin) closeInterruptedToolCalls(ctx context.Context, userID, sessionI
 	}
 }
 
-func (p *Plugin) streamAgent(ctx context.Context, runtime ModelRuntime, modelName, userID, sessionID, prompt string, imageParts []*genai.Part, responses *responseCardSet, options ...runner.RunOption) (runErr error) {
+func (p *Plugin) streamAgent(turn *tukeruntime.ChannelRun, runtime ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, responses *responseCardSet, options ...runner.RunOption) (runErr error) {
+	sessionID := turn.SessionID
 	publishedRunStart := false
 	defer func() {
 		if publishedRunStart && p.cfg.OnRunEvent != nil {
 			p.cfg.OnRunEvent("run_finished", sessionID, sessionSourceFeishu)
 		}
 	}()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if guard, ok := p.cfg.Sessions.(interface {
-		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
-	}); ok {
-		release, acquired := guard.AcquireRun(p.cfg.AppName, userID, sessionID, cancel)
-		if !acquired {
-			return fmt.Errorf("会话正在处理另一条消息，请稍后再试")
-		}
-		defer release()
-	}
+	defer turn.Close()
+	ctx, cancel := turn.Context, turn.Cancel
 	var appendLive func(*session.Event)
 	if observer := p.runObserver(); observer != nil {
 		appendEvent, releaseObserver := observer(userID, sessionID, cancel)
@@ -1364,7 +1318,10 @@ func (p *Plugin) createNewSession(eventContext context.Context, message *channel
 		p.cfg.Logger.Warn("find reusable empty Feishu session", "message_id", message.MessageID, "error", err)
 	} else if current != nil && sessioncatalog.IsEmptyChannel(current) {
 		modelName := p.defaultModelForScope(ctx, scope)
-		if err := p.setEmptyFeishuSessionModel(ctx, current, modelName); err != nil {
+		if err := tukeruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, modelName); err != nil {
+			if errors.Is(err, tukeruntime.ErrSessionBusy) {
+				return p.sendNotice(ctx, message, strings.TrimSpace(userFacingError(err)))
+			}
 			p.cfg.Logger.Error("update reused Feishu session model", "message_id", message.MessageID,
 				"session", current.ID(), "model_provider", modelName, "error", err)
 			return p.sendNotice(ctx, message, "更新新会话模型失败，请稍后重试。")
@@ -1396,26 +1353,6 @@ func (p *Plugin) createNewSession(eventContext context.Context, message *channel
 		return p.sendNotice(ctx, message, "新会话已创建，但选择失败，请稍后重试。")
 	}
 	return p.sendNotice(ctx, message, "已创建新会话，Session ID："+sessionID)
-}
-
-func (p *Plugin) setEmptyFeishuSessionModel(
-	ctx context.Context,
-	current session.Session,
-	modelName string,
-) error {
-	if current == nil || !sessioncatalog.IsEmptyChannel(current) {
-		return fmt.Errorf("session is not an empty Feishu session")
-	}
-	modelName = strings.ToLower(strings.TrimSpace(modelName))
-	if sessionModel(current) == modelName {
-		return nil
-	}
-	event := session.NewEvent(ctx, "metadata-"+platform.NewUUID(ctx))
-	event.Author = "system"
-	event.LLMResponse = model.LLMResponse{}
-	event.Actions.StateDelta["modelProvider"] = modelName
-	event.Actions.StateDelta[sessioncatalog.ReducedToolSource(current)+"Empty"] = true
-	return p.cfg.Sessions.AppendEvent(ctx, current, event)
 }
 
 const feishuSessionsPageSize = 10
@@ -1956,6 +1893,8 @@ func answerText(content *genai.Content) string {
 
 func userFacingError(err error) string {
 	switch {
+	case errors.Is(err, tukeruntime.ErrSessionBusy):
+		return "\n\n会话正在处理另一条消息，请稍后再试。"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "\n\n响应超时，请稍后重试。"
 	case errors.Is(err, context.Canceled):

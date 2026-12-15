@@ -55,6 +55,16 @@ func TestJournalUsesTailForBookkeeping(t *testing.T) {
 	if err := run.Bind(parentContext{}, reads, "child", nil); err != nil {
 		t.Fatal(err)
 	}
+	links, err := svc.Catalog.SubagentSessions(ctx, "app", "owner", "parent")
+	if err != nil || len(links) != 1 || links[0].SessionID != run.ID || links[0].AppName != "child" ||
+		links[0].ParentInvocationID != "turn" || links[0].ParentCallID != "call" {
+		t.Fatalf("missing link before first action: %+v, %v", links, err)
+	}
+	for _, key := range [][3]string{{"other", "owner", "parent"}, {"app", "other", "parent"}, {"app", "owner", "other"}} {
+		if found, err := svc.Catalog.SubagentSessions(ctx, key[0], key[1], key[2]); err != nil || len(found) != 0 {
+			t.Fatalf("unexpected links for %v: %+v, %v", key, found, err)
+		}
+	}
 	if err := run.Input(ctx, "images", []string{"ref"}); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +78,7 @@ func TestJournalUsesTailForBookkeeping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Session.Events().Len() != 1 || got.Session.LastUpdateTime().UnixMicro() != parent.Session.LastUpdateTime().UnixMicro() {
+	if got.Session.Events().Len() != 0 || got.Session.LastUpdateTime().UnixMicro() != parent.Session.LastUpdateTime().UnixMicro() {
 		t.Fatal("parent history anchor changed")
 	}
 	child, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "child", UserID: "owner", SessionID: run.ID})

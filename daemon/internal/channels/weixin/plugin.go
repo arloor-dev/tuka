@@ -23,6 +23,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/contracts"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localmedia"
+	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/telemetry"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
@@ -49,7 +50,6 @@ const (
 	defaultMainTurnMaxLLMCalls = 300
 	titleGenerationMinRunes    = 8
 	titleApplyWait             = 5 * time.Second
-	weixinTitlePersistAttempts = 5
 
 	maxOutboundTextChunks = 5
 	maxChunkRunes         = 3500
@@ -931,16 +931,16 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 	if err != nil {
 		return "", fmt.Errorf("resolve current weixin session: %w", err)
 	}
-	sessionID := platform.NewUUID(ctx)
-	isNew := true
-	modelName := ""
-	if current != nil {
-		sessionID = current.ID()
-		isNew = sessioncatalog.IsEmptyChannel(current)
-		modelName = sessionModel(current)
+	turn, err := tukeruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeInteractive), p.cfg.Sessions, p.cfg.AppName, acct.OwnerUserID, current)
+	if err != nil {
+		return "", err
 	}
+	defer turn.Close()
+	ctx, current = turn.Context, turn.Current
+	sessionID := turn.SessionID
+	isNew := current == nil || sessioncatalog.IsEmptyChannel(current)
+	modelName := sessionModel(current)
 	p.setRunSession(acct.OwnerUserID, sessionID)
-	ctx = hitl.WithMode(ctx, hitl.ModeInteractive)
 	if err := p.selectSession(ctx, acct, sessionID); err != nil {
 		return "", fmt.Errorf("persist weixin session selection: %w", err)
 	}
@@ -998,32 +998,23 @@ func (p *Plugin) runAgent(ctx context.Context, acct weixinstate.Account, prompt 
 		titleDone = p.startAsyncTitleRewrite(ctx, acct.OwnerUserID, sessionID, initialTitle, rt.TitleGenerator, prompt)
 	}
 
-	answer, runErr := p.executeRunner(ctx, rt, modelName, acct.OwnerUserID, sessionID, prompt, imageParts, options...)
+	answer, runErr := p.executeRunner(turn, rt, modelName, acct.OwnerUserID, prompt, imageParts, options...)
 	if runErr == nil {
 		p.waitForAsyncTitle(titleDone, titleApplyWait)
 	}
 	return answer, runErr
 }
 
-func (p *Plugin) executeRunner(ctx context.Context, rt ModelRuntime, modelName, userID, sessionID, prompt string, imageParts []*genai.Part, options ...runner.RunOption) (string, error) {
+func (p *Plugin) executeRunner(turn *tukeruntime.ChannelRun, rt ModelRuntime, modelName, userID, prompt string, imageParts []*genai.Part, options ...runner.RunOption) (string, error) {
+	sessionID := turn.SessionID
 	publishedStart := false
 	defer func() {
 		if publishedStart && p.cfg.OnRunEvent != nil {
 			p.cfg.OnRunEvent("run_finished", sessionID, sessionSourceWeixin)
 		}
 	}()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	if guard, ok := p.cfg.Sessions.(interface {
-		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
-	}); ok {
-		release, acquired := guard.AcquireRun(p.cfg.AppName, userID, sessionID, cancel)
-		if !acquired {
-			return "", fmt.Errorf("会话正在处理另一条消息，请稍后再试")
-		}
-		defer release()
-	}
-
+	defer turn.Close()
+	ctx, cancel := turn.Context, turn.Cancel
 	var appendLive func(*session.Event)
 	if observer := p.runObserver(); observer != nil {
 		appendEvent, releaseObserver := observer(userID, sessionID, cancel)
@@ -1586,7 +1577,9 @@ func (p *Plugin) startAsyncTitleRewrite(ctx context.Context, userID, sessionID, 
 		if title == "" {
 			return
 		}
-		persisted, err := p.persistGeneratedTitle(baseCtx, userID, sessionID, initialTitle, title)
+		persistCtx, cancel := context.WithTimeout(baseCtx, 10*time.Second)
+		defer cancel()
+		persisted, err := tukeruntime.UpdateGeneratedTitle(persistCtx, p.cfg.Sessions, p.cfg.AppName, userID, sessionID, initialTitle, title)
 		if err == nil && persisted && p.cfg.OnTitleUpdated != nil {
 			p.cfg.OnTitleUpdated(sessionID, title)
 		}
@@ -1604,45 +1597,6 @@ func (p *Plugin) waitForAsyncTitle(done <-chan struct{}, wait time.Duration) {
 	case <-done:
 	case <-timer.C:
 	}
-}
-
-func (p *Plugin) persistGeneratedTitle(ctx context.Context, userID, sessionID, expectedInitialTitle, title string) (bool, error) {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	for attempt := 0; attempt < weixinTitlePersistAttempts; attempt++ {
-		stored, err := p.cfg.Sessions.Get(sessioncatalog.WithReadSource(persistCtx, "title"), &session.GetRequest{
-			AppName: p.cfg.AppName, UserID: userID, SessionID: sessionID, NumRecentEvents: 1,
-		})
-		if err != nil {
-			if errors.Is(err, session.ErrNotFound) {
-				return false, nil
-			}
-			return false, err
-		}
-		if expectedInitialTitle != "" && sessionTitle(stored.Session) != expectedInitialTitle {
-			return false, nil
-		}
-		event := session.NewEvent(persistCtx, "metadata-"+platform.NewUUID(persistCtx))
-		event.Author = "system"
-		event.LLMResponse = model.LLMResponse{}
-		event.Actions.StateDelta["title"] = title
-		if ts := stored.Session.LastUpdateTime(); !ts.IsZero() {
-			event.Timestamp = ts
-		}
-		if err = p.cfg.Sessions.AppendEvent(persistCtx, stored.Session, event); err == nil {
-			return true, nil
-		}
-		if errors.Is(err, session.ErrNotFound) {
-			return false, nil
-		}
-		if !strings.Contains(strings.ToLower(err.Error()), "stale session") || attempt+1 == weixinTitlePersistAttempts {
-			return false, err
-		}
-		if !sleepCtx(persistCtx, time.Duration(attempt+1)*15*time.Millisecond) {
-			return false, persistCtx.Err()
-		}
-	}
-	return false, nil
 }
 
 func (p *Plugin) tryStartRun(userID, accountID string, run *activeRun) (started, busy bool) {
@@ -2006,6 +1960,8 @@ func imageFormatMatchesMIME(format, mimeType string) bool {
 
 func userFacingError(err error) string {
 	switch {
+	case errors.Is(err, tukeruntime.ErrSessionBusy):
+		return "会话正在处理另一条消息，请稍后再试。"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "响应超时，请稍后重试。"
 	case errors.Is(err, context.Canceled):

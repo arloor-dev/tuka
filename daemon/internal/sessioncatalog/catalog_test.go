@@ -640,14 +640,31 @@ func TestCatalogProductionQueryPlans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Older child sessions already contain the link. Migration must make it
+	// searchable without copying legacy parent events or rewriting history.
+	if _, err = db.Exec(`INSERT INTO sessions (app_name,user_id,id,state) VALUES
+		('child','u','old-run','{"subagent_run":{"parent_app_name":"a","parent_user_id":"u","parent_session_id":"chat","parent_call_id":"call"}}')`); err != nil {
+		t.Fatal(err)
+	}
 	if err = Migrate(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	for _, index := range []string{ActivityIndexName, IdleIndexName} {
+	store, err := New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err := store.SubagentSessions(t.Context(), "a", "u", "chat")
+	if err != nil || len(links) != 1 || links[0].SessionID != "old-run" || links[0].ParentCallID != "call" {
+		t.Fatalf("existing child: %+v %v", links, err)
+	}
+	for _, index := range []string{ActivityIndexName, IdleIndexName, subagentParentIndex} {
 		pinned := false
 		q, args := pageSQL(Query{AppName: "a", UserID: "u", Limit: 20, Navigation: &NavigationFilter{Pinned: &pinned}})
-		if index == IdleIndexName {
+		switch index {
+		case IdleIndexName:
 			q, args = idleSQL("a", time.Unix(1, 0), time.Unix(2, 0), nil, 32)
+		case subagentParentIndex:
+			q, args = subagentSessionsSQL, []any{"u", "a", "chat", "u"}
 		}
 		rows, err := db.Query("EXPLAIN QUERY PLAN "+q, args...)
 		if err != nil {

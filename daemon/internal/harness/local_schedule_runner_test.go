@@ -6,11 +6,13 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/arloor/tuka/daemon/internal/api"
+	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
@@ -19,7 +21,12 @@ import (
 )
 
 func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T) {
-	service := session.InMemoryService()
+	services, err := tukeruntime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	service := services.Sessions
 	partialSent := make(chan struct{})
 	releaseRun := make(chan struct{})
 	fakeAgent, err := agent.New(agent.Config{
@@ -126,7 +133,14 @@ func TestHybridScheduleRunnerLocalMirrorsEventsToRunEventsEndpoint(t *testing.T)
 		t.Fatalf("expected live partial event second, got %#v", snapshot.Events[1])
 	}
 
+	deleteReq := httptest.NewRequest(http.MethodDelete, "/api/chat/sessions/"+sid, nil)
+	deleteReq.Header.Set("Authorization", "Bearer "+internalKey)
+	deleteRec := httptest.NewRecorder()
+	server.ServeHTTP(deleteRec, deleteReq)
 	close(releaseRun)
+	if deleteRec.Code != http.StatusConflict || !strings.Contains(deleteRec.Body.String(), "session_busy") {
+		t.Errorf("delete active scheduled session: status=%d body=%s", deleteRec.Code, deleteRec.Body.String())
+	}
 	select {
 	case res := <-done:
 		if res.err != nil || res.sessionID != sid {

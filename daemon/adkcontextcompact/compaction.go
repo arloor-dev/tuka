@@ -32,12 +32,14 @@ type Hooks struct {
 
 // Result reports the outcome of one local compaction check.
 type Result struct {
-	Compacted   bool
-	Started     bool
-	EventCount  int
-	EventID     string
-	SummaryText string
-	Err         error
+	Compacted         bool
+	Started           bool
+	Discarded         bool
+	RetryLimitReached bool
+	EventCount        int
+	EventID           string
+	SummaryText       string
+	Err               error
 }
 
 // Prefix carries the caller's static prompt prefix and verbatim history into
@@ -124,7 +126,8 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 		gate.Recovered()
 		return Result{}
 	}
-	if !gate.AllowAt() {
+	discardGate := rt.GateFor("tuka-discard:"+ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
+	if !gate.AllowAt() || !discardGate.AllowAt() {
 		return Result{}
 	}
 	var original model.LLMRequest
@@ -175,8 +178,8 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 	attempt := compactionctx.New(&forced, rt.SessionService())
 	attemptGate := attempt.GateFor(ic.Agent().Name(), ic.Branch(), ic.IsolationScope())
 	// The processor degrades failures instead of yielding them. Leave one
-	// failure slot so a real failure closes this private gate; no window or a
-	// concurrent discard leaves it open and doesn't consume an outer retry.
+	// failure slot so a real failure closes this private gate. ADK leaves
+	// it open for both an empty window and a discarded summary.
 	for range adkCompactionFailureLimit - 1 {
 		attemptGate.Failed()
 	}
@@ -194,6 +197,13 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 	if !attempt.AlreadyCompacted() {
 		if !attemptGate.AllowAt() {
 			gate.Failed()
+			result.RetryLimitReached = !gate.AllowAt()
+		} else if result.Started && ctx.Err() == nil {
+			// A permanently stale live handle would otherwise pay for another
+			// summary on every tool round. Keep ADK's real failure budget separate.
+			result.Discarded = true
+			discardGate.Failed()
+			result.RetryLimitReached = !discardGate.AllowAt()
 		}
 		return result
 	}

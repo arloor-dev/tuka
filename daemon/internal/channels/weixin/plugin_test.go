@@ -3,6 +3,7 @@ package weixin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"iter"
 	"log/slog"
@@ -994,3 +995,120 @@ func (failingImageFetcher) FetchImage(context.Context, string) ([]byte, string, 
 }
 
 func intPtr(v int) *int { return &v }
+
+type weixinTitleFixture string
+
+func (g weixinTitleFixture) Generate(context.Context, string) (string, error) { return string(g), nil }
+
+func TestWeixinGeneratedTitleSkipsHistoryAndStaleNotifications(t *testing.T) {
+	ctx := t.Context()
+	svc, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "tuka.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	_, err = svc.Sessions.Create(ctx, &session.CreateRequest{AppName: "tuka", UserID: "owner", SessionID: "chat", State: map[string]any{"title": "initial"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updates []string
+	p := &Plugin{cfg: Config{AppName: "tuka", Sessions: svc.Sessions, OnTitleUpdated: func(id, title string) { updates = append(updates, id+"/"+title) }}}
+	for _, title := range []weixinTitleFixture{"generated", "stale"} {
+		<-p.startAsyncTitleRewrite(ctx, "owner", "chat", "initial", title, "message")
+	}
+	got, err := svc.Sessions.Get(ctx, &session.GetRequest{AppName: "tuka", UserID: "owner", SessionID: "chat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessionTitle(got.Session) != "generated" || got.Session.Events().Len() != 0 || len(updates) != 1 || updates[0] != "chat/generated" {
+		t.Fatalf("title=%q events=%d updates=%v", sessionTitle(got.Session), got.Session.Events().Len(), updates)
+	}
+}
+
+func TestWeixinBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	srv, sent, mu := startFakeILinkServer(t)
+	acct := weixinstate.Account{OwnerUserID: "local", ILinkUserID: "wx", AccountID: "bot", BaseURL: srv.URL, BotToken: "fake"}
+	guard := services.Sessions.(interface {
+		RunActive(string, string, string) bool
+	})
+	var calls int
+	r := newFakeRunner(t, services.Sessions, "deepseek", func(agent.InvocationContext) string {
+		calls++
+		if !guard.RunActive("tuka", "local", "shared") {
+			t.Error("runner lost the session reservation")
+		}
+		return "ok"
+	})
+	p, err := New(Config{
+		AppName: "tuka", Sessions: services.Sessions, State: services.WeixinState, DefaultModel: "grok",
+		Runtimes: map[string]ModelRuntime{"deepseek": {Runner: r}, "grok": {Runner: r}},
+		SetDefaultModel: func(context.Context, string) error {
+			t.Fatal("busy /model changed the default model")
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuka", UserID: "local", SessionID: "shared",
+		State: map[string]any{"title": "before", "source": "weixin", "weixinEmpty": true, "modelProvider": "deepseek"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.selectSession(ctx, acct, "shared"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := tukeruntime.BeginChannelRun(ctx, services.Sessions, "tuka", "local", created.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := p.runAgent(ctx, acct, "rejected", nil, &activeRun{}); !errors.Is(err, tukeruntime.ErrSessionBusy) {
+		t.Fatalf("first message: %v", err)
+	}
+	for _, cmd := range []string{"/model grok", "/new"} {
+		if ok, err := p.handleSlashCommand(ctx, acct, "wx", "ctx", cmd); err != nil || !ok {
+			t.Fatalf("%s: handled=%v err=%v", cmd, ok, err)
+		}
+	}
+	mu.Lock()
+	replies := append([]recordedSentMsg(nil), (*sent)...)
+	mu.Unlock()
+	if len(replies) != 2 || !strings.Contains(replies[0].Text, "会话正在处理") || !strings.Contains(replies[1].Text, "会话正在处理") {
+		t.Fatalf("expected busy replies for /model and /new: %+v", replies)
+	}
+	current, err := p.currentSession(ctx, acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || current.ID() != "shared" || current.Events().Len() != 0 || !sessioncatalog.IsEmptyChannel(current) ||
+		sessionTitle(current) != "before" || sessionModel(current) != "deepseek" || !current.LastUpdateTime().Equal(created.Session.LastUpdateTime()) {
+		t.Fatalf("busy requests changed placeholder: calls=%d events=%d title=%q model=%q", calls, current.Events().Len(), sessionTitle(current), sessionModel(current))
+	}
+	ev := session.NewEvent(other.Context, "other")
+	ev.Author = "system"
+	ev.Actions.StateDelta["weixinEmpty"] = false
+	ev.Actions.StateDelta["title"] = "other title"
+	if err := services.Sessions.AppendEvent(other.Context, created.Session, ev); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	if err := tukeruntime.SetEmptyChannelModel(ctx, services.Sessions, current, "grok"); err == nil {
+		t.Fatal("stale selection converted a conversation back into a placeholder")
+	}
+	if _, err := p.runAgent(ctx, acct, "accepted", nil, &activeRun{}); err != nil {
+		t.Fatal(err)
+	}
+	current, err = p.currentSession(ctx, acct)
+	if err != nil || calls != 1 || sessionTitle(current) != "other title" || sessionModel(current) != "deepseek" || sessioncatalog.IsEmptyChannel(current) || guard.RunActive("tuka", "local", "shared") {
+		t.Fatalf("retry changed the other turn or leaked its reservation: calls=%d session=%v err=%v", calls, current, err)
+	}
+}

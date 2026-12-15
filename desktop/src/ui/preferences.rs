@@ -121,6 +121,7 @@ pub struct DesktopPreferences {
     pub browser_bridge_hint_dismissed: bool,
     pub auto_check_updates: bool,
     pub auto_download_updates: bool,
+    pub update_download_source: crate::updater::DownloadSource,
     pub skipped_update_version: Option<String>,
     pub sidebar_group_by: SidebarGroupBy,
     pub sidebar_project_sort: ProjectSortOrder,
@@ -160,6 +161,7 @@ impl Default for DesktopPreferences {
             browser_bridge_hint_dismissed: false,
             auto_check_updates: true,
             auto_download_updates: true,
+            update_download_source: Default::default(),
             skipped_update_version: None,
             sidebar_group_by: SidebarGroupBy::default(),
             sidebar_project_sort: ProjectSortOrder::default(),
@@ -260,6 +262,7 @@ mod tests {
             browser_bridge_hint_dismissed: true,
             auto_check_updates: false,
             auto_download_updates: false,
+            update_download_source: crate::updater::DownloadSource::Direct,
             skipped_update_version: Some("0.1.9".to_string()),
             sidebar_group_by: SidebarGroupBy::Status,
             sidebar_project_sort: ProjectSortOrder::NameAsc,
@@ -278,6 +281,10 @@ mod tests {
         )));
         prefs.save(&path).unwrap();
         assert_eq!(DesktopPreferences::load(&path), prefs);
+        std::fs::write(&path, br#"{"auto_download_updates":false}"#).unwrap();
+        let legacy = DesktopPreferences::load(&path);
+        assert!(!legacy.auto_download_updates);
+        assert_eq!(legacy.update_download_source, crate::updater::DownloadSource::Auto);
         prefs.sidebar_visible = false;
         prefs.save(&path).unwrap();
         assert_eq!(DesktopPreferences::load(&path), prefs);

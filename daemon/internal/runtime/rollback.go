@@ -25,6 +25,17 @@ type bgCommit struct {
 	done chan struct{}
 }
 
+// TryAcquireSessionMutation reserves an idle session for a short write without
+// advertising a cancellable run. Plain ADK services have no shared registry.
+func TryAcquireSessionMutation(sessions session.Service, app, user, id string) (func(), bool) {
+	if guard, ok := sessions.(interface {
+		TryAcquireBackgroundCommit(string, string, string) (func(), bool)
+	}); ok {
+		return guard.TryAcquireBackgroundCommit(app, user, id)
+	}
+	return func() {}, true
+}
+
 // TryAcquireBackgroundCommit reserves an idle session for a background write.
 func (s *serializedSessionService) TryAcquireBackgroundCommit(app, user, id string) (func(), bool) {
 	key := app + "\x00" + user + "\x00" + id

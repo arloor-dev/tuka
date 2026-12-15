@@ -566,6 +566,171 @@ fn replay_accessibility_ids(
     ids
 }
 
+async fn verify_quote(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
+    use gpui::{Keystroke, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    use gpui_base::TextSelection;
+    let key = if cfg!(target_os = "macos") {
+        "cmd-l"
+    } else {
+        "ctrl-l"
+    };
+    let undo = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    let mut expected = "已有草稿🦀".to_string();
+    let mut first_quote = String::new();
+    for stage in 0..=8 {
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        // Synthetic events do not wait for a display tick. Project the
+        // selection and update hitboxes before sampling or clicking them.
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update(|window, cx| {
+            let app = view.read(cx).workspace.clone().unwrap();
+            let list = view.read(cx).list(cx).unwrap().clone();
+            let bounds = list.viewport_bounds();
+            let row = |offset| {
+                list.bounds_for_item(list.logical_scroll_top().item_ix + offset)
+                    .unwrap()
+            };
+            let start = point(bounds.center().x - px(355.), row(3).bottom() - px(10.));
+            let end = point(
+                start.x + px(70.),
+                if stage <= 2 || stage == 7 {
+                    row(6).bottom() - px(10.)
+                } else {
+                    start.y
+                },
+            );
+            let down = |position| {
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                })
+            };
+            let up = |position| {
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count: 1,
+                    ..Default::default()
+                })
+            };
+            let drag = |position| {
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: Some(MouseButton::Left),
+                    ..Default::default()
+                })
+            };
+            match stage {
+                0 => app.update(cx, |app, cx| app.replay_edit(&expected, window, cx)),
+                1 | 3 => {
+                    window.dispatch_event(down(start), cx);
+                    window.dispatch_event(drag(end), cx);
+                    window.dispatch_event(up(end), cx);
+                }
+                2 | 4 | 8 => {
+                    let selected = TextSelection::selected_text(window, cx);
+                    #[cfg(target_os = "macos")]
+                    if std::env::var_os("TUKA_BENCH_AX").is_some() {
+                        let ids = replay_accessibility_ids(|_, _| {});
+                        assert!(
+                            ids.contains("tuka.chat.quote-selection"),
+                            "missing quote button at stage {stage}, {} IDs, {} selected lines, top {:?}",
+                            ids.len(), selected.lines().count(), list.logical_scroll_top()
+                        );
+                    }
+                    if stage != 4 {
+                        assert!(
+                            selected.lines().count() >= 2,
+                            "expected multiple selected headings at stage {stage}, top {:?}",
+                            list.logical_scroll_top()
+                        );
+                        if stage == 2 {
+                            expected.push_str("\n\n");
+                        } else {
+                            let middle =
+                                (50..250).map(|i| format!("标题 {i}\n")).collect::<String>();
+                            assert!(
+                                selected.contains(&middle),
+                                "missing or reordered off-screen headings"
+                            );
+                        }
+                        assert!(window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx));
+                    } else {
+                        assert_eq!(selected.lines().count(), 1);
+                        first_quote.clone_from(&expected);
+                        let position = point(end.x, end.y + window.rem_size() + px(12.));
+                        window.dispatch_event(down(position), cx);
+                        window.dispatch_event(up(position), cx);
+                    }
+                    for line in selected.lines() {
+                        expected.push_str(&format!("> {line}\n"));
+                    }
+                    expected.push('\n');
+                }
+                5 => {
+                    window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                }
+                6 => {
+                    assert!(window.dispatch_keystroke(Keystroke::parse(undo).unwrap(), cx));
+                    expected.clone_from(&first_quote);
+                    window.dispatch_event(
+                        PlatformInput::Scroll(ScrollEvent {
+                            position: bounds.center(),
+                            delta: ScrollDelta::Pixels(point(px(0.), px(300.))),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                7 => {
+                    assert!(!list.is_following_tail());
+                    window.dispatch_event(down(end), cx);
+                    window.dispatch_event(drag(start), cx);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    assert!(TextSelection::has_selection(window, cx));
+                    // Keep the synthetic button held across a list redraw
+                    // without interleaving native mouse-move events.
+                    list.scroll_to(gpui::ListOffset {
+                        item_ix: 20,
+                        offset_in_item: px(0.),
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    assert_eq!(list.logical_scroll_top().item_ix, 20);
+                    let to = point(start.x + px(8.), row(2).bottom() - px(10.));
+                    window.dispatch_event(drag(to), cx);
+                    window.dispatch_event(up(to), cx);
+                }
+                _ => unreachable!(),
+            }
+            if matches!(stage, 2 | 4..=6 | 8) {
+                let (value, cursor) = app.read(cx).replay_draft(cx);
+                assert_eq!(value.as_ref(), expected, "quote at stage {stage}");
+                assert_eq!(cursor, expected.len());
+                assert!(app.read(cx).replay_composer_focused(window, cx));
+                assert!(!TextSelection::has_selection(window, cx));
+            }
+        })
+        .unwrap();
+    }
+    println!(
+        "PASS: shortcut, bubble, draft, caret, focus, no selection, undo and cross-screen quote"
+    );
+}
+
 async fn verify_workspace(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
     let executor = cx.background_executor().clone();
     let mut anchor = gpui::ListOffset::default();
@@ -882,6 +1047,12 @@ async fn drive(
     }
     if std::env::var_os("TUKA_BENCH_VERIFY").is_some() {
         if std::env::var_os("TUKA_BENCH_WORKSPACE").is_some() {
+            if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("quote") {
+                assert_eq!(scene, "S6");
+                verify_quote(cx, &view).await;
+                cx.update(|_, cx| cx.quit()).unwrap();
+                return;
+            }
             verify_workspace(cx, &view).await;
             return;
         }

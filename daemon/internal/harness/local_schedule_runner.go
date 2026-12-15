@@ -12,6 +12,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/channels/weixin"
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	"github.com/arloor/tuka/daemon/internal/localsettings"
+	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
@@ -84,8 +85,20 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 			break
 		}
 	}
-	sessionID := platform.NewUUID(ctx)
-	_, err := r.sessions.Create(ctx, &session.CreateRequest{
+	turn, err := tukeruntime.BeginChannelRun(hitl.WithMode(ctx, hitl.ModeNonInteractive), r.sessions, r.appName, ownerUserID, nil)
+	if err != nil {
+		return "", err
+	}
+	sessionID := turn.SessionID
+	publishedRunStart := false
+	defer func() {
+		if publishedRunStart && r.events != nil {
+			r.events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "schedule"})
+		}
+	}()
+	defer turn.Close()
+	runCtx, cancel := turn.Context, turn.Cancel
+	_, err = r.sessions.Create(runCtx, &session.CreateRequest{
 		AppName:   r.appName,
 		UserID:    ownerUserID,
 		SessionID: sessionID,
@@ -99,23 +112,6 @@ func (r *hybridScheduleRunner) RunScheduled(ctx context.Context, ownerUserID, op
 	})
 	if err != nil {
 		return "", fmt.Errorf("create local scheduled session: %w", err)
-	}
-	publishedRunStart := false
-	defer func() {
-		if publishedRunStart && r.events != nil {
-			r.events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "schedule"})
-		}
-	}()
-	runCtx, cancel := context.WithCancel(hitl.WithMode(ctx, hitl.ModeNonInteractive))
-	defer cancel()
-	if guard, ok := r.sessions.(interface {
-		AcquireRun(string, string, string, context.CancelFunc) (func(), bool)
-	}); ok {
-		release, acquired := guard.AcquireRun(r.appName, ownerUserID, sessionID, cancel)
-		if !acquired {
-			return sessionID, fmt.Errorf("会话正在处理另一条消息，请稍后再试")
-		}
-		defer release()
 	}
 	var appendLive func(*session.Event)
 	if observer := r.runObserver(); observer != nil {

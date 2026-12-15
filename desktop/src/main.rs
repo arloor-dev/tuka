@@ -985,6 +985,7 @@ fn main() {
         UpdateSettings {
             auto_check: initial_prefs.auto_check_updates,
             auto_download: initial_prefs.auto_download_updates,
+            download_source: initial_prefs.update_download_source,
             skipped_version: initial_prefs.skipped_update_version.clone(),
         },
     );

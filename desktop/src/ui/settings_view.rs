@@ -9,8 +9,8 @@ use crate::ui::model_icons::{model_logo_badge, model_logo_icon};
 use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
 use crate::updater::{
-    GITHUB_RELEASES_WEB_URL, UpdatePhase, UpdateReleaseInfo, UpdateSnapshot, format_bytes_human,
-    format_published_date,
+    DownloadSource, GITHUB_RELEASES_WEB_URL, UpdatePhase, UpdateReleaseInfo, UpdateSnapshot,
+    format_bytes_human, format_published_date,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -3379,6 +3379,7 @@ pub fn render_update_card<T: 'static>(
     snapshot: &UpdateSnapshot,
     auto_check: bool,
     auto_download: bool,
+    download_source: DownloadSource,
     skipped_version: Option<&str>,
     quarantine_tip_expanded: bool,
     cx: &mut Context<T>,
@@ -3388,6 +3389,7 @@ pub fn render_update_card<T: 'static>(
         + 'static,
     on_toggle_auto_check: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_toggle_auto_download: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
+    on_select_source: impl Fn(&mut T, DownloadSource, &mut Window, &mut Context<T>) + Copy + 'static,
     on_skip_version: impl Fn(&mut T, Option<String>, &mut Window, &mut Context<T>) + 'static,
     on_dismiss_prev_error: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
     on_copy_fix_command: impl Fn(&mut T, String, &mut Window, &mut Context<T>) + 'static,
@@ -3631,6 +3633,45 @@ pub fn render_update_card<T: 'static>(
             ),
     );
 
+    let mut sources = h_flex()
+        .id("update-download-source")
+        .role(Role::Group)
+        .aria_label("更新下载线路")
+        .flex_wrap()
+        .gap_1p5();
+    for source in DownloadSource::options() {
+        let selected = source == download_source;
+        let button = Button::new(named_id(format!("update-source-{source:?}")))
+            .small()
+            .label(source.label())
+            .selected(selected);
+        sources = sources.child(
+            if selected {
+                button.primary()
+            } else {
+                button.secondary()
+            }
+            .on_click(cx.listener(move |this, _, window, cx| {
+                on_select_source(this, source, window, cx);
+            })),
+        );
+    }
+    card = card.child(
+        v_flex()
+            .gap_1p5()
+            .child(
+                a11y_label("update-source-label", "更新下载线路")
+                    .text_sm()
+                    .font_medium(),
+            )
+            .child(sources)
+            .child(
+                div().text_xs().text_color(theme.muted_foreground).child(
+                    "自动加速按顺序尝试第三方代理，均失败后直连 GitHub。手动选择只使用该线路，下次下载生效。",
+                ),
+            ),
+    );
+
     if let Some(fix_cmd) = &snapshot.macos_quarantine_fix_command {
         let cmd_to_copy = fix_cmd.clone();
         let force_expand = snapshot.previous_install_error.is_some()
@@ -3734,6 +3775,7 @@ pub fn render_update_card<T: 'static>(
 
     if let UpdatePhase::Downloading {
         release,
+        source,
         downloaded_bytes,
         total_bytes,
     } = &snapshot.phase
@@ -3744,14 +3786,16 @@ pub fn render_update_card<T: 'static>(
             .unwrap_or(0.0);
         let progress_label = match total_bytes.filter(|t| *t > 0) {
             Some(total) => format!(
-                "正在下载 {} · {} / {} ({:.0}%)",
+                "{} · 正在下载 {} · {} / {} ({:.0}%)",
+                source.label(),
                 release.asset_name,
                 format_bytes_human(*downloaded_bytes),
                 format_bytes_human(total),
                 ratio * 100.0
             ),
             None => format!(
-                "正在下载 {} · {}",
+                "{} · 正在下载 {} · {}",
+                source.label(),
                 release.asset_name,
                 format_bytes_human(*downloaded_bytes)
             ),

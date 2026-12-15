@@ -124,7 +124,7 @@ Windows 下将 `command` 替换为实际安装的 `tukad.exe` 路径即可。客
 
 - **SQLite 原生 ADK 会话**：
   - 复用主代理的 SQLite `SessionService`，分别使用 `tuka_browser_subagent` 与 `tuka_computer_subagent` 作为 `app_name`，每次调用对应 `session_id = run_id`。
-  - 主会话在执行前落盘无正文的 `subagent_run` 关联事件；子会话 `state.subagent_run` 记录父会话、invocation、tool call、运行状态和产物路径。
+  - 执行前在子会话的 `state.subagent_run` 中记录父会话、invocation、tool call、运行状态和产物路径。通过 `Catalog.SubagentSessions` 按父应用、用户和会话查询，即使取消后没有工具返回值也能追溯。新任务不再向父会话追加关联事件，旧任务的子会话状态会自动纳入索引。
   - 完整保存原生 ADK 会话事件（任务、模型回复、工具参数与结果、Token 用量、提前结束时的交接总结），不做日志式截断或脱敏；临时注入的截图仅用于下一轮模型请求，不会反复膨胀后续上下文。
   - 正常结束、步数上限、超时与用户取消均保证落盘（取消不会触发额外模型调用，未返回的工具调用补记中断结果）；若进程异常硬退出，状态保持为 `running`，不误判为已完成。若会话写入失败会直接中止并报错，不悄悄退化为内存会话。
 - **独立运行证据目录**：

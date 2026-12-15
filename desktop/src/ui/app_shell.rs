@@ -53,7 +53,7 @@ use crate::ui::sidebar_model::{
 use crate::ui::spinner::Spinner;
 use crate::ui::theme::typography;
 use crate::updater::{
-    UpdateManager, UpdatePhase, UpdateReleaseInfo, UpdateSettings, UpdateSnapshot,
+    DownloadSource, UpdateManager, UpdatePhase, UpdateReleaseInfo, UpdateSettings, UpdateSnapshot,
     format_bytes_human,
 };
 use gpui::prelude::FluentBuilder as _;
@@ -85,6 +85,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod chat_models;
+mod quote;
 pub(crate) mod work_panel;
 use work_panel::OnWorkAction;
 
@@ -206,6 +207,7 @@ pub struct TukaApp {
     macos_translocation_banner_visible: bool,
     auto_check_updates: bool,
     auto_download_updates: bool,
+    update_download_source: DownloadSource,
     skipped_update_version: Option<String>,
     focus_handle: FocusHandle,
     window_handle: gpui::AnyWindowHandle,
@@ -672,6 +674,7 @@ impl TukaApp {
         let update_snapshot = updater.snapshot();
         let auto_check_updates = preferences.auto_check_updates;
         let auto_download_updates = preferences.auto_download_updates;
+        let update_download_source = preferences.update_download_source;
         let skipped_update_version = preferences.skipped_update_version.clone();
         let pending_restore_project = (!preferences.last_project_id.is_empty())
             .then(|| preferences.last_project_id.clone());
@@ -686,6 +689,7 @@ impl TukaApp {
                 crate::updater::is_running_from_translocated_macos_app(),
             auto_check_updates,
             auto_download_updates,
+            update_download_source,
             skipped_update_version,
             focus_handle,
             window_handle: window.window_handle(),
@@ -900,7 +904,7 @@ impl TukaApp {
         let updater = UpdateManager::new(rt.clone(), dir.clone(), crate::updater::UpdateSettings {
             auto_check: false,
             auto_download: false,
-            skipped_version: None,
+            ..Default::default()
         });
         let mut app = Self::build_workspace(
             rt, sidecar, api, updater, (Default::default(), dir.join("settings.json")), window, cx,
@@ -1016,6 +1020,7 @@ impl TukaApp {
         next.inspector_visible = self.inspector_visible;
         next.auto_check_updates = self.auto_check_updates;
         next.auto_download_updates = self.auto_download_updates;
+        next.update_download_source = self.update_download_source;
         next.skipped_update_version = self.skipped_update_version.clone();
         next.sidebar_group_by = self.sidebar_group_by;
         next.sidebar_project_sort = self.sidebar_project_sort;
@@ -3700,6 +3705,7 @@ impl TukaApp {
         self.updater.update_settings(UpdateSettings {
             auto_check: self.auto_check_updates,
             auto_download: self.auto_download_updates,
+            download_source: self.update_download_source,
             skipped_version: self.skipped_update_version.clone(),
         });
     }
@@ -3985,6 +3991,7 @@ impl TukaApp {
             }
             UpdatePhase::Downloading {
                 release,
+                source,
                 downloaded_bytes,
                 total_bytes,
             } => {
@@ -4015,8 +4022,8 @@ impl TukaApp {
                         .border_color(theme.info.opacity(0.25))
                         .child(Spinner::new().xsmall().color(theme.primary))
                         .child(div().flex_1().min_w_0().text_sm().child(format!(
-                            "正在后台下载 Tuka v{}… {}",
-                            release.version, progress
+                            "正在下载 Tuka v{} · {} · {}",
+                            release.version, source.label(), progress
                         )))
                         .child(
                             Button::new("update-banner-progress-details")
@@ -13813,6 +13820,7 @@ impl TukaApp {
                     (layer.clone(), layer)
                 })
             });
+            let quote = self.quote_overlay(cx);
             let theme = cx.theme();
             root = root.child(
                 div()
@@ -13892,7 +13900,8 @@ impl TukaApp {
                             .into_any_element()
                     } else {
                         div().into_any_element()
-                    }),
+                    })
+                    .child(quote),
             );
         }
 
@@ -17672,6 +17681,7 @@ impl TukaApp {
                 &self.update_snapshot,
                 self.auto_check_updates,
                 self.auto_download_updates,
+                self.update_download_source,
                 self.skipped_update_version.as_deref(),
                 self.update_quarantine_tip_expanded,
                 cx,
@@ -17682,6 +17692,11 @@ impl TukaApp {
                 },
                 |this, enabled, _, cx| this.set_auto_check_updates(enabled, cx),
                 |this, enabled, _, cx| this.set_auto_download_updates(enabled, cx),
+                |this, source, _, cx| {
+                    this.update_download_source = source;
+                    this.sync_updater_settings();
+                    cx.notify();
+                },
                 |this, ver, _, cx| this.set_skipped_update_version(ver, cx),
                 |this, _, cx| {
                     this.updater.clear_previous_install_error();
@@ -19003,6 +19018,7 @@ impl Render for TukaApp {
             .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
                 this.handle_escape(window, cx);
             }))
+            .on_key_down(quote::shortcut(cx.weak_entity()))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if virtual_enabled()
                     && this.active_page == ActivePage::Chat

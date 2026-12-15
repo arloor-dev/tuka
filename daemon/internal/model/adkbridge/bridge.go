@@ -273,6 +273,16 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 					}
 				}
 				compactResult = compactionbridge.CompactWithHooks(compactCtx, request, budgetBefore, threshold, hooks)
+				if b.Logger != nil && compactResult.Started && !compactResult.Compacted && ctx.Err() == nil {
+					outcome := "failed"
+					if compactResult.Discarded {
+						outcome = "discarded"
+					}
+					b.Logger.WarnContext(ctx, "context compaction not applied",
+						"session_id", ic.Session().ID(), "invocation_id", ic.InvocationID(),
+						"outcome", outcome, "events", compactResult.EventCount,
+						"retry_limit_reached", compactResult.RetryLimitReached, "error", compactResult.Err)
+				}
 			}
 		}
 		if compactionStreamStopped {

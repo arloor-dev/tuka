@@ -589,7 +589,7 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 	}
 
 	// Reopen the actual database: both complete child conversations survive,
-	// while the parent's no-content links remain separate from its LLM history.
+	// with links indexed from child state and no extra parent events.
 	if err := persistent.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -609,14 +609,18 @@ func TestSubagentContextIsolationAndBrowserReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	links := map[string]bool{}
 	for ev := range parent.Session.Events().All() {
-		if link, ok := ev.CustomMetadata["subagent_run"].(map[string]any); ok {
-			links[link["run_id"].(string)] = true
-			if ev.Content != nil {
-				t.Fatal("run link polluted parent content")
-			}
+		if ev.CustomMetadata["subagent_run"] != nil {
+			t.Fatal("run link polluted parent history")
 		}
+	}
+	runs, err := reopened.Catalog.SubagentSessions(t.Context(), "tuka_test", "local", "conv-1")
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("parent links after restart: %+v, %v", runs, err)
+	}
+	links := map[string]bool{}
+	for _, run := range runs {
+		links[run.SessionID] = true
 	}
 	for _, child := range children.Sessions {
 		if !links[child.ID()] {
@@ -2149,18 +2153,9 @@ func TestBrowserSubagentStopsImmediatelyOnCancel(t *testing.T) {
 			t.Fatalf("cancelled call %s not closed", id)
 		}
 	}
-	parent, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: "tuka-test", UserID: "alice", SessionID: "conv-cancel"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	linked := false
-	for ev := range parent.Session.Events().All() {
-		if link, ok := ev.CustomMetadata["subagent_run"].(map[string]any); ok && link["run_id"] == end.RunID {
-			linked = true
-		}
-	}
-	if !linked {
-		t.Fatal("cancelled run has no durable parent link")
+	links, err := reopened.Catalog.SubagentSessions(t.Context(), "tuka-test", "alice", "conv-cancel")
+	if err != nil || len(links) != 1 || links[0].SessionID != end.RunID {
+		t.Fatalf("cancelled run has no durable parent link: %+v, %v", links, err)
 	}
 }
 

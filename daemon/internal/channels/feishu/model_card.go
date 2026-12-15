@@ -3,11 +3,13 @@ package feishu
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
 	"google.golang.org/adk/v2/platform"
@@ -187,6 +189,9 @@ func (p *Plugin) handleModelCardAction(
 		return p.sendNotice(ctx, message, "该模型 Provider 不可用，请重新发送 /model 刷新菜单。")
 	}
 	if err := p.selectModelProvider(ctx, scope, provider); err != nil {
+		if errors.Is(err, tukeruntime.ErrSessionBusy) {
+			return p.sendNotice(ctx, message, strings.TrimSpace(userFacingError(err)))
+		}
 		p.cfg.Logger.Error("select Feishu model provider",
 			"message_id", event.MessageID, "provider", provider, "error", err)
 		return p.sendNotice(ctx, message, "切换模型失败，请稍后重试。")
@@ -224,7 +229,7 @@ func (p *Plugin) selectModelProvider(
 		return nil // Setting the current provider as default must not discard the conversation.
 	}
 	if current != nil && sessioncatalog.IsEmptyChannel(current) {
-		if err := p.setEmptyFeishuSessionModel(ctx, current, provider); err != nil {
+		if err := tukeruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, provider); err != nil {
 			return fmt.Errorf("update existing empty session model: %w", err)
 		}
 		if err := p.selectSession(ctx, scope, current.ID()); err != nil {

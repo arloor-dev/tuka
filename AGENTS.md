@@ -139,3 +139,7 @@ Android 端到端真机/模拟器测试规范见 [`android/references/android-ap
   - 历史回放（`daemon/internal/model/adkbridge/history.go`）与多轮工具循环中不得回头改写已发送过的早期消息（含头部记忆快照事件）内容或顺序；需要释放上下文时走既定 Compaction 流程，而非逐轮微调历史前缀。
 - **系统提示词精简原则（留红线、砍微操）**：
   - 编写或调整 `daemon/internal/agentapp/agent.go`、`daemon/internal/contextcompact/summarizer.go` 等系统提示词时，只声明硬边界（安全/授权/事实性/停止条件）与简洁的输出契约，**避免过程级微操与“补丁叠补丁”式反面禁令**，防止现代模型因字面严格遵循走进机械循环（详见 [`docs/architecture.md`](docs/architecture.md)）。
+
+## 最重要的准则：不得擅自修改提示词！
+
+修改主agent、子 agent、上下文压缩等 prompt 时，必须明确告知用户，让用户进行二次审核。

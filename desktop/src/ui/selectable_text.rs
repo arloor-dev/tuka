@@ -44,14 +44,52 @@ thread_local! {
 fn register_hidden(handle: &TextSelectionHandle, order: u64, window: &mut Window, cx: &mut App) {
     let bounds = Bounds::default();
     let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+    // A cached list can replay without running finish(). Keep off-screen
+    // endpoints and gap text registered for the lifetime of that frame.
     handle.register(
-        TextSelectionRegistration::new(hitbox, bounds).with_document_order(order),
+        TextSelectionRegistration::new(hitbox, bounds)
+            .with_document_order(order)
+            .with_rendered_element(handle, window, cx),
         window,
         cx,
     );
 }
 
 impl TimelineSelection {
+    /// Only quote a finished selection with both ends in this timeline. The
+    /// window selection is also shared by the inspector and other surfaces.
+    pub fn quote_anchor(&self, cx: &App) -> Option<Point<Pixels>> {
+        let state = self.0.borrow();
+        let mut anchor = false;
+        let mut cursor = None;
+        for run in state.runs.values() {
+            let Some(snapshot) = run.handle.snapshot(cx) else {
+                continue;
+            };
+            if snapshot.is_selecting() {
+                return None;
+            }
+            let id = Some(run.handle.entity_id());
+            anchor |= snapshot.anchor().entity_id() == id;
+            if snapshot.cursor().entity_id() == id {
+                cursor = Some(snapshot.window_points()?.cursor());
+            }
+            if anchor && cursor.is_some() {
+                return cursor;
+            }
+        }
+        None
+    }
+
+    pub fn can_quote(&self, cx: &App) -> bool {
+        self.0
+            .borrow()
+            .all
+            .as_ref()
+            .is_some_and(|h| h.has_local_selection(cx))
+            || self.quote_anchor(cx).is_some()
+    }
+
     // Remap the unchanged suffix when disclosures insert or remove rows.
     // Never reuse an endpoint handle for unrelated content at the same index.
     pub fn splice(&self, removed: Range<usize>, inserted: usize) {

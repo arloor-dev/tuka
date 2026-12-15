@@ -162,6 +162,8 @@ python3 ../scripts/bench-timeline.py --workspace --events-stdin --scenes S10 --m
 python3 ../scripts/bench-timeline.py --workspace --scenes S3 S5 S6 S7 S8 --repeat 1
 python3 ../scripts/bench-timeline.py --workspace --ax --scenes S3 S5 --repeat 1
 TUKA_BENCH_WORKSPACE=1 TUKA_BENCH_VERIFY=1 TUKA_BENCH_SCENE=S6 TUKA_TIMELINE_RENDERER=virtual target/release/tuka --timeline-bench
+# 选文引用：跨段与跨屏反向拖选、快捷键与浮钮、草稿追加、光标、焦点和撤销
+TUKA_BENCH_WORKSPACE=1 TUKA_BENCH_VERIFY=quote TUKA_BENCH_SCENE=S6 TUKA_TIMELINE_RENDERER=virtual target/release/tuka --timeline-bench
 TUKA_BENCH_WORKSPACE=1 TUKA_BENCH_VERIFY=1 TUKA_BENCH_AX=1 TUKA_BENCH_SCENE=S6 TUKA_TIMELINE_RENDERER=virtual target/release/tuka --timeline-bench
 ```
 

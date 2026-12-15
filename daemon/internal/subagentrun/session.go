@@ -12,23 +12,27 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
-// Bind creates a separate durable ADK session and records a content-free link
-// in the parent before any automation runs. Cancelling a tool need not produce
-// a parent FunctionResponse, so that response cannot be the only forward link.
+// Bind stores the link with the child before automation starts. The catalog
+// indexes that state even if cancellation prevents a parent FunctionResponse.
+// An out-of-band parent event would invalidate mid-turn compaction snapshots.
 func (r *Run) Bind(ctx agent.Context, sessions session.Service, appName string, details map[string]any) error {
+	// Preserve the parent existence check before creating a durable child.
+	if _, err := sessions.Get(ctx, &session.GetRequest{AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID(), NumRecentEvents: 1}); err != nil {
+		return fmt.Errorf("load parent session: %w", err)
+	}
 	r.sessions, r.appName, r.userID = sessions, appName, ctx.UserID()
-	r.link = map[string]any{
+	link := map[string]any{
 		"run_id": r.ID, "subagent_app_name": appName, "subagent_session_id": r.ID,
 		"parent_app_name": ctx.AppName(), "parent_user_id": ctx.UserID(),
 		"parent_session_id": ctx.SessionID(), "parent_invocation_id": ctx.InvocationID(),
 		"parent_call_id": ctx.FunctionCallID(), "trace_path": r.Path,
 		"screenshot_dir": r.ScreenshotDir, "started_at": time.Now().UTC(),
 	}
-	state := make(map[string]any, len(r.link)+len(details)+1)
-	for k, v := range r.link {
+	state := make(map[string]any, len(link)+len(details)+1)
+	for k, v := range details {
 		state[k] = v
 	}
-	for k, v := range details {
+	for k, v := range link {
 		state[k] = v
 	}
 	state["status"] = "running"
@@ -40,21 +44,7 @@ func (r *Run) Bind(ctx agent.Context, sessions session.Service, appName string, 
 		return fmt.Errorf("create subagent session: %w", err)
 	}
 	r.sessionStarted = true
-	event := session.NewEvent(ctx, "metadata-subagent-run-"+r.ID)
-	event.Author = ctx.AgentName()
-	event.CustomMetadata = map[string]any{"subagent_run": r.link, "recorded_at": event.Timestamp}
-	parent, err := sessions.Get(ctx, &session.GetRequest{NumRecentEvents: 1, AppName: ctx.AppName(), UserID: ctx.UserID(), SessionID: ctx.SessionID()})
-	if err != nil {
-		return fmt.Errorf("load parent session: %w", err)
-	}
-	// Anchor out-of-band bookkeeping to the current history version. Advancing
-	// UpdateTime here would invalidate the live runner's session handle in ADK's
-	// optimistic freshness check. The actual time remains in recorded_at.
-	event.Timestamp = parent.Session.LastUpdateTime()
-	if err := sessions.AppendEvent(ctx, parent.Session, event); err != nil {
-		return fmt.Errorf("link parent session to subagent run: %w", err)
-	}
-	r.Record("session_link", r.link)
+	r.Record("session_link", link)
 	return nil
 }
 

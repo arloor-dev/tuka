@@ -1,14 +1,14 @@
 //! GitHub Releases auto-check and auto-install updater for Tuka Desktop.
 //!
-//! `arloor/tuka` publishes Android (`vX.Y.Z+android.code.N`), Windows (`vX.Y.Z+windows`), and
+//! `arloor-dev/tuka` publishes Android (`vX.Y.Z+android.code.N`), Windows (`vX.Y.Z+windows`), and
 //! macOS (`vX.Y.Z+macos`) from the same SemVer in `desktop/Cargo.toml`. Legacy tags (`vX.Y.Z+code.N`,
 //! `Windows-v*`, `macos-v*`) are still recognized. Desktop update checks query
-//! `/repos/arloor/tuka/releases?per_page=100` and select the highest SemVer matching the current
+//! `/repos/arloor-dev/tuka/releases?per_page=100` and select the highest SemVer matching the current
 //! platform metadata and CPU architecture.
 
 use anyhow::{Context, Result, anyhow};
 use semver::{BuildMetadata, Version};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,17 +17,67 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/arloor/tuka/releases";
-pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/arloor/tuka/releases";
+pub const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/arloor-dev/tuka/releases";
+pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/arloor-dev/tuka/releases";
 
 const AUTO_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(15);
 const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 const MAX_RELEASE_PAGES: usize = 3;
 const API_TIMEOUT: Duration = Duration::from_secs(20);
-const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 const ERROR_MARKER_FILENAME: &str = "last-install-error.txt";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadSource {
+    #[default]
+    Auto,
+    GhProxy,
+    GhFast,
+    Direct,
+}
+
+impl DownloadSource {
+    const ROUTES: [Self; 3] = [Self::GhProxy, Self::GhFast, Self::Direct];
+
+    pub fn options() -> impl Iterator<Item = Self> {
+        std::iter::once(Self::Auto).chain(Self::ROUTES)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动加速",
+            Self::GhProxy => "gh-proxy.org",
+            Self::GhFast => "ghfast.top",
+            Self::Direct => "直连",
+        }
+    }
+
+    fn candidates(self, api_url: &str, asset_url: &str) -> Vec<(Self, String)> {
+        // Never forward custom feeds, signed URLs or credentials to public mirrors.
+        if api_url != GITHUB_RELEASES_API_URL
+            || !asset_url.starts_with("https://github.com/arloor-dev/tuka/releases/download/")
+            || asset_url.contains(['?', '#'])
+        {
+            return vec![(Self::Direct, asset_url.to_owned())];
+        }
+        Self::ROUTES
+            .into_iter()
+            .filter(|&source| self == Self::Auto || self == source)
+            .map(|source| {
+                let url = if source == Self::Direct {
+                    asset_url.to_owned()
+                } else {
+                    format!("https://{}/{asset_url}", source.label())
+                };
+                (source, url)
+            })
+            .collect()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -151,6 +201,7 @@ pub enum UpdatePhase {
     },
     Downloading {
         release: UpdateReleaseInfo,
+        source: DownloadSource,
         downloaded_bytes: u64,
         total_bytes: Option<u64>,
     },
@@ -202,6 +253,7 @@ impl UpdateSnapshot {
 pub struct UpdateSettings {
     pub auto_check: bool,
     pub auto_download: bool,
+    pub download_source: DownloadSource,
     pub skipped_version: Option<String>,
 }
 
@@ -210,6 +262,7 @@ impl Default for UpdateSettings {
         Self {
             auto_check: true,
             auto_download: true,
+            download_source: DownloadSource::default(),
             skipped_version: None,
         }
     }
@@ -263,6 +316,7 @@ struct UpdaterInner {
     updates_dir: PathBuf,
     api_client: crate::system_proxy::DynamicClient,
     download_client: crate::system_proxy::DynamicClient,
+    mirror_client: crate::system_proxy::DynamicClient,
     state: Mutex<UpdaterState>,
     tx: watch::Sender<UpdateSnapshot>,
     rx: watch::Receiver<UpdateSnapshot>,
@@ -334,6 +388,7 @@ impl UpdateManager {
                 updates_dir,
                 api_client: Default::default(),
                 download_client: Default::default(),
+                mirror_client: Default::default(),
                 state: Mutex::new(UpdaterState {
                     settings: initial_settings,
                     etag_page1: None,
@@ -657,31 +712,87 @@ impl UpdateManager {
             let _ = std::fs::remove_file(&final_path);
         }
 
+        let source = self.inner.state.lock().unwrap().settings.download_source;
+        let candidates = source.candidates(&self.inner.releases_api_url, &release.asset_url);
+        self.download_from_sources(release, &expected_sha, &final_path, candidates)
+            .await?;
+        Ok(final_path)
+    }
+
+    async fn download_from_sources(
+        &self,
+        release: &UpdateReleaseInfo,
+        expected_sha: &str,
+        final_path: &Path,
+        candidates: Vec<(DownloadSource, String)>,
+    ) -> Result<()> {
+        let mut failures = Vec::new();
+        for (source, url) in candidates {
+            match self
+                .download_package(release, expected_sha, final_path, source, &url)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(err) if err.is::<std::io::Error>() => return Err(err),
+                Err(err) => {
+                    tracing::warn!(source = source.label(), error = %err, "update source failed");
+                    failures.push(format!("{}：{err}", source.label()));
+                }
+            }
+        }
+        Err(anyhow!("{}", failures.join("；")))
+    }
+
+    async fn download_package(
+        &self,
+        release: &UpdateReleaseInfo,
+        expected_sha: &str,
+        final_path: &Path,
+        source: DownloadSource,
+        url: &str,
+    ) -> Result<()> {
         self.set_phase(UpdatePhase::Downloading {
             release: release.clone(),
+            source,
             downloaded_bytes: 0,
             total_bytes: (release.asset_size > 0).then_some(release.asset_size),
         });
 
-        let mut resp = self
-            .inner
-            .download_client
-            .get(&release.asset_url, || {
-                reqwest::Client::builder()
+        // Only GitHub needs redirects to its release assets CDN. Do not let
+        // third-party mirrors redirect the updater to arbitrary destinations.
+        let direct = source == DownloadSource::Direct;
+        let pool = if direct {
+            &self.inner.download_client
+        } else {
+            &self.inner.mirror_client
+        };
+        let mut resp = pool
+            .get(url, || {
+                let builder = reqwest::Client::builder()
                     .user_agent(format!("TukaDesktop/{}", self.inner.current_version))
                     .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-                    .timeout(DOWNLOAD_TIMEOUT)
+                    .read_timeout(DOWNLOAD_READ_TIMEOUT)
+                    .timeout(DOWNLOAD_TIMEOUT);
+                if direct {
+                    builder
+                } else {
+                    builder.redirect(reqwest::redirect::Policy::none())
+                }
             })
             .await?
-            .get(&release.asset_url)
+            .get(url)
             .send()
             .await
-            .with_context(|| format!("请求下载安装包失败: {}", release.asset_url))?;
+            .context("请求下载安装包失败")?;
         let status = resp.status();
-        if !status.is_success() {
+        if status != reqwest::StatusCode::OK {
             return Err(anyhow!("下载服务器返回 HTTP {}", status.as_u16()));
         }
 
+        if release.asset_size > 0 && resp.content_length().is_some_and(|n| n != release.asset_size)
+        {
+            return Err(anyhow!("安装包大小与发布信息不符"));
+        }
         let total_bytes = resp
             .content_length()
             .or_else(|| (release.asset_size > 0).then_some(release.asset_size));
@@ -702,9 +813,12 @@ impl UpdateManager {
 
         let download_result: Result<()> = async {
             while let Some(chunk) = resp.chunk().await.context("读取安装包数据流失败")? {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if total_bytes.is_some_and(|total| downloaded > total) {
+                    return Err(anyhow!("安装包超出预期大小"));
+                }
                 file.write_all(&chunk).context("写入安装包临时文件失败")?;
                 hasher.update(&chunk);
-                downloaded = downloaded.saturating_add(chunk.len() as u64);
 
                 if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL
                     || total_bytes.is_some_and(|total| downloaded >= total)
@@ -712,10 +826,14 @@ impl UpdateManager {
                     last_emit = Instant::now();
                     self.set_phase(UpdatePhase::Downloading {
                         release: release.clone(),
+                        source,
                         downloaded_bytes: downloaded,
                         total_bytes,
                     });
                 }
+            }
+            if total_bytes.is_some_and(|total| downloaded != total) {
+                return Err(anyhow!("安装包下载不完整"));
             }
             file.flush().context("刷新安装包临时文件失败")?;
             Ok(())
@@ -739,10 +857,8 @@ impl UpdateManager {
             ));
         }
 
-        if final_path.exists() {
-            let _ = std::fs::remove_file(&final_path);
-        }
-        std::fs::rename(&part_path, &final_path).with_context(|| {
+        std::fs::rename(&part_path, final_path).with_context(|| {
+            let _ = std::fs::remove_file(&part_path);
             format!(
                 "移动已校验安装包失败: {} -> {}",
                 part_path.display(),
@@ -750,13 +866,19 @@ impl UpdateManager {
             )
         })?;
 
-        Ok(final_path)
+        Ok(())
     }
 
     async fn resolve_expected_sha256(&self, release: &UpdateReleaseInfo) -> Result<String> {
         let from_sums = if let Some(sums_url) = release.sha256sums_url.as_deref() {
             validate_download_url(sums_url, &self.inner.releases_api_url)?;
-            match self.api_request(sums_url).await?.send().await {
+            let mut request = self.api_request(sums_url).await?;
+            // A blocked github.com must not delay acceleration when the API
+            // already provided the trusted digest. Still reject conflicting sums.
+            if release.expected_sha256.is_some() {
+                request = request.timeout(Duration::from_secs(5));
+            }
+            match request.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     let body = resp.text().await.unwrap_or_default();
                     parse_sha256sums(&body, &release.asset_name)
@@ -2391,6 +2513,110 @@ mod tests {
     }
 
     #[test]
+    fn update_sources_only_proxy_public_tuka_assets_and_preserve_encoded_tags() {
+        use DownloadSource::*;
+        let url = "https://github.com/arloor-dev/tuka/releases/download/v0.1.24%2Bmacos/Tuka.zip";
+        let routes = UpdateSettings::default()
+            .download_source
+            .candidates(GITHUB_RELEASES_API_URL, url);
+        assert_eq!(
+            routes,
+            vec![
+                (GhProxy, format!("https://gh-proxy.org/{url}")),
+                (GhFast, format!("https://ghfast.top/{url}")),
+                (Direct, url.to_owned()),
+            ]
+        );
+        for (source, target) in routes {
+            assert_eq!(
+                source.candidates(GITHUB_RELEASES_API_URL, url),
+                vec![(source, target)]
+            );
+        }
+        for custom in [
+            format!("{url}?signature=example"),
+            format!("{url}#fragment"),
+            url.replace("github.com", "github.com.example.org"),
+            url.replace("arloor-dev/tuka", "other/repo"),
+        ] {
+            assert_eq!(
+                Auto.candidates(GITHUB_RELEASES_API_URL, &custom),
+                vec![(Direct, custom)]
+            );
+        }
+        assert_eq!(
+            GhFast.candidates("https://example.org/releases", url),
+            vec![(Direct, url.to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn mirrors_reject_redirects_corruption_and_truncation_before_direct_fallback() {
+        use DownloadSource::*;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let candidates = [GhProxy, GhFast, GhProxy, Direct]
+            .into_iter()
+            .enumerate()
+            .map(|(index, source)| (source, format!("{base}/{index}")))
+            .collect();
+        let server = tokio::spawn(async move {
+            for (index, response) in [
+                "302 Found\r\nLocation: /unexpected\r\nContent-Length: 0\r\n\r\n",
+                "200 OK\r\nContent-Length: 4\r\n\r\nfake",
+                "200 OK\r\nContent-Length: 4\r\n\r\nok",
+                "200 OK\r\nContent-Length: 4\r\n\r\nreal",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let n = socket.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..n]);
+                assert!(request.starts_with(&format!("GET /{index} ")));
+                socket
+                    .write_all(format!("HTTP/1.1 {response}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let temp = unique_temp_dir("tuka-mirror-fallback");
+        std::fs::create_dir_all(&temp).unwrap();
+        let version = Version::new(0, 1, 8);
+        let (_, mut release) =
+            select_best_update(&sample_releases(), &version, PlatformKind::WindowsX64).unwrap();
+        release.asset_size = 4;
+        let manager = UpdateManager::with_config(
+            tokio::runtime::Handle::current(),
+            GITHUB_RELEASES_API_URL.into(),
+            version,
+            PlatformKind::WindowsX64,
+            InstallTarget::WindowsDir {
+                install_dir: temp.clone(),
+                exe_path: temp.join("tuka.exe"),
+            },
+            temp.join("updates"),
+            UpdateSettings::default(),
+        );
+        let path = temp.join("setup.exe");
+        let sha = hex_lower(&Sha256::digest(b"real"));
+        manager
+            .download_from_sources(&release, &sha, &path, candidates)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"real");
+        assert!(!path.with_extension("exe.part").exists());
+        assert!(matches!(
+            manager.snapshot().phase,
+            UpdatePhase::Downloading { source: Direct, downloaded_bytes: 4, .. }
+        ));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
     fn checks_downloads_verifies_sha256_and_uses_etag_against_mock_server() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -2494,11 +2720,7 @@ mod tests {
                 exe_path: temp.join("tuka.exe"),
             },
             updates_dir.clone(),
-            UpdateSettings {
-                auto_check: true,
-                auto_download: true,
-                skipped_version: None,
-            },
+            UpdateSettings::default(),
         );
 
         rt.block_on(async {
@@ -2853,17 +3075,10 @@ mod tests {
         std::fs::write(staged_app.join("Contents/version.txt"), "new-version").unwrap();
         std::fs::write(target_app.join("Contents/version.txt"), "old-version").unwrap();
 
-        // Copy a real Mach-O binary (/bin/sleep) and ad-hoc sign it so Apple Silicon AMFI allows
-        // execution and `ps -ax -o command=` reports the exact bundle executable path.
+        // Keep Apple's original signature: even a re-signed copy of /bin/sleep can
+        // be killed on launch. A symlink still gives ps the bundle path as argv[0].
         let fake_tuka = staged_app.join("Contents/MacOS/tuka");
-        std::fs::copy("/bin/sleep", &fake_tuka).unwrap();
-        std::fs::set_permissions(&fake_tuka, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let sign_status = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&fake_tuka)
-            .status()
-            .unwrap();
-        assert!(sign_status.success(), "ad-hoc codesign failed");
+        std::os::unix::fs::symlink("/bin/sleep", &fake_tuka).unwrap();
 
         // Stub `open` that launches Contents/MacOS/tuka in the background.
         let stub_open = bin_dir.join("open");

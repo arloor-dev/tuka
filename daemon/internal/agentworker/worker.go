@@ -437,8 +437,13 @@ func maybeCompactBeforeModel(
 	} else if result.Started {
 		event.Status = contracts.CompactionStatusFailed
 		event.Err = "no compaction summary was persisted"
-		if result.Err != nil {
+		if result.Discarded {
+			event.Err = "compaction summary discarded"
+		} else if result.Err != nil {
 			event.Err = result.Err.Error()
+		}
+		if result.RetryLimitReached {
+			event.Err += " (retry limit reached)"
 		}
 	} else {
 		return

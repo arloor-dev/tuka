@@ -410,18 +410,9 @@ func TestComputerAgentSubagentEndToEnd(t *testing.T) {
 	if calls != 2 || results != 2 || texts < 2 {
 		t.Fatalf("lost full child history: calls=%d results=%d texts=%d", calls, results, texts)
 	}
-	parent, err := reopened.Sessions.Get(context.Background(), &session.GetRequest{AppName: "tuka_test", UserID: "u1", SessionID: "s1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	linked := false
-	for ev := range parent.Session.Events().All() {
-		if link, ok := ev.CustomMetadata["subagent_run"].(map[string]any); ok && link["run_id"] == toolOutput.RunID {
-			linked = true
-		}
-	}
-	if !linked {
-		t.Fatal("parent run link missing")
+	links, err := reopened.Catalog.SubagentSessions(t.Context(), "tuka_test", "u1", "s1")
+	if err != nil || len(links) != 1 || links[0].SessionID != toolOutput.RunID || links[0].AppName != SubagentName {
+		t.Fatalf("parent run link missing: %+v, %v", links, err)
 	}
 	data, err := os.ReadFile(toolOutput.TracePath)
 	if err != nil {

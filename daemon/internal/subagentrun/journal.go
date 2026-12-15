@@ -78,7 +78,6 @@ type pendingRunTool struct {
 type Run struct {
 	sessions                session.Service
 	appName, userID         string
-	link                    map[string]any
 	sessionStarted          bool
 	ID, Path, ScreenshotDir string
 	mu                      sync.Mutex

@@ -15,6 +15,14 @@
 
 也可在 `config.json` 的 `context` 对象中显式设置 `"cacheSafeForkEnabled": false` 关闭（缺省视为 `true`），重启后生效。环境变量 `TUKA_COMPACTION_CACHE_SAFE_FORK` 优先于文件和桌面设置，按 Go 的 `strconv.ParseBool` 解析。设为 `false` 可强制使用传统模式，未设置或无效时沿用文件值（文件未设置时默认启用）。日志字段 `compaction_mode` 和前台 OTel 属性 `tuka.compaction.mode` 可用于核对实际模式。
 
+### 运行中写入与并发保护
+
+ADK 会比较选窗前的内存事件和摘要生成后的持久化历史。若覆盖范围内出现未知事件或重叠的压缩记录，摘要会被丢弃，以免后续请求漏掉新消息。即使事件没有正文、时间戳与已有事件相同，不同的 invocation 也会触发这项检查。
+
+- SQLite 中的自动标题和手动重命名只更新 `sessions.state.title`，不推进 `update_time` 或会话活跃时间。自动标题仅在当前标题仍等于初始值时写入。子代理关联保存在子会话中。工作区和记忆快照仍通过当前运行的 Session 追加。
+- 前台和子代理在同一轮、同一代理及分支和隔离范围内最多允许 3 次摘要丢弃，另有 3 次失败额度。任一额度耗尽后本轮停止尝试，下一轮重新计数。没有可压缩窗口不占额度。
+- `context compaction summary generated` 仅表示模型生成了摘要。主代理日志 `context compaction not applied` 中的 `outcome=discarded` 表示摘要被丢弃，`outcome=failed` 表示压缩失败，可按 `session_id`、`invocation_id` 和 `retry_limit_reached` 排查。
+
 ### 传统压缩怎样保留历史
 
 `legacy.go` 以旁观者视角将上次摘要放入 `<previous_compaction_summary>`，将本次选中的早期事件写入 `<recent_events>`。转录跳过思考内容，转义事件文本中的边界标签，以附件说明代替二进制内容。默认不对单条消息或工具字段做固定字符截断，完整保留工具输出原文；仅在总转录超过字符上限（默认 400000 字符，模型栈将其设为输入预算限制在 100000 到 600000 之间后的两倍）或实测 Token 预算时，才由 `sharedCap` 在长字段间按比例缩容（优先保留短字段与上一份摘要，最多缩容 6 轮），无法容纳时返回错误。

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -172,7 +173,17 @@ func TestStreamAgentMirrorsEventsToRunObserver(t *testing.T) {
 			}
 		}, func() { lifecycle = append(lifecycle, "observer_released") }
 	})
-	if err := plugin.streamAgent(context.Background(), ModelRuntime{Runner: adkRunner}, "grok", "owner", "feishu-live", "你好", nil, nil); err != nil {
+	created, err := service.Create(t.Context(), &session.CreateRequest{
+		AppName: "tuke", UserID: "owner", SessionID: "feishu-live", State: map[string]any{"source": "feishu"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, err := tukeruntime.BeginChannelRun(t.Context(), service, "tuke", "owner", created.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plugin.streamAgent(turn, ModelRuntime{Runner: adkRunner}, "grok", "owner", "你好", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if seenAnswer != 1 {
@@ -1312,7 +1323,7 @@ func TestSessionCommandsListAndSwitchBoundSessions(t *testing.T) {
 	if !acquired {
 		t.Fatal("could not acquire cross-channel run")
 	}
-	if err := plugin.streamAgent(context.Background(), ModelRuntime{}, "", owner, "wx-session", "overlap", nil, nil); err == nil || !strings.Contains(err.Error(), "会话正在处理另一条消息") {
+	if err := plugin.runAgent(t.Context(), scope, message, "overlap", nil, newRecordingResponses()); !errors.Is(err, tukeruntime.ErrSessionBusy) || !strings.Contains(userFacingError(err), "会话正在处理另一条消息") {
 		t.Fatalf("Feishu did not reject concurrent cross-channel run: %v", err)
 	}
 	if err := plugin.stopCurrentRun(context.Background(), message); err != nil {
@@ -2692,7 +2703,14 @@ func TestEmptySessionFromNewUsesFirstMessageForGeneratedTitle(t *testing.T) {
 }
 
 func TestFeishuRewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
-	plugin, service := newBoundTestPlugin(t, &fakeBinder{userID: "demo@arloor.com"})
+	plugin, _ := newBoundTestPlugin(t, &fakeBinder{userID: "demo@arloor.com"})
+	svc, err := tukeruntime.NewPersistentServices(t.Context(), filepath.Join(t.TempDir(), "feishu.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	service := svc.Sessions
+	plugin.cfg.Sessions = service
 	titleUpdated := make(chan string, 1)
 	plugin.cfg.OnTitleUpdated = func(_ string, title string) {
 		titleUpdated <- title
@@ -2751,6 +2769,22 @@ func TestFeishuRewritesTitleWhileLongRunIsStillInProgress(t *testing.T) {
 	close(releaseAgent)
 	if err := <-runErrCh; err != nil {
 		t.Fatalf("runAgent err = %v", err)
+	}
+	current, err := plugin.currentSession(t.Context(), scope)
+	if err != nil || current == nil {
+		t.Fatalf("current session: %v", err)
+	}
+	got, err := service.Get(t.Context(), &session.GetRequest{AppName: plugin.cfg.AppName, UserID: scope.userID, SessionID: current.ID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sessionTitle(got.Session) != "飞书长程任务标题" {
+		t.Fatal("title was lost")
+	}
+	for ev := range got.Session.Events().All() {
+		if ev.Actions.StateDelta["title"] != nil {
+			t.Fatal("title appended to chat history")
+		}
 	}
 }
 
@@ -2866,5 +2900,113 @@ func TestUserFacingError(t *testing.T) {
 				t.Fatalf("userFacingError(%v) = %q, want %q", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFeishuBusyPlaceholderRejectsFirstMessageAndModelChanges(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	p, _ := newBoundTestPlugin(t, &fakeBinder{userID: "owner"})
+	p.cfg.Sessions, p.cfg.SessionSelections = services.Sessions, services.FeishuSelections
+	out := &recordingOutbound{}
+	p.outboundChannel = out
+	var calls int
+	p.cfg.DefaultModel = "deepseek"
+	p.cfg.Runtimes = map[string]ModelRuntime{
+		"grok":     {Runner: newAnswerRunner(t, services.Sessions, "grok", "answer", &calls)},
+		"deepseek": {Runner: newAnswerRunner(t, services.Sessions, "deepseek", "answer", &calls)},
+	}
+	p.cfg.SetDefaultModel = func(context.Context, string) error {
+		t.Fatal("busy card action changed the default model")
+		return nil
+	}
+	msg := &channeltypes.NormalizedMessage{ChatID: "oc_private", ChatType: "p2p", MessageID: "om_first", UserID: "ou_bound"}
+	scope := p.resolveScope(ctx, msg)
+	created, err := services.Sessions.Create(ctx, &session.CreateRequest{
+		AppName: "tuke", UserID: scope.userID, SessionID: "shared",
+		State: map[string]any{"title": "before", "source": "feishu", "feishuEmpty": true, "modelProvider": "grok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.selectSession(ctx, scope, "shared"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := tukeruntime.BeginChannelRun(ctx, services.Sessions, "tuke", scope.userID, created.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := p.runAgent(ctx, scope, msg, "rejected", nil, newRecordingResponses()); !errors.Is(err, tukeruntime.ErrSessionBusy) {
+		t.Fatalf("first message: %v", err)
+	}
+	if err := p.createNewSession(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.handleModelCardAction(ctx, &channeltypes.CardActionEvent{
+		MessageID: "om_model_card", ChatID: msg.ChatID,
+		Operator: channeltypes.CardActionOperator{OpenID: msg.UserID},
+		Action: channeltypes.CardActionPayload{Value: map[string]any{
+			"action": modelActionUse, "scope_kind": string(conversationPrivate), "provider": "deepseek",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.sent) != 2 || !strings.Contains(out.sent[0].Text, "会话正在处理") || !strings.Contains(out.sent[1].Text, "会话正在处理") {
+		t.Fatalf("expected busy replies for /new and model card: %+v", out.sent)
+	}
+	current, err := p.currentSession(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 || current.ID() != "shared" || current.Events().Len() != 0 || !sessioncatalog.IsEmptyChannel(current) ||
+		sessionTitle(current) != "before" || sessionModel(current) != "grok" || !current.LastUpdateTime().Equal(created.Session.LastUpdateTime()) {
+		t.Fatalf("busy requests changed placeholder: calls=%d events=%d title=%q model=%q", calls, current.Events().Len(), sessionTitle(current), sessionModel(current))
+	}
+	ev := session.NewEvent(other.Context, "other")
+	ev.Author = "system"
+	ev.Actions.StateDelta["modelProvider"] = "deepseek"
+	if err := services.Sessions.AppendEvent(other.Context, created.Session, ev); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	if err := p.runAgent(ctx, scope, msg, "accepted", nil, newRecordingResponses()); err != nil {
+		t.Fatal(err)
+	}
+	current, err = p.currentSession(ctx, scope)
+	if err != nil || calls != 1 || sessioncatalog.IsEmptyChannel(current) || sessionTitle(current) != "accepted" || sessionModel(current) != "deepseek" {
+		t.Fatalf("retry did not initialize once: calls=%d session=%v err=%v", calls, current, err)
+	}
+}
+
+func TestScheduledSessionReservedDuringFeishuCardSetup(t *testing.T) {
+	ctx := t.Context()
+	services, err := tukeruntime.NewPersistentServices(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer services.Close()
+	p, _ := newBoundTestPlugin(t, &fakeBinder{userID: "owner"})
+	p.cfg.Sessions = services.Sessions
+	guard := services.Sessions.(interface {
+		RunActive(string, string, string) bool
+	})
+	p.startCard = func(ctx context.Context, _ cardMessageTarget) (responseStream, error) {
+		list, err := services.Sessions.List(ctx, &session.ListRequest{AppName: "tuke", UserID: "owner"})
+		if err != nil || len(list.Sessions) != 1 {
+			t.Fatalf("scheduled session: %v %v", list, err)
+		}
+		if !guard.RunActive("tuke", "owner", list.Sessions[0].ID()) {
+			t.Fatal("scheduled session could be deleted before streaming")
+		}
+		return nil, io.ErrClosedPipe
+	}
+	id, err := p.RunScheduled(ctx, "owner", "ou_user", "task", "title", "run")
+	if !errors.Is(err, io.ErrClosedPipe) || id == "" || guard.RunActive("tuke", "owner", id) {
+		t.Fatalf("failed card setup did not release the reservation: id=%q err=%v", id, err)
 	}
 }

@@ -40,7 +40,6 @@ import (
 	"github.com/arloor/tuka/daemon/internal/work"
 	"github.com/arloor/tuka/daemon/internal/workspace"
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -1213,27 +1212,16 @@ func (s *Server) renameSession(w http.ResponseWriter, request *http.Request) {
 		s.writeSessionLookupError(w, "rename session lookup", err)
 		return
 	}
-	event := session.NewEvent(request.Context(), "metadata-"+platform.NewUUID(request.Context()))
-	event.Author = "system"
-	event.LLMResponse = model.LLMResponse{}
-	event.Actions.StateDelta[sessionTitleKey] = title
-	if err := s.cfg.Sessions.AppendEvent(request.Context(), stored, event); err != nil {
-		s.internalError(w, "rename session", err)
+	if err := tukeruntime.RenameSession(request.Context(), s.cfg.Sessions, stored, title); err != nil {
+		s.writeSessionLookupError(w, "rename session", err)
 		return
 	}
-	// ADK updates the local session on successful append. Older backends may not.
-	updated := stored
-	if sessionTitle(stored) != title {
-		updated, err = s.storedSession(request.Context(), userID, stored.ID())
-		if err != nil {
-			s.internalError(w, "reload renamed session", err)
-			return
-		}
-	}
+	updated := sessionSummary(stored)
+	updated.Title = title
 	if s.cfg.Events != nil {
 		s.cfg.Events.Publish("session_title_updated", map[string]any{"sessionId": sessionID, "title": title})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"session": sessionSummary(updated)})
+	writeJSON(w, http.StatusOK, map[string]any{"session": updated})
 }
 
 func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
@@ -1246,23 +1234,18 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "会话不存在")
 		return
 	}
-	publishedRunStart := false
-	defer func() {
-		if publishedRunStart && s.cfg.Events != nil {
-			s.cfg.Events.Publish("run_finished", map[string]any{"sessionId": sessionID, "source": "desktop"})
-		}
-	}()
-	defer func() {
-		if s.cfg.Steer != nil {
-			s.cfg.Steer.ClearSession(userID, sessionID)
-		}
-	}()
 	release, acquired := s.turns.tryAcquire(userID, sessionID)
 	if !acquired {
 		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
 		return
 	}
 	defer release()
+	releaseMutation, acquired := tukeruntime.TryAcquireSessionMutation(s.cfg.Sessions, s.cfg.AppName, userID, sessionID)
+	if !acquired {
+		writeError(w, http.StatusConflict, "session_busy", "会话正在处理另一项请求")
+		return
+	}
+	defer releaseMutation()
 	stored, lookupErr := s.storedSession(request.Context(), userID, sessionID)
 	if lookupErr != nil {
 		s.writeSessionLookupError(w, "delete session lookup", lookupErr)
@@ -1284,6 +1267,9 @@ func (s *Server) deleteSession(w http.ResponseWriter, request *http.Request) {
 	if err != nil {
 		s.internalError(w, "delete session", err)
 		return
+	}
+	if s.cfg.Steer != nil {
+		s.cfg.Steer.ClearSession(userID, sessionID)
 	}
 	if s.cfg.BrowserSessions != nil {
 		s.cfg.BrowserSessions.CloseSession(userID, sessionID)
@@ -2215,8 +2201,6 @@ var documentContentTypes = map[string]string{
 // mid-run and experience zero wait here.
 var titleApplyWait = 5 * time.Second
 
-const titlePersistMaxAttempts = 5
-
 // startAsyncTitleRewrite runs title generation, persistence, SSE streaming, and
 // global event notification concurrently with the active agent run so long
 // tasks (such as browser/computer subagent runs) get their rewritten title as
@@ -2296,55 +2280,8 @@ func (s *Server) waitForAsyncTitle(done <-chan struct{}, wait time.Duration) {
 	}
 }
 
-// persistGeneratedTitle appends the rewritten title state delta out-of-band so
-// it can land safely while the main agent run is still in progress. Anchoring
-// event.Timestamp to stored.LastUpdateTime() keeps storage UpdateTime unchanged
-// so the live runner's session handle never fails ADK's optimistic freshness
-// check; if the live runner advances UpdateTime between our Get and AppendEvent
-// we simply reload and retry. If the session was deleted or manually renamed
-// away from expectedInitialTitle, persistence is skipped without error.
 func (s *Server) persistGeneratedTitle(ctx context.Context, userID, sessionID, expectedInitialTitle, title string) (bool, error) {
-	for attempt := 0; attempt < titlePersistMaxAttempts; attempt++ {
-		stored, err := s.recentSession(sessioncatalog.WithReadSource(ctx, "title"), userID, sessionID, 1)
-		if err != nil {
-			if isSessionNotFound(err) {
-				return false, nil
-			}
-			return false, err
-		}
-		if expectedInitialTitle != "" && sessionTitle(stored) != expectedInitialTitle {
-			return false, nil
-		}
-		event := session.NewEvent(ctx, "metadata-"+platform.NewUUID(ctx))
-		event.Author = "system"
-		event.LLMResponse = model.LLMResponse{}
-		event.Actions.StateDelta[sessionTitleKey] = title
-		if ts := stored.LastUpdateTime(); !ts.IsZero() {
-			event.Timestamp = ts
-		}
-		err = s.cfg.Sessions.AppendEvent(ctx, stored, event)
-		if err == nil {
-			return true, nil
-		}
-		if isSessionNotFound(err) {
-			return false, nil
-		}
-		if !isStaleSessionError(err) || attempt+1 == titlePersistMaxAttempts {
-			return false, err
-		}
-		backoff := time.NewTimer(time.Duration(attempt+1) * 15 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			backoff.Stop()
-			return false, ctx.Err()
-		case <-backoff.C:
-		}
-	}
-	return false, nil
-}
-
-func isStaleSessionError(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "stale session")
+	return tukeruntime.UpdateGeneratedTitle(ctx, s.cfg.Sessions, s.cfg.AppName, userID, sessionID, expectedInitialTitle, title)
 }
 
 // finalAnswerText concatenates the non-thought text parts of a completed

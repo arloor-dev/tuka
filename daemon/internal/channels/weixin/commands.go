@@ -9,10 +9,10 @@ import (
 	"strconv"
 	"strings"
 
+	tukeruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/sessioncatalog"
 	"github.com/arloor/tuka/daemon/internal/usermemory"
 	"github.com/arloor/tuka/daemon/internal/weixinstate"
-	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
@@ -91,7 +91,10 @@ func (p *Plugin) newSessionCommand(ctx context.Context, acct weixinstate.Account
 	current, err := p.currentSession(ctx, acct)
 	if err == nil && current != nil && sessioncatalog.IsEmptyChannel(current) {
 		modelName := p.defaultModelForUser(ctx, acct.OwnerUserID)
-		if err := p.setEmptyWeixinSessionModel(ctx, current, modelName); err != nil {
+		if err := tukeruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, modelName); err != nil {
+			if errors.Is(err, tukeruntime.ErrSessionBusy) {
+				return p.sendText(ctx, acct, peerUserID, contextToken, userFacingError(err))
+			}
 			return p.sendText(ctx, acct, peerUserID, contextToken, "更新新会话模型失败，请稍后重试。")
 		}
 		if err := p.selectSession(ctx, acct, current.ID()); err != nil {
@@ -249,7 +252,10 @@ func (p *Plugin) modelCommand(ctx context.Context, acct weixinstate.Account, pee
 	case sessionModel(current) == provider:
 		reply = "当前会话已使用：" + provider
 	case current != nil && sessioncatalog.IsEmptyChannel(current):
-		if err := p.setEmptyWeixinSessionModel(ctx, current, provider); err != nil {
+		if err := tukeruntime.SetEmptyChannelModel(ctx, p.cfg.Sessions, current, provider); err != nil {
+			if errors.Is(err, tukeruntime.ErrSessionBusy) {
+				return p.sendText(ctx, acct, peerUserID, contextToken, userFacingError(err))
+			}
 			return p.sendText(ctx, acct, peerUserID, contextToken, "切换模型失败，请稍后重试。")
 		}
 		reply = "已将新会话模型切换为：" + provider
@@ -319,22 +325,6 @@ func (p *Plugin) memoryCommand(ctx context.Context, acct weixinstate.Account, pe
 		return p.sendText(ctx, acct, peerUserID, contextToken, "已删除记忆："+file.Path)
 	}
 	return p.sendText(ctx, acct, peerUserID, contextToken, "用法：/memory 或 /memory del <路径>")
-}
-
-func (p *Plugin) setEmptyWeixinSessionModel(ctx context.Context, current session.Session, modelName string) error {
-	if current == nil || !sessioncatalog.IsEmptyChannel(current) {
-		return fmt.Errorf("session is not an empty weixin session")
-	}
-	modelName = strings.ToLower(strings.TrimSpace(modelName))
-	if sessionModel(current) == modelName {
-		return nil
-	}
-	event := session.NewEvent(ctx, "metadata-"+platform.NewUUID(ctx))
-	event.Author = "system"
-	event.LLMResponse = model.LLMResponse{}
-	event.Actions.StateDelta["modelProvider"] = modelName
-	event.Actions.StateDelta[sessioncatalog.ReducedToolSource(current)+"Empty"] = true
-	return p.cfg.Sessions.AppendEvent(ctx, current, event)
 }
 
 func configuredModelProviders(runtimes map[string]ModelRuntime) []string {
