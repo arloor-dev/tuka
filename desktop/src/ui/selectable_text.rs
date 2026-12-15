@@ -77,6 +77,7 @@ struct SelectionState {
     painted: std::collections::HashSet<u64>,
     gaps: Vec<(Range<usize>, TextSelectionHandle)>,
     all: Option<TextSelectionHandle>,
+    edges: [Option<TextSelectionHandle>; 2],
 }
 thread_local! {
     static CURRENT:RefCell<Option<TimelineSelection>>=const{RefCell::new(None)};
@@ -332,19 +333,43 @@ impl TimelineSelection {
     // without constructing elements, accessibility nodes or text layouts.
     pub fn finish(
         &self,
-        viewport: Bounds<Pixels>,
-        scroll_top: ListOffset,
+        list: &gpui::ListState,
         window: &mut Window,
         cx: &mut App,
         text: &Rc<dyn Fn(Range<usize>, &App) -> String>,
     ) {
+        let viewport = list.viewport_bounds();
+        let scroll_top = list.logical_scroll_top();
         let mut state = self.0.borrow_mut();
         let SelectionState {
             runs,
             painted,
             gaps,
             all,
+            edges,
         } = &mut *state;
+        // gpui-base starts drag scrolling only where a clip hides text. A
+        // virtual list can have thousands of unmounted rows but no partially
+        // clipped glyphs. Report the scrollable sides even on the idle frame
+        // so a single move followed by a stationary hold starts the timer.
+        let offset = -list.scroll_px_offset_for_scrollbar().y;
+        let max = list.max_offset_for_scrollbar().y;
+        for (slot, available, side, order) in [
+            (0, offset > px(0.), HiddenPlacement::Above, 0),
+            (1, offset < max, HiddenPlacement::Below, u64::MAX),
+        ] {
+            if available {
+                let edge =
+                    edges[slot].get_or_insert_with(|| TextSelectionHandle::new(String::new(), cx));
+                register_hidden_endpoint(edge, order, viewport, side, 0, px(0.), window, cx);
+            } else if let Some(edge) = &edges[slot]
+                && edge.snapshot(cx).is_some()
+            {
+                // A drag in the margin can use the upper marker as its
+                // predecessor. Retiring a live endpoint clears the selection.
+                register_hidden_gap(edge, order, window, cx);
+            }
+        }
         if let Some(handle) = all.as_ref() {
             if handle.has_local_selection(cx) {
                 register_hidden_gap(handle, 0, window, cx);

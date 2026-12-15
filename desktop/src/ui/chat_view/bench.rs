@@ -348,6 +348,112 @@ impl Render for Replay {
     }
 }
 
+// Hold the pointer stationary. Only the selection layer may send wheel events.
+async fn verify_edge_scroll(cx: &mut gpui::AsyncWindowContext, view: &gpui::Entity<Replay>) {
+    // Window activation and initial bounds changes end GPUI selection gestures.
+    cx.background_executor()
+        .timer(Duration::from_millis(450))
+        .await;
+    use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+    let list = cx
+        .update(|_, cx| view.read(cx).plan.rows.state.clone().unwrap())
+        .unwrap();
+    for (down, start_row) in [(false, 140), (true, 140), (false, 9), (true, 274)] {
+        cx.update(|window, cx| {
+            gpui_base::TextSelection::clear(window, cx);
+            list.scroll_to(gpui::ListOffset {
+                item_ix: start_row,
+                offset_in_item: px(0.),
+            });
+            window.refresh();
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(100))
+            .await;
+        let (edge, before) = cx
+            .update(|window, cx| {
+                let bounds = list.viewport_bounds();
+                let x = bounds.center().x - px(350.);
+                let start = point(
+                    x,
+                    list.bounds_for_item(start_row + 6).unwrap().bottom() - px(10.),
+                );
+                let edge = point(
+                    x,
+                    if down {
+                        bounds.bottom() - px(1.)
+                    } else {
+                        bounds.top() + px(1.)
+                    },
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: start,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: edge,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.refresh();
+                window.draw(cx).clear(cx);
+                (
+                    edge,
+                    gpui_base::TextSelection::selected_text(window, cx)
+                        .lines()
+                        .count(),
+                )
+            })
+            .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(850))
+            .await;
+        let stopped = cx
+            .update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position: edge,
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let after = gpui_base::TextSelection::selected_text(window, cx)
+                    .lines()
+                    .count();
+                let offset = list.logical_scroll_top();
+                println!("down={down} offset={offset:?} selected rows {before} -> {after}");
+                assert!(if down {
+                    offset.item_ix > start_row + 3
+                } else {
+                    offset.item_ix < start_row - 3
+                });
+                assert!(before > 0 && after > before + 3);
+                offset
+            })
+            .unwrap();
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        assert_eq!(list.logical_scroll_top(), stopped);
+    }
+    println!("PASS: held drag scrolls up/down, extends selection and stops on release");
+    cx.update(|_, cx| cx.quit()).unwrap();
+}
+
 /// Runs inside a real GPUI window with S6. Exercise the same registration,
 /// off-screen endpoint retention and window copy query used by the app.
 fn verify_selection(stage: u32, view: &gpui::Entity<Replay>, window: &mut Window, cx: &mut App) {
@@ -1253,6 +1359,10 @@ async fn drive(
         );
     }
     if std::env::var_os("TUKA_BENCH_VERIFY").is_some() {
+        if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("edges") {
+            verify_edge_scroll(cx, &view).await;
+            return;
+        }
         if std::env::var("TUKA_BENCH_VERIFY").as_deref() == Ok("panes") {
             use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent};
             for side in [false, true, false] {
