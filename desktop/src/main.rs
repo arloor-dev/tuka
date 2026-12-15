@@ -1454,7 +1454,7 @@ mod keybinding_tests {
     fn tuka_assets_serves_all_model_logos() {
         let assets = TukaAssets;
         let listed = assets.list("tuka/models").unwrap();
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
         for path in listed {
             let data = assets
                 .load(path.as_ref())
