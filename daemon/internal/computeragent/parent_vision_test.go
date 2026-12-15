@@ -96,8 +96,9 @@ func TestComputerSubagentReturnsPathsWithoutAutomaticImages(t *testing.T) {
 	}
 
 	mgr := NewManager(ManagerConfig{
-		goos:       "darwin",
-		ControlBin: fakeBin,
+		goos:         "darwin",
+		macOSVersion: "14.0",
+		ControlBin:   fakeBin,
 		runCLICommandFn: func(_ context.Context, _ string, args []string) (cliExecResult, error) {
 			if len(args) > 0 && args[0] == "screenshot" {
 				for i := 0; i < len(args)-1; i++ {

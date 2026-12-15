@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Tuka.app"
+MIN_MACOS_VERSION="12.0"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/$APP_NAME"
 TOOLS_DIR="$ROOT_DIR/desktop/target/bundle-tools"
@@ -300,13 +301,40 @@ echo "[2/6] Preparing bundled agent-browser v$AGENT_BROWSER_VERSION..."
 ensure_bundled_agent_browser "$TOOLS_DIR/bin/agent-browser"
 
 echo "[3/6] Building release tukad (Go ADK v2 daemon)..."
-(cd "$ROOT_DIR/daemon" && go build -trimpath -ldflags="-s -w" -o "$ROOT_DIR/daemon/tukad" ./cmd/tukad)
+# Go 1.27+ requires Ventura even when go.mod specifies Go 1.26.
+TUKAD_TOOLCHAIN="go$(awk '$1 == "go" {print $2; exit}' "$ROOT_DIR/daemon/go.mod")"
+(cd "$ROOT_DIR/daemon" && GOTOOLCHAIN="$TUKAD_TOOLCHAIN" go build -trimpath -ldflags="-s -w" -o "$ROOT_DIR/daemon/tukad" ./cmd/tukad)
 
 echo "[4/6] Building release mac-ctl (Swift native computer-use controller)..."
 (cd "$ROOT_DIR/computer-use/macos" && swift build -c release)
 
 echo "[5/6] Building release tuka (Rust GPUI desktop)..."
 (cd "$ROOT_DIR/desktop" && cargo build --release --bin tuka)
+
+# Check actual Mach-O targets, including cached/prebuilt tools, before
+# replacing the bundle. mac-ctl is optional and gated at runtime.
+check_minos() {
+  local minos
+  minos="$(xcrun vtool -show-build "$1" | awk '
+    $1 == "cmd" {legacy = ($2 == "LC_VERSION_MIN_MACOSX")}
+    $1 == "minos" || (legacy && $1 == "version") {print $2}
+  ')"
+  if ! awk -v max="$2" '
+    function version(s, parts) {
+      split(s, parts, /[.]/)
+      return parts[1] * 65536 + parts[2] * 256 + parts[3]
+    }
+    !/^[0-9]+[.][0-9]+([.][0-9]+)?$/ || version($0) > version(max) {exit 1}
+  ' <<< "$minos"; then
+    echo "Error: $1 requires macOS ${minos:-unknown}, expected at most $2." >&2
+    exit 1
+  fi
+}
+check_minos "$ROOT_DIR/desktop/target/release/tuka" "$MIN_MACOS_VERSION"
+check_minos "$ROOT_DIR/daemon/tukad" "$MIN_MACOS_VERSION"
+check_minos "$TOOLS_DIR/bin/rg" "$MIN_MACOS_VERSION"
+check_minos "$TOOLS_DIR/bin/agent-browser" "$MIN_MACOS_VERSION"
+check_minos "$ROOT_DIR/computer-use/macos/.build/release/mac-ctl" "14.0"
 
 echo "[6/6] Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
@@ -352,7 +380,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key>
   <string>${APP_BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>${MIN_MACOS_VERSION}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

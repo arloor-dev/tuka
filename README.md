@@ -249,7 +249,7 @@ chmod +x scripts/dev.sh scripts/bundle-macos.sh
 
 #### 打包自包含应用
 
-- **macOS**：自动内置 `rg` 与经 SHA-256 校验的原生 `agent-browser`，并在登录钥匙串创建/复用持久化签名证书 `Tuka Local Code Signing`（指纹固定在 `~/Library/Application Support/Tuka/codesign-identity`，也可通过 `TUKA_CODESIGN_IDENTITY` 指定），避免重编译后辅助功能/屏幕录制等 TCC 权限失效：
+- **macOS**：客户端最低系统版本为 macOS 12.0。原生桌面操控（`mac-ctl`）仅在 macOS 14.0 及以上启用；12、13 不显示相关权限引导，浏览器操控不受此限制。打包会自动内置 `rg` 与经 SHA-256 校验的原生 `agent-browser`，并在登录钥匙串创建/复用持久化签名证书 `Tuka Local Code Signing`（指纹固定在 `~/Library/Application Support/Tuka/codesign-identity`，也可通过 `TUKA_CODESIGN_IDENTITY` 指定），避免重编译后辅助功能/屏幕录制等 TCC 权限失效：
 
   ```bash
   ./scripts/bundle-macos.sh            # 生成 dist/Tuka.app

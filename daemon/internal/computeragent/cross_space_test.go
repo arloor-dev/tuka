@@ -82,7 +82,7 @@ func TestSubagentReturnsOriginalCrossSpaceFocus(t *testing.T) {
 			defer cancel()
 			var restored []string
 			actionCount := 0
-			mgr := NewManager(ManagerConfig{goos: platform, ControlBin: bin, runCLICommandFn: func(cmdCtx context.Context, gotBin string, args []string) (cliExecResult, error) {
+			mgr := NewManager(ManagerConfig{goos: platform, macOSVersion: "14.0", ControlBin: bin, runCLICommandFn: func(cmdCtx context.Context, gotBin string, args []string) (cliExecResult, error) {
 				if gotBin != bin {
 					t.Errorf("controller path = %q, want %q", gotBin, bin)
 				}

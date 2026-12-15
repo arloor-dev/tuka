@@ -6,7 +6,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 echo "[1/3] Building Go ADK v2 sidecar daemon (tukad)..."
 (cd "$ROOT_DIR/daemon" && go build -o "$ROOT_DIR/daemon/tukad" ./cmd/tukad)
 
-if [ -f "$ROOT_DIR/computer-use/macos/Package.swift" ]; then
+if [ "$(uname -s)" = Darwin ] && [ -f "$ROOT_DIR/computer-use/macos/Package.swift" ] &&
+   [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ]; then
   echo "[2/3] Building native computer-use controller (mac-ctl)..."
   (cd "$ROOT_DIR/computer-use/macos" && swift build -c release)
   export TUKA_COMPUTER_CTL_BIN="$ROOT_DIR/computer-use/macos/.build/release/mac-ctl"

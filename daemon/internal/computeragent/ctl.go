@@ -13,7 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,8 +37,9 @@ type ManagerConfig struct {
 	ControlBin string
 	Logger     *slog.Logger
 
-	// Test hooks (nil in production).
+	// Platform overrides and test hooks (unset in production).
 	goos            string
+	macOSVersion    string
 	executablePath  func() (string, error)
 	homeDir         func() (string, error)
 	workingDir      func() (string, error)
@@ -93,7 +94,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		cfg.Logger = slog.Default()
 	}
 	if cfg.goos == "" {
-		cfg.goos = runtime.GOOS
+		cfg.goos, cfg.macOSVersion = hostPlatform()
 	}
 	if cfg.executablePath == nil {
 		cfg.executablePath = os.Executable
@@ -151,6 +152,16 @@ func (m *Manager) binaryName() (string, error) {
 	case "windows":
 		return "win-ctl.exe", nil
 	case "darwin":
+		// Gate discovery before any explicit override, bundle or PATH lookup.
+		// Both the built-in tool and external tasks resolve here before dispatch.
+		major, _, _ := strings.Cut(m.cfg.macOSVersion, ".")
+		if n, err := strconv.Atoi(major); err != nil || n < 14 {
+			return "", &tools.ToolError{
+				Code:      tools.ErrorUnavailable,
+				Operation: ToolName,
+				Detail:    "桌面操控需要 macOS 14.0 或更高版本，当前系统未启用 mac-ctl。",
+			}
+		}
 		return "mac-ctl", nil
 	default:
 		return "", &tools.ToolError{

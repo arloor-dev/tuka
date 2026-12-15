@@ -724,6 +724,11 @@ mod platform {
     }
 
     pub fn check_permissions() -> MacOsPermissionStatus {
+        // mac-ctl targets macOS 14. Don't probe TCC or offer grants for an
+        // unavailable controller on Monterey and Ventura.
+        if !objc2::available!(macos = 14.0) {
+            return MacOsPermissionStatus::default();
+        }
         MacOsPermissionStatus {
             supported: true,
             accessibility: unsafe { AXIsProcessTrusted() },

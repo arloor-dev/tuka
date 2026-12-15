@@ -23,6 +23,7 @@ import (
 	"github.com/arloor/tuka/daemon/internal/hitl"
 	tukaruntime "github.com/arloor/tuka/daemon/internal/runtime"
 	"github.com/arloor/tuka/daemon/internal/subagentrun"
+	"github.com/arloor/tuka/daemon/internal/tools"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
@@ -114,6 +115,27 @@ func TestResolveBinaryPrefersAdjacentExecutable(t *testing.T) {
 	}
 }
 
+func TestMacCtlRequiresSonomaEvenWithExplicitBinary(t *testing.T) {
+	t.Parallel()
+	bin := filepath.Join(t.TempDir(), "mac-ctl")
+	if err := os.WriteFile(bin, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"12.7.6", "13.7.8", "", "unknown"} {
+		m := NewManager(ManagerConfig{goos: "darwin", macOSVersion: version, ControlBin: bin})
+		got, err := m.ResolveBinary()
+		if code, _ := tools.ErrorCodeOf(err); got != "" || code != tools.ErrorUnavailable || !strings.Contains(err.Error(), "macOS 14") {
+			t.Errorf("version %q: expected unavailable, got %q, %v", version, got, err)
+		}
+	}
+	for _, version := range []string{"14.0", "15.7.7", "26.0"} {
+		m := NewManager(ManagerConfig{goos: "darwin", macOSVersion: version, ControlBin: bin})
+		if got, err := m.ResolveBinary(); got != bin || err != nil {
+			t.Errorf("version %q: expected %q, got %q, %v", version, bin, got, err)
+		}
+	}
+}
+
 func TestResolveBinaryPrefersDarwinBareHelper(t *testing.T) {
 	t.Parallel()
 
@@ -140,6 +162,7 @@ func TestResolveBinaryPrefersDarwinBareHelper(t *testing.T) {
 
 	mgr := NewManager(ManagerConfig{
 		goos:           "darwin",
+		macOSVersion:   "14.0",
 		executablePath: func() (string, error) { return filepath.Join(macosDir, "tukad"), nil },
 		homeDir:        func() (string, error) { return t.TempDir(), nil },
 		workingDir:     func() (string, error) { return t.TempDir(), nil },
@@ -169,6 +192,7 @@ func TestResolveBinaryFallsBackToAdjacentDarwinBinary(t *testing.T) {
 
 	mgr := NewManager(ManagerConfig{
 		goos:           "darwin",
+		macOSVersion:   "14.0",
 		executablePath: func() (string, error) { return filepath.Join(dir, "tukad"), nil },
 		homeDir:        func() (string, error) { return t.TempDir(), nil },
 		workingDir:     func() (string, error) { return t.TempDir(), nil },
@@ -811,8 +835,9 @@ func TestComputerSubagentRetinaCropMapsLogicalCoordsWindowsAndMacOS(t *testing.T
 
 			var capturedShotPath string
 			mgr := NewManager(ManagerConfig{
-				goos:       tc.goos,
-				ControlBin: fakeBin,
+				goos:         tc.goos,
+				macOSVersion: "14.0",
+				ControlBin:   fakeBin,
 				runCLICommandFn: func(_ context.Context, _ string, args []string) (cliExecResult, error) {
 					if len(args) > 0 && args[0] == "screenshot" {
 						for i := 0; i < len(args)-1; i++ {
