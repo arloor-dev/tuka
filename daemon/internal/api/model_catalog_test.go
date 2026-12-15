@@ -425,3 +425,108 @@ func TestDiscoverModelsRejectsDraftEndpointWithoutDraftCredential(t *testing.T) 
 		}
 	}
 }
+
+type goGatewayTransport http.HandlerFunc
+
+func (f goGatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	f(w, req)
+	return w.Result(), nil
+}
+
+func TestOpenCodeGoCatalogAndLocalUsage(t *testing.T) {
+	t.Setenv("OPENCODE_API_KEY", "")
+	t.Setenv("OPENCODE_MODEL", "")
+	srv, local, _, _ := newTestPhase1Server(t, false)
+	remote := strings.Repeat("b", 64)
+	srv.SetRemoteRuntime(remote, nil)
+	const usagePath = "/api/chat/settings/opencode-go/usage"
+	const fixture = "go-private-fixture"
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	var usageCalls, catalogCalls atomic.Int32
+	http.DefaultTransport = goGatewayTransport(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "opencode.ai" || r.URL.Scheme != "https" || r.Method != "GET" || r.Header.Get("Authorization") != "Bearer "+fixture || r.UserAgent() != "Tuka/tukad" {
+			t.Error("wrong OpenCode Go request")
+		}
+		switch r.URL.Path {
+		case "/inference/go/v1/usage":
+			switch usageCalls.Add(1) {
+			case 1:
+				fmt.Fprint(w, `{"usage":{"rolling":{"percent":0},"weekly":{"percent":35},"monthly":{"percent":100}},"account":"go-private-fixture"}`)
+			case 2:
+				fmt.Fprint(w, `{"usage":{"rolling":{"percent":101}}}`)
+			default:
+				w.WriteHeader(401)
+				fmt.Fprint(w, fixture)
+			}
+		case "/inference/go/v1/models":
+			catalogCalls.Add(1)
+			fmt.Fprint(w, `{"data":[
+    {"id":"deepseek-v4.1-flash","name":"DeepSeek Flash","modalities":{"input":["text","image/png"]},"type":"chat","go":{"monthly_usage":{"go":100}},"capabilities":{"tools":{"supported":true},"reasoning":{"effort":["low","high","max"]}},"limit":{"context":1000000,"output":384000}},
+    {"id":"other","type":"chat","modalities":{"input":["text"]},"go":{"monthly_usage":{"go":10}},"capabilities":{"tools":{"supported":true}}},
+    {"id":"free","type":"chat","go":{"monthly_usage":null},"capabilities":{"tools":{"supported":true}}},
+    {"id":"no-tool","type":"chat","go":{"monthly_usage":{"go":10}}},
+    {"id":"decision","type":"decision","go":{"monthly_usage":{"go":10}},"capabilities":{"tools":{"supported":true}}}
+   ]}`)
+		default:
+			t.Error("unexpected endpoint")
+			w.WriteHeader(404)
+		}
+	})
+	request := func(method, path, body, token string, status int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		if token == remote {
+			srv.RemoteHandler().ServeHTTP(rec, r)
+		} else {
+			srv.ServeHTTP(rec, r)
+		}
+		if rec.Code != status || strings.Contains(rec.Body.String(), fixture) {
+			t.Fatalf("%s: status=%d want=%d or credential leaked", path, rec.Code, status)
+		}
+		return rec.Body.String()
+	}
+	request("GET", usagePath, "", local, 400)
+	if err := localsettings.SaveFile(srv.cfg.Settings.ConfigPath(), localsettings.FileConfig{OpenCodeGo: localsettings.ProviderConfig{APIKey: fixture}}); err != nil {
+		t.Fatal(err)
+	}
+	request("GET", usagePath, "", remote, 403)
+	srv.cfg.Headless = true
+	request("GET", usagePath, "", local, 403)
+	srv.cfg.Headless = false
+	if got := strings.TrimSpace(request("GET", usagePath, "", local, 200)); got != `{"monthly":100,"rolling":0,"weekly":35}` {
+		t.Fatal("unexpected usage projection")
+	}
+	request("GET", usagePath, "", local, 502)
+	request("GET", usagePath, "", local, 502)
+	profile := openairesponses.OpenCodeGoProfile()
+	backend, err := openairesponses.New(openairesponses.Config{Profile: &profile, APIKey: func(context.Context) (string, error) { return fixture, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.cfg.OpenAIOAuthActive = true
+	srv.cfg.Runtimes = map[string]ModelRuntime{"opencode-go": {MainLLM: &adkbridge.Bridge{Backend: backend, DefaultModel: openairesponses.OpenCodeGoModel}, CatalogProfile: func() CatalogProfile { return NewCatalogProfile("opencode-go", fixture, "", "", "", "") }}}
+	got := request("POST", "/api/chat/settings/models", `{"provider":"opencode-go"}`, local, 200)
+	var catalog modelCatalog
+	if json.Unmarshal([]byte(got), &catalog) != nil || catalog.Source != "opencode-go" || len(catalog.Models) != 2 || catalog.Models[0].ID != openairesponses.OpenCodeGoModel || catalog.Models[0].Limits.Context != 1000000 || catalog.Models[0].Limits.Output != 384000 || !slices.Equal(catalog.Models[0].Levels, []model.ThinkingLevel{"low", "high", "max"}) {
+		t.Fatal("unexpected Go catalog")
+	}
+	if catalog.Models[0].SupportsImages == nil || !*catalog.Models[0].SupportsImages || catalog.Models[1].SupportsImages == nil || *catalog.Models[1].SupportsImages {
+		t.Fatal("incorrect image capabilities")
+	}
+	request("GET", "/api/chat/model-catalog?provider=opencode-go", "", remote, 200)
+	request("PUT", "/api/chat/settings/model-choice", `{"provider":"opencode-go","model":"deepseek-v4.1-flash","thinkingLevel":"medium"}`, remote, 400)
+	selected := request("PUT", "/api/chat/settings/model-choice", `{"provider":"opencode-go","model":"other","thinkingLevel":"auto"}`, remote, 200)
+	if got := request("GET", "/api/chat/models", "", remote, 200); !strings.Contains(got, `"supportsImages":false`) {
+		t.Fatal("text-only model advertised image support")
+	}
+	if got := request("POST", "/api/chat/run_sse", `{"model":"opencode-go","message":"test","images":[{"name":"image.png"}]}`, local, 400); !strings.Contains(got, "unsupported_capability") {
+		t.Fatal("text-only model did not reject the image before upload")
+	}
+	if !strings.Contains(selected, `"catalogProvider":"opencode-go"`) || !strings.Contains(selected, `"thinkingLevels":[]`) || catalogCalls.Load() != 1 || usageCalls.Load() != 3 {
+		t.Fatalf("switch/cache mismatch: catalogs=%d usage=%d", catalogCalls.Load(), usageCalls.Load())
+	}
+}

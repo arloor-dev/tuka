@@ -36,6 +36,8 @@ async function makeSessionCookie(userId: string): Promise<string> {
 function makeLoaderArgs(request: Request, splat: string): LoaderFunctionArgs {
   return {
     request,
+    url: new URL(request.url),
+    pattern: "/api/agent/tuka/*",
     params: { "*": splat },
     context: {},
   };
@@ -44,6 +46,8 @@ function makeLoaderArgs(request: Request, splat: string): LoaderFunctionArgs {
 function makeActionArgs(request: Request, splat: string): ActionFunctionArgs {
   return {
     request,
+    url: new URL(request.url),
+    pattern: "/api/agent/tuka/*",
     params: { "*": splat },
     context: {},
   };
@@ -84,6 +88,12 @@ describe("tuka-proxy user identity forwarding", () => {
     assert.equal(calls[0].headers.get("Authorization"), "Bearer cloud-secret-token");
     assert.equal(calls[0].headers.get("X-Tuke-User-ID"), "alice@example.com");
 
+    const catalog = new Request("https://tuke.arloor.com/api/agent/tuka/model-catalog?provider=opencode-go&_tuka_target=default-cloud-tuka", {
+      headers: { Cookie: cookie },
+    });
+    assert.equal((await loader(makeLoaderArgs(catalog, "model-catalog"))).status, 200);
+    assert.equal(calls[1].url, "http://cloud-tuka.internal:18789/api/chat/model-catalog?provider=opencode-go");
+
     const postReq = new Request("https://tuke.arloor.com/api/agent/tuka/run_sse", {
       method: "POST",
       headers: {
@@ -95,10 +105,10 @@ describe("tuka-proxy user identity forwarding", () => {
     });
     const postResp = await action(makeActionArgs(postReq, "run_sse"));
     assert.equal(postResp.status, 200);
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1].url, "http://cloud-tuka.internal:18789/api/chat/run_sse");
-    assert.equal(calls[1].headers.get("Authorization"), "Bearer cloud-secret-token");
-    assert.equal(calls[1].headers.get("X-Tuke-User-ID"), "alice@example.com");
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2].url, "http://cloud-tuka.internal:18789/api/chat/run_sse");
+    assert.equal(calls[2].headers.get("Authorization"), "Bearer cloud-secret-token");
+    assert.equal(calls[2].headers.get("X-Tuke-User-ID"), "alice@example.com");
   });
 
   it("does not forward X-Tuke-User-ID when proxying a custom Tuka target", async () => {

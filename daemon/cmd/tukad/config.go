@@ -114,6 +114,23 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 		gmBaseURL, gmProject, gmLocation, gmCredsFile = "", "", "", ""
 	}
 
+	configureSearch := func(cfg *harness.ModelConfig, mode string, priority []string) {
+		if localsettings.NormalizeDeepSeekWebSearchMode(mode) == localsettings.DeepSeekWebSearchModeNative {
+			cfg.DeepSeekNativeSearch = true
+			return
+		}
+		available := map[string]bool{
+			harness.ProviderGrok:   grKey != "",
+			harness.ProviderOpenAI: oaOAuthEnabled || oaKey != "",
+			harness.ProviderGemini: gmEnabled,
+		}
+		for _, candidate := range localsettings.NormalizeDeepSeekWebSearchPriority(priority) {
+			if available[candidate] {
+				cfg.WebSearchModel = candidate
+				return
+			}
+		}
+	}
 	var models []harness.ModelConfig
 	if dsKey != "" {
 		maxInput := fileCfg.DeepSeek.MaxInputTokens
@@ -135,13 +152,13 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			EnableLocalCompaction: true,
 			Thinking:              tukemodel.ThinkingRequest{Level: fileCfg.DeepSeek.MainThinking(), PreserveItems: true},
 		}
-		dsSearchMode := localsettings.NormalizeDeepSeekWebSearchMode(fileCfg.DeepSeek.WebSearchMode)
+		dsSearchMode := fileCfg.DeepSeek.WebSearchMode
 		if rawMode := strings.TrimSpace(getenv("DEEPSEEK_WEB_SEARCH_MODE")); rawMode != "" {
 			if validated, modeErr := localsettings.ValidateDeepSeekWebSearchMode(rawMode); modeErr == nil {
 				dsSearchMode = validated
 			}
 		}
-		dsSearchPriority := localsettings.NormalizeDeepSeekWebSearchPriority(fileCfg.DeepSeek.WebSearchPriority)
+		dsSearchPriority := fileCfg.DeepSeek.WebSearchPriority
 		if rawPriority := strings.TrimSpace(getenv("DEEPSEEK_WEB_SEARCH_PRIORITY")); rawPriority != "" {
 			var parts []string
 			for _, item := range strings.Split(rawPriority, ",") {
@@ -150,32 +167,10 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 				}
 			}
 			if len(parts) > 0 {
-				dsSearchPriority = localsettings.NormalizeDeepSeekWebSearchPriority(parts)
+				dsSearchPriority = parts
 			}
 		}
-		if dsSearchMode == localsettings.DeepSeekWebSearchModeNative {
-			dsCfg.DeepSeekNativeSearch = true
-		} else {
-			for _, candidate := range dsSearchPriority {
-				switch candidate {
-				case harness.ProviderGrok:
-					if grKey != "" {
-						dsCfg.WebSearchModel = harness.ProviderGrok
-					}
-				case harness.ProviderGemini:
-					if gmEnabled {
-						dsCfg.WebSearchModel = harness.ProviderGemini
-					}
-				case harness.ProviderOpenAI:
-					if oaOAuthEnabled || oaKey != "" {
-						dsCfg.WebSearchModel = harness.ProviderOpenAI
-					}
-				}
-				if dsCfg.WebSearchModel != "" {
-					break
-				}
-			}
-		}
+		configureSearch(&dsCfg, dsSearchMode, dsSearchPriority)
 		models = append(models, dsCfg)
 	}
 	if oaOAuthEnabled || oaKey != "" {
@@ -265,6 +260,31 @@ func loadConfig(opts launchOptions, getenv func(string) string, logger *slog.Log
 			Thinking:              tukemodel.ThinkingRequest{Level: gmConfig.MainThinking(), PreserveItems: true, Summary: true},
 			WebSearchModel:        harness.ProviderGemini,
 		})
+	}
+
+	oc := fileCfg.OpenCodeGo
+	if key := firstNonEmpty(getenv("OPENCODE_API_KEY"), oc.APIKey); key != "" {
+		maxInput := oc.MaxInputTokens
+		if maxInput <= 0 {
+			maxInput = openairesponses.DefaultMaxContextTokens
+		}
+		cfg := harness.ModelConfig{
+			ID:                    harness.ProviderOpenCodeGo,
+			Provider:              harness.ProviderOpenCodeGo,
+			Model:                 firstNonEmpty(getenv("OPENCODE_MODEL"), oc.Model, openairesponses.OpenCodeGoModel),
+			APIKey:                key,
+			BaseURL:               openairesponses.OpenCodeGoBaseURL,
+			MaxOutputTokens:       positiveOrDefault32(oc.MaxOutputTokens, agentapp.DefaultMaxOutputTokens),
+			MaxInputTokens:        maxInput,
+			InputLimitOverride:    oc.MaxInputTokens,
+			TriggerRatio:          triggerRatio,
+			CompactionMode:        compactionMode,
+			EventRetentionSize:    retentionOverride,
+			EnableLocalCompaction: true,
+			Thinking:              tukemodel.ThinkingRequest{Level: oc.MainThinking(), PreserveItems: true},
+		}
+		configureSearch(&cfg, oc.WebSearchMode, oc.WebSearchPriority)
+		models = append(models, cfg)
 	}
 
 	// Persisted config.json defaultModel takes precedence over TUKA_DEFAULT_MODEL,

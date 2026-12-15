@@ -178,8 +178,13 @@ data class AgentUiState(
 
     val queuedMessageCount: Int get() = queuedMessages.size
 
-    fun supportsImages(model: String): Boolean =
-        modelInfos.firstOrNull { it.name == model }?.supportsImages ?: agentModelSupportsImages(model)
+    fun supportsImages(model: String): Boolean {
+        if (model == selectedModel && modelCatalog?.source == model) {
+            val id = effectiveChatModel?.id
+            modelCatalog.models.firstOrNull { it.id == id }?.supportsImages?.let { return it }
+        }
+        return modelInfos.firstOrNull { it.name == model }?.supportsImages ?: agentModelSupportsImages(model)
+    }
 
     fun supportsFiles(model: String): Boolean =
         modelInfos.firstOrNull { it.name == model }?.supportsFiles ?: agentModelSupportsFiles(model)

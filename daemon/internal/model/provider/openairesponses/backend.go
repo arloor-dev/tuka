@@ -37,6 +37,10 @@ import (
 const (
 	DefaultBaseURL          = "https://api.openai.com/v1"
 	DefaultModel            = "gpt-5.6-terra"
+	OpenCodeGoEndpoint      = "https://opencode.ai/inference/go"
+	OpenCodeGoBaseURL       = OpenCodeGoEndpoint + "/openai/v1"
+	OpenCodeUserAgent       = "Tuka/tukad"
+	OpenCodeGoModel         = "deepseek-v4.1-flash"
 	DeepSeekFlashModel      = "deepseek-flash"
 	DefaultMaxContextTokens = 270_000
 
@@ -133,6 +137,17 @@ func OpenAIOAuthProfile() ProviderProfile {
 	return p
 }
 
+// OpenCodeGoProfile uses the gateway's stateless Responses translation. Search
+// is a client function, never a hosted tool on this connection.
+func OpenCodeGoProfile() ProviderProfile {
+	return ProviderProfile{
+		ID: "opencode-go", DisplayName: "OpenCode Go", ThinkingProvider: "openai",
+		ThinkingReplay: "plain_text_items", StrictToolSchema: tukemodel.Conditional,
+		ExposeReasoningText: true, OmitReasoningStatusReplay: true,
+		SupportsStore: true, ForceStoreFalse: true, SupportsJSONObjectFormat: true,
+	}
+}
+
 // DeepSeekProfile configures the shared transport for DeepSeek's native
 // Responses endpoint. DeepSeek is stateless and expects reasoning and hosted
 // web-search output items to be replayed verbatim by the client.
@@ -197,6 +212,13 @@ func New(cfg Config) (*Backend, error) {
 	}
 	if cfg.APIKey == nil {
 		return nil, contracts.E(contracts.ErrInvalidArgument, profile.DisplayName+" API key resolver is required", nil)
+	}
+	if profile.ID == "opencode-go" {
+		cfg.BaseURL = OpenCodeGoBaseURL
+		if strings.TrimSpace(cfg.Model) == "" {
+			cfg.Model = OpenCodeGoModel
+		}
+		profile.ThinkingLevels = InferredLevels(profile.ID, strings.TrimSpace(cfg.Model))
 	}
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		cfg.BaseURL = DefaultBaseURL
@@ -370,6 +392,10 @@ func (b *Backend) Stream(ctx context.Context, req tukemodel.Request) (tukemodel.
 			httpRequest.Header.Set("session_id", req.PromptCacheKey)
 		}
 		copyHeaders(httpRequest.Header, b.cfg.ExtraHeader)
+		if b.profile.ID == "opencode-go" {
+			httpRequest.Header.Set("User-Agent", OpenCodeUserAgent)
+			httpRequest.Header.Set("x-opencode-session", req.PromptCacheKey)
+		}
 
 		response, err := b.cfg.HTTPClient.Do(httpRequest)
 		if err != nil {

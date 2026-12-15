@@ -43,6 +43,7 @@ func TestIsSensitiveKey(t *testing.T) {
 		"tuka_data_dir",
 		"DEEPSEEK_API_KEY",
 		"openai_api_key",
+		"OPENCODE_API_KEY",
 		"GROK_API_KEY",
 		"GEMINI_API_KEY",
 		"VERTEX_API_KEY",

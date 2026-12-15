@@ -1,7 +1,10 @@
 package com.anonymous.stocknative.nativeapp.feature.agent
 
+import com.anonymous.stocknative.nativeapp.core.agent.AgentChatModel
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentModelInfo
+import com.anonymous.stocknative.nativeapp.core.agent.AgentModelOption
+import com.anonymous.stocknative.nativeapp.core.agent.AgentProviderCatalogResponse
 import com.anonymous.stocknative.nativeapp.core.agent.DEFAULT_PROJECT_NAME
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,6 +12,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentModelUiStateTest {
+    @Test
+    fun openCodeImagesFollowTheSessionModel() {
+        val state = AgentUiState(
+            selectedModel = "opencode-go",
+            defaultChatModels = mapOf("opencode-go" to AgentChatModel("flash", "high")),
+            modelCatalog = AgentProviderCatalogResponse(
+                source = "opencode-go",
+                models = listOf(
+                    AgentModelOption("flash", supportsImages = true),
+                    AgentModelOption("text", supportsImages = false),
+                ),
+            ),
+        )
+        assertTrue(state.supportsImages("opencode-go"))
+        assertFalse(state.copy(sessionChatModel = AgentChatModel("text", "auto")).supportsImages("opencode-go"))
+    }
+
     @Test
     fun attachmentMenuUsesCatalogBeforeProviderDefaults() {
         val state = AgentUiState(modelInfos = listOf(

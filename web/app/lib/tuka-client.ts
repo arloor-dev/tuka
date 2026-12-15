@@ -20,6 +20,7 @@ export interface TukaModelInfo {
 
 export interface TukaModelOption {
   id: string;
+  supportsImages?: boolean;
   name?: string;
   aliases?: string[];
   thinkingLevels?: string[];

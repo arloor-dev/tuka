@@ -2,10 +2,15 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/arloor/tuka/daemon/internal/agentapp"
@@ -78,5 +83,105 @@ func TestBootstrapDeepSeekNativeSearchUsesStandaloneToolNotHostedTool(t *testing
 	}
 	if len(configs[1].Tools) != 1 {
 		t.Fatalf("DeepSeek native search tool leaked to Grok: %+v", configs[1].Tools)
+	}
+}
+
+func TestOpenCodeGoSearchRoundTrip(t *testing.T) {
+	for _, nativeKey := range []bool{true, false} {
+		t.Run(fmt.Sprintf("deepseek_configured=%t", nativeKey), func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			t.Setenv("USERPROFILE", root)
+			token := strings.Repeat("k", 64)
+			models := []ModelConfig{{Provider: ProviderOpenCodeGo, APIKey: "go-fixture", BaseURL: "https://ignored.invalid", DeepSeekNativeSearch: true, Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingHigh}}}
+			if nativeKey {
+				models = append(models, ModelConfig{Provider: ProviderDeepSeek, APIKey: "ds-fixture", BaseURL: "https://search.test/custom", WebSearchModel: ProviderGrok})
+			}
+			var calls, searches atomic.Int32
+			var session atomic.Value
+			transport := idleModelTransport(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.String() == "https://search.test/custom/v1/tools/search" {
+					searches.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					if !nativeKey || r.Header.Get("Authorization") != "Bearer ds-fixture" || r.Header.Get("x-opencode-session") != "" {
+						t.Error("wrong search credentials or routing header")
+					}
+					fmt.Fprint(w, `{"results":[{"title":"fixture-result","url":"https://example.com","snippet":"ok"}]}`)
+					return
+				}
+				if r.URL.Host != "opencode.ai" || r.Header.Get("Authorization") != "Bearer go-fixture" || r.UserAgent() != "Tuka/tukad" {
+					t.Error("wrong gateway or credentials")
+				}
+				if r.URL.Path == "/inference/go/v1/models" {
+					fmt.Fprint(w, `{"data":[{"id":"deepseek-v4.1-flash","type":"chat","go":{"monthly_usage":{"go":100}},"capabilities":{"tools":{"supported":true}},"limit":{"context":1000000}}]}`)
+					return
+				}
+				var req struct {
+					Model     string
+					Tools     []struct{ Type, Name string }
+					Input     json.RawMessage
+					Store     *bool
+					Reasoning struct{ Effort string }
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					w.WriteHeader(400)
+					return
+				}
+				key := r.Header.Get("x-opencode-session")
+				if key == "" || r.Header.Get("session_id") != "" || r.URL.Path != "/inference/go/openai/v1/responses" || req.Model != "deepseek-v4.1-flash" || req.Store == nil || *req.Store {
+					t.Error("invalid Go Responses request")
+				}
+				output := `[{"type":"message","id":"msg-test","role":"assistant","status":"completed","content":[{"type":"output_text","text":"search-finished"}]}]`
+				if len(req.Tools) > 0 {
+					n := calls.Add(1)
+					found := false
+					for _, tool := range req.Tools {
+						if tool.Type != "function" {
+							t.Error("unexpected hosted tool")
+						}
+						if tool.Name == "web_search" {
+							found = true
+						}
+					}
+					if !found || req.Reasoning.Effort != "high" {
+						t.Error("missing search function or incorrect reasoning")
+					}
+					if n == 1 {
+						session.Store(key)
+						output = `[{"type":"function_call","call_id":"call_fixture","name":"web_search","arguments":"{\"query\":\"test\"}"}]`
+					} else {
+						if session.Load() != key {
+							t.Error("session routing changed during tool replay")
+						}
+						if nativeKey && !strings.Contains(string(req.Input), "fixture-result") {
+							t.Error("missing native search result")
+						}
+						if !nativeKey && !strings.Contains(string(req.Input), "联网搜索未配置") {
+							t.Error("missing configuration error")
+						}
+					}
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				if !strings.Contains(output, "function_call") {
+					fmt.Fprint(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-test\",\"delta\":\"search-finished\"}\n\n")
+				}
+				fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-test\",\"model\":%q,\"status\":\"completed\",\"output\":%s}}\n\n", req.Model, output)
+			})
+			app, err := Bootstrap(t.Context(), Config{AppName: "opencode-test", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), DataDir: filepath.Join(root, "data"), ConfigPath: filepath.Join(root, "data", "config.json"),
+				Isolation:  IsolationConfig{DatabasePath: filepath.Join(root, "data", "test.db"), WorkspaceDir: filepath.Join(root, "workspace")},
+				HTTPClient: &http.Client{Transport: transport}, HTTP: HTTPConfig{InternalAPIKey: token, DefaultUserID: "local", DefaultModel: ProviderOpenCodeGo}, Models: models})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.Close(context.Background())
+			r := httptest.NewRequest(http.MethodPost, "/api/chat/run_sse", strings.NewReader(`{"message":"test search","model":"opencode-go"}`))
+			r.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			app.Handler.ServeHTTP(rec, r)
+			if rec.Code != 200 || calls.Load() != 2 || (nativeKey && searches.Load() != 1) || (!nativeKey && searches.Load() != 0) || !strings.Contains(rec.Body.String(), "search-finished") {
+				t.Fatalf("status=%d, model calls=%d, searches=%d, has error=%t", rec.Code, calls.Load(), searches.Load(), strings.Contains(rec.Body.String(), "event: error"))
+			}
+		})
 	}
 }

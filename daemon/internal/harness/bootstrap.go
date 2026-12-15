@@ -474,26 +474,27 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 				providerTools = append(providerTools, candidate)
 			}
 		}
+		// A borrowed search service must use its own endpoint and credentials,
+		// never the calling model's (in particular, not the OpenCode Go key).
+		var searchTool tool.Tool
+		var searchErr error
 		if stack.DeepSeekNativeSearch {
-			searchTool, searchErr := webtools.NewDeepSeekSearchTool(webtools.DeepSeekSearchConfig{
-				HTTPClient: modelClient,
-				BaseURL:    stack.BaseURL,
-				APIKey:     stack.APIKey,
-			})
-			if searchErr != nil {
-				return app, searchErr
+			if ds, ok := modelStacks[ProviderDeepSeek]; ok {
+				searchTool, searchErr = webtools.NewDeepSeekSearchTool(webtools.DeepSeekSearchConfig{
+					HTTPClient: modelClient, BaseURL: ds.BaseURL, APIKey: ds.APIKey,
+				})
 			}
+		} else if searchStack, ok := modelStacks[stack.WebSearchModel]; stack.WebSearchModel != "" && ok {
+			searchTool, searchErr = webtools.NewModelSearchTool(searchStack.SearchLLM)
+		}
+		if searchErr == nil && searchTool == nil && provider == ProviderOpenCodeGo {
+			searchTool, searchErr = webtools.NewUnavailableSearchTool()
+		}
+		if searchErr != nil {
+			return app, searchErr
+		}
+		if searchTool != nil {
 			providerTools = append(providerTools, searchTool)
-			logger.Info("DeepSeek native web_search ready", "provider", provider)
-		} else if stack.WebSearchModel != "" {
-			if searchStack, ok := modelStacks[stack.WebSearchModel]; ok {
-				searchTool, searchErr := webtools.NewModelSearchTool(searchStack.SearchLLM)
-				if searchErr != nil {
-					return app, searchErr
-				}
-				providerTools = append(providerTools, searchTool)
-				logger.Info("model-backed web_search ready", "provider", provider, "search_model", searchStack.ModelName)
-			}
 		}
 		var inspectTool tool.Tool
 		var images *subagentvision.ImageBroker

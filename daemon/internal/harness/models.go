@@ -67,7 +67,13 @@ func buildModelStack(
 	hardInputTokens := modelCfg.MaxInputTokens
 
 	switch modelCfg.Provider {
-	case ProviderOpenAI:
+	case ProviderOpenAI, ProviderOpenCodeGo:
+		if modelCfg.Provider == ProviderOpenCodeGo {
+			modelCfg.BaseURL = openairesponses.OpenCodeGoBaseURL
+			if modelName == "" {
+				modelName = openairesponses.OpenCodeGoModel
+			}
+		}
 		apiKeyFn := modelCfg.APIKeyResolver
 		if apiKeyFn == nil {
 			staticKey := modelCfg.APIKey
@@ -83,20 +89,23 @@ func buildModelStack(
 			MediaReader:                  modelCfg.MediaReader,
 			EnablePromptCacheDiagnostics: modelCfg.PromptCacheDiagnostics,
 		}
-		if modelCfg.OpenAIOAuth {
+		if modelCfg.Provider == ProviderOpenCodeGo {
+			profile := openairesponses.OpenCodeGoProfile()
+			openAICfg.Profile = &profile
+		} else if modelCfg.OpenAIOAuth {
 			profile := openairesponses.OpenAIOAuthProfile()
 			openAICfg.Profile = &profile
 		}
 		value, err := openairesponses.New(openAICfg)
 		if err != nil {
-			return configuredModelStack{}, fmt.Errorf("configure OpenAI Responses backend: %w", err)
+			return configuredModelStack{}, fmt.Errorf("configure %s Responses backend: %w", modelCfg.Provider, err)
 		}
 		backend = value
 		serverAddress = modelCfg.BaseURL
 		if serverAddress == "" {
 			serverAddress = openairesponses.DefaultBaseURL
 		}
-		logger.Info("OpenAI Responses backend ready", "configured_model", modelName, "context_budget_tokens", hardInputTokens)
+		logger.Info("Responses backend ready", "provider", modelCfg.Provider, "configured_model", modelName, "context_budget_tokens", hardInputTokens)
 	case ProviderDeepSeek:
 		modelName = deepseek.DefaultModel
 		value, err := deepseek.New(deepseek.Config{
@@ -248,6 +257,12 @@ func buildModelStack(
 		ContextEstimator: &contextusage.Estimator{},
 		// Gemini validates thought signatures on function calls during tool replay.
 		Thinking: tukemodel.ThinkingRequest{Level: tukemodel.ThinkingLow, PreserveItems: providerID == ProviderGemini},
+	}
+	if providerID == ProviderOpenCodeGo {
+		// Effort support varies across gateway models. Auxiliary calls should
+		// not force low/none on models which only accept high or max.
+		auxiliaryLLM.Thinking.Level = tukemodel.ThinkingAuto
+		subagentLLM.Thinking = tukemodel.ThinkingRequest{Level: tukemodel.ThinkingAuto, PreserveItems: true}
 	}
 	mainLLM.CacheSafeForkCompaction = contextcompact.NormalizeMode(modelCfg.CompactionMode) == contextcompact.ModeCacheSafeFork
 	subagentLLM.CacheSafeForkCompaction = mainLLM.CacheSafeForkCompaction

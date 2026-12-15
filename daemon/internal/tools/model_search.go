@@ -45,6 +45,14 @@ type modelSearch struct {
 	slots chan struct{}
 }
 
+// Keep the same function declaration even when the selected search backend
+// is not configured. Never silently send the query to another provider.
+func NewUnavailableSearchTool() (adktool.Tool, error) {
+	return functiontool.New(functiontool.Config{Name: webSearchToolName, Description: webSearchToolDescription}, func(ctx agent.Context, input ModelSearchInput) (ModelSearchOutput, error) {
+		return ModelSearchOutput{}, toolError(ErrorUnavailable, webSearchToolName, "联网搜索未配置，请在设置中填写 DeepSeek API Key 或选择已配置模型的内置搜索", nil)
+	})
+}
+
 func NewModelSearchTool(model adkmodel.LLM) (adktool.Tool, error) {
 	if model == nil {
 		return nil, toolError(ErrorInvalidArgument, "web_search", "search model is required", nil)

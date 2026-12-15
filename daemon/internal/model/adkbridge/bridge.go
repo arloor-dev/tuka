@@ -6,6 +6,7 @@ package adkbridge
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -369,6 +370,11 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		}
 		canonical.RequestTimeout = b.RequestTimeout
 		canonical.PromptCacheKey = promptCacheKey(ctx, canonical.Model)
+		// Standalone calls (e.g. title generation) have no ADK session. Allocate
+		// one isolated routing key per call, before the retry loop.
+		if canonical.PromptCacheKey == "" && b.Backend.ID() == "opencode-go" {
+			canonical.PromptCacheKey = "tuka-" + rand.Text()
+		}
 		callStart := time.Now()
 		trackCacheGuard := b.Role != "summary"
 		var cacheCheck cacheGuardCheck

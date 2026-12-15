@@ -771,6 +771,22 @@ impl ApiClient {
         Ok(Self::check_json::<Wrap>(resp, None).await?.settings)
     }
 
+    pub async fn opencode_usage(&self) -> Result<[u8; 3]> {
+        #[derive(Deserialize)]
+        struct Usage {
+            rolling: u8,
+            weekly: u8,
+            monthly: u8,
+        }
+        let resp = self
+            .request(Method::GET, "/api/chat/settings/opencode-go/usage")
+            .timeout(SESSION_RPC_TIMEOUT)
+            .send()
+            .await?;
+        let usage: Usage = Self::check_json(resp, None).await?;
+        Ok([usage.rolling, usage.weekly, usage.monthly])
+    }
+
     pub async fn discover_models(
         &self,
         provider: &str,

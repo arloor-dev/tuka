@@ -358,7 +358,16 @@ export default function AgentPage() {
     null
   );
 
-  const checkModelSupportsImages = useCallback((model: AgentModel): boolean => {
+  const checkModelSupportsImages = useCallback((
+    model: AgentModel,
+    choice = sessionChatModelRef.current,
+  ): boolean => {
+    const catalog = modelCatalogRef.current;
+    if (catalog?.source === model) {
+      const id = choice?.id || defaultChatModelsRef.current[model]?.id;
+      const images = catalog.models.find((option) => option.id === id)?.supportsImages;
+      if (typeof images === "boolean") return images;
+    }
     const info = modelInfosRef.current.find((item) => item.name === model);
     return info ? info.supportsImages : modelSupportsImages(model);
   }, []);
@@ -614,7 +623,7 @@ export default function AgentPage() {
       setSelectedModel(model);
       setSessionChatModel(null);
       setChatModelResetPending(false);
-      if (!checkModelSupportsImages(model)) {
+      if (!checkModelSupportsImages(model, null)) {
         setPendingImages([]);
         setPendingFiles([]);
         setImageError(null);
@@ -855,6 +864,7 @@ export default function AgentPage() {
                 id,
                 name: typeof rec.name === "string" ? rec.name : undefined,
                 aliases,
+                supportsImages: typeof rec.supportsImages === "boolean" ? rec.supportsImages : undefined,
                 thinkingLevels: levels,
                 defaultThinking:
                   typeof rec.defaultThinking === "string"
@@ -3571,7 +3581,7 @@ export default function AgentPage() {
       }
       if (
         (images.length > 0 || files.length > 0) &&
-        !checkModelSupportsImages(model)
+        !checkModelSupportsImages(model, chatModel ?? null)
       ) {
         updateConversationView(initialKey, (current) => ({
           ...current,

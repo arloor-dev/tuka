@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,13 +30,14 @@ import (
 )
 
 type catalogOption struct {
-	Aliases  []string              `json:"aliases,omitempty"`
-	ID       string                `json:"id"`
-	Name     string                `json:"name,omitempty"`
-	Levels   []model.ThinkingLevel `json:"thinkingLevels,omitempty"`
-	Default  model.ThinkingLevel   `json:"defaultThinking"`
-	Inferred bool                  `json:"inferred"`
-	Limits   model.TokenLimits     `json:"tokenLimits,omitzero"`
+	SupportsImages *bool                 `json:"supportsImages,omitempty"`
+	Aliases        []string              `json:"aliases,omitempty"`
+	ID             string                `json:"id"`
+	Name           string                `json:"name,omitempty"`
+	Levels         []model.ThinkingLevel `json:"thinkingLevels,omitempty"`
+	Default        model.ThinkingLevel   `json:"defaultThinking"`
+	Inferred       bool                  `json:"inferred"`
+	Limits         model.TokenLimits     `json:"tokenLimits,omitzero"`
 }
 
 type modelCatalog struct {
@@ -72,6 +74,8 @@ func NewCatalogProfile(source, credential, baseURL, project, location, credentia
 	switch source {
 	case "openai", "openaiOAuth":
 		baseURL = cmp.Or(baseURL, openairesponses.DefaultBaseURL)
+	case "opencode-go":
+		baseURL = openairesponses.OpenCodeGoBaseURL
 	case "grok":
 		baseURL = cmp.Or(baseURL, grok.DefaultBaseURL)
 	case "googleAiStudio":
@@ -185,7 +189,11 @@ func (e cachedCatalog) refreshAfter() int64 {
 func projectCatalog(source, defaultID string, models []model.ModelDescriptor) modelCatalog {
 	options := make([]catalogOption, 0, len(models))
 	for _, m := range models {
-		options = append(options, catalogOption{ID: m.ID, Aliases: m.Aliases, Name: m.DisplayName, Levels: m.Capabilities.ThinkingLevels, Default: cmp.Or(m.DefaultThinking, model.ThinkingHigh), Inferred: m.InferredLevels, Limits: m.TokenLimits})
+		options = append(options, catalogOption{
+			ID: m.ID, Aliases: m.Aliases, Name: m.DisplayName, Levels: m.Capabilities.ThinkingLevels,
+			Default: cmp.Or(m.DefaultThinking, model.ThinkingHigh), Inferred: m.InferredLevels,
+			Limits: m.TokenLimits, SupportsImages: m.SupportsImages,
+		})
 	}
 	return modelCatalog{Models: options, Source: source, Default: defaultID, RefreshAfter: int64(catalogTTL / time.Second)}
 }
@@ -269,6 +277,29 @@ func (p CatalogProfile) fallback(id string, l model.TokenLimits) model.TokenLimi
 		}
 	}
 	return l
+}
+
+// Keep the provider list offline. For an image turn, resolve the actual model
+// against the same directory used to compute its input budget.
+func (c *ModelCatalogs) openCodeImages(ctx context.Context, runtime ModelRuntime, id string, refresh bool) bool {
+	var catalog modelCatalog
+	if refresh {
+		catalog = c.runtimeCatalog(ctx, runtime)
+	} else if runtime.CatalogProfile != nil {
+		profile := runtime.CatalogProfile()
+		c.mu.Lock()
+		entry, ok := c.loadLocked(profile.source, profile)
+		c.mu.Unlock()
+		if ok {
+			catalog = entry.Catalog
+		}
+	}
+	for _, option := range catalog.Models {
+		if option.ID == id && option.SupportsImages != nil {
+			return *option.SupportsImages
+		}
+	}
+	return id == openairesponses.OpenCodeGoModel
 }
 
 func (catalog modelCatalog) tokenLimits(modelID string) model.TokenLimits {
@@ -557,6 +588,15 @@ func (s *Server) discoverModels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		backend, err = deepseek.New(deepseek.Config{BaseURL: baseURL, HTTPClient: client, APIKey: resolve})
+	case "opencode-go":
+		key = cmp.Or(key, env("OPENCODE_API_KEY"), cfg.OpenCodeGo.APIKey)
+		if key == "" {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "请先填写 OpenCode Go API Key")
+			return
+		}
+		defaultID = cmp.Or(env("OPENCODE_MODEL"), openairesponses.OpenCodeGoModel)
+		profile := openairesponses.OpenCodeGoProfile()
+		backend, err = openairesponses.New(openairesponses.Config{Profile: &profile, HTTPClient: client, APIKey: resolve})
 	case "grok":
 		key = cmp.Or(key, env("GROK_API_KEY"), cfg.Grok.APIKey)
 		defaultID = cmp.Or(env("GROK_MODEL"), grok.DefaultModel)
@@ -708,6 +748,15 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 	var grokBaseURL string
 	var defaultID string
 	switch source {
+	case "opencode-go":
+		key = cmp.Or(env("OPENCODE_API_KEY"), cfg.OpenCodeGo.APIKey)
+		if key == "" {
+			writeError(w, http.StatusBadRequest, "invalid_argument", "请先填写 OpenCode Go API Key")
+			return
+		}
+		defaultID = cmp.Or(env("OPENCODE_MODEL"), openairesponses.OpenCodeGoModel)
+		profile := openairesponses.OpenCodeGoProfile()
+		backend, err = openairesponses.New(openairesponses.Config{Profile: &profile, HTTPClient: client, APIKey: resolve})
 	case "grok":
 		key = cmp.Or(env("GROK_API_KEY"), cfg.Grok.APIKey)
 		defaultID = cmp.Or(env("GROK_MODEL"), grok.DefaultModel)
@@ -799,4 +848,58 @@ func (s *Server) configuredModelCatalog(w http.ResponseWriter, r *http.Request) 
 		catalogs.mu.Unlock()
 	}
 	writeJSON(w, http.StatusOK, catalog.forPicker(profile))
+}
+
+// openCodeUsage is deliberately local-only and independent of catalog caching.
+// Forward only the three percentages, never arbitrary upstream response data.
+func (s *Server) openCodeUsage(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.userID(w, r); !ok {
+		return
+	}
+	if s.cfg.Headless || AuthScopeFromContext(r.Context()) != ScopeLocalAdmin || s.cfg.Settings == nil {
+		writeError(w, http.StatusForbidden, "forbidden", "仅允许在本机桌面端查询套餐用量")
+		return
+	}
+	cfg, err := s.cfg.Settings.Load(r.Context())
+	if err != nil {
+		s.internalError(w, "load local settings", err)
+		return
+	}
+	key := cmp.Or(strings.TrimSpace(os.Getenv("OPENCODE_API_KEY")), strings.TrimSpace(cfg.OpenCodeGo.APIKey))
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "invalid_argument", "请先保存 OpenCode Go API Key")
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, openairesponses.OpenCodeGoEndpoint+"/v1/usage", nil)
+	if err != nil {
+		s.internalError(w, "create usage request", err)
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("User-Agent", openairesponses.OpenCodeUserAgent)
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "unavailable", "查询 OpenCode Go 用量失败，请检查网络")
+		return
+	}
+	defer resp.Body.Close()
+	var data struct {
+		Usage map[string]struct{ Percent *int }
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&data) != nil {
+		writeError(w, http.StatusBadGateway, "unavailable", "查询 OpenCode Go 用量失败，请检查密钥与订阅")
+		return
+	}
+	meters := map[string]int{}
+	for _, name := range []string{"rolling", "weekly", "monthly"} {
+		pct := data.Usage[name].Percent
+		if pct == nil || *pct < 0 || *pct > 100 {
+			writeError(w, http.StatusBadGateway, "unavailable", "套餐用量格式无效")
+			return
+		}
+		meters[name] = *pct
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, meters)
 }

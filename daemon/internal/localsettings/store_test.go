@@ -474,3 +474,49 @@ func TestDeepSeekWebSearchSettingsPersistenceAndValidation(t *testing.T) {
 		t.Fatalf("webSearchPriority = %q, want openai,gemini,grok", got)
 	}
 }
+
+func TestOpenCodeGoSettings(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := sql.Open(sqlite.DriverName, filepath.Join(dir, "app.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := New(ctx, dir, filepath.Join(dir, "config.json"), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENCODE_MODEL", "")
+	var patch UpdateRequest
+	if err := json.Unmarshal([]byte(`{"opencode-go":{"apiKey":"oc-secret-fixture","baseUrl":"https://ignored.invalid","webSearchMode":"hosted_model","webSearchPriority":["openai"]},"defaultModel":"opencode-go"}`), &patch); err != nil {
+		t.Fatal(err)
+	}
+	if !patch.HasNonDefaultModelFields() {
+		t.Fatal("remote credential patch not detected")
+	}
+	if restart, err := store.Update(ctx, patch); err != nil || !restart {
+		t.Fatalf("restart=%v err=%v", restart, err)
+	}
+	if err := store.SetModelChoice(ctx, "opencode-go", ModelChoice{Model: "other", ThinkingLevel: "low"}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := store.Public(ctx, dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(view)
+	if err != nil || strings.Contains(string(raw), "oc-secret-fixture") || !view.OpenCodeGo.HasAPIKey || view.OpenCodeGo.BaseURL != "" {
+		t.Fatal("invalid public connection information")
+	}
+	if view.DefaultModel != "opencode-go" || view.OpenCodeGo.Model != "other" || view.OpenCodeGo.DefaultModel != "deepseek-v4.1-flash" || view.OpenCodeGo.ThinkingLevel != "low" || view.OpenAI.Model != "" {
+		t.Fatal("model selection was not isolated")
+	}
+	if view.DeepSeek.WebSearchMode != "deepseek_native" || view.OpenCodeGo.WebSearchMode != "hosted_model" || strings.Join(view.OpenCodeGo.WebSearchPriority, ",") != "openai,grok,gemini" {
+		t.Fatal("search preferences were not isolated")
+	}
+	invalid := "wrong"
+	if _, err := store.Update(ctx, UpdateRequest{OpenCodeGo: &ProviderUpdateRequest{WebSearchMode: &invalid}}); err != ErrInvalidWebSearch {
+		t.Fatal("invalid search mode accepted")
+	}
+}

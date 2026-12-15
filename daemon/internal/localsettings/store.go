@@ -302,6 +302,7 @@ type FileConfig struct {
 	WorkspaceDir string             `json:"workspaceDir,omitempty"`
 	DeepSeek     ProviderConfig     `json:"deepseek,omitempty"`
 	OpenAI       ProviderConfig     `json:"openai,omitempty"`
+	OpenCodeGo   ProviderConfig     `json:"opencode-go,omitempty"`
 	Grok         ProviderConfig     `json:"grok,omitempty"`
 	Gemini       ProviderConfig     `json:"gemini,omitempty"`
 	Feishu       FeishuConfig       `json:"feishu,omitempty"`
@@ -355,6 +356,7 @@ type PublicView struct {
 	DataDir      string           `json:"dataDir"`
 	DeepSeek     ProviderView     `json:"deepseek"`
 	OpenAI       ProviderView     `json:"openai"`
+	OpenCodeGo   ProviderView     `json:"opencode-go"`
 	Grok         ProviderView     `json:"grok"`
 	Gemini       ProviderView     `json:"gemini"`
 	Feishu       FeishuView       `json:"feishu"`
@@ -376,6 +378,7 @@ type UpdateRequest struct {
 	WorkspaceDir *string                    `json:"workspaceDir,omitempty"`
 	DeepSeek     *ProviderUpdateRequest     `json:"deepseek,omitempty"`
 	OpenAI       *ProviderUpdateRequest     `json:"openai,omitempty"`
+	OpenCodeGo   *ProviderUpdateRequest     `json:"opencode-go,omitempty"`
 	Grok         *ProviderUpdateRequest     `json:"grok,omitempty"`
 	Gemini       *ProviderUpdateRequest     `json:"gemini,omitempty"`
 	Feishu       *FeishuUpdateRequest       `json:"feishu,omitempty"`
@@ -393,6 +396,7 @@ func (r UpdateRequest) HasNonDefaultModelFields() bool {
 	return r.WorkspaceDir != nil ||
 		r.DeepSeek != nil ||
 		r.OpenAI != nil ||
+		r.OpenCodeGo != nil ||
 		r.Grok != nil ||
 		r.Gemini != nil ||
 		r.Feishu != nil ||
@@ -613,6 +617,10 @@ func (s *Store) applyModelChoicesLocked(ctx context.Context, cfg *FileConfig) {
 		cfg.OpenAI.OAuthModel = strings.TrimSpace(choice.Model)
 		cfg.OpenAI.OAuthThinkingLevel = choice.ThinkingLevel
 	}
+	if choice, ok := choices["opencode-go"]; ok {
+		cfg.OpenCodeGo.Model = strings.TrimSpace(choice.Model)
+		cfg.OpenCodeGo.ThinkingLevel = choice.ThinkingLevel
+	}
 	if choice, ok := choices["grok"]; ok {
 		cfg.Grok.Model = strings.TrimSpace(choice.Model)
 		cfg.Grok.ThinkingLevel = choice.ThinkingLevel
@@ -691,6 +699,9 @@ func (s *Store) updateLegacyModelOverridesLocked(ctx context.Context, req Update
 		patch("openai", p.Model, p.ThinkingLevel)
 		patch("openaiOAuth", p.OAuthModel, p.OAuthThinkingLevel)
 	}
+	if p := req.OpenCodeGo; p != nil {
+		patch("opencode-go", p.Model, p.ThinkingLevel)
+	}
 	if p := req.Grok; p != nil {
 		patch("grok", p.Model, p.ThinkingLevel)
 	}
@@ -753,6 +764,11 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 		openAI.OAuthThinkingLevel = oauthLevel
 	}
 	openAI.OAuthThinkingLevels = openairesponses.InferredLevels("openai", oauthID)
+	oc := redactProvider(cfg.OpenCodeGo)
+	oc.DefaultModel = cmp.Or(strings.TrimSpace(os.Getenv("OPENCODE_MODEL")), openairesponses.OpenCodeGoModel)
+	oc.ThinkingLevels = openairesponses.InferredLevels("opencode-go", cmp.Or(oc.Model, oc.DefaultModel))
+	oc.WebSearchMode = NormalizeDeepSeekWebSearchMode(cfg.OpenCodeGo.WebSearchMode)
+	oc.WebSearchPriority = NormalizeDeepSeekWebSearchPriority(cfg.OpenCodeGo.WebSearchPriority)
 	grokView := redactProvider(cfg.Grok)
 	grokView.DefaultModel = cmp.Or(strings.TrimSpace(os.Getenv("GROK_MODEL")), grok.DefaultModel)
 	grokView.ThinkingLevels = openairesponses.InferredLevels("grok", cmp.Or(strings.TrimSpace(os.Getenv("GROK_MODEL")), grokView.Model, grokView.DefaultModel))
@@ -775,6 +791,7 @@ func (s *Store) Public(ctx context.Context, effectiveWorkspace, effectiveDefault
 		DeepSeek:     deepSeek,
 		OpenAI:       openAI,
 		Grok:         grokView,
+		OpenCodeGo:   oc,
 		Gemini:       geminiView,
 		Feishu: FeishuView{
 			AppID:               cfg.Feishu.AppID,
@@ -807,7 +824,10 @@ func (s *Store) Update(ctx context.Context, req UpdateRequest) (bool, error) {
 
 // UpdateWithDefaultCheck validates a requested default before committing any changes.
 func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, available func(string) bool) (restartRequired bool, err error) {
-	if p := req.DeepSeek; p != nil {
+	for _, p := range []*ProviderUpdateRequest{req.DeepSeek, req.OpenCodeGo} {
+		if p == nil {
+			continue
+		}
 		if p.WebSearchMode != nil {
 			if _, err := ValidateDeepSeekWebSearchMode(*p.WebSearchMode); err != nil {
 				return false, err
@@ -830,7 +850,7 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 		provider string
 		patch    *ProviderUpdateRequest
 	}{
-		{"deepseek", req.DeepSeek}, {"openai", req.OpenAI}, {"grok_responses", req.Grok},
+		{"deepseek", req.DeepSeek}, {"openai", req.OpenAI}, {"grok_responses", req.Grok}, {"openai", req.OpenCodeGo},
 		{"gemini", req.Gemini}, {"gemini", req.GoogleAIStudio},
 	} {
 		p := item.patch
@@ -884,6 +904,13 @@ func (s *Store) UpdateWithDefaultCheck(ctx context.Context, req UpdateRequest, a
 			restartRequired = true
 		}
 		if applyProviderUpdate(&cfg.OpenAI, patch) {
+			restartRequired = true
+		}
+	}
+	if req.OpenCodeGo != nil {
+		patch := *req.OpenCodeGo
+		patch.BaseURL = nil // Go subscription credentials only ever go to the fixed gateway.
+		if applyProviderUpdate(&cfg.OpenCodeGo, patch) {
 			restartRequired = true
 		}
 	}
@@ -971,6 +998,8 @@ func providerConnectionChanged(provider string, before, after FileConfig) bool {
 		return connection(before.DeepSeek) != connection(after.DeepSeek)
 	case "openai":
 		return connection(before.OpenAI) != connection(after.OpenAI)
+	case "opencode-go":
+		return connection(before.OpenCodeGo) != connection(after.OpenCodeGo)
 	case "grok":
 		return connection(before.Grok) != connection(after.Grok)
 	case "gemini":

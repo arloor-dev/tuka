@@ -639,3 +639,39 @@ func TestLoadConfigDeepSeekWebSearchModesAndPriority(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenCodeGoIndependentSearchAndDefaults(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{"OPENCODE_API_KEY": "go-fixture", "DEEPSEEK_API_KEY": "ds-fixture", "OPENAI_API_KEY": "oa-fixture", "GROK_API_KEY": "grok-fixture", "TUKA_DEFAULT_MODEL": "opencode-go"}
+	for _, tc := range []struct{ mode, want string }{{"", ""}, {"hosted_model", "openai"}} {
+		file := localsettings.FileConfig{
+			DeepSeek:   localsettings.ProviderConfig{WebSearchMode: "hosted_model"},
+			OpenCodeGo: localsettings.ProviderConfig{BaseURL: "https://ignored.invalid", WebSearchMode: tc.mode, WebSearchPriority: []string{"gemini", "openai", "grok"}},
+		}
+		if err := localsettings.SaveFile(filepath.Join(dir, "config.json"), file); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := loadConfig(launchOptions{DataDir: dir, WorkspaceDir: dir, Token: "fixture"}, func(k string) string { return env[k] }, slog.Default())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.HTTP.DefaultModel != "opencode-go" || len(cfg.Models) != 4 {
+			t.Fatal("OpenCode Go not available as independent default")
+		}
+		for _, m := range cfg.Models {
+			switch m.Provider {
+			case harness.ProviderDeepSeek:
+				if m.WebSearchModel != "grok" || m.DeepSeekNativeSearch {
+					t.Error("DeepSeek search preference changed")
+				}
+			case harness.ProviderOpenCodeGo:
+				if m.Model != "deepseek-v4.1-flash" || m.BaseURL != openairesponses.OpenCodeGoBaseURL || m.APIKey != "go-fixture" || m.OpenAIOAuth || len(m.HostedTools) != 0 {
+					t.Error("incorrect OpenCode Go profile")
+				}
+				if m.WebSearchModel != tc.want || m.DeepSeekNativeSearch != (tc.want == "") {
+					t.Error("wrong OpenCode Go search selection")
+				}
+			}
+		}
+	}
+}

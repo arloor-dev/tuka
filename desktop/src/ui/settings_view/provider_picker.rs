@@ -14,6 +14,9 @@ pub struct ProviderPicker {
     pub preview: Option<(u64, Arc<ProviderCatalog>)>,
     pub pending: Option<u64>,
     pub error: Option<String>,
+    pub search_mode: Option<String>,
+    pub search_priority: Option<Vec<String>>,
+
     // Bind the choice to the model input, including a blank (default) model.
     draft: Option<(String, String)>,
 }
@@ -78,6 +81,7 @@ impl ProviderView {
             "deepseek" => (&self.default_model, "deepseek-flash"),
             "openai" => (&self.default_model, "gpt-5.6-terra"),
             "openaiOAuth" => (&self.oauth_default_model, "gpt-6.2-sol"),
+            "opencode-go" => (&self.default_model, "deepseek-v4.1-flash"),
             "grok" => (&self.default_model, "grok-4.6"),
             _ => (&self.default_model, "gemini-4-hydrogen"),
         };
@@ -108,7 +112,7 @@ impl ProviderView {
 }
 
 impl SettingsInputs {
-    pub(super) fn model_fields<'a>(
+    pub(in crate::ui) fn model_fields<'a>(
         &'a self,
         provider: &str,
         settings: &'a PublicSettings,
@@ -117,6 +121,7 @@ impl SettingsInputs {
             "deepseek" => (&settings.deepseek, None),
             "openai" => (&settings.openai, Some(&self.openai_model)),
             "openaiOAuth" => (&settings.openai, Some(&self.openai_oauth_model)),
+            "opencode-go" => (&settings.opencode_go, Some(&self.opencode_model)),
             "grok" => (&settings.grok, Some(&self.grok_model)),
             "googleAiStudio" => (
                 &settings.google_ai_studio,
@@ -131,6 +136,7 @@ impl SettingsInputs {
         match source {
             "deepseek" => Some(&self.deepseek_key),
             "openai" => Some(&self.openai_key),
+            "opencode-go" => Some(&self.opencode_key),
             "grok" => Some(&self.grok_key),
             "gemini" => Some(&self.gemini_key),
             "googleAiStudio" => Some(&self.google_ai_studio_key),
@@ -207,6 +213,14 @@ impl SettingsInputs {
     ) -> Map<String, Value> {
         let (saved, input) = self.model_fields(source, settings);
         let mut patch = Map::new();
+        if let Some(picker) = self.pickers.get(source) {
+            if let Some(mode) = &picker.search_mode {
+                patch.insert("webSearchMode".into(), json!(mode));
+            }
+            if let Some(priority) = &picker.search_priority {
+                patch.insert("webSearchPriority".into(), json!(priority));
+            }
+        }
         let key = self.provider_key(source, cx);
         if !key.trim().is_empty() {
             patch.insert("apiKey".into(), json!(key.trim()));
@@ -266,7 +280,10 @@ impl SettingsInputs {
         cx: &App,
     ) -> bool {
         let (saved, input) = self.model_fields(source, settings);
-        self.provider_connection_dirty(source, settings, cx)
+        self.pickers
+            .get(source)
+            .is_some_and(|p| p.search_mode.is_some() || p.search_priority.is_some())
+            || self.provider_connection_dirty(source, settings, cx)
             || (saved.has_api_key && keys_to_clear.contains(source))
             || input.is_some_and(|input| input.read(cx).value().trim() != saved.model(source))
     }
@@ -435,6 +452,8 @@ fn infer_thinking_levels(provider: &str, model: &str) -> Vec<String> {
         "openai" | "openaiOAuth" if model.starts_with("gpt-5") => {
             &["minimal", "low", "medium", "high"][..]
         }
+        "opencode-go" if model == "deepseek-v4.1-flash" => &["low", "high", "max"][..],
+        "opencode-go" => &[][..],
         "grok" if model.starts_with("grok-4.3") => &["off", "low", "medium"][..],
         "grok" if model.starts_with("grok-4.6") || model.starts_with("grok-4.7") => {
             &["low", "medium", "high", "xhigh"][..]
@@ -630,6 +649,24 @@ pub(super) fn render_picker<T: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opencode_go_keeps_its_own_model_and_search_settings() {
+        let settings: PublicSettings = serde_json::from_str(r#"{
+            "deepseek":{"webSearchMode":"deepseek_native"},
+            "opencode-go":{"hasApiKey":true,"webSearchMode":"hosted_model",
+                "webSearchPriority":["openai","grok","gemini"]}
+        }"#).unwrap();
+        let go = settings.opencode_go;
+        assert!(go.has_api_key);
+        assert_eq!(go.web_search_mode, "hosted_model");
+        assert_eq!(go.web_search_priority[0], "openai");
+        assert_eq!(settings.deepseek.web_search_mode, "deepseek_native");
+        let default = go.default_model("opencode-go");
+        assert_eq!(default, "deepseek-v4.1-flash");
+        assert_eq!(infer_thinking_levels("opencode-go", default), ["low", "high", "max"]);
+        assert!(infer_thinking_levels("opencode-go", "custom").is_empty());
+    }
 
     #[test]
     fn draft_tracks_only_its_model_and_preserves_manual_entry() {

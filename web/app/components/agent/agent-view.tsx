@@ -107,6 +107,7 @@ export function parseAgentModel(value: unknown): AgentModel | undefined {
 export function modelLabel(model: AgentModel): string {
   if (model === "openai") return "OpenAI";
   if (model === "grok") return "Grok";
+  if (model === "opencode-go") return "OpenCode Go";
   if (model === "deepseek") return "DeepSeek";
   if (model === "gemini") return "Gemini";
   return model;
@@ -115,6 +116,7 @@ export function modelLabel(model: AgentModel): string {
 export function modelDescription(model: AgentModel): string {
   if (model === "openai") return "通用对话，支持图片与文档附件";
   if (model === "grok") return "联网搜索与图像理解";
+  if (model === "opencode-go") return "订阅模型，默认使用 DeepSeek V4.1 Flash";
   if (model === "deepseek") return "深度推理，支持图像理解";
   if (model === "gemini") return "多模态推理，支持图片与文档附件";
   return "";
@@ -124,6 +126,7 @@ export function AgentModelLogo({ model }: { model: AgentModel }) {
   if (model === "openai") return <OpenAILogo />;
   if (model === "grok") return <GrokLogo />;
   if (model === "gemini") return <GeminiLogo />;
+  if (model === "opencode-go") return <CodeBracketIcon />;
   return <DeepSeekLogo />;
 }
 

@@ -460,6 +460,8 @@ pub struct ProviderCatalog {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderModel {
     #[serde(default)]
+    pub supports_images: Option<bool>,
+    #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default)]
     pub token_limits: TokenLimits,
@@ -759,6 +761,8 @@ pub struct PublicSettings {
     pub openai: ProviderView,
     #[serde(default)]
     pub grok: ProviderView,
+    #[serde(default, rename = "opencode-go")]
+    pub opencode_go: ProviderView,
     #[serde(default)]
     pub gemini: ProviderView,
     #[serde(default)]

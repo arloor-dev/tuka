@@ -72,7 +72,7 @@ export const DOCUMENT_FORMAT_LABEL =
   "PDF、TXT/Markdown、JSON、CSV/TSV、HTML/XML/YAML 或常见代码文件";
 
 export function modelSupportsImages(model: string): boolean {
-  return model === "openai" || model === "grok" || model === "deepseek";
+  return model === "openai" || model === "grok" || model === "deepseek" || model === "opencode-go";
 }
 
 export function modelSupportsFiles(model: string): boolean {

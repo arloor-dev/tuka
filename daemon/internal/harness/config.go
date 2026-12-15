@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	ProviderOpenAI   = "openai"
-	ProviderDeepSeek = "deepseek"
-	ProviderGrok     = "grok"
-	ProviderGemini   = "gemini"
+	ProviderOpenCodeGo = "opencode-go"
+	ProviderOpenAI     = "openai"
+	ProviderDeepSeek   = "deepseek"
+	ProviderGrok       = "grok"
+	ProviderGemini     = "gemini"
 
 	defaultAddr            = "127.0.0.1:18789"
 	defaultSSEWriteTimeout = 30 * time.Second

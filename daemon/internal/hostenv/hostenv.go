@@ -105,6 +105,7 @@ func IsSensitiveKey(key string) bool {
 	case "DEEPSEEK_API_KEY",
 		"OPENAI_API_KEY",
 		"GROK_API_KEY",
+		"OPENCODE_API_KEY",
 		"GEMINI_API_KEY",
 		"VERTEX_API_KEY",
 		"GOOGLE_API_KEY",

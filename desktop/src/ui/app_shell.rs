@@ -361,8 +361,6 @@ pub struct TukaApp {
     settings_saving_inline: bool,
     gemini_mode_draft: Option<bool>,
     openai_oauth_mode_draft: Option<bool>,
-    deepseek_web_search_mode_draft: Option<String>,
-    deepseek_web_search_priority_draft: Option<Vec<String>>,
     openai_oauth_busy: bool,
     openai_oauth_authorize_url: Option<String>,
     current_vm: SessionViewModel,
@@ -542,7 +540,10 @@ impl TukaApp {
                     .timer(Duration::from_secs(60))
                     .await;
                 if this
-                    .update(cx, |this, cx| this.notify_if_visible(cx))
+                    .update(cx, |this, cx| {
+                        this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
+                        this.notify_if_visible(cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -630,6 +631,8 @@ impl TukaApp {
             &settings_inputs.openai_base,
             &settings_inputs.openai_model,
             &settings_inputs.openai_oauth_model,
+            &settings_inputs.opencode_key,
+            &settings_inputs.opencode_model,
             &settings_inputs.grok_key,
             &settings_inputs.grok_base,
             &settings_inputs.grok_model,
@@ -825,8 +828,6 @@ impl TukaApp {
             settings_saving_inline: false,
             gemini_mode_draft: None,
             openai_oauth_mode_draft: None,
-            deepseek_web_search_mode_draft: None,
-            deepseek_web_search_priority_draft: None,
             openai_oauth_busy: false,
             openai_oauth_authorize_url: None,
             current_vm: SessionViewModel::default(),
@@ -1057,6 +1058,7 @@ impl TukaApp {
         self.window_visible_flag.store(visible, Ordering::Relaxed);
         if visible {
             self.window_visible_notify.notify_waiters();
+            self.refresh_opencode_usage(UsageRefresh::PageOpen, cx);
             if std::mem::take(&mut self.hidden_refresh_sessions) {
                 self.refresh_sessions(cx);
             }
@@ -1827,6 +1829,7 @@ impl TukaApp {
                             .iter()
                             .filter_map(|model| Some((model.name.clone(), model.chat_model.clone()?)))
                             .collect();
+                        this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
                         this.sync_chat_catalogs(cx);
                         this.attachment_support = resp.models.iter()
                             .map(|m| (m.name.clone(), (m.supports_images, m.supports_files)))
@@ -2393,12 +2396,22 @@ impl TukaApp {
                         this.remote_enabled_draft = settings.remote_access.enabled;
                     }
                     let synced_default = settings.default_model.clone();
+                    // On startup the runtime model list can arrive first and already
+                    // have started a query with the same credentials.
+                    let previous = &this.settings.opencode_go;
+                    if previous.has_api_key
+                        && (!settings.opencode_go.has_api_key
+                            || previous.api_key_masked != settings.opencode_go.api_key_masked)
+                    {
+                        this.settings_inputs.opencode_usage = OpenCodeUsage::default();
+                    }
                     this.settings = settings;
                     this.apply_synced_default_model(&synced_default);
                     if this.active_page == ActivePage::Settings
                         && this.settings_tab == SettingsTab::Models
                     {
                         this.prefill_provider_models(cx);
+                        this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
                     }
                     this.feishu_status = f_stat;
                     this.feishu_bind = f_bind;
@@ -3137,8 +3150,6 @@ impl TukaApp {
                     || self.default_model_draft.is_some()
                     || self.gemini_mode_draft.is_some()
                     || self.openai_oauth_mode_draft.is_some()
-                    || self.deepseek_web_search_mode_draft.is_some()
-                    || self.deepseek_web_search_priority_draft.is_some()
             }
             SettingsTab::RemoteAccess => {
                 self.settings_inputs.remote_dirty(&self.settings, cx)
@@ -3211,8 +3222,6 @@ impl TukaApp {
                 self.default_model_draft = None;
                 self.gemini_mode_draft = None;
                 self.openai_oauth_mode_draft = None;
-                self.deepseek_web_search_mode_draft = None;
-                self.deepseek_web_search_priority_draft = None;
                 self.keys_to_clear.clear();
                 self.settings_inputs.pickers.clear();
                 self.settings_inputs
@@ -3717,6 +3726,7 @@ impl TukaApp {
         self.autostart_status = crate::autostart::status();
         self.record_nav(NavEntry::Settings(tab));
         if tab == SettingsTab::Models {
+            self.refresh_opencode_usage(UsageRefresh::PageOpen, cx);
             self.prefill_provider_models(cx);
             self.refresh_models(cx);
         }
@@ -6195,6 +6205,7 @@ impl TukaApp {
             .get(model)
             .copied()
             .unwrap_or((true, true));
+        let images = self.chat_models.supports_images(model).unwrap_or(images);
         let key = self.current_composer_key();
         Button::new(gpui::SharedString::from(format!("attach-file-btn:{key}")))
             .accessibility_id("tuka.chat.composer.attach")
@@ -6815,21 +6826,13 @@ impl TukaApp {
         self.settings.open_ai_oauth = Some(status);
     }
 
-    fn model_sources(&self) -> [&'static str; 4] {
+    fn model_sources(&self) -> [&'static str; 5] {
         active_model_sources(
             self.openai_oauth_mode_draft
                 .unwrap_or_else(|| self.default_use_openai_oauth()),
             self.gemini_mode_draft
                 .unwrap_or_else(|| self.default_use_google_ai_studio()),
         )
-    }
-
-    fn default_deepseek_web_search_mode(&self) -> &'static str {
-        normalize_deepseek_web_search_mode(&self.settings.deepseek.web_search_mode)
-    }
-
-    fn default_deepseek_web_search_priority(&self) -> Vec<String> {
-        normalize_deepseek_web_search_priority(&self.settings.deepseek.web_search_priority)
     }
 
     fn model_settings_dirty(&self, cx: &App) -> bool {
@@ -6842,8 +6845,6 @@ impl TukaApp {
             cx,
         ) || self.gemini_mode_draft.is_some()
             || self.openai_oauth_mode_draft.is_some()
-            || self.deepseek_web_search_mode_draft.is_some()
-            || self.deepseek_web_search_priority_draft.is_some()
     }
 
     fn prefill_provider_models(&mut self, cx: &mut Context<Self>) {
@@ -6873,6 +6874,57 @@ impl TukaApp {
                 self.fetch_provider_models(source, true, cx);
             }
         }
+    }
+
+    fn refresh_opencode_usage(&mut self, trigger: UsageRefresh, cx: &mut Context<Self>) {
+        if !self.window_visible
+            || self.active_page != ActivePage::Settings
+            || self.settings_tab != SettingsTab::Models
+            || self.settings_saving
+            || self.keys_to_clear.contains("opencode-go")
+        {
+            return;
+        }
+        // Runtime credentials may come from the environment. After a key is cleared,
+        // wait for the new model list rather than trusting the old runtime profile.
+        let running = !self.models_loading
+            && self
+                .chat_models
+                .defaults
+                .get("opencode-go")
+                .is_some_and(|model| model.catalog_provider == "opencode-go");
+        let inputs = &mut self.settings_inputs;
+        let generation = inputs.catalog_generation + 1;
+        if !(self.settings.opencode_go.has_api_key || running)
+            || inputs.provider_connection_dirty("opencode-go", &self.settings, cx)
+            || !inputs
+                .opencode_usage
+                .begin(trigger, Instant::now(), generation)
+        {
+            return;
+        }
+        inputs.catalog_generation = generation;
+        let api = self.api.clone();
+        let task = self.rt.spawn(async move { api.opencode_usage().await });
+        cx.spawn(async move |this, cx| {
+            let result = match task.await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(_) => Err("查询已中止".into()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .settings_inputs
+                    .opencode_usage
+                    .finish(generation, result)
+                    && this.active_page == ActivePage::Settings
+                    && this.settings_tab == SettingsTab::Models
+                {
+                    this.notify_if_visible(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn fetch_provider_models(
@@ -6976,8 +7028,8 @@ impl TukaApp {
         }
         let sources = self.model_sources();
         let inputs = &self.settings_inputs;
-        let providers = ["deepseek", "openai", "grok", "gemini"];
-        let available = std::array::from_fn::<_, 4, _>(|index| {
+        let providers = ["deepseek", "openai", "grok", "gemini", "opencode-go"];
+        let available = std::array::from_fn::<_, 5, _>(|index| {
             let source = sources[index];
             let running = self
                 .chat_models
@@ -7009,18 +7061,6 @@ impl TukaApp {
             }
         }
         let mut payload = serde_json::Value::Object(provider_changes);
-        if let Some(mode) = &self.deepseek_web_search_mode_draft {
-            if payload.get("deepseek").is_none() {
-                payload["deepseek"] = json!({});
-            }
-            payload["deepseek"]["webSearchMode"] = json!(mode);
-        }
-        if let Some(priority) = &self.deepseek_web_search_priority_draft {
-            if payload.get("deepseek").is_none() {
-                payload["deepseek"] = json!({});
-            }
-            payload["deepseek"]["webSearchPriority"] = json!(priority);
-        }
         if let Some(use_oauth) = self.openai_oauth_mode_draft {
             if payload.get("openai").is_none() {
                 payload["openai"] = json!({});
@@ -7507,13 +7547,6 @@ impl TukaApp {
         let openai = payload.get("openai");
         let openai_patch = openai.and_then(serde_json::Value::as_object);
         let openai_mode_changed = openai.is_some_and(|patch| patch.get("authMode").is_some());
-        let deepseek_patch = payload
-            .get("deepseek")
-            .and_then(serde_json::Value::as_object);
-        let deepseek_search_mode_changed =
-            deepseek_patch.is_some_and(|fields| fields.contains_key("webSearchMode"));
-        let deepseek_search_priority_changed =
-            deepseek_patch.is_some_and(|fields| fields.contains_key("webSearchPriority"));
         let gemini_mode_changed = payload.get("useGoogleAiStudio").is_some();
         let saved_sources: Vec<_> = [
             ("deepseek", payload.get("deepseek").is_some()),
@@ -7531,6 +7564,7 @@ impl TukaApp {
                     .is_some_and(|fields| fields.keys().any(|key| key.starts_with("oauth"))),
             ),
             ("grok", payload.get("grok").is_some()),
+            ("opencode-go", payload.get("opencode-go").is_some()),
             ("gemini", payload.get("gemini").is_some()),
             ("googleAiStudio", payload.get("googleAiStudio").is_some()),
         ]
@@ -7604,11 +7638,8 @@ impl TukaApp {
                         if openai_mode_changed {
                             this.openai_oauth_mode_draft = None;
                         }
-                        if deepseek_search_mode_changed {
-                            this.deepseek_web_search_mode_draft = None;
-                        }
-                        if deepseek_search_priority_changed {
-                            this.deepseek_web_search_priority_draft = None;
+                        if saved_sources.contains(&"opencode-go") {
+                            this.settings_inputs.opencode_usage = OpenCodeUsage::default();
                         }
                         if saved_models {
                             for source in &saved_sources {
@@ -7656,6 +7687,7 @@ impl TukaApp {
                             }
                         } else if !default_only || restarted {
                             this.refresh_models(cx);
+                            this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
                             this.refresh_settings_and_feishu(window, cx);
                             if saved_memory_enabled || restarted {
                                 this.refresh_management_tabs(cx);
@@ -17357,148 +17389,141 @@ impl TukaApp {
                     .child("正在保存设置…")
                     .into_any_element()
             }
-            SettingsTab::Models => {
-                let ds_web_search_mode = self
-                    .deepseek_web_search_mode_draft
-                    .as_deref()
-                    .unwrap_or_else(|| self.default_deepseek_web_search_mode());
-                let ds_web_search_priority = self
-                    .deepseek_web_search_priority_draft
-                    .clone()
-                    .unwrap_or_else(|| self.default_deepseek_web_search_priority());
-                render_models_panel(
-                    &self.settings,
-                    &self.settings_inputs,
-                    self.default_model_draft
-                        .as_ref()
-                        .unwrap_or(&self.default_model),
-                    self.default_model_draft.is_some()
-                        || match self.default_model.as_str() {
-                            "deepseek" => {
-                                self.deepseek_web_search_mode_draft.is_some()
-                                    || self.deepseek_web_search_priority_draft.is_some()
-                            }
-                            "openai" => self.openai_oauth_mode_draft.is_some(),
-                            "gemini" => self.gemini_mode_draft.is_some(),
-                            _ => false,
-                        },
-                    &self.chat_models.defaults,
-                    self.gemini_mode_draft
-                        .unwrap_or_else(|| self.default_use_google_ai_studio()),
-                    self.openai_oauth_mode_draft
-                        .unwrap_or_else(|| self.default_use_openai_oauth()),
-                    ds_web_search_mode,
-                    &ds_web_search_priority,
-                    self.openai_oauth_busy,
-                    self.openai_oauth_authorize_url.as_deref(),
-                    self.settings.context.cache_safe_fork_enabled,
-                    self.settings.context.idle_compaction_enabled,
-                    &self.keys_to_clear,
-                    cx,
-                    |this, provider, cx| this.fetch_provider_models(provider, false, cx),
-                    |this, provider, level, cx| {
+            SettingsTab::Models => render_models_panel(
+                &self.settings,
+                &self.settings_inputs,
+                self.default_model_draft
+                    .as_ref()
+                    .unwrap_or(&self.default_model),
+                self.default_model_draft.is_some()
+                    || match self.default_model.as_str() {
+                        "openai" => self.openai_oauth_mode_draft.is_some(),
+                        "gemini" => self.gemini_mode_draft.is_some(),
+                        _ => false,
+                    },
+                &self.chat_models.defaults,
+                self.gemini_mode_draft
+                    .unwrap_or_else(|| self.default_use_google_ai_studio()),
+                self.openai_oauth_mode_draft
+                    .unwrap_or_else(|| self.default_use_openai_oauth()),
+                self.openai_oauth_busy,
+                self.openai_oauth_authorize_url.as_deref(),
+                self.settings.context.cache_safe_fork_enabled,
+                self.settings.context.idle_compaction_enabled,
+                &self.keys_to_clear,
+                cx,
+                |this, provider, cx| this.fetch_provider_models(provider, false, cx),
+                |this, provider, level, cx| {
+                    this.settings_inputs
+                        .select_level(provider, level, &this.settings, cx);
+                    cx.notify();
+                },
+                |this, dm, window, cx| this.save_default_model_fast(dm, window, cx),
+                |this, provider, mode, _, cx| {
+                    if !this.settings_saving {
+                        let (saved, _) =
+                            this.settings_inputs.model_fields(provider, &this.settings);
+                        let default_mode =
+                            normalize_deepseek_web_search_mode(&saved.web_search_mode);
                         this.settings_inputs
-                            .select_level(provider, level, &this.settings, cx);
+                            .pickers
+                            .entry(provider)
+                            .or_default()
+                            .search_mode = (mode != default_mode).then_some(mode);
                         cx.notify();
-                    },
-                    |this, dm, window, cx| this.save_default_model_fast(dm, window, cx),
-                    |this, mode, _, cx| {
-                        if !this.settings_saving {
-                            let normalized = normalize_deepseek_web_search_mode(&mode);
-                            let default_mode = this.default_deepseek_web_search_mode();
-                            this.deepseek_web_search_mode_draft =
-                                (normalized != default_mode).then(|| normalized.to_owned());
-                            cx.notify();
-                        }
-                    },
-                    |this, index, delta, _, cx| {
-                        if !this.settings_saving {
-                            let current = this
-                                .deepseek_web_search_priority_draft
-                                .clone()
-                                .unwrap_or_else(|| this.default_deepseek_web_search_priority());
-                            let next = move_deepseek_web_search_priority(&current, index, delta);
-                            let default_priority = this.default_deepseek_web_search_priority();
-                            this.deepseek_web_search_priority_draft =
-                                (next != default_priority).then_some(next);
-                            cx.notify();
-                        }
-                    },
-                    |this, use_google_ai_studio, _, cx| {
-                        if !this.settings_saving {
-                            let default_mode = this.default_use_google_ai_studio();
-                            this.gemini_mode_draft =
-                                (use_google_ai_studio != default_mode).then_some(use_google_ai_studio);
-                            this.prefill_provider_models(cx);
-                            cx.notify();
-                        }
-                    },
-                    |this, use_openai_oauth, _, cx| {
-                        if !this.settings_saving {
-                            let default_mode = this.default_use_openai_oauth();
-                            this.openai_oauth_mode_draft =
-                                (use_openai_oauth != default_mode).then_some(use_openai_oauth);
-                            this.prefill_provider_models(cx);
-                            cx.notify();
-                        }
-                    },
-                    |this, add_account, account_id, window, cx| {
-                        this.start_openai_oauth(add_account, account_id, window, cx);
-                    },
-                    |this, account_id, window, cx| {
-                        this.switch_openai_oauth_account(account_id, window, cx);
-                    },
-                    |this, window, cx| {
-                        this.cancel_openai_oauth(window, cx);
-                    },
-                    |this, account_id, window, cx| {
-                        this.logout_openai_oauth(account_id, window, cx);
-                    },
-                    |this, enabled, window, cx| {
-                        this.save_cache_safe_fork_compaction(enabled, window, cx);
-                    },
-                    |this, enabled, window, cx| {
-                        this.save_idle_compaction_settings(Some(enabled), window, cx);
-                    },
-                    |this, window, cx| {
-                        this.save_idle_compaction_settings(None, window, cx);
-                    },
-                    |this, provider, window, cx| {
-                        if !this.keys_to_clear.remove(provider) {
-                            this.keys_to_clear.insert(provider.to_owned());
-                            if let Some(input) = this.settings_inputs.provider_key_input(provider) {
-                                input.update(cx, |state, cx| state.set_value("", window, cx));
-                            }
-                        }
+                    }
+                },
+                |this, provider, index, delta, _, cx| {
+                    if !this.settings_saving {
+                        let (saved, _) =
+                            this.settings_inputs.model_fields(provider, &this.settings);
+                        let default_priority =
+                            normalize_deepseek_web_search_priority(&saved.web_search_priority);
+                        let picker = this.settings_inputs.pickers.entry(provider).or_default();
+                        let next = move_deepseek_web_search_priority(
+                            picker.search_priority.as_ref().unwrap_or(&default_priority),
+                            index,
+                            delta,
+                        );
+                        picker.search_priority = (next != default_priority).then_some(next);
                         cx.notify();
-                    },
-                    |this, window, cx| {
-                        let rt = this.rt.clone();
-                        cx.spawn_in(window, async move |this, cx| {
-                            let path = rt
-                                .spawn_blocking(|| {
-                                    rfd::FileDialog::new()
-                                        .add_filter("JSON", &["json"])
-                                        .set_title("选择 Gemini 服务账号凭证")
-                                        .pick_file()
-                                })
-                                .await
-                                .ok()
-                                .flatten();
-                            if let Some(path) = path {
-                                let _ = this.update_in(cx, |this, window, cx| {
-                                    this.settings_inputs
-                                        .gemini_credentials_file
-                                        .update(cx, |s, cx| {
-                                            s.set_value(path.to_string_lossy().into_owned(), window, cx)
-                                        });
-                                });
-                            }
-                        })
-                        .detach();
-                    },
-                )
-            }
+                    }
+                },
+                |this, cx| this.refresh_opencode_usage(UsageRefresh::Manual, cx),
+                |this, use_google_ai_studio, _, cx| {
+                    if !this.settings_saving {
+                        let default_mode = this.default_use_google_ai_studio();
+                        this.gemini_mode_draft =
+                            (use_google_ai_studio != default_mode).then_some(use_google_ai_studio);
+                        this.prefill_provider_models(cx);
+                        cx.notify();
+                    }
+                },
+                |this, use_openai_oauth, _, cx| {
+                    if !this.settings_saving {
+                        let default_mode = this.default_use_openai_oauth();
+                        this.openai_oauth_mode_draft =
+                            (use_openai_oauth != default_mode).then_some(use_openai_oauth);
+                        this.prefill_provider_models(cx);
+                        cx.notify();
+                    }
+                },
+                |this, add_account, account_id, window, cx| {
+                    this.start_openai_oauth(add_account, account_id, window, cx);
+                },
+                |this, account_id, window, cx| {
+                    this.switch_openai_oauth_account(account_id, window, cx);
+                },
+                |this, window, cx| {
+                    this.cancel_openai_oauth(window, cx);
+                },
+                |this, account_id, window, cx| {
+                    this.logout_openai_oauth(account_id, window, cx);
+                },
+                |this, enabled, window, cx| {
+                    this.save_cache_safe_fork_compaction(enabled, window, cx);
+                },
+                |this, enabled, window, cx| {
+                    this.save_idle_compaction_settings(Some(enabled), window, cx);
+                },
+                |this, window, cx| {
+                    this.save_idle_compaction_settings(None, window, cx);
+                },
+                |this, provider, window, cx| {
+                    if !this.keys_to_clear.remove(provider) {
+                        this.keys_to_clear.insert(provider.to_owned());
+                        if let Some(input) = this.settings_inputs.provider_key_input(provider) {
+                            input.update(cx, |state, cx| state.set_value("", window, cx));
+                        }
+                    }
+                    cx.notify();
+                },
+                |this, window, cx| {
+                    let rt = this.rt.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let path = rt
+                            .spawn_blocking(|| {
+                                rfd::FileDialog::new()
+                                    .add_filter("JSON", &["json"])
+                                    .set_title("选择 Gemini 服务账号凭证")
+                                    .pick_file()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some(path) = path {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                this.settings_inputs
+                                    .gemini_credentials_file
+                                    .update(cx, |s, cx| {
+                                        s.set_value(path.to_string_lossy().into_owned(), window, cx)
+                                    });
+                            });
+                        }
+                    })
+                    .detach();
+                },
+            ),
             SettingsTab::Browser => {
                 let data_dir = self.api.endpoint().data_dir;
                 render_browser_panel(

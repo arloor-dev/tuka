@@ -39,6 +39,13 @@ impl ChatModels {
             .then(|| self.selection.clone().unwrap_or_default())
     }
 
+    pub(super) fn supports_images(&self, provider: &str) -> Option<bool> {
+        let default = self.defaults.get(provider)?;
+        let current = self.effective(default);
+        self.catalogs.get(&default.catalog_provider)?
+            .model(&current.id)?.supports_images
+    }
+
     fn effective<'a>(&'a self, default: &'a ChatModel) -> &'a ChatModel {
         self.selection
             .as_ref()
@@ -56,6 +63,7 @@ impl TukaApp {
             "openai",
             "openaiOAuth",
             "grok",
+            "opencode-go",
             "gemini",
             "googleAiStudio",
             "deepseek",
@@ -310,6 +318,24 @@ impl TukaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_support_follows_the_selected_go_model() {
+        let mut models = ChatModels::default();
+        models.defaults.insert("opencode-go".into(), ChatModel {
+            id: "flash".into(), catalog_provider: "opencode-go".into(), ..Default::default()
+        });
+        let catalog = serde_json::from_value(json!({
+            "defaultModel":"flash", "models":[
+                {"id":"flash","supportsImages":true,"defaultThinking":"high","inferred":false},
+                {"id":"text","supportsImages":false,"defaultThinking":"auto","inferred":false}
+            ]
+        })).unwrap();
+        models.catalogs.insert("opencode-go".into(), Arc::new(catalog));
+        assert_eq!(models.supports_images("opencode-go"), Some(true));
+        models.select(ChatModel { id: "text".into(), ..Default::default() });
+        assert_eq!(models.supports_images("opencode-go"), Some(false));
+    }
 
     #[test]
     fn restore_and_reset_are_distinct_from_inheriting_the_session() {

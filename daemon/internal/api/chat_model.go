@@ -67,6 +67,11 @@ func (m ChatModel) valid(ctx context.Context, llm *adkbridge.Bridge) bool {
 			return false
 		}
 		provider = "grok_responses"
+	case "opencode-go":
+		if levels := openairesponses.InferredLevels(provider, m.ID); len(levels) > 0 {
+			return m.ThinkingLevel == model.ThinkingAuto || slices.Contains(levels, m.ThinkingLevel)
+		}
+		provider = "openai"
 	case "openai":
 		// Compatible endpoints may expose custom IDs and effort lists.
 	default:
@@ -98,7 +103,7 @@ func (s *Server) chatModelView(ctx context.Context, llm *adkbridge.Bridge, m Cha
 	provider := llm.Backend.ID()
 	var levels []model.ThinkingLevel
 	switch provider {
-	case "openai", "grok":
+	case "openai", "grok", "opencode-go":
 		levels = openairesponses.InferredLevels(provider, m.ID)
 		if provider == "openai" && s.cfg.OpenAIOAuthActive {
 			provider = "openaiOAuth"
@@ -109,6 +114,9 @@ func (s *Server) chatModelView(ctx context.Context, llm *adkbridge.Bridge, m Cha
 		if caps.Protocol == model.ProtocolGeminiDeveloper {
 			provider = "googleAiStudio"
 		}
+	}
+	if levels == nil {
+		levels = []model.ThinkingLevel{}
 	}
 	return map[string]any{
 		"id": m.ID, "thinkingLevel": m.ThinkingLevel, "thinkingLevels": levels, "catalogProvider": provider,

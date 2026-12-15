@@ -328,22 +328,21 @@ func TestDeepSeekNativeAndModelSearchToolDeclarationsAreIdentical(t *testing.T) 
 	}
 	type declarer interface{ Declaration() *genai.FunctionDeclaration }
 	nativeDecl := nativeTool.(declarer).Declaration()
-	hostedDecl := hostedTool.(declarer).Declaration()
-	if nativeDecl.Name != hostedDecl.Name {
-		t.Fatalf("name mismatch: native=%q hosted=%q", nativeDecl.Name, hostedDecl.Name)
-	}
-	if nativeDecl.Description != hostedDecl.Description {
-		t.Fatalf("description mismatch:\n  native=%q\n  hosted=%q", nativeDecl.Description, hostedDecl.Description)
-	}
-	nativeSchema, err := json.Marshal(nativeDecl.ParametersJsonSchema)
+	unavailable, err := NewUnavailableSearchTool()
 	if err != nil {
-		t.Fatalf("marshal native schema: %v", err)
+		t.Fatal(err)
 	}
-	hostedSchema, err := json.Marshal(hostedDecl.ParametersJsonSchema)
+	// The Responses bridge sends only name, description and input schema.
+	want, err := json.Marshal(nativeDecl.ParametersJsonSchema)
 	if err != nil {
-		t.Fatalf("marshal hosted schema: %v", err)
+		t.Fatal(err)
 	}
-	if string(nativeSchema) != string(hostedSchema) {
-		t.Fatalf("parameter schema mismatch:\n  native=%s\n  hosted=%s", nativeSchema, hostedSchema)
+	for _, decl := range []*genai.FunctionDeclaration{
+		hostedTool.(declarer).Declaration(), unavailable.(declarer).Declaration(),
+	} {
+		got, err := json.Marshal(decl.ParametersJsonSchema)
+		if err != nil || string(got) != string(want) || decl.Name != nativeDecl.Name || decl.Description != nativeDecl.Description {
+			t.Fatal("search backend changed web_search declaration")
+		}
 	}
 }

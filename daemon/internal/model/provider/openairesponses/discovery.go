@@ -58,12 +58,19 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 	if err != nil || strings.TrimSpace(key) == "" {
 		return nil, errors.New("missing model catalog credential")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.cfg.BaseURL+"/models", nil)
+	endpoint := b.cfg.BaseURL + "/models"
+	if b.profile.ID == "opencode-go" {
+		endpoint = OpenCodeGoEndpoint + "/v1/models"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
 	req.Header.Set("Accept", "application/json")
+	if b.profile.ID == "opencode-go" {
+		req.Header.Set("User-Agent", OpenCodeUserAgent)
+	}
 	resp, err := b.cfg.HTTPClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -78,6 +85,9 @@ func (b *Backend) listModels(ctx context.Context) ([]model.ModelDescriptor, erro
 	}
 	if int64(len(raw)) > b.cfg.MaxBody {
 		return nil, errResponseTooLarge
+	}
+	if b.profile.ID == "opencode-go" {
+		return b.openCodeModels(raw)
 	}
 	var catalog struct {
 		Models []catalogEntry `json:"models"`
@@ -213,6 +223,12 @@ func catalogLevel(raw string) model.ThinkingLevel {
 func InferredLevels(provider, id string) []model.ThinkingLevel {
 	id = strings.ToLower(id)
 	standard := []model.ThinkingLevel{model.ThinkingLow, model.ThinkingMedium, model.ThinkingHigh}
+	if provider == "opencode-go" {
+		if id == OpenCodeGoModel {
+			return []model.ThinkingLevel{model.ThinkingLow, model.ThinkingHigh, model.ThinkingMax}
+		}
+		return nil
+	}
 	if provider == "grok" {
 		switch {
 		case strings.HasPrefix(id, "grok-4.3"):
@@ -245,4 +261,67 @@ func InferredLevels(provider, id string) []model.ThinkingLevel {
 		return append([]model.ThinkingLevel{model.ThinkingMinimal}, standard...)
 	}
 	return nil
+}
+
+// The Go directory also contains free-only, embedding and decision endpoints.
+// Only include chat models usable by a third-party coding agent.
+func (b *Backend) openCodeModels(raw []byte) ([]model.ModelDescriptor, error) {
+	var catalog struct {
+		Data []struct {
+			ID, Name, Type string
+			Modalities     struct{ Input []string }
+			Limit          struct{ Context, Output int64 }
+			Capabilities   struct {
+				Tools     struct{ Supported bool }
+				Reasoning struct{ Effort []string }
+			}
+			Go struct {
+				Monthly map[string]json.RawMessage `json:"monthly_usage"`
+			}
+		}
+	}
+	if err := json.Unmarshal(raw, &catalog); err != nil {
+		return nil, err
+	}
+	var out []model.ModelDescriptor
+	seen := map[string]bool{}
+	for _, m := range catalog.Data {
+		if m.Type != "chat" || !m.Capabilities.Tools.Supported || len(m.Go.Monthly) == 0 {
+			continue
+		}
+		if m.ID == "" || len(m.ID) > 256 || strings.ContainsAny(m.ID, " \t\r\n\x00") || seen[m.ID] {
+			continue
+		}
+		seen[m.ID] = true
+		caps := b.models[0].Capabilities
+		caps.ModelDiscovery = "remote"
+		caps.ThinkingLevels = nil
+		for _, effort := range m.Capabilities.Reasoning.Effort {
+			level := catalogLevel(effort)
+			if _, err := model.MapThinking("openai", level, false); err == nil && level != "" && !slices.Contains(caps.ThinkingLevels, level) {
+				caps.ThinkingLevels = append(caps.ThinkingLevels, level)
+			}
+		}
+		def := model.ThinkingAuto
+		if slices.Contains(caps.ThinkingLevels, model.ThinkingHigh) {
+			def = model.ThinkingHigh
+		}
+		caps.MaxContextTokens = max(0, m.Limit.Context)
+		caps.MaxOutputTokens = max(0, m.Limit.Output)
+		var images *bool
+		if len(m.Modalities.Input) > 0 {
+			supported := slices.ContainsFunc(m.Modalities.Input, func(mime string) bool {
+				return mime == "image" || strings.HasPrefix(mime, "image/")
+			})
+			images = &supported
+		}
+		out = append(out, model.ModelDescriptor{
+			ID: m.ID, DisplayName: m.Name, DefaultThinking: def, Capabilities: caps, SupportsImages: images,
+			TokenLimits: model.TokenLimits{Context: caps.MaxContextTokens, Output: caps.MaxOutputTokens},
+		})
+	}
+	if len(out) == 0 {
+		return nil, model.ErrNoCatalogModels
+	}
+	return out, nil
 }

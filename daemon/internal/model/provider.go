@@ -69,6 +69,7 @@ type Capabilities struct {
 }
 
 type ModelDescriptor struct {
+	SupportsImages  *bool         `json:"supports_images,omitempty"` // nil if the directory does not specify input modalities.
 	Aliases         []string      `json:"aliases,omitempty"`
 	DefaultThinking ThinkingLevel `json:"default_thinking,omitempty"`
 	InferredLevels  bool          `json:"inferred_levels,omitempty"`

@@ -73,6 +73,7 @@ fun AgentProject.rootHint(): String {
     return if (cleaned.size > 1) "$base · ${cleaned.size} 个文件夹" else base
 }
 
+const val AGENT_MODEL_OPENCODE_GO = "opencode-go"
 const val AGENT_MODEL_DEEPSEEK = "deepseek"
 const val AGENT_MODEL_OPENAI = "openai"
 const val AGENT_MODEL_GROK = "grok"
@@ -81,6 +82,7 @@ const val AGENT_MODEL_GEMINI = "gemini"
 fun agentModelLabel(model: String): String = when (model.lowercase()) {
     AGENT_MODEL_OPENAI -> "OpenAI"
     AGENT_MODEL_GROK -> "Grok"
+    AGENT_MODEL_OPENCODE_GO -> "OpenCode Go"
     AGENT_MODEL_DEEPSEEK -> "DeepSeek"
     AGENT_MODEL_GEMINI -> "Gemini"
     else -> model
@@ -90,6 +92,7 @@ fun agentModelLabel(model: String): String = when (model.lowercase()) {
 fun agentModelSubtitle(model: String): String = when (model.lowercase()) {
     AGENT_MODEL_OPENAI -> "通用对话，支持图片与文档"
     AGENT_MODEL_GROK -> "联网搜索与图像理解"
+    AGENT_MODEL_OPENCODE_GO -> "订阅模型，默认使用 DeepSeek V4.1 Flash"
     AGENT_MODEL_DEEPSEEK -> "深度推理，支持图像理解"
     AGENT_MODEL_GEMINI -> "Google Gemini 多模态与推理"
     else -> ""
@@ -100,6 +103,7 @@ fun agentModelIcon(model: String): Int = when (model.lowercase()) {
     AGENT_MODEL_OPENAI -> R.drawable.ic_model_openai
     AGENT_MODEL_GROK -> R.drawable.ic_model_grok
     AGENT_MODEL_GEMINI -> R.drawable.ic_model_gemini
+    AGENT_MODEL_OPENCODE_GO -> R.drawable.ic_model_opencode_go
     else -> R.drawable.ic_model_deepseek
 }
 
@@ -126,6 +130,7 @@ data class AgentModelOption(
     val thinkingLevels: List<String> = emptyList(),
     val defaultThinking: String = "",
     val inferred: Boolean = false,
+    val supportsImages: Boolean? = null,
 )
 
 @Serializable
@@ -209,7 +214,7 @@ data class FeishuBindStatus(
 )
 
 fun agentModelSupportsImages(model: String): Boolean =
-    model in setOf(AGENT_MODEL_DEEPSEEK, AGENT_MODEL_OPENAI, AGENT_MODEL_GROK, AGENT_MODEL_GEMINI)
+    model in setOf(AGENT_MODEL_DEEPSEEK, AGENT_MODEL_OPENCODE_GO, AGENT_MODEL_OPENAI, AGENT_MODEL_GROK, AGENT_MODEL_GEMINI)
 
 fun agentModelSupportsFiles(model: String): Boolean =
     model in setOf(AGENT_MODEL_OPENAI, AGENT_MODEL_GEMINI)

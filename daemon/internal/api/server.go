@@ -578,6 +578,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("GET /api/chat/workspace/diff", server.workspaceGitDiff)
 	mux.HandleFunc("GET /api/chat/settings", server.getSettings)
 	mux.HandleFunc("POST /api/chat/settings/models", server.discoverModels)
+	mux.HandleFunc("GET /api/chat/settings/opencode-go/usage", server.openCodeUsage)
 	mux.HandleFunc("PUT /api/chat/settings/model-choice", server.updateModelChoice)
 	mux.HandleFunc("PUT /api/chat/settings", server.updateSettings)
 	mux.HandleFunc("GET /api/chat/auth/openai/status", server.getOpenAIOAuthStatus)
@@ -1658,7 +1659,7 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 		}
 	}
 	if len(s.cfg.Runtimes) == 0 {
-		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型凭据，请先在设置中配置 DeepSeek、OpenAI、Grok 或 GCP Gemini")
+		writeError(w, http.StatusBadRequest, "no_models_configured", "尚未配置模型凭据，请先在设置中配置 DeepSeek、OpenCode Go、OpenAI、Grok 或 GCP Gemini")
 		return
 	}
 	modelRuntime := s.cfg.Runtimes[selectedModel]
@@ -1684,6 +1685,10 @@ func (s *Server) runSSE(w http.ResponseWriter, request *http.Request) {
 	}
 	imageParts := make([]*genai.Part, 0, len(input.Images))
 	if len(input.Images) > 0 {
+		if selectedModel == "opencode-go" && !s.cfg.ModelCatalogs.openCodeImages(runContext, modelRuntime, turnChoice.ID, true) {
+			writeError(w, http.StatusBadRequest, "unsupported_capability", "该 OpenCode Go 模型未声明图片支持，请切换至支持图片的模型")
+			return
+		}
 		var totalBytes int64
 		for _, image := range input.Images {
 			mimeType := strings.TrimSpace(image.MIMEType)
@@ -2145,8 +2150,12 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			"supportsImages": modelSupportsImages(name),
 			"supportsFiles":  modelSupportsFiles(name),
 		}
-		if llm := s.cfg.Runtimes[name].MainLLM; llm != nil {
-			entry["chatModel"] = s.chatModelView(r.Context(), llm, bridgeChatDefaults(llm))
+		if rt := s.cfg.Runtimes[name]; rt.MainLLM != nil {
+			defaults := bridgeChatDefaults(rt.MainLLM)
+			entry["chatModel"] = s.chatModelView(r.Context(), rt.MainLLM, defaults)
+			if name == "opencode-go" {
+				entry["supportsImages"] = s.cfg.ModelCatalogs.openCodeImages(r.Context(), rt, defaults.ID, false)
+			}
 		}
 		models = append(models, entry)
 	}
@@ -2158,7 +2167,7 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 
 func modelSupportsImages(model string) bool {
 	switch model {
-	case "openai", "grok", "deepseek", "gemini":
+	case "openai", "grok", "deepseek", "gemini", "opencode-go":
 		return true
 	default:
 		return false

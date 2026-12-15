@@ -118,6 +118,7 @@ pub fn model_display_name(raw: &str) -> String {
         "deepseek" => ModelProvider::DeepSeek.display_name().to_string(),
         "openai" => ModelProvider::OpenAI.display_name().to_string(),
         "grok" => ModelProvider::Grok.display_name().to_string(),
+        "opencode-go" => "OpenCode Go".to_string(),
         "gemini" => ModelProvider::Gemini.display_name().to_string(),
         _ => trimmed.to_string(),
     }
@@ -128,6 +129,8 @@ pub fn model_logo_icon(raw: &str, cx: &App) -> Icon {
         Icon::default()
             .path(provider.asset_path())
             .text_color(provider.icon_color(cx))
+    } else if raw.trim().eq_ignore_ascii_case("opencode-go") {
+        Icon::new(IconName::Code).text_color(cx.theme().foreground)
     } else {
         Icon::new(IconName::Sparkles).text_color(cx.theme().muted_foreground)
     }
