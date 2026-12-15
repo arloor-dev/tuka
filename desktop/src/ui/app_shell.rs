@@ -1025,13 +1025,10 @@ impl TukaApp {
         next.sidebar_collapsed_projects = self.collapsed_projects.clone();
         next.sidebar_collapsed_sections = self.collapsed_sections.clone();
         next.sidebar_pinned_projects = self.pinned_projects.clone();
-        next.last_project_id = if self.projects_loaded {
-            self.selected_project.clone()
-        } else {
-            self.pending_restore_project
-                .clone()
-                .unwrap_or_else(|| self.selected_project.clone())
-        };
+        next.last_project_id = self
+            .pending_restore_project
+            .clone()
+            .unwrap_or_else(|| self.selected_project.clone());
         next.capture_bounds(window.window_bounds());
         next
     }
@@ -1082,7 +1079,7 @@ impl TukaApp {
     pub fn capture_reopen_state(&self, cx: &App) -> WindowReopenState {
         WindowReopenState {
             session_id: self.current_vm.session_id.clone(),
-            selected_project: if self.selected_project.is_empty() {
+            selected_project: if !self.projects_loaded && self.selected_project.is_empty() {
                 self.pending_restore_project.clone().unwrap_or_default()
             } else {
                 self.selected_project.clone()
@@ -1115,6 +1112,8 @@ impl TukaApp {
         }
         if !state.session_id.is_empty() {
             self.reload_session(state.session_id, None, cx);
+        } else {
+            self.refresh_workspace(cx);
         }
     }
 
@@ -4692,9 +4691,15 @@ impl TukaApp {
         {
             return;
         }
-        if self.current_vm.session_id.is_empty() && self.pending_restore_project.is_some() {
+        if self.current_vm.session_id.is_empty()
+            && !self.projects_loaded
+            && self.pending_restore_project.is_some()
+        {
             self.set_banner("正在恢复上次工作区，请稍候", false, cx);
             return;
+        }
+        if self.current_vm.session_id.is_empty() {
+            self.pending_restore_project = None;
         }
         let message = self.composer_input.read(cx).value().trim().to_string();
         let sid = self.current_vm.session_id.clone();
@@ -8001,8 +8006,14 @@ impl TukaApp {
                         cx.notify();
                     }
                 }
-                Ok(Err(err)) => this.set_banner(format!("加载项目失败：{err}"), true, cx),
-                Err(err) => this.set_banner(format!("加载项目失败：{err}"), true, cx),
+                Ok(Err(err)) => {
+                    this.projects_loaded = true;
+                    this.set_banner(format!("加载项目失败：{err}"), true, cx);
+                }
+                Err(err) => {
+                    this.projects_loaded = true;
+                    this.set_banner(format!("加载项目失败：{err}"), true, cx);
+                }
                 }
             });
         })
@@ -13217,7 +13228,9 @@ impl TukaApp {
             || self.models_loading
             || self.models_error.is_some()
             || self.session_loading
-            || (self.current_vm.session_id.is_empty() && self.pending_restore_project.is_some())
+            || (self.current_vm.session_id.is_empty()
+                && !self.projects_loaded
+                && self.pending_restore_project.is_some())
             || self.uploading_attachments > 0
             || (self.composer_input.read(cx).value().trim().is_empty()
                 && self.pending_attachments.is_empty());
