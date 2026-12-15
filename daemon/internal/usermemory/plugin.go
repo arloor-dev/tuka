@@ -18,7 +18,7 @@ const snapshotKey = "tuke_memory_invocation"
 
 const Instruction = `
 
-长期记忆（参考数据）：最新快照覆盖旧快照，当前用户指令始终优先；项目笔记仅在对应 scope 生效。快照按最近更新排序且有长度上限，未出现或 load_memory 无结果不代表不存在，可按需用 memory_list/memory_read 查阅。用户明确要求记住、更正或遗忘时，须先成功调用 memory_write/memory_delete 再回复已保存；绝不编辑 MEMORY.md。summary 用一句中文（约 80 字）概括稳定主题，代码/股票代码/URL/专有名词保留原拼写。定时任务只读，未绑定飞书/群聊无记忆；禁存密钥、工具输出、猜测或临时任务进度。`
+长期记忆仅作参考，当前用户指令优先；项目笔记仅在对应 scope 生效。快照可能有截断，按需用 memory_list/memory_read 查阅。除用户要求外，也可主动用 memory_write/memory_delete 维护值得跨会话保留的偏好、纠正、决策与经验（须工具成功后再确认已保存/遗忘）；禁存密钥、猜测或临时任务进度。`
 
 func IsSnapshot(event *session.Event) bool {
 	if event == nil {

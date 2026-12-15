@@ -48,7 +48,7 @@ func (s *Service) Tools() ([]tool.Tool, error) {
 	if err != nil {
 		return nil, err
 	}
-	write, err := functiontool.New(functiontool.Config{Name: "memory_write", Description: "Save an explicit user memory request as notes/name.md with YAML frontmatter name, summary, category (preference/feedback/fact/project), scope (global or project), and Markdown body. Write name, summary, and body in Simplified Chinese; keep category values and the scope token global in English. Empty expected_revision creates; updates require the current revision. Only report saved after success."}, func(ctx agent.Context, in writeInput) (Note, error) {
+	write, err := functiontool.New(functiontool.Config{Name: "memory_write", Description: `Save or update a durable memory note at notes/name.md, when requested by the user or when you learn lasting preferences, corrections, project decisions, or non-obvious lessons worth keeping across sessions (skip secrets, guesses, and transient task state). Format: YAML frontmatter with name, summary (one concise Simplified Chinese sentence), category (preference/feedback/fact/project), scope (global or specific project name; category=project cannot use global), and Simplified Chinese Markdown body (keep code, tickers, URLs, and proper nouns as-is; keep category values and "global" in English). Empty expected_revision creates; updates require reading the current revision first.`}, func(ctx agent.Context, in writeInput) (Note, error) {
 		if ctx.AppName() != s.cfg.AppName {
 			return Note{}, ErrIdentity
 		}
