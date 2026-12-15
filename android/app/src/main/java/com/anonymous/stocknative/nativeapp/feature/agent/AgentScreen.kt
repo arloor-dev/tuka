@@ -2586,7 +2586,6 @@ private fun AgentModelSelector(
     Row(
         modifier = Modifier
             .height(32.dp)
-            .then(if (compact) Modifier else Modifier.widthIn(max = 172.dp))
             .clip(RoundedCornerShape(10.dp))
             .testTag("agent.modelSelector")
             .clickable {
