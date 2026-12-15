@@ -665,9 +665,9 @@ func bootstrap(ctx context.Context, cfg Config) (*App, error) {
 			if t != nil {
 				toolName = t.Name()
 			}
-			if toolName == "write_artifact" || toolName == "update_todos" {
-				return nil, nil
-			} // publish only the committed ADK event
+			// Work tools complete instantly; publish their results like any
+			// sibling so the todo/artifact card updates before parallel
+			// long-running tools finish and emit the merged ADK event.
 			var resultPayload any
 			if toolErr != nil {
 				resultPayload = map[string]any{"error": toolErr.Error()}

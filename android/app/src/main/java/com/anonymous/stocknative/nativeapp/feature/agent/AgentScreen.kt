@@ -207,6 +207,7 @@ import coil.size.Size
 import com.anonymous.stocknative.nativeapp.core.agent.AgentAttachmentDownloader
 import com.anonymous.stocknative.nativeapp.core.agent.AgentCacheAnomaly
 import com.anonymous.stocknative.nativeapp.core.agent.AgentChatModel
+import com.anonymous.stocknative.nativeapp.core.agent.AgentEarlyToolResult
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentProviderCatalogResponse
 import com.anonymous.stocknative.nativeapp.core.agent.AgentImageProxy
@@ -1271,8 +1272,8 @@ internal fun AgentChatContent(
     var selectedSubagent by remember(conversationKey) {
         mutableStateOf<SelectedSubagentRef?>(null)
     }
-    val toolExecutions = remember(uiState.events) {
-        buildToolExecutionIndex(uiState.events)
+    val toolExecutions = remember(uiState.events, uiState.earlyToolResults) {
+        buildToolExecutionIndex(uiState.events, uiState.earlyToolResults)
     }
     val cards = remember(toolExecutions, uiState.events) { workCards(uiState.events, toolExecutions) }
     val documents = remember(cards) { cards.associateBy { it.location } }
@@ -3213,7 +3214,10 @@ private data class MutableToolExecution(
 )
 
 /** 使用 invocationId + callId 精确关联调用与返回，避免并行工具或跨轮调用串线。 */
-internal fun buildToolExecutionIndex(events: List<AgentEvent>): ToolExecutionIndex {
+internal fun buildToolExecutionIndex(
+    events: List<AgentEvent>,
+    earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
+): ToolExecutionIndex {
     val calls = mutableMapOf<ToolPartLocation, MutableToolExecution>()
     val pending = mutableMapOf<Pair<String, String>, MutableList<MutableToolExecution>>()
     val unmatchedResults = mutableMapOf<ToolPartLocation, ToolExecution>()
@@ -3258,6 +3262,25 @@ internal fun buildToolExecutionIndex(events: List<AgentEvent>): ToolExecutionInd
                     }
                 }
             }
+        }
+    }
+
+    if (earlyToolResults.isNotEmpty()) {
+        for (execution in calls.values) {
+            if (execution.result != null) continue
+            val callId = execution.call.callId?.takeIf { it.isNotBlank() } ?: continue
+            val invocationId = execution.invocationId.orEmpty()
+            val early = earlyToolResults.firstOrNull {
+                it.callId == callId && it.invocationId == invocationId
+            } ?: earlyToolResults.firstOrNull {
+                it.callId == callId && (invocationId.isBlank() || it.invocationId.isBlank())
+            } ?: continue
+            execution.result = AgentPart(
+                type = "tool_result",
+                name = early.name.ifBlank { execution.call.name },
+                callId = callId,
+                result = early.result,
+            )
         }
     }
 

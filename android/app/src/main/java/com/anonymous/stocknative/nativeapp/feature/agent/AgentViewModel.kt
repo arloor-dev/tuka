@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.anonymous.stocknative.nativeapp.core.agent.AGENT_MODEL_DEEPSEEK
 import com.anonymous.stocknative.nativeapp.core.agent.AgentChatModel
+import com.anonymous.stocknative.nativeapp.core.agent.AgentEarlyToolResult
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentFileInput
 import com.anonymous.stocknative.nativeapp.core.agent.AgentImageInput
@@ -102,6 +103,7 @@ data class AgentUiState(
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
     val conversationLoading: Boolean = false,
     val running: Boolean = false,
+    val earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
     val compacting: Boolean = false,
     val canCompact: Boolean? = null,
     /** 当前会话待用户确认的 ask_user 提问。 */
@@ -220,6 +222,7 @@ internal data class ConversationView(
     val canCompact: Boolean? = null,
     val events: List<AgentEvent> = emptyList(),
     val imageDimensions: Map<String, ImageDimension> = emptyMap(),
+    val earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
     val running: Boolean = false,
     val backgroundSyncing: Boolean = false,
     val streamError: String? = null,
@@ -666,6 +669,7 @@ class AgentViewModel(
                 imageDimensions = emptyMap(),
                 conversationLoading = false,
                 running = false,
+                earlyToolResults = emptyList(),
                 pendingQuestion = null,
                 answeringQuestion = false,
                 questionError = null,
@@ -1054,6 +1058,28 @@ class AgentViewModel(
                                             defaultChatModels = state.defaultChatModels + (provider to updated),
                                             modelCatalog = if (state.selectedModel == provider) null else state.modelCatalog,
                                         )
+                                    }
+                                }
+                            }
+                            "tool_completed" -> {
+                                val sid = payloadObj?.get("sessionId")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                if (sid.isNotEmpty() && payloadObj != null) {
+                                    val item = runCatching {
+                                        json.decodeFromJsonElement<AgentEarlyToolResult>(payloadObj)
+                                    }.getOrNull()
+                                    if (item != null && item.callId.isNotBlank()) {
+                                        val early = item.copy(
+                                            callId = item.callId.trim(),
+                                            invocationId = item.invocationId.trim(),
+                                        )
+                                        updateConversation(sessionKey(sid)) { view ->
+                                            view.copy(
+                                                earlyToolResults = upsertEarlyToolResult(
+                                                    view.earlyToolResults,
+                                                    early,
+                                                ),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1644,6 +1670,7 @@ class AgentViewModel(
                     compacting = next.compacting,
                     canCompact = next.canCompact,
                     imageDimensions = next.imageDimensions,
+                    earlyToolResults = next.earlyToolResults,
                     running = next.running,
                     pendingQuestion = next.pendingQuestion,
                     queuedMessages = next.queuedMessages,
@@ -1671,6 +1698,7 @@ class AgentViewModel(
                 pendingComposerPrompt = null,
                 events = view.events,
                 imageDimensions = view.imageDimensions,
+                earlyToolResults = view.earlyToolResults,
                 conversationLoading = loading,
                 running = view.running,
                 pendingQuestion = view.pendingQuestion,
@@ -2063,6 +2091,7 @@ class AgentViewModel(
             it.copy(
                 events = it.events + optimisticEvent,
                 canCompact = null,
+                earlyToolResults = emptyList(),
                 running = true,
                 backgroundSyncing = false,
                 streamError = null,
@@ -2227,6 +2256,7 @@ class AgentViewModel(
                                             (streamAccepted || event.id != optimisticEvent.id)
                                     },
                                     canCompact = if (streamAccepted) it.canCompact else previousCanCompact,
+                                    earlyToolResults = emptyList(),
                                     running = false,
                                     backgroundSyncing = false,
                                     pendingQuestion = null,
@@ -2307,7 +2337,12 @@ class AgentViewModel(
                         }
                         completed && !stream.suppressRecovery -> {
                             updateConversation(stream.key) {
-                                it.copy(running = false, backgroundSyncing = false, pendingQuestion = null)
+                                it.copy(
+                                    running = false,
+                                    backgroundSyncing = false,
+                                    earlyToolResults = emptyList(),
+                                    pendingQuestion = null,
+                                )
                             }
                             drainQueuedMessage(stream.key)
                         }
@@ -2347,6 +2382,7 @@ class AgentViewModel(
             it.copy(
                 running = false,
                 backgroundSyncing = false,
+                earlyToolResults = emptyList(),
                 pendingQuestion = null,
                 events = it.events.filter { event -> !event.partial },
                 streamError = "已停止本次回答。",
@@ -2464,7 +2500,13 @@ class AgentViewModel(
         oldStream?.coalescer?.discard()
         oldStream?.job?.cancel()
         updateConversation(key) {
-            it.copy(queuedMessages = emptyList(), running = false, backgroundSyncing = false, pendingQuestion = null)
+            it.copy(
+                queuedMessages = emptyList(),
+                running = false,
+                backgroundSyncing = false,
+                earlyToolResults = emptyList(),
+                pendingQuestion = null,
+            )
         }
         viewModelScope.launch {
             val result = runCatching {
@@ -2653,6 +2695,7 @@ class AgentViewModel(
                 events = normalizePersistedEvents(detail.events),
                 canCompact = detail.canCompact,
                 imageDimensions = detail.imageDimensions,
+                earlyToolResults = if (detail.running) detail.earlyToolResults else emptyList(),
                 running = detail.running,
                 backgroundSyncing = detail.running,
                 pendingQuestion = detail.pendingQuestion,
@@ -2817,6 +2860,7 @@ class AgentViewModel(
                             view.copy(
                                 events = merged,
                                 running = batch.running,
+                                earlyToolResults = if (batch.running) batch.earlyToolResults else emptyList(),
                                 backgroundSyncing = batch.running,
                                 pendingQuestion = batch.pendingQuestion,
                                 streamError = if (!batch.running) batchError else null,
@@ -2870,6 +2914,7 @@ class AgentViewModel(
                         view.copy(
                             events = normalizePersistedEvents(detail.events),
                             imageDimensions = detail.imageDimensions,
+                            earlyToolResults = emptyList(),
                             running = false,
                             backgroundSyncing = false,
                             pendingQuestion = null,
@@ -3154,6 +3199,20 @@ private fun aggregateTurnParts(parts: List<AgentPart>): List<AgentPart> {
 
 internal fun normalizePersistedEvents(events: List<AgentEvent>): List<AgentEvent> =
     events.map(::normalizeCompletedEvent)
+
+internal fun upsertEarlyToolResult(
+    current: List<AgentEarlyToolResult>,
+    incoming: AgentEarlyToolResult,
+): List<AgentEarlyToolResult> {
+    if (incoming.callId.isBlank()) return current
+    val index = current.indexOfFirst {
+        it.callId == incoming.callId && it.invocationId == incoming.invocationId
+    }
+    if (index >= 0) {
+        return current.toMutableList().also { it[index] = incoming }
+    }
+    return current + incoming
+}
 
 private fun normalizeCompletedEvent(event: AgentEvent): AgentEvent {
     if (event.partial || event.isUser) return event

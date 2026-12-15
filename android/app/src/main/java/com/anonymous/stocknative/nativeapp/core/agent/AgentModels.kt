@@ -288,6 +288,14 @@ data class AgentGlobalEvent(
 data class ImageDimension(val width: Int = 0, val height: Int = 0)
 
 @Serializable
+data class AgentEarlyToolResult(
+    val invocationId: String = "",
+    val callId: String = "",
+    val name: String = "",
+    val result: JsonElement? = null,
+)
+
+@Serializable
 data class SessionDetailResponse(
     val canCompact: Boolean? = null,
     val chatModel: AgentChatModel? = null,
@@ -298,6 +306,8 @@ data class SessionDetailResponse(
     val running: Boolean = false,
     /** 当前会话阻塞等待用户确认的 ask_user 提问。 */
     val pendingQuestion: AgentPendingQuestion? = null,
+    /** 并行工具中已提前完成的工具结果，待完整 tool_result 事件到达后替换。 */
+    val earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
 )
 
 /** 活动 run 的临时 event 流快照；cursor 只在该 run 生命周期内有效。 */
@@ -308,6 +318,7 @@ data class RunEventsResponse(
     val running: Boolean = false,
     val pendingQuestion: AgentPendingQuestion? = null,
     val error: JsonElement? = null,
+    val earlyToolResults: List<AgentEarlyToolResult> = emptyList(),
 )
 
 /** Tuka EventView 的 part: text / thinking / tool_call / tool_result / hosted_tool_status / image / file。 */

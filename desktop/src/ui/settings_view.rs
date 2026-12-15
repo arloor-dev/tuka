@@ -1536,7 +1536,7 @@ pub fn render_models_panel<T: 'static>(
             render_section_card_with_header(
                 "models.opencode-go",
                 "OpenCode Go",
-                "填写订阅工作区的 API Key。使用 DeepSeek 时，请在 OpenCode 隐私设置中允许 Global 区域。",
+                "填写订阅工作区的 API Key。使用 DeepSeek 时，请在 OpenCode 隐私设置中开启「允许使用托管在中国的模型」。",
                 Some(model_logo_badge("opencode-go", cx)),
                 Some(render_config_badge(
                     configured_flags[0],

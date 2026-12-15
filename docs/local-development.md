@@ -59,7 +59,7 @@ chmod +x scripts/dev.sh
 
 ### OpenCode Go
 
-1. 在桌面端「设置 → 模型 → OpenCode Go」填写已开通 Go 的工作区 API Key，保存后在新对话选择 OpenCode Go。无需修改 OpenAI 或 DeepSeek 的模型配置。使用 DeepSeek 时，检查 [OpenCode 工作区隐私设置](https://opencode.ai/docs/console/go/) 是否允许 **Global** 区域。
+1. 在桌面端「设置 → 模型 → OpenCode Go」填写已开通 Go 的工作区 API Key，保存后在新对话选择 OpenCode Go。无需修改 OpenAI 或 DeepSeek 的模型配置。使用 DeepSeek 时，在 [OpenCode 工作区隐私设置](https://opencode.ai/docs/console/go/) 的「地区」中开启 **允许使用托管在中国的模型**（该页面没有单独的 Global 选项）。
 2. 模型留空默认使用 `deepseek-v4.1-flash`，也可从目录选择其他支持工具的 Go 对话模型。图片支持以具体模型的目录声明为准；未取得目录时仅默认 Flash 可用图片。目录不代表当前工作区一定有权调用。命令行可通过 `OPENCODE_API_KEY`、`OPENCODE_MODEL` 配置；提供商 ID 和 `config.json` 配置节均为 `opencode-go`，网关地址固定。
 3. 联网搜索与 DeepSeek 各自保存偏好。默认 `webSearchMode: "deepseek_native"` 直接读取已有 DeepSeek 的 API Key 和 Base URL，查询发往该地址的 `/v1/tools/search`，费用由 DeepSeek 账户承担。没有 DeepSeek Key 仍可对话，但不能使用该搜索方式。
 4. 切换到「其他模型内置搜索能力」（`hosted_model`）时，按 `webSearchPriority` 选首个已配置项，默认 Grok → OpenAI（包括 ChatGPT 登录）→ Gemini。查询由对应账户处理，失败不会自动转给下一家。

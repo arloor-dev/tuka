@@ -6304,6 +6304,48 @@ mod tests {
     }
 
     #[test]
+    fn parallel_update_todos_applies_early_result_before_shell_finishes() {
+        use serde_json::json;
+        let mut vm = SessionViewModel::new("stream");
+        let event = json!({"id":"call","invocationId":"inv","responseId":"call",
+            "author":"assistant","usage":{"inputTokens":100,"outputTokens":10},
+            "partial":false,"parts":[
+                {"type":"tool_call","name":"update_todos","callId":"u1",
+                 "args":{"todos":[
+                    {"id":"a","content":"发布 Android APK","status":"completed"},
+                    {"id":"b","content":"构建 macOS","status":"in_progress"}
+                 ]}},
+                {"type":"tool_call","name":"shell","callId":"s1",
+                 "args":{"command":"./scripts/bundle-macos.sh"}}
+            ]});
+        vm.apply_event(&serde_json::from_value(event).unwrap());
+        let items = timeline_items(&vm.turns, true);
+        let sources = resolve_activity_todo_sources(&vm.turns, &items);
+        assert!(
+            activity_todos(&vm.turns, &sources[0])
+                .next()
+                .is_none(),
+            "todo card must wait for the tool result"
+        );
+        assert!(vm.apply_early_tool_result(
+            "inv",
+            "u1",
+            Some(json!({"count":2,"completed":1,"active":true}))
+        ));
+        let items = timeline_items(&vm.turns, true);
+        let sources = resolve_activity_todo_sources(&vm.turns, &items);
+        let latest = activity_todos(&vm.turns, &sources[0]).next().unwrap();
+        assert_eq!(todo_progress(latest.items), (1, 2));
+        assert_eq!(latest.items[1]["status"], "in_progress");
+        let shell = vm.turns[0]
+            .tool_calls
+            .iter()
+            .find(|call| call.name == "shell")
+            .unwrap();
+        assert!(!shell.completed, "shell sibling is still running");
+    }
+
+    #[test]
     fn todo_group_keeps_latest_snapshot_and_omits_todo_only_requests() {
         use serde_json::json;
         let todos = |id: &str, status: &str| {

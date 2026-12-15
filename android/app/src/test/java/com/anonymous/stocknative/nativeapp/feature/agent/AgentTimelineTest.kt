@@ -1,6 +1,7 @@
 package com.anonymous.stocknative.nativeapp.feature.agent
 
 import com.anonymous.stocknative.nativeapp.core.agent.AgentCacheAnomaly
+import com.anonymous.stocknative.nativeapp.core.agent.AgentEarlyToolResult
 import com.anonymous.stocknative.nativeapp.core.agent.AgentEvent
 import com.anonymous.stocknative.nativeapp.core.agent.AgentPart
 import com.anonymous.stocknative.nativeapp.core.agent.AgentUsage
@@ -768,5 +769,71 @@ class AgentTimelineTest {
         assertFalse(hasCompactableHistory(listOf(userTurn, completedManual)))
         assertTrue(hasCompactableHistory(listOf(userTurn, completedManual, userTurn.copy(id = "u2"))))
         assertTrue(hasCompactableHistory(listOf(userTurn, failedManual)))
+    }
+
+    @Test
+    fun earlyTodoResultUpdatesCardWhileParallelToolRuns() {
+        val callEvent = AgentEvent(
+            id = "call",
+            invocationId = "inv",
+            responseId = "call",
+            author = "assistant",
+            partial = false,
+            parts = listOf(
+                AgentPart(
+                    type = "tool_call",
+                    name = "update_todos",
+                    callId = "u1",
+                    args = buildJsonObject {
+                        put("todos", buildJsonArray {
+                            add(buildJsonObject {
+                                put("id", JsonPrimitive("a"))
+                                put("content", JsonPrimitive("发布 Android APK"))
+                                put("status", JsonPrimitive("completed"))
+                            })
+                            add(buildJsonObject {
+                                put("id", JsonPrimitive("b"))
+                                put("content", JsonPrimitive("构建 macOS"))
+                                put("status", JsonPrimitive("in_progress"))
+                            })
+                        })
+                    },
+                ),
+                AgentPart(
+                    type = "tool_call",
+                    name = "shell",
+                    callId = "s1",
+                    args = buildJsonObject { put("command", JsonPrimitive("./scripts/bundle-macos.sh")) },
+                ),
+            ),
+        )
+        val early = AgentEarlyToolResult(
+            invocationId = "inv",
+            callId = "u1",
+            name = "update_todos",
+            result = buildJsonObject {
+                put("count", JsonPrimitive(2))
+                put("completed", JsonPrimitive(1))
+                put("active", JsonPrimitive(true))
+            },
+        )
+        val before = buildToolExecutionIndex(listOf(callEvent))
+        assertTrue(
+            before.byCallLocation.values.none { it.call?.name == "update_todos" && it.result != null },
+        )
+        val index = buildToolExecutionIndex(listOf(callEvent), listOf(early))
+        val card = workCards(listOf(callEvent), index).single()
+        assertEquals("任务清单 1/2 · 构建 macOS", card.heading)
+        assertNull(index.byCallLocation.values.single { it.call?.callId == "s1" }.result)
+    }
+
+    @Test
+    fun upsertEarlyToolResultReplacesSameCall() {
+        val first = AgentEarlyToolResult(invocationId = "inv", callId = "u1", name = "update_todos")
+        val updated = first.copy(
+            result = buildJsonObject { put("count", JsonPrimitive(1)) },
+        )
+        assertEquals(listOf(updated), upsertEarlyToolResult(listOf(first), updated))
+        assertEquals(listOf(first), upsertEarlyToolResult(emptyList(), first))
     }
 }
