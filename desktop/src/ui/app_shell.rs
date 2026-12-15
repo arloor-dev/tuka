@@ -542,6 +542,7 @@ impl TukaApp {
                 if this
                     .update(cx, |this, cx| {
                         this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
+                        this.refresh_codex_usage(UsageRefresh::Automatic, cx);
                         this.notify_if_visible(cx);
                     })
                     .is_err()
@@ -1059,6 +1060,7 @@ impl TukaApp {
         if visible {
             self.window_visible_notify.notify_waiters();
             self.refresh_opencode_usage(UsageRefresh::PageOpen, cx);
+            self.refresh_codex_usage(UsageRefresh::PageOpen, cx);
             if std::mem::take(&mut self.hidden_refresh_sessions) {
                 self.refresh_sessions(cx);
             }
@@ -2412,6 +2414,7 @@ impl TukaApp {
                     {
                         this.prefill_provider_models(cx);
                         this.refresh_opencode_usage(UsageRefresh::Automatic, cx);
+                        this.refresh_codex_usage(UsageRefresh::Automatic, cx);
                     }
                     this.feishu_status = f_stat;
                     this.feishu_bind = f_bind;
@@ -2855,6 +2858,7 @@ impl TukaApp {
                                     String::new()
                                 };
                                 this.set_oauth_status(status);
+                                this.refresh_codex_usage(UsageRefresh::PageOpen, cx);
                                 changed = true;
                                 if !was_busy && !is_silent {
                                     if ready {
@@ -3727,6 +3731,7 @@ impl TukaApp {
         self.record_nav(NavEntry::Settings(tab));
         if tab == SettingsTab::Models {
             self.refresh_opencode_usage(UsageRefresh::PageOpen, cx);
+            self.refresh_codex_usage(UsageRefresh::PageOpen, cx);
             self.prefill_provider_models(cx);
             self.refresh_models(cx);
         }
@@ -6915,6 +6920,56 @@ impl TukaApp {
                 if this
                     .settings_inputs
                     .opencode_usage
+                    .finish(generation, result)
+                    && this.active_page == ActivePage::Settings
+                    && this.settings_tab == SettingsTab::Models
+                {
+                    this.notify_if_visible(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_codex_usage(&mut self, trigger: UsageRefresh, cx: &mut Context<Self>) {
+        if !self.window_visible
+            || self.active_page != ActivePage::Settings
+            || self.settings_tab != SettingsTab::Models
+        {
+            return;
+        }
+        let use_openai_oauth = self
+            .openai_oauth_mode_draft
+            .unwrap_or_else(|| self.default_use_openai_oauth());
+        let has_accounts = self
+            .settings
+            .open_ai_oauth
+            .as_ref()
+            .is_some_and(|s| !s.accounts.is_empty());
+        if !use_openai_oauth || !has_accounts {
+            return;
+        }
+        let inputs = &mut self.settings_inputs;
+        let generation = inputs.catalog_generation + 1;
+        if !inputs
+            .codex_usage
+            .begin(trigger, Instant::now(), generation)
+        {
+            return;
+        }
+        inputs.catalog_generation = generation;
+        let api = self.api.clone();
+        let task = self.rt.spawn(async move { api.openai_oauth_usage().await });
+        cx.spawn(async move |this, cx| {
+            let result = match task.await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(_) => Err("查询已中止".into()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .settings_inputs
+                    .codex_usage
                     .finish(generation, result)
                     && this.active_page == ActivePage::Settings
                     && this.settings_tab == SettingsTab::Models
@@ -17450,6 +17505,7 @@ impl TukaApp {
                     }
                 },
                 |this, cx| this.refresh_opencode_usage(UsageRefresh::Manual, cx),
+                |this, cx| this.refresh_codex_usage(UsageRefresh::Manual, cx),
                 |this, use_google_ai_studio, _, cx| {
                     if !this.settings_saving {
                         let default_mode = this.default_use_google_ai_studio();
@@ -17465,6 +17521,9 @@ impl TukaApp {
                         this.openai_oauth_mode_draft =
                             (use_openai_oauth != default_mode).then_some(use_openai_oauth);
                         this.prefill_provider_models(cx);
+                        if use_openai_oauth {
+                            this.refresh_codex_usage(UsageRefresh::PageOpen, cx);
+                        }
                         cx.notify();
                     }
                 },

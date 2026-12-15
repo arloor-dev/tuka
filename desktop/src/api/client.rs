@@ -869,6 +869,15 @@ impl ApiClient {
         Self::check_json(resp, None).await
     }
 
+    pub async fn openai_oauth_usage(&self) -> Result<CodexUsageSnapshot> {
+        let resp = self
+            .request(Method::GET, "/api/chat/auth/openai/usage")
+            .timeout(SESSION_RPC_TIMEOUT)
+            .send()
+            .await?;
+        Self::check_json(resp, None).await
+    }
+
     pub async fn switch_openai_oauth_account(
         &self,
         account_id: &str,

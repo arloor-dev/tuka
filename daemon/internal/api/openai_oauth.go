@@ -49,6 +49,8 @@ func (s *Server) writeOpenAIOAuthError(w http.ResponseWriter, op string, err err
 	}
 }
 
+var queryLocalCodexUsage = openaioauth.QueryLocalCodexUsage
+
 func (s *Server) getOpenAIOAuthStatus(w http.ResponseWriter, request *http.Request) {
 	if !s.requireLocalOpenAIOAuth(w, request) {
 		return
@@ -56,6 +58,20 @@ func (s *Server) getOpenAIOAuthStatus(w http.ResponseWriter, request *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": s.cfg.OpenAIOAuth.Status(),
 	})
+}
+
+func (s *Server) getOpenAIOAuthUsage(w http.ResponseWriter, request *http.Request) {
+	if !s.requireLocalOpenAIOAuth(w, request) {
+		return
+	}
+	st := s.cfg.OpenAIOAuth.Status()
+	snapshot, err := queryLocalCodexUsage(request.Context(), st.Accounts, openaioauth.CodexUsageOptions{})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "unavailable", "查询本机 Codex 订阅用量失败，请检查网络")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, snapshot)
 }
 
 func (s *Server) startOpenAIOAuth(w http.ResponseWriter, request *http.Request) {

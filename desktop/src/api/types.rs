@@ -746,6 +746,63 @@ pub struct StartOpenAiOAuthResponse {
     pub status: OpenAiOAuthStatus,
 }
 
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexUsageWindow {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub used_percent: u8,
+    #[serde(default)]
+    pub limit_window_seconds: i64,
+    #[serde(default)]
+    pub reset_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexUsageCredits {
+    #[serde(default)]
+    pub has_credits: bool,
+    #[serde(default)]
+    pub unlimited: bool,
+    #[serde(default)]
+    pub balance: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexUsageSnapshot {
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub chatgpt_account_id: String,
+    #[serde(default)]
+    pub plan_type: String,
+    #[serde(default)]
+    pub matched_account_id: String,
+    #[serde(default)]
+    pub allowed: bool,
+    #[serde(default)]
+    pub limit_reached: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub windows: Vec<CodexUsageWindow>,
+    #[serde(default)]
+    pub credits: Option<CodexUsageCredits>,
+    #[serde(default)]
+    pub fetched_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicSettings {

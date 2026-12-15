@@ -205,6 +205,185 @@ impl OpenCodeUsage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexUsageMeter {
+    id: String,
+    title: String,
+    percent: u8,
+    reset_text: Option<String>,
+}
+
+#[derive(Default)]
+pub struct CodexUsage {
+    pending: Option<u64>,
+    last_attempt: Option<Instant>,
+    snapshot: Option<CodexUsageSnapshot>,
+    error: Option<String>,
+}
+
+impl CodexUsage {
+    pub fn begin(&mut self, trigger: UsageRefresh, now: Instant, generation: u64) -> bool {
+        let interval = match trigger {
+            UsageRefresh::PageOpen => Duration::from_secs(30),
+            UsageRefresh::Automatic => Duration::from_secs(5 * 60),
+            UsageRefresh::Manual => Duration::ZERO,
+        };
+        if self.pending.is_some()
+            || self
+                .last_attempt
+                .is_some_and(|last| now.duration_since(last) < interval)
+        {
+            return false;
+        }
+        self.last_attempt = Some(now);
+        self.pending = Some(generation);
+        true
+    }
+
+    pub fn finish(
+        &mut self,
+        generation: u64,
+        result: Result<CodexUsageSnapshot, String>,
+    ) -> bool {
+        if self.pending != Some(generation) {
+            return false;
+        }
+        self.pending = None;
+        match result {
+            Ok(snapshot) => {
+                self.snapshot = Some(snapshot);
+                self.error = None;
+            }
+            Err(err) => self.error = Some(err),
+        }
+        true
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn matched_account_id(&self, accounts: &[OpenAiOAuthAccount]) -> Option<String> {
+        let snapshot = self.snapshot.as_ref()?;
+        match_codex_usage_account(snapshot, accounts)
+    }
+
+    fn meters(&self) -> Vec<CodexUsageMeter> {
+        self.meters_at(unix_now_secs())
+    }
+
+    fn meters_at(&self, now: i64) -> Vec<CodexUsageMeter> {
+        let Some(snapshot) = self.snapshot.as_ref().filter(|s| s.available) else {
+            return Vec::new();
+        };
+        let mut windows = snapshot.windows.clone();
+        windows.sort_by(|a, b| match (a.limit_window_seconds > 0, b.limit_window_seconds > 0) {
+            (true, true) => a.limit_window_seconds.cmp(&b.limit_window_seconds),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => std::cmp::Ordering::Equal,
+        });
+        windows
+            .into_iter()
+            .map(|win| {
+                let reset_text =
+                    crate::ui::sidebar_model::parse_rfc3339_unix_secs(&win.reset_at)
+                        .map(|(unix, _, _)| format_reset_countdown(unix, now));
+                CodexUsageMeter {
+                    title: format_codex_window_title(win.limit_window_seconds, &win.id),
+                    id: win.id,
+                    percent: win.used_percent.min(100),
+                    reset_text,
+                }
+            })
+            .collect()
+    }
+}
+
+fn match_codex_usage_account(
+    snapshot: &CodexUsageSnapshot,
+    accounts: &[OpenAiOAuthAccount],
+) -> Option<String> {
+    let matched = snapshot.matched_account_id.trim();
+    if !matched.is_empty() && accounts.iter().any(|acct| acct.id == matched) {
+        return Some(matched.to_string());
+    }
+
+    let target_acct_id = snapshot.chatgpt_account_id.trim();
+    if !target_acct_id.is_empty() {
+        if let Some(acct) = accounts.iter().find(|acct| {
+            let ws = acct.chatgpt_account_id.trim();
+            !ws.is_empty() && ws.eq_ignore_ascii_case(target_acct_id)
+        }) {
+            return Some(acct.id.clone());
+        }
+    }
+
+    let target_email = snapshot.email.trim();
+    if !target_email.is_empty() {
+        let mut first_match: Option<&OpenAiOAuthAccount> = None;
+        for acct in accounts {
+            if acct.email.trim().eq_ignore_ascii_case(target_email) {
+                if acct.active {
+                    return Some(acct.id.clone());
+                }
+                if first_match.is_none() {
+                    first_match = Some(acct);
+                }
+            }
+        }
+        if let Some(acct) = first_match {
+            return Some(acct.id.clone());
+        }
+    }
+
+    let target_name = snapshot.name.trim();
+    if !target_name.is_empty() {
+        let mut first_match: Option<&OpenAiOAuthAccount> = None;
+        for acct in accounts {
+            if !target_email.is_empty() && !acct.email.trim().is_empty() {
+                continue;
+            }
+            if acct.name.trim().eq_ignore_ascii_case(target_name) {
+                if acct.active {
+                    return Some(acct.id.clone());
+                }
+                if first_match.is_none() {
+                    first_match = Some(acct);
+                }
+            }
+        }
+        if let Some(acct) = first_match {
+            return Some(acct.id.clone());
+        }
+    }
+
+    None
+}
+
+fn format_codex_window_title(limit_window_seconds: i64, id: &str) -> String {
+    if limit_window_seconds <= 0 {
+        return if id == "secondary" {
+            "次级窗口".to_string()
+        } else {
+            "当前窗口".to_string()
+        };
+    }
+    if limit_window_seconds == 86_400 {
+        return "24 小时".to_string();
+    }
+    if limit_window_seconds > 86_400 && limit_window_seconds % 86_400 == 0 {
+        return format!("{} 天", limit_window_seconds / 86_400);
+    }
+    if limit_window_seconds % 3_600 == 0 {
+        return format!("{} 小时", limit_window_seconds / 3_600);
+    }
+    if limit_window_seconds % 60 == 0 {
+        return format!("{} 分钟", limit_window_seconds / 60);
+    }
+    format!("{} 小时", (limit_window_seconds + 1_800) / 3_600)
+}
+
 fn unix_now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -451,6 +630,7 @@ pub struct SettingsInputs {
     pub opencode_key: Entity<InputState>,
     pub opencode_model: Entity<InputState>,
     pub opencode_usage: OpenCodeUsage,
+    pub codex_usage: CodexUsage,
     pub grok_key: Entity<InputState>,
     pub grok_base: Entity<InputState>,
     pub grok_model: Entity<InputState>,
@@ -518,6 +698,7 @@ impl SettingsInputs {
             opencode_model: cx
                 .new(|cx| InputState::new(window, cx).placeholder("deepseek-v4.1-flash")),
             opencode_usage: OpenCodeUsage::default(),
+            codex_usage: CodexUsage::default(),
             grok_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -1248,6 +1429,7 @@ pub fn render_models_panel<T: 'static>(
     + Copy
     + 'static,
     on_query_usage: impl Fn(&mut T, &mut Context<T>) + 'static,
+    on_query_codex_usage: impl Fn(&mut T, &mut Context<T>) + 'static,
     on_select_gemini_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_select_openai_mode: impl Fn(&mut T, bool, &mut Window, &mut Context<T>) + 'static,
     on_start_openai_oauth: impl Fn(&mut T, bool, Option<String>, &mut Window, &mut Context<T>)
@@ -1923,6 +2105,18 @@ pub fn render_models_panel<T: 'static>(
                     quiet
                 };
                 let last_err = openai_oauth.last_error.clone();
+                let codex_usage = &inputs.codex_usage;
+                let codex_usage_pending = codex_usage.is_pending();
+                let codex_snapshot = codex_usage.snapshot.as_ref();
+                let codex_matched_id = codex_usage.matched_account_id(&accounts);
+                let codex_meters = codex_usage.meters();
+                let codex_error = codex_usage.error.clone();
+                let tile_bg = if is_dark {
+                    theme.popover.opacity(0.90)
+                } else {
+                    theme.popover
+                };
+                let track_bg = theme.border.opacity(if is_dark { 0.90 } else { 0.85 });
 
                 let mut email_counts: std::collections::HashMap<String, usize> =
                     std::collections::HashMap::new();
@@ -1994,6 +2188,22 @@ pub fn render_models_panel<T: 'static>(
                                         })
                                         .when(!is_pending && is_connected && !accounts.is_empty(), |row| {
                                             row.child(
+                                                Button::new("openai-oauth-usage-refresh")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(Icon::new(IconName::RefreshCw).xsmall())
+                                                    .label(if codex_usage_pending {
+                                                        "刷新中…"
+                                                    } else {
+                                                        "刷新用量"
+                                                    })
+                                                    .tooltip("读取本机 ~/.codex/auth.json 查询订阅用量，模型页可见时约每 5 分钟自动刷新")
+                                                    .disabled(codex_usage_pending)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        on_query_codex_usage(this, cx);
+                                                    })),
+                                            )
+                                            .child(
                                                 Button::new("openai-oauth-add-account")
                                                     .secondary()
                                                     .xsmall()
@@ -2075,7 +2285,26 @@ pub fn render_models_panel<T: 'static>(
                                     theme.warning
                                 };
                                 let label = acct.display_label();
-                                let plan_label = format_openai_plan_label(&acct.plan_type);
+                                let matched_codex = codex_matched_id
+                                    .as_deref()
+                                    .is_some_and(|id| id == acct.id);
+                                let effective_plan = if !acct.plan_type.trim().is_empty() {
+                                    acct.plan_type.as_str()
+                                } else if matched_codex {
+                                    codex_snapshot
+                                        .map(|s| s.plan_type.as_str())
+                                        .unwrap_or("")
+                                } else {
+                                    ""
+                                };
+                                let plan_label = format_openai_plan_label(effective_plan);
+                                let show_codex_meters =
+                                    matched_codex && codex_snapshot.is_some_and(|s| s.available);
+                                let show_codex_expired = matched_codex
+                                    && codex_snapshot.is_some_and(|s| {
+                                        !s.available && s.reason == "token_expired"
+                                    });
+                                let show_codex_inline = show_codex_meters || show_codex_expired;
                                 let dup_email = email_counts
                                     .get(&acct.email.trim().to_ascii_lowercase())
                                     .copied()
@@ -2126,7 +2355,10 @@ pub fn render_models_panel<T: 'static>(
                                         .border_color(row_border)
                                         .child(
                                             v_flex()
-                                                .flex_1()
+                                                .when(!show_codex_inline, |col| col.flex_1())
+                                                .when(show_codex_inline, |col| {
+                                                    col.flex_shrink(1.0).max_w(px(260.))
+                                                })
                                                 .min_w_0()
                                                 .gap_0p5()
                                                 .child(
@@ -2225,10 +2457,226 @@ pub fn render_models_panel<T: 'static>(
                                                     )
                                                 }),
                                         )
+                                        .when(show_codex_inline, |row| {
+                                            let mut slot = h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .items_center()
+                                                .justify_start()
+                                                .gap_2()
+                                                .flex_wrap();
+                                            if show_codex_meters {
+                                                let snapshot = codex_snapshot.unwrap();
+                                                if codex_meters.is_empty() {
+                                                    let summary = if snapshot
+                                                        .credits
+                                                        .as_ref()
+                                                        .is_some_and(|c| c.unlimited)
+                                                    {
+                                                        "无限额度"
+                                                    } else {
+                                                        "当前无窗口限制"
+                                                    };
+                                                    slot = slot.child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded(px(6.))
+                                                            .bg(tile_bg)
+                                                            .border_1()
+                                                            .border_color(card_border)
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(summary),
+                                                    );
+                                                } else {
+                                                    let single_window = codex_meters.len() == 1;
+                                                    for meter in &codex_meters {
+                                                        let level = usage_level(meter.percent);
+                                                        let bar_color = match level {
+                                                            UsageLevel::Normal => theme.primary,
+                                                            UsageLevel::Warning => theme.warning,
+                                                            UsageLevel::Danger => theme.danger,
+                                                        };
+                                                        let percent_color = match level {
+                                                            UsageLevel::Normal => theme.foreground,
+                                                            UsageLevel::Warning => theme.warning,
+                                                            UsageLevel::Danger => theme.danger,
+                                                        };
+                                                        let ratio = (meter.percent as f32 / 100.0)
+                                                            .clamp(0.0, 1.0);
+                                                        let aria_label = match &meter.reset_text {
+                                                            Some(reset) => format!(
+                                                                "{}已用 {}%，{}",
+                                                                meter.title, meter.percent, reset
+                                                            ),
+                                                            None => format!(
+                                                                "{}已用 {}%",
+                                                                meter.title, meter.percent
+                                                            ),
+                                                        };
+                                                        let mut tile = v_flex()
+                                                            .id(named_id(format!(
+                                                                "openai-oauth-usage:{idx}:{}",
+                                                                meter.id
+                                                            )))
+                                                            .role(Role::Group)
+                                                            .aria_label(aria_label)
+                                                            .flex_1()
+                                                            .min_w(px(if single_window {
+                                                                148.
+                                                            } else {
+                                                                124.
+                                                            }))
+                                                            .max_w(px(if single_window {
+                                                                220.
+                                                            } else {
+                                                                188.
+                                                            }))
+                                                            .gap_1()
+                                                            .px_2p5()
+                                                            .py_1p5()
+                                                            .rounded(px(6.))
+                                                            .bg(tile_bg)
+                                                            .border_1()
+                                                            .border_color(card_border)
+                                                            .child(
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .items_baseline()
+                                                                    .justify_between()
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(
+                                                                                theme
+                                                                                    .muted_foreground,
+                                                                            )
+                                                                            .child(
+                                                                                meter.title.clone(),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_semibold()
+                                                                            .text_color(
+                                                                                percent_color,
+                                                                            )
+                                                                            .child(format!(
+                                                                                "{}%",
+                                                                                meter.percent
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(px(4.))
+                                                                    .rounded_full()
+                                                                    .overflow_hidden()
+                                                                    .bg(track_bg)
+                                                                    .child(
+                                                                        div()
+                                                                            .h_full()
+                                                                            .w(gpui::relative(
+                                                                                ratio,
+                                                                            ))
+                                                                            .rounded_full()
+                                                                            .bg(bar_color),
+                                                                    ),
+                                                            );
+                                                        if let Some(reset) = &meter.reset_text {
+                                                            tile = tile.child(
+                                                                div()
+                                                                    .text_size(px(11.))
+                                                                    .line_height(px(14.))
+                                                                    .text_color(quiet)
+                                                                    .truncate()
+                                                                    .child(reset.clone()),
+                                                            );
+                                                        }
+                                                        slot = slot.child(tile);
+                                                    }
+                                                }
+                                                if snapshot.limit_reached {
+                                                    slot = slot.child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_full()
+                                                            .bg(theme.danger.opacity(0.14))
+                                                            .text_xs()
+                                                            .text_color(theme.danger)
+                                                            .child("已达上限"),
+                                                    );
+                                                }
+                                                if let Some(err) = codex_error.clone() {
+                                                    slot = slot.child(
+                                                        div()
+                                                            .id(named_id(format!(
+                                                                "openai-oauth-usage-stale:{idx}"
+                                                            )))
+                                                            .px_1p5()
+                                                            .py_0p5()
+                                                            .rounded_full()
+                                                            .bg(theme.warning.opacity(if is_dark {
+                                                                0.16
+                                                            } else {
+                                                                0.12
+                                                            }))
+                                                            .border_1()
+                                                            .border_color(
+                                                                theme.warning.opacity(0.30),
+                                                            )
+                                                            .text_xs()
+                                                            .text_color(theme.warning)
+                                                            .tooltip(move |window, cx| {
+                                                                Tooltip::new(err.clone())
+                                                                    .build(window, cx)
+                                                            })
+                                                            .child("刷新失败"),
+                                                    );
+                                                }
+                                            } else if show_codex_expired {
+                                                let msg = codex_snapshot
+                                                    .map(|s| s.message.clone())
+                                                    .filter(|m| !m.is_empty())
+                                                    .unwrap_or_else(|| {
+                                                        "本机 Codex CLI 登录凭据已过期，请先重新登录 Codex 后刷新".to_string()
+                                                    });
+                                                slot = slot.child(
+                                                    div()
+                                                        .id(named_id(format!(
+                                                            "openai-oauth-usage-expired:{idx}"
+                                                        )))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded(px(6.))
+                                                        .bg(theme.warning.opacity(if is_dark {
+                                                            0.14
+                                                        } else {
+                                                            0.10
+                                                        }))
+                                                        .border_1()
+                                                        .border_color(theme.warning.opacity(0.28))
+                                                        .text_xs()
+                                                        .text_color(theme.warning)
+                                                        .tooltip(move |window, cx| {
+                                                            Tooltip::new(msg.clone())
+                                                                .build(window, cx)
+                                                        })
+                                                        .child("Codex 凭据已过期，请重新登录后刷新"),
+                                                );
+                                            }
+                                            row.child(slot)
+                                        })
                                         .child(
                                             h_flex()
                                                 .items_center()
                                                 .gap_1p5()
+                                                .flex_shrink_0()
                                                 .when(!is_active, |r| {
                                                     r.child(
                                                         Button::new(named_id(format!(
@@ -2298,6 +2746,45 @@ pub fn render_models_panel<T: 'static>(
                             }
                             box_el.child(list)
                         })
+                        .when_some(
+                            if accounts.is_empty() {
+                                None
+                            } else if codex_matched_id.is_none() {
+                                if let Some(snap) = codex_snapshot.filter(|s| s.available) {
+                                    let codex_who = if !snap.email.trim().is_empty() {
+                                        snap.email.trim()
+                                    } else if !snap.name.trim().is_empty() {
+                                        snap.name.trim()
+                                    } else {
+                                        "未知用户"
+                                    };
+                                    Some((
+                                        format!(
+                                            "本机 ~/.codex/auth.json 登录账号（{codex_who}）与以上已登录账号不匹配，未关联用量"
+                                        ),
+                                        false,
+                                    ))
+                                } else if let Some(err) = codex_error {
+                                    Some((format!("本机 Codex 用量查询失败：{err}"), true))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            },
+                            |box_el, (hint, is_warn)| {
+                                box_el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if is_warn {
+                                            theme.warning
+                                        } else {
+                                            quiet
+                                        })
+                                        .child(hint),
+                                )
+                            },
+                        )
                         .when(!last_err.is_empty(), |box_el| {
                             box_el.child(
                                 a11y_alert("openai-oauth-error", last_err)
@@ -5351,7 +5838,9 @@ pub(crate) fn format_openai_plan_label(raw: &str) -> String {
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "pro" => "Pro".to_string(),
+        "prolite" => "Pro Lite".to_string(),
         "plus" => "Plus".to_string(),
+        "go" => "Go".to_string(),
         "team" => "Team".to_string(),
         "business" => "Business".to_string(),
         "enterprise" => "Enterprise".to_string(),
@@ -5484,12 +5973,13 @@ pub fn render_macos_permissions_content<T: 'static>(
 #[cfg(test)]
 mod tests {
     use super::{
-        DEEPSEEK_WEB_SEARCH_MODE_HOSTED, DEEPSEEK_WEB_SEARCH_MODE_NATIVE, OpenCodeUsage,
-        SettingsTab, UsageLevel, UsageRefresh, format_openai_plan_label,
+        CodexUsage, DEEPSEEK_WEB_SEARCH_MODE_HOSTED, DEEPSEEK_WEB_SEARCH_MODE_NATIVE,
+        OpenCodeUsage, SettingsTab, UsageLevel, UsageRefresh, format_openai_plan_label,
         move_deepseek_web_search_priority, normalize_deepseek_web_search_mode,
         normalize_deepseek_web_search_priority, usage_level,
     };
     use crate::api::client::OpenCodeUsageSnapshot;
+    use crate::api::types::{CodexUsageSnapshot, CodexUsageWindow, OpenAiOAuthAccount};
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
@@ -5605,10 +6095,82 @@ mod tests {
     #[test]
     fn format_openai_plan_label_normalizes_known_tiers() {
         assert_eq!(format_openai_plan_label("pro"), "Pro");
+        assert_eq!(format_openai_plan_label("prolite"), "Pro Lite");
         assert_eq!(format_openai_plan_label("plus"), "Plus");
+        assert_eq!(format_openai_plan_label("go"), "Go");
         assert_eq!(format_openai_plan_label("business"), "Business");
         assert_eq!(format_openai_plan_label("custom"), "Custom");
         assert_eq!(format_openai_plan_label("  "), "");
+    }
+
+    #[test]
+    fn codex_usage_matches_account_and_orders_5h_before_7d() {
+        let mut usage = CodexUsage::default();
+        let now = Instant::now();
+        assert!(usage.begin(UsageRefresh::Manual, now, 1));
+        assert!(usage.finish(
+            1,
+            Ok(CodexUsageSnapshot {
+                available: true,
+                source: "codex_auth_json".into(),
+                email: "user@example.com".into(),
+                name: "Demo".into(),
+                plan_type: "plus".into(),
+                allowed: true,
+                windows: vec![
+                    CodexUsageWindow {
+                        id: "primary".into(),
+                        used_percent: 25,
+                        limit_window_seconds: 604_800,
+                        reset_at: "2026-12-22T00:00:00Z".into(),
+                    },
+                    CodexUsageWindow {
+                        id: "secondary".into(),
+                        used_percent: 72,
+                        limit_window_seconds: 18_000,
+                        reset_at: "2026-12-16T05:30:00Z".into(),
+                    },
+                ],
+                ..Default::default()
+            })
+        ));
+
+        let accounts = vec![
+            OpenAiOAuthAccount {
+                id: "acct-1".into(),
+                active: false,
+                email: "other@example.com".into(),
+                ..Default::default()
+            },
+            OpenAiOAuthAccount {
+                id: "acct-2".into(),
+                active: true,
+                email: "User@Example.com".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            usage.matched_account_id(&accounts).as_deref(),
+            Some("acct-2")
+        );
+
+        let now_unix = crate::ui::sidebar_model::parse_rfc3339_unix_secs("2026-12-16T03:00:00Z")
+            .unwrap()
+            .0;
+        let meters = usage.meters_at(now_unix);
+        assert_eq!(meters.len(), 2);
+        assert_eq!(meters[0].title, "5 小时");
+        assert_eq!(meters[0].percent, 72);
+        assert_eq!(
+            meters[0].reset_text.as_deref(),
+            Some("2 小时 30 分后重置")
+        );
+        assert_eq!(meters[1].title, "7 天");
+        assert_eq!(meters[1].percent, 25);
+        assert_eq!(
+            meters[1].reset_text.as_deref(),
+            Some("5 天 21 小时后重置")
+        );
     }
 
     #[test]

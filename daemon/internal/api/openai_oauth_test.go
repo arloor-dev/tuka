@@ -137,6 +137,44 @@ func TestOpenAIOAuthRoutesSecurityAndLifecycle(t *testing.T) {
 				t.Fatalf("remote %s status = %d, want 403 (body=%s)", path, rec.Code, rec.Body.String())
 			}
 		}
+		reqUsage := httptest.NewRequest(http.MethodGet, "/api/chat/auth/openai/usage", nil)
+		reqUsage.Header.Set("Authorization", "Bearer "+remoteToken)
+		recUsage := httptest.NewRecorder()
+		srv.RemoteHandler().ServeHTTP(recUsage, reqUsage)
+		if recUsage.Code != http.StatusForbidden {
+			t.Fatalf("remote /api/chat/auth/openai/usage status = %d, want 403", recUsage.Code)
+		}
+	})
+
+	t.Run("local admin queries codex usage snapshot", func(t *testing.T) {
+		prev := queryLocalCodexUsage
+		defer func() { queryLocalCodexUsage = prev }()
+		queryLocalCodexUsage = func(_ context.Context, accounts []openaioauth.AccountSummary, _ openaioauth.CodexUsageOptions) (openaioauth.CodexUsageSnapshot, error) {
+			return openaioauth.CodexUsageSnapshot{
+				Available:        true,
+				Source:           "codex_auth_json",
+				Email:            "dev@example.com",
+				PlanType:         "prolite",
+				MatchedAccountID: openaioauth.MatchCodexUsageAccount(accounts, "", "dev@example.com", ""),
+				Allowed:          true,
+				Windows: []openaioauth.CodexUsageWindow{
+					{ID: "primary", UsedPercent: 9, LimitWindowSeconds: 604800, ResetAt: "2026-12-22T00:00:00Z"},
+				},
+			}, nil
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/chat/auth/openai/usage", nil)
+		req.Header.Set("Authorization", "Bearer "+localToken)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("usage status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+		}
+		if !strings.Contains(rec.Body.String(), `"matchedAccountId":"acct-1"`) || !strings.Contains(rec.Body.String(), `"usedPercent":9`) {
+			t.Fatalf("unexpected usage body: %s", rec.Body.String())
+		}
 	})
 
 	t.Run("remote handler omits openAiOAuth from settings", func(t *testing.T) {

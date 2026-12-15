@@ -582,6 +582,7 @@ func NewServer(cfg Config) (*Server, error) {
 	mux.HandleFunc("PUT /api/chat/settings/model-choice", server.updateModelChoice)
 	mux.HandleFunc("PUT /api/chat/settings", server.updateSettings)
 	mux.HandleFunc("GET /api/chat/auth/openai/status", server.getOpenAIOAuthStatus)
+	mux.HandleFunc("GET /api/chat/auth/openai/usage", server.getOpenAIOAuthUsage)
 	mux.HandleFunc("POST /api/chat/auth/openai/start", server.startOpenAIOAuth)
 	mux.HandleFunc("POST /api/chat/auth/openai/switch", server.switchOpenAIOAuth)
 	mux.HandleFunc("POST /api/chat/auth/openai/cancel", server.cancelOpenAIOAuth)
