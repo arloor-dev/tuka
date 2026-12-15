@@ -62,6 +62,87 @@ func (s *steeringSummarizer) SummarizeEvents(ctx context.Context, events []*sess
 	return s.recordingSummarizer.SummarizeEvents(ctx, events)
 }
 
+func TestCacheGuardCompactionBetweenTurns(t *testing.T) {
+	ctx := t.Context()
+	store := session.InMemoryService()
+	if _, err := store.Create(ctx, &session.CreateRequest{AppName: "testapp", UserID: "user", SessionID: "session"}); err != nil {
+		t.Fatal(err)
+	}
+	usage := &contracts.TokenUsage{InputTokens: 5000}
+	backend := &recordingBackend{events: []tukemodel.StreamEvent{
+		{Type: tukemodel.EventTextStart},
+		{Type: tukemodel.EventTextDelta, Delta: "answer"},
+		{Type: tukemodel.EventUsage, Usage: usage},
+		{Type: tukemodel.EventResponseDone, Finish: &tukemodel.Finish{Reason: "stop"}},
+	}}
+	var anomalies []PromptCacheAnomaly
+	bridge := &Bridge{
+		Backend: backend, DefaultModel: "fixture-model",
+		OnCacheAnomaly: func(a PromptCacheAnomaly) { anomalies = append(anomalies, a) },
+	}
+	root, err := agentapp.New(agentapp.Config{Name: "testagent", Model: bridge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := runner.New(runner.Config{
+		AppName: "testapp", Agent: root, SessionService: store,
+		Compaction: compactionbridge.RunnerConfig(&compaction.Config{TokenThreshold: 10000, Summarizer: &recordingSummarizer{}}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, turn := range []struct {
+		question string
+		compact  bool
+		read     int64
+		wantMiss bool
+	}{
+		{question: "first", read: 4000},
+		{question: "follow-up", read: 4000},
+		{question: "after compaction", compact: true, read: 4000},
+		// Even identical consecutive summaries establish distinct baselines.
+		{question: "after another compaction", compact: true},
+		{question: "ordinary turn", wantMiss: true},
+	} {
+		if turn.compact {
+			// Manual and idle compaction both commit through CompactIdle between runs.
+			stored, err := store.Get(ctx, &session.GetRequest{AppName: "testapp", UserID: "user", SessionID: "session"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := compactionbridge.CompactIdle(ctx, compactionbridge.IdleOptions{
+				Sessions: store, Session: stored.Session, Summarizer: &recordingSummarizer{},
+			})
+			if !result.Compacted || result.EventID == "" {
+				t.Fatalf("compaction failed: %+v", result)
+			}
+		}
+		usage.CacheReadTokens = turn.read
+		var records []contracts.PromptCacheAnomalyRecord
+		for ev, err := range run.Run(ctx, "user", "session", genai.NewContentFromText(turn.question, genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if warnings, ok := ev.CustomMetadata[contracts.PromptCacheAnomaliesMetadataKey].([]contracts.PromptCacheAnomalyRecord); ok {
+				records = append(records, warnings...)
+			}
+		}
+		if turn.wantMiss {
+			if len(records) != 1 || records[0].Code != contracts.CacheAnomalyUnexpectedMiss {
+				t.Fatalf("%s: expected a zero hit warning, got %+v", turn.question, records)
+			}
+		} else if len(records) != 0 {
+			t.Fatalf("%s: unexpected cache warning: %+v", turn.question, records)
+		}
+		if backend.request.PromptCacheKey == "" || backend.request.PromptCacheKey != backend.requests[0].PromptCacheKey {
+			t.Fatalf("%s: cache routing key missing or changed", turn.question)
+		}
+	}
+	if len(anomalies) != 1 || anomalies[0].Code != contracts.CacheAnomalyUnexpectedMiss {
+		t.Fatalf("expected only the ordinary turn's zero hit warning, got %+v", anomalies)
+	}
+}
+
 func TestRunnerCompactionUsesOutgoingPromptNotHistoricalUsage(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	previous := otel.GetTracerProvider()

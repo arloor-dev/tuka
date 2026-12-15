@@ -55,30 +55,89 @@ fn register_hidden(handle: &TextSelectionHandle, order: u64, window: &mut Window
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuoteAnchor {
+    pub x: Pixels,
+    pub line_top: Pixels,
+    pub line_bottom: Pixels,
+    pub prefer_above: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SelectionMetrics {
+    has_non_whitespace: bool,
+    first_line_top: Option<Pixels>,
+    last_line_bottom: Option<Pixels>,
+    line_height: Pixels,
+}
+
 impl TimelineSelection {
-    /// Only quote a finished selection with both ends in this timeline. The
-    /// window selection is also shared by the inspector and other surfaces.
-    pub fn quote_anchor(&self, cx: &App) -> Option<Point<Pixels>> {
+    /// Only quote a finished non-whitespace selection with both ends in this
+    /// timeline. The window selection is also shared by the inspector and other
+    /// surfaces.
+    pub fn quote_anchor(&self, cx: &App) -> Option<QuoteAnchor> {
         let state = self.0.borrow();
-        let mut anchor = false;
-        let mut cursor = None;
-        for run in state.runs.values() {
+        let mut anchor_order = None;
+        let mut anchor_pt = None;
+        let mut cursor_order = None;
+        let mut cursor_pt = None;
+        let mut cursor_metrics = None;
+        let mut has_non_whitespace = !state.gaps.is_empty();
+        for (&order, run) in &state.runs {
             let Some(snapshot) = run.handle.snapshot(cx) else {
                 continue;
             };
             if snapshot.is_selecting() {
                 return None;
             }
-            let id = Some(run.handle.entity_id());
-            anchor |= snapshot.anchor().entity_id() == id;
-            if snapshot.cursor().entity_id() == id {
-                cursor = Some(snapshot.window_points()?.cursor());
+            let metrics = run.metrics.get();
+            if metrics.has_non_whitespace
+                || (snapshot.coverage() == TextSelectionCoverage::Full
+                    && !run.full_clean_text.borrow().trim().is_empty())
+            {
+                has_non_whitespace = true;
             }
-            if anchor && cursor.is_some() {
-                return cursor;
+            let id = Some(run.handle.entity_id());
+            if snapshot.anchor().entity_id() == id {
+                anchor_order = Some(order);
+                anchor_pt = snapshot.window_points().map(|p| p.anchor());
+            }
+            if snapshot.cursor().entity_id() == id {
+                cursor_order = Some(order);
+                cursor_pt = snapshot.window_points().map(|p| p.cursor());
+                cursor_metrics = Some(metrics);
             }
         }
-        None
+        let (anchor_order, cursor_order, cursor_pt, metrics) =
+            (anchor_order?, cursor_order?, cursor_pt?, cursor_metrics?);
+        if !has_non_whitespace {
+            return None;
+        }
+        let line_height = if metrics.line_height > px(0.) {
+            metrics.line_height
+        } else {
+            px(20.)
+        };
+        let prefer_above = cursor_order < anchor_order
+            || (cursor_order == anchor_order
+                && anchor_pt.is_some_and(|a| cursor_pt.y + line_height * 0.5 < a.y));
+        let (line_top, line_bottom) = if prefer_above {
+            match metrics.first_line_top {
+                Some(top) => (top, top + line_height),
+                None => (cursor_pt.y - line_height * 0.5, cursor_pt.y + line_height * 0.5),
+            }
+        } else {
+            match metrics.last_line_bottom {
+                Some(bottom) => (bottom - line_height, bottom),
+                None => (cursor_pt.y - line_height * 0.5, cursor_pt.y + line_height * 0.5),
+            }
+        };
+        Some(QuoteAnchor {
+            x: cursor_pt.x,
+            line_top,
+            line_bottom,
+            prefer_above,
+        })
     }
 
     pub fn can_quote(&self, cx: &App) -> bool {
@@ -325,6 +384,7 @@ struct OwnedRichSelection {
     last_text: SharedString,
     projected_copy: Rc<RefCell<String>>,
     full_clean_text: Rc<RefCell<String>>,
+    metrics: Rc<Cell<SelectionMetrics>>,
     pressed_link: PressedLink,
     _refresh: Subscription,
 }
@@ -332,7 +392,50 @@ struct OwnedRichSelection {
 pub struct SelectableRichLayoutState {
     handle: TextSelectionHandle,
     projected_copy: Rc<RefCell<String>>,
+    metrics: Rc<Cell<SelectionMetrics>>,
     pressed_link: PressedLink,
+}
+
+fn compute_selection_metrics(
+    text: &str,
+    layout: &TextLayout,
+    ranges: &[Option<Range<usize>>],
+) -> SelectionMetrics {
+    let line_height = layout.line_height();
+    let mut metrics = SelectionMetrics {
+        line_height,
+        ..Default::default()
+    };
+    for range in ranges.iter().flatten() {
+        if range.is_empty() {
+            continue;
+        }
+        if let Some(slice) = text.get(range.clone())
+            && !clean_copy_text(slice).trim().is_empty()
+        {
+            metrics.has_non_whitespace = true;
+        }
+        let (Some(start), Some(end)) = (
+            layout.position_for_index(range.start),
+            layout.position_for_index(range.end),
+        ) else {
+            continue;
+        };
+        for quad in selection_quad_bounds(start, end, layout.bounds(), line_height) {
+            if quad.size.width <= px(0.) || quad.size.height <= px(0.) {
+                continue;
+            }
+            metrics.first_line_top = Some(match metrics.first_line_top {
+                Some(prev) => prev.min(quad.top()),
+                None => quad.top(),
+            });
+            metrics.last_line_bottom = Some(match metrics.last_line_bottom {
+                Some(prev) => prev.max(quad.bottom()),
+                None => quad.bottom(),
+            });
+        }
+    }
+    metrics
 }
 
 fn selection_quad_bounds(
@@ -437,6 +540,7 @@ impl Element for SelectableRichText {
                     last_text: self.text.clone(),
                     projected_copy,
                     full_clean_text,
+                    metrics: Rc::new(Cell::new(SelectionMetrics::default())),
                     pressed_link: Rc::new(RefCell::new(None)),
                     _refresh: refresh,
                 }
@@ -450,6 +554,7 @@ impl Element for SelectableRichText {
             let layout_state = SelectableRichLayoutState {
                 handle: (*retained.handle).clone(),
                 projected_copy: retained.projected_copy.clone(),
+                metrics: retained.metrics.clone(),
                 pressed_link: retained.pressed_link.clone(),
             };
             (layout_state, retained)
@@ -488,6 +593,26 @@ impl Element for SelectableRichText {
         if let Some(selection) = &self.timeline {
             selection.0.borrow_mut().painted.insert(self.document_order);
         }
+        let layout = self.styled_text.layout().clone();
+        if state.handle.snapshot(cx).is_some() {
+            let projection = state.handle.update_runs(
+                &[
+                    TextSelectionRun::new(self.text.clone(), layout.clone(), bounds)
+                        .with_document_order(self.document_order),
+                ],
+                cx,
+            );
+            state.metrics.set(compute_selection_metrics(
+                &self.text,
+                &layout,
+                projection.ranges(),
+            ));
+        } else {
+            state.metrics.set(SelectionMetrics {
+                line_height: layout.line_height(),
+                ..Default::default()
+            });
+        }
         hitbox
     }
 
@@ -517,6 +642,11 @@ impl Element for SelectableRichText {
             }
         }
         *state.projected_copy.borrow_mut() = selected;
+        state.metrics.set(compute_selection_metrics(
+            &self.text,
+            &layout,
+            projection.ranges(),
+        ));
 
         let color = self.selection_color.unwrap_or_else(|| cx.theme().selection);
         // Keep inline code backgrounds beneath the selection and glyphs above it.

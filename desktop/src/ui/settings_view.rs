@@ -3633,43 +3633,108 @@ pub fn render_update_card<T: 'static>(
             ),
     );
 
+    let pill_border = crate::ui::theme::subtle_card_border(is_dark);
+    let ring = theme.ring;
+    let hover_fg = theme.foreground;
     let mut sources = h_flex()
         .id("update-download-source")
-        .role(Role::Group)
+        .accessibility_id("tuka.settings.update.download-source")
+        .role(Role::TabList)
         .aria_label("更新下载线路")
-        .flex_wrap()
-        .gap_1p5();
+        .flex_shrink_0()
+        .items_center()
+        .gap_0p5()
+        .p_0p5()
+        .rounded_full()
+        .bg(theme.muted)
+        .border_1()
+        .border_color(pill_border.opacity(0.85));
     for source in DownloadSource::options() {
         let selected = source == download_source;
-        let button = Button::new(named_id(format!("update-source-{source:?}")))
-            .small()
-            .label(source.label())
-            .selected(selected);
+        let key = source.key();
+        let label = source.label();
         sources = sources.child(
-            if selected {
-                button.primary()
-            } else {
-                button.secondary()
-            }
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on_select_source(this, source, window, cx);
-            })),
+            div()
+                .id(named_id(format!("update-source-{key}")))
+                .accessibility_id(format!("tuka.settings.update.download-source.{key}"))
+                .role(Role::Tab)
+                .aria_label(label)
+                .aria_selected(selected)
+                .focusable()
+                .tab_stop(true)
+                .px_2p5()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(if selected {
+                    pill_border
+                } else {
+                    theme.transparent
+                })
+                .bg(if selected {
+                    theme.background
+                } else {
+                    theme.transparent
+                })
+                .text_xs()
+                .font_medium()
+                .text_color(if selected {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                })
+                .hover(move |s| {
+                    if selected {
+                        s
+                    } else {
+                        s.text_color(hover_fg)
+                    }
+                })
+                .focus_visible(move |s| s.border_color(ring))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_select_source(this, source, window, cx);
+                }))
+                .on_key_down(cx.listener(move |this, event, window, cx| {
+                    if is_activation_key(event) {
+                        cx.stop_propagation();
+                        on_select_source(this, source, window, cx);
+                    }
+                }))
+                .child(label),
         );
     }
+    let source_hint = if matches!(snapshot.phase, UpdatePhase::Downloading { .. }) {
+        format!("{} 当前下载不受影响，新线路将在下次下载生效。", download_source.description())
+    } else {
+        download_source.description().to_string()
+    };
     card = card.child(
-        v_flex()
-            .gap_1p5()
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .justify_between()
+            .items_center()
+            .gap_3()
             .child(
-                a11y_label("update-source-label", "更新下载线路")
-                    .text_sm()
-                    .font_medium(),
+                v_flex()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .gap_0p5()
+                    .child(
+                        a11y_label("update-source-label", "更新下载线路")
+                            .text_sm()
+                            .font_medium(),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(source_hint),
+                    ),
             )
-            .child(sources)
-            .child(
-                div().text_xs().text_color(theme.muted_foreground).child(
-                    "自动加速按顺序尝试第三方代理，均失败后直连 GitHub。手动选择只使用该线路，下次下载生效。",
-                ),
-            ),
+            .child(sources),
     );
 
     if let Some(fix_cmd) = &snapshot.macos_quarantine_fix_command {

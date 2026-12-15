@@ -308,6 +308,7 @@ pub struct TukaApp {
     timeline_scroll: ScrollHandle,
     follow_output: bool,
     timeline_scrollbar_used: Rc<std::cell::Cell<bool>>,
+    timeline_context_menu_open: Rc<std::cell::Cell<bool>>,
     timeline_plan_cache: TimelinePlanCache,
     window_visible: bool,
     window_visible_flag: Arc<AtomicBool>,
@@ -789,6 +790,7 @@ impl TukaApp {
             timeline_scroll: ScrollHandle::new(),
             follow_output: true,
             timeline_scrollbar_used: Rc::new(std::cell::Cell::new(false)),
+            timeline_context_menu_open: Rc::new(std::cell::Cell::new(false)),
             timeline_plan_cache: TimelinePlanCache::default(),
             window_visible,
             window_visible_flag,
@@ -3743,6 +3745,21 @@ impl TukaApp {
             false,
             cx,
         );
+        cx.notify();
+    }
+
+    fn set_update_download_source(&mut self, source: DownloadSource, cx: &mut Context<Self>) {
+        if self.update_download_source == source {
+            return;
+        }
+        self.update_download_source = source;
+        self.sync_updater_settings();
+        let message = if matches!(self.update_snapshot.phase, UpdatePhase::Downloading { .. }) {
+            format!("已切换更新下载线路为「{}」（下次下载生效）", source.label())
+        } else {
+            format!("已切换更新下载线路为「{}」", source.label())
+        };
+        self.set_banner(message, false, cx);
         cx.notify();
     }
 
@@ -13821,6 +13838,7 @@ impl TukaApp {
                 })
             });
             let quote = self.quote_overlay(cx);
+            let context_menu_open = self.timeline_context_menu_open.clone();
             let theme = cx.theme();
             root = root.child(
                 div()
@@ -13829,10 +13847,27 @@ impl TukaApp {
                     .min_h_0()
                     .overflow_hidden()
                     .child(scroll_area.context_menu(move |menu, window, cx| {
+                        context_menu_open.set(true);
+                        let close_on_dismiss = context_menu_open.clone();
+                        cx.subscribe_self(move |_, _: &gpui::DismissEvent, _| {
+                            close_on_dismiss.set(false);
+                        })
+                        .detach();
+                        let close_on_release = context_menu_open.clone();
+                        cx.on_release(move |_, _| {
+                            close_on_release.set(false);
+                        })
+                        .detach();
                         let select_owner = select_owner.clone();
+                        let quote_owner = select_owner.clone();
                         let selected = TextSelection::selected_text(window, cx);
                         let copy_text = selected;
                         let has_selection = !copy_text.is_empty();
+                        let can_quote = !copy_text.trim().is_empty()
+                            && quote_owner
+                                .upgrade()
+                                .is_some_and(|owner| owner.read(cx).can_quote_selection(cx));
+                        let quote_shortcut = quote::quote_shortcut_label();
                         menu.item(
                             PopupMenuItem::new("复制选中内容")
                                 .icon(IconName::Copy)
@@ -13843,6 +13878,14 @@ impl TukaApp {
                                             copy_text.clone(),
                                         ));
                                     }
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(format!("引用选中内容 ({quote_shortcut})"))
+                                .icon(quote::quote_menu_icon())
+                                .disabled(!can_quote)
+                                .on_click(move |_, window, cx| {
+                                    TukaApp::quote_selection(&quote_owner, window, cx);
                                 }),
                         )
                         .item(PopupMenuItem::new("全选").on_click(move |_, window, cx| {
@@ -17692,11 +17735,7 @@ impl TukaApp {
                 },
                 |this, enabled, _, cx| this.set_auto_check_updates(enabled, cx),
                 |this, enabled, _, cx| this.set_auto_download_updates(enabled, cx),
-                |this, source, _, cx| {
-                    this.update_download_source = source;
-                    this.sync_updater_settings();
-                    cx.notify();
-                },
+                |this, source, _, cx| this.set_update_download_source(source, cx),
                 |this, ver, _, cx| this.set_skipped_update_version(ver, cx),
                 |this, _, cx| {
                     this.updater.clear_previous_install_error();

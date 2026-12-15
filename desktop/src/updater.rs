@@ -47,12 +47,38 @@ impl DownloadSource {
         std::iter::once(Self::Auto).chain(Self::ROUTES)
     }
 
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::GhProxy => "gh_proxy",
+            Self::GhFast => "gh_fast",
+            Self::Direct => "direct",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "自动加速",
             Self::GhProxy => "gh-proxy.org",
             Self::GhFast => "ghfast.top",
-            Self::Direct => "直连",
+            Self::Direct => "GitHub 直连",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "依次尝试加速代理，失败后回退 GitHub 直连；安装包均校验 SHA-256。",
+            Self::GhProxy => "仅通过 gh-proxy.org 下载更新，不自动回退直连；安装包仍校验 SHA-256。",
+            Self::GhFast => "仅通过 ghfast.top 下载更新，不自动回退直连；安装包仍校验 SHA-256。",
+            Self::Direct => "直接从 GitHub Releases 下载更新包，不经过第三方代理。",
+        }
+    }
+
+    fn mirror_host(self) -> Option<&'static str> {
+        match self {
+            Self::GhProxy => Some("gh-proxy.org"),
+            Self::GhFast => Some("ghfast.top"),
+            Self::Auto | Self::Direct => None,
         }
     }
 
@@ -68,10 +94,9 @@ impl DownloadSource {
             .into_iter()
             .filter(|&source| self == Self::Auto || self == source)
             .map(|source| {
-                let url = if source == Self::Direct {
-                    asset_url.to_owned()
-                } else {
-                    format!("https://{}/{asset_url}", source.label())
+                let url = match source.mirror_host() {
+                    Some(host) => format!("https://{host}/{asset_url}"),
+                    None => asset_url.to_owned(),
                 };
                 (source, url)
             })

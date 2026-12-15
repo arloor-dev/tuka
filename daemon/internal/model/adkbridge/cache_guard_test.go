@@ -33,7 +33,7 @@ func TestCacheGuardHistoryAndSystem(t *testing.T) {
 	now := time.Now()
 	req := cacheTestRequest()
 	var guard promptCacheGuard
-	baseline := guard.checkBefore("key", req, "", false, now)
+	baseline := guard.checkBefore("key", req, "", false, "")
 	guard.recordAfter("key", baseline, contracts.TokenUsage{}, false, nil, now)
 
 	grown := cacheTestRequest()
@@ -43,7 +43,7 @@ func TestCacheGuardHistoryAndSystem(t *testing.T) {
 		tukemodel.Message{Role: "user", Content: "next question with ephemeral context"})
 	for _, messages := range [][]tukemodel.Message{grown.Messages, grown.Messages[:4]} {
 		grown.Messages = messages
-		if check := guard.checkBefore("key", grown, "", false, now); !check.localPrefixStable || len(check.anomalies) != 0 {
+		if check := guard.checkBefore("key", grown, "", false, ""); !check.localPrefixStable || len(check.anomalies) != 0 {
 			t.Fatalf("stable history flagged: %+v", check.anomalies)
 		}
 	}
@@ -51,7 +51,7 @@ func TestCacheGuardHistoryAndSystem(t *testing.T) {
 	mutated := cacheTestRequest()
 	mutated.Messages[1].Content += " changed"
 	mutated.Messages[3].Content += " changed"
-	check := guard.checkBefore("key", mutated, "", false, now)
+	check := guard.checkBefore("key", mutated, "", false, "")
 	if len(check.anomalies) != 2 {
 		t.Fatalf("anomalies = %+v", check.anomalies)
 	}
@@ -63,17 +63,21 @@ func TestCacheGuardHistoryAndSystem(t *testing.T) {
 	if history.Code != contracts.CacheAnomalyHistoryPrefixMutated || history.MutatedHistoryIndex != 1 || history.SystemDiffOffset != -1 {
 		t.Fatalf("history anomaly = %+v", history)
 	}
-	if check := guard.checkBefore("key", mutated, "", true, now); len(check.anomalies) != 0 {
+	if check := guard.checkBefore("key", mutated, "", true, "checkpoint"); len(check.anomalies) != 0 {
 		t.Fatalf("compaction flagged: %+v", check.anomalies)
 	} else {
 		guard.recordAfter("key", check, contracts.TokenUsage{}, false, nil, now)
 	}
-	if check := guard.checkBefore("key", mutated, "", false, now); !check.localPrefixStable || len(check.anomalies) != 0 {
+	if check := guard.checkBefore("key", mutated, "", false, "checkpoint"); !check.localPrefixStable || len(check.anomalies) != 0 {
 		t.Fatalf("compaction failed to establish baseline: %+v", check.anomalies)
+	}
+	mutated.Messages[2].Content = "unexpected rewrite"
+	if got := guard.checkBefore("key", mutated, "", false, "checkpoint").anomalies; len(got) != 1 || got[0].Code != contracts.CacheAnomalyHistoryPrefixMutated {
+		t.Fatalf("same checkpoint masked a real history change: %+v", got)
 	}
 	mutated.Model = "new-model"
 	mutated.Messages[1].Content = "different system"
-	if check := guard.checkBefore("key", mutated, "", false, now); check.modelStable || len(check.anomalies) != 0 {
+	if check := guard.checkBefore("key", mutated, "", false, "checkpoint"); check.modelStable || len(check.anomalies) != 0 {
 		t.Fatalf("model switch flagged: %+v", check.anomalies)
 	}
 }
@@ -81,16 +85,15 @@ func TestCacheGuardHistoryAndSystem(t *testing.T) {
 func TestCacheGuardMissingKey(t *testing.T) {
 	var guard promptCacheGuard
 	req := cacheTestRequest()
-	now := time.Now()
-	if got := guard.checkBefore("", req, "", false, now).anomalies; len(got) != 1 || got[0].Code != contracts.CacheAnomalyMissingKey {
+	if got := guard.checkBefore("", req, "", false, "").anomalies; len(got) != 1 || got[0].Code != contracts.CacheAnomalyMissingKey {
 		t.Fatalf("anomalies = %+v", got)
 	}
 	req.Messages = req.Messages[:3]
-	if got := guard.checkBefore("", req, "", false, now).anomalies; len(got) != 0 {
+	if got := guard.checkBefore("", req, "", false, "").anomalies; len(got) != 0 {
 		t.Fatalf("single turn flagged: %+v", got)
 	}
 	req.Messages = append(req.Messages, tukemodel.Message{Role: "user"}, tukemodel.Message{Role: "user"})
-	if got := guard.checkBefore("", req, "", false, now).anomalies; len(got) != 0 {
+	if got := guard.checkBefore("", req, "", false, "").anomalies; len(got) != 0 {
 		t.Fatalf("history without assistant flagged: %+v", got)
 	}
 }
@@ -110,9 +113,9 @@ func TestCacheGuardToolsAndScopes(t *testing.T) {
 		{Name: "first"}, {Name: "z-add"}, {Name: "a-add"},
 	}
 	var guard promptCacheGuard
-	base := guard.checkBefore("key", req, "", false, now)
+	base := guard.checkBefore("key", req, "", false, "")
 	guard.recordAfter("key", base, contracts.TokenUsage{}, false, nil, now)
-	got := guard.checkBefore("key", mutated, "", false, now).anomalies
+	got := guard.checkBefore("key", mutated, "", false, "").anomalies
 	if len(got) != 1 || got[0].Code != contracts.CacheAnomalyToolsMutated || !got[0].ToolsReordered ||
 		!slices.Equal(got[0].AddedTools, []string{"a-add", "z-add"}) ||
 		!slices.Equal(got[0].RemovedTools, []string{"a-remove", "z-remove"}) ||
@@ -121,12 +124,12 @@ func TestCacheGuardToolsAndScopes(t *testing.T) {
 	}
 	for _, name := range []string{"plan", "keep", ""} {
 		scope := promptCacheToolScope(WithPromptCacheToolScope(t.Context(), name))
-		check := guard.checkBefore("key", mutated, scope, false, now)
+		check := guard.checkBefore("key", mutated, scope, false, "")
 		if check.toolScopeStable || len(check.anomalies) != 0 {
 			t.Fatalf("tool transition to %q flagged: %+v", scope, check.anomalies)
 		}
 		guard.recordAfter("key", check, contracts.TokenUsage{}, false, nil, now)
-		same := guard.checkBefore("key", req, scope, false, now)
+		same := guard.checkBefore("key", req, scope, false, "")
 		if len(same.anomalies) != 1 || same.anomalies[0].Code != contracts.CacheAnomalyToolsMutated ||
 			same.anomalies[0].ToolScope != scope || same.anomalies[0].PrevToolScope != scope {
 			t.Fatalf("tool change within %q: %+v", scope, same.anomalies)
@@ -158,7 +161,7 @@ func TestCacheGuardUnexpectedMiss(t *testing.T) {
 			var guard promptCacheGuard
 			now := time.Now()
 			req := cacheTestRequest()
-			first := guard.checkBefore("key", req, "", false, now)
+			first := guard.checkBefore("key", req, "", false, "")
 			if got := guard.recordAfter("key", first, contracts.TokenUsage{InputTokens: tc.prevInput}, true, nil, now); got != nil {
 				t.Fatalf("first call flagged: %+v", got)
 			}
@@ -175,7 +178,7 @@ func TestCacheGuardUnexpectedMiss(t *testing.T) {
 				scope = "plan"
 			}
 			current := now.Add(tc.elapsed)
-			check := guard.checkBefore("key", req, scope, tc.compacted, current)
+			check := guard.checkBefore("key", req, scope, tc.compacted, "")
 			got := guard.recordAfter("key", check, contracts.TokenUsage{InputTokens: tc.input, CacheReadTokens: tc.read}, tc.usageSeen, nil, current)
 			if (got != nil) != tc.want {
 				t.Fatalf("unexpected miss = %+v, want detected %t", got, tc.want)
@@ -192,16 +195,16 @@ func TestCacheGuardPreservesBaselineOnFailure(t *testing.T) {
 	var guard promptCacheGuard
 	now := time.Now()
 	req := cacheTestRequest()
-	check := guard.checkBefore("key", req, "", false, now)
+	check := guard.checkBefore("key", req, "", false, "")
 	guard.recordAfter("key", check, contracts.TokenUsage{InputTokens: 5000}, true, nil, now)
 
 	bad := cacheTestRequest()
 	bad.Messages[2].Content = "failed request"
-	checked := guard.checkBefore("key", bad, "", false, now)
+	checked := guard.checkBefore("key", bad, "", false, "")
 	if got := guard.recordAfter("key", checked, contracts.TokenUsage{InputTokens: 100}, true, errors.New("failed"), now.Add(time.Minute)); got != nil {
 		t.Fatalf("failed request flagged as a miss: %+v", got)
 	}
-	if got := guard.checkBefore("key", req, "", false, now); !got.localPrefixStable || got.prevInputTokens != 5000 || got.prevAt != now {
+	if got := guard.checkBefore("key", req, "", false, ""); !got.localPrefixStable || got.prevInputTokens != 5000 || got.prevAt != now {
 		t.Fatalf("baseline overwritten: %+v", got)
 	}
 }
@@ -212,13 +215,13 @@ func TestCacheGuardLRUConcurrent(t *testing.T) {
 	req := cacheTestRequest()
 	for i := range cacheGuardCapacity {
 		key := fmt.Sprint(i)
-		guard.recordAfter(key, guard.checkBefore(key, req, "", false, now), contracts.TokenUsage{}, false, nil, now)
+		guard.recordAfter(key, guard.checkBefore(key, req, "", false, ""), contracts.TokenUsage{}, false, nil, now)
 	}
-	if !guard.checkBefore("0", req, "", false, now).hasPrev {
+	if !guard.checkBefore("0", req, "", false, "").hasPrev {
 		t.Fatal("key 0 missing before eviction")
 	}
-	guard.recordAfter("overflow", guard.checkBefore("overflow", req, "", false, now), contracts.TokenUsage{}, false, nil, now)
-	if guard.checkBefore("1", req, "", false, now).hasPrev || !guard.checkBefore("0", req, "", false, now).hasPrev {
+	guard.recordAfter("overflow", guard.checkBefore("overflow", req, "", false, ""), contracts.TokenUsage{}, false, nil, now)
+	if guard.checkBefore("1", req, "", false, "").hasPrev || !guard.checkBefore("0", req, "", false, "").hasPrev {
 		t.Fatal("LRU did not evict the least recently accessed key")
 	}
 	var workers sync.WaitGroup
@@ -226,7 +229,7 @@ func TestCacheGuardLRUConcurrent(t *testing.T) {
 		workers.Go(func() {
 			for i := range cacheGuardCapacity {
 				key := fmt.Sprint(worker + i)
-				check := guard.checkBefore(key, req, "", false, now)
+				check := guard.checkBefore(key, req, "", false, "")
 				guard.recordAfter(key, check, contracts.TokenUsage{}, false, nil, now)
 			}
 		})

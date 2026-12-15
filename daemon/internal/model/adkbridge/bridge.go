@@ -373,7 +373,14 @@ func (b *Bridge) GenerateContent(ctx context.Context, request *model.LLMRequest,
 		trackCacheGuard := b.Role != "summary"
 		var cacheCheck cacheGuardCheck
 		if trackCacheGuard {
-			cacheCheck = b.cacheGuard.checkBefore(canonical.PromptCacheKey, canonical, promptCacheToolScope(ctx), compactResult.Compacted, b.now())
+			// Manual and idle compactions commit between invocations, outside CompactWithHooks.
+			compactionID := compactResult.EventID
+			if invocation, ok := ctx.(promptCacheContext); ok && compactionID == "" {
+				if latest := compactionbridge.LatestCompactionEvent(invocation.Session()); latest != nil {
+					compactionID = latest.ID
+				}
+			}
+			cacheCheck = b.cacheGuard.checkBefore(canonical.PromptCacheKey, canonical, promptCacheToolScope(ctx), compactResult.Compacted, compactionID)
 		}
 		var callErr error
 		var usage contracts.TokenUsage

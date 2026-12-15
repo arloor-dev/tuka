@@ -111,7 +111,8 @@ const (
    - 在 `adkbridge` 中新增 `WithHostedToolsOverride(ctx, tools)`：前台压缩触发前由发起方 Bridge 将自身的 `b.HostedTools` 写入 `ctx`，`compactionLLM.prepare()` 优先读取该上下文覆盖值，确保主对话与子代理各自精准匹配自己的工具前缀且互不串味。
 2. **`compactionLLM` 关闭前缀突变告警（避免误报）**：
    - 同一会话的多次压缩天然会指向不同长度的历史切片，且前台/闲时压缩前缀不同；`compactionLLM`（`Role == "summary"`）应跳过 `cacheGuard` 的 `history_prefix_mutated` / `tools_changed` 误报告警，但保留完整的 `Usage`（含 `CacheReadTokens`）与 OTel 可观测指标，便于真实观测压缩缓存命中率。
-3. **响应抽取与防多轮**：
+3. **压缩后的缓存检查**：`cacheGuard` 随每个缓存键的成功请求指纹保存最近的压缩事件 ID。前台压缩成功，或手动、空闲压缩写入新事件后，首个成功请求建立新基线，不跨压缩比较前缀和零命中。后续请求恢复正常检查。压缩事件 ID 仅用于本地诊断，不改变 `PromptCacheKey`。
+4. **响应抽取与防多轮**：
    - 压缩固定为**单次 `GenerateContent` 调用**，不进入 ADK Runner / Tool Loop；
    - 即使上游代理忽略 `tool_choice: "none"` 而意外返回纯 `FunctionCall`，`Summarizer` 也不会执行工具，而是返回明确错误并安全终止本次压缩；
    - `proseParts(response.Content)` 仅提取非 `Thought` 的纯文本正文（自动忽略思考链与 Hosted Tool 状态/引文杂项），保证写入 `EventCompaction` 的摘要干净可靠。

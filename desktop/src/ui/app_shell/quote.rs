@@ -1,8 +1,29 @@
 use super::*;
+use crate::ui::selectable_text::QuoteAnchor;
 use gpui::{
     AvailableSpace, Bounds, KeyDownEvent, Modifiers, Pixels, Point, Size, WeakEntity, point, size,
 };
 use gpui_base::ElementExt as _;
+
+const QUOTE_TOOLBAR_GAP: Pixels = px(8.);
+
+fn quote_icon() -> Icon {
+    Icon::empty()
+        .path(gpui_kit_assets::IconName::TextQuote.path())
+        .xsmall()
+}
+
+pub(super) fn quote_menu_icon() -> Icon {
+    quote_icon()
+}
+
+pub(super) fn quote_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘L"
+    } else {
+        "Ctrl+L"
+    }
+}
 
 fn quote_block(draft: &str, selected: &str) -> Option<String> {
     if selected.trim().is_empty() {
@@ -47,12 +68,16 @@ impl TukaApp {
             && self.composer_session == self.current_vm.session_id
     }
 
+    pub(super) fn can_quote_selection(&self, cx: &App) -> bool {
+        self.quote_enabled() && self.timeline_plan_cache.rows.selection.can_quote(cx)
+    }
+
     // Gap copy callbacks in the virtual list read the app entity. Do not hold
     // an update lease on it while resolving the selected text.
-    fn quote_selection(owner: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+    pub(super) fn quote_selection(owner: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
         let Some(owner) = owner.upgrade() else { return };
         let app = owner.read(cx);
-        if !app.quote_enabled() || !app.timeline_plan_cache.rows.selection.can_quote(cx) {
+        if !app.can_quote_selection(cx) {
             return;
         }
         let input = app.composer_input.clone();
@@ -73,32 +98,55 @@ impl TukaApp {
         cx.stop_propagation();
     }
 
+    fn copy_selection(owner: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        let selected = TextSelection::selected_text(window, cx);
+        if selected.trim().is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        TextSelection::clear(window, cx);
+        if let Some(owner) = owner.upgrade() {
+            owner.update(cx, |this, cx| {
+                this.set_banner("已复制选中内容", false, cx);
+            });
+        }
+        cx.stop_propagation();
+    }
+
     pub(super) fn quote_overlay(&self, cx: &Context<Self>) -> gpui::AnyElement {
         if !self.quote_enabled() {
             return div().into_any_element();
         }
         let selection = self.timeline_plan_cache.rows.selection.clone();
+        let menu_open = self.timeline_context_menu_open.clone();
         let owner = cx.weak_entity();
         // After list prepaint the selection points reflect this frame's scroll
-        // offset. Do not materialize a long selection just to display the button.
+        // offset. Do not materialize a long selection just to display the bar.
         gpui::canvas(
             move |bounds, window, cx| {
-                let anchor = selection.quote_anchor(cx)?;
-                if !bounds.contains(&anchor) || window.has_active_dialog(cx) {
+                if menu_open.get() || window.has_active_dialog(cx) {
                     return None;
                 }
-                let shortcut = if cfg!(target_os = "macos") {
-                    "⌘L"
-                } else {
-                    "Ctrl+L"
-                };
-                let mut button = div()
+                let anchor = selection.quote_anchor(cx)?;
+                if anchor.line_bottom < bounds.top() || anchor.line_top > bounds.bottom() {
+                    return None;
+                }
+                let shortcut = quote_shortcut_label();
+                let theme = cx.theme();
+                let is_dark = theme.mode.is_dark();
+                let border = crate::ui::theme::subtle_card_border(is_dark);
+                let quote_owner = owner.clone();
+                let copy_owner = owner.clone();
+                let mut bar = h_flex()
                     .occlude()
+                    .items_center()
+                    .gap_0p5()
+                    .p_0p5()
                     .rounded_full()
-                    .bg(cx.theme().background)
+                    .bg(theme.popover)
                     .border_1()
-                    .border_color(cx.theme().border)
-                    .shadow_md()
+                    .border_color(border)
+                    .shadow_lg()
                     .keep_text_selection("quote-selection-region")
                     .child(
                         Button::new("quote-selection")
@@ -107,33 +155,51 @@ impl TukaApp {
                             .ghost()
                             .small()
                             .rounded_full()
+                            .icon(quote_icon())
                             .label("引用")
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(theme.muted_foreground)
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .bg(theme.muted.opacity(if is_dark { 0.8 } else { 0.9 }))
                                     .child(shortcut),
                             )
                             .on_click(move |_, window, cx| {
-                                Self::quote_selection(&owner, window, cx)
+                                Self::quote_selection(&quote_owner, window, cx)
+                            }),
+                    )
+                    .child(div().w(px(1.)).h(px(14.)).bg(border))
+                    .child(
+                        Button::new("copy-selection")
+                            .accessibility_id("tuka.chat.copy-selection")
+                            .accessibility_label("复制选中内容")
+                            .ghost()
+                            .small()
+                            .rounded_full()
+                            .icon(Icon::new(IconName::Copy).xsmall())
+                            .label("复制")
+                            .on_click(move |_, window, cx| {
+                                Self::copy_selection(&copy_owner, window, cx)
                             }),
                     )
                     .into_any_element();
-                let measured = button.layout_as_root(
+                let measured = bar.layout_as_root(
                     size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
                     window,
                     cx,
                 );
-                button.prepaint_at(
-                    quote_origin(bounds, anchor, measured, window.rem_size()),
+                bar.prepaint_at(
+                    quote_origin(bounds, anchor, measured, QUOTE_TOOLBAR_GAP),
                     window,
                     cx,
                 );
-                Some(button)
+                Some(bar)
             },
-            |_, button, window, cx| {
-                if let Some(mut button) = button {
-                    button.paint(window, cx);
+            |_, bar, window, cx| {
+                if let Some(mut bar) = bar {
+                    bar.paint(window, cx);
                 }
             },
         )
@@ -158,7 +224,7 @@ pub(super) fn shortcut(
 
 fn quote_origin(
     bounds: Bounds<Pixels>,
-    anchor: Point<Pixels>,
+    anchor: QuoteAnchor,
     button: Size<Pixels>,
     gap: Pixels,
 ) -> Point<Pixels> {
@@ -166,11 +232,14 @@ fn quote_origin(
     let top = bounds.top() + px(6.);
     let right = (bounds.right() - button.width - px(6.)).max(left);
     let bottom = (bounds.bottom() - button.height - px(6.)).max(top);
-    let below = anchor.y + gap;
-    let y = if below <= bottom {
+    let above = anchor.line_top - gap - button.height;
+    let below = anchor.line_bottom + gap;
+    let y = if anchor.prefer_above {
+        if above >= top { above } else { below }
+    } else if below <= bottom {
         below
     } else {
-        anchor.y - gap - button.height
+        above
     };
     point(
         (anchor.x - button.width * 0.5).clamp(left, right),
@@ -196,12 +265,32 @@ mod tests {
     }
 
     #[test]
-    fn bubble_stays_in_timeline_and_flips_at_bottom() {
+    fn bubble_clears_selected_line_and_flips_for_upward_or_edge_selections() {
         let bounds = Bounds::new(point(px(100.), px(70.)), size(px(400.), px(300.)));
-        let button = size(px(80.), px(30.));
-        let place = |x, y| quote_origin(bounds, point(px(x), px(y)), button, px(16.));
-        assert_eq!(place(250., 110.), point(px(210.), px(126.)));
-        assert_eq!(place(100., 110.).x, px(106.));
-        assert_eq!(place(499., 360.), point(px(414.), px(314.)));
+        let button = size(px(140.), px(30.));
+        let place = |x, line_top, line_bottom, prefer_above| {
+            quote_origin(
+                bounds,
+                QuoteAnchor {
+                    x: px(x),
+                    line_top: px(line_top),
+                    line_bottom: px(line_bottom),
+                    prefer_above,
+                },
+                button,
+                px(8.),
+            )
+        };
+        // Forward selection: sits cleanly below line_bottom + gap.
+        assert_eq!(place(250., 100., 122., false), point(px(180.), px(130.)));
+        // Upward selection: sits cleanly above line_top - gap - height, not over selected text.
+        assert_eq!(place(250., 160., 182., true), point(px(180.), px(122.)));
+        // Upward selection near top edge flips below line_bottom.
+        assert_eq!(place(250., 75., 97., true), point(px(180.), px(105.)));
+        // Forward selection near bottom edge flips above line_top.
+        assert_eq!(place(499., 340., 362., false), point(px(354.), px(302.)));
+        // Pointer released slightly outside left/right edge clamps inside timeline bounds.
+        assert_eq!(place(80., 100., 122., false).x, px(106.));
+        assert_eq!(place(540., 100., 122., false).x, px(354.));
     }
 }

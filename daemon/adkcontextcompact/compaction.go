@@ -229,18 +229,22 @@ func CompactWithHooks(ctx context.Context, req *model.LLMRequest, budgetUsed, th
 		req.Contents = append(req.Contents, suffix...)
 	}
 	result.Compacted = true
-	if latest := latestCompactionEvent(ic.Session()); latest != nil {
+	if latest := LatestCompactionEvent(ic.Session()); latest != nil {
 		result.EventID = latest.ID
 		result.SummaryText = compactionSummaryText(latest.Actions.Compaction)
 	}
 	return result
 }
 
-func latestCompactionEvent(sess session.Session) *session.Event {
-	if sess == nil || sess.Events() == nil {
+// LatestCompactionEvent returns the last compaction recorded in the session, if any.
+func LatestCompactionEvent(sess session.Session) *session.Event {
+	if sess == nil {
 		return nil
 	}
 	events := sess.Events()
+	if events == nil {
+		return nil
+	}
 	for i := events.Len() - 1; i >= 0; i-- {
 		ev := events.At(i)
 		if ev != nil && ev.Actions.Compaction != nil {

@@ -97,6 +97,7 @@ type promptCacheGuard struct {
 
 type cacheFingerprint struct {
 	model, toolScope string
+	compactionID     string
 	systemHash       [32]byte
 	systemBytes      int
 	systemChunks     [][16]byte
@@ -131,7 +132,7 @@ func (c cacheGuardCheck) anomaly(code, key, prevScope string) PromptCacheAnomaly
 	}
 }
 
-func (g *promptCacheGuard) checkBefore(key string, req tukemodel.Request, toolScope string, compacted bool, _ time.Time) cacheGuardCheck {
+func (g *promptCacheGuard) checkBefore(key string, req tukemodel.Request, toolScope string, compacted bool, compactionID string) cacheGuardCheck {
 	messages := req.Messages
 	systemEnd := 0
 	for systemEnd < len(messages) && messages[systemEnd].Role == "system" {
@@ -147,6 +148,7 @@ func (g *promptCacheGuard) checkBefore(key string, req tukemodel.Request, toolSc
 		return check
 	}
 	check.current = fingerprintCacheRequest(req, toolScope, messages[:systemEnd], history)
+	check.current.compactionID = compactionID
 
 	g.mu.Lock()
 	element := g.entries[key]
@@ -164,7 +166,8 @@ func (g *promptCacheGuard) checkBefore(key string, req tukemodel.Request, toolSc
 	check.prevAt, check.prevInputTokens = prev.at, prev.inputTokens
 	check.modelStable = prev.model == req.Model
 	check.toolScopeStable = prev.toolScope == toolScope
-	if compacted || !check.modelStable {
+	check.compacted = compacted || (compactionID != "" && compactionID != prev.compactionID)
+	if check.compacted || !check.modelStable {
 		return check
 	}
 
