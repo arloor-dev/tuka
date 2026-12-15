@@ -19,6 +19,7 @@ import {
   type AgentEvent,
 } from "~/components/agent/agent-view";
 import { buildSubagentExecutionView } from "~/components/agent/subagent-utils";
+import { workCards } from "~/components/agent/work-panel";
 
 it("labels artifact reads and previews the requested document type", () => {
   assert.equal(activityToolLabel("read_artifact"), "读取工作产物");
@@ -489,6 +490,30 @@ describe("early tool results", () => {
     assert.equal(buildToolExecutionIndex(
       [{ ...calls, invocationId: "other" }], early
     ).byCallLocation.get("0:0")?.result, null);
+  });
+
+  it("updates the todo card from an early update_todos result while a parallel shell runs", () => {
+    const parallel: AgentEvent = {
+      id: "parallel", invocationId: "inv", author: "assistant", partial: false,
+      parts: [
+        {
+          type: "tool_call", name: "update_todos", callId: "todos",
+          args: { todos: [
+            { id: "a", content: "发布 Android APK", status: "completed" },
+            { id: "b", content: "构建 macOS", status: "in_progress" },
+          ] },
+        },
+        { type: "tool_call", name: "shell", callId: "shell", args: { command: "bundle" } },
+      ],
+    };
+    const receipt = [{ invocationId: "inv", callId: "todos", name: "update_todos",
+      result: { count: 2, completed: 1, active: true } }];
+    assert.equal(workCards(buildToolExecutionIndex([parallel]), [parallel]).length, 0);
+    const index = buildToolExecutionIndex([parallel], receipt);
+    const [card] = workCards(index, [parallel]);
+    assert.equal(card?.kind, "todos");
+    assert.equal(card?.heading, "任务清单 1/2 · 构建 macOS");
+    assert.equal(index.byCallLocation.get("0:1")?.result, null);
   });
 
   it("decodes early results from session and run-event payloads", () => {
