@@ -173,7 +173,7 @@ pub struct WindowReopenState {
     pub(crate) drafts: HashMap<String, (String, Vec<PendingAttachment>)>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum BannerAction {
     ApproveFeishu(String),
     Reply(String),
@@ -1162,8 +1162,12 @@ impl TukaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.action_banners
-            .retain(|(_, pending)| pending != &action);
+        // A navigation request can fail or be superseded. Only consume Reply
+        // once the question panel is shown, not when its button is pressed.
+        if !matches!(action, BannerAction::Reply(_)) {
+            self.action_banners
+                .retain(|(_, pending)| pending != &action);
+        }
         match action {
             BannerAction::ApproveFeishu(code) => {
                 self.open_settings_tab(SettingsTab::Channels, cx);
@@ -1695,6 +1699,10 @@ impl TukaApp {
                         .retain(|id| active_ids.contains(id));
                     this.question_drafts
                         .retain(|req_id, _| live_req_ids.contains(req_id));
+                    if prune_stale_reply_banners(&mut this.action_banners, &this.pending_questions)
+                    {
+                        this.notify_if_visible(cx);
+                    }
                     this.refresh_sessions_if_visible(cx);
                 });
             }
@@ -2972,22 +2980,20 @@ impl TukaApp {
                                     this.pending_questions.insert(sid.clone(), pq);
                                     this.ensure_active_session_metadata(sid.clone(), cx);
                                     changed = true;
-                                    if this.current_vm.session_id != sid
-                                        || this.active_page != ActivePage::Chat
-                                    {
-                                        let title = this
-                                            .task_lists
-                                            .values()
-                                            .flat_map(|tasks| &tasks.page.sessions)
-                                            .find(|s| s.id == sid)
-                                            .map(|s| s.title.as_str())
-                                            .filter(|t| !t.trim().is_empty())
-                                            .unwrap_or("后台任务");
-                                        this.queue_action_banner(
-                                            format!("任务「{title}」正在等待你的回复"),
-                                            BannerAction::Reply(sid),
-                                        );
-                                    }
+                                    // sync_question_draft consumes this before banners
+                                    // render if the question is actually on screen.
+                                    let title = this
+                                        .task_lists
+                                        .values()
+                                        .flat_map(|tasks| &tasks.page.sessions)
+                                        .find(|s| s.id == sid)
+                                        .map(|s| s.title.as_str())
+                                        .filter(|t| !t.trim().is_empty())
+                                        .unwrap_or("后台任务");
+                                    this.queue_action_banner(
+                                        format!("任务「{title}」正在等待你的回复"),
+                                        BannerAction::Reply(sid),
+                                    );
                                 }
                         }
                         "user_question_resolved" => {
@@ -3001,29 +3007,20 @@ impl TukaApp {
                                 .get("requestId")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            if !sid.is_empty() {
-                                let should_remove = this
-                                    .pending_questions
-                                    .get(sid)
-                                    .map(|q| req_id.is_empty() || q.request_id == req_id)
-                                    .unwrap_or(false);
-                                if should_remove {
-                                    this.action_banners.retain(|(_, action)| {
-                                        !matches!(action, BannerAction::Reply(session) if session == sid)
-                                    });
-                                    if let Some(old) = this.pending_questions.remove(sid) {
-                                        this.question_drafts.remove(&old.request_id);
-                                    }
-                                    if !this.running_sessions.contains(sid) {
-                                        this.active_session_cache.remove(sid);
-                                        this.active_meta_inflight.remove(sid);
-                                        this.archived_active_sessions.remove(sid);
-                                    }
-                                    changed = true;
-                                }
-                            } else if !req_id.is_empty()
-                                && this.question_drafts.remove(req_id).is_some()
-                            {
+                            let (resolved_changed, session_cleared) =
+                                resolve_pending_question_state(
+                                    &mut this.pending_questions,
+                                    &mut this.question_drafts,
+                                    &mut this.action_banners,
+                                    sid,
+                                    req_id,
+                                );
+                            if session_cleared && !this.running_sessions.contains(sid) {
+                                this.active_session_cache.remove(sid);
+                                this.active_meta_inflight.remove(sid);
+                                this.archived_active_sessions.remove(sid);
+                            }
+                            if resolved_changed {
                                 changed = true;
                             }
                         }
@@ -4309,6 +4306,10 @@ impl TukaApp {
         self.session_loading = true;
         let loading_at = Instant::now();
         self.loading_session_id = Some(session_id.clone());
+        let initial_question = self
+            .pending_questions
+            .get(&session_id)
+            .map(|q| q.request_id.clone());
         cx.notify();
         let api = self.api.clone();
         let rt = self.rt.clone();
@@ -4398,10 +4399,22 @@ impl TukaApp {
                                 item.result.clone(),
                             );
                         }
-                        if let Some(pq) = detail.pending_question {
-                            this.pending_questions.insert(sid.clone(), pq);
-                        } else if let Some(old) = this.pending_questions.remove(&sid) {
-                            this.question_drafts.remove(&old.request_id);
+                        // A question may have arrived or been answered while replay
+                        // was being prepared. Don't overwrite a newer live state.
+                        if this.pending_questions.get(&sid).map(|q| &q.request_id)
+                            == initial_question.as_ref()
+                        {
+                            if let Some(pq) = detail.pending_question {
+                                this.pending_questions.insert(sid.clone(), pq);
+                            } else {
+                                resolve_pending_question_state(
+                                    &mut this.pending_questions,
+                                    &mut this.question_drafts,
+                                    &mut this.action_banners,
+                                    &sid,
+                                    "",
+                                );
+                            }
                         }
                         if detail.pending_steers.is_empty() {
                             this.pending_steers.remove(&sid);
@@ -4630,9 +4643,14 @@ impl TukaApp {
                                 this.pending_questions.insert(session_id.clone(), pq);
                                 changed = true;
                             }
-                        } else if let Some(old) = this.pending_questions.remove(&session_id) {
-                            this.question_drafts.remove(&old.request_id);
-                            changed = true;
+                        } else {
+                            if let Some(old) = this.pending_questions.remove(&session_id) {
+                                this.question_drafts.remove(&old.request_id);
+                                changed = true;
+                            }
+                            if clear_reply_banner(&mut this.action_banners, &session_id) {
+                                changed = true;
+                            }
                         }
                         if pending_steers.is_empty() {
                             if this.pending_steers.remove(&session_id).is_some() {
@@ -5388,6 +5406,7 @@ impl TukaApp {
                                 if let Some(old) = this.pending_questions.remove(&sid) {
                                     this.question_drafts.remove(&old.request_id);
                                 }
+                                clear_reply_banner(&mut this.action_banners, &sid);
                                 if !sid.is_empty() && !this.session_loading {
                                     this.reload_session(sid, None, cx);
                                 }
@@ -5407,6 +5426,7 @@ impl TukaApp {
                                 if let Some(old) = this.pending_questions.remove(&sid) {
                                     this.question_drafts.remove(&old.request_id);
                                 }
+                                clear_reply_banner(&mut this.action_banners, &sid);
                                 if was_cancelled && !sid.is_empty() && !this.session_loading {
                                     this.reload_session(sid, None, cx);
                                 }
@@ -5681,9 +5701,12 @@ impl TukaApp {
             self.active_question_focus = None;
             return;
         };
-        let needs_focus = self.active_question_focus.as_ref() != Some(&pending.request_id)
-            && self.image_viewer.is_none()
-            && !window.has_active_dialog(cx);
+        let unobscured = self.image_viewer.is_none() && !window.has_active_dialog(cx);
+        if self.window_visible && unobscured {
+            clear_reply_banner(&mut self.action_banners, &self.current_vm.session_id);
+        }
+        let needs_focus =
+            self.active_question_focus.as_ref() != Some(&pending.request_id) && unobscured;
         if self.question_drafts.contains_key(&pending.request_id) {
             if needs_focus {
                 self.active_question_focus = Some(pending.request_id);
@@ -5858,15 +5881,13 @@ impl TukaApp {
                 .await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(Ok(())) => {
-                    if this
-                        .pending_questions
-                        .get(&sid)
-                        .map(|q| q.request_id == req_id)
-                        .unwrap_or(false)
-                    {
-                        this.pending_questions.remove(&sid);
-                    }
-                    this.question_drafts.remove(&req_id);
+                    resolve_pending_question_state(
+                        &mut this.pending_questions,
+                        &mut this.question_drafts,
+                        &mut this.action_banners,
+                        &sid,
+                        &req_id,
+                    );
                     cx.notify();
                 }
                 Ok(Err(err)) => {
@@ -5919,15 +5940,13 @@ impl TukaApp {
                 .await;
             let _ = this.update(cx, |this, cx| match res {
                 Ok(Ok(())) => {
-                    if this
-                        .pending_questions
-                        .get(&sid)
-                        .map(|q| q.request_id == req_id)
-                        .unwrap_or(false)
-                    {
-                        this.pending_questions.remove(&sid);
-                    }
-                    this.question_drafts.remove(&req_id);
+                    resolve_pending_question_state(
+                        &mut this.pending_questions,
+                        &mut this.question_drafts,
+                        &mut this.action_banners,
+                        &sid,
+                        &req_id,
+                    );
                     cx.notify();
                 }
                 Ok(Err(err)) => {
@@ -18861,7 +18880,14 @@ impl Render for TukaApp {
             content = content.child(update_banner);
         }
 
-        if let Some((message, action)) = self.action_banners.first().cloned() {
+        let loading_chat = self
+            .loading_session_id
+            .as_deref()
+            .filter(|_| self.active_page == ActivePage::Chat && self.session_loading);
+        if let Some((message, action)) =
+            visible_action_banner(&self.action_banners, loading_chat).cloned()
+        {
+            let dismiss_action = action.clone();
             let label = match action {
                 BannerAction::ApproveFeishu(_) => "去批准",
                 BannerAction::Reply(_) => "去回复",
@@ -18907,10 +18933,9 @@ impl Render for TukaApp {
                             .xsmall()
                             .icon(Icon::new(IconName::X).xsmall())
                             .tooltip("关闭通知")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.action_banners.is_empty() {
-                                    this.action_banners.remove(0);
-                                }
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.action_banners
+                                    .retain(|(_, pending)| pending != &dismiss_action);
                                 cx.notify();
                             })),
                     ),
@@ -20580,6 +20605,128 @@ mod tests {
         assert_eq!(empty.display_parts(), ("ChatGPT 账号".to_string(), None));
         assert!(empty.tooltip_text().contains("授权已失效"));
     }
+
+    fn test_pending_question(session_id: &str, request_id: &str) -> PendingQuestion {
+        PendingQuestion {
+            request_id: request_id.to_string(),
+            session_id: session_id.to_string(),
+            user_id: String::new(),
+            invocation_id: String::new(),
+            call_id: String::new(),
+            questions: Vec::new(),
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn reply_banner_survives_failed_and_superseded_navigation() {
+        let reply = ("waiting".into(), BannerAction::Reply("b".into()));
+        let other = ("archived".into(), BannerAction::Unarchive("a".into()));
+        let mut banners = vec![reply.clone(), other.clone()];
+
+        // During navigation the next actionable banner stays accessible.
+        assert_eq!(visible_action_banner(&banners, Some("b")), Some(&other));
+        banners.retain(|(_, action)| action != &other.1);
+        assert_eq!(visible_action_banner(&banners, Some("b")), None);
+        // Failure (no load) or navigating to C must bring B back.
+        assert_eq!(visible_action_banner(&banners, None), Some(&reply));
+        assert_eq!(visible_action_banner(&banners, Some("c")), Some(&reply));
+        assert!(!clear_reply_banner(&mut banners, "c"));
+        assert_eq!(visible_action_banner(&banners, None), Some(&reply));
+        assert!(clear_reply_banner(&mut banners, "b"));
+        assert!(banners.is_empty());
+    }
+
+    #[test]
+    fn resolve_pending_question_clears_reply_banner_even_after_optimistic_removal() {
+        let mut pending = HashMap::new();
+        let mut drafts: HashMap<String, ()> = HashMap::new();
+        let mut banners = vec![
+            (
+                "任务「账单排查」正在等待你的回复".to_string(),
+                BannerAction::Reply("s1".to_string()),
+            ),
+            (
+                "任务「其他任务」正在等待你的回复".to_string(),
+                BannerAction::Reply("s2".to_string()),
+            ),
+            ("已归档".to_string(), BannerAction::Unarchive("s1".to_string())),
+        ];
+
+        // Even if `pending_questions` no longer has "s1" (already removed optimistically
+        // or by polling), `user_question_resolved` must still clear the stale Reply banner.
+        let (changed, cleared) =
+            resolve_pending_question_state(&mut pending, &mut drafts, &mut banners, "s1", "q1");
+        assert!(changed);
+        assert!(cleared);
+        assert_eq!(
+            banners,
+            vec![
+                (
+                    "任务「其他任务」正在等待你的回复".to_string(),
+                    BannerAction::Reply("s2".to_string()),
+                ),
+                ("已归档".to_string(), BannerAction::Unarchive("s1".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_pending_question_keeps_newer_question_and_banner() {
+        let mut pending = HashMap::from([(
+            "s1".to_string(),
+            test_pending_question("s1", "q2"),
+        )]);
+        let mut drafts = HashMap::from([("q1".to_string(), ()), ("q2".to_string(), ())]);
+        let mut banners = vec![(
+            "任务「账单排查」正在等待你的回复".to_string(),
+            BannerAction::Reply("s1".to_string()),
+        )];
+
+        // Late resolution for an older request must not remove the newer question or its banner.
+        let (changed, cleared) =
+            resolve_pending_question_state(&mut pending, &mut drafts, &mut banners, "s1", "q1");
+        assert!(changed); // removed stale q1 draft
+        assert!(!cleared);
+        assert_eq!(pending["s1"].request_id, "q2");
+        assert!(drafts.contains_key("q2"));
+        assert!(!drafts.contains_key("q1"));
+        assert_eq!(banners.len(), 1);
+
+        // Resolving the active request clears question, draft, and Reply banner together.
+        let (changed, cleared) =
+            resolve_pending_question_state(&mut pending, &mut drafts, &mut banners, "s1", "q2");
+        assert!(changed);
+        assert!(cleared);
+        assert!(pending.is_empty());
+        assert!(drafts.is_empty());
+        assert!(banners.is_empty());
+    }
+
+    #[test]
+    fn prune_stale_reply_banners_removes_only_resolved_reply_banners() {
+        let pending = HashMap::from([(
+            "s2".to_string(),
+            test_pending_question("s2", "q2"),
+        )]);
+        let mut banners = vec![
+            ("stale".to_string(), BannerAction::Reply("s1".to_string())),
+            ("active".to_string(), BannerAction::Reply("s2".to_string())),
+            ("feishu".to_string(), BannerAction::ApproveFeishu("code".to_string())),
+            ("unarchive".to_string(), BannerAction::Unarchive("s1".to_string())),
+        ];
+
+        assert!(prune_stale_reply_banners(&mut banners, &pending));
+        assert_eq!(
+            banners,
+            vec![
+                ("active".to_string(), BannerAction::Reply("s2".to_string())),
+                ("feishu".to_string(), BannerAction::ApproveFeishu("code".to_string())),
+                ("unarchive".to_string(), BannerAction::Unarchive("s1".to_string())),
+            ]
+        );
+        assert!(!prune_stale_reply_banners(&mut banners, &pending));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20857,4 +21004,73 @@ fn resolve_chat_status_banner(
         });
     }
     None
+}
+
+fn visible_action_banner<'a>(
+    banners: &'a [(String, BannerAction)],
+    loading_chat: Option<&str>,
+) -> Option<&'a (String, BannerAction)> {
+    banners.iter().find(|(_, action)| {
+        !matches!(action, BannerAction::Reply(sid) if Some(sid.as_str()) == loading_chat)
+    })
+}
+
+fn clear_reply_banner(action_banners: &mut Vec<(String, BannerAction)>, session_id: &str) -> bool {
+    let before = action_banners.len();
+    action_banners
+        .retain(|(_, action)| !matches!(action, BannerAction::Reply(session) if session == session_id));
+    action_banners.len() != before
+}
+
+fn prune_stale_reply_banners(
+    action_banners: &mut Vec<(String, BannerAction)>,
+    pending_questions: &HashMap<String, PendingQuestion>,
+) -> bool {
+    let before = action_banners.len();
+    action_banners.retain(|(_, action)| match action {
+        BannerAction::Reply(session_id) => pending_questions.contains_key(session_id),
+        _ => true,
+    });
+    action_banners.len() != before
+}
+
+fn resolve_pending_question_state<D>(
+    pending_questions: &mut HashMap<String, PendingQuestion>,
+    question_drafts: &mut HashMap<String, D>,
+    action_banners: &mut Vec<(String, BannerAction)>,
+    sid: &str,
+    req_id: &str,
+) -> (bool, bool) {
+    if !sid.is_empty() {
+        let matches_active = pending_questions
+            .get(sid)
+            .map(|q| req_id.is_empty() || q.request_id == req_id);
+        if matches_active == Some(false) {
+            let removed_draft = !req_id.is_empty() && question_drafts.remove(req_id).is_some();
+            return (removed_draft, false);
+        }
+        let mut changed = clear_reply_banner(action_banners, sid);
+        if let Some(old) = pending_questions.remove(sid) {
+            question_drafts.remove(&old.request_id);
+            changed = true;
+        }
+        if !req_id.is_empty() && question_drafts.remove(req_id).is_some() {
+            changed = true;
+        }
+        (changed, true)
+    } else if !req_id.is_empty() {
+        let matched_sid = pending_questions
+            .iter()
+            .find(|(_, q)| q.request_id == req_id)
+            .map(|(s, _)| s.clone());
+        let mut changed = question_drafts.remove(req_id).is_some();
+        if let Some(matched_sid) = matched_sid {
+            pending_questions.remove(&matched_sid);
+            clear_reply_banner(action_banners, &matched_sid);
+            changed = true;
+        }
+        (changed, false)
+    } else {
+        (false, false)
+    }
 }
