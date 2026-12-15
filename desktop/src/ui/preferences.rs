@@ -133,6 +133,8 @@ pub struct DesktopPreferences {
     pub sidebar_collapsed_projects: BTreeSet<String>,
     pub sidebar_collapsed_sections: BTreeSet<String>,
     pub sidebar_pinned_projects: BTreeSet<String>,
+    #[serde(default)]
+    pub last_project_id: String,
     window: Option<WindowGeometry>,
 }
 
@@ -167,6 +169,7 @@ impl Default for DesktopPreferences {
             sidebar_collapsed_projects: BTreeSet::new(),
             sidebar_collapsed_sections: BTreeSet::new(),
             sidebar_pinned_projects: BTreeSet::new(),
+            last_project_id: String::new(),
             window: None,
         }
     }
@@ -266,6 +269,7 @@ mod tests {
             sidebar_collapsed_projects: ["project-a".to_string()].into(),
             sidebar_collapsed_sections: ["time:today".to_string()].into(),
             sidebar_pinned_projects: ["project-b".to_string()].into(),
+            last_project_id: "project-a".to_string(),
             ..Default::default()
         };
         prefs.capture_bounds(WindowBounds::Maximized(Bounds::new(
@@ -305,6 +309,7 @@ mod tests {
             upgraded.conversation_steps_mode,
             ConversationStepsMode::Default
         );
+        assert!(upgraded.last_project_id.is_empty());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

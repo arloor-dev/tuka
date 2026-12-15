@@ -317,6 +317,9 @@ pub struct TukaApp {
 
     // Projects, Workspace & Git inspector state
     projects: Vec<Project>,
+    projects_loaded: bool,
+    projects_request: u64,
+    pending_restore_project: Option<String>,
     selected_project: String,
     collapsed_projects: BTreeSet<String>,
     agent_steps: AgentSteps,
@@ -670,6 +673,8 @@ impl TukaApp {
         let auto_check_updates = preferences.auto_check_updates;
         let auto_download_updates = preferences.auto_download_updates;
         let skipped_update_version = preferences.skipped_update_version.clone();
+        let pending_restore_project = (!preferences.last_project_id.is_empty())
+            .then(|| preferences.last_project_id.clone());
         let app = Self {
             rt,
             sidecar,
@@ -789,6 +794,9 @@ impl TukaApp {
             hidden_refresh_git: false,
             hidden_refresh_mgmt: false,
             projects: Vec::new(),
+            projects_loaded: false,
+            projects_request: 0,
+            pending_restore_project,
             selected_project: String::new(),
             collapsed_projects: preferences.sidebar_collapsed_projects.clone(),
             agent_steps: HashMap::new(),
@@ -1017,6 +1025,13 @@ impl TukaApp {
         next.sidebar_collapsed_projects = self.collapsed_projects.clone();
         next.sidebar_collapsed_sections = self.collapsed_sections.clone();
         next.sidebar_pinned_projects = self.pinned_projects.clone();
+        next.last_project_id = if self.projects_loaded {
+            self.selected_project.clone()
+        } else {
+            self.pending_restore_project
+                .clone()
+                .unwrap_or_else(|| self.selected_project.clone())
+        };
         next.capture_bounds(window.window_bounds());
         next
     }
@@ -1067,7 +1082,11 @@ impl TukaApp {
     pub fn capture_reopen_state(&self, cx: &App) -> WindowReopenState {
         WindowReopenState {
             session_id: self.current_vm.session_id.clone(),
-            selected_project: self.selected_project.clone(),
+            selected_project: if self.selected_project.is_empty() {
+                self.pending_restore_project.clone().unwrap_or_default()
+            } else {
+                self.selected_project.clone()
+            },
             composer_key: self.current_composer_key(),
             composer_text: self.composer_input.read(cx).value().to_string(),
             pending_attachments: self.pending_attachments.clone(),
@@ -1083,6 +1102,10 @@ impl TukaApp {
         cx: &mut Context<Self>,
     ) {
         self.selected_project = state.selected_project;
+        self.pending_restore_project = None;
+        if let Some(NavEntry::Home { project_id }) = self.nav_history.get_mut(self.nav_index) {
+            *project_id = self.selected_project.clone();
+        }
         self.drafts = state.drafts;
         self.composer_session = state.composer_key;
         self.pending_attachments = state.pending_attachments;
@@ -4174,6 +4197,7 @@ impl TukaApp {
         self.view_epoch += 1;
         self.session_loading = false;
         self.loading_session_id = None;
+        self.pending_restore_project = None;
         self.expanded_thinking.clear();
         self.expanded_tools.clear();
         self.work = Default::default();
@@ -4333,7 +4357,15 @@ impl TukaApp {
                             this.chat_models.restore(detail.chat_model);
                         }
                         this.selected_model = detail.session.model.clone();
-                        this.selected_project = detail.session.project_id.clone();
+                        let session_project = detail.session.project_id.clone();
+                        this.selected_project = if session_project.is_empty()
+                            || !this.projects_loaded
+                            || this.projects.iter().any(|p| p.id == session_project)
+                        {
+                            session_project
+                        } else {
+                            String::new()
+                        };
                         this.pending_read = Some(detail.session.updated_at);
                         this.apply_session_replay(vm);
                         for item in &detail.early_tool_results {
@@ -4658,6 +4690,10 @@ impl TukaApp {
             || self.models_error.is_some()
             || self.models.is_empty()
         {
+            return;
+        }
+        if self.current_vm.session_id.is_empty() && self.pending_restore_project.is_some() {
+            self.set_banner("正在恢复上次工作区，请稍候", false, cx);
             return;
         }
         let message = self.composer_input.read(cx).value().trim().to_string();
@@ -5884,10 +5920,19 @@ impl TukaApp {
 
     fn current_composer_key(&self) -> String {
         if self.current_vm.session_id.is_empty() {
-            format!("project:{}", self.selected_project)
+            "new-chat".to_string()
         } else {
             self.current_vm.session_id.clone()
         }
+    }
+
+    fn select_project_for_new_chat(&mut self, project_id: String, cx: &mut Context<Self>) {
+        self.selected_project = project_id;
+        self.pending_restore_project = None;
+        if let Some(NavEntry::Home { project_id }) = self.nav_history.get_mut(self.nav_index) {
+            *project_id = self.selected_project.clone();
+        }
+        cx.notify();
     }
 
     fn push_attachment_for_key(&mut self, target_key: &str, media: MediaObject) {
@@ -7895,20 +7940,59 @@ impl TukaApp {
     fn refresh_projects(&mut self, cx: &mut Context<Self>) {
         let api = self.api.clone();
         let rt = self.rt.clone();
+        self.projects_request += 1;
+        let request = self.projects_request;
         cx.spawn(async move |this, cx| {
             let result = rt.spawn(async move { api.list_projects().await }).await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(Ok(projects)) => {
-                    let removed = this.projects.iter().filter(|previous| {
-                        !projects.iter().any(|project| project.id == previous.id)
-                    });
-                    for project in removed {
-                        this.collapsed_projects.remove(&project.id);
-                        this.pinned_projects.remove(&project.id);
-                        this.task_lists
-                            .remove(&TaskListScope::Project(project.id.clone()));
-                    }
-                    this.projects = projects;
+            let _ = this.update(cx, |this, cx| {
+                if this.projects_request != request {
+                    return;
+                }
+                match result {
+                    Ok(Ok(projects)) => {
+                        this.projects_loaded = true;
+                        let selected_removed = !this.selected_project.is_empty()
+                            && !projects.iter().any(|p| p.id == this.selected_project);
+                        let removed = this.projects.iter().filter(|previous| {
+                            !projects.iter().any(|project| project.id == previous.id)
+                        });
+                        for project in removed {
+                            this.collapsed_projects.remove(&project.id);
+                            this.pinned_projects.remove(&project.id);
+                            this.task_lists
+                                .remove(&TaskListScope::Project(project.id.clone()));
+                        }
+                        this.projects = projects;
+                        let valid_projects: HashSet<_> =
+                            this.projects.iter().map(|p| p.id.clone()).collect();
+                        for entry in &mut this.nav_history {
+                            if let NavEntry::Home { project_id } = entry
+                                && !project_id.is_empty()
+                                && !valid_projects.contains(project_id)
+                            {
+                                project_id.clear();
+                            }
+                        }
+                        if selected_removed {
+                            let _ = std::mem::take(&mut this.selected_project);
+                            if this.current_vm.session_id.is_empty() {
+                                this.refresh_workspace(cx);
+                            }
+                        }
+                        if let Some(pending) = this.pending_restore_project.take() {
+                            if this.selected_project.is_empty()
+                                && this.current_vm.session_id.is_empty()
+                                && valid_projects.contains(&pending)
+                            {
+                                this.selected_project = pending.clone();
+                                if let Some(NavEntry::Home { project_id }) =
+                                    this.nav_history.get_mut(this.nav_index)
+                                {
+                                    *project_id = pending;
+                                }
+                                this.refresh_workspace(cx);
+                            }
+                        }
                     if this.sidebar_group_by == SidebarGroupBy::Project
                         && this.search_input.read(cx).value().trim().is_empty()
                     {
@@ -7919,6 +8003,7 @@ impl TukaApp {
                 }
                 Ok(Err(err)) => this.set_banner(format!("加载项目失败：{err}"), true, cx),
                 Err(err) => this.set_banner(format!("加载项目失败：{err}"), true, cx),
+                }
             });
         })
         .detach();
@@ -8354,6 +8439,9 @@ impl TukaApp {
     }
 
     fn active_project_name(&self) -> String {
+        if !self.projects_loaded && self.pending_restore_project.is_some() {
+            return "正在加载工作区…".into();
+        }
         self.projects
             .iter()
             .find(|p| p.id == self.selected_project)
@@ -12705,7 +12793,7 @@ impl TukaApp {
                             .checked(current_pid.is_empty())
                             .on_click(move |_, _, cx| {
                                 let _ = app_default.update(cx, |this, cx| {
-                                    this.selected_project.clear();
+                                    this.select_project_for_new_chat(String::new(), cx);
                                     this.collapsed_projects.remove("");
                                     this.refresh_workspace(cx);
                                 });
@@ -12721,7 +12809,7 @@ impl TukaApp {
                                 .checked(current_pid == pid)
                                 .on_click(move |_, _, cx| {
                                     let _ = app_item.update(cx, |this, cx| {
-                                        this.selected_project = pid.clone();
+                                        this.select_project_for_new_chat(pid.clone(), cx);
                                         this.collapsed_projects.remove(&pid);
                                         this.refresh_workspace(cx);
                                     });
@@ -13129,6 +13217,7 @@ impl TukaApp {
             || self.models_loading
             || self.models_error.is_some()
             || self.session_loading
+            || (self.current_vm.session_id.is_empty() && self.pending_restore_project.is_some())
             || self.uploading_attachments > 0
             || (self.composer_input.read(cx).value().trim().is_empty()
                 && self.pending_attachments.is_empty());
