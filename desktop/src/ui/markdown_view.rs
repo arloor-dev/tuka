@@ -1,6 +1,6 @@
 use crate::api::client::ApiClient;
 use crate::markdown::incremental::{
-    CellAlign, CodeTokenKind, IncrementalMarkdownDoc, InlineSpan, MdBlock,
+    CellAlign, CodeTokenKind, IncrementalMarkdownDoc, InlineSpan, InlineStyle, MdBlock,
 };
 use crate::ui::a11y::{a11y_label_with, a11y_status, is_activation_key, named_id};
 use crate::ui::app_shell::{copy_button, copy_button_lazy};
@@ -11,14 +11,15 @@ use crate::ui::selectable_text::{SelectableRichText, selectable_text};
 use crate::ui::theme::typography;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, FontStyle, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
-    MouseButton, Orientation, ParentElement as _, Pixels, RenderOnce, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled, UnderlineStyle,
-    Window, div, px,
+    AnyElement, App, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle,
+    InteractiveElement as _, IntoElement, MouseButton, Orientation, ParentElement as _, Pixels,
+    RenderOnce, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    StrikethroughStyle, Styled, UnderlineStyle, Window, div, px,
 };
 use gpui::{StyledImage as _, img};
 use gpui_base::GlobalState;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme, Icon, Sizable as _, StyledExt, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -26,7 +27,7 @@ use reqwest::Url;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -354,7 +355,7 @@ pub(crate) fn inline_spans_plain_text(spans: &[InlineSpan]) -> String {
             | InlineSpan::Emphasis(t)
             | InlineSpan::Strikethrough(t)
             | InlineSpan::Code(t) => out.push_str(t),
-            InlineSpan::Link { label, url } => {
+            InlineSpan::Link { label, url, .. } => {
                 if label.is_empty() {
                     out.push_str(url);
                 } else {
@@ -692,30 +693,37 @@ fn longest_backtick_run(text: &str) -> usize {
 
 fn inline_spans_to_markdown_cell(spans: &[InlineSpan]) -> String {
     let mut out = String::new();
+    let mut marker = "";
     for span in spans {
+        // Keep one delimiter pair around a styled run split by autolinking.
+        let next = match span {
+            InlineSpan::Strong(_)
+            | InlineSpan::Link {
+                style: InlineStyle::Strong,
+                ..
+            } => "**",
+            InlineSpan::Emphasis(_)
+            | InlineSpan::Link {
+                style: InlineStyle::Emphasis,
+                ..
+            } => "*",
+            InlineSpan::Strikethrough(_)
+            | InlineSpan::Link {
+                style: InlineStyle::Strikethrough,
+                ..
+            } => "~~",
+            _ => "",
+        };
+        if marker != next {
+            out.push_str(marker);
+            out.push_str(next);
+            marker = next;
+        }
         match span {
-            InlineSpan::Text(t) => out.push_str(&escape_table_cell_text(t)),
-            InlineSpan::Strong(t) => {
-                if !t.is_empty() {
-                    out.push_str("**");
-                    out.push_str(&escape_table_cell_text(t));
-                    out.push_str("**");
-                }
-            }
-            InlineSpan::Emphasis(t) => {
-                if !t.is_empty() {
-                    out.push('*');
-                    out.push_str(&escape_table_cell_text(t));
-                    out.push('*');
-                }
-            }
-            InlineSpan::Strikethrough(t) => {
-                if !t.is_empty() {
-                    out.push_str("~~");
-                    out.push_str(&escape_table_cell_text(t));
-                    out.push_str("~~");
-                }
-            }
+            InlineSpan::Text(t)
+            | InlineSpan::Strong(t)
+            | InlineSpan::Emphasis(t)
+            | InlineSpan::Strikethrough(t) => out.push_str(&escape_table_cell_text(t)),
             InlineSpan::Code(t) => {
                 let escaped = escape_table_cell_text(t);
                 let fence = "`".repeat(longest_backtick_run(&escaped) + 1);
@@ -734,7 +742,7 @@ fn inline_spans_to_markdown_cell(spans: &[InlineSpan]) -> String {
                 }
                 out.push_str(&fence);
             }
-            InlineSpan::Link { label, url } => {
+            InlineSpan::Link { label, url, .. } => {
                 let raw_label = if label.is_empty() { url } else { label };
                 let safe_label = escape_table_cell_text(raw_label).replace(']', "\\]");
                 let safe_url = escape_table_cell_text(url);
@@ -756,6 +764,7 @@ fn inline_spans_to_markdown_cell(spans: &[InlineSpan]) -> String {
             InlineSpan::LineBreak => out.push_str("<br>"),
         }
     }
+    out.push_str(marker);
     out.trim().to_string()
 }
 
@@ -1418,16 +1427,30 @@ pub(crate) fn workspace_file_url(root: &str, reference: &str) -> Option<Url> {
     resolved
 }
 
-fn resolve_workspace_file_url(root: &str, reference: &str) -> Option<Url> {
-    let base = Url::from_directory_path(root).ok()?;
-    let url = if Path::new(reference).is_absolute() {
-        Url::from_file_path(reference).ok()?
-    } else {
-        base.join(reference).ok()?
-    };
-    if url.scheme() != "file" || url.host_str().is_some() || url.query().is_some() {
+// Markdown destinations are URL references, not already-decoded OS paths.
+// Parse before converting to a path so `%20`, `%23` and `#L10` work alike for
+// relative paths, POSIX absolute paths, Windows drive paths and file: URLs.
+fn markdown_file_url(root: &str, reference: &str) -> Option<Url> {
+    if reference.is_empty()
+        || reference.starts_with(['#', '?'])
+        || is_unc_or_protocol_relative(reference)
+    {
         return None;
     }
+    let url = if Path::new(reference).is_absolute() {
+        Url::parse(&format!("file:///{}", reference.trim_start_matches('/'))).ok()?
+    } else {
+        let base = Url::from_directory_path(root).ok();
+        Url::options()
+            .base_url(base.as_ref())
+            .parse(reference)
+            .ok()?
+    };
+    (url.scheme() == "file" && url.host_str().is_none() && url.query().is_none()).then_some(url)
+}
+
+fn resolve_workspace_file_url(root: &str, reference: &str) -> Option<Url> {
+    let url = markdown_file_url(root, reference)?;
     let path = url.to_file_path().ok()?;
     let canonical_root = std::fs::canonicalize(root).ok()?;
     let canonical_file = std::fs::canonicalize(path).ok()?;
@@ -1445,6 +1468,209 @@ pub(crate) fn safe_markdown_url(root: &str, reference: &str) -> Option<Url> {
         Ok(_) if !Path::new(reference).is_absolute() => None,
         _ => workspace_file_url(root, reference),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkdownLinkKind {
+    Url,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownLinkTarget {
+    pub kind: MarkdownLinkKind,
+    /// Human-readable URL or decoded OS file path to copy to clipboard and show in tooltips.
+    pub copy_text: String,
+    /// Verified URL safe to open via `cx.open_url(...)`.
+    pub open_url: Option<String>,
+    /// Verified existing workspace path safe to reveal via `cx.reveal_path(...)`.
+    pub reveal_path: Option<PathBuf>,
+}
+
+fn is_unc_or_protocol_relative(reference: &str) -> bool {
+    reference.starts_with("//") || reference.starts_with("\\\\")
+}
+
+/// Cheap, filesystem-free check determining whether a Markdown link destination
+/// should be tracked for hover tooltips, left-click opening, or right-click copying.
+pub(crate) fn is_supported_markdown_link(reference: &str) -> bool {
+    if reference.is_empty()
+        || reference.trim() != reference
+        || reference.chars().any(char::is_control)
+        || reference.starts_with(['#', '?'])
+        || is_unc_or_protocol_relative(reference)
+    {
+        return false;
+    }
+    match Url::parse(reference) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => true,
+        Ok(url) if url.scheme() == "mailto" && !url.path().is_empty() => true,
+        Ok(url) if url.scheme() == "file" && url.host_str().is_none() && url.query().is_none() => {
+            url.to_file_path().is_ok()
+        }
+        Ok(_) => Path::new(reference).is_absolute(),
+        Err(_) => true,
+    }
+}
+
+fn workspace_reveal_path(root: &str, path: &Path) -> Option<PathBuf> {
+    if root.is_empty() {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let canonical_target = std::fs::canonicalize(path).ok()?;
+    canonical_target
+        .starts_with(&canonical_root)
+        .then_some(canonical_target)
+}
+
+/// Resolves a Markdown link for hover tooltips and left-click activation without
+/// extra uncached filesystem I/O.
+pub(crate) fn resolve_markdown_link(root: &str, reference: &str) -> Option<MarkdownLinkTarget> {
+    if !is_supported_markdown_link(reference) {
+        return None;
+    }
+    if let Some(url) = safe_markdown_url(root, reference) {
+        if url.scheme() == "file" {
+            let path = url.to_file_path().ok()?;
+            return Some(MarkdownLinkTarget {
+                kind: MarkdownLinkKind::File,
+                copy_text: path.to_string_lossy().into_owned(),
+                open_url: Some(url.to_string()),
+                reveal_path: Some(path),
+            });
+        }
+        return Some(MarkdownLinkTarget {
+            kind: MarkdownLinkKind::Url,
+            copy_text: url.to_string(),
+            open_url: Some(url.to_string()),
+            reveal_path: None,
+        });
+    }
+    let path =
+        if root.is_empty() && !Path::new(reference).is_absolute() && Url::parse(reference).is_err()
+        {
+            // No workspace to resolve a relative path against: allow copying only.
+            PathBuf::from(reference)
+        } else {
+            markdown_file_url(root, reference)?.to_file_path().ok()?
+        };
+    Some(MarkdownLinkTarget {
+        kind: MarkdownLinkKind::File,
+        copy_text: path.to_string_lossy().into_owned(),
+        open_url: None,
+        reveal_path: None,
+    })
+}
+
+/// Resolves a Markdown link for right-click context menus, additionally checking
+/// whether a non-file workspace path (such as a directory) can be revealed.
+pub(crate) fn resolve_markdown_link_for_menu(
+    root: &str,
+    reference: &str,
+) -> Option<MarkdownLinkTarget> {
+    let mut target = resolve_markdown_link(root, reference)?;
+    if target.kind == MarkdownLinkKind::File && target.reveal_path.is_none() {
+        target.reveal_path = workspace_reveal_path(root, Path::new(&target.copy_text));
+    }
+    Some(target)
+}
+
+fn reveal_in_file_manager_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "在访达中显示"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "在资源管理器中打开"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "打开所在目录"
+    }
+}
+
+pub(crate) type OnLinkCopied = Arc<dyn Fn(&'static str, &mut App)>;
+
+/// Prepends link-specific actions (copy path/URL, open, reveal in file manager)
+/// to a right-click `PopupMenu`.
+pub(crate) fn prepend_link_context_menu_items(
+    mut menu: PopupMenu,
+    target: MarkdownLinkTarget,
+    on_copied: Option<OnLinkCopied>,
+    add_separator_after: bool,
+) -> PopupMenu {
+    let (copy_label, copied_notice, open_label) = match target.kind {
+        MarkdownLinkKind::Url => ("复制链接", "已复制链接", "打开链接"),
+        MarkdownLinkKind::File => ("复制路径", "已复制文件路径", "打开文件"),
+    };
+    let copy_text = target.copy_text;
+    menu = menu.item(
+        PopupMenuItem::new(copy_label)
+            .icon(IconName::Copy)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                if let Some(cb) = &on_copied {
+                    cb(copied_notice, cx);
+                }
+            }),
+    );
+    if let Some(open_url) = target.open_url {
+        menu = menu.item(
+            PopupMenuItem::new(open_label)
+                .icon(IconName::ExternalLink)
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&open_url);
+                }),
+        );
+    }
+    if let Some(reveal_path) = target.reveal_path {
+        menu = menu.item(
+            PopupMenuItem::new(reveal_in_file_manager_label())
+                .icon(IconName::FolderOpen)
+                .on_click(move |_, _, cx| {
+                    cx.reveal_path(&reveal_path);
+                }),
+        );
+    }
+    if add_separator_after {
+        menu = menu.separator();
+    }
+    menu
+}
+
+/// Populates a standard Markdown context menu containing link actions (when a link
+/// was right-clicked) followed by text selection copy/clear items.
+pub(crate) fn populate_markdown_context_menu(
+    mut menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+    on_copied: Option<OnLinkCopied>,
+) -> PopupMenu {
+    if let Some(target) = crate::ui::selectable_text::take_pending_context_link() {
+        menu = prepend_link_context_menu_items(menu, target, on_copied, true);
+    }
+    let selected = gpui_base::TextSelection::selected_text(window, cx);
+    let has_selection = !selected.is_empty();
+    menu.item(
+        PopupMenuItem::new("复制选中内容")
+            .icon(IconName::Copy)
+            .disabled(!has_selection)
+            .on_click(move |_, _, cx| {
+                if !selected.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
+                }
+            }),
+    )
+    .item(
+        PopupMenuItem::new("清除选区")
+            .icon(IconName::X)
+            .disabled(!has_selection)
+            .on_click(|_, window, cx| {
+                gpui_base::TextSelection::clear(window, cx);
+            }),
+    )
 }
 
 #[cfg(test)]
@@ -1470,7 +1696,7 @@ struct RichInlineRun {
     links: Vec<(Range<usize>, String)>,
 }
 
-fn build_rich_inline_run(spans: &[InlineSpan], workspace_root: &str, cx: &App) -> RichInlineRun {
+fn build_rich_inline_run(spans: &[InlineSpan], cx: &App) -> RichInlineRun {
     let theme = cx.theme();
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
@@ -1540,7 +1766,7 @@ fn build_rich_inline_run(spans: &[InlineSpan], workspace_root: &str, cx: &App) -
                     ));
                 }
             }
-            InlineSpan::Link { label, url } => {
+            InlineSpan::Link { label, url, style } => {
                 let shown = if label.is_empty() { url } else { label };
                 if !shown.is_empty() {
                     let start = text.len();
@@ -1550,6 +1776,16 @@ fn build_rich_inline_run(spans: &[InlineSpan], workspace_root: &str, cx: &App) -
                         range.clone(),
                         HighlightStyle {
                             color: Some(theme.link),
+                            font_weight: (*style == InlineStyle::Strong)
+                                .then_some(FontWeight::SEMIBOLD),
+                            font_style: (*style == InlineStyle::Emphasis)
+                                .then_some(FontStyle::Italic),
+                            strikethrough: (*style == InlineStyle::Strikethrough).then_some(
+                                StrikethroughStyle {
+                                    thickness: px(1.),
+                                    color: Some(theme.link),
+                                },
+                            ),
                             underline: Some(UnderlineStyle {
                                 thickness: px(1.),
                                 color: Some(theme.link),
@@ -1558,7 +1794,7 @@ fn build_rich_inline_run(spans: &[InlineSpan], workspace_root: &str, cx: &App) -
                             ..Default::default()
                         },
                     ));
-                    if safe_markdown_url(workspace_root, url).is_some() {
+                    if is_supported_markdown_link(url) {
                         links.push((range, url.clone()));
                     }
                 }
@@ -1582,7 +1818,7 @@ fn render_inline_text_segment(
     workspace_root: &str,
     cx: &App,
 ) -> AnyElement {
-    let run = build_rich_inline_run(spans, workspace_root, cx);
+    let run = build_rich_inline_run(spans, cx);
     let spoken = run.text.replace('\u{2009}', "");
     let mut selectable = SelectableRichText::new(named_id(format!("{seg_id}:sel")), run.text);
     if !run.highlights.is_empty() {
@@ -1913,10 +2149,12 @@ mod tests {
             InlineSpan::Emphasis("!".into()),
             InlineSpan::Strikethrough("old".into()),
             InlineSpan::Link {
+                style: InlineStyle::Plain,
                 label: "Docs".into(),
                 url: "https://example.com".into(),
             },
             InlineSpan::Link {
+                style: InlineStyle::Plain,
                 label: "".into(),
                 url: "https://fallback.example".into(),
             },
@@ -1935,6 +2173,17 @@ mod tests {
             inline_spans_plain_text(&spans),
             "Hello Rust!oldDocshttps://fallback.exampleDiagramhttps://img.example/b.pngcargo test\n"
         );
+    }
+
+    #[test]
+    fn styled_links_round_trip_in_markdown_cells() {
+        let input = "**前 https://e.org/a 后** 和 ~~https://e.org/b~~ 及 *https://e.org/c*";
+        let blocks = crate::markdown::incremental::parse_blocks(input);
+        let MdBlock::Paragraph { spans } = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let cell = inline_spans_to_markdown_cell(spans);
+        assert_eq!(crate::markdown::incremental::parse_blocks(&cell), blocks);
     }
 
     #[test]
@@ -2008,5 +2257,111 @@ mod tests {
             format_table_as_markdown(&headers, &alignments, &rows),
             "| Col 1 | Col 2 |\n| --- | ---: |\n| line1<br>line2 | ``a`b`` |"
         );
+    }
+
+    #[test]
+    fn resolves_web_and_workspace_file_links_for_copy_open_and_reveal() {
+        let root = std::env::temp_dir().join(format!("tuka-link-resolve-{}", std::process::id()));
+        let sub_dir = root.join("dist").join("monterey-arm64");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let dmg_path = sub_dir.join("Tuka macOS12.dmg");
+        std::fs::write(&dmg_path, []).unwrap();
+        let root_text = root.to_str().unwrap();
+
+        let web = resolve_markdown_link_for_menu(root_text, "https://example.org/docs?a=1")
+            .expect("web url");
+        assert_eq!(web.kind, MarkdownLinkKind::Url);
+        assert_eq!(web.copy_text, "https://example.org/docs?a=1");
+        assert_eq!(web.open_url.as_deref(), Some("https://example.org/docs?a=1"));
+        assert!(web.reveal_path.is_none());
+
+        let mail = resolve_markdown_link_for_menu(root_text, "mailto:dev@example.org")
+            .expect("mailto url");
+        assert_eq!(mail.kind, MarkdownLinkKind::Url);
+        assert_eq!(mail.copy_text, "mailto:dev@example.org");
+        assert_eq!(mail.open_url.as_deref(), Some("mailto:dev@example.org"));
+
+        let rel_file = resolve_markdown_link_for_menu(
+            root_text,
+            "./dist/monterey-arm64/Tuka%20macOS12.dmg#L10",
+        )
+        .expect("relative file");
+        assert_eq!(rel_file.kind, MarkdownLinkKind::File);
+        assert_eq!(PathBuf::from(&rel_file.copy_text), dmg_path);
+        assert!(rel_file.open_url.is_some());
+        assert_eq!(rel_file.reveal_path.as_deref(), Some(dmg_path.as_path()));
+
+        let absolute = sub_dir.join("Tuka%20macOS12.dmg#L10");
+        let absolute = absolute.to_str().unwrap();
+        assert_eq!(
+            resolve_markdown_link_for_menu(root_text, absolute).unwrap(),
+            rel_file
+        );
+        let absolute_copy = resolve_markdown_link_for_menu("", absolute).unwrap();
+        assert_eq!(absolute_copy.copy_text, rel_file.copy_text);
+        assert!(absolute_copy.open_url.is_none());
+        assert!(absolute_copy.reveal_path.is_none());
+
+        let hash_path = sub_dir.join("report#1.md");
+        std::fs::write(&hash_path, []).unwrap();
+        let encoded = sub_dir.join("report%231.md#L3");
+        let hash_target = resolve_markdown_link_for_menu(root_text, encoded.to_str().unwrap())
+            .expect("encoded hash in filename");
+        assert_eq!(hash_target.reveal_path.as_ref(), Some(&hash_path));
+        assert_eq!(PathBuf::from(hash_target.copy_text), hash_path);
+        assert!(hash_target.open_url.unwrap().ends_with("report%231.md#L3"));
+
+        let file_url = Url::from_file_path(&dmg_path).unwrap();
+        let abs_file =
+            resolve_markdown_link_for_menu(root_text, file_url.as_str()).expect("file url");
+        assert_eq!(abs_file.kind, MarkdownLinkKind::File);
+        assert_eq!(PathBuf::from(&abs_file.copy_text), dmg_path);
+        assert!(abs_file.open_url.is_some());
+        assert_eq!(abs_file.reveal_path.as_deref(), Some(dmg_path.as_path()));
+
+        // Workspace directory is copyable and revealable even though left-click open_url is None.
+        let dir_target =
+            resolve_markdown_link_for_menu(root_text, "dist/monterey-arm64").expect("workspace dir");
+        assert_eq!(dir_target.kind, MarkdownLinkKind::File);
+        assert_eq!(PathBuf::from(&dir_target.copy_text), sub_dir);
+        assert!(dir_target.open_url.is_none());
+        assert_eq!(
+            dir_target.reveal_path,
+            Some(std::fs::canonicalize(&sub_dir).unwrap())
+        );
+
+        // Outside-workspace file path is still copyable, while open_url & reveal_path stay blocked.
+        let outside_path = root.parent().unwrap().join("outside").join("archive.dmg");
+        let outside_url = Url::from_file_path(&outside_path).unwrap();
+        let outside =
+            resolve_markdown_link_for_menu(root_text, outside_url.as_str()).expect("outside file");
+        assert_eq!(outside.kind, MarkdownLinkKind::File);
+        assert_eq!(Path::new(&outside.copy_text), outside_path);
+        assert!(!outside.copy_text.starts_with("file://"));
+        assert!(outside.open_url.is_none());
+        assert!(outside.reveal_path.is_none());
+        let parent = resolve_markdown_link_for_menu(root_text, "../#L2").unwrap();
+        assert!(parent.open_url.is_none());
+        assert!(parent.reveal_path.is_none());
+
+        // Unsafe or anchor-only destinations are rejected completely.
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "smb://host/share/file",
+            "file://remote-host/share/file",
+            "//evil.example/a",
+            "\\\\evil\\share\\a",
+            "#section-1",
+            "?query=1",
+            "https://example.org\n",
+        ] {
+            assert!(
+                resolve_markdown_link_for_menu(root_text, bad).is_none(),
+                "{bad:?} should be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

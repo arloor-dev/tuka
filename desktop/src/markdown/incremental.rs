@@ -4,7 +4,39 @@ use std::sync::Arc;
 
 use gpui::SharedString;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use reqwest::Url;
 use sha2::{Digest as _, Sha256};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineStyle {
+    Plain,
+    Strong,
+    Emphasis,
+    Strikethrough,
+}
+
+impl InlineStyle {
+    fn current(strong: usize, emphasis: usize, strike: usize) -> Self {
+        if strike > 0 {
+            Self::Strikethrough
+        } else if strong > 0 {
+            Self::Strong
+        } else if emphasis > 0 {
+            Self::Emphasis
+        } else {
+            Self::Plain
+        }
+    }
+
+    fn text(self, text: String) -> InlineSpan {
+        match self {
+            Self::Plain => InlineSpan::Text(text),
+            Self::Strong => InlineSpan::Strong(text),
+            Self::Emphasis => InlineSpan::Emphasis(text),
+            Self::Strikethrough => InlineSpan::Strikethrough(text),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InlineSpan {
@@ -13,8 +45,15 @@ pub enum InlineSpan {
     Strong(String),
     Emphasis(String),
     Strikethrough(String),
-    Link { label: String, url: String },
-    Image { alt: String, url: String },
+    Link {
+        label: String,
+        url: String,
+        style: InlineStyle,
+    },
+    Image {
+        alt: String,
+        url: String,
+    },
     LineBreak,
 }
 
@@ -412,12 +451,200 @@ fn parser(markdown: &str) -> Parser<'_> {
     )
 }
 
+fn take_autolinked_spans(spans: &mut Vec<InlineSpan>) -> Vec<InlineSpan> {
+    autolink_bare_urls(std::mem::take(spans))
+}
+
 fn flush_paragraph(spans: &mut Vec<InlineSpan>, blocks: &mut Vec<MdBlock>) {
     if !spans.is_empty() {
         blocks.push(MdBlock::Paragraph {
-            spans: std::mem::take(spans),
+            spans: take_autolinked_spans(spans),
         });
     }
+}
+
+fn autolink_bare_urls(spans: Vec<InlineSpan>) -> Vec<InlineSpan> {
+    let may_have_url = spans.iter().any(|span| match span {
+        InlineSpan::Text(t)
+        | InlineSpan::Strong(t)
+        | InlineSpan::Emphasis(t)
+        | InlineSpan::Strikethrough(t) => t.contains(':'),
+        _ => false,
+    });
+    if !may_have_url {
+        return spans;
+    }
+
+    // `pulldown_cmark` may split a single logical text run across multiple
+    // `Event::Text` events (e.g. around `_`, `&`, `(`, `)`). Merge adjacent
+    // spans of the same text style first so bare URLs remain intact.
+    let mut merged: Vec<InlineSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        match (merged.last_mut(), span) {
+            (Some(InlineSpan::Text(prev)), InlineSpan::Text(next))
+            | (Some(InlineSpan::Strong(prev)), InlineSpan::Strong(next))
+            | (Some(InlineSpan::Emphasis(prev)), InlineSpan::Emphasis(next))
+            | (Some(InlineSpan::Strikethrough(prev)), InlineSpan::Strikethrough(next)) => {
+                prev.push_str(&next);
+            }
+            (_, other) => merged.push(other),
+        }
+    }
+
+    let mut out = Vec::with_capacity(merged.len());
+    for span in merged {
+        let (text, style) = match span {
+            InlineSpan::Text(text) => (text, InlineStyle::Plain),
+            InlineSpan::Strong(text) => (text, InlineStyle::Strong),
+            InlineSpan::Emphasis(text) => (text, InlineStyle::Emphasis),
+            InlineSpan::Strikethrough(text) => (text, InlineStyle::Strikethrough),
+            other => {
+                out.push(other);
+                continue;
+            }
+        };
+        push_autolinked_text(text, style, &mut out);
+    }
+    out
+}
+
+fn push_autolinked_text(text: String, style: InlineStyle, out: &mut Vec<InlineSpan>) {
+    let mut last_emitted = 0usize;
+    let mut search_from = 0usize;
+
+    while let Some((scheme_start, after_scheme)) = find_next_bare_url_scheme(&text, search_from) {
+        let candidate_end = scan_bare_url_end(&text, after_scheme);
+        let candidate = &text[scheme_start..candidate_end];
+
+        if candidate_end > after_scheme && is_valid_autolink_url(candidate) {
+            if scheme_start > last_emitted {
+                out.push(style.text(text[last_emitted..scheme_start].to_string()));
+            }
+            out.push(InlineSpan::Link {
+                label: candidate.to_string(),
+                url: candidate.to_string(),
+                style,
+            });
+            last_emitted = candidate_end;
+            search_from = candidate_end;
+        } else {
+            search_from = after_scheme;
+        }
+    }
+
+    if last_emitted == 0 {
+        out.push(style.text(text));
+    } else if last_emitted < text.len() {
+        out.push(style.text(text[last_emitted..].to_string()));
+    }
+}
+
+fn find_next_bare_url_scheme(text: &str, mut from: usize) -> Option<(usize, usize)> {
+    while let Some(sep_rel) = text[from..].find("://") {
+        let sep = from + sep_rel;
+        let prefix = &text[..sep];
+        let scheme_len = if prefix
+            .as_bytes()
+            .last_chunk::<5>()
+            .is_some_and(|chunk| chunk.eq_ignore_ascii_case(b"https"))
+        {
+            Some(5)
+        } else if prefix
+            .as_bytes()
+            .last_chunk::<4>()
+            .is_some_and(|chunk| chunk.eq_ignore_ascii_case(b"http"))
+        {
+            Some(4)
+        } else {
+            None
+        };
+
+        if let Some(len) = scheme_len {
+            let scheme_start = sep - len;
+            let preceded_by_word = text[..scheme_start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            if !preceded_by_word {
+                return Some((scheme_start, sep + 3));
+            }
+        }
+        from = sep + 3;
+    }
+    None
+}
+
+fn scan_bare_url_end(text: &str, after_scheme: usize) -> usize {
+    let mut end = text.len();
+    let mut balance = [0isize; 3];
+    let mut query_or_fragment = false;
+    let mut prose_start = None;
+    for (rel, ch) in text[after_scheme..].char_indices() {
+        let pos = after_scheme + rel;
+        if ch.is_control()
+            || ch.is_whitespace()
+            || "<>\"'`，。！？：；、（）【】《》「」『』“”‘’…\u{200b}".contains(ch)
+        {
+            end = pos;
+            break;
+        }
+        if matches!(ch, ',' | ';') {
+            let rest = &text.as_bytes()[pos + 1..];
+            if rest
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"http://"))
+                || rest
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
+            {
+                end = pos;
+                break;
+            }
+        }
+        // Treat a trailing Han run after an ASCII word as prose (".../path查看详情"),
+        // but keep Unicode components, queries, fragments and internal path segments.
+        if matches!(ch, '\u{3400}'..='\u{9fff}') {
+            if !query_or_fragment && rel > 0 && text.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+                prose_start = Some(pos);
+            }
+        } else {
+            prose_start = None;
+        }
+        match ch {
+            '?' | '#' => query_or_fragment = true,
+            '(' => balance[0] += 1,
+            ')' => balance[0] -= 1,
+            '[' => balance[1] += 1,
+            ']' => balance[1] -= 1,
+            '{' => balance[2] += 1,
+            '}' => balance[2] -= 1,
+            _ => {}
+        }
+    }
+    // Strip only excess closers, without recounting the prefix for every byte.
+    end = prose_start.unwrap_or(end);
+    while end > after_scheme {
+        match text.as_bytes()[end - 1] {
+            b'?' | b'!' | b'.' | b',' | b':' | b';' => {}
+            b')' if balance[0] < 0 => balance[0] += 1,
+            b']' if balance[1] < 0 => balance[1] += 1,
+            b'}' if balance[2] < 0 => balance[2] += 1,
+            _ => break,
+        }
+        end -= 1;
+    }
+    end
+}
+
+fn is_valid_autolink_url(candidate: &str) -> bool {
+    let Ok(url) = Url::parse(candidate) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    url.host_str()
+        .is_some_and(|host| !host.is_empty() && host.chars().any(|ch| ch.is_ascii_alphanumeric()))
 }
 
 fn normalize_markdown_image_destinations(markdown: &str) -> Cow<'_, str> {
@@ -684,7 +911,7 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
             Event::End(tag) => match tag {
                 TagEnd::Heading(_) => blocks.push(MdBlock::Heading {
                     level: heading,
-                    spans: std::mem::take(&mut spans),
+                    spans: take_autolinked_spans(&mut spans),
                 }),
                 TagEnd::Paragraph => flush_paragraph(&mut spans, &mut blocks),
                 TagEnd::Item => {
@@ -722,7 +949,7 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                         });
                     }
                 }
-                TagEnd::TableCell => row.push(std::mem::take(&mut spans)),
+                TagEnd::TableCell => row.push(take_autolinked_spans(&mut spans)),
                 TagEnd::TableHead => table.0 = std::mem::take(&mut row),
                 TagEnd::TableRow => table.2.push(std::mem::take(&mut row)),
                 TagEnd::Table => {
@@ -741,7 +968,11 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                 TagEnd::Link => {
                     if let Some((label, url)) = link.take() {
                         let label = if label.is_empty() { url.clone() } else { label };
-                        spans.push(InlineSpan::Link { label, url });
+                        spans.push(InlineSpan::Link {
+                            label,
+                            url,
+                            style: InlineStyle::current(strong, emphasis, strike),
+                        });
                     }
                 }
                 TagEnd::Image => {
@@ -760,17 +991,11 @@ pub fn parse_blocks(markdown: &str) -> Vec<MdBlock> {
                     label.push_str(text);
                 } else {
                     let span = if matches!(event, Event::Code(_)) {
-                        InlineSpan::Code
-                    } else if strike > 0 {
-                        InlineSpan::Strikethrough
-                    } else if strong > 0 {
-                        InlineSpan::Strong
-                    } else if emphasis > 0 {
-                        InlineSpan::Emphasis
+                        InlineSpan::Code(text.to_string())
                     } else {
-                        InlineSpan::Text
+                        InlineStyle::current(strong, emphasis, strike).text(text.to_string())
                     };
-                    spans.push(span(text.to_string()));
+                    spans.push(span);
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -1005,5 +1230,258 @@ mod tests {
         let expected = format!("{:x}", Sha256::digest(code.as_ref()));
         assert_eq!(source_hash.as_deref(), Some(expected.as_str()));
         assert_eq!(expected.len(), 64);
+    }
+
+    #[test]
+    fn bare_urls_keep_path_query_fragment_and_style() {
+        for (input, expected, style) in [
+            (
+                "https://e.org/page_",
+                "https://e.org/page_",
+                InlineStyle::Plain,
+            ),
+            (
+                "**https://e.org/?id=Abc_**",
+                "https://e.org/?id=Abc_",
+                InlineStyle::Strong,
+            ),
+            (
+                "*https://e.org/文档/guide*",
+                "https://e.org/文档/guide",
+                InlineStyle::Emphasis,
+            ),
+            (
+                "~~https://e.org/old~~",
+                "https://e.org/old",
+                InlineStyle::Strikethrough,
+            ),
+            (
+                "https://e.org/报告#章节一。",
+                "https://e.org/报告#章节一",
+                InlineStyle::Plain,
+            ),
+            (
+                "https://e.org/?q=中文，",
+                "https://e.org/?q=中文",
+                InlineStyle::Plain,
+            ),
+            ("https://e.org/~", "https://e.org/~", InlineStyle::Plain),
+            ("https://e.org/*", "https://e.org/*", InlineStyle::Plain),
+        ] {
+            let blocks = parse_blocks(input);
+            assert!(
+                matches!(
+                    &blocks[0],
+                    MdBlock::Paragraph { spans }
+                        if matches!(&spans[0], InlineSpan::Link { label, url, style: actual }
+                            if label == expected && url == expected && *actual == style)
+                ),
+                "{input}: {blocks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn separates_adjacent_urls_but_keeps_commas_and_nested_query_urls() {
+        let input = "https://a.org/p,q,HTTPS://b.org/?next=https://c.org/;http://d.org";
+        let blocks = parse_blocks(input);
+        let MdBlock::Paragraph { spans } = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert!(matches!(spans.as_slice(), [
+            InlineSpan::Link { url: a, .. }, InlineSpan::Text(comma),
+            InlineSpan::Link { url: b, .. }, InlineSpan::Text(semicolon),
+            InlineSpan::Link { url: d, .. },
+        ] if a == "https://a.org/p,q" && comma == "," &&
+            b == "HTTPS://b.org/?next=https://c.org/" && semicolon == ";" && d == "http://d.org"));
+    }
+
+    #[test]
+    fn bare_urls_trim_long_unmatched_suffix_after_balanced_brackets() {
+        let url = "http://[::1]/p_(x)[y]{z}";
+        let text = format!("{url}{}", ")]}.".repeat(20_000));
+        assert_eq!(scan_bare_url_end(&text, "http://".len()), url.len());
+    }
+
+    #[test]
+    fn autolinks_bare_http_and_https_urls_with_punctuation_and_streaming() {
+        let md = "\
+### 参考 https://docs.example.com/guide
+
+https://code.example.org/team/detect_cost/merge_requests/70
+
+打开空间：https://devops.example.net/space/4084839170，或者参考 (https://en.wikipedia.org/wiki/Rust_(programming_language)). 点击https://example.com/path查看详情
+
+- 本地 http://localhost:8080/health?ok=1&v=2#top 与 http://[::1]:18789/api
+- 行内代码 `https://code.example.com/ignored` 与显式链接 [https://a.example.com](https://b.example.com)
+- **加粗 https://bold.example.com/x 后文** 与无效前缀 foohttps://nope.example.com 和空协议 https://
+
+> 详见 https://quote.example.com/item；
+
+| 入口 | 地址 |
+| --- | --- |
+| 发布 | https://devops.example.net/space/4084839170 |
+
+```text
+https://codeblock.example.com/ignored
+```";
+
+        let blocks = parse_blocks(md);
+
+        // Heading bare URL.
+        assert_eq!(
+            blocks[0],
+            MdBlock::Heading {
+                level: 3,
+                spans: vec![
+                    InlineSpan::Text("参考 ".into()),
+                    InlineSpan::Link {
+                        style: InlineStyle::Plain,
+                        label: "https://docs.example.com/guide".into(),
+                        url: "https://docs.example.com/guide".into(),
+                    },
+                ],
+            }
+        );
+
+        // Standalone bare URL with underscores inside path.
+        assert_eq!(
+            blocks[1],
+            MdBlock::Paragraph {
+                spans: vec![InlineSpan::Link {
+                    style: InlineStyle::Plain,
+                    label: "https://code.example.org/team/detect_cost/merge_requests/70".into(),
+                    url: "https://code.example.org/team/detect_cost/merge_requests/70".into(),
+                }]
+            }
+        );
+
+        // Mixed Chinese text, balanced parentheses, trailing sentence punctuation, and CJK boundary.
+        assert_eq!(
+            blocks[2],
+            MdBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("打开空间：".into()),
+                    InlineSpan::Link {
+                        style: InlineStyle::Plain,
+                        label: "https://devops.example.net/space/4084839170".into(),
+                        url: "https://devops.example.net/space/4084839170".into(),
+                    },
+                    InlineSpan::Text("，或者参考 (".into()),
+                    InlineSpan::Link {
+                        style: InlineStyle::Plain,
+                        label: "https://en.wikipedia.org/wiki/Rust_(programming_language)".into(),
+                        url: "https://en.wikipedia.org/wiki/Rust_(programming_language)".into(),
+                    },
+                    InlineSpan::Text("). 点击".into()),
+                    InlineSpan::Link {
+                        style: InlineStyle::Plain,
+                        label: "https://example.com/path".into(),
+                        url: "https://example.com/path".into(),
+                    },
+                    InlineSpan::Text("查看详情".into()),
+                ]
+            }
+        );
+
+        // List items: localhost/IPv6, inline code untouched, explicit link untouched,
+        // strong text preserves surrounding style, word-attached/empty schemes ignored.
+        let MdBlock::List { items, .. } = &blocks[3] else {
+            panic!("expected list, got {:?}", blocks[3]);
+        };
+        assert_eq!(
+            items[0],
+            vec![MdBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("本地 ".into()),
+                    InlineSpan::Link {
+                        style: InlineStyle::Plain,
+                        label: "http://localhost:8080/health?ok=1&v=2#top".into(),
+                        url: "http://localhost:8080/health?ok=1&v=2#top".into(),
+                    },
+                    InlineSpan::Text(" 与 ".into()),
+                    InlineSpan::Link {
+                        style: InlineStyle::Plain,
+                        label: "http://[::1]:18789/api".into(),
+                        url: "http://[::1]:18789/api".into(),
+                    },
+                ]
+            }]
+        );
+        assert_eq!(
+            items[1],
+            vec![MdBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Text("行内代码 ".into()),
+                    InlineSpan::Code("https://code.example.com/ignored".into()),
+                    InlineSpan::Text(" 与显式链接 ".into()),
+                    InlineSpan::Link {
+                        style: InlineStyle::Plain,
+                        label: "https://a.example.com".into(),
+                        url: "https://b.example.com".into(),
+                    },
+                ]
+            }]
+        );
+        assert_eq!(
+            items[2],
+            vec![MdBlock::Paragraph {
+                spans: vec![
+                    InlineSpan::Strong("加粗 ".into()),
+                    InlineSpan::Link {
+                        style: InlineStyle::Strong,
+                        label: "https://bold.example.com/x".into(),
+                        url: "https://bold.example.com/x".into(),
+                    },
+                    InlineSpan::Strong(" 后文".into()),
+                    InlineSpan::Text(" 与无效前缀 foohttps://nope.example.com 和空协议 https://".into()),
+                ]
+            }]
+        );
+
+        // BlockQuote bare URL.
+        assert_eq!(
+            blocks[4],
+            MdBlock::BlockQuote {
+                blocks: vec![MdBlock::Paragraph {
+                    spans: vec![
+                        InlineSpan::Text("详见 ".into()),
+                        InlineSpan::Link {
+                            style: InlineStyle::Plain,
+                            label: "https://quote.example.com/item".into(),
+                            url: "https://quote.example.com/item".into(),
+                        },
+                        InlineSpan::Text("；".into()),
+                    ],
+                }],
+            }
+        );
+
+        // Table cell bare URL.
+        let MdBlock::Table { rows, .. } = &blocks[5] else {
+            panic!("expected table, got {:?}", blocks[5]);
+        };
+        assert_eq!(
+            rows[0][1],
+            vec![InlineSpan::Link {
+                style: InlineStyle::Plain,
+                label: "https://devops.example.net/space/4084839170".into(),
+                url: "https://devops.example.net/space/4084839170".into(),
+            }]
+        );
+
+        // Fenced code block stays untouched.
+        assert!(matches!(
+            &blocks[6],
+            MdBlock::CodeBlock { code, .. } if code.as_ref() == "https://codeblock.example.com/ignored\n"
+        ));
+
+        // Incremental streaming matches oneshot parsing identically.
+        let mut doc = IncrementalMarkdownDoc::new();
+        for ch in md.chars() {
+            doc.push_delta(ch.encode_utf8(&mut [0; 4]));
+        }
+        doc.finalize();
+        assert_eq!(doc.all_blocks().cloned().collect::<Vec<_>>(), blocks);
     }
 }

@@ -1,8 +1,10 @@
+use crate::ui::markdown_view::MarkdownLinkTarget;
 use gpui::{
-    AnyTooltip, App, AppContext as _, BorderStyle, Bounds, Corners, CursorStyle, Edges, Element,
-    ElementId, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    SharedString, StyledText, Subscription, TextLayout, Window, px, transparent_black,
+    AnyTooltip, App, AppContext as _, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase,
+    Edges, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, SharedString, StyledText, Subscription, TextLayout, Window, px,
+    transparent_black,
 };
 use gpui_base::{
     TextSelection, TextSelectionCoverage, TextSelectionHandle, TextSelectionRegistration,
@@ -12,11 +14,44 @@ use gpui_component::ActiveTheme as _;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 type PressedLink = Rc<RefCell<Option<(Point<Pixels>, String)>>>;
 
+const PENDING_CONTEXT_LINK_TTL: Duration = Duration::from_millis(250);
+
+struct PendingContextLink {
+    target: MarkdownLinkTarget,
+    recorded_at: Instant,
+}
+
 thread_local! {
     static FRAME_SELECTION_ORDER: Cell<u64> = const { Cell::new(0) };
+    static PENDING_CONTEXT_LINK: RefCell<Option<PendingContextLink>> = const { RefCell::new(None) };
+}
+
+fn clear_pending_context_link() {
+    PENDING_CONTEXT_LINK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn set_pending_context_link(target: MarkdownLinkTarget) {
+    PENDING_CONTEXT_LINK.with(|slot| {
+        *slot.borrow_mut() = Some(PendingContextLink {
+            target,
+            recorded_at: Instant::now(),
+        });
+    });
+}
+
+/// Takes the Markdown link hit by the most recent right-click, if it occurred
+/// within the active event dispatch window.
+pub(crate) fn take_pending_context_link() -> Option<MarkdownLinkTarget> {
+    PENDING_CONTEXT_LINK.with(|slot| {
+        let pending = slot.borrow_mut().take()?;
+        (pending.recorded_at.elapsed() <= PENDING_CONTEXT_LINK_TTL).then_some(pending.target)
+    })
 }
 
 /// Resets the per-frame reading-order counter used to order cross-element text selection.
@@ -673,10 +708,11 @@ impl Element for SelectableRichText {
             .is_hovered(window)
             .then(|| link_at_position(&layout, &self.links, window.mouse_position()))
             .flatten();
-        if let Some(url) = &hovered_url {
-            let target = crate::ui::markdown_view::safe_markdown_url(&self.workspace_root, url)
-                .map_or_else(|| url.clone(), |url| url.to_string());
-            let view = cx.new(|_| gpui_component::tooltip::Tooltip::new(target));
+        let hovered_target = hovered_url
+            .as_deref()
+            .and_then(|url| crate::ui::markdown_view::resolve_markdown_link(&self.workspace_root, url));
+        if let (Some(url), Some(target)) = (&hovered_url, &hovered_target) {
+            let view = cx.new(|_| gpui_component::tooltip::Tooltip::new(target.copy_text.clone()));
             let hitbox = hitbox.clone();
             let layout = layout.clone();
             let links = self.links.clone();
@@ -692,7 +728,7 @@ impl Element for SelectableRichText {
             });
         }
         window.set_cursor_style(
-            if hovered_url.is_some() {
+            if hovered_target.as_ref().is_some_and(|t| t.open_url.is_some()) {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::IBeam
@@ -721,7 +757,25 @@ impl Element for SelectableRichText {
             let down_layout = layout.clone();
             let down_links = self.links.clone();
             let down_pressed = state.pressed_link.clone();
+            let down_workspace_root = self.workspace_root.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                if event.button == MouseButton::Right {
+                    if phase == DispatchPhase::Capture {
+                        clear_pending_context_link();
+                    } else if phase == DispatchPhase::Bubble
+                        && down_hitbox.is_hovered(window)
+                        && let Some(raw) =
+                            link_at_position(&down_layout, &down_links, event.position)
+                        && let Some(target) =
+                            crate::ui::markdown_view::resolve_markdown_link_for_menu(
+                                &down_workspace_root,
+                                &raw,
+                            )
+                    {
+                        set_pending_context_link(target);
+                    }
+                    return;
+                }
                 if !phase.bubble() || event.button != MouseButton::Left || event.click_count != 1 {
                     return;
                 }
@@ -753,10 +807,11 @@ impl Element for SelectableRichText {
                 }
                 if link_at_position(&up_layout, &up_links, event.position).as_deref()
                     == Some(press_url.as_str())
-                    && let Some(url) =
-                        crate::ui::markdown_view::safe_markdown_url(&workspace_root, &press_url)
+                    && let Some(target) =
+                        crate::ui::markdown_view::resolve_markdown_link(&workspace_root, &press_url)
+                    && let Some(open_url) = target.open_url
                 {
-                    cx.open_url(url.as_str());
+                    cx.open_url(&open_url);
                 }
             });
         }
@@ -817,5 +872,27 @@ mod tests {
     fn small_click_delta_distinguishes_click_from_drag() {
         assert!(is_small_click_delta(point(px(10.), px(10.)), point(px(12.), px(13.))));
         assert!(!is_small_click_delta(point(px(10.), px(10.)), point(px(20.), px(10.))));
+    }
+
+    #[test]
+    fn pending_context_link_is_consumed_once_and_can_be_cleared() {
+        use crate::ui::markdown_view::MarkdownLinkKind;
+
+        clear_pending_context_link();
+        assert!(take_pending_context_link().is_none());
+
+        let target = MarkdownLinkTarget {
+            kind: MarkdownLinkKind::File,
+            copy_text: "/tmp/Tuka.dmg".into(),
+            open_url: None,
+            reveal_path: None,
+        };
+        set_pending_context_link(target.clone());
+        assert_eq!(take_pending_context_link(), Some(target.clone()));
+        assert!(take_pending_context_link().is_none());
+
+        set_pending_context_link(target);
+        clear_pending_context_link();
+        assert!(take_pending_context_link().is_none());
     }
 }

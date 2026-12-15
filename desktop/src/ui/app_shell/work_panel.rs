@@ -542,6 +542,7 @@ impl TukaApp {
                     cx,
                 )),
             );
+        let reader_banner_owner = cx.weak_entity();
         panel = panel.child(
             div()
                 .flex_1()
@@ -550,7 +551,20 @@ impl TukaApp {
                 .px_4()
                 .child(body)
                 .overflow_y_scrollbar()
-                .id(named_id(format!("reader-body:{}", doc.key))),
+                .id(named_id(format!("reader-body:{}", doc.key)))
+                .context_menu(move |menu, window, cx| {
+                    let banner_owner = reader_banner_owner.clone();
+                    crate::ui::markdown_view::populate_markdown_context_menu(
+                        menu,
+                        window,
+                        cx,
+                        Some(Arc::new(move |msg, cx| {
+                            let _ = banner_owner.update(cx, |this, cx| {
+                                this.set_banner(msg, false, cx);
+                            });
+                        })),
+                    )
+                }),
         );
         if doc.is_plan() {
             let draft = self.composer_input.read(cx).value();

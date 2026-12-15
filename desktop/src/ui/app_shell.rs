@@ -13879,6 +13879,22 @@ impl TukaApp {
                         .detach();
                         let select_owner = select_owner.clone();
                         let quote_owner = select_owner.clone();
+                        let banner_owner = select_owner.clone();
+                        let mut menu = menu;
+                        if let Some(target) =
+                            crate::ui::selectable_text::take_pending_context_link()
+                        {
+                            menu = crate::ui::markdown_view::prepend_link_context_menu_items(
+                                menu,
+                                target,
+                                Some(Arc::new(move |msg, cx| {
+                                    let _ = banner_owner.update(cx, |this, cx| {
+                                        this.set_banner(msg, false, cx);
+                                    });
+                                })),
+                                true,
+                            );
+                        }
                         let selected = TextSelection::selected_text(window, cx);
                         let copy_text = selected;
                         let has_selection = !copy_text.is_empty();
@@ -14882,8 +14898,14 @@ impl TukaApp {
                     let short = format_short_url(current_url);
                     let open_url = current_url.to_owned();
                     let copy_url = current_url.to_owned();
+                    let ctx_url = current_url.to_owned();
+                    let ctx_owner = cx.weak_entity();
                     page_card = page_card.child(
                         h_flex()
+                            .id(named_id(format!(
+                                "agent-current-url:{}:{}",
+                                tc.invocation_id, tc.call_id
+                            )))
                             .w_full()
                             .min_w_0()
                             .items_center()
@@ -14926,7 +14948,29 @@ impl TukaApp {
                                                 cx.open_url(&open_url);
                                             }),
                                     ),
-                            ),
+                            )
+                            .context_menu(move |menu, _, _| {
+                                let banner_owner = ctx_owner.clone();
+                                let target = crate::ui::markdown_view::MarkdownLinkTarget {
+                                    kind: crate::ui::markdown_view::MarkdownLinkKind::Url,
+                                    copy_text: ctx_url.clone(),
+                                    open_url: crate::ui::markdown_view::safe_markdown_url(
+                                        "", &ctx_url,
+                                    )
+                                    .map(|u| u.to_string()),
+                                    reveal_path: None,
+                                };
+                                crate::ui::markdown_view::prepend_link_context_menu_items(
+                                    menu,
+                                    target,
+                                    Some(Arc::new(move |msg, cx| {
+                                        let _ = banner_owner.update(cx, |this, cx| {
+                                            this.set_banner(msg, false, cx);
+                                        });
+                                    })),
+                                    false,
+                                )
+                            }),
                     );
                 }
                 body = body.child(page_card);
@@ -15433,30 +15477,21 @@ impl TukaApp {
                     .w_full()
                     .overflow_y_scrollbar()
                     .child(body)
-                    .context_menu(|menu, window, cx| {
-                        let selected = TextSelection::selected_text(window, cx);
-                        let copy_text = selected;
-                        let has_selection = !copy_text.is_empty();
-                        menu.item(
-                            PopupMenuItem::new("复制选中内容")
-                                .icon(IconName::Copy)
-                                .disabled(!has_selection)
-                                .on_click(move |_, _, cx| {
-                                    if !copy_text.is_empty() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_text.clone(),
-                                        ));
-                                    }
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("清除选区")
-                                .icon(IconName::X)
-                                .disabled(!has_selection)
-                                .on_click(|_, window, cx| {
-                                    TextSelection::clear(window, cx);
-                                }),
-                        )
+                    .context_menu({
+                        let banner_owner = cx.weak_entity();
+                        move |menu, window, cx| {
+                            let banner_owner = banner_owner.clone();
+                            crate::ui::markdown_view::populate_markdown_context_menu(
+                                menu,
+                                window,
+                                cx,
+                                Some(Arc::new(move |msg, cx| {
+                                    let _ = banner_owner.update(cx, |this, cx| {
+                                        this.set_banner(msg, false, cx);
+                                    });
+                                })),
+                            )
+                        }
                     }),
             )
     }

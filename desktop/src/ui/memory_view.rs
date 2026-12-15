@@ -4,7 +4,7 @@ use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::ui::a11y::{a11y_heading, a11y_label, a11y_status, is_activation_key, named_id};
 use crate::ui::image_cache::TukaImageCache;
 use crate::ui::image_viewer::OnPreviewImage;
-use crate::ui::markdown_view::render_markdown_doc;
+use crate::ui::markdown_view::{populate_markdown_context_menu, render_markdown_doc};
 use crate::ui::settings_view::SettingsInputs;
 use crate::ui::sidebar_model::parse_rfc3339_unix_secs;
 use crate::ui::spinner::Spinner;
@@ -18,7 +18,7 @@ use gpui::{
 use gpui_base::Selectable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
 use gpui_component::tooltip::Tooltip;
@@ -2091,17 +2091,26 @@ fn render_viewing_detail<T: 'static>(
                 .child("这篇记忆还没有正文。")
                 .into_any_element()
         } else {
-            gpui::image_cache(props.image_cache.clone())
+            div()
+                .id(named_id(format!("{markdown_key}:ctx")))
                 .w_full()
                 .min_w_0()
-                .child(render_markdown_doc(
-                    &markdown_key,
-                    doc,
-                    props.workspace_root,
-                    props.api,
-                    props.on_preview_image.as_ref(),
-                    cx,
-                ))
+                .child(
+                    gpui::image_cache(props.image_cache.clone())
+                        .w_full()
+                        .min_w_0()
+                        .child(render_markdown_doc(
+                            &markdown_key,
+                            doc,
+                            props.workspace_root,
+                            props.api,
+                            props.on_preview_image.as_ref(),
+                            cx,
+                        )),
+                )
+                .context_menu(|menu, window, cx| {
+                    populate_markdown_context_menu(menu, window, cx, None)
+                })
                 .into_any_element()
         });
 
@@ -2505,17 +2514,26 @@ fn render_editing_detail<T: 'static>(
                                         .child("尚未填写正文内容。")
                                         .into_any_element()
                                 } else {
-                                    gpui::image_cache(props.image_cache.clone())
+                                    div()
+                                        .id("memory-draft-preview-ctx")
                                         .w_full()
                                         .min_w_0()
-                                        .child(render_markdown_doc(
-                                            "memory-draft-preview",
-                                            preview_doc,
-                                            props.workspace_root,
-                                            props.api,
-                                            props.on_preview_image.as_ref(),
-                                            cx,
-                                        ))
+                                        .child(
+                                            gpui::image_cache(props.image_cache.clone())
+                                                .w_full()
+                                                .min_w_0()
+                                                .child(render_markdown_doc(
+                                                    "memory-draft-preview",
+                                                    preview_doc,
+                                                    props.workspace_root,
+                                                    props.api,
+                                                    props.on_preview_image.as_ref(),
+                                                    cx,
+                                                )),
+                                        )
+                                        .context_menu(|menu, window, cx| {
+                                            populate_markdown_context_menu(menu, window, cx, None)
+                                        })
                                         .into_any_element()
                                 }),
                         ),
