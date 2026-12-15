@@ -367,7 +367,7 @@ pub struct SessionSSEEvent {
     pub is_new: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaObject {
     pub id: String,

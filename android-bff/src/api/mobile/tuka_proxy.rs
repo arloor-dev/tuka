@@ -7,13 +7,14 @@ use crate::app::state::AppState;
 /// Authenticated proxy from `/api/agent/tuka/*path` to the server-configured
 /// cloud headless `tukad` daemon (`TUKA_DEFAULT_URL` + `TUKA_DEFAULT_TOKEN`).
 ///
-/// Every path—including `healthz`—requires a valid mobile login token.
+/// Every path—including `healthz`—requires a valid mobile login token, and the
+/// authenticated user's `user_id` is forwarded upstream via `X-Tuke-User-ID`.
 pub async fn proxy_tuka(
     State(state): State<AppState>,
     Path(path): Path<String>,
     request: Request,
 ) -> AppResult<Response> {
-    let _user = state.auth_service.authenticate_headers(request.headers())?;
+    let user = state.auth_service.authenticate_headers(request.headers())?;
 
     let method = request.method().clone();
     let query = request.uri().query().map(ToOwned::to_owned);
@@ -22,6 +23,13 @@ pub async fn proxy_tuka(
 
     state
         .tuka_proxy_service
-        .forward(method, &path, query.as_deref(), &headers, body)
+        .forward(
+            method,
+            &path,
+            query.as_deref(),
+            &user.user_id,
+            &headers,
+            body,
+        )
         .await
 }

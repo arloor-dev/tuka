@@ -19,6 +19,7 @@ use tower::ServiceExt;
 use crate::common::request_json;
 
 const TEST_CLOUD_TUKA_TOKEN: &str = "tuka-cloud-secret-token-0123456789abcdef0123456789abcdef";
+const TEST_DEMO_USER_ID: &str = "demo@example.com";
 
 fn assert_tuka_auth(headers: &axum::http::HeaderMap) {
     assert_eq!(
@@ -27,6 +28,13 @@ fn assert_tuka_auth(headers: &axum::http::HeaderMap) {
             .and_then(|value| value.to_str().ok()),
         Some(format!("Bearer {TEST_CLOUD_TUKA_TOKEN}").as_str()),
         "upstream must receive server TUKA_DEFAULT_TOKEN, never the client session token"
+    );
+    assert_eq!(
+        headers
+            .get("x-tuke-user-id")
+            .and_then(|value| value.to_str().ok()),
+        Some(TEST_DEMO_USER_ID),
+        "upstream must receive authenticated user's X-Tuke-User-ID"
     );
 }
 
@@ -108,10 +116,24 @@ async fn mock_cloud_tukad() -> String {
         )
     }
 
+    async fn memories(headers: axum::http::HeaderMap) -> Json<Value> {
+        assert_tuka_auth(&headers);
+        let user_id = headers
+            .get("x-tuke-user-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        Json(json!({
+            "index": "MEMORY.md",
+            "userId": user_id,
+            "notes": []
+        }))
+    }
+
     let app = axum::Router::new()
         .route("/healthz", get(healthz))
         .route("/api/chat/capabilities", get(capabilities))
         .route("/api/chat/sessions", get(sessions))
+        .route("/api/chat/memories", get(memories))
         .route("/api/chat/run_sse", post(run_sse))
         .route("/api/chat/media", post(upload_media))
         .route("/api/chat/media/abcd", get(get_media));
@@ -309,6 +331,31 @@ async fn tuka_proxy_forwards_json_sse_multipart_and_media_for_authenticated_user
         .await
         .expect("read media body");
     assert_eq!(&media_bytes[..], b"\x89PNG");
+
+    // 7. memories endpoint receives authenticated X-Tuke-User-ID and ignores spoofed client header
+    let spoofed_memories_request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/agent/tuka/api/chat/memories")
+        .header(header::AUTHORIZATION, format!("Bearer {mobile_token}"))
+        .header("x-tuke-user-id", "spoofed@example.com")
+        .body(Body::empty())
+        .expect("build memories request");
+    let memories_response = app
+        .clone()
+        .oneshot(spoofed_memories_request)
+        .await
+        .expect("memories response");
+    assert_eq!(memories_response.status(), StatusCode::OK);
+    let memories_json: Value = serde_json::from_slice(
+        &to_bytes(memories_response.into_body(), 1024 * 1024)
+            .await
+            .expect("memories body"),
+    )
+    .expect("parse memories json");
+    assert_eq!(
+        memories_json["userId"],
+        Value::String(TEST_DEMO_USER_ID.to_string())
+    );
 }
 
 #[tokio::test]

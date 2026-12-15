@@ -557,22 +557,21 @@ impl ApiClient {
         data["file_path"].as_str().map(str::to_owned).ok_or_else(|| anyhow!("缺少恢复路径"))
     }
 
-    pub async fn rollback_session(&self, session_id: &str, event_id: &str) -> Result<()> {
+    pub async fn rollback_session(
+        &self,
+        session_id: &str,
+        event_id: &str,
+    ) -> Result<SessionDetailResponse> {
         let resp = self
             .request(
                 Method::POST,
-                &format!("/api/chat/sessions/{session_id}/rollback"),
+                &format!("/api/chat/sessions/{}/rollback", url_encode(session_id)),
             )
+            .timeout(SESSION_RPC_TIMEOUT)
             .json(&json!({ "eventId": event_id }))
             .send()
             .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "rollback failed: {}",
-                resp.text().await.unwrap_or_default()
-            ));
-        }
-        Ok(())
+        Self::check_json(resp, None).await
     }
 
     pub async fn compact_session(&self, session_id: &str) -> Result<CompactSessionResponse> {

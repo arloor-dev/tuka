@@ -154,7 +154,6 @@ export function AgentProjectPicker({
           role="listbox"
           aria-label="选择项目"
         >
-          <div className="agent-project-menu-label">目标工作区项目</div>
           {options.map((option) => {
             const isSelected = option.id === selectedProjectId;
             return (

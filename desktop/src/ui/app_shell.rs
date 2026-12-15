@@ -5,7 +5,7 @@ use crate::macos_permissions::{self, MacOsPermissionStatus};
 use crate::markdown::incremental::IncrementalMarkdownDoc;
 use crate::sidecar::SidecarManager;
 use crate::state::message_queue::MessageQueue;
-use crate::state::session_vm::{SessionViewModel, ToolCallItem, WorkCommand};
+use crate::state::session_vm::{DisplayTurn, SessionViewModel, ToolCallItem, WorkCommand};
 use crate::tray::TrayHandle;
 use crate::ui::a11y::{
     a11y_alert, a11y_heading, a11y_heading_with, a11y_label, a11y_label_with, a11y_status,
@@ -147,10 +147,86 @@ impl InspectorTab {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingAttachment {
     media: MediaObject,
     is_image: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RollbackComposerDraft {
+    text: String,
+    attachments: Vec<PendingAttachment>,
+    plan_mode: bool,
+}
+
+fn rollback_draft_from_turn(turn: &DisplayTurn) -> RollbackComposerDraft {
+    let mut attachments = Vec::with_capacity(turn.images.len() + turn.files.len());
+    for image in &turn.images {
+        let url = image.url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let name = if image.name.trim().is_empty() {
+            "图片".to_string()
+        } else {
+            image.name.clone()
+        };
+        let mime_type = if image.mime_type.trim().is_empty() {
+            "image/png".to_string()
+        } else {
+            image.mime_type.clone()
+        };
+        attachments.push(PendingAttachment {
+            media: MediaObject {
+                id: url.to_string(),
+                uri: url.to_string(),
+                url: url.to_string(),
+                mime_type,
+                size: 0,
+                width: 0,
+                height: 0,
+                name,
+            },
+            is_image: true,
+        });
+    }
+    for file in &turn.files {
+        let url = file.url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        let name = if file.name.trim().is_empty() {
+            "附件".to_string()
+        } else {
+            file.name.clone()
+        };
+        let mime_type = if file.mime_type.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            file.mime_type.clone()
+        };
+        attachments.push(PendingAttachment {
+            media: MediaObject {
+                id: url.to_string(),
+                uri: url.to_string(),
+                url: url.to_string(),
+                mime_type,
+                size: 0,
+                width: 0,
+                height: 0,
+                name,
+            },
+            is_image: false,
+        });
+    }
+    let plan_mode =
+        turn.mode.as_deref() == Some("plan") || WorkCommand::parse(&turn.user_text).is_some();
+    RollbackComposerDraft {
+        text: turn.user_text.clone(),
+        attachments,
+        plan_mode,
+    }
 }
 
 #[derive(Default)]
@@ -291,6 +367,7 @@ pub struct TukaApp {
     openai_oauth_authorize_url: Option<String>,
     current_vm: SessionViewModel,
     compacting_sessions: HashSet<String>,
+    rolling_back_sessions: HashSet<String>,
     run_notices: HashMap<String, (String, bool)>,
     expanded_thinking: HashSet<String>,
     work: work_panel::WorkPanel,
@@ -305,6 +382,7 @@ pub struct TukaApp {
     drafts: HashMap<String, (String, Vec<PendingAttachment>)>,
     reset_composer: bool,
     pending_composer_insert: Option<String>,
+    pending_rollback_restore: HashMap<String, RollbackComposerDraft>,
     timeline_scroll: ScrollHandle,
     follow_output: bool,
     timeline_scrollbar_used: Rc<std::cell::Cell<bool>>,
@@ -773,6 +851,7 @@ impl TukaApp {
             openai_oauth_authorize_url: None,
             current_vm: SessionViewModel::default(),
             compacting_sessions: HashSet::new(),
+            rolling_back_sessions: HashSet::new(),
             run_notices: HashMap::new(),
             expanded_thinking: HashSet::new(),
             work: Default::default(),
@@ -787,6 +866,7 @@ impl TukaApp {
             drafts: HashMap::new(),
             reset_composer: false,
             pending_composer_insert: None,
+            pending_rollback_restore: HashMap::new(),
             timeline_scroll: ScrollHandle::new(),
             follow_output: true,
             timeline_scrollbar_used: Rc::new(std::cell::Cell::new(false)),
@@ -1929,6 +2009,8 @@ impl TukaApp {
         self.cancelling_sessions.remove(session_id);
         self.pending_steers.remove(session_id);
         self.compacting_sessions.remove(session_id);
+        self.rolling_back_sessions.remove(session_id);
+        self.pending_rollback_restore.remove(session_id);
         self.message_queue.clear_session(session_id);
         if let Some(old) = self.pending_questions.remove(session_id) {
             self.question_drafts.remove(&old.request_id);
@@ -4861,6 +4943,31 @@ impl TukaApp {
         }
         self.composer_input.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    fn apply_rollback_restore(
+        &mut self,
+        restore: RollbackComposerDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.work.plan_mode = restore.plan_mode;
+        self.pending_attachments = restore.attachments;
+        let end = restore.text.len();
+        self.composer_input.update(cx, |s, cx| {
+            s.set_value(restore.text, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+        if self.active_page == ActivePage::Chat
+            && !self.session_loading
+            && !self.diff_fullscreen
+            && self.image_viewer.is_none()
+            && !self
+                .pending_questions
+                .contains_key(&self.current_vm.session_id)
+        {
+            self.composer_input.focus_handle(cx).focus(window, cx);
+        }
     }
 
     fn steer_queued_message(&mut self, sid: String, id: usize, cx: &mut Context<Self>) {
@@ -12418,17 +12525,31 @@ impl TukaApp {
             },
             on_rollback: Rc::new(move |event_id, window, cx| {
                 let entity = e3.clone();
-                let sid = entity.read(cx).current_vm.session_id.clone();
-                if sid.is_empty() || entity.read(cx).compacting_sessions.contains(&sid) {
-                    return;
-                }
+                let (sid, initial_restore) = {
+                    let app = entity.read(cx);
+                    let sid = app.current_vm.session_id.clone();
+                    if sid.is_empty()
+                        || app.compacting_sessions.contains(&sid)
+                        || app.rolling_back_sessions.contains(&sid)
+                    {
+                        return;
+                    }
+                    let restore = app
+                        .current_vm
+                        .turns
+                        .iter()
+                        .find(|turn| turn.is_user() && turn.event_id == event_id)
+                        .map(rollback_draft_from_turn);
+                    (sid, restore)
+                };
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let entity = entity.clone();
                     let sid = sid.clone();
                     let event_id = event_id.clone();
+                    let initial_restore = initial_restore.clone();
                     alert
                         .title("回滚到此轮？")
-                        .description("此轮及后续对话将被移除，正在运行的任务也会停止。")
+                        .description("此轮及后续对话将被移除，正在运行的任务也会停止，本轮输入和附件将恢复到输入框（会替换当前草稿）。")
                         .confirm()
                         .ok_text("回滚")
                         .ok_variant(ButtonVariant::Danger)
@@ -12436,12 +12557,26 @@ impl TukaApp {
                         .on_ok(move |_, _, cx| {
                             let sid = sid.clone();
                             let event_id = event_id.clone();
+                            let initial_restore = initial_restore.clone();
                             entity.update(cx, |this, cx| {
-                                if this.current_vm.session_id != sid || this.compacting_sessions.contains(&sid) {
+                                if this.current_vm.session_id != sid
+                                    || this.compacting_sessions.contains(&sid)
+                                    || this.rolling_back_sessions.contains(&sid)
+                                {
                                     return;
                                 }
+                                let restore = this
+                                    .current_vm
+                                    .turns
+                                    .iter()
+                                    .find(|turn| turn.is_user() && turn.event_id == event_id)
+                                    .map(rollback_draft_from_turn)
+                                    .or(initial_restore);
+                                this.rolling_back_sessions.insert(sid.clone());
+                                this.message_queue.pause(&sid);
                                 let was_running = this.current_vm.running;
                                 if was_running {
+                                    this.run_stream_gen += 1;
                                     this.cancelling_sessions.insert(sid.clone());
                                     this.set_banner("正在停止当前任务并回滚到此轮…", false, cx);
                                 }
@@ -12451,27 +12586,108 @@ impl TukaApp {
                                 cx.spawn(async move |this, cx| {
                                     let res = rt
                                         .spawn(async move {
-                                            api.rollback_session(&sid_req, &event_id).await
+                                            let detail =
+                                                api.rollback_session(&sid_req, &event_id).await?;
+                                            let primary_root = detail
+                                                .session
+                                                .workspace_roots
+                                                .first()
+                                                .map(String::as_str)
+                                                .unwrap_or("");
+                                            let mut vm = SessionViewModel::from_replay(
+                                                detail.session.id.clone(),
+                                                detail.session.title.clone(),
+                                                detail.session.model.clone(),
+                                                detail.session.source.clone(),
+                                                detail.running,
+                                                &detail.events,
+                                            );
+                                            vm.can_compact = detail.can_compact;
+                                            vm.workspace_roots =
+                                                detail.session.workspace_roots.clone();
+                                            seed_session_image_dimensions(
+                                                &detail,
+                                                &vm,
+                                                primary_root,
+                                                &api,
+                                            );
+                                            Ok::<_, anyhow::Error>((detail, vm))
                                         })
                                         .await;
                                     let _ = this.update(cx, |this, cx| match res {
-                                        Ok(Ok(())) => {
-                                            if this.current_vm.session_id == sid {
-                                                this.current_vm.running = false;
-                                                this.load_session(sid.clone(), cx);
-                                            }
+                                        Ok(Ok((detail, vm))) => {
+                                            this.rolling_back_sessions.remove(&sid);
                                             this.running_sessions.remove(&sid);
                                             this.cancelling_sessions.remove(&sid);
                                             this.pending_steers.remove(&sid);
+                                            this.message_queue.clear_session(&sid);
+                                            this.run_notices.remove(&sid);
+                                            resolve_pending_question_state(
+                                                &mut this.pending_questions,
+                                                &mut this.question_drafts,
+                                                &mut this.action_banners,
+                                                &sid,
+                                                "",
+                                            );
+                                            if this.current_vm.session_id == sid {
+                                                this.view_epoch += 1;
+                                                this.run_stream_gen += 1;
+                                                this.session_loading = false;
+                                                this.loading_session_id = None;
+                                                if !this.chat_models.dirty {
+                                                    this.chat_models.restore(detail.chat_model);
+                                                }
+                                                this.selected_model = detail.session.model.clone();
+                                                this.pending_read =
+                                                    Some(detail.session.updated_at.clone());
+                                                this.apply_session_replay(vm);
+                                                for item in &detail.early_tool_results {
+                                                    this.current_vm.apply_early_tool_result(
+                                                        &item.invocation_id,
+                                                        &item.call_id,
+                                                        item.result.clone(),
+                                                    );
+                                                }
+                                                if let Some(pq) = detail.pending_question {
+                                                    this.pending_questions.insert(sid.clone(), pq);
+                                                }
+                                                if !detail.pending_steers.is_empty() {
+                                                    this.pending_steers
+                                                        .insert(sid.clone(), detail.pending_steers);
+                                                }
+                                                if let Some(restore) = restore {
+                                                    this.pending_rollback_restore
+                                                        .insert(sid.clone(), restore);
+                                                }
+                                                this.refresh_workspace(cx);
+                                            } else if let Some(restore) = restore {
+                                                this.drafts.insert(
+                                                    sid.clone(),
+                                                    (
+                                                        restore.text.clone(),
+                                                        restore.attachments.clone(),
+                                                    ),
+                                                );
+                                                this.pending_rollback_restore
+                                                    .insert(sid.clone(), restore);
+                                            }
                                             this.refresh_sessions(cx);
                                             this.set_banner("已回滚到选定轮次", false, cx);
                                         }
                                         Ok(Err(err)) => {
+                                            this.rolling_back_sessions.remove(&sid);
                                             this.cancelling_sessions.remove(&sid);
+                                            if was_running && this.current_vm.session_id == sid {
+                                                this.reload_session(sid.clone(), None, cx);
+                                            }
                                             this.set_banner(format!("回滚失败：{err}"), true, cx);
                                         }
                                         Err(err) => {
+                                            this.rolling_back_sessions.remove(&sid);
                                             this.cancelling_sessions.remove(&sid);
+                                            if was_running && this.current_vm.session_id == sid {
+                                                this.reload_session(sid.clone(), None, cx);
+                                            }
                                             this.set_banner(format!("回滚失败：{err}"), true, cx);
                                         }
                                     });
@@ -12841,7 +13057,7 @@ impl TukaApp {
                 .dropdown_caret(true)
                 .dropdown_menu(move |mut menu, _, _| {
                     let app_default = app_proj.clone();
-                    menu = menu.label("目标工作区项目").item(
+                    menu = menu.item(
                         PopupMenuItem::new("默认工作区")
                             .icon(IconName::Folder)
                             .checked(current_pid.is_empty())
@@ -18848,6 +19064,12 @@ impl Render for TukaApp {
             self.composer_input
                 .update(cx, |s, cx| s.set_value(text, window, cx));
         }
+        if let Some(restore) = self
+            .pending_rollback_restore
+            .remove(&self.current_vm.session_id)
+        {
+            self.apply_rollback_restore(restore, window, cx);
+        }
         if let Some(request) = self
             .chat_models
             .rejected
@@ -20761,6 +20983,138 @@ mod tests {
             ]
         );
         assert!(!prune_stale_reply_banners(&mut banners, &pending));
+    }
+
+    #[test]
+    fn rollback_draft_restores_text_images_files_and_plan_mode() {
+        let vm = SessionViewModel::from_replay(
+            "s1".into(),
+            "test".into(),
+            "gemini".into(),
+            "desktop".into(),
+            false,
+            &[EventView {
+                id: "ev-user-1".into(),
+                author: "user".into(),
+                mode: Some("plan".into()),
+                parts: vec![
+                    EventPart {
+                        part_type: "text".into(),
+                        text: "帮我分析这两个附件".into(),
+                        ..Default::default()
+                    },
+                    EventPart {
+                        part_type: "image".into(),
+                        name: "chart.png".into(),
+                        mime_type: "image/png".into(),
+                        url: "/api/chat/media/abc123".into(),
+                        ..Default::default()
+                    },
+                    EventPart {
+                        part_type: "file".into(),
+                        name: "report.pdf".into(),
+                        mime_type: "application/pdf".into(),
+                        url: "/api/chat/media/def456".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        );
+        let turn = vm
+            .turns
+            .iter()
+            .find(|t| t.is_user() && t.event_id == "ev-user-1")
+            .expect("user turn present");
+
+        let draft = rollback_draft_from_turn(turn);
+        assert_eq!(draft.text, "帮我分析这两个附件");
+        assert!(draft.plan_mode);
+        assert_eq!(draft.attachments.len(), 2);
+
+        assert!(draft.attachments[0].is_image);
+        assert_eq!(draft.attachments[0].media.name, "chart.png");
+        assert_eq!(draft.attachments[0].media.mime_type, "image/png");
+        assert_eq!(draft.attachments[0].media.url, "/api/chat/media/abc123");
+        assert_eq!(draft.attachments[0].media.uri, "/api/chat/media/abc123");
+
+        assert!(!draft.attachments[1].is_image);
+        assert_eq!(draft.attachments[1].media.name, "report.pdf");
+        assert_eq!(draft.attachments[1].media.mime_type, "application/pdf");
+        assert_eq!(draft.attachments[1].media.url, "/api/chat/media/def456");
+        assert_eq!(draft.attachments[1].media.uri, "/api/chat/media/def456");
+    }
+
+    #[test]
+    fn rollback_draft_handles_attachment_only_and_fallbacks_and_skips_empty_url() {
+        let vm = SessionViewModel::from_replay(
+            "s2".into(),
+            "test".into(),
+            "gemini".into(),
+            "desktop".into(),
+            false,
+            &[
+                EventView {
+                    id: "ev-user-att".into(),
+                    author: "user".into(),
+                    parts: vec![
+                        EventPart {
+                            part_type: "image".into(),
+                            name: "".into(),
+                            mime_type: "".into(),
+                            url: "   ".into(),
+                            ..Default::default()
+                        },
+                        EventPart {
+                            part_type: "image".into(),
+                            name: "".into(),
+                            mime_type: "".into(),
+                            url: " /api/chat/media/img1 ".into(),
+                            ..Default::default()
+                        },
+                        EventPart {
+                            part_type: "file".into(),
+                            name: "".into(),
+                            mime_type: "".into(),
+                            url: "/api/chat/media/doc1".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                EventView {
+                    id: "ev-user-cmd".into(),
+                    author: "user".into(),
+                    parts: vec![EventPart {
+                        part_type: "text".into(),
+                        text: "/plan 重构路由".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+        );
+
+        let att_draft = rollback_draft_from_turn(&vm.turns[0]);
+        assert_eq!(att_draft.text, "");
+        assert!(!att_draft.plan_mode);
+        assert_eq!(att_draft.attachments.len(), 2);
+        assert!(att_draft.attachments[0].is_image);
+        assert_eq!(att_draft.attachments[0].media.name, "图片");
+        assert_eq!(att_draft.attachments[0].media.mime_type, "image/png");
+        assert_eq!(att_draft.attachments[0].media.url, "/api/chat/media/img1");
+        assert!(!att_draft.attachments[1].is_image);
+        assert_eq!(att_draft.attachments[1].media.name, "附件");
+        assert_eq!(
+            att_draft.attachments[1].media.mime_type,
+            "application/octet-stream"
+        );
+        assert_eq!(att_draft.attachments[1].media.url, "/api/chat/media/doc1");
+
+        let cmd_draft = rollback_draft_from_turn(&vm.turns[1]);
+        assert_eq!(cmd_draft.text, "/plan 重构路由");
+        assert!(cmd_draft.plan_mode);
+        assert!(cmd_draft.attachments.is_empty());
     }
 }
 

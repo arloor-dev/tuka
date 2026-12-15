@@ -64,7 +64,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 - 之后请求带 `Authorization: Bearer <token>`。`POST /api/mobile/logout` 只校验 token，服务端不撤销（客户端丢 token 即可）。
 - 无需登录：`GET /healthz`、`GET /api/mobile/stock-rank`、`GET /api/mobile/app-release`、`GET /api/mobile/app-release-apk`。
 - 其余 `/api/mobile/*` 和全部 `/api/agent/*`（含 `/api/agent/tuka/*`）都要登录。
-- `/api/agent/tuka/*path` 校验移动端登录态后，将请求透传至 `TUKA_DEFAULT_URL` 并由服务端注入 `Authorization: Bearer $TUKA_DEFAULT_TOKEN`（支持 JSON、SSE、multipart 与媒体流；未配置时返回 503）。
+- `/api/agent/tuka/*path` 校验移动端登录态后，将请求透传至 `TUKA_DEFAULT_URL`，并由服务端注入 `Authorization: Bearer $TUKA_DEFAULT_TOKEN` 与 `X-Tuke-User-ID: <登录用户的 user_id>`（支持 JSON、SSE、multipart 与媒体流；未配置时返回 503）。
 
 本服务错误信封：
 

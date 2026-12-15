@@ -202,7 +202,10 @@ async function validateCustomProxyTarget(parsed: URL): Promise<string | null> {
 
 async function resolveUpstreamTarget(
   request: Request,
-): Promise<{ ok: true; baseUrl: string; token: string } | { ok: false; response: Response }> {
+): Promise<
+  | { ok: true; baseUrl: string; token: string; isDefault: boolean }
+  | { ok: false; response: Response }
+> {
   const headerUrl = request.headers.get("X-Tuka-Target-URL")?.trim();
   if (!headerUrl) {
     const def = getDefaultTukaTarget();
@@ -218,7 +221,7 @@ async function resolveUpstreamTarget(
         ),
       };
     }
-    return { ok: true, baseUrl: def.baseUrl, token: def.token };
+    return { ok: true, baseUrl: def.baseUrl, token: def.token, isDefault: true };
   }
   let parsed: URL;
   try {
@@ -244,7 +247,7 @@ async function resolveUpstreamTarget(
   }
   const normalizedBase = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
   const token = request.headers.get("X-Tuka-Target-Token")?.trim() || "";
-  return { ok: true, baseUrl: normalizedBase, token };
+  return { ok: true, baseUrl: normalizedBase, token, isDefault: false };
 }
 
 const INTERNAL_PROXY_QUERY_PARAM = "_tuka_target";
@@ -350,6 +353,9 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
   if (resolved.token) {
     headers.set("Authorization", `Bearer ${resolved.token}`);
   }
+  if (resolved.isDefault) {
+    headers.set("X-Tuke-User-ID", userId);
+  }
 
   const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
   const upstreamController = new AbortController();
@@ -390,7 +396,7 @@ async function handleTukaProxy(request: Request, splat: string): Promise<Respons
       splat === "workspace/file";
 
     const responseHeaders = new Headers();
-    responseHeaders.set("Vary", "X-Tuka-Target-URL");
+    responseHeaders.set("Vary", "Cookie, X-Tuka-Target-URL");
     if (upstreamContentType) {
       responseHeaders.set("Content-Type", upstreamContentType);
     }

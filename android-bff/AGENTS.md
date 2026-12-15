@@ -4,7 +4,7 @@
 
 ## 当前 Tuka 代理
 
-- `/api/agent/tuka/*path` 是 Android 默认云端 AI 入口。校验移动登录态后，由服务端使用 `TUKA_DEFAULT_URL` / `TUKA_DEFAULT_TOKEN` 转发至 `tukad`。自定义目标由 App 直连。接口示例见 [README](README.md)。
+- `/api/agent/tuka/*path` 是 Android 默认云端 AI 入口。校验移动登录态后，由服务端使用 `TUKA_DEFAULT_URL` / `TUKA_DEFAULT_TOKEN` 并附带 `X-Tuke-User-ID`（移动端登录用户的 `user_id`）转发至 `tukad`。自定义目标由 App 直连。接口示例见 [README](README.md)。
 - 当前 `tukad` 允许未绑定飞书的定时任务在本地运行。客户端能力不能从下方兼容路由的存在推断。
 
 ## 旧 `tuke` 兼容接口（不含 `/api/agent/tuka/*`）

@@ -7,6 +7,9 @@ use url::Url;
 
 use crate::app::error::{ApiError, AppResult};
 
+/// Identity header expected by `tukad` to attribute sessions, memories, and schedules to a user.
+const TUKE_USER_HEADER: &str = "x-tuke-user-id";
+
 #[derive(Clone)]
 struct TukaProxyConfig {
     base_url: Url,
@@ -18,7 +21,8 @@ struct TukaProxyConfig {
 ///
 /// The mobile client never holds the cloud daemon's static Bearer token.
 /// Instead, `/api/agent/tuka/*path` verifies the user's mobile session token
-/// first, then forwards the request upstream with `TUKA_DEFAULT_TOKEN`.
+/// first, then forwards the request upstream with `TUKA_DEFAULT_TOKEN` and
+/// the authenticated user's `X-Tuke-User-ID`.
 #[derive(Clone)]
 pub struct TukaProxyService {
     client: reqwest::Client,
@@ -94,6 +98,7 @@ impl TukaProxyService {
         method: Method,
         raw_path: &str,
         raw_query: Option<&str>,
+        user_id: &str,
         headers: &HeaderMap,
         body: Body,
     ) -> AppResult<Response> {
@@ -102,6 +107,11 @@ impl TukaProxyService {
             Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH | Method::DELETE
         ) {
             return Err(ApiError::method_not_allowed());
+        }
+
+        let user_id = user_id.trim();
+        if user_id.is_empty() || HeaderValue::from_str(user_id).is_err() {
+            return Err(ApiError::unauthorized("Invalid user identity"));
         }
 
         let target = self.target.as_ref().ok_or_else(|| {
@@ -118,7 +128,8 @@ impl TukaProxyService {
         let mut builder = self
             .client
             .request(reqwest_method, upstream_url)
-            .bearer_auth(&target.token);
+            .bearer_auth(&target.token)
+            .header(TUKE_USER_HEADER, user_id);
 
         for header_name in [
             header::ACCEPT,
