@@ -453,7 +453,7 @@ func TestOpenCodeGoCatalogAndLocalUsage(t *testing.T) {
 		case "/inference/go/v1/usage":
 			switch usageCalls.Add(1) {
 			case 1:
-				fmt.Fprint(w, `{"usage":{"rolling":{"percent":0},"weekly":{"percent":35},"monthly":{"percent":100}},"account":"go-private-fixture"}`)
+				fmt.Fprint(w, `{"usage":{"rolling":{"percent":0,"resetsAt":"2026-11-21T15:00:00.000Z"},"weekly":{"percent":35,"resetsAt":"2026-11-23T00:00:00.000Z"},"monthly":{"percent":100,"resetsAt":"2026-12-01T00:00:00.000Z"}},"account":"go-private-fixture"}`)
 			case 2:
 				fmt.Fprint(w, `{"usage":{"rolling":{"percent":101}}}`)
 			default:
@@ -497,8 +497,8 @@ func TestOpenCodeGoCatalogAndLocalUsage(t *testing.T) {
 	srv.cfg.Headless = true
 	request("GET", usagePath, "", local, 403)
 	srv.cfg.Headless = false
-	if got := strings.TrimSpace(request("GET", usagePath, "", local, 200)); got != `{"monthly":100,"rolling":0,"weekly":35}` {
-		t.Fatal("unexpected usage projection")
+	if got := strings.TrimSpace(request("GET", usagePath, "", local, 200)); got != `{"rolling":0,"weekly":35,"monthly":100,"resetsAt":{"monthly":"2026-12-01T00:00:00Z","rolling":"2026-11-21T15:00:00Z","weekly":"2026-11-23T00:00:00Z"}}` {
+		t.Fatalf("unexpected usage projection: %s", got)
 	}
 	request("GET", usagePath, "", local, 502)
 	request("GET", usagePath, "", local, 502)

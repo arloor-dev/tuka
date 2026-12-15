@@ -32,6 +32,12 @@ pub struct SessionListQuery<'a> {
     pub limit_override: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenCodeUsageSnapshot {
+    pub percentages: [u8; 3],
+    pub resets_at: [Option<i64>; 3],
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     http: Client,
@@ -771,12 +777,20 @@ impl ApiClient {
         Ok(Self::check_json::<Wrap>(resp, None).await?.settings)
     }
 
-    pub async fn opencode_usage(&self) -> Result<[u8; 3]> {
+    pub async fn opencode_usage(&self) -> Result<OpenCodeUsageSnapshot> {
+        #[derive(Deserialize, Default)]
+        struct ResetTimes {
+            rolling: Option<String>,
+            weekly: Option<String>,
+            monthly: Option<String>,
+        }
         #[derive(Deserialize)]
         struct Usage {
             rolling: u8,
             weekly: u8,
             monthly: u8,
+            #[serde(default, rename = "resetsAt")]
+            resets_at: ResetTimes,
         }
         let resp = self
             .request(Method::GET, "/api/chat/settings/opencode-go/usage")
@@ -784,7 +798,20 @@ impl ApiClient {
             .send()
             .await?;
         let usage: Usage = Self::check_json(resp, None).await?;
-        Ok([usage.rolling, usage.weekly, usage.monthly])
+        let parse = |value: Option<String>| {
+            value
+                .as_deref()
+                .and_then(crate::ui::sidebar_model::parse_rfc3339_unix_secs)
+                .map(|(unix, _, _)| unix)
+        };
+        Ok(OpenCodeUsageSnapshot {
+            percentages: [usage.rolling, usage.weekly, usage.monthly],
+            resets_at: [
+                parse(usage.resets_at.rolling),
+                parse(usage.resets_at.weekly),
+                parse(usage.resets_at.monthly),
+            ],
+        })
     }
 
     pub async fn discover_models(

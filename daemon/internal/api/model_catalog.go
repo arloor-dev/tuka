@@ -885,21 +885,33 @@ func (s *Server) openCodeUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	var data struct {
-		Usage map[string]struct{ Percent *int }
+		Usage map[string]struct {
+			Percent  *int
+			ResetsAt string `json:"resetsAt"`
+		}
 	}
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&data) != nil {
 		writeError(w, http.StatusBadGateway, "unavailable", "查询 OpenCode Go 用量失败，请检查密钥与订阅")
 		return
 	}
 	meters := map[string]int{}
+	resetsAt := map[string]string{}
 	for _, name := range []string{"rolling", "weekly", "monthly"} {
-		pct := data.Usage[name].Percent
-		if pct == nil || *pct < 0 || *pct > 100 {
+		entry := data.Usage[name]
+		if entry.Percent == nil || *entry.Percent < 0 || *entry.Percent > 100 {
 			writeError(w, http.StatusBadGateway, "unavailable", "套餐用量格式无效")
 			return
 		}
-		meters[name] = *pct
+		meters[name] = *entry.Percent
+		if reset, err := time.Parse(time.RFC3339, entry.ResetsAt); err == nil {
+			resetsAt[name] = reset.UTC().Format(time.RFC3339)
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, meters)
+	writeJSON(w, http.StatusOK, struct {
+		Rolling  int               `json:"rolling"`
+		Weekly   int               `json:"weekly"`
+		Monthly  int               `json:"monthly"`
+		ResetsAt map[string]string `json:"resetsAt,omitempty"`
+	}{meters["rolling"], meters["weekly"], meters["monthly"], resetsAt})
 }

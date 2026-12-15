@@ -1,4 +1,5 @@
 mod provider_picker;
+use crate::api::client::OpenCodeUsageSnapshot;
 use crate::api::types::*;
 use crate::autostart::AutostartStatus;
 use crate::ui::a11y::{
@@ -112,11 +113,36 @@ pub enum UsageRefresh {
     Manual,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageLevel {
+    Normal,
+    Warning,
+    Danger,
+}
+
+fn usage_level(percent: u8) -> UsageLevel {
+    if percent >= 90 {
+        UsageLevel::Danger
+    } else if percent >= 70 {
+        UsageLevel::Warning
+    } else {
+        UsageLevel::Normal
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenCodeUsageMeter {
+    id: &'static str,
+    title: &'static str,
+    percent: u8,
+    reset_text: Option<String>,
+}
+
 #[derive(Default)]
 pub struct OpenCodeUsage {
     pending: Option<u64>,
     last_attempt: Option<Instant>,
-    percentages: Option<[u8; 3]>,
+    snapshot: Option<OpenCodeUsageSnapshot>,
     error: Option<String>,
 }
 
@@ -140,14 +166,18 @@ impl OpenCodeUsage {
         true
     }
 
-    pub fn finish(&mut self, generation: u64, result: Result<[u8; 3], String>) -> bool {
+    pub fn finish(
+        &mut self,
+        generation: u64,
+        result: Result<OpenCodeUsageSnapshot, String>,
+    ) -> bool {
         if self.pending != Some(generation) {
             return false;
         }
         self.pending = None;
         match result {
             Ok(values) => {
-                self.percentages = Some(values);
+                self.snapshot = Some(values);
                 self.error = None;
             }
             Err(err) => self.error = Some(err),
@@ -155,19 +185,258 @@ impl OpenCodeUsage {
         true
     }
 
-    fn label(&self) -> Option<String> {
-        let Some([rolling, weekly, monthly]) = self.percentages else {
-            return self.error.clone();
-        };
-        let prefix = if self.error.is_some() {
-            "刷新失败，上次已用"
-        } else {
-            "已用"
-        };
-        Some(format!(
-            "{prefix}：5 小时 {rolling}% · 本周 {weekly}% · 本月 {monthly}%"
-        ))
+    fn meters(&self) -> Option<[OpenCodeUsageMeter; 3]> {
+        self.meters_at(unix_now_secs())
     }
+
+    fn meters_at(&self, now: i64) -> Option<[OpenCodeUsageMeter; 3]> {
+        let snapshot = self.snapshot?;
+        let make = |id: &'static str, title: &'static str, idx: usize| OpenCodeUsageMeter {
+            id,
+            title,
+            percent: snapshot.percentages[idx],
+            reset_text: snapshot.resets_at[idx].map(|reset| format_reset_countdown(reset, now)),
+        };
+        Some([
+            make("rolling", "5 小时", 0),
+            make("weekly", "本周", 1),
+            make("monthly", "本月", 2),
+        ])
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn format_reset_countdown(reset_unix_secs: i64, now_unix_secs: i64) -> String {
+    let remaining = reset_unix_secs.saturating_sub(now_unix_secs);
+    if remaining < 60 {
+        return "即将重置".to_string();
+    }
+    let minutes = remaining / 60;
+    let hours = minutes / 60;
+    let days = hours / 24;
+    if days > 0 {
+        let rem_hours = hours % 24;
+        if rem_hours == 0 {
+            format!("{days} 天后重置")
+        } else {
+            format!("{days} 天 {rem_hours} 小时后重置")
+        }
+    } else if hours > 0 {
+        let rem_minutes = minutes % 60;
+        if rem_minutes == 0 {
+            format!("{hours} 小时后重置")
+        } else {
+            format!("{hours} 小时 {rem_minutes} 分后重置")
+        }
+    } else {
+        format!("{minutes} 分钟后重置")
+    }
+}
+
+fn render_opencode_usage_panel<T: 'static>(
+    usage: &OpenCodeUsage,
+    cx: &Context<T>,
+    on_query_usage: impl Fn(&mut T, &mut Context<T>) + 'static,
+) -> AnyElement {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let quiet = crate::ui::theme::quiet_text(is_dark);
+    let card_border = crate::ui::theme::subtle_card_border(is_dark);
+    let panel_bg = if is_dark {
+        theme.background.opacity(0.55)
+    } else {
+        theme.muted.opacity(0.65)
+    };
+    let tile_bg = if is_dark {
+        theme.popover.opacity(0.90)
+    } else {
+        theme.popover
+    };
+    let track_bg = theme.border.opacity(if is_dark { 0.90 } else { 0.85 });
+
+    let pending = usage.pending.is_some();
+    let meters = usage.meters();
+    let error = usage.error.clone();
+    let has_snapshot = meters.is_some();
+    let has_error = error.is_some();
+    let stale_error = if has_snapshot { error.clone() } else { None };
+
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child("套餐用量"),
+                )
+                .when_some(stale_error, |row, err| {
+                    row.child(
+                        div()
+                            .id("opencode-usage-stale-error")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(theme.warning.opacity(if is_dark { 0.16 } else { 0.12 }))
+                            .border_1()
+                            .border_color(theme.warning.opacity(0.30))
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(err.clone()).build(window, cx)
+                            })
+                            .child("刷新失败 · 显示上次数据"),
+                    )
+                }),
+        )
+        .child(
+            Button::new("opencode-usage")
+                .secondary()
+                .xsmall()
+                .icon(Icon::new(IconName::RefreshCw).xsmall())
+                .disabled(pending)
+                .label(if pending {
+                    "刷新中…"
+                } else if has_error && !has_snapshot {
+                    "重试"
+                } else {
+                    "刷新"
+                })
+                .tooltip("模型页可见时约每 5 分钟自动刷新")
+                .on_click(cx.listener(move |this, _, _, cx| on_query_usage(this, cx))),
+        );
+
+    let mut panel = v_flex()
+        .id("opencode-usage-panel")
+        .role(Role::Group)
+        .aria_label("OpenCode Go 套餐用量")
+        .w_full()
+        .gap_2p5()
+        .p_3()
+        .rounded(px(10.))
+        .bg(panel_bg)
+        .border_1()
+        .border_color(card_border)
+        .child(header);
+
+    if let Some(meters) = meters {
+        let show_reset_row = meters.iter().any(|meter| meter.reset_text.is_some());
+        let mut grid = h_flex().w_full().gap_2p5();
+        for meter in meters {
+            let level = usage_level(meter.percent);
+            let bar_color = match level {
+                UsageLevel::Normal => theme.primary,
+                UsageLevel::Warning => theme.warning,
+                UsageLevel::Danger => theme.danger,
+            };
+            let percent_color = match level {
+                UsageLevel::Normal => theme.foreground,
+                UsageLevel::Warning => theme.warning,
+                UsageLevel::Danger => theme.danger,
+            };
+            let ratio = (meter.percent as f32 / 100.0).clamp(0.0, 1.0);
+            let aria_label = match &meter.reset_text {
+                Some(reset) => format!("{}已用 {}%，{}", meter.title, meter.percent, reset),
+                None => format!("{}已用 {}%", meter.title, meter.percent),
+            };
+            let mut tile = v_flex()
+                .id(named_id(format!("opencode-usage-meter:{}", meter.id)))
+                .role(Role::Group)
+                .aria_label(aria_label)
+                .flex_1()
+                .min_w_0()
+                .gap_1p5()
+                .px_3()
+                .py_2p5()
+                .rounded(px(8.))
+                .bg(tile_bg)
+                .border_1()
+                .border_color(card_border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_baseline()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(meter.title),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(percent_color)
+                                .child(format!("{}%", meter.percent)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(track_bg)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(ratio))
+                                .rounded_full()
+                                .bg(bar_color),
+                        ),
+                );
+            if show_reset_row {
+                tile = tile.child(
+                    div()
+                        .text_xs()
+                        .text_color(quiet)
+                        .truncate()
+                        .child(meter.reset_text.unwrap_or_else(|| "—".to_string())),
+                );
+            }
+            grid = grid.child(tile);
+        }
+        panel = panel.child(grid);
+    } else if let Some(err) = error {
+        panel = panel.child(
+            a11y_alert("opencode-usage-error", err)
+                .text_xs()
+                .text_color(theme.danger),
+        );
+    } else if pending {
+        panel = panel.child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(Spinner::new().xsmall().color(quiet))
+                .child(div().text_xs().text_color(quiet).child("正在获取套餐用量…")),
+        );
+    } else {
+        panel = panel.child(
+            div()
+                .text_xs()
+                .text_color(quiet)
+                .child("点击右上角刷新查看当前套餐用量"),
+        );
+    }
+
+    panel.into_any_element()
 }
 
 pub struct SettingsInputs {
@@ -1569,20 +1838,11 @@ pub fn render_models_panel<T: 'static>(
             .when(
                 configured_flags[0] && !inputs.provider_connection_dirty("opencode-go", settings, cx),
                 |card| {
-                    let pending = inputs.opencode_usage.pending.is_some();
-                    card.child(
-                        h_flex().gap_2().items_center().flex_wrap()
-                            .child(Button::new("opencode-usage")
-                                .secondary()
-                                .small()
-                                .disabled(pending)
-                                .label(if pending { "正在刷新…" } else { "刷新套餐用量" })
-                                .tooltip("模型页可见时约每 5 分钟自动刷新")
-                                .on_click(cx.listener(move |this, _, _, cx| on_query_usage(this, cx))))
-                            .when_some(inputs.opencode_usage.label(), |el, usage| {
-                                el.child(div().text_xs().text_color(quiet).child(usage))
-                            }),
-                    )
+                    card.child(render_opencode_usage_panel(
+                        &inputs.opencode_usage,
+                        cx,
+                        on_query_usage,
+                    ))
                 },
             )
             .child(search_settings("opencode-go")),
@@ -5225,12 +5485,20 @@ pub fn render_macos_permissions_content<T: 'static>(
 mod tests {
     use super::{
         DEEPSEEK_WEB_SEARCH_MODE_HOSTED, DEEPSEEK_WEB_SEARCH_MODE_NATIVE, OpenCodeUsage,
-        SettingsTab, UsageRefresh,
-        format_openai_plan_label, move_deepseek_web_search_priority,
-        normalize_deepseek_web_search_mode, normalize_deepseek_web_search_priority,
+        SettingsTab, UsageLevel, UsageRefresh, format_openai_plan_label,
+        move_deepseek_web_search_priority, normalize_deepseek_web_search_mode,
+        normalize_deepseek_web_search_priority, usage_level,
     };
+    use crate::api::client::OpenCodeUsageSnapshot;
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
+
+    fn opencode_snapshot(percentages: [u8; 3]) -> OpenCodeUsageSnapshot {
+        OpenCodeUsageSnapshot {
+            percentages,
+            resets_at: [None; 3],
+        }
+    }
 
     #[test]
     fn opencode_usage_throttles_reopens_and_deduplicates_manual_refresh() {
@@ -5239,23 +5507,21 @@ mod tests {
         let after = |secs| start + Duration::from_secs(secs);
         assert!(usage.begin(UsageRefresh::PageOpen, start, 1));
         assert!(!usage.begin(UsageRefresh::Manual, start, 2));
-        assert!(usage.finish(1, Ok([7, 8, 9])));
+        assert!(usage.finish(1, Ok(opencode_snapshot([7, 8, 9]))));
         assert!(!usage.begin(UsageRefresh::PageOpen, after(29), 2));
         assert!(usage.begin(UsageRefresh::PageOpen, after(30), 2));
-        assert!(usage.finish(2, Ok([10, 11, 12])));
+        assert!(usage.finish(2, Ok(opencode_snapshot([10, 11, 12]))));
         assert!(usage.begin(UsageRefresh::Manual, after(31), 3));
         assert!(usage.finish(3, Err("网络异常".into())));
-        assert_eq!(
-            usage.label().unwrap(),
-            "刷新失败，上次已用：5 小时 10% · 本周 11% · 本月 12%"
-        );
+        let stale = usage.meters_at(0).unwrap();
+        assert_eq!(stale.map(|m| m.percent), [10, 11, 12]);
+        assert_eq!(usage.error.as_deref(), Some("网络异常"));
         assert!(!usage.begin(UsageRefresh::Automatic, after(330), 4));
         assert!(usage.begin(UsageRefresh::Automatic, after(331), 4));
-        assert!(usage.finish(4, Ok([13, 14, 15])));
-        assert_eq!(
-            usage.label().unwrap(),
-            "已用：5 小时 13% · 本周 14% · 本月 15%"
-        );
+        assert!(usage.finish(4, Ok(opencode_snapshot([13, 14, 15]))));
+        let fresh = usage.meters_at(0).unwrap();
+        assert_eq!(fresh.map(|m| m.percent), [13, 14, 15]);
+        assert_eq!(usage.error, None);
     }
 
     #[test]
@@ -5265,10 +5531,62 @@ mod tests {
         assert!(usage.begin(UsageRefresh::Automatic, now, 1));
         usage = OpenCodeUsage::default();
         assert!(usage.begin(UsageRefresh::Automatic, now, 2));
-        assert!(!usage.finish(1, Ok([90, 80, 70])));
-        assert_eq!(usage.label(), None);
+        assert!(!usage.finish(1, Ok(opencode_snapshot([90, 80, 70]))));
+        assert_eq!(usage.meters_at(0), None);
+        assert_eq!(usage.error, None);
         assert!(usage.finish(2, Err("查询失败".into())));
-        assert_eq!(usage.label().as_deref(), Some("查询失败"));
+        assert_eq!(usage.meters_at(0), None);
+        assert_eq!(usage.error.as_deref(), Some("查询失败"));
+    }
+
+    #[test]
+    fn opencode_usage_formats_meters_reset_times_and_severity() {
+        let now = 1_800_000_000;
+        let mut usage = OpenCodeUsage::default();
+        assert!(usage.begin(UsageRefresh::Manual, Instant::now(), 1));
+        assert!(usage.finish(
+            1,
+            Ok(OpenCodeUsageSnapshot {
+                percentages: [10, 75, 95],
+                resets_at: [
+                    Some(now + 75 * 60),
+                    Some(now + 2 * 86_400 + 3 * 3600),
+                    None,
+                ],
+            }),
+        ));
+        let meters = usage.meters_at(now).unwrap();
+        assert_eq!(meters[0].title, "5 小时");
+        assert_eq!(meters[0].percent, 10);
+        assert_eq!(meters[0].reset_text.as_deref(), Some("1 小时 15 分后重置"));
+        assert_eq!(meters[1].title, "本周");
+        assert_eq!(meters[1].percent, 75);
+        assert_eq!(meters[1].reset_text.as_deref(), Some("2 天 3 小时后重置"));
+        assert_eq!(meters[2].title, "本月");
+        assert_eq!(meters[2].percent, 95);
+        assert_eq!(meters[2].reset_text, None);
+        assert_eq!(
+            super::format_reset_countdown(now + 30, now),
+            "即将重置"
+        );
+        assert_eq!(
+            super::format_reset_countdown(now + 45 * 60, now),
+            "45 分钟后重置"
+        );
+        assert_eq!(
+            super::format_reset_countdown(now + 2 * 3600, now),
+            "2 小时后重置"
+        );
+        assert_eq!(
+            super::format_reset_countdown(now + 30 * 86_400, now),
+            "30 天后重置"
+        );
+        assert_eq!(usage_level(0), UsageLevel::Normal);
+        assert_eq!(usage_level(69), UsageLevel::Normal);
+        assert_eq!(usage_level(70), UsageLevel::Warning);
+        assert_eq!(usage_level(89), UsageLevel::Warning);
+        assert_eq!(usage_level(90), UsageLevel::Danger);
+        assert_eq!(usage_level(100), UsageLevel::Danger);
     }
 
     #[test]
